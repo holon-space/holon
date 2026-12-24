@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fluxdi::Injector;
 use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::Operation;
@@ -30,27 +29,27 @@ use holon_core::storage::types::StorageEntity;
 
 use crate::api::operation_dispatcher::AuthoredInput;
 use crate::api::operation_dispatcher::OperationDispatcher;
+use crate::di::LateRef;
 
 const ENTITY: &str = "pantry_item";
 
 pub struct PantryOperations {
     type_def: TypeDefinition,
     authority: Arc<dyn TypeWriteAuthority>,
-    /// Resolves the dispatcher per call: this provider is registered while the
-    /// dispatcher is being built, so holding it would close a DI cycle.
-    injector: Injector,
+    /// Late: this provider is a part of the dispatcher.
+    dispatcher: LateRef<OperationDispatcher>,
 }
 
 impl PantryOperations {
     pub fn new(
         type_def: TypeDefinition,
         authority: Arc<dyn TypeWriteAuthority>,
-        injector: Injector,
+        dispatcher: LateRef<OperationDispatcher>,
     ) -> Self {
         Self {
             type_def,
             authority,
-            injector,
+            dispatcher,
         }
     }
 
@@ -194,9 +193,9 @@ impl OperationProvider for PantryOperations {
         .into_iter()
         .map(|(k, v)| (Arc::from(k), v))
         .collect();
-        self.injector
-            .resolve_async::<OperationDispatcher>()
-            .await
+        self.dispatcher
+            .get("consume")
+            .await?
             .execute_operation_with_provenance(
                 entity_name,
                 "set_field",

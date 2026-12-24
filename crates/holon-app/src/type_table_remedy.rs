@@ -5,6 +5,10 @@
 use std::sync::Arc;
 
 use fluxdi::Injector;
+use holon::api::operation_dispatcher::OperationDispatcher;
+use holon::di::DbHandleProvider;
+use holon::di::LateRef;
+use holon::di::LateService;
 use holon::di::schema_providers::UnservedTypes;
 use holon_api::EntityName;
 use holon_api::OperationDescriptor;
@@ -17,6 +21,7 @@ use holon_conditions::condition_profile::OpId;
 use holon_core::OperationProvider;
 use holon_core::OperationResult;
 use holon_core::Result;
+use holon_core::TypeWriteAuthority;
 use holon_core::storage::types::StorageEntity;
 use holon_profiles::TypeRegistry;
 use holon_turso::turso_adapter::TursoAdapter;
@@ -58,15 +63,29 @@ pub fn drop_refused_table_descriptor() -> OperationDescriptor {
     }
 }
 
-/// Serves [`drop_refused_table_descriptor`]. Resolves its collaborators
-/// lazily: it is a member of the provider set the dispatcher is built from.
+/// Serves [`drop_refused_table_descriptor`].
 pub struct TypeTableRemedyProvider {
-    injector: Injector,
+    unserved: Arc<UnservedTypes>,
+    types: Arc<TypeRegistry>,
+    db: Arc<dyn DbHandleProvider>,
+    authority: Arc<dyn TypeWriteAuthority>,
+    conditions: Arc<ConditionBus>,
+    /// Late: this provider is a part of the dispatcher.
+    dispatcher: LateRef<OperationDispatcher>,
 }
 
 impl TypeTableRemedyProvider {
-    pub fn new(injector: Injector) -> Self {
-        Self { injector }
+    pub async fn new(injector: &Injector) -> Self {
+        Self {
+            unserved: injector.resolve_async::<UnservedTypes>().await,
+            types: injector.resolve_async::<TypeRegistry>().await,
+            db: injector.resolve_async::<dyn DbHandleProvider>().await,
+            authority: injector.resolve_async::<dyn TypeWriteAuthority>().await,
+            conditions: (*injector.resolve_async::<Arc<ConditionBus>>().await).clone(),
+            dispatcher: injector
+                .resolve::<LateService<OperationDispatcher>>()
+                .reference(),
+        }
     }
 }
 
@@ -96,14 +115,13 @@ impl OperationProvider for TypeTableRemedyProvider {
             .ok_or_else(|| format!("{}: missing required parameter 'type'", OP.op()))?
             .to_string();
 
-        let unserved = self.injector.resolve_async::<UnservedTypes>().await;
-        match unserved.condition(&type_name) {
+        match self.unserved.condition(&type_name) {
             Some(ConditionKind::TYPE_TABLE_REFUSED) => {}
             Some(_) => {
                 return Err(format!(
                     "{}: {}; no quarantined table holds its rows",
                     OP.op(),
-                    unserved
+                    self.unserved
                         .explanation(&type_name)
                         .expect("an unserved type has an explanation")
                 )
@@ -119,47 +137,31 @@ impl OperationProvider for TypeTableRemedyProvider {
             }
         }
         let type_def = self
-            .injector
-            .resolve_async::<TypeRegistry>()
-            .await
+            .types
             .get(&type_name)
             .ok_or_else(|| format!("{}: no type '{type_name}' is declared", OP.op()))?;
-        let db = self
-            .injector
-            .resolve_async::<dyn holon::di::DbHandleProvider>()
-            .await
-            .handle();
-        let dispatcher = self
-            .injector
-            .resolve_async::<holon::api::operation_dispatcher::OperationDispatcher>()
-            .await;
+        let db = self.db.handle();
+        let dispatcher = self.dispatcher.get(OP.op()).await?;
 
         TursoAdapter::register(&type_def, &db).await?;
         holon_turso::table_shape::drop_quarantined(&db, &TursoAdapter::raw_table_name(&type_def))
             .await?;
-        let authority = self
-            .injector
-            .resolve_async::<dyn holon_core::TypeWriteAuthority>()
-            .await;
         holon::core::type_declaration::derive_write_authority(
             &type_def,
-            authority.as_ref(),
+            self.authority.as_ref(),
             &dispatcher,
         )?;
         holon::core::type_declaration::register_companion_operations(
             &type_def,
-            authority,
-            &self.injector,
+            self.authority.clone(),
             &dispatcher,
+            &self.dispatcher,
         )?;
-        unserved.remove(&type_name);
-        self.injector
-            .resolve_async::<Arc<ConditionBus>>()
-            .await
-            .clear(&ConditionKey {
-                subject: type_name,
-                kind: ConditionKind::TYPE_TABLE_REFUSED,
-            });
+        self.unserved.remove(&type_name);
+        self.conditions.clear(&ConditionKey {
+            subject: type_name,
+            kind: ConditionKind::TYPE_TABLE_REFUSED,
+        });
 
         Ok(OperationResult::declared_irreversible(
             Vec::new(),

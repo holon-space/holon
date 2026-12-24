@@ -1360,9 +1360,8 @@ impl Module for OrgModeModule {
         // again in this session.
         injector.provide_into_set::<dyn OperationProvider>(Provider::root_async(
             |resolver| async move {
-                Arc::new(crate::type_table_remedy::TypeTableRemedyProvider::new(
-                    resolver,
-                )) as Arc<dyn OperationProvider>
+                Arc::new(crate::type_table_remedy::TypeTableRemedyProvider::new(&resolver).await)
+                    as Arc<dyn OperationProvider>
             },
         ));
         injector.provide_into_set::<dyn OperationProvider>(Provider::root_async(

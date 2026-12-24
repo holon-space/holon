@@ -187,8 +187,8 @@ pub fn register_write_authority(
 pub fn register_companion_operations(
     type_def: &TypeDefinition,
     authority: Arc<dyn TypeWriteAuthority>,
-    injector: &fluxdi::Injector,
     dispatcher: &OperationDispatcher,
+    late_dispatcher: &crate::di::LateRef<OperationDispatcher>,
 ) -> Result<()> {
     if type_def.name != "pantry_item" || !dispatcher.has_provider(&type_def.name) {
         return Ok(());
@@ -197,7 +197,7 @@ pub fn register_companion_operations(
         crate::core::pantry_operations::PantryOperations::new(
             type_def.clone(),
             authority,
-            injector.clone(),
+            late_dispatcher.clone(),
         ),
     ))
 }

@@ -2910,6 +2910,7 @@ impl Module for OperationModule {
             // `FreeStandingTypeViews` created. An unserved type gets none, so
             // its writes fail with the reason recorded above.
             let type_registry = r.resolve_async::<holon_profiles::TypeRegistry>().await;
+            let late = r.resolve::<LateService<OperationDispatcher>>();
             let authority = holon_core::resolve_bound_async::<dyn holon_core::TypeWriteAuthority>(
                 &r,
                 "[OperationModule] typed-entity write authority",
@@ -2928,8 +2929,8 @@ impl Module for OperationModule {
                     crate::core::type_declaration::register_companion_operations(
                         &type_def,
                         authority.clone(),
-                        &r,
                         &dispatcher,
+                        &late.reference(),
                     )
                 })
                 .unwrap_or_else(|e| {
@@ -2966,8 +2967,7 @@ impl Module for OperationModule {
                 .expect("[OperationModule] arc-schema startup check failed");
 
             let dispatcher = Shared::new(dispatcher);
-            r.resolve::<LateService<OperationDispatcher>>()
-                .fill(&dispatcher);
+            late.fill(&dispatcher);
             dispatcher
         }));
 
