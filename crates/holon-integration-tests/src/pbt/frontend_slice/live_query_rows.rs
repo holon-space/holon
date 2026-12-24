@@ -61,6 +61,14 @@ impl LiveQueryRows {
     }
 }
 
+impl LiveQueryRows {
+    /// The rows of `live`, with the block of each `live_block` among them in
+    /// place, as `ReactiveEngine::snapshot` puts it into the root layout.
+    fn rows_of(&self, live: &LiveBlock) -> ViewModel {
+        live.tree.snapshot_resolved(&|id| self.engine.snapshot(id))
+    }
+}
+
 impl DeferredResolver for LiveQueryRows {
     fn expand_live_query<'a>(
         &'a self,
@@ -77,7 +85,7 @@ impl DeferredResolver for LiveQueryRows {
                 .expect("drawn poisoned")
                 .insert(key.clone());
             if let Some(live) = self.open.lock().expect("open poisoned").get(&key) {
-                return Ok(live.tree.snapshot());
+                return Ok(self.rows_of(live));
             }
 
             let language: QueryLanguage = spec
@@ -109,7 +117,7 @@ impl DeferredResolver for LiveQueryRows {
                 context,
                 services,
             );
-            let vm = live.tree.snapshot();
+            let vm = self.rows_of(&live);
             self.open.lock().expect("open poisoned").insert(key, live);
             Ok(vm)
         })

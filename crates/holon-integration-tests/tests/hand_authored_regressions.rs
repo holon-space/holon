@@ -624,6 +624,7 @@ fn query_block_in_each_view() -> Vec<String> {
             "block:parent",
             r#", {"BlockToPage": {"origin_id": "block:parent"}}, {"ExpandToggle": {"block_id": "block:2e379599-025e-26b5-302d-7f7b109cad4c"}}"#,
         ),
+        ("day-page", DAY, DAY, ""),
         (
             "feed-day",
             DAY,
@@ -644,7 +645,7 @@ fn query_block_in_each_view() -> Vec<String> {
     let mut cases = Vec::new();
     for (view, doc, parent, open) in views {
         for (language, query) in queries {
-            let first = if view == "feed-day" { &day } else { indent };
+            let first = if doc == DAY { &day } else { indent };
             cases.push(format!(
                 r#"{{"name": "query-block-{view}-{language}", "description": "a query block among the lines of an open view", "locks": ["inv-drawn-sibling-order"], "transitions": [{first}, {{"BulkExternalAdd": {{"doc_uri": "{doc}", "blocks": [{{"id": "block:order-query", "parent_id": "{parent}", "content": "a query", "content_type": "text", "source_language": null, "source_name": null, "properties": {{}}, "created_at": 0, "updated_at": 0}}, {{"id": "block:order-query::src::0", "parent_id": "block:order-query", "content": "{query}", "content_type": "source", "source_language": "{language}", "source_name": null, "properties": {{}}, "created_at": 0, "updated_at": 0}}]}}}}{open}]}}"#
             ));

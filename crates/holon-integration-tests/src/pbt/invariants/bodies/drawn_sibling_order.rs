@@ -16,7 +16,8 @@
 //! lines, the left sidebar with all its top pages, and each block that owns a
 //! query with a drawn result. These places the reference cannot demand:
 //! - The rows of a query result. The query is free text; only the engine says
-//!   what it delivered, and a result without rows is judged as drawn.
+//!   what it delivered. A result without lines counts as drawn only when its
+//!   query gave none, and a result that lost some of its lines is not seen.
 //! - The result of a query block that has a second source block, which can be a
 //!   render that draws no collection.
 //! - The result of an embedded page or of a pin that owns a query. The first
@@ -27,8 +28,10 @@
 //!   the layout.
 //! - `live_query` widgets of a layout, such as the linked references: no block
 //!   owns them.
-//! - Board and columns. They are no `is_collection`, because a board groups its
-//!   rows by lane and not by parent. Its order in a lane is not judged here.
+//!
+//! Board and columns are no `is_collection`, because a board groups its rows by
+//! lane and not by parent. A page drawn as a board is therefore red here; no
+//! test step opens one.
 //!
 //! Three views declare another order than the store's. Two are held to that
 //! order: the left sidebar (by name), the day list of the Journals feed (newest
@@ -634,6 +637,124 @@ mod tests {
         );
     }
 
+    /// `view` open with two lines or more, the parent of the lines, and a query
+    /// block among them. `None` for a view that no reference state opens.
+    fn opened(view: View) -> Option<(ReferenceState, EntityUri, Option<EntityUri>)> {
+        let mut state = all_views_open();
+        let journals = Block::new_text(id("journals"), EntityUri::no_parent(), "journals");
+        add(&mut state, journals);
+        for (name, parent) in [
+            ("day-1", "journals"),
+            ("day-2", "journals"),
+            ("l1", "day-1"),
+            ("l2", "day-1"),
+            ("day-query", "day-1"),
+            ("parent-query", "parent"),
+        ] {
+            add(&mut state, Block::new_text(id(name), id(parent), name));
+        }
+        for owner in ["journals", "day-query", "parent-query"] {
+            let source = id(&format!("{owner}-source"));
+            add(
+                &mut state,
+                Block::new_source(source, id(owner), "holon_sql", "SELECT 1"),
+            );
+        }
+        for name in ["journals", "day-1", "day-2"] {
+            let blocks = &mut state.domain.block_state.blocks;
+            blocks.get_mut(&id(name)).expect("a page").set_page(true);
+        }
+        let (parent, query) = match view {
+            View::Page => (id("page"), Some("query")),
+            // The main panel does not hold the pin, so its depth limit is no
+            // help.
+            View::RightSidebar => {
+                state.nav_focus(Region::Main, &id("other"));
+                (id("parent"), Some("parent-query"))
+            }
+            View::LeftSidebar => (top_pages(), None),
+            View::ZoomedBlock => {
+                state.nav_focus(Region::Main, &id("parent"));
+                (id("parent"), Some("parent-query"))
+            }
+            View::PageInsidePage => {
+                let blocks = &mut state.domain.block_state.blocks;
+                blocks
+                    .get_mut(&id("parent"))
+                    .expect("parent")
+                    .set_page(true);
+                state.ui.tab.expanded_toggles.insert(id("parent"));
+                (id("parent"), Some("parent-query"))
+            }
+            View::DayPage => {
+                state.nav_focus(Region::Main, &id("day-1"));
+                (id("day-1"), Some("day-query"))
+            }
+            View::JournalsFeedDays => {
+                state.nav_focus(Region::Main, &id("journals"));
+                (id("journals"), None)
+            }
+            View::JournalsFeedLines => {
+                state.nav_focus(Region::Main, &id("journals"));
+                (id("day-1"), Some("day-query"))
+            }
+            View::QueryResult | View::Elsewhere => return None,
+        };
+        Some((state, parent, query.map(id)))
+    }
+
+    /// Assures that the lines of each view, and a query block among them, are
+    /// demanded.
+    #[test]
+    fn each_open_view_that_was_not_judged_is_red() {
+        let mut quiet = Vec::new();
+        for view in [
+            View::LeftSidebar,
+            View::RightSidebar,
+            View::JournalsFeedDays,
+            View::JournalsFeedLines,
+            View::DayPage,
+            View::Page,
+            View::PageInsidePage,
+            View::ZoomedBlock,
+        ] {
+            let (state, parent, query) = opened(view).expect("a state opens the view");
+            let texts = unjudged(&state, &Judged::new(), &BTreeSet::new());
+            let lines = format!("{view:?} is open and not judged: no drawn collection shows");
+            if !texts
+                .iter()
+                .any(|t| t.starts_with(&lines) && t.ends_with(&format!(" lines of {parent}.")))
+            {
+                quiet.push(format!("the lines of {view:?}: {texts:?}"));
+            }
+            if let Some(query) = query {
+                let result = format!("{view:?} draws no result for the query of {query}.");
+                if !texts.iter().any(|t| t.ends_with(&result)) {
+                    quiet.push(format!("the query in {view:?}: {texts:?}"));
+                }
+            }
+        }
+        assert_eq!(quiet, Vec::<String>::new());
+    }
+
+    /// Assures that an embedded page draws the lines of the pages below it,
+    /// also with a closed toggle: its query is `from descendants`.
+    #[test]
+    fn a_page_below_an_embedded_page_is_demanded() {
+        let (mut state, _, _) = opened(View::PageInsidePage).expect("a state opens the view");
+        for line in ["d1", "d2"] {
+            add(&mut state, Block::new_text(id(line), id("c1"), line));
+        }
+        let blocks = &mut state.domain.block_state.blocks;
+        blocks.get_mut(&id("c1")).expect("c1").set_page(true);
+        let texts = unjudged(&state, &Judged::new(), &BTreeSet::new());
+        let wanted = format!(
+            "PageInsidePage is open and not judged: no drawn collection shows the 2 lines of {}.",
+            id("c1")
+        );
+        assert!(texts.contains(&wanted), "{texts:?}");
+    }
+
     /// One state for each place that `unjudged` does not demand, and the text
     /// that must not come.
     fn places_that_are_not_demanded() -> Vec<(&'static str, ReferenceState, String)> {
@@ -693,6 +814,60 @@ mod tests {
             .expect("parent")
             .collapsed = true;
 
+        let mut folded_line = all_views_open();
+        for (name, parent) in [("fold", "page"), ("f1", "fold"), ("f2", "fold")] {
+            add(
+                &mut folded_line,
+                Block::new_text(id(name), id(parent), name),
+            );
+        }
+        folded_line
+            .domain
+            .block_state
+            .blocks
+            .get_mut(&id("fold"))
+            .expect("fold")
+            .collapsed = true;
+
+        let mut folded_pin = all_views_open();
+        folded_pin
+            .domain
+            .block_state
+            .blocks
+            .get_mut(&id("parent"))
+            .expect("parent")
+            .collapsed = true;
+
+        let mut closed_page = all_views_open();
+        page(&mut closed_page, "parent");
+
+        let mut code_line = all_views_open();
+        add(
+            &mut code_line,
+            Block::new_text(id("text"), id("c1"), "text"),
+        );
+        add(
+            &mut code_line,
+            Block::new_source(id("code"), id("c1"), "rust", "fn main() {}"),
+        );
+
+        let mut deep_line = all_views_open();
+        let mut deepest = "page".to_string();
+        for level in 1..=crate::pbt::query::MAIN_PANEL_MAX_DEPTH {
+            let name = format!("main-{level}");
+            add(
+                &mut deep_line,
+                Block::new_text(id(&name), id(&deepest), &name),
+            );
+            deepest = name;
+        }
+        for line in ["m1", "m2"] {
+            add(
+                &mut deep_line,
+                Block::new_text(id(line), id(&deepest), line),
+            );
+        }
+
         let mut deep = all_views_open();
         let mut above = "parent".to_string();
         for level in 1..=PIN_MAX_DEPTH {
@@ -726,6 +901,32 @@ mod tests {
                 "a pin with a query",
                 pinned_query,
                 format!("RightSidebar draws no result {}", result_of("query")),
+            ),
+            (
+                "a folded line",
+                folded_line,
+                format!("lines of {}", id("fold")),
+            ),
+            ("a folded pin", folded_pin, below_pin("parent")),
+            (
+                "a page inside a page whose toggle is closed",
+                closed_page.clone(),
+                "PageInsidePage is open".to_string(),
+            ),
+            (
+                "a page inside a page, as a top page",
+                closed_page,
+                format!("shows the 3 lines of {}", top_pages()),
+            ),
+            (
+                "one line beside a source block",
+                code_line,
+                format!("lines of {}", id("c1")),
+            ),
+            (
+                "lines deeper than the query of the main panel",
+                deep_line,
+                format!("lines of {}", id(&deepest)),
             ),
             (
                 "a page below a pin",
