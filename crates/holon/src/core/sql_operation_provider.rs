@@ -3659,6 +3659,8 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 } else {
                     value.reject_quantity_cell(field)?;
                     value
+                        .with_canonical_json()
+                        .map_err(|e| format!("set_field('{field}'): no JSON document: {e}"))?
                 };
                 // Deferred: a removal has no SQL literal at all, and the
                 // `json_remove` branch below never asks for one.
