@@ -5,6 +5,8 @@
 //! @pbt kind harness
 //! @pbt covers undo-typing-steps — a typed step dropped as stale because its
 //!   text differs from the stored copy only by the spaces the store removes
+//! @pbt covers stored-form-by-kind — a text stored in the form of another
+//!   kind than the one its block has after the update
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -133,6 +135,11 @@ fn fixed_cases() -> Vec<Case> {
         with_other(OtherWrite::Letters, 7),
         with_other(OtherWrite::RemovedSpaces, 2),
         with_other(OtherWrite::RemovedSpaces, 7),
+        // The other writer types the space of the step that redo brings back.
+        Case {
+            other: Some((OtherWrite::RemovedSpaces, 1)),
+            ..fixed(true, "ab", &[" "])
+        },
         Case {
             other: Some((OtherWrite::Letters, 1)),
             ..fixed(true, "  ab", &[" cd ", "ab"])
@@ -339,16 +346,24 @@ impl Rig {
     }
 
     async fn stored(&self, id: &str) -> String {
+        self.column(id, "content").await
+    }
+
+    async fn stored_kind(&self, id: &str) -> String {
+        self.column(id, "content_type").await
+    }
+
+    async fn column(&self, id: &str, name: &str) -> String {
         let rows = self
             .engine
             .db_handle()
             .query(
-                &format!("SELECT content FROM {BLOCK_WRITE_TABLE} WHERE id = '{id}'"),
+                &format!("SELECT {name} FROM {BLOCK_WRITE_TABLE} WHERE id = '{id}'"),
                 Default::default(),
             )
             .await
             .expect("read the row");
-        rows[0]["content"].as_string().expect("text").to_string()
+        rows[0][name].as_string().expect("text").to_string()
     }
 
     async fn held(&self, id: &str) -> String {
@@ -365,12 +380,11 @@ impl Rig {
         }
     }
 
-    async fn check(&self, case: &Case, counts: &Counts) -> Result<(), TestCaseError> {
+    async fn new_block(&self, kind: &str, base: &str) -> String {
         let id = format!(
             "block:typed-{}",
             self.blocks.fetch_add(1, Ordering::Relaxed)
         );
-        let kind = if case.source { "source" } else { "text" };
         self.engine
             .execute_operation(
                 &block(),
@@ -378,7 +392,7 @@ impl Rig {
                 params(&[
                     ("id", &id),
                     ("parent_id", "sentinel:no_parent"),
-                    ("content", &case.base),
+                    ("content", base),
                     ("content_type", kind),
                 ]),
                 OpOrigin::User,
@@ -386,6 +400,12 @@ impl Rig {
             .await
             .unwrap_or_else(|e| panic!("create: {e:#}"));
         self.project().await;
+        id
+    }
+
+    async fn check(&self, case: &Case, counts: &Counts) -> Result<(), TestCaseError> {
+        let kind = if case.source { "source" } else { "text" };
+        let id = self.new_block(kind, &case.base).await;
 
         let form = |text: &str| canonicalize_stored_content(text, case.source);
         let authority_form = |text: &str| match self.loro {
@@ -425,6 +445,7 @@ impl Rig {
             .other
             .filter(|_| n > 0)
             .map(|(write, at)| (write, at % (2 * n)));
+        let mut text_now = steps.texts[n].clone();
         for (press, (way, to)) in walk.enumerate() {
             if let Some((write, _)) = other.filter(|(_, at)| *at == press) {
                 let now = self.held(&id).await;
@@ -434,6 +455,7 @@ impl Rig {
                     OtherWrite::RemovedSpaces => format!(" {now} "),
                 };
                 self.write_beside(&id, &beside).await;
+                text_now = authority_form(&beside);
                 if write == OtherWrite::Letters {
                     let outcome = self.press(way).await;
                     prop_assert!(
@@ -447,10 +469,17 @@ impl Rig {
                 }
                 Counts::add(&counts.other_write_passes, 1);
             }
-            let outcome = self.press(way).await;
             let want = &steps.texts[to];
-            prop_assert_eq!(&outcome, &UndoOutcome::Applied, "press {} ({})", press, way);
+            // The other writer's spaces can be the very text of this step.
+            let expected = if text_now == *want {
+                UndoOutcome::NoChange
+            } else {
+                UndoOutcome::Applied
+            };
+            let outcome = self.press(way).await;
+            prop_assert_eq!(&outcome, &expected, "press {} ({})", press, way);
             prop_assert_eq!(&self.held(&id).await, want, "press {} ({})", press, way);
+            text_now = want.clone();
             prop_assert_eq!(
                 self.stored(&id).await,
                 form(want),
@@ -509,4 +538,176 @@ fn every_typed_step_comes_back_with_loro() {
 #[test]
 fn every_typed_step_comes_back_without_loro() {
     every_step_comes_back(Mode::SqlOnly);
+}
+
+/// One update of a block: a new kind, a new text, or both.
+#[derive(Debug, Clone)]
+struct Update {
+    kind_changes: bool,
+    text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct UpdateCase {
+    source: bool,
+    base: String,
+    updates: Vec<Update>,
+}
+
+fn block_text() -> impl Strategy<Value = String> {
+    prop::collection::vec("[ \t]{0,2}[a-d]{0,2} ?", 1..4).prop_map(|lines| lines.join("\n"))
+}
+
+fn update_case() -> impl Strategy<Value = UpdateCase> {
+    let update = prop_oneof![Just((true, false)), Just((false, true)), Just((true, true)),]
+        .prop_flat_map(|(kind_changes, text_changes)| {
+            block_text().prop_map(move |text| Update {
+                kind_changes,
+                text: text_changes.then_some(text),
+            })
+        });
+    (
+        any::<bool>(),
+        block_text(),
+        prop::collection::vec(update, 1..6),
+    )
+        .prop_map(|(source, base, updates)| UpdateCase {
+            source,
+            base,
+            updates,
+        })
+}
+
+fn fixed_update_cases() -> Vec<UpdateCase> {
+    let one = |source, base: &str, kind_changes, text: Option<&str>| UpdateCase {
+        source,
+        base: base.to_string(),
+        updates: vec![Update {
+            kind_changes,
+            text: text.map(str::to_string),
+        }],
+    };
+    vec![
+        one(true, "if x:\n    y", false, Some("  if x:\n      y")),
+        one(false, "ab", false, Some("  ab")),
+        one(false, "  ab", true, None),
+        one(true, "  ab", true, None),
+        one(false, "ab", true, Some("  cd")),
+        one(true, "ab", true, Some("  cd")),
+    ]
+}
+
+impl Rig {
+    async fn update(&self, id: &str, fields: &[(&str, &str)]) {
+        let mut write = params(fields);
+        write.insert("id".into(), Value::String(id.to_string()));
+        if self.loro.is_some() {
+            write.insert(
+                "parent_id".into(),
+                Value::String("sentinel:no_parent".into()),
+            );
+        }
+        let authority: &dyn OperationProvider = match &self.loro {
+            Some(loro) => loro.ops.as_ref(),
+            None => self.sql.as_ref(),
+        };
+        authority
+            .execute_operation(&block(), "update", write)
+            .await
+            .unwrap_or_else(|e| panic!("update {fields:?}: {e}"));
+        self.project().await;
+    }
+
+    async fn check_updates(
+        &self,
+        case: &UpdateCase,
+        counts: &[AtomicUsize; 3],
+    ) -> Result<(), TestCaseError> {
+        let kind = |source| if source { "source" } else { "text" };
+        let id = self.new_block(kind(case.source), &case.base).await;
+        let mut source = case.source;
+        let mut held = case.base.clone();
+        for (n, update) in case.updates.iter().enumerate() {
+            source ^= update.kind_changes;
+            if let Some(text) = &update.text {
+                held = text.clone();
+            }
+            if update.kind_changes {
+                self.update(&id, &[("content_type", kind(source)), ("content", &held)])
+                    .await;
+            } else if self.loro.is_some() {
+                // The authority's "update" writes the whole block, so a text
+                // alone goes through its `set_field`.
+                self.write_beside(&id, &held).await;
+            } else {
+                self.update(&id, &[("content", &held)]).await;
+            }
+            let form = canonicalize_stored_content(&held, source);
+            if self.loro.is_none() {
+                held = form.clone();
+            }
+            prop_assert_eq!(&self.held(&id).await, &held, "update {}, held", n);
+            prop_assert_eq!(self.stored(&id).await, form, "update {}, stored", n);
+            prop_assert_eq!(
+                self.stored_kind(&id).await,
+                kind(source),
+                "update {}, kind",
+                n
+            );
+            let which = match (update.kind_changes, &update.text) {
+                (true, None) => 0,
+                (false, _) => 1,
+                (true, Some(_)) => 2,
+            };
+            Counts::add(&counts[which], 1);
+        }
+        Ok(())
+    }
+}
+
+fn each_text_is_stored_by_its_kind(mode: Mode) {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let rig = rt.block_on(Rig::boot(mode));
+    let counts = [const { AtomicUsize::new(0) }; 3];
+    let failed: Vec<String> = fixed_update_cases()
+        .iter()
+        .filter_map(|case| {
+            let failure = rt.block_on(rig.check_updates(case, &counts)).err()?;
+            Some(format!("{case:?}\n    {failure}"))
+        })
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{mode:?}: {} fixed cases are red:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    let mut runner = TestRunner::new(Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    if let Err(e) = runner.run(&update_case(), |case| {
+        rt.block_on(rig.check_updates(&case, &counts))
+    }) {
+        panic!("{mode:?}: {e}");
+    }
+    for (name, counter) in ["kind only", "text only", "kind and text"]
+        .iter()
+        .zip(&counts)
+    {
+        let n = counter.load(Ordering::Relaxed);
+        println!("COUNT {mode:?} updates of {name}: {n}");
+        assert!(n > 0, "{mode:?}: no update of {name} was drawn");
+    }
+}
+
+#[test]
+fn each_text_is_stored_by_its_kind_with_loro() {
+    each_text_is_stored_by_its_kind(Mode::Loro);
+}
+
+#[test]
+fn each_text_is_stored_by_its_kind_without_loro() {
+    each_text_is_stored_by_its_kind(Mode::SqlOnly);
 }

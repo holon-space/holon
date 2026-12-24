@@ -667,14 +667,11 @@ async fn both_stores_refuse_the_same_non_finite_float_write() {
     }
 }
 
-/// A content-only update of a block whose previous content was `old`: the
-/// sink stored `old` canonicalized as `stored_as_source` (a source block may
-/// have been written either way), and the new content is `new`.
+/// A content-only update from `old` to `new` of a block of kind `kind`.
 #[derive(Debug, Clone)]
 struct ContentOnlyUpdate {
     old: String,
-    old_type: holon_api::types::ContentType,
-    stored_as_source: bool,
+    kind: holon_api::types::ContentType,
     new: String,
 }
 
@@ -690,16 +687,15 @@ fn content_only_update() -> impl proptest::strategy::Strategy<Value = ContentOnl
         pad(),
     )
         .prop_map(|(l, w1, inner, w2, r)| format!("{l}{w1}{inner}{w2}{r}"));
-    let old_type = prop_oneof![Just(ContentType::Text), Just(ContentType::Source)];
+    let kind = prop_oneof![Just(ContentType::Text), Just(ContentType::Source)];
     (
         proptest::collection::vec(line, 1..=3),
-        old_type,
-        any::<bool>(),
+        kind,
         any::<prop::sample::Index>(),
         proptest::sample::select(vec!["start", "end", "inner"]),
         proptest::sample::select(vec![' ', '\t', '\n', '\r', 'x']),
     )
-        .prop_map(|(lines, old_type, as_source, at, place, ch)| {
+        .prop_map(|(lines, kind, at, place, ch)| {
             let mut new_lines = lines.clone();
             let line = &mut new_lines[at.index(lines.len())];
             match place {
@@ -709,16 +705,14 @@ fn content_only_update() -> impl proptest::strategy::Strategy<Value = ContentOnl
             }
             ContentOnlyUpdate {
                 old: lines.join("\n"),
-                stored_as_source: old_type == ContentType::Source && as_source,
-                old_type,
+                kind,
                 new: new_lines.join("\n"),
             }
         })
 }
 
 /// The projection retires a clock as `no_visible_change` only when the sink
-/// writes nothing (a wrong retire is a silent sample loss), and for every
-/// block whose stored kind it can know, exactly then.
+/// writes nothing (a wrong retire is a silent sample loss), and exactly then.
 #[test]
 fn a_content_only_update_is_named_unwritten_iff_the_sink_writes_nothing() {
     use holon_api::content_canonical::canonicalize_stored_content;
@@ -729,10 +723,17 @@ fn a_content_only_update_is_named_unwritten_iff_the_sink_writes_nothing() {
         .expect("runtime");
     let check =
         |case: ContentOnlyUpdate| -> std::result::Result<(), proptest::test_runner::TestCaseError> {
-            let stored = canonicalize_stored_content(&case.old, case.stored_as_source);
+            let stored = canonicalize_stored_content(&case.old, case.kind == ContentType::Source);
             let unwritten = rt.block_on(async {
-                let (_backend, _handle, provider, id) =
+                let (_backend, handle, provider, id) =
                     make_provider_with_block(&stored, None, 1000).await;
+                handle
+                    .execute(
+                        &format!("UPDATE block_raw SET content_type = '{}'", case.kind),
+                        vec![],
+                    )
+                    .await
+                    .expect("set the kind");
                 let mut params = holon_api::StorageEntity::new();
                 params.insert("id".into(), Value::String(id));
                 params.insert("content".into(), Value::String(case.new.clone()));
@@ -744,33 +745,25 @@ fn a_content_only_update_is_named_unwritten_iff_the_sink_writes_nothing() {
                     .is_none()
             });
             let named = holon_loro::loro_sync_controller::content_update_unwritten(
-                &case.old,
-                case.old_type,
-                &case.new,
+                &case.old, case.kind, &case.new,
             );
-            let kinds_agree = case.old_type == ContentType::Text
-                || canonicalize_stored_content(&case.old, true)
-                    == canonicalize_stored_content(&case.old, false);
-            proptest::prop_assert!(!named || unwritten, "named but the sink writes: {case:?}");
-            if kinds_agree {
-                proptest::prop_assert_eq!(named, unwritten, "{:?}", case);
-            }
+            proptest::prop_assert_eq!(named, unwritten, "{:?}", case);
             Ok(())
         };
     let fixed = [
-        ("end ß", ContentType::Text, false, "end ß "),
-        (" a", ContentType::Text, false, "  a"),
-        ("a\nb", ContentType::Text, false, "a\nb "),
-        ("a\nb\nc", ContentType::Text, false, "a\n b\nc"),
-        ("a b", ContentType::Text, false, "a  b"),
-        ("a\n b", ContentType::Source, true, "a\n b "),
-        (" a", ContentType::Source, true, "  a"),
+        ("end ß", ContentType::Text, "end ß "),
+        (" a", ContentType::Text, "  a"),
+        ("a\nb", ContentType::Text, "a\nb "),
+        ("a\nb\nc", ContentType::Text, "a\n b\nc"),
+        ("a b", ContentType::Text, "a  b"),
+        ("a\n b", ContentType::Source, "a\n b "),
+        (" a", ContentType::Source, "  a"),
+        (" a", ContentType::Source, " a "),
     ];
-    for (old, old_type, stored_as_source, new) in fixed {
+    for (old, kind, new) in fixed {
         check(ContentOnlyUpdate {
             old: old.to_string(),
-            old_type,
-            stored_as_source,
+            kind,
             new: new.to_string(),
         })
         .unwrap_or_else(|e| panic!("fixed case {old:?} -> {new:?}: {e}"));
