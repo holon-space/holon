@@ -6,8 +6,8 @@
 
 It reads the `random case` lines of `drawn_steps_leave_only_orders_the_store_had` and counts the red cases per class
 of their text, a case once in each class that it names.
-DAMAGE: a line is nowhere and no notice names it, an edit of a file does not come in, store and file differ at rest, or
-the vault never comes to rest. A text without a class is damage, a class of its own, until CLASSES names it. REST: every
+DAMAGE: a line is nowhere and no notice names it, a move of Holon is lost, an edit of a file does not come in, store and
+file differ at rest, or the vault never comes to rest. A text without a class is damage, a class of its own, until CLASSES names it. REST: every
 other red. The classes of KNOWN_ENDS take a text out of damage only when the log of the same case holds their proof.
 Exit 1, a finding: the lane has a damage class that the base lacks, or more cases of one than the base beyond chance
 (one-sided Fisher exact test, p below 0.05 for the class), or one case of a class of IN_NO_STORE, whatever the base has:
@@ -131,13 +131,24 @@ CLASSES = [
      'None, a save of Notes.org by the user took it out"]',
      'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None, a '
      'save of Notes.org by the user took it out, and no notice names it though Holon had changed the line too"]'),
-    ("move-put-elsewhere", REST, MOVES + "Some",
+    ("move-lost-at-a-rename", DAMAGE,
+     r"Holon moves lost when the user renamed the file, and no notice names the line: \[",
+     'Holon moves lost when the user renamed the file, and no notice names the line: ["c moved from below b to below d, '
+     'the store has Some(\\"b\\")"]',
+     "Holon moves lost when the user renamed the file, and a notice names the line"),
+    ("move-undone", DAMAGE, "Holon moves that the store undid",
+     'Holon moves that the store undid: ["b moved from below a to below d"]', "Holon moves that the store kept: []"),
+    ("unreadable-file-without-a-notice", DAMAGE, "a file that Holon cannot read stands without a notice",
+     "a file that Holon cannot read stands without a notice: /tmp/Notes.org",
+     "a file that Holon cannot read stands with a notice: /tmp/Notes.org"),
+    ("move-put-elsewhere", DAMAGE, MOVES + "Some",
      'Holon moves whose block the store lost or put elsewhere: '
      r'["a moved from below f to below b, the store has Some(\"c\")"]',
      'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None"]'),
     ("change-after-the-read", REST,
-     "Holon moves of blocks a user save deleted before the move|Holon moves that the store undid",
-     'Holon moves that the store undid: ["b moved from below a to below d"]', "Holon moves that the store kept: []"),
+     "Holon moves of blocks a user save deleted before the move",
+     'Holon moves of blocks a user save deleted before the move: ["b moved from below a to below d"]',
+     'Holon moves of blocks a user save deleted after the move: ["b moved from below a to below d"]'),
     ("stopped-by-the-rig", REST,
      r"^a store block$|^RIG: |^no file states a block the store does not hold: "
      r"|^every page is in the store, and the file sync creates |^move the line \S+ to \S+: no file holds it as a leaf",
@@ -252,15 +263,20 @@ def cases_in(log):
 
 def read(folder, cases):
     """The classes of the red cases of one side, each with its cases; None when a case is missing."""
-    classes, ran, red = collections.defaultdict(list), 0, 0
+    classes, ran, red, drawn = collections.defaultdict(list), 0, 0, collections.Counter()
     for log in sorted(pathlib.Path(folder).glob("*.log")):
-        for number, text, output in cases_in(log.read_text(errors="replace")):
+        words = log.read_text(errors="replace")
+        for counts in re.findall(r"^draws of random cases: (.*)$", words, re.M):
+            drawn.update({step: int(n) for step, n in re.findall(r'"step: ([^"]*)": (\d+)', counts)})
+        for number, text, output in cases_in(words):
             ran += 1
             if text != "green":
                 red += 1
                 for name in classes_of(text.removeprefix("red: "), output):
                     classes[name].append(f"{log.stem}:{number}")
     print(f"{folder}: {ran} of {cases} cases ran, {red} red")
+    for step, n in sorted(drawn.items()):
+        print(f"    drawn {n} times: {step}")
     return classes if ran == cases else None
 
 
@@ -335,7 +351,7 @@ def verdicts_check():
         (f'{moves}["{lost}"]', 1),
         (f'{moves}["{quote(put)}", "{lost}"]', 1),
         (f'{moves}["{lost}", "{quote(put)}"]', 1),
-        (f'{moves}["{quote(put)}"]', None),
+        (f'{moves}["{quote(put)}"]', 1),
         (f'Holon moves of lines a user save took out, gone with the line: ["{lost}, {by_the_user}"]', None),
         (f'{moves}["{lost}, {by_the_user}, and no notice names it though Holon had changed the line too"]', 1),
         (f'{moves}["{lost}, and no save of the user took it out"]', 1),

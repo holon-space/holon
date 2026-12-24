@@ -880,8 +880,7 @@ impl FedStore {
                 1
             }
             Edit::Delete { line } => {
-                let leaf = |b: &Block| !seeded(b) && blocks.iter().all(|c| c.parent_id != b.id);
-                let Some(gone) = nth(*line, &leaf) else {
+                let Some(gone) = nth(*line, &|b| deletable(b, &blocks)) else {
                     return 0;
                 };
                 // The stream ends on a row of a block the store no longer has,
@@ -998,6 +997,31 @@ fn picked(blocks: &[Block], edit: &Edit) -> Option<Block> {
         Edit::Type { line } => nth_fitting(blocks, *line, &|b| !b.is_page()),
         other => panic!("RIG: {other:?} picks no block to move, toggle or type in"),
     }
+}
+
+/// `edit` with the index that takes `line`; none when it cannot take it.
+fn aimed(edit: &Edit, blocks: &[Block], line: &EntityUri) -> Option<Edit> {
+    (0..blocks.len()).find_map(|n| {
+        let mut edit = edit.clone();
+        let (Edit::Add { parent: at, .. }
+        | Edit::Move { block: at, .. }
+        | Edit::Delete { line: at }
+        | Edit::TogglePage { block: at }
+        | Edit::Type { line: at }
+        | Edit::BelowItsChild { block: at }) = &mut edit;
+        *at = n;
+        let taken = match &edit {
+            Edit::Add { .. } => nth_fitting(blocks, n, &|_| true),
+            Edit::Delete { .. } => nth_fitting(blocks, n, &|b| deletable(b, blocks)),
+            _ => picked(blocks, &edit),
+        };
+        (taken?.id == *line).then_some(edit)
+    })
+}
+
+/// Whether [`Edit::Delete`] can take `block`.
+fn deletable(block: &Block, blocks: &[Block]) -> bool {
+    !seeded(block) && blocks.iter().all(|c| c.parent_id != block.id)
 }
 
 fn origin() -> ChangeOrigin {
@@ -1593,7 +1617,7 @@ enum By {
 }
 
 /// A text of a file, and the call that read it or put it on disk.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FileText {
     by: By,
     text: String,
@@ -2807,6 +2831,23 @@ enum Step {
         waits: bool,
         holon: HolonTypes,
     },
+    /// The user types a word in the line `line` of a file when `types`, Holon
+    /// changes that line as `edit` says after `wait` ms, and the user renames
+    /// the file `renames` ms later.
+    Crossing {
+        line: usize,
+        types: bool,
+        edit: Edit,
+        wait: u64,
+        renames: Option<u64>,
+    },
+    /// The user saves the file `file` with a new line that Holon cannot read,
+    /// and goes on as `then` says after `wait` ms.
+    Unreadable {
+        file: usize,
+        then: Then,
+        wait: u64,
+    },
     /// The user cuts the line `line` without lines below it from its file and
     /// pastes it as a top line of another file `to`, in two saves: the paste
     /// first when `paste_first`.
@@ -2860,6 +2901,16 @@ enum HolonTypes {
     Not,
     Before,
     After,
+}
+
+/// What the user does after a save that Holon cannot read. Each later save of
+/// the file is one that Holon can read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Then {
+    Nothing,
+    SavesReadable,
+    /// The user deletes the `n`th leaf line of the file.
+    Cuts(usize),
 }
 
 /// A word that Holon or the user typed into a line. No other text holds it.
@@ -3413,7 +3464,7 @@ impl Vault {
             let seen = takes_out.map(|line| self.store.touched.lock().unwrap().get(line).copied());
             let read = RealFileSystem.read_stamped(path).await.unwrap();
             let text = read.content.expect("the file exists");
-            let left = change(&text);
+            let left = change(&self.corrected(&text));
             let blocks = self.store.blocks();
             let unsaved = takes_out.map(|line| self.store.unsaved(&text, &blocks, line, path));
             let started = Instant::now();
@@ -3442,6 +3493,18 @@ impl Vault {
                 return text;
             }
         }
+    }
+
+    /// `text` without what Holon cannot read. The user pastes its lines that
+    /// the store does not hold.
+    fn corrected(&self, text: &str) -> String {
+        if text.contains(UNREADABLE_LINE) {
+            let new = ids_in(text)
+                .into_iter()
+                .filter(|line| self.store.world.block(line).is_none());
+            self.store.pasted.lock().unwrap().extend(new);
+        }
+        text.replace(UNREADABLE_LINE, "")
     }
 
     /// Wait until `came`, or fail the case as not built.
@@ -3515,14 +3578,7 @@ impl Vault {
     /// The user types a word at the end of the `nth` line of the files, if the
     /// file still holds it at the save, and Holon types in it too.
     async fn type_on_disk(&self, nth: usize, waits: bool, holon: HolonTypes) {
-        let mut lines: Vec<(PathBuf, EntityUri)> = Vec::new();
-        for path in self.files().into_values() {
-            let text = std::fs::read_to_string(&path).unwrap();
-            let held = ids_in(&text).into_iter().skip(1);
-            lines.extend(held.map(|line| (path.clone(), line)));
-        }
-        lines.sort();
-        let Some((path, line)) = Pick::Nth(nth).of(&lines).map(|at| lines.swap_remove(at)) else {
+        let Some((path, line)) = self.line_on_disk(nth) else {
             return;
         };
         let holon_types = |now: bool| {
@@ -3536,20 +3592,111 @@ impl Vault {
         if waits {
             self.next_write().await;
         }
+        self.type_word(&path, &line).await;
+        holon_types(holon == HolonTypes::After);
+    }
+
+    /// The `nth` line of all files, with its file.
+    fn line_on_disk(&self, nth: usize) -> Option<(PathBuf, EntityUri)> {
+        let mut lines: Vec<(PathBuf, EntityUri)> = Vec::new();
+        for path in self.files().into_values() {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let held = ids_in(&text).into_iter().skip(1);
+            lines.extend(held.map(|line| (path.clone(), line)));
+        }
+        lines.sort();
+        Pick::Nth(nth).of(&lines).map(|at| lines.swap_remove(at))
+    }
+
+    /// The user types a word at the end of `line` in the file `path`.
+    async fn type_word(&self, path: &Path, line: &EntityUri) {
         let word = self.store.word(USER_WORD);
         let type_in = |text: &str| {
-            if !ids_in(text).contains(&line) {
+            if !ids_in(text).contains(line) {
                 return text.to_string();
             }
-            let (start, heading) = line_text(text, &line);
+            let (start, heading) = line_text(text, line);
             let end = start + heading.find('\n').expect("a drawer below the heading");
             format!("{} {word}{}", &text[..end], &text[end..])
         };
-        let before = self.save_on_disk(&path, type_in, None).await;
-        if ids_in(&before).contains(&line) {
+        let before = self.save_on_disk(path, type_in, None).await;
+        if ids_in(&before).contains(line) {
             self.store.typed(word, line.clone());
         }
-        holon_types(holon == HolonTypes::After);
+    }
+
+    /// [`Step::Crossing`]. The old and the new path of a renamed file.
+    async fn cross(
+        &self,
+        nth: usize,
+        types: bool,
+        edit: &Edit,
+        wait: u64,
+        renames: Option<u64>,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let (path, line) = self.line_on_disk(nth)?;
+        if types {
+            self.type_word(&path, &line).await;
+        }
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let edit = aimed(edit, &self.store.blocks(), &line)?;
+        if self.store.edit(&edit) == 0 {
+            return None;
+        }
+        self.store.deliver();
+        if types {
+            match edit {
+                Edit::Move { .. } => drew("step: a typed word, then Holon moves its line"),
+                Edit::TogglePage { .. } => drew("step: a typed word, then its line is a page"),
+                Edit::Delete { .. } => drew("step: a typed word, then Holon deletes its line"),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(renames?)).await;
+        let to = path.with_file_name(format!("{}.org", self.store.word("Renamed")));
+        // Holon can remove the file of a page at any time.
+        if let Err(e) = std::fs::rename(&path, &to) {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "RIG: rename: {e}");
+            return None;
+        }
+        drew(match types {
+            true => "step: a typed word, a step of Holon, then a rename of the file",
+            false => "step: a step of Holon, then a rename of the file",
+        });
+        let (from, new) = (canonical(&path), canonical(&to));
+        {
+            let mut texts = self.fs.texts.lock().unwrap();
+            if let Some(before) = texts.get(&from).cloned() {
+                texts.insert(new.clone(), before);
+            }
+            let mut last = self.fs.last.lock().unwrap();
+            if let Some(text) = last.remove(&from) {
+                last.insert(new.clone(), text);
+            }
+        }
+        let from = path.clone();
+        let _ = self.saves.send(to, FileChangeKind::Rename { from });
+        Some((canonical(&path), new))
+    }
+
+    /// The user saves the `nth` file with a new line that Holon cannot read.
+    /// The file.
+    async fn save_unreadable(&self, nth: usize) -> PathBuf {
+        let mut files: Vec<PathBuf> = self.files().into_values().collect();
+        files.sort();
+        let path = files.swap_remove(nth % files.len());
+        let word = self.store.word(USER_WORD);
+        let line = EntityUri::block(&format!("by-{word}"));
+        let add = |text: &str| {
+            format!(
+                "{}\n* new {word}\n:PROPERTIES:\n:ID: {}\n{UNREADABLE_LINE}:END:\n",
+                text.trim_end_matches('\n'),
+                line.id()
+            )
+        };
+        self.save_on_disk(&path, add, None).await;
+        self.store.typed(word, line);
+        path
     }
 
     /// The typed words that are lost at rest, and the lines whose text differs
@@ -3711,6 +3858,7 @@ impl Vault {
             let text = read.content?;
             let (start, heading) = line_text(&text, &line);
             let left = format!("{}{}", &text[..start], &text[start + heading.len()..]);
+            let left = self.corrected(&left);
             let since = self.store.states.lock().unwrap().len() - 1;
             let blocks = self.store.blocks();
             let unsaved = self.store.unsaved(&text, &blocks, &line, &path);
@@ -4596,6 +4744,7 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
     let mut words_lost = Vec::new();
     let mut words_untold = Vec::new();
     let mut texts_differ = Vec::new();
+    let mut renamed: Vec<(EntityUri, Instant)> = Vec::new();
     let mut work: std::collections::VecDeque<Step> =
         steps.iter().cloned().chain([Step::Settle]).collect();
     while let Some(step) = work.pop_front() {
@@ -4728,6 +4877,55 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
             }
             Step::Type { line, waits, holon } => {
                 vault.type_on_disk(*line, *waits, *holon).await;
+            }
+            // The judge of a deletion reads the file that the user saved, and a
+            // refused file keeps the deletion to itself.
+            Step::Crossing {
+                renames: Some(_), ..
+            }
+            | Step::Unreadable { .. }
+                if !(deleted.is_empty() && user_moved.is_empty()) =>
+            {
+                work.push_front(step);
+                work.push_front(Step::Settle);
+            }
+            Step::Crossing {
+                line,
+                types,
+                edit,
+                wait,
+                renames,
+            } => {
+                if renames.is_some() {
+                    vault.store.recreate.store(true, Ordering::SeqCst);
+                }
+                let paths = vault.cross(*line, *types, edit, *wait, *renames).await;
+                if let Some((from, to)) = paths {
+                    let text = std::fs::read_to_string(&to).unwrap();
+                    renamed.push((ids_in(&text).swap_remove(0), Instant::now()));
+                    for p in noticed.iter_mut().filter(|p| p.to == from) {
+                        p.to = to.clone();
+                    }
+                }
+            }
+            Step::Unreadable { file, then, wait } => {
+                let path = vault.save_unreadable(*file).await;
+                tokio::time::sleep(Duration::from_millis(*wait)).await;
+                match then {
+                    Then::Nothing => drew("step: an unreadable save, then nothing"),
+                    Then::SavesReadable => {
+                        drew("step: an unreadable save, then a readable one");
+                        vault.save_on_disk(&path, str::to_string, None).await;
+                    }
+                    Then::Cuts(line) => {
+                        drew("step: an unreadable save, then a cut");
+                        work.push_front(Step::DiskIn {
+                            line: *line,
+                            waits: false,
+                            path,
+                        });
+                    }
+                }
             }
             Step::DiskOf {
                 block,
@@ -4969,6 +5167,19 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
                 failed_read_orphaned.extend(after_failed_read);
                 let (files, left_behind, differ) = vault.wrong_files(&kept);
                 refused = differ;
+                for path in vault.files().into_values() {
+                    if !std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains(UNREADABLE_LINE)
+                    {
+                        continue;
+                    }
+                    let path = canonical(&path);
+                    if !vault.conditions.refused.lock().unwrap().contains(&path) {
+                        wrong.push(format!("{UNREADABLE_UNTOLD}: {}", path.display()));
+                    }
+                    refused.insert(path);
+                }
                 let (lost, with_line, other_texts) =
                     vault.wrong_texts(&refused, &by_the_user, &taken_out);
                 words_untold.extend(with_line);
@@ -5027,9 +5238,25 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
     let mut moved = std::mem::take(&mut *vault.store.moved.lock().unwrap());
     lost_below.retain(|block| moved.contains_key(block) && at_rest.iter().all(|b| b.id != *block));
     moved.retain(|block, _| !lost_below.contains(block));
-    let (back, elsewhere, by_overrule) = lost_moves(&moved, &at_rest, &|block, m, now| {
+    let (mut back, mut elsewhere, by_overrule) = lost_moves(&moved, &at_rest, &|block, m, now| {
         overrule_of_a_move(vault, block, m, now)
     });
+    let mut by_rename = Vec::new();
+    for lost in [&mut back, &mut elsewhere] {
+        by_rename.extend(lost.extract_if(.., |entry| {
+            let (line, _) = entry.split_once(" moved from ").expect("a lost move");
+            let m = &moved[&EntityUri::block(line)];
+            let pages = [m.from_page.clone(), page_of(&at_rest, &m.to)];
+            let heard = vault.conditions.heard.lock().unwrap();
+            !entry.ends_with(", the store has None")
+                && renamed
+                    .iter()
+                    .any(|(page, at)| *at >= m.at && pages.iter().flatten().any(|p| p == page))
+                && !heard
+                    .iter()
+                    .any(|h| h.at >= m.at && h.blocks.iter().any(|id| id == line))
+        }));
+    }
     let in_the_window: Vec<&EntityUri> = {
         let named = vault.conditions.named.lock().unwrap();
         let reads = vault.store.reads.lock().unwrap();
@@ -5184,6 +5411,7 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
         class_red(STALE_SAVE_INSIDE, &by_save_inside),
         class_red(OLD_FILE_KEEPS, &stale),
         class_red(MOVED_BACK, &back),
+        class_red(MOVE_LOST_AT_A_RENAME, &by_rename),
         class_red(STALE_SAVE, &by_stale_save),
         class_red(LOST_BELOW_STALE_SAVE, &lost_below),
         class_red(COPY_MOVED_OUT, &copies_moved_out),
@@ -7008,7 +7236,25 @@ fn edit() -> impl Strategy<Value = Edit> {
     ]
 }
 
+/// Milliseconds between two acts on one line: mostly few, some long enough for
+/// the file sync to end the first.
+fn soon_or_later() -> impl Strategy<Value = u64> {
+    prop_oneof![3 => 0u64..=50, 1 => 51u64..=600]
+}
+
 fn step() -> impl Strategy<Value = Step> {
+    let takes_out = || {
+        prop_oneof![
+            (0usize..12, 0usize..12).prop_map(|(to, at)| Edit::Move { block: 0, to, at }),
+            Just(Edit::TogglePage { block: 0 }),
+            Just(Edit::Delete { line: 0 }),
+        ]
+    };
+    let any_step = prop_oneof![
+        4 => takes_out(),
+        1 => Just(Edit::Type { line: 0 }),
+        1 => Just(Edit::Add { parent: 0, at: 0 }),
+    ];
     let fault = prop_oneof![
         1 => Just(ReadFault::Fails),
         2 => edit().prop_map(ReadFault::Edit),
@@ -7049,6 +7295,28 @@ fn step() -> impl Strategy<Value = Step> {
             0usize..12,
         )
             .prop_map(|(order, edit, line)| Step::Race { order, edit, line }),
+        3 => (0usize..12, takes_out(), soon_or_later()).prop_map(|(line, edit, wait)| {
+            Step::Crossing { line, types: true, edit, wait, renames: None }
+        }),
+        2 => (0usize..12, any::<bool>(), any_step, soon_or_later(), soon_or_later()).prop_map(
+            |(line, types, edit, wait, rename)| Step::Crossing {
+                line,
+                types,
+                edit,
+                wait,
+                renames: Some(rename),
+            },
+        ),
+        2 => (
+            0usize..12,
+            prop_oneof![
+                Just(Then::Nothing),
+                Just(Then::SavesReadable),
+                (0usize..12).prop_map(Then::Cuts),
+            ],
+            soon_or_later(),
+        )
+            .prop_map(|(file, then, wait)| Step::Unreadable { file, then, wait }),
         1 => Just(Step::Settle),
     ]
 }
@@ -7754,6 +8022,11 @@ fn a_move_out_after_a_read_deletion() -> Vec<Step> {
     ]
 }
 
+const MOVE_LOST_AT_A_RENAME: &str =
+    "Holon moves lost when the user renamed the file, and no notice names the line";
+/// A property that no outside edit may give a line: Holon refuses the file.
+const UNREADABLE_LINE: &str = ":WIDGET_ONLY: no\n";
+const UNREADABLE_UNTOLD: &str = "a file that Holon cannot read stands without a notice";
 const MOVED_BACK: &str = "Holon moves that the store undid";
 const LIFTED_2009: &str = "the only errors are the failed ingest of Notes.org that misses only c, its quarantine is lifted at rest, and c is in the store and in the file of its page";
 
@@ -13084,6 +13357,32 @@ fn a_move_beside_a_deletion_of_the_user_is_undone_in_its_known_form_only() {
         }
     });
     reds.judge();
+}
+
+/// d is a page and becomes a line again. The user saves its old file with a
+/// line that Holon cannot read, and then without that fault. A fixed case,
+/// because few random cases hold these steps in this order.
+#[test]
+fn a_readable_save_after_an_unreadable_one_in_an_old_page_file_comes_to_rest() {
+    const D: usize = 3;
+    let toggles_d = || Step::Holon {
+        before: 0,
+        edits: vec![Edit::TogglePage { block: D }],
+        split: false,
+        fault: None,
+    };
+    let steps = [
+        toggles_d(),
+        Step::Settle,
+        toggles_d(),
+        // The first file is Notes/d.org.
+        Step::Unreadable {
+            file: 0,
+            then: Then::SavesReadable,
+            wait: 100,
+        },
+    ];
+    on_a_fresh_rig(&steps).unwrap();
 }
 
 /// Prints one line per case, which `scripts/org-sync-series.py` reads.
