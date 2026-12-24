@@ -514,6 +514,7 @@ enum Step {
     TypesLine(&'static str),
     /// The person at the other device does it, in its stored text.
     PeerTypes(&'static str),
+    PeerTypesLine(&'static str),
     /// The other device gives the task this state.
     PeerSetsState(&'static str),
     /// An agent writes the whole text on the person's device.
@@ -547,6 +548,10 @@ async fn play(kind: Kind, content: &str, steps: &[Step]) -> Result<(), String> {
             PeerTypes(body) => {
                 devices[1].show_stored();
                 devices[1].types(kind, body).await;
+            }
+            PeerTypesLine(line) => {
+                devices[1].show_stored();
+                devices[1].types_line(line).await;
             }
             PeerSetsState(state) => {
                 run_op(
@@ -644,7 +649,7 @@ fn scenes() -> Vec<Scene> {
         ),
         (
             "joined keys, the editor keeps its own text",
-            &[Kind::Plain, Kind::Source],
+            ALL,
             HELP,
             vec![
                 Types("say helpa now"),
@@ -659,7 +664,7 @@ fn scenes() -> Vec<Scene> {
         ),
         (
             "joined keys, the editor took over the other device's letters",
-            &[Kind::Plain, Kind::Source],
+            ALL,
             HELP,
             vec![
                 Types("say helpa now"),
@@ -750,6 +755,37 @@ fn scenes() -> Vec<Scene> {
             ],
         ),
         (
+            "a key in a task that the other device finished",
+            TASK,
+            HELP,
+            vec![
+                PeerSetsState("DONE"),
+                Sync,
+                Types("say helpa now"),
+                State(Some("DONE")),
+                Stored("say helpa now"),
+                Undo(Applied),
+                State(Some("DONE")),
+                Stored("say help now"),
+                Redo(Applied),
+                State(Some("DONE")),
+                Stored("say helpa now"),
+            ],
+        ),
+        (
+            "the other device finishes the task between a key and its undo",
+            TASK,
+            HELP,
+            vec![
+                Types("say helpa now"),
+                PeerSetsState("DONE"),
+                Sync,
+                Undo(Applied),
+                State(Some("DONE")),
+                Stored("say help now"),
+            ],
+        ),
+        (
             "the person changes the keyword that the other device changed too",
             TASK,
             HELP,
@@ -768,6 +804,62 @@ fn scenes() -> Vec<Scene> {
             vec![TypesLine("say help now"), State(None), Stored(HELP)],
         ),
         (
+            "a key in a task that the other device made a normal block",
+            TASK,
+            HELP,
+            vec![
+                PeerSetsState(""),
+                Sync,
+                Types("say helpa now"),
+                State(None),
+                Stored("say helpa now"),
+            ],
+        ),
+        (
+            "a key in a normal block that the other device made a task",
+            &[Kind::Plain],
+            HELP,
+            vec![
+                PeerSetsState("DONE"),
+                Sync,
+                Types("say helpa now"),
+                State(Some("DONE")),
+                Stored("say helpa now"),
+                Undo(Applied),
+                State(Some("DONE")),
+                Stored(HELP),
+            ],
+        ),
+        (
+            "the person empties a task that the other device made a question",
+            TASK,
+            HELP,
+            vec![
+                PeerTypesLine("? say help now"),
+                Sync,
+                State(Some("?")),
+                Types(""),
+                State(Some("TODO")),
+                Stored(""),
+            ],
+        ),
+        (
+            "two devices spell a keyword together, which gives no state yet",
+            &[Kind::Plain],
+            "TD help now",
+            vec![
+                Types("TOD help now"),
+                PeerTypes("TDO help now"),
+                Sync,
+                Stored("TODO help now"),
+                State(None),
+                Shows,
+                Types("TODO helpa now"),
+                State(Some("TODO")),
+                Stored("helpa now"),
+            ],
+        ),
+        (
             "undo of a changed keyword and letter",
             TASK,
             HELP,
@@ -780,6 +872,19 @@ fn scenes() -> Vec<Scene> {
                 Redo(Applied),
                 State(Some("DOING")),
                 Stored("say helpa now"),
+            ],
+        ),
+        (
+            "joined keys of a task",
+            LINES,
+            HELP,
+            vec![
+                Types("say helpa now"),
+                Types("say helpab now"),
+                Undo(Applied),
+                Stored(HELP),
+                Redo(Applied),
+                Stored("say helpab now"),
             ],
         ),
     ]
@@ -812,6 +917,8 @@ enum Draw {
     Erase(prop::sample::Index, usize, bool),
     PeerLetter(prop::sample::Index),
     PeerErase(prop::sample::Index),
+    /// The other device gives a task this state.
+    PeerState(&'static str),
     Sync,
     Shows,
     Undo,
@@ -826,6 +933,7 @@ fn a_draw() -> impl Strategy<Value = Draw> {
             .prop_map(|(at, len, typed)| Draw::Erase(at, len, typed)),
         2 => at().prop_map(Draw::PeerLetter),
         2 => at().prop_map(Draw::PeerErase),
+        1 => prop::sample::select(vec!["TODO", "DOING", "DONE"]).prop_map(Draw::PeerState),
         3 => Just(Draw::Sync),
         2 => Just(Draw::Shows),
         3 => Just(Draw::Undo),
@@ -901,6 +1009,9 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
     const WORD: &str = "help";
     let mut devices = two_devices(kind, WORD).await;
     let mut touched = Touched::default();
+    // The person never types in the keyword, so only the other device sets it.
+    let mut peer_state = (kind == Kind::Task).then(|| "TODO".to_string());
+    let mut synced_state = peer_state.clone();
     for draw in draws {
         let [mine, peer] = &mut devices;
         let mut body: Vec<char> = mine.body(kind).chars().collect();
@@ -937,11 +1048,29 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
                     peer.types(kind, &String::from_iter(body)).await;
                 }
             }
-            Draw::Erase(..) => {}
-            Draw::Sync => sync(&devices),
+            Draw::PeerState(state) if kind == Kind::Task => {
+                peer_state = Some(state.to_string());
+                run_op(
+                    peer.engine.as_ref(),
+                    "set_field",
+                    &[("id", TYPED), ("field", "task_state"), ("value", state)],
+                )
+                .await;
+            }
+            Draw::Erase(..) | Draw::PeerState(_) => {}
+            Draw::Sync => {
+                sync(&devices);
+                synced_state = peer_state.clone();
+            }
             Draw::Shows => mine.show_stored(),
             Draw::Undo => drop(step_back(mine, &touched, false).await?),
             Draw::Redo => drop(step_back(mine, &touched, true).await?),
+        }
+        let state = task_state(&stored(&devices[0].doc));
+        if state != synced_state {
+            return Err(format!(
+                "{draw:?}: the state is {state:?}, the other device set {synced_state:?}"
+            ));
         }
     }
     sync(&devices);
@@ -964,6 +1093,12 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
         return Err(format!("{left:?} is left after the last undo: {oldest:?}"));
     }
     all_back(mine, &touched, true).await?;
+    let state = task_state(&stored(&mine.doc));
+    if state != peer_state {
+        return Err(format!(
+            "undone and redone: the state is {state:?}, the other device set {peer_state:?}"
+        ));
+    }
     let again = held(mine);
     let settled = |text: &str| -> Vec<char> {
         let mut letters: Vec<char> = text
