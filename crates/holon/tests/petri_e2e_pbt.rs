@@ -15,9 +15,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::path::Path;
+use std::time::Instant;
 
 use chrono::DateTime;
 use chrono::NaiveDate;
@@ -45,10 +47,16 @@ use holon_api::Priority;
 use holon_api::Value as HValue;
 use holon_api::block::Block;
 use holon_api::computation::Computation;
+use holon_engine::AttrInit;
+use holon_engine::CompiledExpr;
+use holon_engine::InputArc;
 use holon_engine::Marking;
 use holon_engine::NetDef;
 use holon_engine::TokenState;
 use holon_engine::TransitionDef;
+use holon_engine::engine::Binding;
+use holon_engine::guard::RhaiEvaluator;
+use holon_engine::value::Value as NetValue;
 use holon_org_format::parse_org_file;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -576,6 +584,17 @@ impl PetriRefState {
     /// What it is worth to complete `block` on the day of `now()`, in plain
     /// arithmetic.
     fn worth(&self, block: &RefBlock) -> f64 {
+        let open: Vec<&RefBlock> = self.blocks.values().filter(|b| !b.is_completed()).collect();
+        let index_in_list = open
+            .iter()
+            .filter(|b| b.parent_id == block.parent_id && b.position < block.position)
+            .count();
+        self.worth_at(block, index_in_list, open.len())
+    }
+
+    /// `worth` of the open task that has `index_in_list` open tasks before it
+    /// in its list, in a vault with `open` open tasks.
+    fn worth_at(&self, block: &RefBlock, index_in_list: usize, open: usize) -> f64 {
         let priority = match block.priority.map(|p| p.rank()) {
             Some(1) => 100.0,
             Some(2) => 40.0,
@@ -592,12 +611,7 @@ impl PetriRefState {
             let days = (date - now().date_naive()).num_days() as f64;
             penalty * (1.0 - days / buffer).clamp(0.0, 1.0)
         });
-        let open: Vec<&RefBlock> = self.blocks.values().filter(|b| !b.is_completed()).collect();
-        let index_in_list = open
-            .iter()
-            .filter(|b| b.parent_id == block.parent_id && b.position < block.position)
-            .count();
-        priority * (1.0 + urgency) + 0.001 * (open.len() - index_in_list) as f64
+        priority * (1.0 + urgency) + 0.001 * (open - index_in_list) as f64
     }
 
     fn block_of(&self, sut_block_id: &str) -> &RefBlock {
@@ -1397,6 +1411,24 @@ fn check_worth(ref_state: &PetriRefState, block: &RefBlock, delta_obj: f64) {
     assert!(delta_obj > 0.0, "completing {} costs {delta_obj}", block.id);
 }
 
+/// `(transition, worth, score)` of each step, best score first.
+fn scores(net: &TaskNet, marking: &TaskMarking) -> Vec<(String, u64, u64)> {
+    let engine = Engine::new();
+    let enabled = engine.enabled(net, marking).unwrap();
+    engine
+        .rank(net, marking, &enabled)
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.binding.transition_id,
+                r.delta_obj.to_bits(),
+                r.delta_per_minute.to_bits(),
+            )
+        })
+        .collect()
+}
+
 /// The vault without links, with its self and prototype blocks first and done
 /// tasks in front of each list, has the same order and the same scores.
 fn check_ignored_input_keeps_the_ranking(
@@ -1404,22 +1436,6 @@ fn check_ignored_input_keeps_the_ranking(
     net: &TaskNet,
     marking: &TaskMarking,
 ) {
-    let scores = |net: &TaskNet, marking: &TaskMarking| -> Vec<(String, u64, u64)> {
-        let engine = Engine::new();
-        let enabled = engine.enabled(net, marking).unwrap();
-        engine
-            .rank(net, marking, &enabled)
-            .unwrap()
-            .into_iter()
-            .map(|r| {
-                (
-                    r.binding.transition_id,
-                    r.delta_obj.to_bits(),
-                    r.delta_per_minute.to_bits(),
-                )
-            })
-            .collect()
-    };
     let mut plain = ref_state.clone();
     for block in plain.blocks.values_mut() {
         *block = block.without_links();
@@ -2619,7 +2635,18 @@ fn requirement_vaults() -> Vec<(String, Vec<RefBlock>, Vec<&'static str>)> {
 }
 
 fn vault_of(tasks: &[RefBlock]) -> PetriRefState {
-    let mut state = PetriRefState::with_canaries();
+    with_tasks(PetriRefState::with_canaries(), tasks)
+}
+
+fn without_canaries(tasks: &[RefBlock]) -> PetriRefState {
+    let empty = PetriRefState {
+        blocks: BTreeMap::new(),
+        ..PetriRefState::with_canaries()
+    };
+    with_tasks(empty, tasks)
+}
+
+fn with_tasks(mut state: PetriRefState, tasks: &[RefBlock]) -> PetriRefState {
     for task in tasks {
         let position = state.counter;
         state.blocks.insert(
@@ -2648,6 +2675,389 @@ fn check_fixed_vault(tasks: &[RefBlock], ranked: &[&str]) {
         .map(|id| sut_id(id))
         .collect();
     assert_eq!(blocks, demanded.iter().map(String::as_str).collect());
+}
+
+/// A vault with a drawn number of open tasks and up to 40 done ones between
+/// them.
+fn arb_vault(open: RangeInclusive<usize>) -> impl Strategy<Value = PetriRefState> {
+    (open, 0usize..=40)
+        .prop_flat_map(|(open, done)| {
+            let is_open = [vec![true; open], vec![false; done]].concat();
+            Just(is_open).prop_shuffle()
+        })
+        .prop_flat_map(|is_open| {
+            let count = is_open.len();
+            let tasks = is_open.into_iter().enumerate();
+            tasks
+                .map(|(i, is_open)| arb_task(i, is_open, count))
+                .collect::<Vec<_>>()
+        })
+        .prop_map(|tasks| without_canaries(&tasks))
+}
+
+/// Task `i` of `count`; it can require each of them.
+fn arb_task(i: usize, is_open: bool, count: usize) -> BoxedStrategy<RefBlock> {
+    let states: Vec<StoredState> = TASK_STATES
+        .into_iter()
+        .filter(|state| in_state(*state, own_task("any", &[])).is_completed() != is_open)
+        .collect();
+    let target = prop_oneof![
+        6 => (0..count).prop_map(|target| format!("blk-{target}")),
+        1 => prop::sample::select(vec![NOTE.to_string(), NOWHERE.to_string()]),
+    ];
+    (
+        0..3usize,
+        structured_content_strategy(i, vec!["blk-0".to_string()]),
+        prop::sample::select(states),
+        gen_priority(),
+        gen_deadline(),
+        prop::option::of(1i64..240),
+        prop_oneof![3 => Just(vec![]), 1 => prop::collection::vec(target, 1..=2)],
+    )
+        .prop_map(
+            move |(list, content, task_state, priority, deadline, duration_minutes, targets)| {
+                let (content, base_text, has_sequential_dep, executor, is_question, wiki_links) =
+                    content;
+                RefBlock {
+                    id: format!("blk-{i}"),
+                    parent_id: format!("parent_{list}"),
+                    content,
+                    base_text,
+                    has_sequential_dep,
+                    executor,
+                    is_question,
+                    wiki_links,
+                    task_state,
+                    priority,
+                    deadline,
+                    duration_minutes,
+                    requires: Requires {
+                        targets,
+                        ..Requires::default()
+                    },
+                    position: 0,
+                }
+            },
+        )
+        .boxed()
+}
+
+/// `open` open tasks of all forms and one done task for every four of them.
+/// Among them are waiting tasks with two links, and each link has its own page.
+fn mixed_vault(open: usize) -> PetriRefState {
+    let mut tasks = vec![];
+    for i in 0..open {
+        if i % 4 == 0 {
+            tasks.push(done(own_task(&format!("done{i:05}"), &[])));
+        }
+        let id = format!("open{i:05}");
+        let page = |n: usize| link(&format!("Page {i} {n}"));
+        let links: Vec<Link> = (0..[0, 1, 0, 2][i % 4]).map(page).collect();
+        let mut task = if i % 11 == 3 {
+            delegated_task(&id, &format!("Person_{}", i % 50), &links)
+        } else {
+            own_task(&id, &links)
+        };
+        task.priority = [
+            None,
+            Some(Priority::A),
+            Some(Priority::B),
+            Some(Priority::C),
+        ][i % 4];
+        task.duration_minutes = [None, Some(15), Some(90)][i % 3];
+        task.deadline = (i % 5 == 0).then(|| DEADLINES[i % DEADLINES.len()].to_string());
+        task = under(&format!("list_{}", i % 7), task);
+        match i % 9 {
+            2 => task = after(&[&format!("done{:05}", i - i % 4)], task),
+            4 => task = after(&[&format!("open{:05}", i - 1)], task),
+            _ => {}
+        }
+        tasks.push(task);
+    }
+    without_canaries(&tasks)
+}
+
+/// `(block id, worth, minutes)` of each step.
+type Ranking = Vec<(String, f64, f64)>;
+
+/// The ranking of `state` from the worth, the duration and the state of each
+/// task alone. The first step of a delegated task is the delegation, which has
+/// no worth itself.
+fn ranking_by_hand(state: &PetriRefState) -> Ranking {
+    let ready: HashSet<&str> = state.ready_blocks().iter().map(|b| &*b.id).collect();
+    let mut open: Vec<&RefBlock> = state
+        .blocks
+        .values()
+        .filter(|b| !b.is_completed())
+        .collect();
+    open.sort_by_key(|b| b.position);
+    let mut before_in_list: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut steps: Vec<(String, (String, f64, f64))> = vec![];
+    for block in &open {
+        let index = before_in_list.entry(&block.parent_id).or_default();
+        let worth = state.worth_at(block, *index, open.len());
+        *index += 1;
+        if !ready.contains(&*block.id) {
+            continue;
+        }
+        let id = sut_id(&block.id);
+        steps.push(if is_delegated(block) {
+            let minutes = state.prototype().delegate_minutes(block);
+            (format!("{id}_delegate"), (id, 0.0, minutes))
+        } else {
+            let worth = format!("{worth:.6}").parse().unwrap();
+            (
+                id.clone(),
+                (id, worth, state.prototype().own_minutes(block)),
+            )
+        });
+    }
+    steps.sort_by(|(id_a, a), (id_b, b)| {
+        let score = |step: &(String, f64, f64)| step.1 / step.2;
+        score(b).total_cmp(&score(a)).then_with(|| id_a.cmp(id_b))
+    });
+    steps.into_iter().map(|(_, step)| step).collect()
+}
+
+fn ranking_of(result: &RankResult) -> Ranking {
+    let ranked = result.ranked.iter();
+    ranked
+        .map(|t| (t.block_id.clone(), t.delta_obj, t.duration_minutes))
+        .collect()
+}
+
+fn assert_same_ranking(ranked: &Ranking, demanded: &Ranking) {
+    let different = ranked.iter().zip(demanded).position(|(a, b)| a != b);
+    if let Some(i) = different {
+        panic!("step {i} is {:?}, demanded is {:?}", ranked[i], demanded[i]);
+    }
+    assert_eq!(ranked.len(), demanded.len(), "number of ranked tasks");
+}
+
+/// The ranking on the day of `now()`, and what `rank_tasks` gives for the same
+/// vault without deadlines, because it takes the day of the machine.
+fn check_ranking_by_hand(state: &PetriRefState) {
+    let (net, marking) = materialize_state(state);
+    let engine = Engine::new();
+    let enabled = engine.enabled(&net, &marking).unwrap();
+    let steps = engine.rank(&net, &marking, &enabled).unwrap();
+    let minutes_and_block: BTreeMap<&str, (&str, f64)> = net
+        .transitions
+        .iter()
+        .map(|t| (&*t.id, (&*t.source_block_id, t.duration.into())))
+        .collect();
+    let ranked = steps
+        .iter()
+        .map(|step| {
+            let (block, minutes) = minutes_and_block[&*step.binding.transition_id];
+            (block.to_string(), step.delta_obj, minutes)
+        })
+        .collect();
+    assert_same_ranking(&ranked, &ranking_by_hand(state));
+
+    let mut undated = state.clone();
+    for block in undated.blocks.values_mut() {
+        block.deadline = None;
+    }
+    let blocks = PetriSUT::rebuild_blocks(&undated);
+    let start = Instant::now();
+    let result = rank_tasks(&blocks).expect("a vault of any size is ranked");
+    let time = start.elapsed();
+    assert_same_ranking(&ranking_of(&result), &ranking_by_hand(&undated));
+    println!(
+        "{} tasks, {} of them ranked: {time:?}",
+        undated.blocks.len(),
+        result.ranked.len()
+    );
+}
+
+/// The ranking by definition: one formula with a summand for each open task,
+/// calculated before and after each step on a copy of the marking. Its engine
+/// has no limit for the depth of a formula, so it answers for each size.
+fn ranking_by_definition(net: &TaskNet, marking: &TaskMarking) -> Vec<(String, u64, u64)> {
+    fn bind(
+        evaluator: &RhaiEvaluator,
+        marking: &TaskMarking,
+        arcs: &[InputArc],
+        binding: &mut Binding,
+    ) -> bool {
+        let Some((arc, rest)) = arcs.split_first() else {
+            return true;
+        };
+        for token in marking.tokens_of_type(&arc.token_type) {
+            let is_bound = binding.token_bindings.values().any(|id| id == token.id());
+            let matches = evaluator.check_precond(token, arc, &binding.placeholders);
+            if is_bound || matches.unwrap().is_none() {
+                continue;
+            }
+            let id = token.id().to_string();
+            binding.token_bindings.insert(arc.bind.clone(), id);
+            if bind(evaluator, marking, rest, binding) {
+                return true;
+            }
+            binding.token_bindings.remove(&arc.bind);
+        }
+        false
+    }
+
+    let summands: Vec<String> = net
+        .transitions
+        .iter()
+        .filter(|t| t.id == t.source_block_id)
+        .map(|t| {
+            let AttrInit::Literal(NetValue::Float(weight)) = t.creates[0].attrs["task_weight"]
+            else {
+                panic!("{} has no weight", t.id)
+            };
+            format!(
+                "(if is_def_var(\"completed_{frag}\") && completed_{frag}.source_task == {id:?} {{ \
+                 {weight:.6} }} else {{ 0.0 }})",
+                frag = rhai_ident_fragment(&t.id),
+                id = t.id
+            )
+        })
+        .collect();
+    let mut unlimited = rhai::Engine::new();
+    unlimited.set_max_expr_depths(0, 0);
+    let formula = match &*summands.join(" + ") {
+        "" => CompiledExpr::compile(&unlimited, "0.0"),
+        joined => CompiledExpr::compile(&unlimited, joined),
+    }
+    .unwrap();
+    let evaluator = RhaiEvaluator::new();
+    let objective = |marking: &TaskMarking| {
+        let mut scope = RhaiEvaluator::build_marking_scope(marking);
+        evaluator.eval_compiled_expr(&formula, &mut scope).unwrap()
+    };
+
+    let before = objective(marking);
+    let mut steps = vec![];
+    for transition in &net.transitions {
+        let mut binding = Binding {
+            transition_id: transition.id.clone(),
+            token_bindings: BTreeMap::new(),
+            placeholders: BTreeMap::new(),
+        };
+        if !bind(&evaluator, marking, &transition.inputs, &mut binding) {
+            continue;
+        }
+        let mut after = marking.clone();
+        Engine::new().fire(net, &mut after, &binding, 0).unwrap();
+        let delta = objective(&after) - before;
+        steps.push((
+            transition.id.clone(),
+            delta,
+            delta / f64::from(transition.duration),
+        ));
+    }
+    steps.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap().then_with(|| a.0.cmp(&b.0)));
+    steps
+        .into_iter()
+        .map(|(id, delta, score)| (id, delta.to_bits(), score.to_bits()))
+        .collect()
+}
+
+fn check_ranking_by_definition(state: &PetriRefState) {
+    let (net, marking) = materialize_state(state);
+    assert_eq!(
+        scores(&net, &marking),
+        ranking_by_definition(&net, &marking),
+        "ranking (left), ranking by definition (right)"
+    );
+}
+
+#[test]
+fn a_small_vault_is_ranked_as_by_definition() {
+    for open in [0, 1, 57, 58, 59, 60] {
+        println!("case: {open} open tasks");
+        check_ranking_by_definition(&mixed_vault(open));
+    }
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(state in arb_vault(0..=60))| check_ranking_by_definition(&state));
+}
+
+/// The sizes around the depth limit of a formula are fixed cases. The time of
+/// `rank_tasks` is printed, not checked: it depends on the build and the
+/// machine.
+#[test]
+fn a_vault_of_any_size_is_ranked_by_worth_and_duration() {
+    let mut failed = vec![];
+    for open in [1, 63, 64, 65, 100, 1_000, 10_000] {
+        println!("case: {open} open tasks");
+        let state = mixed_vault(open);
+        if catch_unwind(AssertUnwindSafe(|| check_ranking_by_hand(&state))).is_err() {
+            failed.push(open);
+        }
+    }
+    assert!(failed.is_empty(), "sizes that fail: {failed:?}");
+    let config = ProptestConfig {
+        cases: 24,
+        max_shrink_time: 30_000,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(state in arb_vault(61..=2_000))| check_ranking_by_hand(&state));
+}
+
+/// `(when it fails, formula of the weight)`: each fails for the tasks of
+/// priority B only.
+const BAD_FOR_PRIORITY_B: [(&str, &str); 3] = [
+    (
+        "the typed subset, no finite number",
+        "=if priority == 2.0 { 1.0 / 0.0 } else { priority_weight * (1.0 + urgency_weight) + \
+         position_weight }",
+    ),
+    (
+        "Rhai, a name that is not there",
+        "=let weight = priority_weight * (1.0 + urgency_weight) + position_weight; if priority == \
+         2.0 { nothing } else { weight }",
+    ),
+    (
+        "Rhai, no end",
+        "=let weight = priority_weight * (1.0 + urgency_weight) + position_weight; while priority \
+         == 2.0 {} weight",
+    ),
+];
+
+/// A formula that fails for some tasks takes only these out of the ranking.
+fn check_bad_formula(mut state: PetriRefState, formula: &str) {
+    for block in state.blocks.values_mut() {
+        block.deadline = None;
+    }
+    let mut prototype = BUILT_IN_PROTOTYPE.block();
+    prototype.set_property("task_weight", HValue::String(formula.to_string()));
+    let mut blocks = PetriSUT::rebuild_blocks(&state);
+    blocks.push(prototype);
+    let result = rank_tasks(&blocks).expect("the other tasks keep their rank");
+    let mut demanded = ranking_by_hand(&state);
+    let refused: BTreeSet<String> = state
+        .blocks
+        .values()
+        .filter(|b| !b.is_completed() && b.priority == Some(Priority::B))
+        .map(|b| sut_id(&b.id))
+        .collect();
+    demanded.retain(|(id, ..)| !refused.contains(id));
+    assert_same_ranking(&ranking_of(&result), &demanded);
+}
+
+#[test]
+fn a_formula_that_fails_for_some_tasks_keeps_the_rank_of_the_others() {
+    for (name, formula) in BAD_FOR_PRIORITY_B {
+        println!("case: {name}");
+        check_bad_formula(mixed_vault(12), formula);
+    }
+    let config = ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let without_end = BAD_FOR_PRIORITY_B.len() - 1;
+    proptest!(config, |(state in arb_vault(0..=100), formula in 0..without_end)| {
+        check_bad_formula(state, BAD_FOR_PRIORITY_B[formula].1);
+    });
 }
 
 /// The kinds of input that an operation brings into the vault `before` it.
