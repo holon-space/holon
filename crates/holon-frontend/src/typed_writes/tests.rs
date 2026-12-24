@@ -372,6 +372,20 @@ impl World {
         Ok(())
     }
 
+    /// Whoever has no answer waits in the store or is counted as held back.
+    fn check_held_back(&self) -> Result<(), String> {
+        let keys = self.keys.iter().filter(|(_, _, a)| a.is_empty()).count();
+        let ops = self.ops.iter().filter(|o| o.fate == OpFate::Waits).count();
+        let (open, held_back) = (keys + ops, self.writes.held_back());
+        if held_back > open || open > held_back + self.on_the_way.len() {
+            return Err(format!(
+                "{held_back} held back, {open} without an answer, {} on the way",
+                self.on_the_way.len()
+            ));
+        }
+        Ok(())
+    }
+
     fn check_at_rest(&self) -> Result<(), String> {
         if !self.writes.unconfirmed().is_empty() {
             return Err(format!("text waits for nothing: {:?}", self.writes));
@@ -425,6 +439,7 @@ fn run(events: &[Event], refusals_at_close: usize) -> Result<World, String> {
     let mut world = World::default();
     for event in events {
         world.act(*event)?;
+        world.check_held_back()?;
     }
     world.close(refusals_at_close)?;
     world.check_at_rest()?;

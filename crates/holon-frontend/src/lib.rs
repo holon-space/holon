@@ -1070,6 +1070,12 @@ impl<T> FrontendSession<T> {
         }
     }
 
+    /// Keys and operations that wait for typed text and have no call into the
+    /// operation engine yet.
+    pub fn held_back_writes(&self) -> usize {
+        self.writes.as_ref().map_or(0, |writes| writes.held_back())
+    }
+
     /// Send all waiting typed text before the store closes. Returns the text
     /// that did not get in within `budget`.
     pub async fn close_typed_writes(

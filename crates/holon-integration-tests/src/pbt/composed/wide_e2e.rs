@@ -246,9 +246,9 @@ impl crate::pbt::composed::harness::ComposedSut<WideE2E> {
 /// Wait until every intent the frontend dispatched has landed or failed, as
 /// production's state is once its fire-and-forget ops complete. A run the
 /// dispatch hold parked stays in flight on purpose and is not waited for, nor
-/// are the ops admitted behind it or the chains that hold them: once every
-/// released claim is parked, the waiting ones cannot move until the hold lets
-/// go.
+/// are the ops admitted behind it, the keys and ops that the session holds back
+/// for it, or the chains that hold them: once every released claim is parked,
+/// the waiting ones cannot move until the hold lets go.
 async fn drain_dispatches(handle: &WideHandle, budget: Duration) {
     let Some(reactive) = handle.reactive() else {
         return;
@@ -282,14 +282,17 @@ pub(crate) async fn drain_engine_dispatches(
         let pending = journal.pending();
         let parked = hold.parked();
         let census = engine.admission().census();
-        let blocked = census.released == parked && pending.len() <= parked + census.waiting;
+        let held_back = reactive.session().held_back_writes();
+        let blocked =
+            census.released == parked && pending.len() <= parked + census.waiting + held_back;
         if blocked && (chains == 0 || parked > 0) {
             return;
         }
         assert!(
             started.elapsed() < cap,
             "dispatch drain: {chains} intent chain(s) open and {} pending intent(s) {pending:?} \
-             ({parked} parked at the dispatch hold, admission {census:?}) after {cap:?}",
+             ({parked} parked at the dispatch hold, admission {census:?}, {held_back} held back by \
+             the session) after {cap:?}",
             pending.len(),
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
