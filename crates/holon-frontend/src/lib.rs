@@ -266,6 +266,9 @@ pub struct FrontendSession<T = ()> {
     /// is wired at all. The mutating paths route through here, never
     /// through `engine()`.
     operation_engine: Option<Arc<dyn holon_api::OperationEngine>>,
+    /// The way of every write to `operation_engine`; `None` exactly when that
+    /// is.
+    writes: Option<Arc<typed_writes::WriteQueue>>,
     /// The UI-render/watch capability (ADR 0004 Phase 9). Present in **both**
     /// wirings: a Turso session holds its `BackendEngine` (renders off CDC), a
     /// no-Turso session a `LoroUiWatcher` (renders from `block_query`).
@@ -326,28 +329,16 @@ pub fn execute_gesture(
     engine: &dyn holon_api::OperationEngine,
     intent: crate::operations::OperationIntent,
 ) -> BoxFuture<'static, Result<holon_api::OpOutcome>> {
-    execute_gesture_parts(
-        engine,
-        intent.keystroke(),
-        &intent.entity_name,
-        &intent.op_name,
-        intent.params,
-    )
-}
-
-fn execute_gesture_parts(
-    engine: &dyn holon_api::OperationEngine,
-    keystroke: Option<holon_api::SourceKeystroke>,
-    entity_name: &EntityName,
-    op_name: &str,
-    params: HashMap<String, Value>,
-) -> BoxFuture<'static, Result<holon_api::OpOutcome>> {
-    match keystroke {
+    match intent.keystroke() {
         Some(keystroke) => engine.commit_keystroke(keystroke),
         None => engine.execute_operation(
-            entity_name,
-            op_name,
-            params.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            &intent.entity_name,
+            &intent.op_name,
+            intent
+                .params
+                .into_iter()
+                .map(|(k, v)| (k.into(), v))
+                .collect(),
             holon_api::OpOrigin::User,
         ),
     }
@@ -435,6 +426,10 @@ impl FrontendSession<()> {
         Self {
             query_engine: parts.query_engine,
             block_query: parts.block_query,
+            writes: parts
+                .operation_engine
+                .clone()
+                .map(typed_writes::WriteQueue::new),
             operation_engine: parts.operation_engine,
             ui_watcher: parts.ui_watcher,
             profiles: parts.profiles,
@@ -982,15 +977,18 @@ impl<T> FrontendSession<T> {
         self.execute_operation_with_origin(entity_name, op_name, params, holon_api::OpOrigin::User)
     }
 
-    /// [`execute_gesture`] on this session's engine.
+    /// Execute an intent as the user's gesture. A typed text goes after the
+    /// typed text of its block that is still on the way.
     pub fn execute_intent(
         &self,
         intent: crate::operations::OperationIntent,
     ) -> BoxFuture<'static, Result<holon_api::OpOutcome>> {
-        match self.require_operation_engine() {
-            Ok(engine) => execute_gesture(engine.as_ref(), intent),
-            Err(e) => Box::pin(std::future::ready(Err(e))),
-        }
+        self.execute_intent_parts(
+            intent.keystroke(),
+            &intent.entity_name,
+            &intent.op_name,
+            intent.params,
+        )
     }
 
     /// [`Self::execute_intent`] for a dispatch site that has already taken the
@@ -1005,12 +1003,13 @@ impl<T> FrontendSession<T> {
         op_name: &str,
         params: HashMap<String, Value>,
     ) -> BoxFuture<'static, Result<holon_api::OpOutcome>> {
-        match self.require_operation_engine() {
-            Ok(engine) => {
-                execute_gesture_parts(engine.as_ref(), keystroke, entity_name, op_name, params)
-            }
-            Err(e) => Box::pin(std::future::ready(Err(e))),
-        }
+        self.enqueue(
+            keystroke.is_some(),
+            entity_name,
+            op_name,
+            params,
+            holon_api::OpOrigin::User,
+        )
     }
 
     /// Execute an operation the session itself authored on the user's behalf
@@ -1028,14 +1027,57 @@ impl<T> FrontendSession<T> {
         params: HashMap<String, Value>,
         origin: holon_api::OpOrigin,
     ) -> BoxFuture<'static, Result<holon_api::OpOutcome>> {
-        match self.require_operation_engine() {
-            Ok(engine) => engine.execute_operation(
-                entity_name,
-                op_name,
-                params.into_iter().map(|(k, v)| (k.into(), v)).collect(),
-                origin,
-            ),
+        self.enqueue(false, entity_name, op_name, params, origin)
+    }
+
+    fn enqueue(
+        &self,
+        keystroke: bool,
+        entity_name: &EntityName,
+        op_name: &str,
+        params: HashMap<String, Value>,
+        origin: holon_api::OpOrigin,
+    ) -> BoxFuture<'static, Result<holon_api::OpOutcome>> {
+        match self.write_queue() {
+            Ok(writes) => writes.execute(keystroke, entity_name, op_name, params, origin),
             Err(e) => Box::pin(std::future::ready(Err(e))),
+        }
+    }
+
+    fn write_queue(&self) -> Result<&Arc<typed_writes::WriteQueue>> {
+        self.require_operation_engine()?;
+        Ok(self.writes.as_ref().expect("built with the engine"))
+    }
+
+    /// Show the person what happens to typed text that does not get into the
+    /// store. `runtime` has the timer that finds a store without an answer.
+    pub(crate) fn show_typed_notices(
+        &self,
+        runtime: tokio::runtime::Handle,
+        show: impl Fn(&typed_writes::TypedNotice) + Send + Sync + 'static,
+    ) {
+        if let Some(writes) = &self.writes {
+            writes.show_notices(runtime, Box::new(show));
+        }
+    }
+
+    /// The person left `block`: text that the store refused is sent again.
+    pub(crate) fn leave_block(&self, block: &EntityUri) -> BoxFuture<'static, ()> {
+        match &self.writes {
+            Some(writes) => writes.leave(block.as_str()),
+            None => Box::pin(std::future::ready(())),
+        }
+    }
+
+    /// Send all waiting typed text before the store closes. Returns the text
+    /// that did not get in within `budget`.
+    pub async fn close_typed_writes(
+        &self,
+        budget: std::time::Duration,
+    ) -> Vec<typed_writes::UnsavedText> {
+        match &self.writes {
+            Some(writes) => writes.close(budget).await,
+            None => Vec::new(),
         }
     }
 
@@ -1064,12 +1106,20 @@ impl<T> FrontendSession<T> {
     /// is dropped with `StaleDropped` (surfaceable) rather than silently
     /// skipped.
     pub async fn undo(&self) -> Result<holon_api::UndoOutcome> {
-        self.require_operation_engine()?.undo().await
+        self.write_queue()?
+            .op(typed_writes::Touches::All, |engine| {
+                Box::pin(async move { engine.undo().await })
+            })
+            .await
     }
 
     /// Redo the last undone operation. See [`holon_api::UndoOutcome`].
     pub async fn redo(&self) -> Result<holon_api::UndoOutcome> {
-        self.require_operation_engine()?.redo().await
+        self.write_queue()?
+            .op(typed_writes::Touches::All, |engine| {
+                Box::pin(async move { engine.redo().await })
+            })
+            .await
     }
 
     /// Check if undo is available
