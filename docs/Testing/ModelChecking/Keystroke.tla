@@ -528,7 +528,7 @@ NoDropNoSeq == dec # "DropNoSeq"
 NeverRewritten == \A b \in Blocks : ss[b] <= 1
 PanelNeverMoves == \A b \in Blocks : pv[b].t = 0
 ExtLanded == extDone /\ \A i \in 1..Len(queue) : queue[i].k # "ext"
-NothingWaits == hold.turns = <<>>
+NothingWaits == Len(hold.turns) = 0
 NoKeysJoin == \A i \in DOMAIN queue : Len(queue[i].keys) < 2
 NoOpWaits == \A i \in DOMAIN hold.turns : IsText(hold.turns[i].w)
 \* An external write that came after a key was typed lands before it.

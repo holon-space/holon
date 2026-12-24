@@ -505,7 +505,10 @@ SPLIT_SPACE = ("known defect: Enter after a trailing whitespace key splits past 
                "text and fails (KeystrokeReport.md, Findings)")
 JOIN_AHEAD = ("known defect: a key typed after Backspace-at-0 and before focus "
               "moves writes to the deleted block (KeystrokeReport.md, Findings)")
+WAITING_KEY = ("known defect: an external write that comes after a key was typed lands before the key, "
+               "because the key waits in the session (KeystrokeReport.md, Findings, waiting key)")
 PROPS = ("NoLostKeystroke", "ExternalWriteKept", "NoClobber", "MonotoneViews")
+OP_LANDS = {"StructuralOpLands": ("PROPERTY", False, "property")}
 
 
 def keystroke_rows(violated=None, witnesses=()):
@@ -599,10 +602,29 @@ KEYSTROKE = {
                                    "NoLostKeystroke"),
     "Keystroke_r_strip": replay("2026-10-04-slash-command-strip-drops-a-key-queued-behind-enter",
                                 "NoLostKeystroke", "MonotoneViews"),
+    "Keystroke_queue": keystroke_rows(witnesses=[
+        ("NothingWaits", "NoLostKeystroke"), ("NoKeysJoin", "NoLostKeystroke"),
+        ("NoStaleEcho", "NoLostKeystroke"), ("NoAdoptBaseline", "NoLostKeystroke")]),
+    "Keystroke_queue_norelease": {"NoLostKeystroke": ("PROPERTY", True, "teeth: a waiting key never starts")},
+    "Keystroke_queue_joinearlier": {"NoLostKeystroke": ("PROPERTY", True, "teeth: joined keys write the earlier text")},
+    # its rule switched off is Keystroke_r_unordered: the same bounds without the queue
+    "Keystroke_queue_unordered": keystroke_rows(),
+    "Keystroke_queue_birth": keystroke_rows(),
+    "Keystroke_queue_split": keystroke_rows() | OP_LANDS,
+    "Keystroke_queue_opovertakes": {"NoLostKeystroke": ("PROPERTY", True, "teeth: an op does not wait for the typed text")},
+    "Keystroke_queue_elsewhere": keystroke_rows() | OP_LANDS,
+    "Keystroke_queue_join": keystroke_rows({"NoLostKeystroke": JOIN_AHEAD}) | OP_LANDS,
+    "Keystroke_queue_opstarves": {"StructuralOpLands": ("PROPERTY", True,
+                                                        "teeth: text typed later passes an op that waits for its block")},
+    "Keystroke_queue_delta": keystroke_rows(witnesses=[("NoWriteOvertakesAWaitingKey", "ExternalWriteKept")]),
+    "Keystroke_queue_quiet": keystroke_rows({"ExternalWriteKept": WAITING_KEY, "NoClobber": WAITING_KEY,
+                                             "MonotoneViews": WAITING_KEY}),
+    "Keystroke_queue_fresh": keystroke_rows({p: WAITING_KEY for p in PROPS}),
 }
 # liveness property -> its witness, an invariant that every config where the
 # property's subject occurs violates.
-LIVENESS_WITNESS = {"NoLostKeystroke": "NotTypedAndStopped", "ExternalWriteKept": "ExternalNeverAdopted"}
+LIVENESS_WITNESS = {"NoLostKeystroke": "NotTypedAndStopped", "ExternalWriteKept": "ExternalNeverAdopted",
+                    "StructuralOpLands": "NoOpWaits"}
 
 
 def with_witnesses(spec, rows):

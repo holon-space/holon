@@ -6,6 +6,9 @@
 // The store double does what the set_field arm of SqlOperationProvider does to
 // one text block: it stores the canonical text and updates write_seq only when
 // the write carries one. Each row change reaches the editor's subscription.
+//
+// Each run goes with and without the queue of the session (TypedWrites) between
+// the editor and the store double.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -25,6 +28,10 @@ use holon_frontend::echo::evaluate_data_sync_echo;
 use holon_frontend::editor_view_model::EditorAction;
 use holon_frontend::editor_view_model::EditorViewModel;
 use holon_frontend::operations::OperationIntent;
+use holon_frontend::typed_writes::Step as QueueStep;
+use holon_frontend::typed_writes::Steps;
+use holon_frontend::typed_writes::Typed;
+use holon_frontend::typed_writes::TypedWrites;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
@@ -32,6 +39,7 @@ use proptest::test_runner::TestRunner;
 
 /// Keys and Spaces of Keystroke_trace_*.cfg.
 const KEYS: u8 = 6;
+const BLOCK: &str = "block:k1";
 const EXT_CHAR: char = 'x';
 const EXT_KEY: u8 = 9;
 const NO_SEQ: i64 = -1;
@@ -71,12 +79,25 @@ enum External {
 impl External {
     const ALL: [External; 3] = [External::None, External::WithSeq, External::WithoutSeq];
 
-    fn cfg(self) -> &'static str {
-        match self {
-            External::WithSeq => "Keystroke_trace_fresh.cfg",
-            External::None | External::WithoutSeq => "Keystroke_trace_sticky.cfg",
+    fn cfg(self, session: Session) -> &'static str {
+        match (session, self) {
+            (Session::Direct, External::WithSeq) => "Keystroke_trace_fresh.cfg",
+            (Session::Direct, _) => "Keystroke_trace_sticky.cfg",
+            (Session::Queue, External::WithSeq) => "Keystroke_trace_queue_fresh.cfg",
+            (Session::Queue, _) => "Keystroke_trace_queue_sticky.cfg",
         }
     }
+}
+
+/// How a typed write gets from the editor to its admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Session {
+    Direct,
+    Queue,
+}
+
+impl Session {
+    const ALL: [Session; 2] = [Session::Direct, Session::Queue];
 }
 
 /// The intent the editor dispatched last before an echo decision.
@@ -116,10 +137,13 @@ enum Drawn {
     Chord,
     External,
     Apply,
+    /// The session gets the answer for the text on its way.
+    Release,
     Stop,
 }
 
-fn drawn_strategy(external: External) -> BoxedStrategy<Drawn> {
+fn drawn_strategy(session: Session, external: External) -> BoxedStrategy<Drawn> {
+    let release_weight = if session == Session::Queue { 4 } else { 0 };
     let ext_weight = if external == External::None { 0 } else { 1 };
     prop_oneof![
         4 => Just(Drawn::Type),
@@ -128,6 +152,7 @@ fn drawn_strategy(external: External) -> BoxedStrategy<Drawn> {
         1 => Just(Drawn::Chord),
         ext_weight => Just(Drawn::External),
         4 => Just(Drawn::Apply),
+        release_weight => Just(Drawn::Release),
         1 => Just(Drawn::Stop),
     ]
     .boxed()
@@ -167,6 +192,9 @@ struct Abs {
     last: i64,
     clock: i64,
     queue: Vec<(WriteKind, String, i64)>,
+    on_the_way: bool,
+    /// (before, value) of each text that waits in the session.
+    waiting: Vec<(String, String)>,
     sc: String,
     ss: i64,
     ech: Vec<(String, i64)>,
@@ -199,6 +227,14 @@ impl Abs {
                 parts.push(format!("queue'[{i}].c = {}", tla_text(c)));
             }
             parts.push(format!("queue'[{i}].s = {s}"));
+        }
+        let way = if self.on_the_way { "{1}" } else { "{}" };
+        parts.push(format!("hold'.way = {way}"));
+        parts.push(format!("Len(hold'.turns) = {}", self.waiting.len()));
+        for (i, (before, value)) in self.waiting.iter().enumerate() {
+            let i = i + 1;
+            parts.push(format!("hold'.turns[{i}].bf = {}", tla_text(before)));
+            parts.push(format!("hold'.turns[{i}].w.c = {}", tla_text(value)));
         }
         let ech: Vec<String> = self
             .ech
@@ -255,6 +291,9 @@ struct World {
     clock: i64,
     /// write_seq values the code allocated -> the spec's clock values.
     seqs: HashMap<i64, i64>,
+    session: Option<TypedWrites<(), (WriteKind, Option<i64>), ()>>,
+    /// A write that the session sent has no answer yet.
+    on_the_way: bool,
     queue: Vec<Write>,
     sc: String,
     ss: i64,
@@ -269,8 +308,8 @@ struct World {
 }
 
 impl World {
-    fn new(external: External) -> Self {
-        let context = HashMap::from([("id".to_string(), Value::String("block:k1".into()))]);
+    fn new(session: Session, external: External) -> Self {
+        let context = HashMap::from([("id".to_string(), Value::String(BLOCK.into()))]);
         let vm = EditorViewModel::new(
             vec![set_field_wiring()],
             Vec::new(),
@@ -286,6 +325,8 @@ impl World {
             mounted: true,
             clock: 0,
             seqs: HashMap::from([(0, 0)]),
+            session: (session == Session::Queue).then(TypedWrites::default),
+            on_the_way: false,
             queue: Vec::new(),
             sc: String::new(),
             ss: 0,
@@ -319,25 +360,75 @@ impl World {
         }
     }
 
-    fn write_of(&self, intent: OperationIntent, kind: WriteKind) -> Write {
+    /// Hands the write of `intent` to the session; returns its write_seq.
+    fn submit(&mut self, intent: OperationIntent, kind: WriteKind) -> Option<i64> {
         assert_eq!(intent.op_name, "set_field", "{intent:?}");
         assert_eq!(
             intent.params.get("field"),
             Some(&Value::String("content".into()))
         );
-        let value = match intent.params.get("value") {
+        let text = |param: &str| match intent.params.get(param) {
             Some(Value::String(v)) => v.clone(),
-            other => panic!("set_field value is {other:?}"),
+            other => panic!("set_field {param} is {other:?}"),
         };
+        let value = text("value");
         let seq = intent.params.get("write_seq").map(|v| match v {
             Value::Integer(s) => *s,
             other => panic!("write_seq is {other:?}"),
         });
-        Write { kind, value, seq }
+        match &mut self.session {
+            None => self.queue.push(Write { kind, value, seq }),
+            Some(session) => {
+                let steps = session.key(Typed {
+                    block: BLOCK.to_string(),
+                    before: text(holon_api::BEFORE_TEXT_PARAM),
+                    value,
+                    source: false,
+                    payload: (kind, seq),
+                    keys: vec![()],
+                });
+                self.perform(steps);
+            }
+        }
+        seq
+    }
+
+    fn perform(&mut self, steps: Steps<(), (WriteKind, Option<i64>), ()>) {
+        for step in steps {
+            match step {
+                QueueStep::Send(typed) => {
+                    let (kind, seq) = typed.payload;
+                    self.queue.push(Write {
+                        kind,
+                        value: typed.value,
+                        seq,
+                    });
+                    self.on_the_way = true;
+                }
+                QueueStep::Answer(_) => {}
+                other => panic!("no write is refused here, but the session wants {other:?}"),
+            }
+        }
+    }
+
+    fn answer(&mut self) {
+        self.on_the_way = false;
+        let session = self.session.as_mut().expect("only a session gets answers");
+        let steps = session.accepted(BLOCK);
+        self.perform(steps);
+    }
+
+    fn record(&mut self, action: &'static str) {
+        let state = self.observe();
+        self.steps.push(Step { action, state });
     }
 
     fn observe(&self) -> Abs {
         let seq = |s: Option<i64>| s.map_or(NO_SEQ, |s| self.spec_seq(s));
+        let unconfirmed = match &self.session {
+            None => Vec::new(),
+            Some(session) => session.unconfirmed(),
+        };
         Abs {
             nk: self.nk,
             stopped: self.stopped,
@@ -349,6 +440,12 @@ impl World {
                 .queue
                 .iter()
                 .map(|w| (w.kind, w.value.clone(), seq(w.seq)))
+                .collect(),
+            on_the_way: self.on_the_way,
+            waiting: unconfirmed
+                .into_iter()
+                .skip(usize::from(self.on_the_way))
+                .map(|text| (text.before, text.value))
                 .collect(),
             sc: self.sc.clone(),
             ss: self.spec_seq(self.ss),
@@ -373,11 +470,8 @@ impl World {
                     .apply_local_edit(&text)
                     .expect("a keystroke into a SqlOnly block is accepted")
                     .expect("a changed buffer of a SqlOnly block writes");
-                let write = self.write_of(intent, WriteKind::Key);
-                self.tick(Some(
-                    write.seq.expect("a keystroke write carries write_seq"),
-                ));
-                self.queue.push(write);
+                let seq = self.submit(intent, WriteKind::Key);
+                self.tick(Some(seq.expect("a keystroke write carries write_seq")));
                 self.last_kind = Kind::Keystroke;
                 "Type"
             }
@@ -410,8 +504,7 @@ impl World {
                 let live = self.vm.buffer().to_string();
                 match self.vm.on_blur(&live) {
                     EditorAction::Execute(intent) => {
-                        let write = self.write_of(intent, WriteKind::Flush);
-                        self.queue.push(write);
+                        self.submit(intent, WriteKind::Flush);
                     }
                     EditorAction::None => {}
                     other => panic!("blur returned {other:?}"),
@@ -428,8 +521,7 @@ impl World {
                 }
                 let live = self.vm.buffer().to_string();
                 if let Some(intent) = self.vm.chord_commit_intent(&live) {
-                    let write = self.write_of(intent, WriteKind::Flush);
-                    self.queue.push(write);
+                    self.submit(intent, WriteKind::Flush);
                 }
                 self.tick(None);
                 self.sop_done = true;
@@ -474,6 +566,14 @@ impl World {
                 }
                 "Apply"
             }
+            Drawn::Release => {
+                let landed = self.queue.iter().all(|w| w.kind == WriteKind::Ext);
+                if !self.on_the_way || !landed {
+                    return None;
+                }
+                self.answer();
+                "Release"
+            }
             Drawn::Stop => {
                 if self.stopped {
                     return None;
@@ -482,8 +582,7 @@ impl World {
                 "Stop"
             }
         };
-        let state = self.observe();
-        self.steps.push(Step { action, state });
+        self.record(action);
         Some(action)
     }
 }
@@ -543,14 +642,51 @@ impl SpecModel {
 }
 
 use Drawn::Apply as A;
+use Drawn::Blur as B;
 use Drawn::Chord as C;
 use Drawn::Deliver as D;
 use Drawn::External as X;
+use Drawn::Release as R;
 use Drawn::Type as T;
 
 /// Fixed runs, one or more for every reachable (decision, last intent kind,
 /// external write) cell; `unreachable_cells` names the rest.
-fn fixed_cases() -> Vec<(External, Vec<Drawn>)> {
+fn fixed_cases(session: Session) -> Vec<(External, Vec<Drawn>)> {
+    match session {
+        Session::Direct => direct_cases(),
+        Session::Queue => queue_cases(),
+    }
+}
+
+/// The runs of [`direct_cases`] with the answers to the session, and the keys
+/// that wait for them.
+fn queue_cases() -> Vec<(External, Vec<Drawn>)> {
+    let mut cases = Vec::new();
+    for external in External::ALL {
+        cases.push((external, vec![T, A, R, D(1)]));
+        cases.push((external, vec![T, D(0)]));
+        // two keys wait and go as one write
+        cases.push((external, vec![T, T, T, A, R, A, R, D(2)]));
+        cases.push((external, vec![T, A, C, R, D(1)]));
+        cases.push((external, vec![T, C, D(0)]));
+        cases.push((external, vec![T, T, T, A, R, A, C, D(2)]));
+        // the text of the blur waits behind the answer of the last key
+        cases.push((external, vec![T, T, T, A, R, A, D(2), B, R, A, R]));
+        // the editor goes while a key waits
+        cases.push((external, vec![T, T, B, A, R, A, R]));
+    }
+    for external in [External::WithSeq, External::WithoutSeq] {
+        cases.push((external, vec![T, A, D(1), X, A, D(0), R]));
+        cases.push((external, vec![T, A, R, D(1), C, X, A, D(0)]));
+        // the external write comes after a key was typed and lands before it
+        cases.push((external, vec![T, T, X, A, R, A, A, D(0), D(0), D(0), R]));
+        // its echo arrives while the key waits, and the next key builds on it
+        cases.push((external, vec![T, T, X, A, A, D(2), T, R, A, R, A, R]));
+    }
+    cases
+}
+
+fn direct_cases() -> Vec<(External, Vec<Drawn>)> {
     let mut cases = Vec::new();
     for external in External::ALL {
         // keystroke: the own echo (InSync), the seed echo after a key
@@ -602,11 +738,12 @@ fn unreachable_cells() -> BTreeMap<(&'static str, Kind, External), &'static str>
 
 fn run(
     spec: &SpecModel,
+    session: Session,
     external: External,
     drawn: &[Drawn],
     strict: bool,
 ) -> Result<World, String> {
-    let mut world = World::new(external);
+    let mut world = World::new(session, external);
     for (i, d) in drawn.iter().enumerate() {
         if world.act(*d).is_none() && strict {
             return Err(format!("fixed step {} ({d:?}) is not enabled", i + 1));
@@ -630,15 +767,27 @@ fn random_cases() -> u32 {
 /// Every run of the editor and its echo decision is a behaviour of the spec.
 #[test]
 fn every_editor_run_is_a_behaviour_of_the_keystroke_spec() {
+    for session in Session::ALL {
+        check_session(session);
+    }
+}
+
+fn check_session(session: Session) {
     let specs: BTreeMap<&str, SpecModel> = External::ALL
         .iter()
-        .map(|e| (e.cfg(), SpecModel::load(e.cfg())))
+        .map(|e| (e.cfg(session), SpecModel::load(e.cfg(session))))
         .collect();
     let mut fixed_cells = BTreeSet::new();
-    let fixed = fixed_cases();
+    let fixed = fixed_cases(session);
     for (i, (external, drawn)) in fixed.iter().enumerate() {
-        let world = run(&specs[external.cfg()], *external, drawn, true)
-            .unwrap_or_else(|e| panic!("fixed case {i} {external:?} {drawn:?}:\n{e}"));
+        let world = run(
+            &specs[external.cfg(session)],
+            session,
+            *external,
+            drawn,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("fixed case {i} {session:?} {external:?} {drawn:?}:\n{e}"));
         fixed_cells.extend(world.decided.iter().map(|(d, k)| (*d, *k, *external)));
     }
     let unreachable = unreachable_cells();
@@ -656,7 +805,7 @@ fn every_editor_run_is_a_behaviour_of_the_keystroke_spec() {
         .copied()
         .collect();
     eprintln!(
-        "FIXED_CASES {} cells: {} of {} reachable, {} unreachable",
+        "{session:?} FIXED_CASES {} cells: {} of {} reachable, {} unreachable",
         fixed.len(),
         fixed_cells.len(),
         reachable.len(),
@@ -670,17 +819,18 @@ fn every_editor_run_is_a_behaviour_of_the_keystroke_spec() {
     let random_cells = std::cell::RefCell::new(BTreeSet::new());
     let runs = std::cell::Cell::new(0u64);
     for external in External::ALL {
-        let spec = &specs[external.cfg()];
+        let spec = &specs[external.cfg(session)];
         let mut runner = TestRunner::new(Config {
             cases: random_cases(),
             failure_persistence: None,
             ..Config::default()
         });
         let result = runner.run(
-            &prop::collection::vec(drawn_strategy(external), 1..40),
+            &prop::collection::vec(drawn_strategy(session, external), 1..40),
             |drawn| {
                 runs.set(runs.get() + 1);
-                let world = run(spec, external, &drawn, false).map_err(TestCaseError::fail)?;
+                let world =
+                    run(spec, session, external, &drawn, false).map_err(TestCaseError::fail)?;
                 random_cells
                     .borrow_mut()
                     .extend(world.decided.iter().map(|(d, k)| (*d, *k, external)));
@@ -688,12 +838,12 @@ fn every_editor_run_is_a_behaviour_of_the_keystroke_spec() {
             },
         );
         if let Err(e) = result {
-            panic!("{external:?}: {e}");
+            panic!("{session:?} {external:?}: {e}");
         }
     }
     let random_cells = random_cells.into_inner();
     eprintln!(
-        "RANDOM_RUNS {} cells reached: {}",
+        "{session:?} RANDOM_RUNS {} cells reached: {}",
         runs.get(),
         random_cells.len()
     );
@@ -702,4 +852,22 @@ fn every_editor_run_is_a_behaviour_of_the_keystroke_spec() {
         beyond.is_empty(),
         "drawn runs reached cells listed as unreachable: {beyond:?}"
     );
+}
+
+/// Example-based: a planted fault, which shows that the replay sees the order
+/// of the session. The waiting key starts while the key before it has no
+/// answer yet.
+#[test]
+fn a_waiting_key_that_starts_out_of_order_is_no_behaviour_of_the_spec() {
+    let external = External::None;
+    let mut world = World::new(Session::Queue, external);
+    for drawn in [T, T] {
+        world.act(drawn).expect("a key can be typed");
+    }
+    world.answer();
+    world.record("Release");
+    let refused = SpecModel::load(external.cfg(Session::Queue))
+        .conforms(&world.steps)
+        .expect_err("the spec allows a key to start before its turn");
+    assert!(refused.starts_with("step 3 (Release)"), "{refused}");
 }
