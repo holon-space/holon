@@ -4,7 +4,7 @@ date: 2026-12-24
 gap: ORACLE
 secondary: ENVIRONMENT
 model: none
-status: PARTIAL
+status: FIXED
 summary: >-
   The stored view of an advice rule keeps a row for each pair of blocks with a
   common tag, also when no block matches the rule, so the database file grows
@@ -14,7 +14,8 @@ summary: >-
 ## Bug
 A look at the size of a used database showed that one advice rule filled most
 of the file, although the rule had no result. Each write of a block with a
-frequent tag is slow for the same reason. Found by an agent (#2155).
+frequent tag also adds or removes such a row for every other block with that tag.
+Found by an agent (#2155).
 
 ## Root cause
 `synthesize_matview` (`crates/holon-advice/src/synthesis.rs`) joined
@@ -38,4 +39,3 @@ each result that feeds a further join. So it stored all pairs.
   (`the_view_equals_the_plain_query`).
 - An existing store gets the new view at its next start. The file does not get
   smaller by that: the database uses the free pages again for new data.
-- Open: the first run of these tests, red before the fix and green after it.
