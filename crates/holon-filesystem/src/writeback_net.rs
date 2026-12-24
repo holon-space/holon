@@ -2691,8 +2691,12 @@ mod tests {
                         doc,
                         self.docs[doc]
                     );
+                    // A failed read of the file hides `Behind`.
+                    let d = &self.docs[doc];
+                    let read_failed = observed == Err(NotConverged::ReadFailed)
+                        && (d.disk_seen != d.base || d.mark != Mark::Render(d.store.clone()));
                     prop_assert!(
-                        behind || !set_aside.contains_key(*doc),
+                        behind || read_failed || !set_aside.contains_key(*doc),
                         "{} is set aside and {:?}",
                         doc,
                         observed
@@ -3097,6 +3101,14 @@ mod tests {
                         Step::FileChanges(0),
                         Step::Complete(0, Outcome::Definite),
                         Step::FileChanges(0),
+                    ],
+                    // A write finds a newer text in the file of a page that
+                    // took nothing, and the read of that text fails for good.
+                    vec![
+                        Step::DiskMoves(0),
+                        Step::Complete(0, Outcome::TookNothing),
+                        Step::Complete(0, Outcome::Done),
+                        Step::Complete(0, Outcome::Definite),
                     ],
                     // A read fails retryably, then the file changes again
                     // while the retry waits.
