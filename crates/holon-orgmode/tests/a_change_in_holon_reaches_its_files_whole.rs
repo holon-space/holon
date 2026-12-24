@@ -10086,7 +10086,7 @@ fn a_page_made_a_line_after_the_save(
         assert_eq!(vault.store.edit(&toggle), 1);
         assert!(!is_page());
         if change_f {
-            holon_changes_f(&vault);
+            holon_changes(&vault, &EntityUri::block("f"), F_CHANGED);
             if overruled_at_the_read(&d, &vault.conditions.overrules.lock().unwrap()).is_some() {
                 eprintln!("the order save, e a line, f changed, refusing read: false");
                 return None;
@@ -10129,74 +10129,61 @@ fn a_page_made_a_line_after_the_save(
             .values()
             .chain(&copies)
             .any(|path| std::fs::read_to_string(path).unwrap().contains(F_CHANGED));
-        let [d] = deleted;
-        let split = a_page_split_from_its_file(vault, &errors, d, AfterRefusal::Restart).await;
-        eprintln!("the page case reached the page split from its file: {split}");
+        stop(&vault).await;
         Some((back, wrong, in_store || in_a_file))
     })
 }
 
-/// Whether a page is split from its file: the user saves the file of the page
-/// e without f, and Holon makes e a line, refuses the save at the read and at
-/// the re-render of the file, and makes e a page again.
-fn a_page_again_after_its_save_was_refused(then: AfterRefusal) -> bool {
+/// The page e has the lines f and g. The user saves its file without f, and
+/// Holon makes e a line, changes f to [`F_CHANGED`] when `f_changed`, refuses
+/// the save at the read, and makes e a page again. False when Holon read the
+/// save before e was a line.
+fn a_page_again_after_its_save_was_refused(f_changed: bool, then: AfterRefusal) -> bool {
     on_a_fresh_rig_running(|errors| async move {
         let vault = Vault::boot(&errors).await;
-        let e = EntityUri::block("e");
-        let f_below_e = Edit::Move {
-            block: 5,
-            to: 4,
-            at: 0,
-        };
+        let (e, f) = (EntityUri::block("e"), EntityUri::block("f"));
         let toggle = Edit::TogglePage { block: 4 };
-        assert_eq!(vault.store.edit(&f_below_e), 1);
+        let blocks = vault.store.blocks();
+        let parent = nth_for(&blocks, &e, |n| nth_fitting(&blocks, n, &|_| true));
+        assert_eq!(vault.store.edit(&Edit::Add { parent, at: 0 }), 1);
+        let g = vault.store.adds.lock().unwrap()[0].clone();
+        vault.store.move_as_holon(&f, &e);
         assert_eq!(vault.store.edit(&toggle), 1);
+        assert!(vault.store.world.block(&e).unwrap().is_page());
         vault.store.deliver();
         vault.settle().await;
         let file = vault.files()[&e].clone();
         let mut d = vault.delete_on_disk(0, Some(&file)).await.expect("a leaf");
         assert_eq!((d.line.id(), d.page.as_ref()), ("f", Some(&e)));
         assert_eq!(vault.store.edit(&toggle), 1);
-        vault.store.deliver();
-        let refusals = || {
-            let overrules = vault.conditions.overrules.lock().unwrap();
-            let of_the_save =
-                |o: &&Overrule| o.as_line && o.id == e && o.file == d.path && o.text == d.left;
-            overrules.iter().filter(of_the_save).count()
-        };
-        let began = Instant::now();
-        while refusals() < 2 && began.elapsed() < Duration::from_secs(2) {
-            tokio::time::sleep(Duration::from_micros(100)).await;
+        if f_changed {
+            holon_changes(&vault, &f, F_CHANGED);
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(vault.store.edit(&toggle), 1);
         vault.store.deliver();
         vault.settle().await;
         d.stale = overruled_at_the_read(&d, &vault.conditions.overrules.lock().unwrap());
-        a_page_split_from_its_file(vault, &errors, d, then).await
+        if d.stale.is_none() {
+            stop(&vault).await;
+            return false;
+        }
+        assert_eq!(vault.store.edit(&toggle), 1);
+        vault.store.deliver();
+        vault.settle().await;
+        vault.rest_after_scans().await;
+        f_agrees_over_a_restart(vault, &errors, d, f_changed, &g, then).await;
+        true
     })
 }
 
-/// What happens between the split of the page from its file and the restart.
+/// What happens between the rest of the page e and the restart.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AfterRefusal {
     Restart,
-    /// Holon changes the text of f to [`F_CHANGED`], and the vault settles.
+    /// Holon changes the text of g to [`G_CHANGED`], and the vault settles.
     ChangeAndSettle,
-    /// Holon changes the text of f to [`F_CHANGED`], and the session stops at
+    /// Holon changes the text of g to [`G_CHANGED`], and the session stops at
     /// once.
     ChangeAndStop,
-}
-
-/// Holon changes the text of f in the store to [`F_CHANGED`]. The feed gets it
-/// with the next delivery.
-fn holon_changes_f(vault: &Vault) {
-    let f = EntityUri::block("f");
-    let _turn = vault.store.turn.lock().unwrap();
-    vault.store.touch(&vault.store.blocks(), &f);
-    vault.store.change(&f, |blocks| {
-        blocks.iter_mut().find(|b| b.id == f).unwrap().content = F_CHANGED.to_string();
-    });
 }
 
 /// The text of the line `line` in the file text `text`.
@@ -10208,24 +10195,24 @@ fn heading_of(text: &str, line: &EntityUri) -> Option<String> {
     })
 }
 
-/// Where the text of f stands after the restart.
+/// Where the text of f stands at rest.
 #[derive(Debug, Clone, Default)]
 struct LeftOfF {
-    /// Holon changed the text to [`F_CHANGED`] before the restart.
+    /// Holon changed the text to [`F_CHANGED`] after the user's save.
     changed: bool,
     store: Option<String>,
     /// In e.org.
     file: Option<String>,
     in_another_file: bool,
-    /// In the conflict copies that a notice of either session names.
+    /// In the conflict copies that a notice of a session names.
     noticed_copies: Vec<String>,
     /// The first session has the notice of the refused save, and its copy
     /// holds that save.
     refused_save_kept: bool,
 }
 
-/// What is wrong with f after the restart. The user deleted f, so an f that
-/// Holon did not change may stand nowhere when the refused save is kept.
+/// What is wrong with f at rest. The user deleted f, so an f that Holon did not
+/// change is gone, and the refused save is kept.
 fn left_of_f_wrong(left: &LeftOfF) -> Vec<&'static str> {
     let stands = left.file.iter().chain(&left.noticed_copies);
     let changed_stands = stands.into_iter().any(|text| text == F_CHANGED);
@@ -10243,6 +10230,10 @@ fn left_of_f_wrong(left: &LeftOfF) -> Vec<&'static str> {
             !left.changed && !left.refused_save_kept,
             "the notice of the refused save or its copy is missing",
         ),
+        (
+            !left.changed && (left.store.is_some() || left.file.is_some()),
+            "the f that the user deleted came back",
+        ),
     ]
     .into_iter()
     .filter_map(|(wrong, what)| wrong.then_some(what))
@@ -10251,7 +10242,7 @@ fn left_of_f_wrong(left: &LeftOfF) -> Vec<&'static str> {
 
 /// The rig self-test of [`left_of_f_wrong`]: one row per end.
 #[test]
-fn the_judge_of_f_after_a_restart_permits_only_the_users_deletion() {
+fn the_judge_of_f_permits_only_the_users_deletion() {
     let text = |text: &str| Some(text.to_string());
     let deleted = LeftOfF {
         refused_save_kept: true,
@@ -10263,6 +10254,7 @@ fn the_judge_of_f_after_a_restart_permits_only_the_users_deletion() {
     };
     let nowhere = "the changed f is neither in e.org nor in a conflict copy a notice names";
     let apart = "the store and e.org do not agree on f";
+    let back = "the f that the user deleted came back";
     for (case, left, want) in [
         ("the user's deletion", deleted.clone(), vec![]),
         (
@@ -10272,7 +10264,7 @@ fn the_judge_of_f_after_a_restart_permits_only_the_users_deletion() {
                 file: text("f"),
                 ..deleted.clone()
             },
-            vec![],
+            vec![back],
         ),
         (
             "f in the store only",
@@ -10280,7 +10272,7 @@ fn the_judge_of_f_after_a_restart_permits_only_the_users_deletion() {
                 store: text("f"),
                 ..deleted.clone()
             },
-            vec![apart],
+            vec![apart, back],
         ),
         (
             "f in the store, and in a copy",
@@ -10289,7 +10281,7 @@ fn the_judge_of_f_after_a_restart_permits_only_the_users_deletion() {
                 noticed_copies: vec!["f".into()],
                 ..deleted.clone()
             },
-            vec![apart],
+            vec![apart, back],
         ),
         (
             "f in another file",
@@ -10345,117 +10337,82 @@ fn the_judge_of_f_after_a_restart_permits_only_the_users_deletion() {
     }
 }
 
-/// After Holon refused the save `d` of the file of the page e: e is a page, the
-/// store holds f below e, and the file holds nothing below e. When `vault`
-/// reached that, the judge names only that, the notice of the refused save
-/// holds the saved text, and [`left_of_f_wrong`] names nothing after `then` and
-/// a restart.
-async fn a_page_split_from_its_file(
+/// Where f stands at rest in the last of `sessions` on one vault.
+fn left_of_f(sessions: &[&Vault], d: &Deletion, changed: bool) -> LeftOfF {
+    let (e, f) = (EntityUri::block("e"), EntityUri::block("f"));
+    let vault = sessions.last().unwrap();
+    let f_in = |path: &Path| heading_of(&std::fs::read_to_string(path).ok()?, &f);
+    let heard = |session: &&Vault| session.conditions.overrules.lock().unwrap().clone();
+    let overrules: Vec<Overrule> = sessions.iter().flat_map(heard).collect();
+    LeftOfF {
+        changed,
+        store: vault.store.world.block(&f).map(|b| b.content),
+        file: f_in(&d.path),
+        in_another_file: vault.held_in_other_files(&f, &d.path),
+        noticed_copies: overrules.iter().filter_map(|o| f_in(&o.copy)).collect(),
+        refused_save_kept: overrules.iter().any(|o| holds_the_save(o, d, &e)),
+    }
+}
+
+/// e is a page again after Holon refused the save `d` of its file, and `vault`
+/// is at rest: no judge names anything. After `then` and a restart f stands as
+/// before, and g has its last text in the store and in the file.
+async fn f_agrees_over_a_restart(
     vault: Vault,
     errors: &Errors,
     d: Deletion,
+    f_changed: bool,
+    g: &EntityUri,
     then: AfterRefusal,
-) -> bool {
-    let (e, f) = (EntityUri::block("e"), EntityUri::block("f"));
-    let blocks = vault.store.blocks();
-    let reached = blocks.iter().any(|b| b.id == e && b.is_page())
-        && blocks.iter().any(|b| b.id == f && b.parent_id == e)
-        && std::fs::read_to_string(&d.path).is_ok_and(|text| {
-            groups_in(&text)
-                .iter()
-                .all(|(parent, lines)| *parent != e || lines.is_empty())
-        });
-    if reached {
-        let touched = vault.store.touched.lock().unwrap().clone();
-        let kept = vault.kept_copies();
-        let deleted = std::slice::from_ref(&d);
-        let held = |line: &EntityUri| vault.store.world.block(line).is_some();
-        let back = came_back(deleted, &blocks, held, |d| vault.adopted(d), &touched);
-        let mut wrong: Vec<String> = back
-            .iter()
-            .map(|d| format!("{} came back", d.line.id()))
-            .collect();
-        let put_back = put_back_wrong(&vault, deleted, &touched, &kept);
-        wrong.extend(put_back.wrong);
-        wrong.extend(put_back.by_stale_save);
-        wrong.extend(put_back.by_save_inside);
-        wrong.extend(put_back.by_old_read);
-        wrong.extend(put_back.copies_moved_out);
-        let gone = vault.store.gone.lock().unwrap().clone();
-        wrong.extend(changed_after_a_refused_save_lost(
-            &vault, deleted, &touched, &gone,
-        ));
-        wrong.extend(copies_wrong(&vault));
-        let (files, left_behind, _) = vault.wrong_files(&kept);
-        wrong.extend(files);
-        wrong.extend(left_behind);
-        let name = d.path.file_name().unwrap().to_string_lossy();
-        assert_eq!(
-            wrong,
-            [format!(
-                "{name} holds [] below e, and the store Some(\"[f]\")"
-            )],
-            "the judge of the page split from its file"
-        );
-        let overrules = vault.conditions.overrules.lock().unwrap().clone();
-        assert!(
-            overrules.iter().any(|o| holds_the_save(o, &d, &e)),
-            "no notice of the refused save of {name} with a copy of the save: {overrules:?}"
-        );
-        if then != AfterRefusal::Restart {
-            holon_changes_f(&vault);
-            vault.store.deliver();
-            if then == AfterRefusal::ChangeAndSettle {
-                vault.settle().await;
-            }
-        }
+) {
+    report(&vault, &format!("{then:?}, e is a page again"));
+    let left = left_of_f(&[&vault], &d, f_changed);
+    let nothing = Vec::<&str>::new();
+    assert_eq!(left_of_f_wrong(&left), nothing, "{then:?}: {left:?}");
+    let touched = vault.store.touched.lock().unwrap().clone();
+    let kept = vault.kept_copies();
+    let deleted = std::slice::from_ref(&d);
+    let put_back = put_back_wrong(&vault, deleted, &touched, &kept);
+    let gone = vault.store.gone.lock().unwrap().clone();
+    let (files, left_behind, _) = vault.wrong_files(&kept);
+    let wrong = [
+        put_back.wrong,
+        put_back.by_stale_save,
+        put_back.by_save_inside,
+        put_back.by_old_read,
+        put_back.copies_moved_out,
+        changed_after_a_refused_save_lost(&vault, deleted, &touched, &gone),
+        copies_wrong(&vault),
+        files,
+        left_behind,
+    ]
+    .concat();
+    assert_eq!(wrong, Vec::<String>::new(), "{then:?}: {left:?}");
+    if then != AfterRefusal::Restart {
+        holon_changes(&vault, g, G_CHANGED);
+        vault.store.deliver();
     }
-    vault
-        .shutdown
-        .shutdown(Duration::from_secs(10))
-        .await
-        .expect("the session stops");
-    if !reached {
-        return false;
+    if then == AfterRefusal::ChangeAndSettle {
+        vault.settle().await;
     }
-    let changed = vault.store.world.block(&f).unwrap().content == F_CHANGED;
-    let again = Vault::boot_on(
-        errors,
-        Some((
-            vault.root.clone(),
-            vault.store.world.clone(),
-            vault.store.files.clone(),
-        )),
-    )
-    .await;
+    let g_text = vault.store.world.block(g).unwrap().content;
+    stop(&vault).await;
+    let again = start_again(errors, &vault).await;
     again.rest().await;
-    let files = files_in(again.root.path());
-    let first = vault.conditions.overrules.lock().unwrap().clone();
-    let second = again.conditions.overrules.lock().unwrap().clone();
-    let f_in = |path: &Path| heading_of(&std::fs::read_to_string(path).ok()?, &f);
-    let left = LeftOfF {
-        changed,
-        store: again.store.world.block(&f).map(|b| b.content),
-        file: f_in(&d.path),
-        in_another_file: again.held_in_other_files(&f, &d.path),
-        noticed_copies: first
-            .iter()
-            .chain(&second)
-            .filter_map(|o| f_in(&o.copy))
-            .collect(),
-        refused_save_kept: first.iter().any(|o| holds_the_save(o, &d, &e)),
-    };
-    again
-        .shutdown
-        .shutdown(Duration::from_secs(10))
-        .await
-        .expect("the session stops");
+    let left = left_of_f(&[&vault, &again], &d, f_changed);
+    let g_in_store = again.store.world.block(g).map(|g| g.content);
+    let g_in_file = heading_of(&std::fs::read_to_string(&d.path).unwrap(), g);
+    stop(&again).await;
     assert_eq!(
         left_of_f_wrong(&left),
-        Vec::<&str>::new(),
-        "{then:?}, after the restart: {left:?}, {files:?}, notices {first:?} {second:?}"
+        nothing,
+        "{then:?}, after the restart: {left:?}"
     );
-    true
+    assert_eq!(
+        (g_in_store, g_in_file),
+        (Some(g_text.clone()), Some(g_text)),
+        "{then:?}, after the restart: g in the store and in e.org"
+    );
 }
 
 /// Fixed case, not a PBT: a refused save does not take the line that Holon
@@ -10473,37 +10430,41 @@ fn a_line_holon_changed_after_its_refused_save_stands_somewhere() {
 }
 
 const F_CHANGED: &str = "f changed in Holon";
+const G_CHANGED: &str = "g changed in Holon";
 
-/// Repeats [`a_page_again_after_its_save_was_refused`] until the page is split
-/// from its file, then `then` and a restart.
-fn a_restart_after_the_refused_save(then: AfterRefusal) {
-    let reached = (0..20).any(|_| {
-        let reached = a_page_again_after_its_save_was_refused(then);
-        eprintln!("the page is split from its file: {reached}");
-        reached
-    });
-    assert!(reached, "the page split from its file in 20 runs");
+/// Repeats [`a_page_again_after_its_save_was_refused`] until Holon refused the
+/// save.
+fn a_restart_after_the_refused_save(f_changed: bool, then: AfterRefusal) {
+    let reached = (0..20).any(|_| a_page_again_after_its_save_was_refused(f_changed, then));
+    assert!(reached, "the refused save in 20 runs");
 }
 
-/// Fixed case, not a PBT: the state needs one order of the user's save, two
-/// refusals and the page toggles.
+/// Fixed case, not a PBT: the state needs one order of the user's save, its
+/// refusal and the page toggles.
 #[test]
 fn a_page_again_agrees_with_its_file_after_a_refused_save_and_a_restart() {
-    a_restart_after_the_refused_save(AfterRefusal::Restart);
+    a_restart_after_the_refused_save(false, AfterRefusal::Restart);
 }
 
-/// Fixed case, not a PBT, as the case before: Holon changes f after the
-/// refusal.
+/// Fixed case, not a PBT, as the case before: Holon changes a line of the page
+/// that the user kept.
 #[test]
 fn a_line_holon_changed_after_its_refused_save_survives_a_restart() {
-    a_restart_after_the_refused_save(AfterRefusal::ChangeAndSettle);
+    a_restart_after_the_refused_save(false, AfterRefusal::ChangeAndSettle);
 }
 
 /// Fixed case, not a PBT, as the case before: the session stops before Holon
 /// settles.
 #[test]
 fn a_line_holon_changed_after_its_refused_save_survives_a_stop_at_once() {
-    a_restart_after_the_refused_save(AfterRefusal::ChangeAndStop);
+    a_restart_after_the_refused_save(false, AfterRefusal::ChangeAndStop);
+}
+
+/// Fixed case, not a PBT, as the case before: Holon changes the line that the
+/// user deleted.
+#[test]
+fn a_deleted_line_holon_changed_after_the_save_stays_when_the_line_is_a_page_again() {
+    a_restart_after_the_refused_save(true, AfterRefusal::Restart);
 }
 
 /// Fixed cases, not a PBT: the ruled result of one order; the random runner
@@ -13377,7 +13338,7 @@ fn an_edit_of_a_stale_page_file_is_kept_in_a_copy() {
     });
 }
 
-/// What comes after the refusal of the file with the pasted line.
+/// What comes after b is a page again.
 #[derive(Debug, Clone, Copy)]
 enum ThenComes {
     HolonAddsALine,
@@ -13395,9 +13356,9 @@ fn nth_for(blocks: &[Block], id: &EntityUri, pick: impl Fn(usize) -> Option<Bloc
 
 /// b is a page with its file. Holon makes b a line, the user moves e from
 /// Other.org into b.org, Holon refuses b.org and takes the cut, and b is a page
-/// again. Then e is in b.org, in the copy and in no store, and comes into the
-/// store with `next`.
-fn a_line_pasted_into_a_refused_page_file_comes_in(next: ThenComes) {
+/// again. Then e is in the store, in b.org and in the copy, and stays there
+/// over `next`.
+fn a_line_pasted_into_a_refused_page_file_stays(next: ThenComes) {
     on_a_fresh_rig_running(move |errors| async move {
         let vault = Vault::boot(&errors).await;
         vault.settle().await;
@@ -13445,13 +13406,21 @@ fn a_line_pasted_into_a_refused_page_file_comes_in(next: ThenComes) {
 
         let holds = |file: &Path| ids_in(&std::fs::read_to_string(file).unwrap()).contains(&e);
         let copy = vault.conditions.overrules.lock().unwrap()[0].copy.clone();
-        assert!(
-            vault.store.world.block(&b).unwrap().is_page()
-                && vault.store.world.block(&e).is_none()
-                && holds(&b_org)
-                && holds(&copy),
-            "RIG: e is not in b.org and its copy only, no verdict"
-        );
+        let stands = |vault: &Vault, when: &str| {
+            assert!(vault.store.world.block(&b).unwrap().is_page());
+            let came = vault.store.world.block(&e).map(|e| e.parent_id);
+            assert_eq!(came, Some(b.clone()), "{when}: the store holds e below b");
+            assert!(
+                holds(&b_org) && holds(&copy),
+                "{when}: a file lost the pasted line"
+            );
+            let (wrong, stale, _) = vault.wrong_files(&vault.kept_copies());
+            assert!(
+                wrong.is_empty() && stale.is_empty(),
+                "{when}: {wrong:?} {stale:?}"
+            );
+        };
+        stands(&vault, "b is a page again");
 
         let vault = match next {
             ThenComes::HolonAddsALine => {
@@ -13470,40 +13439,35 @@ fn a_line_pasted_into_a_refused_page_file_comes_in(next: ThenComes) {
             }
             ThenComes::Restart => {
                 stop(&vault).await;
-                vault.store.files.arrives.lock().unwrap().insert(e.clone());
                 start_again(&errors, &vault).await
             }
         };
         vault.settle().await;
         vault.rest_after_scans().await;
         report(&vault, &format!("after {next:?}"));
-        let came = vault.store.world.block(&e).map(|e| e.parent_id);
-        assert_eq!(came, Some(b), "the store holds e below b");
-        assert!(holds(&b_org) && holds(&copy), "a file lost the pasted line");
-        let (wrong, stale, _) = vault.wrong_files(&vault.kept_copies());
-        assert!(wrong.is_empty() && stale.is_empty(), "{wrong:?} {stale:?}");
+        stands(&vault, &format!("after {next:?}"));
     });
 }
 
 // Each test forces one order of events, so none is a PBT.
 #[test]
-fn a_line_pasted_into_a_refused_page_file_comes_in_with_holons_next_write() {
-    a_line_pasted_into_a_refused_page_file_comes_in(ThenComes::HolonAddsALine);
+fn a_line_pasted_into_a_refused_page_file_stays_over_holons_next_write() {
+    a_line_pasted_into_a_refused_page_file_stays(ThenComes::HolonAddsALine);
 }
 
 #[test]
-fn a_line_pasted_into_a_refused_page_file_comes_in_with_the_next_save() {
-    a_line_pasted_into_a_refused_page_file_comes_in(ThenComes::SameTextSaved);
+fn a_line_pasted_into_a_refused_page_file_stays_over_the_next_save() {
+    a_line_pasted_into_a_refused_page_file_stays(ThenComes::SameTextSaved);
 }
 
 #[test]
-fn a_line_pasted_into_a_refused_page_file_comes_in_with_a_save_of_another_line() {
-    a_line_pasted_into_a_refused_page_file_comes_in(ThenComes::AnotherLineSaved);
+fn a_line_pasted_into_a_refused_page_file_stays_over_a_save_of_another_line() {
+    a_line_pasted_into_a_refused_page_file_stays(ThenComes::AnotherLineSaved);
 }
 
 #[test]
-fn a_line_pasted_into_a_refused_page_file_comes_in_with_a_restart() {
-    a_line_pasted_into_a_refused_page_file_comes_in(ThenComes::Restart);
+fn a_line_pasted_into_a_refused_page_file_stays_over_a_restart() {
+    a_line_pasted_into_a_refused_page_file_stays(ThenComes::Restart);
 }
 
 /// Why the old file of e does not hold a line that Holon has below e.
