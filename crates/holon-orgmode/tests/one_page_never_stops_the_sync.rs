@@ -12,10 +12,12 @@
 //! @pbt covers one-page-never-stops-the-sync — a page that cannot go on holds
 //! back no other page, also over a restart
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -67,7 +69,13 @@ enum Step {
     MakePage(usize),
     /// The user deletes the file of a line.
     Lose(usize),
-    /// The user saves the text of the line `of` in the file of the page `into`.
+    /// The user saves a text that no watcher reports, and the file system does
+    /// not `answer` for the file until one poll is over.
+    SaveUnanswered(usize, Text, Answer),
+    /// Holon makes a page whose name is the one of the file `Other`.
+    TakeName,
+    /// The user saves the text of the line `of`, which has no file of its own,
+    /// in the file of the page `into`.
     SaveOther {
         into: usize,
         of: usize,
@@ -80,33 +88,64 @@ enum Step {
     Restart,
 }
 
+/// What fails for a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    NoRead,
+    NoStat,
+}
+
+/// The reads one step may take; a pass that repeats itself takes more.
+const MOST_READS: usize = 500;
+
 /// The real files, with a count of the page texts Holon read.
 #[derive(Default)]
 pub(crate) struct CountedReads {
-    texts: AtomicUsize,
     pub(crate) power: org_vault_double::Power,
     /// No file can be removed.
     pub(crate) keeps_files: AtomicBool,
+    reads: AtomicUsize,
+    /// The count when the present step began.
+    before: AtomicUsize,
+    fails: Mutex<HashMap<PathBuf, Answer>>,
 }
 
 impl CountedReads {
     fn count(&self) -> usize {
-        self.texts.load(Ordering::SeqCst)
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    fn begin_step(&self) {
+        self.before.store(self.count(), Ordering::SeqCst);
+    }
+
+    fn read_of(&self, path: &Path) -> std::io::Result<()> {
+        let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        let read = read - self.before.load(Ordering::SeqCst);
+        assert!(read <= MOST_READS, "the sync stands still: {read} reads");
+        self.answer(path, Answer::NoRead)
+    }
+
+    fn answer(&self, path: &Path, of: Answer) -> std::io::Result<()> {
+        match self.fails.lock().unwrap().get(path) == Some(&of) {
+            true => Err(std::io::Error::other("the file system does not answer")),
+            false => Ok(()),
+        }
     }
 }
 
 #[async_trait]
 impl FileSystem for CountedReads {
     async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
-        self.texts.fetch_add(1, Ordering::SeqCst);
+        self.read_of(path)?;
         RealFileSystem.read_to_string(path).await
     }
     async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        self.texts.fetch_add(1, Ordering::SeqCst);
+        self.read_of(path)?;
         RealFileSystem.read(path).await
     }
     async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
-        self.texts.fetch_add(1, Ordering::SeqCst);
+        self.read_of(path)?;
         RealFileSystem.read_stamped(path).await
     }
     async fn write_if_unchanged(
@@ -175,6 +214,7 @@ impl FileSystem for CountedReads {
         RealFileSystem.scan_directory(root).await
     }
     async fn metadata(&self, path: &Path) -> std::io::Result<FileMeta> {
+        self.answer(path, Answer::NoStat)?;
         RealFileSystem.metadata(path).await
     }
     fn exists(&self, path: &Path) -> bool {
@@ -301,21 +341,60 @@ async fn other_pages_go_on(v: &mut Vault, n: usize) {
         "{in_holon:?} is not in the file of its page: {file}"
     );
 
-    let other = v.path.with_file_name("Other.org");
     let in_file = format!("in the file {n}");
+    let other = write_other(v, &in_file);
+    assert!(read(v, &other).await, "the file of another page is refused");
+    assert_eq!(
+        other_in_holon(v),
+        in_file,
+        "the file of another page is not read in"
+    );
+}
+
+/// The user saves the file of the page `Other`.
+fn write_other(v: &Vault, words: &str) -> PathBuf {
+    let other = v.path.with_file_name("Other.org");
     std::fs::write(
         &other,
         format!(
             ":PROPERTIES:\n:ID: 20261225T120000\n:END:\n#+TITLE: Other\n* \
-             {in_file}\n:PROPERTIES:\n:ID: 20261225T120000c\n:END:\n"
+             {words}\n:PROPERTIES:\n:ID: 20261225T120000c\n:END:\n"
         ),
     )
     .unwrap();
-    assert!(read(v, &other).await, "the file of another page is refused");
-    let stored = v.store.lock().unwrap()[&EntityUri::block("20261225T120000c")]
+    other
+}
+
+fn other_in_holon(v: &Vault) -> String {
+    v.store.lock().unwrap()[&EntityUri::block("20261225T120000c")]
         .content
-        .clone();
-    assert_eq!(stored, in_file, "the file of another page is not read in");
+        .clone()
+}
+
+/// The file `Other` keeps its text, and the user has a notice.
+async fn take_name(v: &mut Vault) {
+    let other = v.path.with_file_name("Other.org");
+    let before = std::fs::read_to_string(&other).unwrap();
+    let page = EntityUri::block("20261229T120000");
+    let mut row = Block::new_text(page.clone(), EntityUri::no_parent(), "Other");
+    row.set_page(true);
+    v.put(row);
+    let line = Block::new_text(
+        EntityUri::block("20261229T120000c"),
+        page.clone(),
+        "without a file",
+    );
+    v.put(line.clone());
+    let notices = v.disclosures.calls().len();
+    let block = BlockDelta::Upsert {
+        block: line,
+        prev: None,
+    };
+    changed(v, &page, block).await;
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), before);
+    let notices = v.disclosures.calls().split_off(notices);
+    println!("a taken name: {notices:?}");
+    assert!(!notices.is_empty(), "no notice for a page without a file");
 }
 
 impl Page {
@@ -324,35 +403,79 @@ impl Page {
         std::fs::write(&self.path, &self.on_disk).unwrap();
         let before = v.disclosures.calls().len();
         let readable = read(v, &self.path).await;
-        let notices = v.disclosures.calls().split_off(before);
         // Holon does not read the same text a second time.
-        if known == self.on_disk {
-            return;
+        if known != self.on_disk {
+            assert_eq!(readable, matches!(saved, Text::Line(_)), "{saved:?}");
+            self.saved(v, saved, before);
         }
+    }
+
+    /// Holon has read the text `saved` of the user; `before` is the number of
+    /// notices before that.
+    fn saved(&mut self, v: &Vault, saved: Text, before: usize) {
         self.refused = matches!(saved, Text::Unreadable);
         self.foreign = false;
-        match saved {
-            Text::Unreadable => {
-                assert!(!readable, "Holon read the unreadable text");
+        let Text::Line(w) = saved else {
+            return;
+        };
+        if self.is_line {
+            // The text Holon holds of the page is no news for the user, nor is
+            // the text the file had before.
+            if ![&self.words, &self.base].contains(&&words(w)) {
+                let notices = v.disclosures.calls().split_off(before);
+                assert!(
+                    notices.contains(&format!("overruled {}", self.id)),
+                    "no notice for the old file of a line: {notices:?}"
+                );
+                self.saved_as_line.push(self.on_disk.clone());
             }
-            Text::Line(w) => {
-                assert!(readable, "Holon refused {:?}", self.on_disk);
-                // The text Holon holds of the page is no news for the user, nor
-                // is the text the file had before.
-                if self.is_line && ![&self.words, &self.base].contains(&&words(w)) {
-                    assert!(
-                        notices.contains(&format!("overruled {}", self.id)),
-                        "no notice for the old file of a line: {notices:?}"
-                    );
-                    self.saved_as_line.push(self.on_disk.clone());
-                } else if !self.is_line {
-                    if self.words == self.base {
-                        self.words = words(w);
-                        self.base = words(w);
-                    }
-                    self.settled(v, &notices);
-                }
+            return;
+        }
+        let in_holon = v.store.lock().unwrap()[&self.child()].content.clone();
+        if self.words == self.base {
+            self.words = words(w);
+        } else {
+            let copies = self.copies().concat();
+            for text in [&words(w), &self.words] {
+                assert!(
+                    in_holon == *text || *text == self.base || copies.contains(text.as_str()),
+                    "{text:?} is lost: Holon has {in_holon:?}, the copies {copies:?}"
+                );
             }
+            self.on_disk = std::fs::read_to_string(&self.path).unwrap();
+            self.words = in_holon;
+        }
+        self.base = self.words.clone();
+        self.unconfirmed = false;
+        self.owes = false;
+    }
+
+    /// The other pages go on while the file of this page gives no answer, and
+    /// Holon takes the text when it does.
+    async fn save_unanswered(
+        &mut self,
+        v: &mut Vault,
+        fs: &CountedReads,
+        n: usize,
+        saved: Text,
+        fails: Answer,
+    ) {
+        let known = std::mem::replace(&mut self.on_disk, text(n, saved));
+        std::fs::write(&self.path, &self.on_disk).unwrap();
+        fs.fails.lock().unwrap().insert(self.path.clone(), fails);
+        let before = v.disclosures.calls().len();
+        let words = format!("unreported {before}");
+        write_other(v, &words);
+        poll(v).await;
+        assert_eq!(
+            other_in_holon(v),
+            words,
+            "the poll stops at the file of another page"
+        );
+        fs.fails.lock().unwrap().clear();
+        poll(v).await;
+        if known != self.on_disk {
+            self.saved(v, saved, before);
         }
     }
 
@@ -426,6 +549,8 @@ impl Page {
     fn lose(&mut self) {
         std::fs::remove_file(&self.path).unwrap();
         self.on_disk.clear();
+        self.refused = false;
+        self.foreign = false;
     }
 
     async fn save_other(&mut self, v: &mut Vault, of: usize, w: u8) {
@@ -457,6 +582,8 @@ impl Page {
         };
         if self.is_line {
             changed(v, &EntityUri::block(DOC_ID), block).await;
+            let notes = std::fs::read_to_string(&v.path).unwrap();
+            assert!(notes.contains(&self.words), "{notes}");
             return;
         }
         changed(v, &self.id, block).await;
@@ -468,6 +595,16 @@ impl Page {
 
     fn child(&self) -> EntityUri {
         EntityUri::block(&format!("{}c", self.id.id()))
+    }
+
+    /// The texts of the conflict copies of the file.
+    fn copies(&self) -> Vec<String> {
+        std::fs::read_dir(self.path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| holon_core::conflict_copy::is_copy_of(p, &self.path))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect()
     }
 
     /// Nothing the user or Holon wrote is lost.
@@ -508,12 +645,7 @@ impl Page {
                 self.on_disk
             );
         }
-        let copies: Vec<String> = std::fs::read_dir(self.path.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|p| holon_core::conflict_copy::is_copy_of(p, &self.path))
-            .map(|p| std::fs::read_to_string(p).unwrap())
-            .collect();
+        let copies = self.copies();
         for saved in &self.saved_as_line {
             assert!(
                 copies.contains(saved),
@@ -584,8 +716,13 @@ async fn run(steps: &[Step]) {
         page.save(&mut v, n, Text::Line(0)).await;
         pages.push(page);
     }
+    let mut name_taken = false;
+    write_other(&v, "at the start");
+    let other = v.path.with_file_name("Other.org");
+    read(&mut v, &other).await;
     for (n, step) in steps.iter().enumerate() {
         let what = format!("step {n}, {step:?}");
+        fs.begin_step();
         usual(&what, async {
             match *step {
                 Step::Save(p, text) => pages[p].save(&mut v, p, text).await,
@@ -593,10 +730,21 @@ async fn run(steps: &[Step]) {
                 Step::MakeLine(p) => pages[p].make_line(&mut v).await,
                 Step::MakePage(p) if !pages[p].is_line || pages[p].refused => {}
                 Step::MakePage(p) => pages[p].make_page(&mut v).await,
+                Step::Lose(p) if !pages[p].is_line || pages[p].on_disk.is_empty() => {}
                 Step::Lose(p) => {
                     pages[p].lose();
                     read(&mut v, &pages[p].path).await;
                 }
+                Step::SaveUnanswered(p, text, fails) => {
+                    pages[p].save_unanswered(&mut v, &fs, p, text, fails).await
+                }
+                Step::TakeName if name_taken => {}
+                Step::TakeName => {
+                    take_name(&mut v).await;
+                    name_taken = true;
+                }
+                Step::SaveOther { into, of, .. }
+                    if into == of || !pages[of].is_line || !pages[of].on_disk.is_empty() => {}
                 Step::SaveOther { into, of, words } => {
                     pages[into].save_other(&mut v, of, words).await;
                 }
@@ -625,11 +773,18 @@ fn check(steps: &[Step]) {
 
 fn step() -> impl Strategy<Value = Step> {
     let text = prop_oneof![Just(Text::Unreadable), (0u8..3).prop_map(Text::Line),];
+    let fails = prop_oneof![Just(Answer::NoRead), Just(Answer::NoStat)];
     prop_oneof![
-        5 => (0..PAGES, text).prop_map(|(p, t)| Step::Save(p, t)),
-        2 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::Edit(p, w)),
-        2 => (0..PAGES).prop_map(Step::MakeLine),
-        1 => (0..PAGES).prop_map(Step::MakePage),
+        5 => (0..PAGES, text.clone()).prop_map(|(p, t)| Step::Save(p, t)),
+        3 => (0..PAGES).prop_map(Step::MakeLine),
+        2 => (0..PAGES).prop_map(Step::MakePage),
+        3 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::Edit(p, w)),
+        3 => (0..PAGES).prop_map(Step::Lose),
+        3 => (0..PAGES, 0..PAGES, 0u8..3)
+            .prop_map(|(into, of, words)| Step::SaveOther { into, of, words }),
+        1 => (0..PAGES, text, fails).prop_map(|(p, t, f)| Step::SaveUnanswered(p, t, f)),
+        1 => Just(Step::TakeName),
+        1 => Just(Step::Poll),
         1 => Just(Step::Restart),
     ]
 }
@@ -826,6 +981,31 @@ fn a_page_that_takes_a_line_of_another_page_is_not_set_aside() {
     .filter_map(|copy| rt.block_on(page_0_takes_a_line(copy)).err())
     .collect();
     assert!(reds.is_empty(), "{reds:#?}");
+}
+
+#[test]
+fn a_file_that_gives_no_answer_stops_no_other_page() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        // The poll takes the files in the order of a hash map.
+        for _ in 0..8 {
+            check(&[Step::SaveUnanswered(0, Text::Line(1), fails)]);
+        }
+    }
+}
+
+#[test]
+fn a_page_whose_name_is_taken_stops_no_other_page() {
+    check(&[Step::TakeName, Step::Poll, Step::Restart]);
+}
+
+#[test]
+fn a_page_that_is_set_aside_waits_again_after_a_restart() {
+    page_1_gets_the_text_of_a_line(&[], &[Step::Edit(1, 7), Step::Restart]);
+}
+
+#[test]
+fn a_page_that_is_set_aside_goes_on_after_a_good_save() {
+    page_1_gets_the_text_of_a_line(&[], &[Step::Edit(1, 7), Step::Save(1, Text::Line(2))]);
 }
 
 #[test]
