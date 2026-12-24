@@ -52,12 +52,12 @@ use proptest::prelude::*;
 // --- Harness ---------------------------------------------------------------
 
 /// Stand up the faithful prod block schema on a fresh in-memory db.
-async fn block_schema() -> DbHandle {
+pub(crate) async fn block_schema() -> DbHandle {
     let (_backend, handle) = TursoBackend::new_in_memory().await.expect("in-memory db");
     std::mem::forget(_backend);
     handle
         .execute_ddl(
-            "CREATE TABLE block_raw (id TEXT PRIMARY KEY, properties TEXT NOT NULL DEFAULT '{}')",
+            "CREATE TABLE block_raw (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL DEFAULT '', sort_key TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', properties TEXT NOT NULL DEFAULT '{}')",
         )
         .await
         .unwrap();
@@ -88,7 +88,7 @@ async fn block_schema() -> DbHandle {
     reconcile_named_view(
         &handle,
         "block",
-        "SELECT b.id, b.properties, COALESCE(rq.vals,'[]') AS requires, COALESCE(tg.vals,'[]') AS \
+        "SELECT b.id, b.parent_id, b.sort_key, b.content, b.properties, COALESCE(rq.vals,'[]') AS requires, COALESCE(tg.vals,'[]') AS \
          tags FROM block_raw b LEFT OUTER JOIN block_requires_agg rq ON rq.source_id = b.id LEFT \
          OUTER JOIN block_tags_agg tg ON tg.source_id = b.id WHERE b.id != 'sentinel:no_parent'",
     )
@@ -98,10 +98,10 @@ async fn block_schema() -> DbHandle {
 }
 
 /// The stored `task_state` and `task_state_category`.
-type StoredState = (Option<&'static str>, Option<&'static str>);
+pub(crate) type StoredState = (Option<&'static str>, Option<&'static str>);
 
-const TODO: StoredState = (Some("TODO"), None);
-const STATES: [StoredState; 11] = [
+pub(crate) const TODO: StoredState = (Some("TODO"), None);
+pub(crate) const STATES: [StoredState; 11] = [
     TODO,
     (Some("DONE"), None),
     (Some("CANCELLED"), None),
@@ -130,7 +130,7 @@ fn properties((keyword, category): StoredState, gate: &str) -> String {
 /// `block_tags`) — the anti-join's correctness depends on deltas from all
 /// three.
 #[derive(Debug, Clone)]
-enum Mutation {
+pub(crate) enum Mutation {
     SetBlock {
         id: u8,
         state: StoredState,
@@ -157,81 +157,44 @@ enum Mutation {
     },
 }
 
-fn bid(id: u8) -> String {
+pub(crate) fn bid(id: u8) -> String {
     format!("b{id}")
 }
 
-async fn apply(handle: &DbHandle, m: &Mutation) {
-    match m {
-        Mutation::SetBlock { id, state, gate } => {
-            let props = properties(*state, gate);
-            handle
-                .execute(
-                    "INSERT INTO block_raw (id, properties) VALUES (?, ?) ON CONFLICT(id) DO \
-                     UPDATE SET properties = excluded.properties",
-                    vec![turso::Value::Text(bid(*id)), turso::Value::Text(props)],
-                )
-                .await
-                .unwrap();
-        }
+pub(crate) fn statement(m: &Mutation) -> (String, Vec<turso::Value>) {
+    let text = |text: &str| turso::Value::Text(text.to_string());
+    let (sql, params) = match m {
+        Mutation::SetBlock { id, state, gate } => (
+            "INSERT INTO block_raw (id, properties) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET \
+             properties = excluded.properties",
+            vec![text(&bid(*id)), text(&properties(*state, gate))],
+        ),
         Mutation::DeleteBlock { id } => {
-            handle
-                .execute(
-                    "DELETE FROM block_raw WHERE id = ?",
-                    vec![turso::Value::Text(bid(*id))],
-                )
-                .await
-                .unwrap();
+            ("DELETE FROM block_raw WHERE id = ?", vec![text(&bid(*id))])
         }
-        Mutation::AddRequires { block, required } => {
-            handle
-                .execute(
-                    "INSERT INTO block_requires (block_id, required_id) VALUES (?, ?)",
-                    vec![
-                        turso::Value::Text(bid(*block)),
-                        turso::Value::Text(bid(*required)),
-                    ],
-                )
-                .await
-                .unwrap();
-        }
-        Mutation::RemoveRequires { block, required } => {
-            handle
-                .execute(
-                    "DELETE FROM block_requires WHERE block_id = ? AND required_id = ?",
-                    vec![
-                        turso::Value::Text(bid(*block)),
-                        turso::Value::Text(bid(*required)),
-                    ],
-                )
-                .await
-                .unwrap();
-        }
-        Mutation::AddTag { block, tag } => {
-            handle
-                .execute(
-                    "INSERT INTO block_tags (block_id, tag) VALUES (?, ?)",
-                    vec![
-                        turso::Value::Text(bid(*block)),
-                        turso::Value::Text((*tag).into()),
-                    ],
-                )
-                .await
-                .unwrap();
-        }
-        Mutation::RemoveTag { block, tag } => {
-            handle
-                .execute(
-                    "DELETE FROM block_tags WHERE block_id = ? AND tag = ?",
-                    vec![
-                        turso::Value::Text(bid(*block)),
-                        turso::Value::Text((*tag).into()),
-                    ],
-                )
-                .await
-                .unwrap();
-        }
-    }
+        Mutation::AddRequires { block, required } => (
+            "INSERT INTO block_requires (block_id, required_id) VALUES (?, ?)",
+            vec![text(&bid(*block)), text(&bid(*required))],
+        ),
+        Mutation::RemoveRequires { block, required } => (
+            "DELETE FROM block_requires WHERE block_id = ? AND required_id = ?",
+            vec![text(&bid(*block)), text(&bid(*required))],
+        ),
+        Mutation::AddTag { block, tag } => (
+            "INSERT INTO block_tags (block_id, tag) VALUES (?, ?)",
+            vec![text(&bid(*block)), text(tag)],
+        ),
+        Mutation::RemoveTag { block, tag } => (
+            "DELETE FROM block_tags WHERE block_id = ? AND tag = ?",
+            vec![text(&bid(*block)), text(tag)],
+        ),
+    };
+    (sql.to_string(), params)
+}
+
+async fn apply(handle: &DbHandle, m: &Mutation) {
+    let (sql, params) = statement(m);
+    handle.execute(&sql, params).await.unwrap();
 }
 
 /// Sorted `id`s of a SELECT executed FRESH (bypassing every matview cache).
@@ -322,7 +285,7 @@ fn antijoin() -> String {
 
 // --- Generators ------------------------------------------------------------
 
-fn mutation_strategy() -> impl Strategy<Value = Mutation> {
+pub(crate) fn mutation_strategy() -> impl Strategy<Value = Mutation> {
     let id = 0u8..6u8;
     prop_oneof![
         (
@@ -347,7 +310,7 @@ fn mutations_strategy() -> impl Strategy<Value = Vec<Mutation>> {
     prop::collection::vec(mutation_strategy(), 1..10)
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

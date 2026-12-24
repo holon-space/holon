@@ -38,6 +38,7 @@ mod property_kinds_migration;
 mod quarantine_record;
 mod rebuilt_table_drift;
 mod recursive_cte_page_boundary;
+mod requirement_targets_watch_pbt;
 mod recursive_cte_shape_architecture;
 mod replace_into_matview_base;
 mod schema_catalog_boot;
