@@ -1994,9 +1994,11 @@ impl FileSync {
             self.marked.insert(file_key(key), mark);
         }
         self.keep_learned(run, end);
+        self.jobs_hear_of_late_end(run, end);
         rows.extend(self.forgot(
             std::mem::take(&mut end.forgot),
             std::mem::take(&mut end.forgot_rows),
+            Some(&run.ended_late),
         ));
         rows.extend(self.marks_go_back(
             std::mem::take(&mut end.take_back),
@@ -2224,15 +2226,47 @@ impl FileSync {
         }
     }
 
-    /// A job that hangs beside this one can name the lines that this one took
-    /// into its page. Lines that Holon wrote were not cut by anybody.
-    fn hung_jobs_learn(&mut self, run: &Running, changes: &[RecordChange]) {
+    /// The jobs that run read the records from before this end.
+    fn jobs_hear_of_late_end(&mut self, run: &Running, end: &JobEnd) {
+        if planted_faults::fault!(
+            "holon-file-sync::a-job-does-not-hear-that-a-job-that-hung-ended",
+            !run.hung,
+            true
+        ) {
+            return;
+        }
+        let changes = || end.after.iter().flat_map(|a| &a.changes);
+        // The record of the file itself is the first one.
+        let own = changes().find_map(|c| match c {
+            RecordChange::Record(record) => Some(&record.file),
+            _ => None,
+        });
+        let files = end.opened.iter().map(|r| &r.file).chain(own);
+        let slots = changes().filter_map(|c| match c {
+            RecordChange::Slot(row) => Some((Holder::Slot(row.name.clone()), None)),
+            _ => None,
+        });
+        let late: BTreeMap<_, _> = files
+            .map(|f| (Holder::Record(f.clone()), self.records.get(f).cloned()))
+            .chain(slots)
+            .collect();
+        for job in self.running.values_mut() {
+            for (holder, before) in &late {
+                let heard = job.ended_late.entry(holder.clone());
+                heard.or_insert_with(|| before.clone());
+            }
+        }
+    }
+
+    /// The lines that a job took into its page. Lines that Holon wrote were not
+    /// cut by anybody.
+    fn lines_taken(&self, run: &Running, changes: &[RecordChange]) -> BTreeSet<LineId> {
         if planted_faults::fault!(
             "holon-file-sync::a-line-that-holon-wrote-counts-as-pasted-for-a-hung-job",
             matches!(&*run.transition, WRITE_OUT | PAGE_LOST),
             false
         ) {
-            return;
+            return BTreeSet::new();
         }
         let of_page = |record: &FileRecord| {
             let mut lines = self.lines_of_base(&record.base);
@@ -2265,6 +2299,11 @@ impl FileSync {
                 taken.extend(row.pasted.iter().filter(new).cloned());
             }
         }
+        taken
+    }
+
+    /// A job that hangs can name the lines that another one took.
+    fn hung_jobs_learn(&mut self, taken: &BTreeSet<LineId>) {
         if planted_faults::fault!(
             "holon-file-sync::a-line-that-another-file-took-during-a-hung-job-looks-cut",
             false,
@@ -2325,7 +2364,12 @@ impl FileSync {
     }
 
     /// The marks that a job saved before its store change.
-    pub(super) fn forgot(&mut self, records: Vec<FileRecord>, saved: Vec<NoFile>) -> Vec<Row> {
+    pub(super) fn forgot(
+        &mut self,
+        records: Vec<FileRecord>,
+        saved: Vec<NoFile>,
+        ended_late: Option<&BTreeMap<Holder, Option<Arc<FileRecord>>>>,
+    ) -> Vec<Row> {
         let mut after = After {
             rows_learn: (saved.iter())
                 .map(|row| (row.page.clone(), copies(&row.lines).into_iter().collect()))
@@ -2333,8 +2377,8 @@ impl FileSync {
             ..After::default()
         };
         let learn = self.rows_learn(&records, &mut after);
-        let mut rows = self.other_files_learn(records, true, None);
-        rows.extend(self.other_files_learn(learn, false, None));
+        let mut rows = self.other_files_learn(records, true, None, ended_late);
+        rows.extend(self.other_files_learn(learn, false, None, ended_late));
         // The job wrote the row of a page that has none any more.
         let ended = saved.iter().map(|row| &row.page);
         let ended = ended.filter(|page| !self.no_file.contains_key(page));
@@ -2382,17 +2426,120 @@ impl FileSync {
         rows
     }
 
+    /// So can the records and slots of the jobs that ended late during this one.
+    fn late_ends_learn(
+        &mut self,
+        run: &Running,
+        taken: &BTreeSet<LineId>,
+        store: Option<(StoreDoc, ChangeNo)>,
+    ) -> Vec<Row> {
+        let mut records = Vec::new();
+        let mut rows = Vec::new();
+        for holder in run.ended_late.keys() {
+            match holder {
+                Holder::Record(file) => {
+                    let unsaved = self.unsaved_record(file);
+                    let Some(now) = unsaved.or_else(|| self.records.get(file)) else {
+                        continue;
+                    };
+                    let named = self.lines_of_record(now);
+                    let marks = taken.intersection(&named);
+                    let lines: BTreeMap<_, _> =
+                        marks.map(|id| (id.clone(), LineMark::Copy)).collect();
+                    if !lines.is_empty() {
+                        records.push(FileRecord {
+                            lines,
+                            ..FileRecord::clone(now)
+                        });
+                    }
+                }
+                Holder::Slot(name) => {
+                    let unsaved = self.unsaved_slots().filter(|row| row.name == *name);
+                    let Some(now) = unsaved.last().or_else(|| self.slots.get(name)) else {
+                        continue;
+                    };
+                    let mut next = now.clone();
+                    let named = self.lines_of_base(&now.old);
+                    next.pasted.extend(taken.intersection(&named).cloned());
+                    if next != *now {
+                        let key = self.file_of_slot(now).as_str().to_string();
+                        let changes = Pending {
+                            changes: vec![RecordChange::Slot(next)],
+                            needs: self.needs_of_saves(&key),
+                            ..Pending::default()
+                        };
+                        rows.extend(self.pending_rows(&key, changes, None));
+                    }
+                }
+                other => unreachable!("no job ends with {other:?}"),
+            }
+        }
+        rows.extend(self.other_files_learn(records, false, store, None));
+        rows
+    }
+
+    /// What the saves of this file that did not end yet wait for.
+    fn needs_of_saves(&self, key: &str) -> BTreeMap<String, i64> {
+        let saves = self.saving.values().chain(self.pending.values());
+        let mut needs = BTreeMap::new();
+        for (doc, no) in saves.filter(|s| s.of.contains(key)).flat_map(|s| &s.needs) {
+            let most = needs.entry(doc.clone()).or_insert(*no);
+            *most = (*most).max(*no);
+        }
+        needs
+    }
+
     /// The marks that a job made in the records of other files, put into the
     /// records of now: one of them can be newer than the one that the job read.
+    /// `ended_late`: see [`Running::ended_late`]; `None` when no job read the
+    /// records. A mark that the job read is not its own.
     fn other_files_learn(
         &mut self,
         records: Vec<FileRecord>,
         saved: bool,
         store: Option<(StoreDoc, ChangeNo)>,
+        ended_late: Option<&BTreeMap<Holder, Option<Arc<FileRecord>>>>,
     ) -> Vec<Row> {
         let mut rows = Vec::new();
         for record in records {
             let key = record.file.as_str().to_string();
+            let unsaved = planted_faults::fault!(
+                "holon-file-sync::a-save-that-runs-takes-the-marks-of-another-job-away",
+                self.unsaved_record(&record.file).cloned(),
+                None
+            );
+            let read = ended_late.and_then(|late| {
+                match late.get(&Holder::Record(record.file.clone())) {
+                    Some(before) => before.clone(),
+                    None => (unsaved.as_ref()).and(self.records.get(&record.file).cloned()),
+                }
+            });
+            let mut marks = planted_faults::fault!(
+                "holon-file-sync::the-net-forgets-the-marks-that-a-job-made-in-another-file",
+                record.lines.clone(),
+                BTreeMap::new()
+            );
+            if let Some(read) = read {
+                marks.retain(|id, mark| {
+                    planted_faults::fault!(
+                        "holon-file-sync::a-mark-that-a-late-end-took-off-comes-back",
+                        read.lines.get(id) != Some(mark),
+                        true
+                    )
+                });
+            }
+            if let Some(unsaved) = unsaved {
+                let mut next = FileRecord::clone(&unsaved);
+                learn(&mut next, &marks);
+                if next != *unsaved {
+                    let changes = Pending {
+                        changes: vec![RecordChange::Record(Arc::new(next))],
+                        needs: self.needs_of_saves(&key),
+                        ..Pending::default()
+                    };
+                    rows.extend(self.pending_rows(&key, changes, None));
+                }
+            }
             let Some(now) = self.records.get(&record.file) else {
                 if saved && !self.has_record(&record.file) {
                     let (file, page) = (record.file, record.page);
@@ -2402,11 +2549,6 @@ impl FileSync {
                 continue;
             };
             let mut next = FileRecord::clone(now);
-            let marks = planted_faults::fault!(
-                "holon-file-sync::the-net-forgets-the-marks-that-a-job-made-in-another-file",
-                record.lines.clone(),
-                BTreeMap::new()
-            );
             learn(&mut next, &marks);
             let new = (next.lines.iter())
                 .filter(|(id, mark)| now.lines.get(*id) != Some(*mark))
@@ -2906,7 +3048,8 @@ impl FileSync {
                         after.changes.push(RecordChange::Notes(notes));
                     }
                 }
-                self.hung_jobs_learn(run, &after.changes);
+                let taken = self.lines_taken(run, &after.changes);
+                self.hung_jobs_learn(&taken);
                 // The record of the file itself is the first one.
                 let mut others = Vec::new();
                 let mut own = false;
@@ -2919,10 +3062,19 @@ impl FileSync {
                         own = true;
                         true
                     }
+                    // Its row from before the late end, with a mark that is in
+                    // `taken`.
+                    RecordChange::Slot(row) => planted_faults::fault!(
+                        "holon-file-sync::a-job-puts-the-old-row-of-a-slot-over-a-late-one",
+                        !run.ended_late.contains_key(&Holder::Slot(row.name.clone())),
+                        true
+                    ),
                     _ => true,
                 });
                 others.extend(self.rows_learn(&others, &mut after));
-                rows.extend(self.other_files_learn(others, false, after.store.clone()));
+                let (store, late) = (after.store.clone(), Some(&run.ended_late));
+                rows.extend(self.other_files_learn(others, false, store.clone(), late));
+                rows.extend(self.late_ends_learn(run, &taken, store));
                 let back = self.pages_with_a_file_again(&after);
                 after.changes.extend(back);
                 // This job runs only when the page changed since the answer.

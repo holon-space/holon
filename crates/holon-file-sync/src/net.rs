@@ -204,6 +204,9 @@ struct Running {
     /// What other jobs found out about lines since the start of this one, which
     /// hangs: its own record does not know it.
     learned: BTreeMap<LineId, LineMark>,
+    /// The records and slots of the jobs that hung and ended while this one
+    /// runs, each with the record that the memory had before.
+    ended_late: BTreeMap<Holder, Option<Arc<FileRecord>>>,
 }
 
 impl Running {
@@ -2112,6 +2115,10 @@ impl FileSync {
     ) -> Vec<Row> {
         let (doc, no) = match store {
             Some((doc, no)) => (doc_subject(&doc), i64::try_from(no.0).expect("fits")),
+            None if !new.needs.is_empty() => {
+                let (doc, no) = new.needs.first_key_value().expect("not empty");
+                (doc.clone(), *no)
+            }
             None if key == NOTES => ("Global".to_string(), 0),
             None => {
                 let mut changes = new.changes.iter();
@@ -2448,6 +2455,7 @@ impl FileSync {
                     .as_ref()
                     .and_then(|g| g.record.as_ref()?.being_taken_in),
                 learned: BTreeMap::new(),
+                ended_late: BTreeMap::new(),
             },
         );
         Effect { id, work, given }
@@ -6772,7 +6780,7 @@ mod tests {
             let mut after = After::default();
             if saved {
                 let rows = Vec::from_iter(had_row.then(|| marked_row.clone()));
-                hand.sync.forgot(records, rows);
+                hand.sync.forgot(records, rows, None);
                 let of_row = hand.sync.no_file.get(&of_page.page).map(|r| &r.lines);
                 let of_record = hand.sync.records.get(&of_page.file).map(|r| &r.lines);
                 assert_eq!(of_row, has_row.then_some(&both), "{case}");
@@ -6794,6 +6802,15 @@ mod tests {
             let of_record = given_back.iter().map(|r| &r.lines);
             assert_eq!(of_record.collect::<Vec<_>>(), wished, "{case}");
         }
+    }
+
+    /// When a job that hung ends: after the other job, or while that one runs.
+    /// Its save can still run at the end of the other job.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum LateEnd {
+        After,
+        During,
+        SavedAfter,
     }
 
     // Example, not a PBT: how the other job tells of the line and what the late
@@ -6885,7 +6902,9 @@ mod tests {
             base: old.base.clone(),
             ..taken.clone()
         };
-        for other in &others {
+        let whens = [LateEnd::After, LateEnd::During, LateEnd::SavedAfter];
+        let mut wrong = Vec::new();
+        for (other, when) in others.iter().flat_map(|o| whens.map(|when| (o, when))) {
             for wrote in [false, true] {
                 let mut hand = Hand::start(Loaded {
                     files: vec![record(&shown("0", 0)), old.clone()],
@@ -6943,6 +6962,36 @@ mod tests {
                 };
                 let files = [record(&a_now), of_b(&newer, &[])];
                 until_runs(&mut hand, other.kind, "a.org", &files, None);
+                let late_end = |hand: &mut Hand, disk: &mut FileRecord| {
+                    let end = if wrote {
+                        // The job saved it before its first step.
+                        *disk = opened.clone();
+                        JobEnd {
+                            opened: Some(opened.clone()),
+                            failed: Some(Reason("the disk is slow".into())),
+                            ..JobEnd::default()
+                        }
+                    } else {
+                        JobEnd {
+                            seen: Some(DiskSeen::Text(newer.clone())),
+                            after: Some(After {
+                                changes: vec![RecordChange::Record(Arc::new(taken.clone()))],
+                                ..After::default()
+                            }),
+                            ..JobEnd::default()
+                        }
+                    };
+                    end_job(hand, b.as_str(), end);
+                };
+                if when != LateEnd::After {
+                    late_end(&mut hand, &mut disk);
+                }
+                if when == LateEnd::During {
+                    save(&mut hand, &mut disk);
+                }
+                if other.told_before {
+                    disk = marked.clone();
+                }
                 let of_a = FileRecord {
                     lines: copies(if other.copy { &["cut"] } else { &[] }),
                     ..record(&text)
@@ -6963,35 +7012,23 @@ mod tests {
                 };
                 end_job(&mut hand, file().as_str(), end);
                 save(&mut hand, &mut disk);
-                let end = if wrote {
-                    // The job saved it before its first step.
-                    disk = opened.clone();
-                    JobEnd {
-                        opened: Some(opened.clone()),
-                        failed: Some(Reason("the disk is slow".into())),
-                        ..JobEnd::default()
-                    }
-                } else {
-                    JobEnd {
-                        seen: Some(DiskSeen::Text(newer.clone())),
-                        after: Some(After {
-                            changes: vec![RecordChange::Record(Arc::new(taken.clone()))],
-                            ..After::default()
-                        }),
-                        ..JobEnd::default()
-                    }
-                };
-                end_job(&mut hand, b.as_str(), end);
+                if when == LateEnd::After {
+                    late_end(&mut hand, &mut disk);
+                }
                 save(&mut hand, &mut disk);
                 let wished = FileRecord {
                     lines: copies(if other.marks { &["cut"] } else { &[] }),
                     ..if wrote { opened.clone() } else { taken.clone() }
                 };
-                let case = format!("{}, wrote {wrote}", other.case);
-                assert_eq!(*hand.sync.records[&b], wished, "the memory: {case}");
-                assert_eq!(disk, wished, "the disk: {case}\n{}", hand.table());
+                let case = format!("{}, wrote {wrote}, {when:?}", other.case);
+                for (place, is) in [("memory", &*hand.sync.records[&b]), ("disk", &disk)] {
+                    if *is != wished {
+                        wrong.push(format!("the {place}: {case}: {is:?}, wished {wished:?}"));
+                    }
+                }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     // Example, not a PBT: which of the two jobs takes in a slot is the whole
@@ -7007,10 +7044,10 @@ mod tests {
             pasted: pasted.clone(),
             ..row.clone()
         };
-        let lands = |change: RecordChange| {
+        let lands = |changes: Vec<RecordChange>| {
             End::Job(Box::new(JobEnd {
                 after: Some(After {
-                    changes: vec![change],
+                    changes,
                     ..After::default()
                 }),
                 ..JobEnd::default()
@@ -7022,7 +7059,27 @@ mod tests {
             ..record(on_disk)
         };
         let (b_old, b_new) = (shown("0", 4), shown("0 cut", 5));
-        for slot_is_late in [true, false] {
+        let whens = [LateEnd::After, LateEnd::During, LateEnd::SavedAfter];
+        let mut wrong = Vec::new();
+        // `told`: the take-in of the file knew the slot, and gives its row with
+        // the mark.
+        for (slot_is_late, told, when) in [(true, false), (true, true), (false, false)]
+            .into_iter()
+            .flat_map(|(late, told)| whens.map(|when| (late, told, when)))
+        {
+            // Ends both jobs; the late one is the first of the two.
+            let both_end = |hand: &mut Hand, late: (&str, End), other: (&str, End)| {
+                let (first, then) = match when {
+                    LateEnd::After => (other, late),
+                    LateEnd::During | LateEnd::SavedAfter => (late, other),
+                };
+                hand.end(first.0, first.1);
+                if when != LateEnd::SavedAfter {
+                    saves_end(hand);
+                }
+                hand.end(then.0, then.1);
+                saves_end(hand);
+            };
             let mut hand = Hand::start(Loaded {
                 files: vec![record(&shown("A", 1)), of_b(&b_old)],
                 slots: vec![row.clone()],
@@ -7042,25 +7099,32 @@ mod tests {
                 slot_starts(&mut hand, &b_old);
                 hangs(&mut hand, TAKE_SLOT);
                 file_starts(&mut hand);
-                hand.end(TAKE_IN, lands(taken));
-                saves_end(&mut hand);
-                let late = slot_with(&BTreeSet::new());
-                hand.end(TAKE_SLOT, lands(RecordChange::Slot(late)));
-                saves_end(&mut hand);
-                assert_eq!(hand.sync.slots[&row.name], slot_with(&cut));
+                let late = lands(vec![RecordChange::Slot(slot_with(&BTreeSet::new()))]);
+                let known = SlotRow {
+                    pasted: cut.clone(),
+                    ..row.clone()
+                };
+                let mut changes = vec![taken];
+                changes.extend(told.then_some(RecordChange::Slot(known)));
+                both_end(&mut hand, (TAKE_SLOT, late), (TAKE_IN, lands(changes)));
+                if hand.sync.slots[&row.name] != slot_with(&cut) {
+                    let is = &hand.sync.slots[&row.name];
+                    wrong.push(format!("the slot is late, {told}, {when:?}: {is:?}"));
+                }
             } else {
                 file_starts(&mut hand);
                 hangs(&mut hand, TAKE_IN);
                 slot_starts(&mut hand, &b_new);
-                hand.end(TAKE_SLOT, lands(RecordChange::Slot(slot_with(&cut))));
-                saves_end(&mut hand);
-                hand.end(TAKE_IN, lands(taken));
-                saves_end(&mut hand);
+                let other = lands(vec![RecordChange::Slot(slot_with(&cut))]);
+                both_end(&mut hand, (TAKE_IN, lands(vec![taken])), (TAKE_SLOT, other));
                 let marks = &hand.sync.records[&of_b(&b_new).file].lines;
                 let copy = (LineId::block("cut"), LineMark::Copy);
-                assert_eq!(*marks, BTreeMap::from([copy]));
+                if *marks != BTreeMap::from([copy]) {
+                    wrong.push(format!("the file is late, {when:?}: {marks:?}"));
+                }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     // Example, not a PBT: what the late write left on the disk and when it ends
