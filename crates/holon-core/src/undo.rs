@@ -458,8 +458,35 @@ impl UndoEntry {
         let entity_id = EntityUri::from_raw(&raw_id);
         let field = fwd.params.get("field").and_then(Value::as_string_owned)?;
         let new_text = fwd.params.get("value").and_then(Value::as_string_owned)?;
-        let old_text = inv.params.get("value").and_then(restored_text)?;
+        // The inverse of a typed text names the stored text, which can hold
+        // letters of another writer that the person did not see.
+        let old_text = match fwd.params.get(BEFORE_TEXT_PARAM) {
+            Some(before) => before.as_string_owned()?,
+            None => inv.params.get("value").and_then(restored_text)?,
+        };
         Some((entity_id, field, old_text, new_text))
+    }
+}
+
+/// The typed texts among `ops` go on with what their replay in the other
+/// direction changed in the store. `opposites` come in the order of that
+/// replay, one per typed text; `None` keeps an op as it is.
+fn follow_replay(ops: &mut [Operation], opposites: Vec<Option<Operation>>) {
+    let typed: Vec<_> = ops
+        .iter_mut()
+        .filter(|op| op.params.contains_key(BEFORE_TEXT_PARAM))
+        .collect();
+    // Without Loro only the forward side holds typed texts.
+    assert!(
+        typed.is_empty() || opposites.is_empty() || typed.len() == opposites.len(),
+        "{} typed texts, {} opposites",
+        typed.len(),
+        opposites.len()
+    );
+    for (op, opposite) in typed.into_iter().rev().zip(opposites) {
+        if let Some(opposite) = opposite {
+            op.params = opposite.params;
+        }
     }
 }
 
@@ -837,10 +864,13 @@ impl UndoStack {
 
     /// Remove the top undo entry after a *successful* inverse replay, moving it
     /// to the redo stack. Any open group is closed (its history point is
-    /// spent).
-    pub fn commit_undo(&mut self) -> Option<UndoEntry> {
+    /// spent). `opposites`: see [`follow_replay`].
+    pub fn commit_undo(&mut self, opposites: Vec<Option<Operation>>) -> Option<UndoEntry> {
         self.open = None;
-        let entry = self.undo.pop()?;
+        let mut entry = self.undo.pop()?;
+        if let Some((ops, _)) = entry.ops_mut() {
+            follow_replay(ops, opposites);
+        }
         self.redo.push(entry.clone());
         Some(entry)
     }
@@ -853,10 +883,13 @@ impl UndoStack {
     }
 
     /// Move the top redo entry back to the undo stack after a successful
-    /// forward replay.
-    pub fn commit_redo(&mut self) -> Option<UndoEntry> {
+    /// forward replay. `opposites`: see [`follow_replay`].
+    pub fn commit_redo(&mut self, opposites: Vec<Option<Operation>>) -> Option<UndoEntry> {
         self.open = None;
-        let entry = self.redo.pop()?;
+        let mut entry = self.redo.pop()?;
+        if let Some((_, inverse_ops)) = entry.ops_mut() {
+            follow_replay(inverse_ops, opposites);
+        }
         self.undo.push(entry.clone());
         Some(entry)
     }

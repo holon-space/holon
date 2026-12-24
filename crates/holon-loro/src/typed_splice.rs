@@ -8,7 +8,14 @@ use holon_api::InlineMark;
 use holon_api::MarkSpan;
 use holon_api::MarkedText;
 use holon_core::cell::TextOp;
-use holon_core::cell::compute_text_delta;
+
+fn diff(from: &[char], to: &[char]) -> Vec<similar::DiffOp> {
+    // The raw hook: `similar::capture_diff_slices` compacts the ops, and their
+    // positions then disagree with their order when letters repeat.
+    let mut diff = similar::algorithms::Capture::new();
+    let Ok(()) = similar::algorithms::myers::diff(&mut diff, from, 0..from.len(), to, 0..to.len());
+    diff.into_ops()
+}
 
 /// For each char of `from`, its place in `to`, when it is still there.
 fn places(from: &str, to: &str) -> Vec<Option<usize>> {
@@ -18,12 +25,7 @@ fn places(from: &str, to: &str) -> Vec<Option<usize>> {
     let from: Vec<char> = from.chars().collect();
     let to: Vec<char> = to.chars().collect();
     let mut places = vec![None; from.len()];
-    // The raw hook: `similar::capture_diff_slices` compacts the ops, and their
-    // positions then disagree with their order when letters repeat.
-    let mut diff = similar::algorithms::Capture::new();
-    let Ok(()) =
-        similar::algorithms::myers::diff(&mut diff, &from, 0..from.len(), &to, 0..to.len());
-    for op in diff.into_ops() {
+    for op in diff(&from, &to) {
         if let similar::DiffOp::Equal {
             old_index,
             new_index,
@@ -38,16 +40,48 @@ fn places(from: &str, to: &str) -> Vec<Option<usize>> {
     places
 }
 
-/// What the person changed when `before` became `typed`, as edits of `stored`
-/// to apply in this order. Only letters of `before` are deleted, and an insert
+/// What changed when the stored text `from` became the stored text `to`, last
+/// change first. A letter of another device between two changes is in none.
+pub(crate) fn stored_changes(from: &str, to: &str) -> Vec<TextOp> {
+    let from: Vec<char> = from.chars().collect();
+    let to: Vec<char> = to.chars().collect();
+    let mut changes = Vec::new();
+    for op in diff(&from, &to).into_iter().rev() {
+        let (gone, new) = (op.old_range(), op.new_range());
+        if matches!(op, similar::DiffOp::Equal { .. }) {
+            continue;
+        }
+        if !gone.is_empty() {
+            changes.push(TextOp::Delete {
+                pos_codepoint: gone.start,
+                len_codepoint: gone.len(),
+            });
+        }
+        if !new.is_empty() {
+            changes.push(TextOp::Insert {
+                pos_codepoint: gone.start,
+                text: to[new].iter().collect(),
+            });
+        }
+    }
+    changes
+}
+
+/// `changes` of the text `before`, last one first, as edits of `stored` to
+/// apply in this order. Only letters of `before` are deleted, and an insert
 /// goes behind the nearest letter to its left that is still stored.
 ///
 /// `trimmed`: the store holds `before` without its outer whitespace, which the
 /// editor still shows, so an insert brings back the whitespace to its left.
-pub(crate) fn typed_edits(before: &str, typed: &str, stored: &str, trimmed: bool) -> Vec<TextOp> {
+pub(crate) fn typed_edits(
+    changes: Vec<TextOp>,
+    before: &str,
+    stored: &str,
+    trimmed: bool,
+) -> Vec<TextOp> {
     let places = places(before, stored);
     let mut edits = Vec::new();
-    for change in compute_text_delta(before, typed) {
+    for change in changes {
         match change {
             TextOp::Delete {
                 pos_codepoint,
@@ -195,30 +229,4 @@ pub(crate) fn typed_marks(
     }
     holon_api::canonicalize_marks(&mut marks);
     Ok(marks)
-}
-
-/// `marks` of the text `from` as marks of the text `to`: each spans what is
-/// left of its letters, and is gone when none is left.
-pub(crate) fn carry_marks(
-    marks: &[MarkSpan],
-    from: &str,
-    to: &str,
-) -> anyhow::Result<Vec<MarkSpan>> {
-    let places = places(from, to);
-    let mut carried = Vec::new();
-    for span in marks {
-        let mut kept = places
-            .get(span.start..span.end)
-            .with_context(|| format!("{span:?} reaches past its text of {} chars", places.len()))?
-            .iter()
-            .flatten();
-        if let Some(first) = kept.next() {
-            carried.push(MarkSpan {
-                start: *first,
-                end: kept.next_back().unwrap_or(first) + 1,
-                mark: span.mark.clone(),
-            });
-        }
-    }
-    Ok(carried)
 }

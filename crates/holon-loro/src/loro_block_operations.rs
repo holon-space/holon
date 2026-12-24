@@ -55,7 +55,6 @@ use crate::LoroDocumentStore;
 use crate::loro_backend::LoroBackend;
 use crate::loro_document_store::DocScope;
 use crate::shared_tree::SharedTreeStore;
-use crate::typed_splice::carry_marks;
 
 /// Generic operations on Loro blocks.
 ///
@@ -606,33 +605,32 @@ impl LoroBlockOperations {
         };
         let block_uri = parse_block_id(id)?;
         let backend = self.find_doc_for_block(id).await?;
-        let spliced = match backend.splice_block_text(id, &before, &typed).await {
+        // Only an inverse restores text and marks as one value.
+        let replays = matches!(value, Value::Object(_));
+        let spliced = match backend
+            .splice_block_text(id, &before, &typed, replays)
+            .await
+        {
             Ok(spliced) => spliced,
             Err(ApiError::BlockNotFound { .. }) => return not_held(block_uri),
             Err(e) => return Err(format!("set_field('{field}'): {e}").into()),
         };
-        // Undo takes back what this write changed, so both sides name the
-        // marks of the store, the other device's among them.
-        let carried = |stored: &holon_api::MarkedText, to: &str| {
-            carry_marks(&stored.marks, &stored.text, to)
-                .map_err(|e| format!("set_field('{field}'): the marks of {id}: {e:#}"))
-        };
-        let marks_before = carried(&spliced.old, &before.text)?;
-        let marks_after = carried(&spliced.new, &typed.text)?;
+        // The stored texts, not the person's: only they hold the order of the
+        // person's letters among those of another device.
         let inverse = HashMap::from([
             ("id".to_string(), Value::String(id.to_string())),
             ("field".to_string(), Value::String("content".to_string())),
             (
                 "value".to_string(),
-                rich_content_restore_value(&before.text, &marks_before),
+                rich_content_restore_value(&spliced.old.text, &spliced.old.marks),
             ),
             (
                 holon_api::BEFORE_TEXT_PARAM.to_string(),
-                Value::String(typed.text),
+                Value::String(spliced.new.text.clone()),
             ),
             (
                 holon_api::BEFORE_MARKS_PARAM.to_string(),
-                Value::String(holon_api::marks_to_json(&marks_after)),
+                Value::String(holon_api::marks_to_json(&spliced.new.marks)),
             ),
         ]);
         let changes = vec![FieldDelta::typed_text(
