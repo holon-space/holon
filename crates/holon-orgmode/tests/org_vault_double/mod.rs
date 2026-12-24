@@ -4,6 +4,7 @@
 #![allow(dead_code)] // each test file uses its own subset
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,11 @@ use holon_api::block::Block;
 use holon_api::capability::Consolidator;
 use holon_api::entity_uri::EntityUri;
 use holon_core::block_ordering::BlockOrdering;
+use holon_core::cell_registry::ContentMerge;
+use holon_core::consolidator::Seen;
+use holon_core::consolidator::Version;
+use holon_core::downstream_projection::DownstreamProjection;
+use holon_core::downstream_projection::ProjectionPass;
 use holon_core::traits::Result as OrderingResult;
 use holon_filesystem::BlockReader;
 use holon_filesystem::DocumentManager;
@@ -45,6 +51,9 @@ pub type Refusals = Arc<Mutex<HashMap<EntityUri, holon_filesystem::sync_ports::I
 struct ApplyingOrdering {
     store: Store,
     children: Children,
+    between: Arc<Between>,
+    /// Set for a store that keeps history, as the CRDT does.
+    deleted: Option<Deleted>,
     refuses_ingests: Arc<AtomicBool>,
     refuses_after_the_page: Arc<AtomicBool>,
 }
@@ -65,6 +74,7 @@ impl BlockOrdering for ApplyingOrdering {
         parent: &EntityUri,
         after: Option<&EntityUri>,
     ) -> OrderingResult<()> {
+        self.between.call();
         let mut children = self.children.lock().unwrap();
         for siblings in children.values_mut() {
             siblings.retain(|c| c != id);
@@ -98,7 +108,44 @@ impl BlockOrdering for ApplyingOrdering {
     async fn last_child(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
         Ok(None)
     }
+    fn has_upstream_consolidator(&self) -> bool {
+        self.deleted.is_some()
+    }
+    async fn ever_seen(&self, id: &EntityUri) -> OrderingResult<Seen> {
+        self.between.call();
+        let Some(deleted) = &self.deleted else {
+            return Ok(Seen::NoHistory);
+        };
+        Ok(if self.store.lock().unwrap().contains_key(id) {
+            Seen::Live
+        } else if deleted.lock().unwrap().contains(id) {
+            Seen::Deleted(Version::new("double"))
+        } else {
+            Seen::Never
+        })
+    }
+    async fn merge_content(
+        &self,
+        id: &EntityUri,
+        merge: &mut ContentMerge<'_>,
+    ) -> OrderingResult<()> {
+        self.between.call();
+        self.takes_ingests()?;
+        let mut store = self.store.lock().unwrap();
+        let block = store
+            .get_mut(id)
+            .ok_or_else(|| format!("[double] the store does not hold {id}"))?;
+        if let Some(text) = merge(&holon_api::MarkedText {
+            text: block.content.clone(),
+            marks: block.marks.clone().unwrap_or_default(),
+        })? {
+            block.content = text.text;
+            block.marks = (!text.marks.is_empty()).then_some(text.marks);
+        }
+        Ok(())
+    }
     async fn children(&self, parent: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
+        self.between.call();
         Ok(self
             .children
             .lock()
@@ -116,6 +163,7 @@ impl BlockOrdering for ApplyingOrdering {
         properties: &HashMap<String, holon_api::Value>,
         edges: &holon_api::BlockEdges,
     ) -> OrderingResult<bool> {
+        self.between.call();
         self.takes_ingests()?;
         if !self.store.lock().unwrap().contains_key(id) {
             self.takes_after_the_page()?;
@@ -136,12 +184,23 @@ impl BlockOrdering for ApplyingOrdering {
             .entry(parent_id.clone())
             .or_default()
             .push(id.clone());
-        Ok(false)
+        Ok(self.deleted.is_some())
     }
     async fn update_in_tree(&self, params: holon_api::StorageEntity) -> OrderingResult<()> {
+        self.between.call();
         self.takes_ingests()?;
         self.takes_after_the_page()?;
         let id = params_id(&params);
+        let place = |key: &str| {
+            let value = params.get(key).and_then(|v| v.as_string())?;
+            Some(EntityUri::parse(value).expect("the ingest names blocks by uri"))
+        };
+        if let Some(parent) = place("parent_id").filter(|_| self.deleted.is_some()) {
+            let after = place(holon_api::POSITION_AFTER_BLOCK_ID_PARAM);
+            let siblings = self.children.lock().unwrap().get(&parent).cloned();
+            let after = after.filter(|a| siblings.unwrap_or_default().contains(a));
+            self.place(&id, &parent, after.as_ref()).await?;
+        }
         let mut store = self.store.lock().unwrap();
         if let Some(existing) = store.get_mut(&id) {
             if let Some(text) = params.get("content").and_then(|v| v.as_string()) {
@@ -151,11 +210,16 @@ impl BlockOrdering for ApplyingOrdering {
         Ok(())
     }
     async fn delete_in_tree(&self, params: holon_api::StorageEntity) -> OrderingResult<()> {
+        self.between.call();
         self.takes_ingests()?;
         self.takes_after_the_page()?;
-        let removed = self.store.lock().unwrap().remove(&params_id(&params));
+        let id = params_id(&params);
+        let removed = self.store.lock().unwrap().remove(&id);
         if let Some(old) = removed {
             self.unlink(&old);
+            if let Some(deleted) = &self.deleted {
+                deleted.lock().unwrap().insert(id);
+            }
         }
         Ok(())
     }
@@ -183,7 +247,14 @@ impl ApplyingOrdering {
     }
 }
 
-struct StoreReader(Store, Children, Rows, Refusals, Arc<AtomicBool>);
+struct StoreReader(
+    Store,
+    Children,
+    Rows,
+    Refusals,
+    Arc<AtomicBool>,
+    Arc<Between>,
+);
 
 impl StoreReader {
     /// Fails while [`Vault::keeps_records`] is set.
@@ -201,15 +272,19 @@ impl StoreReader {
 
 #[async_trait]
 impl BlockReader for StoreReader {
+    /// The walk ends at a page below the document, as production's does.
     async fn get_blocks(&self, doc_id: &EntityUri) -> anyhow::Result<Vec<Block>> {
+        self.5.call();
         let store = self.0.lock().unwrap();
         let children = self.1.lock().unwrap();
         let mut blocks = Vec::new();
         let mut open = vec![doc_id.clone()];
         while let Some(parent) = open.pop() {
             for id in children.get(&parent).into_iter().flatten() {
-                blocks.push(store[id].clone());
-                open.push(id.clone());
+                if !store[id].is_page() {
+                    blocks.push(store[id].clone());
+                    open.push(id.clone());
+                }
             }
         }
         Ok(blocks)
@@ -226,6 +301,7 @@ impl BlockReader for StoreReader {
             .collect())
     }
     async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
+        self.5.call();
         Ok(self.0.lock().unwrap().get(id).cloned())
     }
     async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
@@ -327,6 +403,7 @@ impl holon_filesystem::sync_ports::AliasRegistrar for MapAliasRegistrar {
 #[derive(Clone, Default)]
 pub struct PageStore {
     pub by_id: Arc<Mutex<HashMap<EntityUri, Block>>>,
+    pub between: Arc<Between>,
 }
 
 #[async_trait]
@@ -346,6 +423,7 @@ impl DocumentManager for PageStore {
         Ok(doc)
     }
     async fn get_by_id(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
+        self.between.call();
         Ok(self
             .by_id
             .lock()
@@ -371,6 +449,54 @@ pub fn full_content() -> String {
          * Buy milk\n:PROPERTIES:\n:ID: 20260908T090001\n:END:\n\
          * Call the dentist\n:PROPERTIES:\n:ID: 20260908T090002\n:END:\n"
     )
+}
+
+/// The rows of the store follow its tree at once.
+struct NoLag;
+
+#[async_trait]
+impl DownstreamProjection for NoLag {
+    async fn flush(&self) -> OrderingResult<ProjectionPass> {
+        Ok(ProjectionPass::Converged)
+    }
+    fn disclose_degraded(&self, why: String) {
+        panic!("a projection without lag has nothing to disclose: {why}");
+    }
+}
+
+/// The blocks a store with history has deleted.
+pub type Deleted = Arc<Mutex<HashSet<EntityUri>>>;
+
+/// A change in Holon that comes between two calls of the store.
+#[derive(Default)]
+pub struct Between(Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>);
+
+impl Between {
+    /// `act` runs before the store answers the call after the next `calls`.
+    pub fn after(&self, calls: usize, act: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some((calls, Box::new(act)));
+    }
+
+    /// The act, when the store got too few calls to run it.
+    pub fn left(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.0.lock().unwrap().take().map(|(_, act)| act)
+    }
+
+    fn call(&self) {
+        let mut open = self.0.lock().unwrap();
+        let act = match open.take() {
+            Some((0, act)) => Some(act),
+            Some((calls, act)) => {
+                *open = Some((calls - 1, act));
+                None
+            }
+            None => None,
+        };
+        drop(open);
+        if let Some(act) = act {
+            act();
+        }
+    }
 }
 
 /// Records the disclosure seam's calls, so a test asserts on the signal the
@@ -587,6 +713,7 @@ pub struct Vault {
     /// While it is set, the store fails each write that would clear the
     /// exchange record of a `file` row.
     pub keeps_records: Arc<AtomicBool>,
+    deleted: Option<Deleted>,
     _tmp: tempfile::TempDir,
 }
 
@@ -613,29 +740,31 @@ impl Vault {
         }
     }
 
-    /// Store `block` under its parent, as a Holon write does; a page also
-    /// enters the page registry.
+    /// [`Tree::put`]
     pub fn put(&self, block: Block) {
-        self.forget(&block.id);
-        self.children
-            .lock()
-            .unwrap()
-            .entry(block.parent_id.clone())
-            .or_default()
-            .push(block.id.clone());
-        if block.is_page() {
-            self.docs
-                .by_id
-                .lock()
-                .unwrap()
-                .insert(block.id.clone(), block.clone());
-        }
-        self.store.lock().unwrap().insert(block.id.clone(), block);
+        self.tree().put(block);
     }
 
-    /// Who merges the edits of this vault's store: `Store` keeps no history.
+    /// [`Tree::forget`]
+    pub fn forget(&self, id: &EntityUri) {
+        self.tree().forget(id);
+    }
+
+    pub fn tree(&self) -> Tree {
+        Tree {
+            store: self.store.clone(),
+            children: self.children.clone(),
+            docs: self.docs.clone(),
+            deleted: self.deleted.clone(),
+        }
+    }
+
+    /// Who merges the edits of this vault's store.
     pub fn consolidator(&self) -> Consolidator {
-        ApplyingOrdering::default().consolidator()
+        match self.deleted {
+            Some(_) => Consolidator::Upstream,
+            None => Consolidator::Store,
+        }
     }
 
     /// A new controller over the same files and store, as after a restart: the
@@ -649,6 +778,8 @@ impl Vault {
         let ordering = ApplyingOrdering {
             store: self.store.clone(),
             children: self.children.clone(),
+            between: self.docs.between.clone(),
+            deleted: self.deleted.clone(),
             refuses_ingests: self.refuses_ingests.clone(),
             refuses_after_the_page: self.refuses_after_the_page.clone(),
         };
@@ -669,9 +800,46 @@ impl Vault {
         )
         .0
     }
+}
+
+/// The blocks of a vault, as a change in Holon writes them.
+#[derive(Clone)]
+pub struct Tree {
+    pub store: Store,
+    pub children: Children,
+    docs: PageStore,
+    deleted: Option<Deleted>,
+}
+
+impl Tree {
+    /// Store `block` under its parent; a page also enters the page registry.
+    pub fn put(&self, block: Block) {
+        self.take_out(&block.id);
+        self.children
+            .lock()
+            .unwrap()
+            .entry(block.parent_id.clone())
+            .or_default()
+            .push(block.id.clone());
+        if block.is_page() {
+            self.docs
+                .by_id
+                .lock()
+                .unwrap()
+                .insert(block.id.clone(), block.clone());
+        }
+        self.store.lock().unwrap().insert(block.id.clone(), block);
+    }
 
     /// Delete `id` from the store and the page registry.
     pub fn forget(&self, id: &EntityUri) {
+        self.take_out(id);
+        if let Some(deleted) = &self.deleted {
+            deleted.lock().unwrap().insert(id.clone());
+        }
+    }
+
+    fn take_out(&self, id: &EntityUri) {
         self.docs.by_id.lock().unwrap().remove(id);
         if let Some(old) = self.store.lock().unwrap().remove(id) {
             if let Some(siblings) = self.children.lock().unwrap().get_mut(&old.parent_id) {
@@ -708,8 +876,19 @@ pub fn vault() -> Vault {
         refuses_ingests: Arc::default(),
         refuses_after_the_page: Arc::default(),
         keeps_records,
+        deleted: None,
         _tmp: tmp,
     }
+}
+
+/// [`vault`] over a store that keeps history and merges texts itself.
+pub fn vault_with_history() -> Vault {
+    let mut v = Vault {
+        deleted: Some(Deleted::default()),
+        ..vault()
+    };
+    v.controller = v.restart();
+    v
 }
 
 /// The real controller over `root`, with store doubles that apply every write.
@@ -739,7 +918,10 @@ fn parts_at(
     Arc<Disclosures>,
     holon_net_shell::Shell,
 ) {
-    let ordering = ApplyingOrdering::default();
+    let ordering = ApplyingOrdering {
+        between: docs.between.clone(),
+        ..ApplyingOrdering::default()
+    };
     let store = ordering.store.clone();
     let children = ordering.children.clone();
     let rows = Rows::default();
@@ -781,13 +963,15 @@ fn controller_over(
 ) -> (holon_filesystem::FileSyncController, holon_net_shell::Shell) {
     let net = holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
         .expect("the write-back net loads");
-    let controller = new_org_sync_controller(
+    let has_history = ordering.deleted.is_some();
+    let mut controller = new_org_sync_controller(
         Arc::new(StoreReader(
             ordering.store.clone(),
             ordering.children.clone(),
             rows,
             refusals,
             keeps_records,
+            docs.between.clone(),
         )),
         Arc::new(docs.clone()),
         root,
@@ -797,6 +981,9 @@ fn controller_over(
     )
     .with_writeback_disclosure(disclosures)
     .with_writeback_net(net.clone());
+    if has_history {
+        controller = controller.with_downstream_projection(Arc::new(NoLag));
+    }
     (controller, net)
 }
 

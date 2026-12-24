@@ -1,0 +1,533 @@
+//! Pages with their files, of which Holon turns some into lines of another
+//! page while the old file stays on the disk, and an editor that saves
+//! readable and unreadable texts in these files. After each step a change in
+//! Holon of ANOTHER page is in its file and a file of another page is read
+//! in. Holon writes nothing over the old file of a line; each text the user
+//! saved there stands in a file; the user has a notice. A line that is a page
+//! again has the same text in Holon and in its file. At the end Holon reads no
+//! file again that nobody changed.
+//!
+//! @pbt kind harness
+//! @pbt covers one-page-never-stops-the-sync — a page that cannot go on holds
+//! back no other page, also over a restart
+
+use std::future::Future;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use holon_api::block::Block;
+use holon_api::entity_uri::EntityUri;
+use holon_filesystem::BlockDelta;
+use holon_filesystem::fs_port::FileMeta;
+use holon_filesystem::fs_port::FileStamp;
+use holon_filesystem::fs_port::FileSystem;
+use holon_filesystem::fs_port::RealFileSystem;
+use holon_filesystem::fs_port::ScannedEntries;
+use holon_filesystem::fs_port::SlotBefore;
+use holon_filesystem::fs_port::SlotText;
+use holon_filesystem::fs_port::StampedRead;
+use holon_filesystem::fs_port::WriteBack;
+use holon_filesystem::fs_port::walk_directory;
+use holon_filesystem::state_dir::EntryKind;
+use holon_filesystem::writeback_net::CATCH_UP_BACKOFF;
+use org_vault_double::DOC_ID;
+use org_vault_double::Vault;
+use org_vault_double::vault;
+use proptest::prelude::*;
+
+use crate::org_vault_double;
+
+const PAGES: usize = 2;
+const WITNESS_LINE: &str = "20260908T090001";
+const USUAL: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug)]
+enum Text {
+    /// A `WIDGET_ONLY` value the org format refuses.
+    Unreadable,
+    /// The words of the page's line.
+    Line(u8),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Save(usize, Text),
+    /// Holon turns the page into a line of the page `Notes`.
+    MakeLine(usize),
+    /// Holon turns that line into a page again, as an undo does. Not drawn to
+    /// its end while the old file is refused: the write of `Notes` then waits
+    /// for that file.
+    MakePage(usize),
+    Restart,
+}
+
+/// The real files, with a count of the page texts Holon read.
+#[derive(Default)]
+struct CountedReads(AtomicUsize);
+
+impl CountedReads {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl FileSystem for CountedReads {
+    async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        RealFileSystem.read_to_string(path).await
+    }
+    async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        RealFileSystem.read(path).await
+    }
+    async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        RealFileSystem.read_stamped(path).await
+    }
+    async fn write_if_unchanged(
+        &self,
+        path: &Path,
+        expected: &FileStamp,
+        contents: &[u8],
+    ) -> std::io::Result<WriteBack> {
+        RealFileSystem
+            .write_if_unchanged(path, expected, contents)
+            .await
+    }
+    async fn write_swapping(
+        &self,
+        path: &Path,
+        contents: &[u8],
+        slot: SlotBefore,
+    ) -> std::io::Result<Option<String>> {
+        RealFileSystem.write_swapping(path, contents, slot).await
+    }
+    async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        RealFileSystem.write_new(path, contents).await
+    }
+    async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        RealFileSystem.write(path, contents).await
+    }
+    async fn remove(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.remove(path).await
+    }
+    async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        RealFileSystem.rename(from, to).await
+    }
+    async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.create_dir_all(path).await
+    }
+    fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>> {
+        RealFileSystem.entry_at(path)
+    }
+    fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        RealFileSystem.list_dir(dir)
+    }
+    async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>> {
+        RealFileSystem.read_own_file(path).await
+    }
+    async fn read_exchange_slot(
+        &self,
+        page: &Path,
+        recorded: Option<u64>,
+    ) -> std::io::Result<Option<SlotText>> {
+        RealFileSystem.read_exchange_slot(page, recorded).await
+    }
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.create_dir(path)
+    }
+    async fn scan_directory(&self, root: &Path) -> std::io::Result<ScannedEntries> {
+        RealFileSystem.scan_directory(root).await
+    }
+    async fn metadata(&self, path: &Path) -> std::io::Result<FileMeta> {
+        RealFileSystem.metadata(path).await
+    }
+    fn exists(&self, path: &Path) -> bool {
+        RealFileSystem.exists(path)
+    }
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        RealFileSystem.canonicalize(path)
+    }
+}
+
+/// What the test knows about one page and its file.
+struct Page {
+    id: EntityUri,
+    path: PathBuf,
+    on_disk: String,
+    is_line: bool,
+    /// Holon refused the text that is in the file.
+    refused: bool,
+    /// The words of the last text of the page that Holon read in.
+    words: String,
+    /// The readable texts the user saved since the page is a line.
+    saved_as_line: Vec<String>,
+}
+
+fn page_id(n: usize) -> String {
+    format!("2026122{n}T120000")
+}
+
+fn text(n: usize, text: Text) -> String {
+    let id = page_id(n);
+    let (words, extra) = match text {
+        Text::Unreadable => ("refused".to_string(), ":WIDGET_ONLY: no\n"),
+        Text::Line(w) => (words(w), ""),
+    };
+    format!(
+        ":PROPERTIES:\n:ID: {id}\n:END:\n#+TITLE: Old{n}\n* {words}\n:PROPERTIES:\n:ID: \
+         {id}c\n{extra}:END:\n"
+    )
+}
+
+fn words(w: u8) -> String {
+    format!("words {w}")
+}
+
+/// Fails when `work` does not end in the usual time.
+async fn usual<T>(what: &str, work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(USUAL, work)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the sync stands still"))
+}
+
+async fn boot(v: &mut Vault, fs: &Arc<CountedReads>) {
+    v.controller = v.restart_over(fs.clone());
+    v.controller.initialize().await.expect("initialize");
+    v.controller.begin_initial_scan();
+    let formats = holon_orgmode::file_sync_controller::org_only_format_registry();
+    let root = v.path.parent().unwrap().to_path_buf();
+    for path in walk_directory(&root)
+        .files
+        .into_iter()
+        .filter(|p| formats.handles(p))
+    {
+        read(v, &path).await;
+    }
+    v.controller
+        .finish_initial_scan(30_000)
+        .await
+        .expect("finish the scan");
+}
+
+/// The file changed; false when Holon refused its text.
+async fn read(v: &mut Vault, path: &Path) -> bool {
+    match v.controller.on_file_changed(path).await {
+        Ok(_) => true,
+        Err(e) if e.is::<holon_filesystem::AdapterRefusal>() => false,
+        Err(e) => panic!("{}: {e:#}", path.display()),
+    }
+}
+
+/// A change of a block in Holon reaches the write-back of the page `doc`.
+async fn changed(v: &mut Vault, doc: &EntityUri, delta: BlockDelta) {
+    v.controller.seed_holder_from_authority(doc).await.unwrap();
+    v.controller
+        .on_block_changed(doc, &delta)
+        .await
+        .unwrap_or_else(|e| panic!("{delta:?} in {doc}: {e:#}"));
+    v.controller.drive_writeback_net().await.unwrap();
+}
+
+/// A change in Holon of the page `Notes` is in its file, and a file the user
+/// saves for the page `Other` is read in.
+async fn other_pages_go_on(v: &mut Vault, n: usize) {
+    let notes = EntityUri::block(DOC_ID);
+    let in_holon = format!("in Holon {n}");
+    let mut line = v.store.lock().unwrap()[&EntityUri::block(WITNESS_LINE)].clone();
+    line.content = in_holon.clone();
+    v.store
+        .lock()
+        .unwrap()
+        .insert(line.id.clone(), line.clone());
+    changed(
+        v,
+        &notes,
+        BlockDelta::Upsert {
+            block: line,
+            prev: None,
+        },
+    )
+    .await;
+    let file = std::fs::read_to_string(&v.path).unwrap();
+    assert!(
+        file.contains(&in_holon),
+        "{in_holon:?} is not in the file of its page: {file}"
+    );
+
+    let other = v.path.with_file_name("Other.org");
+    let in_file = format!("in the file {n}");
+    std::fs::write(
+        &other,
+        format!(
+            ":PROPERTIES:\n:ID: 20261225T120000\n:END:\n#+TITLE: Other\n* \
+             {in_file}\n:PROPERTIES:\n:ID: 20261225T120000c\n:END:\n"
+        ),
+    )
+    .unwrap();
+    assert!(read(v, &other).await, "the file of another page is refused");
+    let stored = v.store.lock().unwrap()[&EntityUri::block("20261225T120000c")]
+        .content
+        .clone();
+    assert_eq!(stored, in_file, "the file of another page is not read in");
+}
+
+impl Page {
+    async fn save(&mut self, v: &mut Vault, n: usize, saved: Text) {
+        let known = std::mem::replace(&mut self.on_disk, text(n, saved));
+        std::fs::write(&self.path, &self.on_disk).unwrap();
+        let before = v.disclosures.calls().len();
+        let readable = read(v, &self.path).await;
+        let notices = v.disclosures.calls().split_off(before);
+        // Holon does not read the same text a second time.
+        if known == self.on_disk {
+            return;
+        }
+        self.refused = matches!(saved, Text::Unreadable);
+        match saved {
+            Text::Unreadable => {
+                assert!(!readable, "Holon read the unreadable text");
+            }
+            Text::Line(w) => {
+                assert!(readable, "Holon refused {:?}", self.on_disk);
+                // The text Holon holds of the page is no news for the user.
+                if self.is_line && words(w) != self.words {
+                    assert!(
+                        notices.contains(&format!("overruled {}", self.id)),
+                        "no notice for the old file of a line: {notices:?}"
+                    );
+                    self.saved_as_line.push(self.on_disk.clone());
+                } else if !self.is_line {
+                    self.words = words(w);
+                }
+            }
+        }
+    }
+
+    async fn make_line(&mut self, v: &mut Vault) {
+        let notes = EntityUri::block(DOC_ID);
+        let line = Block::new_text(self.id.clone(), notes.clone(), "a line now");
+        v.put(line.clone());
+        self.is_line = true;
+        changed(
+            v,
+            &notes,
+            BlockDelta::Upsert {
+                block: line,
+                prev: None,
+            },
+        )
+        .await;
+    }
+
+    async fn make_page(&mut self, v: &mut Vault, n: usize) {
+        let row = page_row(n);
+        v.put(row.clone());
+        self.is_line = false;
+        changed(
+            v,
+            &EntityUri::block(DOC_ID),
+            BlockDelta::Remove(self.id.clone()),
+        )
+        .await;
+        changed(
+            v,
+            &self.id,
+            BlockDelta::Upsert {
+                block: row,
+                prev: None,
+            },
+        )
+        .await;
+        self.on_disk = std::fs::read_to_string(&self.path).unwrap();
+        let in_holon = v.store.lock().unwrap()[&self.child()].content.clone();
+        assert!(
+            self.on_disk.contains(&format!("* {in_holon}\n")),
+            "Holon has {in_holon:?}, the file of the page has {}",
+            self.on_disk
+        );
+        self.words = in_holon;
+    }
+
+    fn child(&self) -> EntityUri {
+        EntityUri::block(&format!("{}c", self.id.id()))
+    }
+
+    /// Nothing the user or Holon wrote is lost.
+    fn check(&self, v: &Vault) {
+        let store = v.store.lock().unwrap();
+        let row = &store[&self.id];
+        assert_eq!(row.is_page(), !self.is_line, "{row:?}");
+        let child = &store[&self.child()];
+        assert_eq!(child.content, self.words, "the line of the page in Holon");
+        assert_eq!(
+            std::fs::read_to_string(&self.path).unwrap(),
+            self.on_disk,
+            "Holon wrote over the user's text"
+        );
+        let copies: Vec<String> = std::fs::read_dir(self.path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| holon_core::conflict_copy::is_copy_of(p, &self.path))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        for saved in &self.saved_as_line {
+            assert!(
+                copies.contains(saved),
+                "a saved text stands in no copy: {saved:?}, copies {copies:?}"
+            );
+        }
+    }
+}
+
+fn page_row(n: usize) -> Block {
+    let id = EntityUri::block(&page_id(n));
+    let mut row = Block::new_text(id, EntityUri::no_parent(), format!("Old{n}"));
+    row.set_page(true);
+    row
+}
+
+/// Nobody changes a file and Holon has no change: Holon reads no file.
+async fn reads_nothing_again(v: &mut Vault, fs: &CountedReads) {
+    v.controller.drive_writeback_net().await.unwrap();
+    let known = fs.count();
+    for _ in 0..3 {
+        tokio::time::sleep(CATCH_UP_BACKOFF).await;
+        v.controller.drive_writeback_net().await.unwrap();
+    }
+    assert_eq!(fs.count(), known, "Holon reads an unchanged file again");
+}
+
+async fn run(steps: &[Step]) {
+    let mut v = vault();
+    let fs = Arc::new(CountedReads::default());
+    v.controller = v.restart_over(fs.clone());
+    let notes = v.path.clone();
+    read(&mut v, &notes).await;
+    let mut pages = Vec::new();
+    for n in 0..PAGES {
+        let row = page_row(n);
+        v.put(row.clone());
+        let mut page = Page {
+            id: row.id,
+            path: v.path.with_file_name(format!("Old{n}.org")),
+            on_disk: String::new(),
+            is_line: false,
+            refused: false,
+            words: String::new(),
+            saved_as_line: Vec::new(),
+        };
+        page.save(&mut v, n, Text::Line(0)).await;
+        pages.push(page);
+    }
+    for (n, step) in steps.iter().enumerate() {
+        let what = format!("step {n}, {step:?}");
+        usual(&what, async {
+            match *step {
+                Step::Save(p, text) => pages[p].save(&mut v, p, text).await,
+                Step::MakeLine(p) if pages[p].is_line => {}
+                Step::MakeLine(p) => pages[p].make_line(&mut v).await,
+                Step::MakePage(p) if !pages[p].is_line || pages[p].refused => {}
+                Step::MakePage(p) => pages[p].make_page(&mut v, p).await,
+                Step::Restart => boot(&mut v, &fs).await,
+            }
+        })
+        .await;
+        usual(
+            &format!("the other pages after {what}"),
+            other_pages_go_on(&mut v, n),
+        )
+        .await;
+        for page in &pages {
+            page.check(&v);
+        }
+    }
+    reads_nothing_again(&mut v, &fs).await;
+}
+
+fn check(steps: &[Step]) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run(steps));
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let text = prop_oneof![Just(Text::Unreadable), (0u8..3).prop_map(Text::Line),];
+    prop_oneof![
+        5 => (0..PAGES, text).prop_map(|(p, t)| Step::Save(p, t)),
+        2 => (0..PAGES).prop_map(Step::MakeLine),
+        1 => (0..PAGES).prop_map(Step::MakePage),
+        1 => Just(Step::Restart),
+    ]
+}
+
+#[test]
+fn an_old_page_file_that_reads_again_stops_no_other_page() {
+    check(&[
+        Step::MakeLine(0),
+        Step::Save(0, Text::Unreadable),
+        Step::Save(0, Text::Line(1)),
+    ]);
+}
+
+#[test]
+fn an_old_page_file_that_reads_again_after_a_restart_stops_no_other_page() {
+    check(&[
+        Step::MakeLine(0),
+        Step::Save(0, Text::Unreadable),
+        Step::Restart,
+        Step::Save(0, Text::Line(1)),
+        Step::Restart,
+    ]);
+}
+
+#[test]
+fn an_old_page_file_that_reads_again_after_a_restart_is_read_once() {
+    let steps = [
+        Step::MakeLine(0),
+        Step::Save(0, Text::Unreadable),
+        Step::Restart,
+        Step::Save(0, Text::Line(1)),
+        Step::Save(0, Text::Unreadable),
+    ];
+    check(&steps[..4]);
+    check(&steps);
+}
+
+#[test]
+fn a_line_that_is_a_page_again_keeps_the_text_of_its_old_file() {
+    let line_then_page = |between: &[Step]| {
+        let steps = [&[Step::MakeLine(0)], between, &[Step::MakePage(0)]].concat();
+        check(&steps);
+    };
+    let unreadable = Step::Save(0, Text::Unreadable);
+    let changed = Step::Save(0, Text::Line(1));
+    line_then_page(&[changed]);
+    line_then_page(&[unreadable, changed]);
+    line_then_page(&[unreadable, Step::Restart, changed]);
+    line_then_page(&[unreadable, changed, Step::Restart]);
+}
+
+#[test]
+fn a_refused_page_that_becomes_a_line_stops_no_other_page() {
+    check(&[
+        Step::Save(0, Text::Unreadable),
+        Step::MakeLine(0),
+        Step::Save(0, Text::Line(1)),
+    ]);
+}
+
+#[test]
+fn no_page_stops_the_sync_of_the_others() {
+    proptest!(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        max_shrink_time: 30_000,
+        ..ProptestConfig::default()
+    }, |(steps in prop::collection::vec(step(), 1..10))| check(&steps));
+}
