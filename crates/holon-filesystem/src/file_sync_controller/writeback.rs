@@ -15,6 +15,7 @@ use holon_api::EntityUri;
 use holon_conditions::ConditionKind;
 use holon_core::CanonicalPath;
 use holon_net::exec::Cause;
+use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
 use holon_net::exec::Output;
@@ -66,14 +67,56 @@ fn on_disk(doc: &Subject, hash: &str) -> Output {
     output(wn::ON_DISK, doc, [("hash", hash)])
 }
 
+fn set_aside_cause(path: &Path, why: wn::SetAside) -> String {
+    let file = why
+        .file_text_waits
+        .then_some("the text of the file is not in Holon");
+    let holon = match why.holon_text {
+        wn::HolonText::InFile => None,
+        wn::HolonText::NotInFile => Some("a change in Holon is not in the file"),
+        wn::HolonText::Unconfirmed => Some("changes in Holon may not be in the file"),
+    };
+    let waits: Vec<&str> = file.into_iter().chain(holon).collect();
+    assert!(!waits.is_empty(), "{}: nothing waits", path.display());
+    let waits = waits.join(", and ");
+    format!(
+        "Holon cannot finish {}: {waits}; Holon tries again when you save the file or change \
+         the page",
+        path.display()
+    )
+}
+
+/// The catch-up left the page to a refusal or a hold, which says itself when
+/// the same text is due again.
+fn stops_the_page(outputs: &[Output]) -> bool {
+    outputs.iter().any(|o| {
+        [wn::REFUSED, wn::HELD, wn::SLUG_REFUSED].contains(&&*o.place)
+            || &*o.place == wn::BASE && field(&o.content, "authority") == wn::REFUSED_READ
+    })
+}
+
 impl FileSyncController {
-    /// A newly observed change of `doc`'s file.
-    fn disk_changed(&mut self, doc: &Subject) -> Output {
-        Output::new(
-            wn::DISK_CHANGED,
-            doc,
-            self.disk_generations.changed(doc.as_str()),
-        )
+    /// The `DiskChanged` content that asks for a read of `doc`'s file. An
+    /// unread change from outside stays one.
+    pub(super) fn ask_for_read(&mut self, doc: &str, asked_by: &str) -> Content {
+        let unread = self.net.read(|exec| {
+            let token = exec.tokens().token(wn::DISK_CHANGED, doc)?;
+            Some(field(token.record(), wn::ASKED_BY).to_string())
+        });
+        let outside = unread.as_deref() == Some(wn::OUTSIDE);
+        let asked_by = if outside { wn::OUTSIDE } else { asked_by };
+        self.disk_generations.changed(doc, asked_by)
+    }
+
+    fn disk_changed(&mut self, doc: &Subject, asked_by: &str) -> Output {
+        let content = self.ask_for_read(doc.as_str(), asked_by);
+        Output::new(wn::DISK_CHANGED, doc, content)
+    }
+
+    /// A change from outside reached `doc` without a read by the net.
+    pub(super) fn forget_tried(&mut self, doc: &EntityUri) {
+        let nothing = wn::nothing_tried(&Subject::new(doc.as_str()));
+        self.net.write(wn::TRIED, doc.as_str(), nothing.content);
     }
 
     fn net_token(&self, place: &str, doc: &EntityUri, name: &str) -> Option<String> {
@@ -130,7 +173,7 @@ impl FileSyncController {
         self.net
             .write(wn::ON_DISK, subject, wn::content([("hash", &hash)]));
         if held.is_none() || hash == wn::ABSENT {
-            let change = self.disk_generations.changed(subject);
+            let change = self.ask_for_read(subject, wn::HOLON);
             self.net.write(wn::DISK_CHANGED, subject, change);
         }
     }
@@ -202,7 +245,7 @@ impl FileSyncController {
         if self.net_token(wn::HELD, &doc, "seen").is_none() {
             return;
         }
-        let change = self.disk_generations.changed(doc.as_str());
+        let change = self.ask_for_read(doc.as_str(), wn::HOLON);
         self.net.write(wn::DISK_CHANGED, doc.as_str(), change);
         self.net
             .apply(|exec, now| {
@@ -216,7 +259,7 @@ impl FileSyncController {
     /// Beside an open exchange it holds Holon's own text, which may be at its
     /// Base, so the Base leaves with the hold.
     fn exit_not_landed(&mut self, subject: &Subject, doc: &EntityUri, home: &Path) -> EffectResult {
-        let mut outputs = vec![self.disk_changed(subject)];
+        let mut outputs = vec![self.disk_changed(subject, wn::OUTSIDE)];
         if self.open_exchanges.contains_key(&CanonicalPath::new(home)) {
             let authority = self
                 .net_token(wn::BASE, doc, "authority")
@@ -261,7 +304,7 @@ impl FileSyncController {
         // No write follows for a refused file, and the watcher may have lost
         // its correction.
         if self.net_token(wn::BASE, doc, "authority").as_deref() == Some(wn::REFUSED_READ) {
-            let change = self.disk_generations.changed(doc.as_str());
+            let change = self.ask_for_read(doc.as_str(), wn::HOLON);
             self.net.write(wn::DISK_CHANGED, doc.as_str(), change);
         }
     }
@@ -392,8 +435,9 @@ impl FileSyncController {
 
     async fn run_effect(&mut self, request: &EffectRequest) -> EffectResult {
         let doc = doc_of(&request.subject);
-        match &*request.transition {
-            wn::READ_DISK => self.read_disk(&request.subject, &doc).await,
+        let transition = &*request.transition;
+        let mut result = match transition {
+            wn::READ_DISK => self.read_disk(&request.subject, &doc, &request.input).await,
             wn::CATCH_UP_INGEST | wn::RECHECK_SLUG => {
                 self.catch_up_ingest(&request.subject, &doc, &request.input)
                     .await
@@ -414,21 +458,43 @@ impl FileSyncController {
             }
             wn::PUBLISH_HERE => self.publish_here_effect(&request.subject, &doc).await,
             other => panic!("the write-back net has no effect for {other}"),
+        };
+        if let EffectResult::Done(outputs) = &mut result {
+            let subject = &request.subject;
+            if wn::USER_ANSWERS.contains(&transition) {
+                outputs.push(wn::nothing_tried(subject));
+            } else if wn::CATCH_UP.contains(&transition) && !stops_the_page(outputs) {
+                let tried = self
+                    .net
+                    .read(|exec| wn::tried(exec, transition, subject, &request.input));
+                outputs.push(tried);
+            }
         }
+        result
     }
 
-    async fn read_disk(&mut self, subject: &Subject, doc: &EntityUri) -> EffectResult {
+    async fn read_disk(
+        &mut self,
+        subject: &Subject,
+        doc: &EntityUri,
+        input: &Content,
+    ) -> EffectResult {
+        let mut outputs = Vec::new();
+        if field(input, wn::ASKED_BY) == wn::OUTSIDE {
+            outputs.push(wn::nothing_tried(subject));
+        }
         let home = match self.net_home(doc).await {
             Ok(home) => home,
             Err(e) => return EffectResult::Failed(Cause::definite(format!("{e:#}"))),
         };
         let Some(home) = home else {
-            return EffectResult::Done(vec![on_disk(subject, wn::ABSENT)]);
+            outputs.push(on_disk(subject, wn::ABSENT));
+            return EffectResult::Done(outputs);
         };
         match self.read_if_present(home.as_path_buf()).await {
             Ok(text) => {
                 let hash = hash_of(text.as_deref());
-                let mut outputs = vec![on_disk(subject, &hash)];
+                outputs.push(on_disk(subject, &hash));
                 // A new text of a refused file may drop the slug it was
                 // refused for.
                 if self
@@ -459,7 +525,7 @@ impl FileSyncController {
         &mut self,
         subject: &Subject,
         doc: &EntityUri,
-        input: &holon_net::exec::Content,
+        input: &Content,
     ) -> EffectResult {
         self.owed.remove(doc);
         let home = match self.net_home(doc).await {
@@ -580,7 +646,7 @@ impl FileSyncController {
         &mut self,
         subject: &Subject,
         doc: &EntityUri,
-        input: &holon_net::exec::Content,
+        input: &Content,
     ) -> EffectResult {
         let disk = field(input, "disk");
         let base_hash = field(input, "base");
@@ -630,7 +696,7 @@ impl FileSyncController {
             Err(e) => return EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
         };
         if at_home && hash_of(basis.content.as_deref()) != disk {
-            return EffectResult::Done(vec![self.disk_changed(subject)]);
+            return EffectResult::Done(vec![self.disk_changed(subject, wn::HOLON)]);
         }
         let disk_text = basis.content.clone().unwrap_or_default();
         let rendered = match self.owed.get(doc) {
@@ -736,7 +802,7 @@ impl FileSyncController {
                     self.disclose_stall(doc, &path, &cause);
                     EffectResult::Failed(Cause::retryable(cause))
                 }
-                Ok(_) => EffectResult::Done(vec![self.disk_changed(subject)]),
+                Ok(_) => EffectResult::Done(vec![self.disk_changed(subject, wn::HOLON)]),
                 Err(e) => EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
             },
             Ok(ProjectionWrite::Written) => {
@@ -961,6 +1027,12 @@ impl FileSyncController {
     /// condition is lifted, unless a save of the user still waits at the
     /// exchange temp path.
     fn reconcile_stalls(&mut self) {
+        let set_aside: Vec<(EntityUri, wn::SetAside)> = self
+            .net
+            .read(wn::set_aside_docs)
+            .into_iter()
+            .map(|(doc, why)| (doc_of(&Subject::new(&doc)), why))
+            .collect();
         let failing: Vec<String> = self.net.read(|exec| {
             exec.marks()
                 .filter(|(t, _, mark)| wn::CATCH_UP.contains(t) && mark.cause.retryable)
@@ -972,6 +1044,7 @@ impl FileSyncController {
             .iter()
             .filter(|(doc, (path, _))| {
                 !failing.iter().any(|f| f == doc.as_str())
+                    && !set_aside.iter().any(|(d, _)| d == *doc)
                     && !self.slot_in_use(&CanonicalPath::new(path))
                     && !self.fails_as_disclosed(doc)
             })
@@ -982,6 +1055,14 @@ impl FileSyncController {
             if let Some(disclosure) = &self.writeback_disclosure {
                 disclosure.writeback_resumed(&path);
             }
+        }
+        for (doc, why) in set_aside {
+            // A page without a file has only its id.
+            let path = match self.doc_home.get(&doc) {
+                Some(home) => home.as_path_buf().clone(),
+                None => self.root_dir.join(doc.id()),
+            };
+            self.disclose_stall(&doc, &path, &set_aside_cause(&path, why));
         }
     }
 
@@ -1036,7 +1117,7 @@ impl FileSyncController {
         &mut self,
         subject: &Subject,
         doc: &EntityUri,
-        input: &holon_net::exec::Content,
+        input: &Content,
     ) -> EffectResult {
         if field(input, "authority") != field(input, "at_refusal") {
             let home = self.doc_home.get(doc).map(|h| h.as_path_buf().clone());
@@ -1051,7 +1132,7 @@ impl FileSyncController {
             return result;
         }
         let Some(home) = self.doc_home.get(doc).cloned() else {
-            return EffectResult::Done(vec![self.disk_changed(subject)]);
+            return EffectResult::Done(vec![self.disk_changed(subject, wn::OUTSIDE)]);
         };
         let path = home.as_path_buf().clone();
         self.accepting_removal = Some(home.clone());
@@ -1074,7 +1155,7 @@ impl FileSyncController {
                 if let Some(disclosure) = &self.writeback_disclosure {
                     disclosure.removal_not_accepted(&path, &cause);
                 }
-                EffectResult::Done(vec![self.disk_changed(subject)])
+                EffectResult::Done(vec![self.disk_changed(subject, wn::OUTSIDE)])
             }
         }
     }
@@ -1100,7 +1181,7 @@ impl FileSyncController {
                 if let (Some(home), Some(disclosure)) = (&home, &self.writeback_disclosure) {
                     disclosure.rewrite_from_store_failed(home, &format!("{e:#}"));
                 }
-                EffectResult::Done(vec![self.disk_changed(subject)])
+                EffectResult::Done(vec![self.disk_changed(subject, wn::OUTSIDE)])
             }
         }
     }

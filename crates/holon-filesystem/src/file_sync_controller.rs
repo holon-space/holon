@@ -4263,7 +4263,7 @@ impl FileSyncController {
         }
         if let Some(doc) = self.net_owns(&canonical) {
             self.ingest_results.remove(&doc);
-            let change = self.disk_generations.changed(doc.as_str());
+            let change = self.ask_for_read(doc.as_str(), crate::writeback_net::OUTSIDE);
             self.net
                 .write(crate::writeback_net::DISK_CHANGED, doc.as_str(), change);
             self.drive_writeback_net().await?;
@@ -4282,6 +4282,9 @@ impl FileSyncController {
             ))),
         };
         self.sync_base_at(&canonical);
+        if let Some(doc) = self.net_owns(&canonical) {
+            self.forget_tried(&doc);
+        }
         self.drive_writeback_net().await?;
         outcome
     }

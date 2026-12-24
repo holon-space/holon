@@ -196,8 +196,9 @@ fn disk_changed_token(controller: &FileSyncController, doc: &EntityUri) -> Optio
     })
 }
 
+/// The `n`th read of a document that Holon asks for.
 fn generation(n: u64) -> Content {
-    wn::content([(wn::GENERATION, &n.to_string())])
+    wn::content([(wn::GENERATION, &n.to_string()), (wn::ASKED_BY, wn::HOLON)])
 }
 
 fn failed(e: impl std::fmt::Display) -> TestCaseError {
@@ -262,7 +263,7 @@ async fn run(steps: &[Step]) -> Result<(), TestCaseError> {
                     continue;
                 }
                 let doc = Subject::new(DOCS[d]);
-                let reported = v.controller.disk_changed(&doc);
+                let reported = v.controller.disk_changed(&doc, wn::HOLON);
                 model[d] += 1;
                 prop_assert_eq!(
                     &reported.content,

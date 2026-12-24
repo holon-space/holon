@@ -2,9 +2,9 @@
 //! document's URI. The controller runs the effects; this module holds the
 //! places, the transitions and the reads of the marking.
 //!
-//! - `DiskChanged{generation}`: the newest observed change of the file that no
-//!   read took yet. A register: a newer report replaces an unread one (see
-//!   [`DiskGenerations`]).
+//! - `DiskChanged{generation, asked_by}`: the newest observed change of the
+//!   file that no read took yet. A register: a newer report replaces an unread
+//!   one (see [`DiskGenerations`]).
 //! - `OnDisk{hash}`: the file as `ReadDisk` last read it. A register
 //!   (322/E3.b): the disk read and the catch-up replace the token. Every
 //!   transition that rewrites it also reads it, so each rewrite is a
@@ -22,6 +22,12 @@
 //!   `CatchUpIngest` ingests a file that moved; `CatchUpWrite` writes the
 //!   render of a store that moved over a file at its base. Each keeps its own
 //!   retry, so a write the disk does not take never holds back an ingest.
+//! - `Tried{..}`: the hashes of the file and of the store that the last
+//!   finished catch-up of each kind worked on. A register. A read that a change
+//!   from outside asked for forgets them; a read Holon asked for does not.
+//! - `SetAside` (derived): the next catch-up would work on the hashes it has
+//!   already tried, so it does not fire. Without a change from outside each
+//!   pair gets one ingest and one write, so the net comes to rest.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,6 +51,12 @@ use holon_net::exec::WhyNot;
 
 pub const DISK_CHANGED: &str = "DiskChanged";
 pub const GENERATION: &str = "generation";
+/// Who asked for the read of a `DiskChanged`: [`OUTSIDE`] or [`HOLON`].
+pub const ASKED_BY: &str = "asked_by";
+/// The file changed, or the user answered: what was tried may be tried again.
+pub const OUTSIDE: &str = "outside";
+/// Holon asks for the read itself.
+pub const HOLON: &str = "holon";
 pub const ON_DISK: &str = "OnDisk";
 pub const BASE: &str = "Base";
 pub const AUTHORITY: &str = "Authority";
@@ -57,6 +69,8 @@ pub const SLUG_REFUSED: &str = "SlugRefused";
 /// file, or a file's declared slugs.
 pub const SLUG_INPUT_CHANGED: &str = "SlugInputChanged";
 pub const BEHIND: &str = "Behind";
+pub const TRIED: &str = "Tried";
+pub const SET_ASIDE: &str = "SetAside";
 
 pub const READ_DISK: &str = "ReadDisk";
 pub const CATCH_UP_INGEST: &str = "CatchUpIngest";
@@ -69,6 +83,14 @@ pub const RESUME_HELD: &str = "ResumeHeld";
 pub const DISCARD_FILE_EDIT: &str = "DiscardFileEdit";
 pub const KEEP_FILE_COPY: &str = "KeepFileCopy";
 pub const PUBLISH_HERE: &str = "PublishHere";
+/// The transitions the user fires.
+pub const USER_ANSWERS: [&str; 5] = [
+    ACCEPT_REMOVAL,
+    REWRITE_FROM_STORE,
+    DISCARD_FILE_EDIT,
+    KEEP_FILE_COPY,
+    PUBLISH_HERE,
+];
 pub const RECHECK_SLUG: &str = "RecheckSlug";
 
 /// `OnDisk.hash` of a file that does not exist.
@@ -124,11 +146,43 @@ pub struct DiskGenerations(HashMap<String, u64>);
 
 impl DiskGenerations {
     /// The `DiskChanged` content of a new observed change of `doc`'s file.
-    pub fn changed(&mut self, doc: &str) -> Content {
+    pub fn changed(&mut self, doc: &str, asked_by: &str) -> Content {
         let generation = self.0.entry(doc.to_string()).or_default();
         *generation += 1;
-        content([(GENERATION, &generation.to_string())])
+        content([(GENERATION, &generation.to_string()), (ASKED_BY, asked_by)])
     }
+}
+
+/// The `Tried` fields that hold the hash of the file and of the store.
+fn tried_fields(transition: &str) -> [&'static str; 2] {
+    match transition {
+        CATCH_UP_INGEST => ["read_disk", "read_authority"],
+        CATCH_UP_WRITE => ["write_disk", "write_authority"],
+        other => panic!("{other} is no catch-up"),
+    }
+}
+
+/// `Tried` with nothing in it: no hash is empty.
+pub fn nothing_tried(doc: &Subject) -> Output {
+    let none = CATCH_UP.into_iter().flat_map(tried_fields);
+    let content = none.map(|f| (f.to_string(), Value::String(String::new())));
+    Output::new(TRIED, doc, content.collect())
+}
+
+/// `Tried` after `transition` finished its work on `input`.
+pub fn tried(exec: &Executor, transition: &str, doc: &Subject, input: &Content) -> Output {
+    let mut tried = nothing_tried(doc);
+    if let Some(held) = exec.tokens().token(TRIED, doc.as_str()) {
+        tried.content = held.record().clone();
+    }
+    for (kept, of) in tried_fields(transition)
+        .into_iter()
+        .zip(["disk", "authority"])
+    {
+        let hash = Value::String(field(input, of).to_string());
+        tried.content.insert(kept.to_string(), hash);
+    }
+    tried
 }
 
 fn behind(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
@@ -146,11 +200,32 @@ fn behind(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     })
 }
 
+fn was_tried(r: &mut Reader<'_>, s: &Subject, transition: &str, behind: &Content) -> bool {
+    let [disk, authority] = tried_fields(transition).map(|f| r.text(TRIED, s, f));
+    disk.as_deref() == Some(field(behind, "disk"))
+        && authority.as_deref() == Some(field(behind, "authority"))
+}
+
 fn disk_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
-    behind(r, s).filter(|c| field(c, "disk") != field(c, "base"))
+    ingest_due(r, s).filter(|c| !was_tried(r, s, CATCH_UP_INGEST, c))
 }
 
 fn store_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    write_due(r, s).filter(|c| !was_tried(r, s, CATCH_UP_WRITE, c))
+}
+
+fn set_aside(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    if let Some(c) = ingest_due(r, s) {
+        return was_tried(r, s, CATCH_UP_INGEST, &c).then_some(c);
+    }
+    write_due(r, s).filter(|c| was_tried(r, s, CATCH_UP_WRITE, c))
+}
+
+fn ingest_due(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    behind(r, s).filter(|c| field(c, "disk") != field(c, "base"))
+}
+
+fn write_due(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     behind(r, s).filter(|c| {
         field(c, "disk") == field(c, "base")
             && planted_faults::fault!(
@@ -169,7 +244,10 @@ fn disk_changed(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     let generation = r
         .text(DISK_CHANGED, s, GENERATION)
         .expect("a DiskChanged token carries its generation");
-    Some(content([(GENERATION, &generation)]))
+    let asked_by = r
+        .text(DISK_CHANGED, s, ASKED_BY)
+        .expect("a DiskChanged token names who asked");
+    Some(content([(GENERATION, &generation), (ASKED_BY, &asked_by)]))
 }
 
 fn resume(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
@@ -236,7 +314,9 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
         .place(HELD, Class::Process)
         .register(SLUG_REFUSED, Class::Process)
         .register(SLUG_INPUT_CHANGED, Class::Process)
+        .register(TRIED, Class::Process)
         .derived(BEHIND, Arc::new(behind))
+        .derived(SET_ASIDE, Arc::new(set_aside))
         .transition(
             TransitionDef::new(
                 READ_DISK,
@@ -248,6 +328,7 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
             .reads(ON_DISK)
             .fact(ON_DISK)
             .fact(SLUG_INPUT_CHANGED)
+            .fact(TRIED)
             .retry(backoff, 3),
         )
         .transition(catch_up(CATCH_UP_INGEST, disk_moved, backoff))
@@ -324,6 +405,7 @@ fn catch_up(
     .fact(HELD)
     .fact(DISK_CHANGED)
     .fact(SLUG_REFUSED)
+    .fact(TRIED)
     .retry(backoff, CATCH_UP_ATTEMPTS)
 }
 
@@ -345,6 +427,7 @@ fn manual(name: &str) -> TransitionDef {
     .fact(BASE)
     .fact(ON_DISK)
     .fact(DISK_CHANGED)
+    .fact(TRIED)
 }
 
 /// A hold exit the user fires: Holon writes the render over
@@ -360,6 +443,7 @@ fn hold_exit(name: &str) -> TransitionDef {
     .fact(BASE)
     .fact(ON_DISK)
     .fact(DISK_CHANGED)
+    .fact(TRIED)
 }
 
 fn token_field(exec: &Executor, place: &str, doc: &str, field: &str) -> Option<String> {
@@ -495,6 +579,49 @@ pub fn unsettled(exec: &Executor) -> Vec<String> {
         .collect();
     docs.sort();
     docs
+}
+
+/// Why a page is set aside: which side holds a text the other does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetAside {
+    pub file_text_waits: bool,
+    pub holon_text: HolonText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HolonText {
+    InFile,
+    NotInFile,
+    /// [`INGESTED`]: no write has compared the store with the file yet.
+    Unconfirmed,
+}
+
+/// Each document that waits for a change of its file, a change in Holon or an
+/// answer of the user, because its catch-up would only repeat itself.
+pub fn set_aside_docs(exec: &Executor) -> Vec<(String, SetAside)> {
+    exec.tokens()
+        .subjects(TRIED)
+        .into_iter()
+        .filter_map(|doc| {
+            let row = exec
+                .derive(SET_ASIDE, &doc)
+                .unwrap_or_else(|e| panic!("the write-back net derives {SET_ASIDE}: {e}"))?;
+            let read = token_field(exec, TRIED, doc.as_str(), "read_disk");
+            let base = field(&row, "base");
+            Some((
+                doc.to_string(),
+                SetAside {
+                    file_text_waits: field(&row, "disk") != base
+                        || read.is_some_and(|read| !read.is_empty() && read != base),
+                    holon_text: match field(&row, "base_authority") {
+                        INGESTED => HolonText::Unconfirmed,
+                        base if base == field(&row, "authority") => HolonText::InFile,
+                        _ => HolonText::NotInFile,
+                    },
+                },
+            ))
+        })
+        .collect()
 }
 
 /// The documents a shutdown waits for: the [`unsettled`] ones, except where
@@ -737,7 +864,11 @@ mod tests {
             one(&mut exec, 0).is_empty(),
             "the catch-up is inhibited by Refused"
         );
-        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+        exec.write(
+            DISK_CHANGED,
+            DOC,
+            content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+        );
         let reqs = one(&mut exec, 1);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.complete(
@@ -762,7 +893,7 @@ mod tests {
     fn a_disk_change_is_new_input_once_per_generation() {
         let mut exec = seeded();
         let mut generations = DiskGenerations::default();
-        let first = generations.changed(DOC);
+        let first = generations.changed(DOC, OUTSIDE);
         exec.write(DISK_CHANGED, DOC, first.clone());
         let reqs = one(&mut exec, 0);
         assert_eq!(&*reqs[0].transition, READ_DISK);
@@ -778,7 +909,7 @@ mod tests {
             "the same report is no new input"
         );
         assert_eq!(converged(&exec, DOC), Err(NotConverged::ReadFailed));
-        exec.write(DISK_CHANGED, DOC, generations.changed(DOC));
+        exec.write(DISK_CHANGED, DOC, generations.changed(DOC, OUTSIDE));
         let reqs = one(&mut exec, 3);
         let fired: Vec<_> = reqs.iter().map(|r| &*r.transition).collect();
         assert_eq!(fired, [READ_DISK], "a new generation is read again");
@@ -895,7 +1026,11 @@ mod tests {
     fn a_read_disk_whose_hash_differs_rewrites_on_disk() {
         let mut exec = seeded();
         let doc = Subject::new(DOC);
-        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+        exec.write(
+            DISK_CHANGED,
+            DOC,
+            content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+        );
         let reqs = one(&mut exec, 0);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.complete(
@@ -963,7 +1098,11 @@ mod tests {
     fn a_read_disk_fact_loses_to_the_absent_token_written_while_it_ran() {
         let mut exec = seeded();
         let doc = Subject::new(DOC);
-        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+        exec.write(
+            DISK_CHANGED,
+            DOC,
+            content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+        );
         let reqs = one(&mut exec, 0);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.write(ON_DISK, DOC, content([("hash", ABSENT)]));
@@ -1033,7 +1172,11 @@ mod tests {
         exec.write(AUTHORITY, DOC, content([("hash", "a2")]));
         let write = one(&mut exec, 0);
         assert_eq!(&*write[0].transition, CATCH_UP_WRITE);
-        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+        exec.write(
+            DISK_CHANGED,
+            DOC,
+            content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+        );
         let read = one(&mut exec, 1);
         assert_eq!(&*read[0].transition, READ_DISK);
         exec.complete(
@@ -1318,7 +1461,7 @@ mod tests {
                             .write(AUTHORITY, DOCS[d], content([("hash", &base)]));
                     }
                     Step::FileChanges(d) => {
-                        let change = self.generations.changed(DOCS[d]);
+                        let change = self.generations.changed(DOCS[d], OUTSIDE);
                         let seen = self.seen.get_mut(DOCS[d]).unwrap();
                         seen.read_failures = 0;
                         seen.reported = field(&change, GENERATION).to_string();
@@ -1963,7 +2106,11 @@ mod tests {
                             .unwrap();
                         }
                         let effect = remedy.unwrap_or_else(|| {
-                            exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+                            exec.write(
+                                DISK_CHANGED,
+                                DOC,
+                                content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+                            );
                             one(&mut exec, 2)
                                 .into_iter()
                                 .find(|r| &*r.transition == READ_DISK)
@@ -2307,12 +2454,12 @@ mod tests {
             }
 
             /// A new observed change of the file: the `DiskChanged` content.
-            fn report(&mut self, doc: &'static str) -> Content {
+            fn report(&mut self, doc: &'static str, asked_by: &str) -> Content {
                 let d = self.docs.get_mut(doc).unwrap();
                 d.unread = true;
                 d.read_failures = 0;
                 d.reported += 1;
-                self.generations.changed(doc)
+                self.generations.changed(doc, asked_by)
             }
 
             fn land_disk(&mut self, doc: &'static str, read: u32, text: &str) {
@@ -2348,7 +2495,7 @@ mod tests {
                     Step::FileChanges(d) => {
                         let text = self.fresh();
                         self.docs.get_mut(DOCS[d]).unwrap().file = text;
-                        let change = self.report(DOCS[d]);
+                        let change = self.report(DOCS[d], OUTSIDE);
                         self.net.write(DISK_CHANGED, DOCS[d], change);
                     }
                     Step::Complete(i, outcome) => {
@@ -2452,7 +2599,7 @@ mod tests {
                     }
                     CATCH_UP_WRITE if file != field(&req.input, "disk") => {
                         self.docs.get_mut(doc).unwrap().unwritten = Some(Unwritten::Stopped);
-                        let change = self.report(doc);
+                        let change = self.report(doc, HOLON);
                         let result =
                             EffectResult::Done(vec![Output::new(DISK_CHANGED, &subject, change)]);
                         self.net.complete(req, result, self.now);
