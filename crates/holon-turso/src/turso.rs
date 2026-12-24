@@ -22,6 +22,10 @@ use turso_sdk_kit::rsapi::DatabaseChangeType;
 use turso_sdk_kit::rsapi::TursoConnection;
 use turso_sdk_kit::rsapi::TursoDatabaseConfig;
 
+/// How long a wait for something another part of the boot must build may take.
+/// It only tells what nobody builds from what is slow to build.
+pub const DEPENDENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Host-IO seam for wasm32: browser workers register their `turso_core::IO`
 /// implementation (e.g. an OPFS shim) here before opening a file-backed
 /// database. Insert-only — a second registration is a wiring bug.
@@ -1329,8 +1333,6 @@ impl DbHandle {
         requires: Vec<Resource>,
         priority: u32,
     ) -> Result<()> {
-        use std::time::Duration;
-
         let requires_for_error = requires.clone();
         let sql_preview: String = redact_sql_for_logs(sql).chars().take(80).collect();
 
@@ -1351,7 +1353,6 @@ impl DbHandle {
         // so tokio::time::timeout would panic — await directly there.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(120);
             match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
@@ -1388,8 +1389,6 @@ impl DbHandle {
     ///
     /// Dependencies are extracted from the SQL using sqlparser.
     pub async fn execute_ddl_auto(&self, sql: &str, priority: u32) -> Result<()> {
-        use std::time::Duration;
-
         let sql_preview: String = redact_sql_for_logs(sql).chars().take(80).collect();
 
         let (response_tx, response_rx) = oneshot::channel();
@@ -1404,7 +1403,6 @@ impl DbHandle {
 
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(120);
             match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
@@ -1620,7 +1618,6 @@ impl DbHandle {
     ) -> Result<T> {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            const DEPENDENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
             match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(StorageError::OutcomeUnknown {

@@ -7,10 +7,8 @@ use anyhow::Context as _;
 use anyhow::Result;
 use tokio::sync::watch;
 
-/// The same bound as the wait of a DDL statement for its dependencies: it only
-/// tells a service that nobody builds from one that is slow to build.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-const BUILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+use crate::storage::turso::DEPENDENCY_TIMEOUT;
 
 /// The place a container keeps for `T` until `T`'s factory ends. A part of `T`
 /// takes a [`LateRef`] from it, because the finished `T` cannot exist when the
@@ -58,10 +56,12 @@ impl<T: ?Sized> LateRef<T> {
         let filled = place.wait_for(Option::is_some);
         // The browser's main thread has no tokio timer.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let filled = tokio::time::timeout(BUILD_LIMIT, filled)
+        let filled = tokio::time::timeout(DEPENDENCY_TIMEOUT, filled)
             .await
             .with_context(|| {
-                format!("{user}: nothing built {name} in this container within {BUILD_LIMIT:?}")
+                format!(
+                    "{user}: nothing built {name} in this container within {DEPENDENCY_TIMEOUT:?}"
+                )
             })?;
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let filled = filled.await;
