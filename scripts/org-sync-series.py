@@ -378,7 +378,8 @@ def self_check():
     spread = [next(fit for of, _, _, fit, _ in CLASSES if of == name)
               for name in ("never-at-rest", "text-differs", "text-nowhere", "typed-word-lost")]
     apart, together = [[text] for text in spread for _ in range(4)], [spread] * 4
-    for reds, code in ((apart, 1), (together, None)):
+    without_a_class = [[spread[0]]] * 4 + [["planted fault"]] * 4
+    for reds, code in ((apart, 1), (together, None), (without_a_class, 1)):
         with tempfile.TemporaryDirectory() as folder:
             for side, texts in (("lane", reds), ("base", [])):
                 pathlib.Path(folder, side).mkdir()

@@ -174,6 +174,21 @@ enum Boot {
     StartsAgain,
 }
 
+/// Whether `line` is what the notice is about. A notice about a file has the
+/// blocks that it is about in its reason; a text in a notice names none.
+fn is_about(notice: &holon_conditions::Condition, line: &str) -> bool {
+    use holon_conditions::ConditionKind::*;
+    match &notice.reason {
+        CrashWriteAmbiguous { blocks } => blocks.iter().any(|b| b == line),
+        ContainerTitleRefused { block } => block == line,
+        CompanionPageIdOverruled {
+            existing_id,
+            companion_id,
+        } => [existing_id, companion_id].iter().any(|b| *b == line),
+        _ => notice.subject == line,
+    }
+}
+
 fn page(case: usize) -> String {
     format!("unsaved{case}")
 }
@@ -372,8 +387,9 @@ fn expected(case: usize, change: &Case, file: &Fields) -> Expected {
     }
 }
 
-/// The blocks of the deleted subtree that stay: each one Holon changed, and
-/// the ones above it up to the first block still in the file.
+/// The live blocks after the delete, and the deleted blocks that need a notice
+/// because Holon changed them. A changed block stays, with the ones above it
+/// up to the first block still in the file.
 fn kept_after_delete(
     case: &Case,
     deleted: Deleted,
@@ -441,7 +457,14 @@ fn kept_after_delete(
     let live = all
         .filter(|b| !gone.contains(b) || stays.contains(b))
         .collect();
-    (live, stays)
+    // The user deleted no line that only Holon had: its parent is named for it.
+    let named = changed.into_iter().filter(|b| gone.contains(b));
+    let named = named.map(|b| match b {
+        "added" => "probe",
+        "beside" => "parent",
+        _ => b,
+    });
+    (live, named.collect())
 }
 
 #[derive(Debug)]
@@ -701,14 +724,18 @@ impl Vault {
             .collect()
     }
 
-    /// The `Debug` text of each condition that names the page or a block of it.
-    fn conditions(&self, case: usize) -> Vec<String> {
-        let page = page(case);
+    fn notices(&self) -> Vec<holon_conditions::Condition> {
         self.env
             .injector()
             .expect("injector")
             .resolve::<Arc<holon_conditions::ConditionBus>>()
             .current()
+    }
+
+    /// The `Debug` text of each condition that names the page or a block of it.
+    fn conditions(&self, case: usize) -> Vec<String> {
+        let page = page(case);
+        self.notices()
             .into_iter()
             .map(|c| format!("{c:?}"))
             .filter(|c| c.contains(&format!("{page}-")) || c.contains(&format!("{page}.")))
@@ -948,19 +975,25 @@ impl Vault {
         let copies = self.conflict_copies(at).await;
         let file = match &case.outside {
             Outside::Deletes(deleted) => {
-                let (live, stays) = kept_after_delete(case, *deleted);
+                let (live, undone) = kept_after_delete(case, *deleted);
                 for block in BLOCKS {
                     let holds = self.row(at, block).await.is_some();
                     if holds != live.contains(block) {
                         return Err(format!("{block}: in the store {holds}, want {live:?} live"));
                     }
                 }
-                let told = named
-                    .iter()
-                    .any(|c| c.contains("DeletedBlockChangedInHolon"));
-                if told == stays.is_empty() || !copies.is_empty() {
+                let kind = holon_conditions::ConditionKind::DELETED_BLOCK_CHANGED_IN_HOLON;
+                let notices = self.notices();
+                let tells = |line: &str| {
+                    let mut of_the_delete =
+                        notices.iter().filter(|c| c.reason.condition_kind() == kind);
+                    of_the_delete.any(|c| is_about(c, line))
+                };
+                let told: BTreeSet<&str> =
+                    BLOCKS.into_iter().filter(|b| tells(&id(at, b))).collect();
+                if told != undone || !copies.is_empty() {
                     return Err(format!(
-                        "put back {stays:?}, conflict copies {copies:?}, conditions {named:#?}"
+                        "undone deletes {undone:?}, notices about {told:?}, conflict copies {copies:?}, conditions {named:#?}"
                     ));
                 }
                 if !live.contains("probe") {
@@ -1018,11 +1051,14 @@ impl Vault {
             return Ok(());
         }
 
-        let told: Vec<&String> = named
+        // A conflict of places can be about either of the two lines.
+        let page_file = format!("/{}.org\"", page(at));
+        let told: Vec<String> = self
+            .notices()
             .iter()
-            .filter(|c| {
-                c.contains("FileEditOverruled") && c.contains(&format!("/{}.org\"", page(at)))
-            })
+            .filter(|c| is_about(c, &id(at, "probe")) || is_about(c, &id(at, "other")))
+            .map(|c| format!("{c:?}"))
+            .filter(|c| c.contains("FileEditOverruled") && c.contains(&page_file))
             .collect();
         let silent = want
             .conflicts
@@ -1509,109 +1545,117 @@ impl Vault {
     }
 }
 
-fn a_deleted_line_comes_back_for_good(loro: bool) {
+fn a_deleted_line_comes_back_for_good(loro: bool, case: TwoPages) {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.worker_threads(2).enable_all();
     attach_scope_to_runtime(&mut builder, begin_test_scope());
     let rt = Arc::new(builder.build().expect("build runtime"));
     let mut vault = rt.block_on(Vault::boot(rt.clone(), loro));
-    let cases = [TwoPages::LeavesAMovedParent, TwoPages::ChildAmongManyLines];
     let wrong = rt.block_on(async {
         let mut wrong = Vec::new();
-        for (nth, case) in cases.into_iter().enumerate() {
-            let (home, away) = (2 * nth, 2 * nth + 1);
-            let lines = |at: usize, names: &[&str]| {
-                let line = |n: &&str| {
-                    let name = format!("{}-{n}", page(at));
-                    format!("* {name}\n:PROPERTIES:\n:ID: {name}\n:END:\n")
-                };
-                let lines: String = names.iter().map(line).collect();
-                format!("#+TITLE: {page}\n#+ID: {page}\n{lines}", page = page(at))
+        let (home, away) = (0, 1);
+        let lines = |at: usize, names: &[&str]| {
+            let line = |n: &&str| {
+                let name = format!("{}-{n}", page(at));
+                format!("* {name}\n:PROPERTIES:\n:ID: {name}\n:END:\n")
             };
-            vault.save(home, &lines(home, &["a", "b", "c", "d"])).await;
-            vault.save(away, &lines(away, &["e", "f"])).await;
-            vault.saved().await;
-            let away_page = format!("block:{}", page(away));
-            if let TwoPages::LeavesAMovedParent = case {
-                vault.move_line(&id(home, "a"), &id(home, "d")).await;
-                vault.env.settle().await;
+            let lines: String = names.iter().map(line).collect();
+            format!("#+TITLE: {page}\n#+ID: {page}\n{lines}", page = page(at))
+        };
+        vault.save(home, &lines(home, &["a", "b", "c", "d"])).await;
+        vault.save(away, &lines(away, &["e", "f"])).await;
+        vault.saved().await;
+        let away_page = format!("block:{}", page(away));
+        if let TwoPages::LeavesAMovedParent = case {
+            vault.move_line(&id(home, "a"), &id(home, "d")).await;
+            vault.env.settle().await;
+        }
+        let before = vault.disk(&vault.path(home)).await;
+        for at in [home, away] {
+            vault.env.org_fs.arm_write_failure(&vault.path(at));
+        }
+        match case {
+            TwoPages::LeavesAMovedParent => {
+                vault.move_line(&id(home, "d"), &away_page).await;
+                vault.move_line(&id(home, "a"), &id(home, "c")).await;
+                vault.add_line(&id(home, "child"), &id(home, "a")).await;
             }
-            let before = vault.disk(&vault.path(home)).await;
-            for at in [home, away] {
-                vault.env.org_fs.arm_write_failure(&vault.path(at));
-            }
-            match case {
-                TwoPages::LeavesAMovedParent => {
-                    vault.move_line(&id(home, "d"), &away_page).await;
-                    vault.move_line(&id(home, "a"), &id(home, "c")).await;
-                    vault.add_line(&id(home, "child"), &id(home, "a")).await;
+            TwoPages::ChildAmongManyLines => {
+                let tag = [
+                    ("id", Value::String(id(away, "f"))),
+                    ("tag", Value::String("Page".into())),
+                ];
+                vault.op("add_tag", &tag).await;
+                vault.add_line(&id(home, "child"), &id(home, "b")).await;
+                for n in 0..128 {
+                    vault
+                        .add_line(&id(away, &format!("new{n}")), &away_page)
+                        .await;
                 }
-                TwoPages::ChildAmongManyLines => {
-                    let tag = [
-                        ("id", Value::String(id(away, "f"))),
-                        ("tag", Value::String("Page".into())),
-                    ];
-                    vault.op("add_tag", &tag).await;
-                    vault.add_line(&id(home, "child"), &id(home, "b")).await;
-                    for n in 0..128 {
-                        vault
-                            .add_line(&id(away, &format!("new{n}")), &away_page)
-                            .await;
-                    }
-                }
             }
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while vault.row(home, "child").await.is_none() {
-                assert!(std::time::Instant::now() < deadline, "{case:?}: no child");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            assert_eq!(
-                vault.disk(&vault.path(home)).await,
-                before,
-                "{case:?} is not staged: Holon's change is on disk"
-            );
-            let drawer = format!(":ID: {}-{}\n", page(home), case.deleted());
-            let at = before.find(&drawer).expect("the line on disk");
-            let start = before[..at].rfind("\n*").expect("its heading") + 1;
-            let end = before[at..]
-                .find("\n*")
-                .map_or(before.len(), |i| at + i + 1);
-            vault
-                .save(home, &format!("{}{}", &before[..start], &before[end..]))
-                .await;
-            for at in [home, away] {
-                vault.env.org_fs.clear_write_faults(&vault.path(at));
-            }
-            vault.saved().await;
-            if let Err(e) = vault.check_kept(home, case.deleted()).await {
-                wrong.push(format!("{case:?}: {e}"));
-            }
-            if vault.conditions(home).is_empty() {
-                wrong.push(format!("{case:?}: no condition names the undone delete"));
-            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while vault.row(home, "child").await.is_none() {
+            assert!(std::time::Instant::now() < deadline, "{case:?}: no child");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            vault.disk(&vault.path(home)).await,
+            before,
+            "{case:?} is not staged: Holon's change is on disk"
+        );
+        let drawer = format!(":ID: {}-{}\n", page(home), case.deleted());
+        let at = before.find(&drawer).expect("the line on disk");
+        let start = before[..at].rfind("\n*").expect("its heading") + 1;
+        let end = before[at..]
+            .find("\n*")
+            .map_or(before.len(), |i| at + i + 1);
+        vault
+            .save(home, &format!("{}{}", &before[..start], &before[end..]))
+            .await;
+        for at in [home, away] {
+            vault.env.org_fs.clear_write_faults(&vault.path(at));
+        }
+        vault.saved().await;
+        if let Err(e) = vault.check_kept(home, case.deleted()).await {
+            wrong.push(format!("{case:?}: {e}"));
+        }
+        if !vault.tells_of(home, case.deleted()) {
+            let told = vault.conditions(home).join(", ");
+            wrong.push(format!(
+                "{case:?}: no condition names the undone delete: {told}"
+            ));
         }
         vault.env.stop_app().await.expect("stop_app");
         vault.env.start_app(true).await.expect("restart");
         vault.env.settle().await;
-        for (nth, case) in cases.into_iter().enumerate() {
-            if let Err(e) = vault.check_kept(2 * nth, case.deleted()).await {
-                wrong.push(format!("{case:?} after a restart: {e}"));
-            }
+        if let Err(e) = vault.check_kept(home, case.deleted()).await {
+            wrong.push(format!("{case:?} after a restart: {e}"));
         }
         vault.env.stop_app().await.expect("stop_app");
         wrong
     });
-    assert!(wrong.is_empty(), "loro={loro}:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty(), "loro={loro}: {}", wrong.join("; "));
 }
 
 #[test]
 fn a_deleted_line_that_holon_changed_comes_back_for_good_loro() {
-    a_deleted_line_comes_back_for_good(true);
+    a_deleted_line_comes_back_for_good(true, TwoPages::ChildAmongManyLines);
 }
 
 #[test]
 fn a_deleted_line_that_holon_changed_comes_back_for_good_sqlonly() {
-    a_deleted_line_comes_back_for_good(false);
+    a_deleted_line_comes_back_for_good(false, TwoPages::ChildAmongManyLines);
+}
+
+#[test]
+fn a_deleted_line_that_leaves_a_moved_parent_comes_back_with_a_notice_loro() {
+    a_deleted_line_comes_back_for_good(true, TwoPages::LeavesAMovedParent);
+}
+
+#[test]
+fn a_deleted_line_that_leaves_a_moved_parent_comes_back_with_a_notice_sqlonly() {
+    a_deleted_line_comes_back_for_good(false, TwoPages::LeavesAMovedParent);
 }
 
 /// Two pages per case: `home` with the lines `a b c d y z`, `away` with `e`.
@@ -2685,6 +2729,12 @@ impl Vault {
         word
     }
 
+    /// Whether a current notice is about `line`.
+    fn tells_of(&self, case: usize, line: &str) -> bool {
+        let line = id(case, line);
+        self.notices().iter().any(|c| is_about(c, &line))
+    }
+
     /// Whether the store, a file or a current notice has `word`, which the user
     /// typed in `line`.
     async fn has_word(&self, case: usize, line: &str, word: &str) -> bool {
@@ -2736,6 +2786,75 @@ fn a_typed_word_stays_when_its_line_becomes_a_page_loro() {
     );
 }
 
+proptest! {
+    /// A notice about a file is about each block in its reason, and no other.
+    #[test]
+    fn a_notice_about_a_file_tells_of_the_blocks_that_it_names(
+        blocks in prop::sample::subsequence(vec!["a", "b", "c", "d"], 1..=4).prop_shuffle()
+    ) {
+        use holon_conditions::ConditionKind::*;
+        let ids: Vec<String> = blocks.iter().map(|line| id(0, line)).collect();
+        let (first, last) = (ids[0].clone(), ids[ids.len() - 1].clone());
+        let reasons = [
+            (CrashWriteAmbiguous { blocks: ids.clone() }, ids.clone()),
+            (ContainerTitleRefused { block: first.clone() }, vec![first.clone()]),
+            (
+                CompanionPageIdOverruled { existing_id: first.clone(), companion_id: last.clone() },
+                vec![first, last],
+            ),
+        ];
+        for (reason, about) in reasons {
+            let notice = holon_conditions::Condition { subject: "Notes.org".into(), reason };
+            for line in ["a", "b", "c", "d"].map(|line| id(0, line)) {
+                prop_assert_eq!(is_about(&notice, &line), about.contains(&line), "{:?}", notice);
+            }
+        }
+    }
+}
+
+/// The block that a notice is about. Its text holds each line of the page.
+fn subject_of_a_page_text() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec!["page", "a", "b", "c", "d"])
+}
+
+/// A notice that shows the text of a page tells of its subject, not of each
+/// line in that text.
+#[test]
+fn a_notice_with_the_text_of_a_page_tells_only_of_its_subject() {
+    with_vault(async |vault| {
+        let bus = vault
+            .env
+            .injector()
+            .expect("injector")
+            .resolve::<Arc<holon_conditions::ConditionBus>>();
+        let tells = |subject: &'static str| {
+            let about = match subject {
+                "page" => format!("block:{}", page(0)),
+                line => id(0, line),
+            };
+            let notice = holon_conditions::Condition {
+                subject: about,
+                reason: holon_conditions::ConditionKind::HolonEditOverruled {
+                    file: format!("{}.org", page(0)),
+                    holon_text: file_of(0, &["a", "b", "c", "d"], None),
+                    conflicts: vec![],
+                    conflict_copy: format!("{}.conflict.org", page(0)),
+                },
+            };
+            let key = notice.condition_key();
+            bus.emit(notice);
+            let told = vault.tells_of(0, "c");
+            bus.clear(&key);
+            prop_assert_eq!(told, subject == "c", "the notice is about {}", subject);
+            Ok(())
+        };
+        tells("page").unwrap();
+        TestRunner::default()
+            .run(&subject_of_a_page_text(), tells)
+            .unwrap();
+    });
+}
+
 /// Fixed cases: the waits between Holon's move and the rename are the input.
 #[test]
 fn a_move_of_a_typed_line_stays_when_its_file_is_renamed_loro() {
@@ -2754,8 +2873,7 @@ fn a_move_of_a_typed_line_stays_when_its_file_is_renamed_loro() {
                 words.push(wait);
             }
             let row = vault.row(at, "c").await.expect("the row of c");
-            let named = format!("{}-c", page(at));
-            let told = vault.conditions(at).iter().any(|c| c.contains(&named));
+            let told = vault.tells_of(at, "c");
             if row.parent != id(at, "a") && !told {
                 moves.push(wait);
             }

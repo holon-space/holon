@@ -452,6 +452,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `refused-file-corrected-line-lost`
 - `refused-profile-fix-clears-refusal-load-timeout`
 - `restart-render-reads-budget`
+- `returned-line-without-notice`
 - `shadow-clock-ahead-of-fed-height`
 - `shell-effect-stubborn-member-pid-race`
 - `shell-log-paths-plant-under-a-planted-file`
