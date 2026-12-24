@@ -329,6 +329,22 @@ WORK_RUNTIME = {
         "NoticeStays": ("INVARIANT", False, "property"),
         "NoFalseAside": ("INVARIANT", False, "property"),
     },
+    "RefusedFile_same_edit_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of an edit that the user deletes in the file and Holon makes again "
+                            "before it has rendered the page: the edit is never written"),
+    },
+    "RefusedFile_same_edit_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverMadeAgain": ("INVARIANT", True, "witness of WaitingEditWritten: the edit that was deleted in the file is in "
+                            "it again"),
+    },
     "ShareFileBase_slot_holds": {
         "TypeOK": ("INVARIANT", False, "property"),
         "NoUserEditLost": ("INVARIANT", False, "property"),
