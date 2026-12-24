@@ -102,6 +102,7 @@ where
             let types = injector
                 .resolve_async::<holon_profiles::TypeRegistry>()
                 .await;
+            crate::waiting_notices::follow_requirements(&injector);
             (session, extra, types)
         },
     )
