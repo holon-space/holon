@@ -12,8 +12,19 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 READS_SELF_CHECK = re.compile(r"""==\s*\[?["']--self-check["']""")
-# test -> (the file that runs it, a text of that file that does it, why no recipe does), or (None, "", why nobody runs it).
-ELSEWHERE = {}
+KNOWN_REDS = "scripts/known-reds-property-checks.py"
+# test -> (the file that runs it, a text of that file that does it, when it runs). A key that ends in `/` stands for the
+# test files of that folder.
+ELSEWHERE = {
+    **{f"scripts/test-known-reds-{driver}.py": (KNOWN_REDS, f'"{driver}"', "in each run of the cargo-free check known-reds-property-checks")
+       for driver in ("classifier", "green-callers", "late-child-result", "name-boundary", "site-anchors", "spliced-verdict",
+                      "test-scope", "trailing-verdict-word", "unreached-kind", "unseen-verdict", "verdict-word-prefix")},
+    "scripts/android/": ("scripts/test-android.sh", "pytest", "in each run of the cargo-free check android"),
+    "scripts/check-regression-descriptions.sh --self-check":
+        ("scripts/check-regression-descriptions.sh", "\nself_check()\n", "at the start of each run of the script, in the cargo-free checks"),
+    "scripts/test-input-key.py": ("scripts/test-test-input-key.py", '"test-input-key.py"', "a tool and no test: its own test starts it"),
+}
+RUNNER = "scripts/test-every-test-has-a-recipe.py"
 # (justfile, tests, ELSEWHERE, the problems)
 EXAMPLES = [
     ("r:\n    ./scripts/test-a.py\n", ["scripts/test-a.py"], {}, []),
@@ -22,11 +33,15 @@ EXAMPLES = [
     ("r:\n    ./scripts/c.py\n", ["scripts/c.py --self-check"], {}, ["scripts/c.py --self-check: no recipe runs it"]),
     ("r:\n    with_self_check ./scripts/c.py x\n", ["scripts/c.py --self-check"], {}, []),
     ("r:\n    ./scripts/c.py --self-check\n", ["scripts/c.py --self-check"], {}, []),
-    ("", ["scripts/test-a.py"], {"scripts/test-a.py": (None, "", "slow")}, []),
-    ("r:\n    ./scripts/test-a.py\n", ["scripts/test-a.py"], {"scripts/test-a.py": (None, "", "slow")},
+    ("", ["scripts/test-a.py"], {"scripts/test-a.py": (RUNNER, "EXAMPLES", "always")}, []),
+    ("", ["scripts/x/test_a.py", "scripts/x/test_b.py"], {"scripts/x/": (RUNNER, "EXAMPLES", "always")}, []),
+    ("", ["scripts/x/y/test_a.py", "scripts/x/test_b.py"], {"scripts/x/": (RUNNER, "EXAMPLES", "always")}, ["scripts/x/y/test_a.py: no recipe runs it"]),
+    ("", ["scripts/test-a.py"], {"scripts/x/": (RUNNER, "EXAMPLES", "always")},
+     ["scripts/x/: ELSEWHERE names it, but it does not exist", "scripts/test-a.py: no recipe runs it"]),
+    ("r:\n    ./scripts/test-a.py\n", ["scripts/test-a.py"], {"scripts/test-a.py": (RUNNER, "EXAMPLES", "always")},
      ["scripts/test-a.py: a recipe runs it, so ELSEWHERE must not name it"]),
-    ("", [], {"scripts/test-a.py": (None, "", "slow")}, ["scripts/test-a.py: ELSEWHERE names it, but it does not exist"]),
-    ("", ["scripts/test-a.py"], {"scripts/test-a.py": ("scripts/test-every-test-has-a-recipe.py", "no such " + "text", "slow")},
+    ("", [], {"scripts/test-a.py": (RUNNER, "EXAMPLES", "always")}, ["scripts/test-a.py: ELSEWHERE names it, but it does not exist"]),
+    ("", ["scripts/test-a.py"], {"scripts/test-a.py": (RUNNER, "no such " + "text", "always")},
      ["scripts/test-a.py: scripts/test-every-test-has-a-recipe.py does not run it"]),
 ]
 
@@ -54,16 +69,21 @@ def in_recipe(justfile, test):
     return any(named.search(line) for line in lines)
 
 
+def entry(test, elsewhere):
+    folder = test.rpartition("/")[0] + "/"
+    return test if test in elsewhere else folder if folder in elsewhere else None
+
+
 def problems(justfile, found, elsewhere):
-    bad = [f"{test}: ELSEWHERE names it, but it does not exist" for test in elsewhere if test not in found]
+    bad = [f"{test}: ELSEWHERE names it, but it does not exist" for test in elsewhere if test not in {entry(t, elsewhere) for t in found}]
     for test in found:
         if in_recipe(justfile, test):
-            if test in elsewhere:
+            if entry(test, elsewhere):
                 bad.append(f"{test}: a recipe runs it, so ELSEWHERE must not name it")
-        elif test not in elsewhere:
+        elif not (key := entry(test, elsewhere)):
             bad.append(f"{test}: no recipe runs it")
-        elif elsewhere[test][0] and elsewhere[test][1] not in (REPO / elsewhere[test][0]).read_text():
-            bad.append(f"{test}: {elsewhere[test][0]} does not run it")
+        elif elsewhere[key][1] not in (REPO / elsewhere[key][0]).read_text():
+            bad.append(f"{test}: {elsewhere[key][0]} does not run it")
     return bad
 
 

@@ -147,7 +147,7 @@ OPENED = recorded()
 # The test of the program that lists the changed paths: it runs for every diff.
 LIST_TEST = "select-tests-fork-point"
 STEP_SCRIPTS = {step: starts(step) for step in [*OPENED, LIST_TEST] if step != "deny"}
-TRIGGER, CACHE, FIXTURE, PROPERTIES = "model-checking-trigger", "model-checking-cache", "known-reds-fixture", "known-reds-property-checks"
+TRIGGER, CACHE, FIXTURE, PROPERTIES, TOUR = "model-checking-trigger", "model-checking-cache", "known-reds-fixture", "known-reds-property-checks", "gate-keystone-tour"
 SPEC_TEXT = "\n".join(p.read_text() for p in sorted((REPO / SPECS).iterdir()) if p.suffix in (".tla", ".py", ".txt"))
 HOME_BY = "crates/holon-api/src/live_data/home_by.rs"
 BOOT_FAULT = "crates/holon-integration-tests/src/pbt/composed/boot_fault.rs"
@@ -184,7 +184,7 @@ def in_scope(check, path):
             path.startswith(".cargo/") or len(parts) == 1 and path.startswith("rust-toolchain"))
     if path == "justfile" or path.startswith("scripts/"):
         return True
-    if check in (FIXTURE, PROPERTIES):
+    if check in (FIXTURE, PROPERTIES, TOUR):
         return path in (REGISTRY, BOOT_FAULT) or path.startswith(
             ("docs/Testing/known-red-evidence/", "crates/holon-integration-tests/hand-authored-regressions/"))
     if check in ("python311", "archlint-baseline", "archlint-test-modules", "lane-check-map") and path.startswith("archlint/"):
@@ -371,12 +371,12 @@ ALL = list(STEP_SCRIPTS)
 STATIC_DIFFS = [
     ([("touch", "crates/a/src/lib.rs")], []),
     ([("touch", HOME_BY)], [TRIGGER]),
-    ([("touch", REGISTRY)], [FIXTURE, PROPERTIES]),
-    ([("touch", CORPUS)], [FIXTURE, PROPERTIES]),
-    ([("touch", BOOT_FAULT)], [FIXTURE, PROPERTIES]),
+    ([("touch", REGISTRY)], [FIXTURE, PROPERTIES, TOUR]),
+    ([("touch", CORPUS)], [FIXTURE, PROPERTIES, TOUR]),
+    ([("touch", BOOT_FAULT)], [FIXTURE, PROPERTIES, TOUR]),
     ([("rename", HOME_BY, "docs/home_by.rs")], [TRIGGER]),
-    ([("rename", REGISTRY, "docs/Testing/Renamed.md")], [FIXTURE, PROPERTIES]),
-    ([("delete", CORPUS)], [FIXTURE, PROPERTIES]),
+    ([("rename", REGISTRY, "docs/Testing/Renamed.md")], [FIXTURE, PROPERTIES, TOUR]),
+    ([("delete", CORPUS)], [FIXTURE, PROPERTIES, TOUR]),
     ([("touch", "Cargo.lock")], [TRIGGER]),
     ([("touch", "archlint/rules/new.yml")], ["python311", "archlint-baseline", "archlint-test-modules", "lane-check-map"]),
     ([("touch", "crates/a/tests/new_suite.rs"), ("touch", "docs/a.md")], ["compile-shape"]),

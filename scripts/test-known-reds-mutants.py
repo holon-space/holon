@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Each one-token mutant of scripts/keystone-known-reds.sh turns scripts/known-reds-property-checks.py red.
 
-Run: `python3 scripts/test-known-reds-mutants.py` (SEED=<s> replays a draw). Assures what the checks' own PASS cannot:
+Run: `python3 scripts/test-known-reds-mutants.py` (SEED=<s> draws with another seed
+than the gate's). Assures what the checks' own PASS cannot:
 that they can go red. Every MUTANT is applied once to a copy of the classifier inside a tree that shares the
 repository's other scripts and docs; the property checks run with CLASSIFIER=<copy> on the printed seed and must exit
 non-zero, and must exit zero on the unmutated classifier. A mutant that survives is a failure, so a survivor is
 removed from MUTANTS only with a note here.
-It runs by hand only, after a change to the classifier or to a property-check driver, never in `just cargo-free-checks`:
-each mutant is a whole property-checks run, and it cannot be a driver of the runner it mutates.
+`just gate-arch` runs it when the diff touches the classifier or a property-check driver: each mutant is a whole
+property-checks run, and it cannot be a driver of the runner it mutates.
 """
 import os
-import random
 import subprocess
 import sys
 import tempfile
@@ -48,15 +48,16 @@ def mutant_tree(work, name, old, new):
 
 
 def checks(seed, classifier=None):
-    env = {**os.environ, "SEED": str(seed)}
+    env = {**os.environ, **({"SEED": seed} if seed else {})}
     if classifier:
         env["CLASSIFIER"] = str(classifier)
     return subprocess.run(["python3", str(SCRIPTS / "known-reds-property-checks.py")], env=env, capture_output=True, text=True)
 
 
 def main():
-    seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
-    print(f"drawn with seed {seed} ({len(MUTANTS)} mutants)", flush=True)
+    # Without SEED the checks take the gate's seed, the one that is known green on the unmutated classifier.
+    seed = os.environ.get("SEED")
+    print(f"drawn with {f'seed {seed}' if seed else 'the gate seed'} ({len(MUTANTS)} mutants)", flush=True)
     failed = 0
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -75,7 +76,7 @@ def main():
                 else:
                     reds = [l for l in r.stdout.splitlines() if l.startswith("FAIL ")]
                     print(f"killed {name}: {', '.join(reds)}")
-    print(f"[known-reds-mutants] {'FAIL' if failed else 'PASS'}: {failed} failing case(s), seed {seed}")
+    print(f"[known-reds-mutants] {'FAIL' if failed else 'PASS'}: {failed} failing case(s)")
     sys.exit(1 if failed else 0)
 
 

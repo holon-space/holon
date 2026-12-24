@@ -42,6 +42,7 @@ SCOPES = {
     "model-checking-keystroke-rows": (f"{SPECS}/**", *SCRIPTS),
     "known-reds-fixture": KNOWN_REDS,
     "known-reds-property-checks": KNOWN_REDS,
+    "gate-keystone-tour": KNOWN_REDS,
     # It lists the names of the test files and opens none.
     "compile-shape": ("Cargo.toml", ".cargo/**", "crates/*/tests/*.rs", *SCRIPTS),
     **dict.fromkeys(("python311", "archlint-baseline", "archlint-test-modules"), ("archlint/**", *SCRIPTS)),
@@ -49,7 +50,9 @@ SCOPES = {
     **dict.fromkeys(("admission-sites-count", "check-target-leftovers", "timing-gate-verdict", "windowed-gate-proof",
                      "nextest-no-tests-cases", "count-hash-folders", "integrate-track-walls", "known-red-evidence-row-key",
                      "known-red-gate-load", "twin-own-red-names", "planted-fault-verdict", "bugfunnel-pbt",
-                     "wait-profile-pbt", "just-calls-once"), SCRIPTS),
+                     "wait-profile-pbt", "just-calls-once", "side-by-side", "android", "arch-gaps-items",
+                     "arch-gaps-errors", "check-gate-attestations", "copy-tree", "merged-test-list", "just-record-nested",
+                     "target-gc"), SCRIPTS),
 }
 
 
