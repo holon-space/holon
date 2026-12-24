@@ -476,6 +476,33 @@ async fn take_name(v: &mut Vault) {
     assert!(!notices.is_empty(), "no notice for a page without a file");
 }
 
+/// Each page gets the file that has its text. An edit in Holon that was in no
+/// file is in a copy then.
+async fn start_with_swapped_texts(v: &mut Vault, fs: &Arc<CountedReads>, pages: &mut [Page]) {
+    let before = v.disclosures.calls().len();
+    boot(v, fs).await;
+    let notices = v.disclosures.calls().split_off(before);
+    let (a, b) = pages.split_at_mut(1);
+    std::mem::swap(&mut a[0].path, &mut b[0].path);
+    for page in pages {
+        page.refused = false;
+        let edited = (page.words != page.base).then(|| page.words.clone());
+        page.on_disk = std::fs::read_to_string(&page.path).unwrap();
+        page.settled(v, &notices);
+        if let Some(edit) = edited {
+            let copies = page.copies().concat();
+            assert!(copies.contains(&edit), "{edit:?} is in no copy: {copies}");
+            let notice = format!("{} overrules", page.path.display());
+            assert!(
+                notices
+                    .iter()
+                    .any(|n| n.starts_with(&notice) && n.contains("kept in")),
+                "no notice names the copy: {notices:?}"
+            );
+        }
+    }
+}
+
 /// Each file has the text of the other page: Holon takes neither, both stay as
 /// the user saved them, each with a notice.
 async fn swap_texts(v: &mut Vault, pages: &mut [Page]) {
@@ -853,11 +880,29 @@ impl Page {
             assert!(notes.contains(&self.words), "{notes}");
             return;
         }
-        changed(v, &self.id, block).await;
+        if self.has_text_of_another_page() {
+            v.controller
+                .seed_holder_from_authority(&self.id)
+                .await
+                .unwrap();
+            let e = v
+                .controller
+                .on_block_changed(&self.id, &block)
+                .await
+                .expect_err("Holon wrote a page over the text of another page");
+            assert!(format!("{e:#}").contains("was not ingested"), "{e:#}");
+            v.controller.drive_writeback_net().await.unwrap();
+        } else {
+            changed(v, &self.id, block).await;
+        }
         self.owes = self.foreign || self.refused;
         if !self.owes {
             self.settled(v, &[]);
         }
+    }
+
+    fn has_text_of_another_page(&self) -> bool {
+        self.refused && !self.on_disk.contains(self.id.id())
     }
 
     fn child(&self) -> EntityUri {
@@ -1110,7 +1155,7 @@ async fn reads_nothing_again(v: &mut Vault, fs: &CountedReads) {
     assert_eq!(fs.count(), known, "Holon reads an unchanged file again");
 }
 
-async fn run(steps: &[Step]) {
+async fn run(steps: &[Step]) -> Vec<Page> {
     let mut v = vault();
     let fs = Arc::new(CountedReads::default());
     v.controller = v.restart_over(fs.clone());
@@ -1199,6 +1244,9 @@ async fn run(steps: &[Step]) {
                 }
                 Step::Edit(p, w) => pages[p].edit(&mut v, w).await,
                 Step::Poll => poll(&mut v).await,
+                Step::Restart if pages.iter().all(Page::has_text_of_another_page) => {
+                    start_with_swapped_texts(&mut v, &fs, &mut pages).await
+                }
                 Step::Restart => boot(&mut v, &fs).await,
             }
         })
@@ -1213,11 +1261,12 @@ async fn run(steps: &[Step]) {
         }
     }
     reads_nothing_again(&mut v, &fs).await;
+    pages
 }
 
-fn check(steps: &[Step]) {
+fn check(steps: &[Step]) -> Vec<Page> {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(run(steps));
+    rt.block_on(run(steps))
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -1487,6 +1536,9 @@ async fn a_file_that_gave_no_answer_to_the_last_try_keeps_its_notice() {
         .lock()
         .unwrap()
         .insert(other.clone(), Answer::NoRead);
+    poll(&mut v).await;
+    let notice = open_stall(&v, &other).expect("no notice after the first try");
+    assert!(notice.contains("Holon tries again"), "{notice}");
     for _ in 0..10 {
         poll(&mut v).await;
     }
@@ -1495,7 +1547,14 @@ async fn a_file_that_gave_no_answer_to_the_last_try_keeps_its_notice() {
     poll(&mut v).await;
     assert_eq!(fs.count(), reads, "Holon makes more tries than its last");
     let notice = open_stall(&v, &other).expect("no notice at rest");
+    let next = format!(
+        "Holon does not try again by itself: the text comes at the next save of {} or the next \
+         start of Holon",
+        other.display()
+    );
     assert!(notice.contains("Cannot read"), "{notice}");
+    assert!(notice.contains(&next), "{notice}");
+    assert!(!notice.contains("Holon tries again"), "{notice}");
     assert_eq!(other_in_holon(&v), "at the start");
 
     fs.fails.lock().unwrap().clear();
@@ -1560,6 +1619,20 @@ fn two_pages_with_the_text_of_each_other_stop_no_other_page() {
     check(&[&[Step::SwapTexts], &back[..]].concat());
 }
 
+/// The write-back of the edit ends with an error for the caller. The edit stays
+/// in Holon, and a restart that takes the text of the file keeps it in a copy.
+#[test]
+fn an_edit_of_a_page_whose_file_has_the_text_of_another_page_is_not_lost() {
+    let edit = [Step::SwapTexts, Step::Edit(0, 7)];
+    check(&[&edit[..], &[Step::Poll, Step::Restart, Step::Poll]].concat());
+    let back = [Step::Save(0, Text::Line(1)), Step::Save(1, Text::Line(2))];
+    for after in [&[][..], &[Step::Restart]] {
+        let pages = check(&[&edit[..], &back[..], after].concat());
+        assert_eq!(pages[0].words, "holon 7");
+        assert!(pages[0].on_disk.contains("* holon 7\n"));
+    }
+}
+
 #[test]
 fn a_page_whose_name_is_taken_stops_no_other_page() {
     check(&[Step::TakeName, Step::Poll, Step::Restart]);
@@ -1582,5 +1655,5 @@ fn no_page_stops_the_sync_of_the_others() {
         failure_persistence: None,
         max_shrink_time: 30_000,
         ..ProptestConfig::default()
-    }, |(steps in steps())| check(&steps));
+    }, |(steps in steps())| { check(&steps); });
 }

@@ -67,6 +67,9 @@ fn on_disk(doc: &Subject, hash: &str) -> Output {
     output(wn::ON_DISK, doc, [("hash", hash)])
 }
 
+/// The end of a notice while a retry is pending.
+const TRIES_AGAIN: &str = "; Holon tries again";
+
 fn set_aside_cause(path: &Path, why: wn::SetAside) -> String {
     let file = why
         .file_text_waits
@@ -82,6 +85,16 @@ fn set_aside_cause(path: &Path, why: wn::SetAside) -> String {
     format!(
         "Holon cannot finish {}: {waits}; Holon tries again when you save the file or change \
          the page",
+        path.display()
+    )
+}
+
+/// The notice of `cause` after the last try on the same input.
+fn after_the_last_try(cause: &str, path: &Path) -> String {
+    format!(
+        "{}; Holon does not try again by itself: the text comes at the next save of {} or the \
+         next start of Holon",
+        cause.trim_end_matches(TRIES_AGAIN),
         path.display()
     )
 }
@@ -462,9 +475,13 @@ impl FileSyncController {
                 "write-back of {doc} not landed"
             ))),
             wn::Unlanded::Failed(cause) => match self.stall_disclosed.get(doc) {
-                Some((_, shown)) if *shown == cause.text => failed.context(
-                    super::AlreadyDisclosed(format!("write-back of {doc} waits for a change")),
-                ),
+                Some((path, shown))
+                    if *shown == cause.text || *shown == after_the_last_try(&cause.text, path) =>
+                {
+                    failed.context(super::AlreadyDisclosed(format!(
+                        "write-back of {doc} waits for a change"
+                    )))
+                }
                 _ => failed,
             },
             wn::Unlanded::RecheckStopped(_) => failed,
@@ -557,7 +574,7 @@ impl FileSyncController {
     }
 
     fn gave_no_answer(&mut self, doc: &EntityUri, home: &Path, e: &anyhow::Error) -> EffectResult {
-        let cause = format!("{e:#}; Holon tries again");
+        let cause = format!("{e:#}{TRIES_AGAIN}");
         self.disclose_stall(doc, home, &cause);
         EffectResult::Failed(Cause::retryable(cause))
     }
@@ -859,7 +876,7 @@ impl FileSyncController {
                 Ok(now) if now.as_deref() == basis.content.as_deref() => {
                     let cause = format!(
                         "Holon's change is not in {}: another process saved the file with the \
-                         text that it had before; Holon tries again",
+                         text that it had before{TRIES_AGAIN}",
                         path.display()
                     );
                     self.disclose_stall(doc, &path, &cause);
@@ -1120,6 +1137,29 @@ impl FileSyncController {
             if let Some(disclosure) = &self.writeback_disclosure {
                 disclosure.writeback_resumed(&path);
             }
+        }
+        let given_up: Vec<(EntityUri, std::path::PathBuf, String)> = self.net.read(|exec| {
+            self.stall_disclosed
+                .iter()
+                .filter(|(_, (_, shown))| shown.ends_with(TRIES_AGAIN))
+                .filter(|(doc, (_, shown))| {
+                    wn::CATCH_UP
+                        .iter()
+                        .chain([&wn::READ_DISK])
+                        .any(|transition| {
+                            matches!(
+                                wn::why_not(exec, transition, doc.as_str()),
+                                Some(WhyNot::FailedOnThisInput(cause)) if cause.text == *shown
+                            )
+                        })
+                })
+                .map(|(doc, (path, shown))| {
+                    (doc.clone(), path.clone(), after_the_last_try(shown, path))
+                })
+                .collect()
+        });
+        for (doc, path, cause) in given_up {
+            self.disclose_stall(&doc, &path, &cause);
         }
         for (doc, why) in set_aside {
             // A page without a file has only its id.
