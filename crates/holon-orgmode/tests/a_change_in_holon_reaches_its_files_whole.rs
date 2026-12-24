@@ -511,6 +511,19 @@ impl FedStore {
         self.commits.load(Ordering::SeqCst)
     }
 
+    /// Whether the feed, which has applied `applied` batches, has every row.
+    /// Then none is under way.
+    fn rows_ended(&self, applied: u64) -> bool {
+        // A change queues its row under this lock.
+        let _blocks = self.world.store.lock().unwrap();
+        let unsent = self.unsent.lock().unwrap();
+        let ended = unsent.is_empty() && applied >= self.sent.load(Ordering::SeqCst);
+        if ended {
+            self.under_way.lock().unwrap().clear();
+        }
+        ended
+    }
+
     /// The rows below the commit seq `upto` that the feed did not get.
     fn unfed(&self, upto: u64) -> Vec<u64> {
         let delivered = self.delivered.lock().unwrap();
@@ -3480,7 +3493,9 @@ impl Vault {
         loop {
             let seen = takes_out.map(|line| self.store.touched.lock().unwrap().get(line).copied());
             let read = RealFileSystem.read_stamped(path).await.unwrap();
-            let text = read.content.expect("the file exists");
+            let text = read
+                .content
+                .expect("RIG: the file that the user saves exists");
             let left = change(&self.corrected(&text));
             let blocks = self.store.blocks();
             let unsaved = takes_out.map(|line| self.store.unsaved(&text, &blocks, line, path));
@@ -3668,6 +3683,17 @@ impl Vault {
             self.type_word(&path, &line).await;
         }
         tokio::time::sleep(Duration::from_millis(wait)).await;
+        if matches!(edit, Edit::Delete { .. }) {
+            // Holon deletes no line whose row is under way.
+            let ended = async {
+                while !self.store.rows_ended(self.idle.writeback_feed().applied()) {
+                    self.tick().await;
+                }
+            };
+            // While the feed stands still, Holon deletes nothing.
+            let limit = Duration::from_millis(500);
+            tokio::time::timeout(limit, ended).await.ok()?;
+        }
         let edit = aimed(edit, &self.store.blocks(), &line)?;
         if self.store.edit(&edit) == 0 {
             return None;
@@ -3731,8 +3757,9 @@ impl Vault {
     /// The typed words that are lost at rest, and the lines whose text differs
     /// between the store and the file of their page. A word may go with its
     /// line when the store had read it, a user's save deleted the line after
-    /// it, or a notice names it. When the line stands elsewhere, only a user's
-    /// save that took the line out of a text with the word explains the loss.
+    /// it, or a standing notice names it. When the line stands elsewhere, only
+    /// a user's save that took the line out of a text with the word explains
+    /// the loss.
     fn wrong_texts(
         &self,
         refused: &HashSet<PathBuf>,
@@ -3781,7 +3808,7 @@ impl Vault {
                     || deleted
                         .iter()
                         .any(|(line, at)| *line == typed.line && *at >= typed.at)
-                    || heard.iter().any(|h| {
+                    || standing(&heard).any(|h| {
                         let mut words = h.detail.split(|c: char| !c.is_alphanumeric());
                         words.any(|word| word == typed.word)
                     });
@@ -6005,17 +6032,49 @@ struct Heard {
     at: Instant,
 }
 
-/// The notices that say an earlier one is over: they tell of no loss.
-const ENDS: [&str; 3] = [
-    "block_in_one_file_again",
-    "deleted_block_gone_from_file",
-    "undone_deletion_resolved",
+/// Takes back the notice of a file that its detail names.
+const FILE_CLEARED: &str = "file_condition_cleared";
+
+/// Each other notice that takes earlier ones back, with these.
+const TAKES_BACK: [(&str, &[&str]); 6] = [
+    ("block_in_one_file_again", &["block_in_two_files"]),
+    (
+        "deleted_block_gone_from_file",
+        &["deleted_block_kept_in_file"],
+    ),
+    ("undone_deletion_resolved", &["deletion_undone"]),
+    (
+        "ingest_recovered",
+        &["ingest_refused", "vault_file_emptied"],
+    ),
+    ("writeback_resumed", &["writeback_stalled"]),
+    ("writeback_faithful", &["writeback_lossy"]),
 ];
 
 impl Heard {
     fn tells_of(&self, line: &str, since: Instant) -> bool {
-        self.at >= since && !ENDS.contains(&self.notice) && self.blocks.iter().any(|id| id == line)
+        self.at >= since && self.blocks.iter().any(|id| id == line)
     }
+
+    /// Whether this notice takes back `earlier`, of the same block or file.
+    fn takes_back(&self, earlier: &Heard) -> bool {
+        let of_its_kind = TAKES_BACK
+            .iter()
+            .any(|(end, of)| *end == self.notice && of.contains(&earlier.notice))
+            || self.notice == FILE_CLEARED && self.detail.replace('-', "_") == earlier.notice;
+        of_its_kind
+            && self.blocks.first() == earlier.blocks.first()
+            && (self.files.is_empty() || self.files.first() == earlier.files.first())
+    }
+}
+
+/// The notices that a person can still read: no later one took them back.
+fn standing(heard: &[Heard]) -> impl Iterator<Item = &Heard> {
+    heard.iter().enumerate().filter_map(|(at, h)| {
+        let ends = h.notice == FILE_CLEARED || TAKES_BACK.iter().any(|(end, _)| *end == h.notice);
+        let taken_back = heard[at..].iter().any(|later| later.takes_back(h));
+        (!ends && !taken_back).then_some(h)
+    })
 }
 
 /// A notice of an overruled edit.
@@ -6238,7 +6297,7 @@ impl WritebackDisclosure for Conditions {
         );
     }
     fn file_condition_cleared(&self, path: &Path, kind: &'static str) {
-        self.hear("file_condition_cleared", &[path], &[], kind);
+        self.hear(FILE_CLEARED, &[path], &[], kind);
     }
     fn writeback_lossy(&self, path: &Path, detail: &str) {
         self.hear("writeback_lossy", &[path], &[], detail);
@@ -6892,7 +6951,8 @@ fn lost_moves(
 }
 
 /// Takes out of `lost`, entries of [`lost_moves`], each one whose line is in
-/// the store and is named by a notice since the move, and adds these notices.
+/// the store and is named by a standing notice since the move, and adds these
+/// notices.
 fn told_of(
     lost: &mut Vec<String>,
     moved: &HashMap<EntityUri, Moved>,
@@ -6902,8 +6962,7 @@ fn told_of(
     lost.retain(|entry| {
         let (line, _) = entry.split_once(" moved from ").expect("a lost move");
         let m = &moved[&EntityUri::block(line)];
-        let mut by: Vec<&str> = heard
-            .iter()
+        let mut by: Vec<&str> = standing(heard)
             .filter(|h| h.tells_of(line, m.at))
             .map(|h| h.notice)
             .collect();
@@ -6920,43 +6979,49 @@ fn told_of(
 
 /// Every combination of the inputs, so not a PBT.
 #[test]
-fn a_lost_move_is_told_only_by_a_notice_since_the_move_that_names_its_line() {
+fn a_lost_move_is_told_only_by_a_standing_notice_since_the_move_that_names_its_line() {
     let start = Instant::now();
     let at = |s: u64| start + Duration::from_secs(s);
     let mut m = a_move(&EntityUri::block("b"), &EntityUri::block("d"));
     m.at = at(2);
     let moved = HashMap::from([(EntityUri::block("a"), m)]);
     for now in ["None", r#"Some("b")"#, r#"Some("c")"#] {
-        for (notice, kind) in [
-            (None, ""),
-            (Some(("a", 1)), "overruled"),
-            (Some(("a", 3)), "overruled"),
-            (Some(("a", 3)), ENDS[0]),
-            (Some(("a", 3)), ENDS[1]),
-            (Some(("a", 3)), ENDS[2]),
-            (Some(("b", 3)), "overruled"),
-        ] {
+        let (raised, end) = ("block_in_two_files", "block_in_one_file_again");
+        let cases: [(&[(&'static str, &str, u64)], bool); 9] = [
+            (&[], false),
+            (&[(raised, "a", 1)], false),
+            (&[(raised, "a", 3)], true),
+            (&[(raised, "b", 3)], false),
+            (&[(end, "a", 3)], false),
+            (&[(raised, "a", 3), (end, "a", 4)], false),
+            (&[(raised, "a", 3), (end, "b", 4)], true),
+            (
+                &[(raised, "a", 3), ("undone_deletion_resolved", "a", 4)],
+                true,
+            ),
+            (&[(raised, "a", 3), (end, "a", 4), (raised, "a", 5)], true),
+        ];
+        for (notices, tells) in cases {
             let entry = format!("a moved from below b to below d, the store has {now}");
-            let heard = notice.map(|(block, s)| Heard {
-                notice: kind,
-                files: vec![],
-                blocks: vec![block.into()],
-                detail: String::new(),
-                copies: vec![],
-                at: at(s),
-            });
+            let heard: Vec<Heard> = notices
+                .iter()
+                .map(|(notice, block, s)| Heard {
+                    notice: *notice,
+                    files: vec![],
+                    blocks: vec![block.to_string()],
+                    detail: String::new(),
+                    copies: vec![],
+                    at: at(*s),
+                })
+                .collect();
             let mut lost = vec![entry.clone()];
-            let told = told_of(&mut lost, &moved, heard.as_slice());
-            let is_told = now != "None" && notice == Some(("a", 3)) && kind == "overruled";
+            let told = told_of(&mut lost, &moved, &heard);
+            let is_told = now != "None" && tells;
             let (want_told, want_lost) = match is_told {
-                true => (vec![format!("{entry}, told by overruled")], vec![]),
+                true => (vec![format!("{entry}, told by {raised}")], vec![]),
                 false => (vec![], vec![entry]),
             };
-            assert_eq!(
-                (told, lost),
-                (want_told, want_lost),
-                "{now} {notice:?} {kind}"
-            );
+            assert_eq!((told, lost), (want_told, want_lost), "{now} {notices:?}");
         }
     }
 }
@@ -8144,7 +8209,7 @@ const UNREADABLE_LINE: &str = ":WIDGET_ONLY: no\n";
 const UNREADABLE_UNTOLD: &str = "a file that Holon cannot read stands without a notice";
 const MOVED_BACK: &str = "Holon moves that the store undid";
 const MOVE_LOST_AND_TOLD: &str =
-    "Holon moves that the store does not hold, and a notice names the line";
+    "Holon moves that the store does not hold, and a standing notice names the line";
 const LIFTED_2009: &str = "the only errors are the failed ingest of Notes.org that misses only c, its quarantine is lifted at rest, and c is in the store and in the file of its page";
 
 /// What [`a_lifted_2009_quarantine`] judges at rest.
@@ -9068,24 +9133,30 @@ fn a_word_of_the_user_goes_with_its_line_only_when_read_deleted_or_told() {
             Some((other, before + Duration::from_secs(2))),
         ];
         let notices = [None, Some("text: user11"), Some("text: \"gone user1\"")];
-        for mask in 0..2 * deletions.len() * notices.len() {
-            let read = mask & 1 != 0;
-            let n = mask / 2 % deletions.len();
-            let notice = notices[mask / 2 / deletions.len()];
+        for mask in 0..4 * deletions.len() * notices.len() {
+            let (read, taken_back) = (mask & 1 != 0, mask & 2 != 0);
+            let n = mask / 4 % deletions.len();
+            let notice = notices[mask / 4 / deletions.len()];
             *vault.store.typed.lock().unwrap() = vec![word()];
             *vault.store.words_read.lock().unwrap() = HashSet::from_iter(read.then(|| word().word));
             vault.conditions.heard.lock().unwrap().clear();
             if let Some(detail) = notice {
-                vault.conditions.hear("overruled", &[], &[], detail);
+                let file = vault.at("Notes.org");
+                vault
+                    .conditions
+                    .hear("ingest_refused", &[&file], &[], detail);
+                if taken_back {
+                    vault.conditions.hear("ingest_recovered", &[&file], &[], "");
+                }
             }
             let (lost, with_its_line, differ) =
                 vault.wrong_texts(&HashSet::new(), deletions[n].as_slice(), &[]);
-            let excused = read || n == 2 || notice == Some(notices[2].unwrap());
+            let excused = read || n == 2 || notice == notices[2] && !taken_back;
             let want = Vec::from_iter((!excused).then(|| "user1 in gone".to_string()));
             assert_eq!(
                 (lost, with_its_line, differ),
                 (vec![], want, vec![]),
-                "read {read} deletion {n} notice {notice:?}"
+                "read {read} deletion {n} notice {notice:?} taken back {taken_back}"
             );
         }
     });
@@ -9508,9 +9579,10 @@ const MOVED_LOST: &str = "Holon moves lost by an overruled file edit that did no
 const OLD_FILE_KEEPS: &str = "the old file of a Holon move keeps lines of the moved subtree";
 /// The line that the old file of `a_move_out_of_a_file_the_user_edits` keeps.
 const NEW132_KEPT: &str = r#"Notes.org holds [] below new100, and the store Some("[new132]")"#;
-/// The move that the store undoes in `a_move_while_the_user_deletes_lines`. The
-/// notice names the files of c and of notes-page.
-const B_MOVED_BACK: &str = r#"b moved from below notes-page to below c, the store has Some("notes-page"), told by block_in_two_files"#;
+/// The move that the store undoes in `a_move_while_the_user_deletes_lines`.
+/// Holon takes the notice that names b back before the rest.
+const B_MOVED_BACK: &str =
+    r#"b moved from below notes-page to below c, the store has Some("notes-page")"#;
 const COPY_KEPT: &str =
     "a file Holon did not write since the user's save keeps blocks of another page's file";
 
@@ -9795,7 +9867,7 @@ fn gone_by_the_user(
             let read = |word: &String| cut.read.split_whitespace().any(|w| w == word);
             *id == line && !word.as_ref().is_some_and(read)
         });
-        let told = heard.iter().any(|h| h.tells_of(line.id(), cut.at));
+        let told = standing(heard).any(|h| h.tells_of(line.id(), cut.at));
         let entry = format!("{entry}, a save of {} by the user took it out", cut.file);
         if unread && !told {
             others.push(format!(
@@ -13459,7 +13531,7 @@ fn a_move_beside_a_deletion_of_the_user_is_undone_in_its_known_form_only() {
     reds.case("a_move_while_the_user_deletes_lines", || {
         known_red(
             "change-after-the-read",
-            &class_red(MOVE_LOST_AND_TOLD, &[B_MOVED_BACK]).unwrap(),
+            &class_red(MOVED_BACK, &[B_MOVED_BACK]).unwrap(),
             on_a_fresh_rig(&a_move_while_the_user_deletes_lines()),
         );
     });

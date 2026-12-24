@@ -28,9 +28,10 @@ STOPPED_CLASS = "fault of the test: does not settle"
 AFTER_ITSELF_CLASS = "the ingest asks to put a line after itself"
 INGEST_FAILED = "ingest-failed-partway"
 NO_PATH, NO_PAGE_FILE, CLAIM_HELD = "edit-not-written", "page-file-not-made-ready", "claim-of-an-unreadable-file"
+SIBLING_UNREAD = "other-file-of-the-guard-unreadable"
 # Reports that are no damage when store and files agree at rest, and each page has its file.
 WHOLE = {name: name.replace("-", " ") + ", and the case is whole at rest"
-         for name in (INGEST_FAILED, NO_PATH, NO_PAGE_FILE, CLAIM_HELD)}
+         for name in (INGEST_FAILED, NO_PATH, NO_PAGE_FILE, CLAIM_HELD, SIBLING_UNREAD)}
 WHOLE_AT_REST = "beside it: nothing at rest, no loss class"
 MOVES = r'Holon moves whose block the store lost or put elsewhere: \[(?:"(?:[^"\\]|\\.)*", )*"[^"\\]*, the store has '
 MOVED_OUT_CLASS = "reported copy in the old file of a put-back line that Holon moved"
@@ -109,6 +110,9 @@ CLASSES = [
     (CLAIM_HELD, DAMAGE, "until it can be read, the claim it holds cannot be released",
      "re-parse the current claimant of block slug block:d at Other.org — until it can be read, the claim it holds cannot "
      "be released", "re-parse the current claimant of block slug block:d at Other.org — the claim it holds is released"),
+    (SIBLING_UNREAD, DAMAGE, r"write-back guard: parsing sibling projection of .* failed",
+     "[OrgMode] File change error Notes.org: write-back guard: parsing sibling projection of Notes/d.org failed",
+     "[OrgMode] File change error Notes.org: write-back guard: sibling projection of Notes/d.org parsed"),
     ("typed-word-lost", DAMAGE, r"a typed word is in no file and in no line of the store: \[",
      'a typed word is in no file and in no line of the store: ["user1 in a"]',
      'a typed word is in no line of the store: ["user1 in a"]'),
@@ -150,10 +154,11 @@ CLASSES = [
      "Holon moves lost when the user renamed the file, and a notice names the line"),
     ("move-undone", DAMAGE, "Holon moves that the store undid",
      'Holon moves that the store undid: ["b moved from below a to below d"]', "Holon moves that the store kept: []"),
-    ("move-lost-and-told", REST, "Holon moves that the store does not hold, and a notice names the line: ",
-     'Holon moves that the store does not hold, and a notice names the line: ["b moved from below a to below d, the '
+    ("move-lost-and-told", REST, "Holon moves that the store does not hold, and a standing notice names the line: ",
+     'Holon moves that the store does not hold, and a standing notice names the line: ["b moved from below a to below d, the '
      'store has Some(\\"a\\")"]',
-     'Holon moves that the store undid: ["b moved from below a to below d, the store has Some(\\"a\\")"]'),
+     'Holon moves that the store does not hold, and a withdrawn notice names the line: ["b moved from below a to below '
+     'd, the store has Some(\\"a\\")"]'),
     ("unreadable-file-without-a-notice", DAMAGE, "a file that Holon cannot read stands without a notice",
      "a file that Holon cannot read stands without a notice: /tmp/Notes.org",
      "a file that Holon cannot read stands with a notice: /tmp/Notes.org"),
@@ -378,7 +383,7 @@ def verdicts_check():
         (f'{moves}["{lost}", "{quote(put)}"]', 1),
         (f'{moves}["{quote(put)}"]', 1),
         (f'Holon moves that the store undid: ["{quote(put)}"]', 1),
-        (f'Holon moves that the store does not hold, and a notice names the line: ["{quote(put)}"]', None),
+        (f'Holon moves that the store does not hold, and a standing notice names the line: ["{quote(put)}"]', None),
         (f'Holon moves of lines a user save took out, gone with the line: ["{lost}, {by_the_user}"]', None),
         (f'{moves}["{lost}, {by_the_user}, and no notice names it though Holon had changed the line too"]', 1),
         (f'{moves}["{lost}, and no save of the user took it out"]', 1),
@@ -392,7 +397,8 @@ def verdicts_check():
         (failed + WHOLE_AT_REST, None),
         *((f'the write-back reports ["{words}"] {beside}', code)
           for words in ("this block's edit is NOT written to disk", "page identity-file pre-flight failed",
-                        "until it can be read, the claim it holds cannot be released")
+                        "until it can be read, the claim it holds cannot be released",
+                        "write-back guard: parsing sibling projection of Notes/d.org failed")
           for beside, code in ((WHOLE_AT_REST, None), ('beside it, at rest: [] ["d has no file"] classes: []', 1))),
     ]:
         with tempfile.TemporaryDirectory() as folder:
