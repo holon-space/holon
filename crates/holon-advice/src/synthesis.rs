@@ -15,6 +15,7 @@ use thiserror::Error;
 
 use crate::lowering::LoweringError;
 use crate::rule::AdviceRule;
+use crate::rule::AnchorSelector;
 use crate::rule::ScoringTemplate;
 use crate::rule::TagOverlapRecencySpec;
 
@@ -34,16 +35,32 @@ pub enum AdviceSynthesisError {
     Lowering(#[from] LoweringError),
 }
 
+/// The `(block_id, tag)` rows of the blocks that match `selector`. Tag tests
+/// come first: they narrow by index, before the block table is read.
+fn matching_tags(selector: &AnchorSelector) -> Result<String, LoweringError> {
+    let mut parts = selector.lower("t.block_id", "b", &mut 0)?;
+    if parts.needs_block_raw {
+        parts
+            .joins
+            .push("JOIN block_raw b ON b.id = t.block_id".to_string());
+    }
+    let mut select = format!(
+        "SELECT t.block_id, t.tag FROM block_tags t {}",
+        parts.joins.join(" ")
+    );
+    if !parts.predicates.is_empty() {
+        select.push_str(&format!(" WHERE {}", parts.predicates.join(" AND ")));
+    }
+    Ok(select)
+}
+
 /// Synthesize the anchor-denormalized matview `SELECT` for a rule.
 ///
-/// Shape (Spike-2-proven IVM-safe; see the crate's probe tests):
-/// - overlap = `block_tags atg` ⋈ `block_tags ctg` on equal tags, `ctg.block_id
-///   <> atg.block_id` excludes self → one row per (anchor, candidate) shared
-///   tag.
-/// - `COUNT(*)` = shared-tag count (block_tags PK `(block_id, tag)` makes each
-///   (atg, ctg) pairing unique per shared tag).
-/// - anchor/candidate predicates lower to `block_tags` joins (`has_tag`) or a
-///   1:1 `block_raw` join used ONLY in `WHERE` (`entity`/`prop_eq`).
+/// The engine stores each side of a join, so both sides are subqueries that
+/// hold only the matching blocks: a join of the bare `block_tags` with itself
+/// would store a row for each pair of blocks with a common tag.
+/// `COUNT(*)` is the number of shared tags, because `(block_id, tag)` is the
+/// primary key of `block_tags`.
 ///
 /// DELIBERATELY NOT in this matview (Spike-2 findings, see the crate's probe
 /// tests; resolving ADR 0021's open stage-5 fork toward read-time application):
@@ -65,37 +82,13 @@ pub enum AdviceSynthesisError {
 ///   matview `ORDER BY`-free also keeps `reconcile_named_view` idempotent
 ///   across boots.
 pub fn synthesize_matview(rule: &AdviceRule) -> Result<SynthesizedMatview, AdviceSynthesisError> {
-    let mut join_seq = 0usize;
-    let anchor = rule.anchor.lower("atg.block_id", "a", &mut join_seq)?;
     let ScoringTemplate::TagOverlapRecency(TagOverlapRecencySpec { source }) = &rule.candidates;
-    let candidate = source.lower("ctg.block_id", "c", &mut join_seq)?;
-
-    let mut joins = vec![
-        "JOIN block_tags ctg ON ctg.tag = atg.tag AND ctg.block_id <> atg.block_id".to_string(),
-    ];
-    if anchor.needs_block_raw {
-        joins.push("JOIN block_raw a ON a.id = atg.block_id".to_string());
-    }
-    if candidate.needs_block_raw {
-        joins.push("JOIN block_raw c ON c.id = ctg.block_id".to_string());
-    }
-    joins.extend(anchor.joins);
-    joins.extend(candidate.joins);
-
-    let mut predicates = Vec::new();
-    predicates.extend(anchor.predicates);
-    predicates.extend(candidate.predicates);
-    let where_clause = if predicates.is_empty() {
-        String::new()
-    } else {
-        format!("\nWHERE {}", predicates.join(" AND "))
-    };
-
     let select_sql = format!(
-        "SELECT\n    atg.block_id AS anchor_id,\n    ctg.block_id AS lesson_id,\n    COUNT(*) AS \
-         shared_tag_count\nFROM block_tags atg\n{joins}{where_clause}\nGROUP BY atg.block_id, \
-         ctg.block_id",
-        joins = joins.join("\n"),
+        "SELECT atg.block_id AS anchor_id, ctg.block_id AS lesson_id, COUNT(*) AS \
+         shared_tag_count\nFROM ({anchors}) atg\nJOIN ({candidates}) ctg ON ctg.tag = atg.tag AND \
+         ctg.block_id <> atg.block_id\nGROUP BY atg.block_id, ctg.block_id",
+        anchors = matching_tags(&rule.anchor)?,
+        candidates = matching_tags(source)?,
     );
 
     Ok(SynthesizedMatview {

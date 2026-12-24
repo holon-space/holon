@@ -292,11 +292,13 @@ mod tests {
     fn bundled_rule_ddl_snapshot() {
         let synth = synthesize_matview(&task_lessons_rule()).expect("synthesize");
         assert_eq!(synth.view_name, "advice_rule_lessons_for_tasks");
-        let expected = "SELECT\n    atg.block_id AS anchor_id,\n    ctg.block_id AS lesson_id,\n    COUNT(*) \
-             AS shared_tag_count\nFROM block_tags atg\nJOIN block_tags ctg ON ctg.tag = atg.tag \
-             AND ctg.block_id <> atg.block_id\nJOIN block_tags ht0 ON ht0.block_id = atg.block_id \
-             AND ht0.tag = 'task'\nJOIN block_tags ht1 ON ht1.block_id = ctg.block_id AND ht1.tag \
-             = 'lesson'\nGROUP BY atg.block_id, ctg.block_id";
+        let expected = "SELECT atg.block_id AS anchor_id, ctg.block_id AS lesson_id, COUNT(*) AS \
+                        shared_tag_count\nFROM (SELECT t.block_id, t.tag FROM block_tags t JOIN \
+                        block_tags ht0 ON ht0.block_id = t.block_id AND ht0.tag = 'task') \
+                        atg\nJOIN (SELECT t.block_id, t.tag FROM block_tags t JOIN block_tags ht0 \
+                        ON ht0.block_id = t.block_id AND ht0.tag = 'lesson') ctg ON ctg.tag = \
+                        atg.tag AND ctg.block_id <> atg.block_id\nGROUP BY atg.block_id, \
+                        ctg.block_id";
         assert_eq!(synth.select_sql, expected);
     }
 

@@ -6,9 +6,9 @@
 //! `block_type` / `properties` predicates need a 1:1 JOIN onto `block_raw` used
 //! ONLY in `WHERE` (a `block_raw` column in `GROUP BY`/`SELECT` corrupts the
 //! IVM aggregate — see the probe tests). The selector is lowered relative to an
-//! *id expression* (e.g. `atg.block_id`) rather than a fixed alias, because the
-//! synthesized matview identifies anchors/candidates by the `block_tags`
-//! overlap columns, not a `block_raw` alias.
+//! *id expression* (e.g. `t.block_id`) rather than a fixed alias, because the
+//! synthesized matview identifies blocks by their `block_tags` rows, not a
+//! `block_raw` alias.
 //!
 //! Injection safety is by REFUSAL, not escaping (parse-don't-validate): string
 //! values are validated against a conservative charset and refused if they
@@ -82,7 +82,7 @@ impl AnchorSelector {
     /// Lower to IVM-safe SQL fragments.
     ///
     /// - `id_expr`: the block-id expression this selector filters (e.g.
-    ///   `atg.block_id`).
+    ///   `t.block_id`).
     /// - `raw_alias`: the `block_raw` alias to use if a predicate needs
     ///   `block_raw` columns; the synthesizer joins it 1:1 iff
     ///   `needs_block_raw` is set.
