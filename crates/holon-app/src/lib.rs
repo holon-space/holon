@@ -56,6 +56,7 @@ pub mod stop_signal;
 pub mod turso_seams;
 pub mod type_admission;
 pub mod type_table_remedy;
+pub mod unsaved_text;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod vault_lock;
 mod waiting_notices;
