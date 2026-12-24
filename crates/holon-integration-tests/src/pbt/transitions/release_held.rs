@@ -26,6 +26,11 @@ use crate::pbt::transition_budgets::ExpectedSql;
 #[step_template("the dispatch hold releases {expect_parked} held dispatches")]
 pub struct ReleaseHeld {
     pub expect_parked: usize,
+    /// The typed texts that the session waits to see confirmed just before the
+    /// release, oldest first. Empty: the case does not say.
+    #[serde(default)]
+    #[step_default]
+    pub expect_unconfirmed: Vec<String>,
 }
 
 impl<R> TransitionFactory<R> for ReleaseHeld {
@@ -52,6 +57,13 @@ impl<R> TransitionRef<R> for ReleaseHeld {
 crate::cap_transition! {
     ReleaseHeld: SutDispatchHold,
     |me, _state, sut| {
+        if !me.expect_unconfirmed.is_empty() {
+            assert_eq!(
+                sut.unconfirmed_typed_texts(),
+                me.expect_unconfirmed,
+                "the typed texts that wait for the held write"
+            );
+        }
         sut.release_held_dispatches(me.expect_parked).await;
     }
 }

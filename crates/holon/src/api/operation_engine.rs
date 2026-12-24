@@ -4959,6 +4959,9 @@ impl OperationEngine for DispatchingOperationEngine {
             Ok(footprint) => footprint,
             Err(e) => return Box::pin(std::future::ready(Err(e))),
         };
+        #[cfg(feature = "dispatch-hold")]
+        self.dispatch_hold
+            .admission_checkpoint(&EntityName::new("block"), "set_field");
         let mut claim = self.admission.admit(footprint);
         let engine = self.share();
         Box::pin(async move {
