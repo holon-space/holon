@@ -3773,7 +3773,7 @@ fn launch_holon_window_impl(
             window_handle.into(),
             &async_cx,
         );
-        engine.ui_state().set_op_failure_sink(op_failure_sink);
+        engine.set_op_failure_sink(op_failure_sink);
     }
 
     // Wire the pending connector-write bus bridge (leases/read-write ruling,
