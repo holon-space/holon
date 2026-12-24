@@ -270,7 +270,13 @@ id only when it is this page (same parent, same key), completes an untitled
 placeholder under the same parent, and errors on a row of another page there.
 
 Three paths still refuse a held id. The leaf page of `convert_block_to_page`
-refuses with `IdentityCollision`. The journal rule (`holon_rule_watcher`) skips
+is looked up by position (`page_at`) before its id is derived. The command
+refuses before its first write when the holder has another title
+(`IdentityCollision`), stands under another parent, is linked from the line
+already, or has content: text below the title, a tag, a property or a block. It
+completes an empty page in place
+(`BlockToPagePlan::page_write`, crates/holon/src/core/block_to_page_plan.rs).
+The journal rule (`holon_rule_watcher`) skips
 the day whose derived id a renamed journal page holds. And the generic `create`
 op refuses to write over a row of another title (`IdentityCollision`, pinned by
 crates/holon/tests/create_id_collision_semantics.rs); this last one is the
