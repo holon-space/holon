@@ -59,14 +59,24 @@ enum Text {
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Save(usize, Text),
-    /// The user changes the page's line in Holon.
-    Edit(usize),
     /// Holon turns the page into a line of the page `Notes`.
     MakeLine(usize),
     /// Holon turns that line into a page again, as an undo does. Not drawn to
     /// its end while the old file is refused: the write of `Notes` then waits
     /// for that file.
     MakePage(usize),
+    /// The user deletes the file of a line.
+    Lose(usize),
+    /// The user saves the text of the line `of` in the file of the page `into`.
+    SaveOther {
+        into: usize,
+        of: usize,
+        words: u8,
+    },
+    /// The user changes the line of the page in Holon.
+    Edit(usize, u8),
+    /// The pass that looks for changes the watcher did not report.
+    Poll,
     Restart,
 }
 
@@ -183,6 +193,13 @@ struct Page {
     is_line: bool,
     /// Holon refused the text that is in the file.
     refused: bool,
+    /// The file holds the text of another page.
+    foreign: bool,
+    /// Holon has a change of the page that is not in its file.
+    owes: bool,
+    /// Holon took no text since it refused one, so it has not compared its
+    /// text of the page with the file.
+    unconfirmed: bool,
     /// The words of the page's line in Holon.
     words: String,
     /// The words Holon and the file had when they last were the same.
@@ -313,6 +330,7 @@ impl Page {
             return;
         }
         self.refused = matches!(saved, Text::Unreadable);
+        self.foreign = false;
         match saved {
             Text::Unreadable => {
                 assert!(!readable, "Holon read the unreadable text");
@@ -356,29 +374,12 @@ impl Page {
         }
         self.on_disk = std::fs::read_to_string(&self.path).unwrap();
         self.base = self.words.clone();
+        self.unconfirmed = false;
+        self.owes = false;
     }
 
     fn is_named_in(&self, notice: &str) -> bool {
         notice.contains(self.path.to_str().unwrap()) || notice.contains(self.id.id())
-    }
-
-    async fn edit(&mut self, v: &mut Vault, n: usize) {
-        self.words = format!("edit {n} in Holon");
-        let mut block = v.store.lock().unwrap()[&self.child()].clone();
-        block.content = self.words.clone();
-        v.store
-            .lock()
-            .unwrap()
-            .insert(block.id.clone(), block.clone());
-        let doc = if self.is_line {
-            EntityUri::block(DOC_ID)
-        } else {
-            self.id.clone()
-        };
-        changed(v, &doc, BlockDelta::Upsert { block, prev: None }).await;
-        if !self.is_line && !self.refused {
-            self.settled(v, &[]);
-        }
     }
 
     async fn make_line(&mut self, v: &mut Vault) {
@@ -422,6 +423,49 @@ impl Page {
         self.settled(v, &notices);
     }
 
+    fn lose(&mut self) {
+        std::fs::remove_file(&self.path).unwrap();
+        self.on_disk.clear();
+    }
+
+    async fn save_other(&mut self, v: &mut Vault, of: usize, w: u8) {
+        self.on_disk = text(of, Text::Line(w));
+        std::fs::write(&self.path, &self.on_disk).unwrap();
+        assert!(
+            read(v, &self.path).await,
+            "Holon refused {:?}",
+            self.on_disk
+        );
+        self.unconfirmed = self.refused;
+        self.refused = false;
+        self.foreign = true;
+    }
+
+    /// The change is in the file, or the user has a notice that it is not.
+    async fn edit(&mut self, v: &mut Vault, w: u8) {
+        let mut line = v.store.lock().unwrap()[&self.child()].clone();
+        line.content = format!("holon {w}");
+        self.words = line.content.clone();
+        // `put` would move the line behind its siblings.
+        v.store
+            .lock()
+            .unwrap()
+            .insert(line.id.clone(), line.clone());
+        let block = BlockDelta::Upsert {
+            block: line,
+            prev: None,
+        };
+        if self.is_line {
+            changed(v, &EntityUri::block(DOC_ID), block).await;
+            return;
+        }
+        changed(v, &self.id, block).await;
+        self.owes = self.foreign || self.refused;
+        if !self.owes {
+            self.settled(v, &[]);
+        }
+    }
+
     fn child(&self) -> EntityUri {
         EntityUri::block(&format!("{}c", self.id.id()))
     }
@@ -433,14 +477,31 @@ impl Page {
         assert_eq!(row.is_page(), !self.is_line, "{row:?}");
         let child = &store[&self.child()];
         assert_eq!(child.content, self.words, "the line of the page in Holon");
-        assert_eq!(
-            std::fs::read_to_string(&self.path).unwrap(),
-            self.on_disk,
-            "Holon wrote over the user's text"
-        );
+        let file = if self.on_disk.is_empty() {
+            assert!(!self.path.exists(), "Holon wrote the file of a line");
+            String::new()
+        } else {
+            std::fs::read_to_string(&self.path).unwrap()
+        };
+        assert_eq!(file, self.on_disk, "Holon wrote over the user's text");
+        let notice = open_stall(v, &self.path);
+        if self.foreign && (self.owes || self.unconfirmed) {
+            let notice = notice.expect("no notice for a page that waits");
+            let holon = if self.unconfirmed {
+                "changes in Holon may not be in the file"
+            } else {
+                "a change in Holon is not in the file"
+            };
+            for part in ["the text of the file is not in Holon", holon] {
+                assert!(notice.contains(part), "{part:?} is not in {notice:?}");
+            }
+        } else {
+            assert_eq!(notice, None, "a notice for a page that does not wait");
+        }
         if !self.is_line {
             assert!(
                 self.on_disk.contains(&format!("* {}\n", self.words))
+                    || self.foreign
                     || (self.refused && v.disclosures.calls().iter().any(|n| self.is_named_in(n))),
                 "Holon has {:?}, the file of the page has {}",
                 self.words,
@@ -460,6 +521,22 @@ impl Page {
             );
         }
     }
+}
+
+/// The notice that says why the file at `path` and Holon do not agree.
+fn open_stall(v: &Vault, path: &Path) -> Option<String> {
+    let stalled = format!("stalled {}: ", path.display());
+    let resumed = format!("resumed {}", path.display());
+    let calls = v.disclosures.calls();
+    let last = calls
+        .iter()
+        .rfind(|c| c.starts_with(&stalled) || **c == resumed)?;
+    (*last != resumed).then(|| last.clone())
+}
+
+async fn poll(v: &mut Vault) {
+    tokio::time::sleep(CATCH_UP_BACKOFF).await;
+    v.controller.poll_external_changes().await.unwrap();
 }
 
 fn page_row(n: usize) -> Block {
@@ -496,6 +573,9 @@ async fn run(steps: &[Step]) {
             on_disk: String::new(),
             is_line: false,
             refused: false,
+            foreign: false,
+            owes: false,
+            unconfirmed: false,
             words: String::new(),
             base: String::new(),
             undo: row,
@@ -513,7 +593,15 @@ async fn run(steps: &[Step]) {
                 Step::MakeLine(p) => pages[p].make_line(&mut v).await,
                 Step::MakePage(p) if !pages[p].is_line || pages[p].refused => {}
                 Step::MakePage(p) => pages[p].make_page(&mut v).await,
-                Step::Edit(p) => pages[p].edit(&mut v, n).await,
+                Step::Lose(p) => {
+                    pages[p].lose();
+                    read(&mut v, &pages[p].path).await;
+                }
+                Step::SaveOther { into, of, words } => {
+                    pages[into].save_other(&mut v, of, words).await;
+                }
+                Step::Edit(p, w) => pages[p].edit(&mut v, w).await,
+                Step::Poll => poll(&mut v).await,
                 Step::Restart => boot(&mut v, &fs).await,
             }
         })
@@ -539,7 +627,7 @@ fn step() -> impl Strategy<Value = Step> {
     let text = prop_oneof![Just(Text::Unreadable), (0u8..3).prop_map(Text::Line),];
     prop_oneof![
         5 => (0..PAGES, text).prop_map(|(p, t)| Step::Save(p, t)),
-        2 => (0..PAGES).prop_map(Step::Edit),
+        2 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::Edit(p, w)),
         2 => (0..PAGES).prop_map(Step::MakeLine),
         1 => (0..PAGES).prop_map(Step::MakePage),
         1 => Just(Step::Restart),
@@ -557,7 +645,7 @@ fn undone_line() -> impl Strategy<Value = Vec<Step>> {
             let save = Some(Step::Save(p, Text::Line(saved)));
             [
                 refusal,
-                Some(Step::Edit(p)),
+                Some(Step::Edit(p, 7)),
                 Some(Step::MakeLine(p)),
                 before,
                 save,
@@ -627,7 +715,7 @@ fn a_line_that_is_a_page_again_keeps_the_text_of_its_old_file() {
 fn an_edit_that_waited_is_in_the_file_when_the_line_is_a_page_again() {
     let waits = [
         Step::Save(0, Text::Unreadable),
-        Step::Edit(0),
+        Step::Edit(0, 7),
         Step::MakeLine(0),
         Step::Save(0, Text::Line(0)),
     ];
@@ -640,7 +728,7 @@ fn an_edit_that_waited_is_in_the_file_when_the_line_is_a_page_again() {
 #[test]
 fn a_save_after_an_edit_is_in_holon_when_the_line_is_a_page_again() {
     check(&[
-        Step::Edit(0),
+        Step::Edit(0, 7),
         Step::MakeLine(0),
         Step::Save(0, Text::Line(1)),
         Step::MakePage(0),
@@ -654,6 +742,31 @@ fn a_refused_page_that_becomes_a_line_stops_no_other_page() {
         Step::MakeLine(0),
         Step::Save(0, Text::Line(1)),
     ]);
+}
+
+/// A read of the file of page 1 takes nothing: its text is of page 0, which is
+/// a line now.
+fn page_1_gets_the_text_of_a_line(before: &[Step], after: &[Step]) {
+    let line = [Step::MakeLine(0), Step::Lose(0)];
+    let other = Step::SaveOther {
+        into: 1,
+        of: 0,
+        words: 1,
+    };
+    check(&[&line, before, &[other], after, &[Step::Poll]].concat());
+}
+
+#[test]
+fn a_page_whose_file_holds_the_text_of_a_line_stops_no_other_page() {
+    page_1_gets_the_text_of_a_line(&[], &[]);
+    page_1_gets_the_text_of_a_line(&[], &[Step::Edit(1, 7)]);
+}
+
+#[test]
+fn a_refused_page_whose_file_holds_the_text_of_a_line_stops_no_other_page() {
+    let refused = [Step::Save(1, Text::Unreadable)];
+    page_1_gets_the_text_of_a_line(&refused, &[]);
+    page_1_gets_the_text_of_a_line(&refused, &[Step::Edit(1, 7)]);
 }
 
 #[test]
