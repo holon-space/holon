@@ -757,6 +757,23 @@ pub enum ConditionKind {
         stored: String,
         reason: String,
     },
+    /// Task `subject` requires blocks that do not exist (`targets`), so it
+    /// waits until one of them is made or the requirement goes away.
+    ///
+    /// All-clear:
+    /// [`AllClear::RequirementCanEnd`](crate::AllClear::RequirementCanEnd).
+    RequiredTargetMissing { targets: Vec<String> },
+    /// Task `subject` requires blocks that are no tasks (`targets`), so nobody
+    /// can do them.
+    ///
+    /// All-clear:
+    /// [`AllClear::RequirementCanEnd`](crate::AllClear::RequirementCanEnd).
+    RequiredTargetWithoutState { targets: Vec<String> },
+    /// Task `subject` and the other `members` wait for each other.
+    ///
+    /// All-clear:
+    /// [`AllClear::RequirementCanEnd`](crate::AllClear::RequirementCanEnd).
+    RequirementCircle { members: Vec<String> },
     /// The boot audit of the stored `block_type` values of table `subject`
     /// could not read them (`error`), so a block whose type Holon cannot read
     /// may show untyped without its `BlockFieldUnreadable`.
@@ -1015,6 +1032,9 @@ impl ConditionKind {
     pub const DATABASE_WATCH_FAILED: &'static str = "database-watch-failed";
     pub const DERIVED_FIELD_NOT_COMPUTED: &'static str = "derived-field-not-computed";
     pub const BLOCK_FIELD_UNREADABLE: &'static str = "block-field-unreadable";
+    pub const REQUIRED_TARGET_MISSING: &'static str = "required-target-missing";
+    pub const REQUIRED_TARGET_WITHOUT_STATE: &'static str = "required-target-without-state";
+    pub const REQUIREMENT_CIRCLE: &'static str = "requirement-circle";
     pub const STORED_BLOCK_TYPES_UNAUDITED: &'static str = "stored-block-types-unaudited";
     pub const PREVIOUS_RUN_PANICKED: &'static str = "previous-run-panicked";
     pub const TASK_PANICKED: &'static str = "task-panicked";
@@ -1127,6 +1147,9 @@ impl ConditionKind {
             Self::DatabaseWatchFailed { .. } => Self::DATABASE_WATCH_FAILED,
             Self::DerivedFieldNotComputed { .. } => Self::DERIVED_FIELD_NOT_COMPUTED,
             Self::BlockFieldUnreadable { .. } => Self::BLOCK_FIELD_UNREADABLE,
+            Self::RequiredTargetMissing { .. } => Self::REQUIRED_TARGET_MISSING,
+            Self::RequiredTargetWithoutState { .. } => Self::REQUIRED_TARGET_WITHOUT_STATE,
+            Self::RequirementCircle { .. } => Self::REQUIREMENT_CIRCLE,
             Self::StoredBlockTypesUnaudited { .. } => Self::STORED_BLOCK_TYPES_UNAUDITED,
             Self::PreviousRunPanicked { .. } => Self::PREVIOUS_RUN_PANICKED,
             Self::TaskPanicked { .. } => Self::TASK_PANICKED,

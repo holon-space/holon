@@ -53,6 +53,8 @@ pub enum ConditionPlacement {
     Banner,
     Modal,
     Section(SettingsSection),
+    /// Under the text of the block that the condition's subject names.
+    Row,
 }
 
 /// An operation a remedy can dispatch, as a closed vocabulary rather than an
@@ -166,6 +168,9 @@ pub enum AllClear {
     /// The block the instance names leaves the file it names, or is deleted
     /// or moved in Holon.
     BlockLeavesFile,
+    /// The requirement or its target changes, so that the task waits only for
+    /// tasks that somebody can do, or is done or deleted itself.
+    RequirementCanEnd,
     RemedyApplied,
     /// Info only. See [`ConditionProfile::new`].
     Elapsed(Duration),
@@ -1034,6 +1039,33 @@ const BLOCK_FIELD_UNREADABLE: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const REQUIRED_TARGET_MISSING: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Waits for a task that does not exist",
+    icons::WARN,
+    ConditionPlacement::Row,
+    AllClear::RequirementCanEnd,
+    &[],
+);
+
+const REQUIRED_TARGET_WITHOUT_STATE: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Waits for a block that is not a task",
+    icons::WARN,
+    ConditionPlacement::Row,
+    AllClear::RequirementCanEnd,
+    &[],
+);
+
+const REQUIREMENT_CIRCLE: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Waits in a circle: these tasks wait for each other",
+    icons::WARN,
+    ConditionPlacement::Row,
+    AllClear::RequirementCanEnd,
+    &[],
+);
+
 const STORED_BLOCK_TYPES_UNAUDITED: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Holon could not check the stored block types",
@@ -1299,6 +1331,9 @@ impl ConditionKind {
             Self::DatabaseWatchFailed { .. } => DATABASE_WATCH_FAILED,
             Self::DerivedFieldNotComputed { .. } => DERIVED_FIELD_NOT_COMPUTED,
             Self::BlockFieldUnreadable { .. } => BLOCK_FIELD_UNREADABLE,
+            Self::RequiredTargetMissing { .. } => REQUIRED_TARGET_MISSING,
+            Self::RequiredTargetWithoutState { .. } => REQUIRED_TARGET_WITHOUT_STATE,
+            Self::RequirementCircle { .. } => REQUIREMENT_CIRCLE,
             Self::StoredBlockTypesUnaudited { .. } => STORED_BLOCK_TYPES_UNAUDITED,
             Self::PreviousRunPanicked { .. } => PREVIOUS_RUN_PANICKED,
             Self::TaskPanicked { .. } => TASK_PANICKED,

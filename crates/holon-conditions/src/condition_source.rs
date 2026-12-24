@@ -116,6 +116,7 @@ pub const fn placement_name(placement: ConditionPlacement) -> &'static str {
         ConditionPlacement::Banner => "banner",
         ConditionPlacement::Modal => "modal",
         ConditionPlacement::Section(_) => "section",
+        ConditionPlacement::Row => "row",
     }
 }
 
