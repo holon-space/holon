@@ -12,6 +12,7 @@ use tracing::info;
 use crate::doc_lock::DocLock;
 use crate::waiting_edits;
 use crate::waiting_edits::ImportOutcome;
+use crate::waiting_edits::WaitingRange;
 use crate::waiting_edits::WaitingState;
 use crate::write_origin::WriteOrigin;
 
@@ -91,8 +92,8 @@ impl<'a> WriteTxn<'a> {
     /// skipped: the connection breaks, or a time limit drops the round.
     pub fn import_from(&self, peer: &str, update: &[u8]) -> Result<ImportOutcome> {
         let outcome = self.import(update)?;
-        if let Some(left) = &outcome.waiting {
-            waiting_edits::tell(self.doc, peer, left);
+        if outcome.waiting.is_some() {
+            waiting_edits::tell(self.doc, peer);
         }
         Ok(outcome)
     }
@@ -253,11 +254,11 @@ impl LoroDocument {
         })
     }
 
-    /// Where the edits `range` of an earlier import are now.
-    pub fn waiting_state(&self, range: &loro::VersionRange) -> Result<WaitingState> {
+    /// Where the edits `left` of an earlier import are now.
+    pub fn waiting_state(&self, left: &WaitingRange) -> Result<WaitingState> {
         self.lock.read(&self.doc_id, || {
             let slot = crate::doc_lock::waiting_edits_of(&self.doc);
-            Ok(waiting_edits::state_of(&self.doc, &slot, range))
+            Ok(waiting_edits::state_of(&self.doc, &slot, left))
         })
     }
 

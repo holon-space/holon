@@ -24,13 +24,32 @@ use crate::doc_lock;
 /// frame of the direct sync, so no single honest round goes over it.
 pub const MAX_WAITING_BYTES: usize = 10 * 1024 * 1024;
 
+/// The part of [`MAX_WAITING_BYTES`] that names what the document refused.
+const REFUSED_BYTES: usize = 64 * 1024;
+
+/// Space one author takes in the range of a [`Part`], its map's spare included.
+const AUTHOR_BYTES: usize = 32;
+
+const MAX_REFUSED_AUTHORS: usize = (REFUSED_BYTES - size_of::<Part>()) / AUTHOR_BYTES;
+
 pub(crate) type WaitingSlot = Arc<Mutex<WaitingEdits>>;
 
 struct Part {
     range: VersionRange,
-    /// Size of the kept update, or `None` when it went over the limit and the
-    /// document did not take it.
-    kept: Option<usize>,
+    /// The kept update, or `None` for the one part that names every edit the
+    /// document refused over the limit.
+    kept: Option<Kept>,
+}
+
+struct Kept {
+    bytes: usize,
+    /// Its range does not name the update: a faulty peer can put other edits
+    /// under the same ids.
+    hash: blake3::Hash,
+}
+
+fn record_bytes(range: &VersionRange) -> usize {
+    size_of::<Part>() + range.inner().len() * AUTHOR_BYTES
 }
 
 /// Where the user is told that edits wait.
@@ -39,10 +58,30 @@ struct Notice {
     subject: String,
 }
 
+impl Notice {
+    /// Raise it, unless one stands that says as much.
+    fn raise(&self, over_limit: bool) {
+        let stands = self.bus.current().iter().any(|c| {
+            c.subject == self.subject
+                && matches!(c.reason, ConditionKind::PeerEditsWaiting { over_limit: told }
+                    if told || !over_limit)
+        });
+        if !stands {
+            self.bus.emit(Condition {
+                subject: self.subject.clone(),
+                reason: ConditionKind::PeerEditsWaiting { over_limit },
+            });
+        }
+    }
+}
+
 /// The edits one document received and cannot show.
 #[derive(Default)]
 pub(crate) struct WaitingEdits {
     parts: Vec<Part>,
+    /// Refused edits that the refused part has no room to name. Nothing can
+    /// show that they arrived, so this ends only with the document.
+    unnamed: bool,
     notice: Option<Notice>,
 }
 
@@ -51,6 +90,7 @@ impl WaitingEdits {
     fn drop_visible(&mut self, version: &VersionVector) {
         self.parts.retain(|part| !visible(&part.range, version));
         if self.parts.is_empty()
+            && !self.unnamed
             && let Some(notice) = &self.notice
         {
             notice.bus.clear(&ConditionKey {
@@ -60,20 +100,57 @@ impl WaitingEdits {
         }
     }
 
-    fn keeps(&self, range: &VersionRange) -> bool {
+    fn keeps(&self, update: &blake3::Hash) -> bool {
         self.parts
             .iter()
-            .any(|part| part.kept.is_some() && covers(&part.range, range))
+            .filter_map(|part| part.kept.as_ref())
+            .any(|kept| kept.hash == *update)
+    }
+
+    /// A lone update of the largest size is kept, so that no single honest
+    /// round is refused.
+    fn has_room_for(&self, bytes: usize, range: &VersionRange) -> bool {
+        if self.parts.is_empty() {
+            return bytes <= MAX_WAITING_BYTES;
+        }
+        self.kept_bytes() + bytes + record_bytes(range) <= MAX_WAITING_BYTES - REFUSED_BYTES
     }
 
     fn kept_bytes(&self) -> usize {
-        self.parts.iter().filter_map(|part| part.kept).sum()
+        self.parts
+            .iter()
+            .filter_map(|part| Some(part.kept.as_ref()?.bytes + record_bytes(&part.range)))
+            .sum()
     }
 
-    fn add(&mut self, part: Part) {
-        self.parts
-            .retain(|old| old.kept.is_some() || !covers(&part.range, &old.range));
-        self.parts.push(part);
+    fn refused_any(&self) -> bool {
+        self.unnamed || self.parts.iter().any(|part| part.kept.is_none())
+    }
+
+    /// Adds `range` to the one refused part, which names per author the last
+    /// edit that has to come.
+    fn refuse(&mut self, range: &VersionRange) {
+        let at = self
+            .parts
+            .iter()
+            .position(|part| part.kept.is_none())
+            .unwrap_or_else(|| {
+                self.parts.push(Part {
+                    range: VersionRange::new(),
+                    kept: None,
+                });
+                self.parts.len() - 1
+            });
+        let named = &mut self.parts[at].range;
+        for (peer, (start, end)) in range.iter() {
+            match named.get(peer).copied() {
+                Some((from, to)) => named.insert(*peer, from.min(*start), to.max(*end)),
+                None if named.inner().len() < MAX_REFUSED_AUTHORS => {
+                    named.insert(*peer, *start, *end);
+                }
+                None => self.unnamed = true,
+            }
+        }
     }
 }
 
@@ -83,20 +160,13 @@ fn visible(range: &VersionRange, version: &VersionVector) -> bool {
         .all(|(peer, (_, end))| version.get(peer).is_some_and(|seen| seen >= end))
 }
 
-fn covers(outer: &VersionRange, inner: &VersionRange) -> bool {
-    inner.iter().all(|(peer, (start, end))| {
-        outer
-            .get(peer)
-            .is_some_and(|(from, to)| from <= start && end <= to)
-    })
-}
-
 /// Edits of one update that cannot be seen yet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaitingRange {
     pub range: VersionRange,
     /// The document did not keep them, so they have to be imported again.
     pub over_limit: bool,
+    update: blake3::Hash,
 }
 
 /// What an import left undone. `Ok` of an import alone does not mean that its
@@ -130,13 +200,49 @@ pub enum WaitingState {
     NotKept,
 }
 
-pub(crate) fn state_of(doc: &LoroDoc, slot: &WaitingSlot, range: &VersionRange) -> WaitingState {
-    if visible(range, &doc.oplog_vv()) {
+pub(crate) fn state_of(doc: &LoroDoc, slot: &WaitingSlot, left: &WaitingRange) -> WaitingState {
+    if visible(&left.range, &doc.oplog_vv()) {
         WaitingState::Visible
-    } else if slot.lock().keeps(range) {
+    } else if slot.lock().keeps(&left.update) {
         WaitingState::Kept
     } else {
         WaitingState::NotKept
+    }
+}
+
+/// How the edits up to `claimed` stand in `doc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// The document has them all.
+    Held,
+    /// Some of them wait in the document.
+    Waits { over_limit: bool },
+    /// Some of them never came, and none waits.
+    Missing,
+}
+
+pub(crate) fn claim_of(doc: &Arc<LoroDoc>, claimed: &VersionVector) -> Claim {
+    // A round without edits can be the first that sees this doc.
+    let _lock = doc_lock::DocLock::for_doc(doc);
+    let slot = doc_lock::waiting_edits_of(doc);
+    let waiting = slot.lock();
+    let version = doc.oplog_vv();
+    if version.includes_vv(claimed) {
+        return Claim::Held;
+    }
+    let waits = waiting.unnamed
+        || waiting.parts.iter().any(|part| {
+            part.range.iter().any(|(peer, (start, end))| {
+                claimed.get(peer).is_some_and(|to| to > start)
+                    && version.get(peer).is_none_or(|seen| seen < end)
+            })
+        });
+    if waits {
+        Claim::Waits {
+            over_limit: waiting.refused_any(),
+        }
+    } else {
+        Claim::Missing
     }
 }
 
@@ -152,29 +258,16 @@ pub(crate) fn tell_on(doc: &LoroDoc, bus: Arc<ConditionBus>, subject: &str) {
     waiting.drop_visible(&doc.oplog_vv());
 }
 
-/// Tell the user that edits `left` of `peer` wait in `doc`, whose write guard
-/// the caller holds since their import.
-pub(crate) fn tell(doc: &LoroDoc, peer: &str, left: &WaitingRange) {
+/// Tell the user that edits wait in `doc`, whose write guard the caller holds
+/// since the import that left edits of `peer` waiting.
+pub(crate) fn tell(doc: &LoroDoc, peer: &str) {
     let slot = doc_lock::waiting_edits_of(doc);
     let waiting = slot.lock();
-    let Some(Notice { bus, subject }) = &waiting.notice else {
-        warn!("[sync] edits of peer {peer} wait for missing history, and no bus tells the user");
-        return;
-    };
-    // A peer that repeats its round does not raise the same notice again.
-    let stands = bus.current().iter().any(|c| {
-        c.subject == *subject
-            && matches!(&c.reason, ConditionKind::PeerEditsWaiting { peer: p, over_limit: o }
-                if p == peer && *o == left.over_limit)
-    });
-    if !stands {
-        bus.emit(Condition {
-            subject: subject.clone(),
-            reason: ConditionKind::PeerEditsWaiting {
-                peer: peer.to_string(),
-                over_limit: left.over_limit,
-            },
-        });
+    match &waiting.notice {
+        Some(notice) => notice.raise(waiting.refused_any()),
+        None => {
+            warn!("[sync] edits of peer {peer} wait for missing history, and no bus tells the user")
+        }
     }
 }
 
@@ -193,8 +286,9 @@ pub(crate) fn import(doc: &LoroDoc, origin: &str, update: &[u8]) -> Result<Impor
     let slot = doc_lock::waiting_edits_of(doc);
     if !any_waits(doc, &slot) && update.len() <= MAX_WAITING_BYTES {
         let rest = doc.import_with(update, origin)?.pending;
-        return Ok(settle(doc, &slot, rest, Some(update.len())));
+        return Ok(settle(doc, &slot, rest, update, true));
     }
+    let hash = blake3::hash(update);
     loop {
         // The fork commits what is pending; it belongs to this scope.
         doc.set_next_commit_origin(origin);
@@ -204,11 +298,11 @@ pub(crate) fn import(doc: &LoroDoc, origin: &str, update: &[u8]) -> Result<Impor
         let rest = trial.import(update)?.pending;
         let fits = rest.as_ref().is_none_or(|rest| {
             let waiting = slot.lock();
-            !waiting.keeps(rest) && waiting.kept_bytes() + update.len() <= MAX_WAITING_BYTES
+            !waiting.keeps(&hash) && waiting.has_room_for(update.len(), rest)
         });
         if fits {
             let rest = doc.import_with(update, origin)?.pending;
-            return Ok(settle(doc, &slot, rest, Some(update.len())));
+            return Ok(settle(doc, &slot, rest, update, true));
         }
         let usable = trial.oplog_vv();
         if usable != before {
@@ -216,34 +310,45 @@ pub(crate) fn import(doc: &LoroDoc, origin: &str, update: &[u8]) -> Result<Impor
         }
         // The usable part can release kept edits that the rest builds on.
         if doc.oplog_vv() == usable {
-            return Ok(settle(doc, &slot, rest, None));
+            return Ok(settle(doc, &slot, rest, update, false));
         }
     }
 }
 
+/// Enters what an import of `update` left waiting. `given`: the document got
+/// the whole update, not only its usable part.
 fn settle(
     doc: &LoroDoc,
     slot: &WaitingSlot,
     rest: Option<VersionRange>,
-    kept: Option<usize>,
+    update: &[u8],
+    given: bool,
 ) -> ImportOutcome {
     let version = doc.oplog_vv();
     let mut waiting = slot.lock();
-    waiting.drop_visible(&version);
     let Some(range) = rest.filter(|range| !visible(range, &version)) else {
+        waiting.drop_visible(&version);
         return ImportOutcome { waiting: None };
     };
-    // The document keeps a repeated update twice, so each one counts.
-    if kept.is_some() || !waiting.keeps(&range) {
-        waiting.add(Part {
+    let hash = blake3::hash(update);
+    if given {
+        waiting.parts.push(Part {
             range: range.clone(),
-            kept,
+            kept: Some(Kept {
+                bytes: update.len(),
+                hash,
+            }),
         });
+    } else if !waiting.keeps(&hash) {
+        waiting.refuse(&range);
     }
+    // After the new part: a notice does not end and rise again in one import.
+    waiting.drop_visible(&version);
     ImportOutcome {
         waiting: Some(WaitingRange {
-            over_limit: !waiting.keeps(&range),
+            over_limit: !waiting.keeps(&hash),
             range,
+            update: hash,
         }),
     }
 }
@@ -360,5 +465,57 @@ mod account_size {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn of_authors(authors: u64) -> VersionRange {
+        let mut range = VersionRange::new();
+        for peer in 0..authors {
+            range.insert(peer, 1, 2);
+        }
+        range
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// Updates of a few bytes from many authors: their records are the size.
+        #[test]
+        fn records_of_kept_updates_count_for_the_limit(authors in 1_000u64..20_000) {
+            let range = of_authors(authors);
+            let mut waiting = WaitingEdits::default();
+            while waiting.has_room_for(1, &range) {
+                waiting.parts.push(Part {
+                    range: range.clone(),
+                    kept: Some(Kept { bytes: 1, hash: blake3::hash(b"1") }),
+                });
+                let entries = waiting.parts.len() * range.inner().len();
+                prop_assert!(entries * size_of::<(u64, (i32, i32))>() <= MAX_WAITING_BYTES);
+            }
+        }
+
+        /// Refused edits of more authors than the record can name: it stays
+        /// small, and the notice does not end when the named edits are here.
+        #[test]
+        fn a_refusal_that_cannot_be_named_is_not_forgotten(
+            over in -3i64..=3,
+            updates in 1u64..4,
+        ) {
+            let authors = (MAX_REFUSED_AUTHORS as i64 + over) as u64;
+            let bus = Arc::new(ConditionBus::new());
+            let mut waiting = WaitingEdits {
+                notice: Some(Notice { bus: bus.clone(), subject: "page".into() }),
+                ..WaitingEdits::default()
+            };
+            for _ in 0..updates {
+                waiting.refuse(&of_authors(authors));
+            }
+            prop_assert_eq!(waiting.parts.len(), 1);
+            prop_assert!(record_bytes(&waiting.parts[0].range) <= REFUSED_BYTES);
+            waiting.notice.as_ref().unwrap().raise(waiting.refused_any());
+            let all: VersionVector = (0..authors).map(|peer| (peer, 2)).collect();
+            waiting.drop_visible(&all);
+            prop_assert_eq!(waiting.parts.len(), 0);
+            prop_assert_eq!(bus.current().len(), usize::from(over > 0));
+        }
     }
 }

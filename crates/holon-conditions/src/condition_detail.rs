@@ -465,11 +465,11 @@ impl ConditionKind {
                 vec![error.clone()],
             ),
 
-            Self::PeerEditsWaiting { peer, over_limit } => ConditionDetail::prose(format!(
-                "edits from peer {peer} wait for earlier history that did not arrive, so they \
+            Self::PeerEditsWaiting { over_limit } => ConditionDetail::prose(format!(
+                "edits from another device wait for earlier history that did not arrive, so they \
                  cannot be seen yet. {}",
                 if *over_limit {
-                    "They are too large to keep here, so the peer has to send them again"
+                    "Some are too large to keep here, so that device has to send them again"
                 } else {
                     "They appear as soon as that history is here"
                 }

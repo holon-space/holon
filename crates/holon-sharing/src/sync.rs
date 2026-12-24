@@ -317,7 +317,7 @@ pub async fn pull_once(
             let mut read_again = false;
             let mut still_waiting = Vec::new();
             for envelope in &state.waiting {
-                match container.doc.waiting_state(&envelope.edits.range)? {
+                match container.doc.waiting_state(&envelope.edits)? {
                     WaitingState::Visible => continue,
                     WaitingState::Kept => {}
                     WaitingState::NotKept => read_again |= envelope.tried_at != now,

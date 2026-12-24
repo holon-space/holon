@@ -511,11 +511,12 @@ pub enum ConditionKind {
     /// it pairs again.
     PeerUpdateRefused { peer: String, error: String },
     /// Edits a peer sent cannot be seen yet: they build on history that did
-    /// not arrive. `over_limit` says that they are too large to keep, so the
-    /// peer has to send them again. `peer` is the peer's node key.
+    /// not arrive. `over_limit` says that some are too large to keep, so the
+    /// peer has to send them again. One notice stands for all peers whose
+    /// edits wait in a container, so it names none.
     ///
     /// All-clear: a sync round after which no edit of the container waits.
-    PeerEditsWaiting { peer: String, over_limit: bool },
+    PeerEditsWaiting { over_limit: bool },
     /// A peer spoke a sync protocol this device does not speak, so the sync
     /// was refused before any data was exchanged. `peer` is its node key.
     ///

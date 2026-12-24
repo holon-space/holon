@@ -69,7 +69,9 @@ mod adapter {
     use crate::share_enrollment::PeerFingerprint;
     use crate::share_enrollment::peer_fingerprint;
     use crate::shared_tree::SharedTreeStore;
+    use crate::waiting_edits::Claim;
     use crate::waiting_edits::WaitingRange;
+    use crate::waiting_edits::claim_of;
 
     const MAX_MSG_SIZE: usize = 10 * 1024 * 1024;
 
@@ -135,29 +137,35 @@ mod adapter {
         true
     }
 
-    /// A version recorded while edits of its round wait would count as history
-    /// this device holds.
-    fn record_if_visible(
-        versions: Option<&PeerVersions>,
-        hello: &Hello,
-        waiting: &Option<WaitingRange>,
-    ) -> Result<()> {
-        match versions {
-            Some(versions) if waiting.is_none() => versions.record(hello),
-            _ => Ok(()),
+    /// A recorded version counts as history this device holds, so only the
+    /// document decides, never the round: its delta can be empty.
+    fn record_if_held(versions: Option<&PeerVersions>, hello: &Hello, doc: &LoroDoc) -> Result<()> {
+        if let Some(versions) = versions
+            && let Some(held) = hello.held_in(&doc.oplog_vv())?
+        {
+            versions.record(&held)?;
         }
+        Ok(())
     }
 
-    fn ensure_visible(admitted: &AdmittedPeer, waiting: Option<WaitingRange>) -> Result<()> {
-        match waiting {
-            None => Ok(()),
-            Some(left) => Err(PeerEditsWait {
-                peer: admitted.peer(),
-                container: admitted.container().to_string(),
-                over_limit: left.over_limit,
-            }
-            .into()),
-        }
+    /// The error of a round that left edits `waiting`, or whose peer claims
+    /// edits that an earlier round left waiting.
+    fn edits_wait(
+        doc: &Arc<LoroDoc>,
+        admitted: &AdmittedPeer,
+        hello: &Hello,
+        waiting: Option<WaitingRange>,
+    ) -> Result<Option<PeerEditsWait>> {
+        let over_limit = match (waiting, claim_of(doc, &hello.version()?)) {
+            (Some(left), _) => left.over_limit,
+            (None, Claim::Waits { over_limit }) => over_limit,
+            (None, Claim::Held | Claim::Missing) => return Ok(None),
+        };
+        Ok(Some(PeerEditsWait {
+            peer: admitted.peer(),
+            container: admitted.container().to_string(),
+            over_limit,
+        }))
     }
 
     /// Upper bound on any single acceptor-side network await. The initiator is
@@ -445,7 +453,8 @@ mod adapter {
                 .context("[init] Failed to import peer delta")?
                 .waiting
         };
-        record_if_visible(versions, &peer_hello, &waiting)?;
+        record_if_held(versions, &peer_hello, doc)?;
+        let waits = edits_wait(doc, admitted, &peer_hello, waiting)?;
 
         let peer_vv = peer_hello.version()?;
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "init")?;
@@ -471,8 +480,10 @@ mod adapter {
         conn.close(0u32.into(), b"sync complete");
         debug!("[init] done");
 
-        ensure_visible(admitted, waiting)?;
-        Ok(conn)
+        match waits {
+            Some(waits) => Err(waits.into()),
+            None => Ok(conn),
+        }
     }
 
     /// Acceptor side: handle ONE incoming sync connection for a LoroDoc, with
@@ -592,7 +603,8 @@ mod adapter {
                 .context("[accept] Failed to import peer delta")?
                 .waiting
         };
-        record_if_visible(versions, &peer_hello, &waiting)?;
+        record_if_held(versions, &peer_hello, doc)?;
+        let waits = edits_wait(doc, admitted, &peer_hello, waiting)?;
 
         send.finish()?;
         debug!("[accept] send finished, draining recv until peer EOF...");
@@ -622,7 +634,10 @@ mod adapter {
             our_delta.len(),
             peer_delta.len()
         );
-        ensure_visible(admitted, waiting)
+        match waits {
+            Some(waits) => Err(waits.into()),
+            None => Ok(()),
+        }
     }
 
     // -- SyncBackend trait --
@@ -1278,7 +1293,6 @@ pub use adapter::SharedTreeSyncManager;
 pub use adapter::SyncBackend;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::SyncProtocolMismatch;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::connection_remote_addr;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

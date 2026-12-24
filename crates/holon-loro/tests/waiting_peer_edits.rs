@@ -7,6 +7,7 @@
 //! and claim to have sent all of them, as dialer and as acceptor.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -34,10 +35,10 @@ use holon_loro::iroh_sync_adapter::create_endpoint;
 use holon_loro::iroh_sync_adapter::disclose_sync_refusal;
 use holon_loro::iroh_sync_adapter::make_alpn;
 use holon_loro::iroh_sync_adapter::sync_doc_initiate_enrolled;
+use holon_loro::peer_import::PeerEditsWait;
 use holon_loro::peer_versions::Hello;
 use holon_loro::share_enrollment::CapabilitySecret;
 use holon_loro::share_enrollment::ExpiryTime;
-use holon_loro::share_enrollment::PeerFingerprint;
 use holon_loro::share_enrollment::ShareRoster;
 use holon_loro::share_enrollment::acceptor_enroll;
 use holon_loro::share_enrollment::initiator_enroll;
@@ -52,6 +53,8 @@ use tempfile::TempDir;
 const EDITS: &str = "edits";
 const PEER: u64 = 77;
 const PEER_DEVICE: u64 = 7_700;
+/// A device that the peer says holds all its edits.
+const THIRD_DEVICE: u64 = 7_800;
 const PEER_EDITS: usize = 4;
 const BUDGET: Duration = Duration::from_secs(20);
 const HELLO_MAGIC: &[u8] = b"holon-sync/2\n";
@@ -117,23 +120,14 @@ impl HandPeer {
         })
     }
 
-    fn fingerprint(&self) -> String {
-        format!(
-            "{:?}",
-            PeerFingerprint::from_bytes(*self.endpoint.id().as_bytes())
-        )
-    }
-
     fn hello(sent: &Range<usize>) -> Result<Vec<u8>> {
-        let mut vv = VersionVector::new();
-        vv.insert(PEER, sent.end as i32);
         let mut frame = HELLO_MAGIC.to_vec();
         serde_json::to_writer(
             &mut frame,
             &Hello {
                 device: Some(PEER_DEVICE),
-                vv: vv.encode(),
-                known: Vec::new(),
+                vv: version(sent.end).encode(),
+                known: vec![(THIRD_DEVICE, version(PEER_EDITS).encode())],
             },
         )?;
         Ok(frame)
@@ -212,6 +206,12 @@ impl HandPeer {
     }
 }
 
+fn version(edits: usize) -> VersionVector {
+    let mut vv = VersionVector::new();
+    vv.insert(PEER, edits as i32);
+    vv
+}
+
 fn roster(cap: &CapabilitySecret) -> ShareRoster {
     ShareRoster::new(
         ROOT_CONTAINER_ID,
@@ -263,8 +263,8 @@ impl Device {
     }
 
     /// Dial the peer and tell the user what came of it, as the production
-    /// dialers do.
-    async fn dial(&self, peer: &HandPeer, end: End) -> Result<()> {
+    /// dialers do. Returns whether the round says that edits wait.
+    async fn dial(&self, peer: &HandPeer, end: End) -> Result<bool> {
         let doc = self.doc.doc();
         let versions = self.store.peer_versions()?;
         self.doc.tell_waiting_edits(&self.bus, ROOT_CONTAINER_ID)?;
@@ -279,13 +279,12 @@ impl Device {
             Some(&versions),
         )
         .await;
-        if let Err(e) = dialed {
-            anyhow::ensure!(
-                disclose_sync_refusal(&self.bus, ROOT_CONTAINER_ID, &e) || end == End::Cut,
-                "the dial failed: {e:#}"
-            );
-        }
-        Ok(())
+        let Err(e) = dialed else { return Ok(false) };
+        anyhow::ensure!(
+            disclose_sync_refusal(&self.bus, ROOT_CONTAINER_ID, &e) || end == End::Cut,
+            "the dial failed: {e:#}"
+        );
+        Ok(e.is::<PeerEditsWait>())
     }
 
     fn visible(&self) -> Result<BTreeSet<usize>> {
@@ -296,28 +295,20 @@ impl Device {
         })
     }
 
-    fn recorded(&self) -> Result<Option<VersionVector>> {
-        Ok(self
-            .store
-            .peer_versions()?
-            .known()
-            .get(&PEER_DEVICE)
-            .cloned())
+    fn recorded(&self, device: u64) -> Result<Option<VersionVector>> {
+        Ok(self.store.peer_versions()?.known().get(&device).cloned())
     }
+}
 
-    /// The standing notices, `(container, peer, over_limit)`.
-    fn notices(&self) -> Vec<(String, String, bool)> {
-        self.bus
-            .current()
-            .into_iter()
-            .filter_map(|c| match c.reason {
-                ConditionKind::PeerEditsWaiting { peer, over_limit } => {
-                    Some((c.subject, peer, over_limit))
-                }
-                _ => None,
-            })
-            .collect()
-    }
+/// The standing notices, `(container, over_limit)`.
+fn notices(bus: &ConditionBus) -> Vec<(String, bool)> {
+    bus.current()
+        .into_iter()
+        .filter_map(|c| match c.reason {
+            ConditionKind::PeerEditsWaiting { over_limit } => Some((c.subject, over_limit)),
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -340,6 +331,7 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
     let mut arrived = BTreeSet::new();
     let mut waited = false;
     let mut recorded: Option<usize> = None;
+    let mut recorded_third = false;
     let first_missing = |arrived: &BTreeSet<usize>| {
         (0..PEER_EDITS)
             .find(|n| !arrived.contains(n))
@@ -356,23 +348,26 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
         end: End::Clean,
     };
     for (n, round) in rounds.iter().chain([&last]).enumerate() {
-        let theirs = tokio::time::timeout(BUDGET, async {
+        let (told, theirs) = tokio::time::timeout(BUDGET, async {
             if round.peer_dials {
-                peer.dial(device.addr.clone(), &round.sent, round.end).await
+                let theirs = peer.dial(device.addr.clone(), &round.sent, round.end);
+                Ok((None, theirs.await?))
             } else if round.end == End::Stall {
                 tokio::select! {
                     dialed = device.dial(&peer, round.end) => {
                         anyhow::bail!("the dial ended while the peer stalls: {dialed:?}")
                     }
-                    theirs = peer.accept(device.addr.clone(), &round.sent, round.end) => theirs,
+                    theirs = peer.accept(device.addr.clone(), &round.sent, round.end) => {
+                        Ok((None, theirs?))
+                    }
                 }
             } else {
                 let (dialed, theirs) = tokio::join!(
                     device.dial(&peer, round.end),
                     peer.accept(device.addr.clone(), &round.sent, round.end)
                 );
-                dialed?;
-                theirs
+                let told = dialed?;
+                Ok(((round.end != End::Cut).then_some(told), theirs?))
             }
         })
         .await
@@ -384,14 +379,24 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
         if any_waits(&arrived) && !waited {
             expected_raises += 1;
         }
+        if let Some(told) = told {
+            prop_assert_eq!(
+                told,
+                (first_missing(&arrived)..round.sent.end).any(|edit| arrived.contains(&edit)),
+                "whether round {} ends with waiting edits",
+                n
+            );
+        }
         if round.end == End::AfterAll {
             arrived.extend(0..PEER_EDITS);
             recorded = Some(PEER_EDITS);
+            recorded_third = true;
         }
         let prefix = first_missing(&arrived);
         let round_waits = round.sent.end > prefix;
         if !round_waits {
             recorded = Some(recorded.map_or(round.sent.end, |old| old.max(round.sent.end)));
+            recorded_third |= prefix == PEER_EDITS;
         }
         let waits = any_waits(&arrived);
         if round_waits {
@@ -414,20 +419,26 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
             n
         );
         let expected: Vec<_> = waits
-            .then(|| (ROOT_CONTAINER_ID.to_string(), peer.fingerprint(), false))
+            .then(|| (ROOT_CONTAINER_ID.to_string(), false))
             .into_iter()
             .collect();
         // Read at once: the import tells, not the end of the round.
-        prop_assert_eq!(device.notices(), expected, "the notices after round {}", n);
-        let version = recorded.map(|end| {
-            let mut vv = VersionVector::new();
-            vv.insert(PEER, end as i32);
-            vv
-        });
         prop_assert_eq!(
-            device.recorded().map_err(broken)?,
-            version,
+            notices(&device.bus),
+            expected,
+            "the notices after round {}",
+            n
+        );
+        prop_assert_eq!(
+            device.recorded(PEER_DEVICE).map_err(broken)?,
+            recorded.map(version),
             "the recorded version of the peer after round {}",
+            n
+        );
+        prop_assert_eq!(
+            device.recorded(THIRD_DEVICE).map_err(broken)?,
+            recorded_third.then(|| version(PEER_EDITS)),
+            "the recorded version of the third device after round {}",
             n
         );
         let echo = LoroDoc::new();
@@ -483,6 +494,10 @@ fn fixed_cases() -> Vec<Vec<Round>> {
         // It breaks after the import of the missing history.
         vec![round(true, 2..4), ends(true, 0..2, End::Cut)],
         vec![round(true, 2..4), ends(false, 0..2, End::Cut)],
+        // The peer claims what waits and sends nothing.
+        vec![round(false, 2..4), round(false, 4..4), round(true, 4..4)],
+        // It claims less than what waits.
+        vec![round(false, 2..4), round(false, 0..1), round(false, 1..1)],
         // The history arrives while the round whose edits wait still ends.
         vec![ends(false, 2..4, End::AfterAll)],
         vec![ends(true, 2..4, End::AfterAll)],
@@ -501,14 +516,9 @@ fn rounds() -> impl Strategy<Value = Vec<Round>> {
         1 => Just(End::AfterAll),
         1 => Just(End::Stall),
     ];
-    let round = (any::<bool>(), 0..PEER_EDITS, end)
+    let round = (any::<bool>(), 0..=PEER_EDITS, end)
         .prop_flat_map(|(peer_dials, from, end)| {
-            (
-                Just(peer_dials),
-                Just(from),
-                from + 1..=PEER_EDITS,
-                Just(end),
-            )
+            (Just(peer_dials), Just(from), from..=PEER_EDITS, Just(end))
         })
         .prop_map(|(peer_dials, from, to, end)| Round {
             peer_dials,
@@ -642,6 +652,199 @@ fn two_peers_whose_edits_wait_raise_no_notice_in_each_round() {
             rounds
         );
         Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// An update that reaches the document of [`check_updates`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Update {
+    /// The first edit of author A.
+    A0,
+    /// A's second.
+    A1,
+    /// The first edit of author B.
+    B0,
+    /// The second edits of A and of B in one update.
+    SecondOfBoth,
+    /// Two edits of author C: one that needs nothing, and one over the limit
+    /// that needs A's first.
+    Large,
+    /// Both edits of A, on history that nobody has.
+    FalseClaim,
+}
+
+const LARGE: usize = 11 * 1024 * 1024;
+
+fn updates() -> BTreeMap<Update, Vec<u8>> {
+    let author = |peer: u64, edits: &[&str]| {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(peer).unwrap();
+        for edit in edits {
+            doc.get_map(EDITS).insert(edit, 1).unwrap();
+            doc.commit();
+        }
+        doc
+    };
+    let span = |doc: &LoroDoc, spans: &[(u64, i32, i32)]| {
+        let spans = spans
+            .iter()
+            .map(|(p, from, to)| loro::IdSpan::new(*p, *from, *to));
+        doc.export(loro::ExportMode::updates_in_range(
+            spans.collect::<Vec<_>>(),
+        ))
+        .unwrap()
+    };
+    let take = |doc: &LoroDoc, update: &[u8]| {
+        let _ = doc.import(update).unwrap();
+    };
+    let a = author(1, &["a0", "a1"]);
+    let b = author(2, &["b0", "b1"]);
+    let a0 = span(&a, &[(1, 0, 1)]);
+    let both = LoroDoc::new();
+    take(&both, &a.export(loro::ExportMode::all_updates()).unwrap());
+    take(&both, &b.export(loro::ExportMode::all_updates()).unwrap());
+    let c = author(3, &["c0"]);
+    take(&c, &a0);
+    let noise: Vec<u8> = (0..LARGE).map(|_| rand::random()).collect();
+    c.get_map(EDITS).insert("c1", noise).unwrap();
+    c.commit();
+    let liar = LoroDoc::new();
+    liar.set_peer_id(1).unwrap();
+    take(
+        &liar,
+        &author(99, &["nobody has this"])
+            .export(loro::ExportMode::all_updates())
+            .unwrap(),
+    );
+    for lie in ["l0", "l1"] {
+        liar.get_map(EDITS).insert(lie, 1).unwrap();
+        liar.commit();
+    }
+    BTreeMap::from([
+        (Update::A1, span(&a, &[(1, 1, 2)])),
+        (Update::A0, a0),
+        (Update::B0, span(&b, &[(2, 0, 1)])),
+        (Update::SecondOfBoth, span(&both, &[(1, 1, 2), (2, 1, 2)])),
+        (Update::Large, span(&c, &[(3, 0, 2)])),
+        (Update::FalseClaim, span(&liar, &[(1, 0, 2)])),
+    ])
+}
+
+/// Imports `order` and compares after each update what can be seen, the
+/// notice, and how often it was raised.
+fn check_updates(
+    order: &[Update],
+    updates: &BTreeMap<Update, Vec<u8>>,
+) -> Result<(), TestCaseError> {
+    let bus = Arc::new(ConditionBus::new());
+    let mut changes = bus.subscribe().changes;
+    let doc = LoroDocument::new("page".into()).map_err(broken)?;
+    doc.tell_waiting_edits(&bus, "page").map_err(broken)?;
+    let plain = LoroDoc::new();
+    let mut arrived = BTreeSet::new();
+    let mut large_seen = false;
+    let mut notice: Option<bool> = None;
+    for (n, update) in order.iter().enumerate() {
+        let outcome = doc
+            .with_write(WriteOrigin::SyncImport, |txn| {
+                txn.import_from(&format!("sender {n}"), &updates[update])
+            })
+            .map_err(broken)?;
+        arrived.insert(*update);
+        let has = |update| arrived.contains(&update);
+        // Loro alone shows the same, but for the edit over the limit, which it
+        // keeps and this document does not.
+        let _ = plain
+            .import(&updates[update])
+            .map_err(|e| broken(e.into()))?;
+        let reached = |peer, edits| plain.oplog_vv().get(&peer).is_some_and(|n| *n >= edits);
+        large_seen |= *update == Update::Large && reached(1, 1);
+        let shown = |d: &LoroDoc| -> BTreeSet<&str> {
+            ["a0", "a1", "b0", "b1", "c0", "c1", "l0", "l1"]
+                .into_iter()
+                .filter(|edit| d.get_map(EDITS).get(edit).is_some())
+                .collect()
+        };
+        let mut expected = shown(&plain);
+        if !large_seen {
+            expected.remove("c1");
+        }
+        let seen = doc.with_read(|d| Ok(shown(d))).map_err(broken)?;
+        prop_assert_eq!(seen, expected, "the visible edits after update {}", n);
+
+        let seconds = [Update::A1, Update::SecondOfBoth, Update::FalseClaim];
+        let of_a = seconds.into_iter().any(has) && !reached(1, 2);
+        let of_b = has(Update::SecondOfBoth) && !reached(2, 2);
+        let large = has(Update::Large) && !large_seen;
+        let waits = of_a || of_b || large;
+        let update_waits = match update {
+            Update::A0 | Update::B0 => false,
+            Update::A1 | Update::FalseClaim => of_a,
+            Update::SecondOfBoth => of_a || of_b,
+            Update::Large => large,
+        };
+        prop_assert_eq!(
+            outcome.waiting.map(|left| left.over_limit),
+            update_waits.then_some(*update == Update::Large),
+            "what the import of update {} says",
+            n
+        );
+        // A notice that told of a refusal does not take it back.
+        let told = notice;
+        notice = waits.then(|| large || told == Some(true));
+        let bus_says: Vec<bool> = notices(&bus).into_iter().map(|(_, over)| over).collect();
+        prop_assert_eq!(
+            bus_says,
+            notice.into_iter().collect::<Vec<_>>(),
+            "the notice after update {}",
+            n
+        );
+        let mut raises = 0;
+        while let Ok(change) = changes.try_recv() {
+            raises += usize::from(matches!(change, ConditionChange::Raised(_)));
+        }
+        let raised = notice.is_some() && notice != told;
+        prop_assert_eq!(raises, usize::from(raised), "the raises at update {}", n);
+    }
+    Ok(())
+}
+
+#[test]
+fn updates_in_any_order_show_and_tell_what_the_document_holds() {
+    use Update::*;
+    let updates = updates();
+    let fixed: [&[Update]; 7] = [
+        // The history of one of two authors ends nothing.
+        &[SecondOfBoth, A0, B0],
+        // A refusal is told although a notice stands.
+        &[SecondOfBoth, Large, Large],
+        // The usable edit of a refused update stays.
+        &[Large, A0, Large],
+        &[A1, Large, A0, Large],
+        // A false claim hides nothing, before or after the honest edit.
+        &[FalseClaim, A1, A0],
+        &[A1, FalseClaim, A0],
+        &[FalseClaim, FalseClaim, SecondOfBoth, A0, B0],
+    ];
+    for order in fixed {
+        check_updates(order, &updates).unwrap_or_else(|e| panic!("{order:?}: {e}"));
+    }
+    let update = prop_oneof![
+        3 => Just(A0),
+        3 => Just(A1),
+        3 => Just(B0),
+        3 => Just(SecondOfBoth),
+        1 => Just(Large),
+        2 => Just(FalseClaim),
+    ];
+    TestRunner::new(ProptestConfig {
+        cases: 48,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&prop::collection::vec(update, 1..9), |order| {
+        check_updates(&order, &updates)
     })
     .unwrap_or_else(|e| panic!("{e}"));
 }
