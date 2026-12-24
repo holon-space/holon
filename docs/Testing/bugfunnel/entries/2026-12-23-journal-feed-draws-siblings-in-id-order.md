@@ -41,12 +41,6 @@ page inside a page draws its lines with the same query, so it had the same fault
 - `frontends/gpui/tests/drawn_sibling_order_windowed.rs` presses Enter in the
   feed of a real window.
 - Open, each a known red or a named gap:
-  - a view whose sort column is missing draws the lines in the order of their
-    ids without a notice (#2202, second landing)
-  - the live tree ignores a sort rule above its item template, so the right
-    sidebar draws the oldest pin first; the snapshot tree ignores `"-sort_key"`
-    written as a string, and the snapshot board does not sort (#2202, second
-    landing)
   - a live list without `sortkey` ignores the `ORDER BY` of its query (#2204)
   - `descendants` does not give `tags`, which a condition of the block profile
     reads (#2207)
