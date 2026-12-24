@@ -45,6 +45,8 @@ STATUS_BAR_DP = 45
 GESTURE_BAR_DP = 24
 # Two fresh starts can draw the edges of the letters with colour values that differ by up to 4 of 255.
 COLOUR_NOISE = 8
+# The caret of the open editor blinks, so every second picture shows it, by chance. All of 20: one time in a million.
+MOST_PICTURES = 20
 
 PROBE_LETTERS = "bcdfghjklmpq"
 
@@ -559,8 +561,7 @@ def check(device, name, case):
         file_holds(device, "anchoronetwothree")
 
     if case.picture:
-        # Eight pictures, because the caret of the open editor blinks.
-        shown = pictures(device, 8)
+        shown = pictures(device, MOST_PICTURES)
         device.save_screen(f"{name}-running")
         fresh_start(device)
         (fresh,) = pictures(device, 1)
@@ -578,20 +579,38 @@ def difference(shown, fresh):
     return max((abs(p - q) for a, b in rows for p, q in zip(a, b, strict=True)), default=0), len(rows)
 
 
-def pictures(device, count):
-    """The page without the keyboard."""
+def only_a_caret_apart(last, shown, density):
+    """The caret of the open editor blinks for ever. It is 2 x 17 dp large."""
+    if (last[0], len(last[1])) != (shown[0], len(shown[1])):
+        return False
+    rows = list(zip(last[1], shown[1], strict=True))
+    changed = [y for y, (a, b) in enumerate(rows) if a != b]
+    if not changed:
+        return True
+    if changed[-1] - changed[0] >= 20 * density // 160:
+        return False
+    columns = [x // 4 for y in changed for x, (p, q) in enumerate(zip(*rows[y], strict=True)) if p != q]
+    return max(columns) - min(columns) < 3 * density // 160
+
+
+def pictures(device, most):
+    """The page without the keyboard: pictures until the caret has come or gone, at most `most`."""
     if keyboard_shown(device):
         keyboard_closes(device)
     open_page(device)
-    shown = None
+    shown, density = None, device.density()
 
     def at_rest():
         nonlocal shown
         last, shown = shown, device.screen()
-        return last == shown
+        return last is not None and only_a_caret_apart(last, shown, density)
 
-    wait_for("two pictures in a row are equal", at_rest)
-    return [shown] + [device.screen() for _ in range(count - 1)]
+    wait_for("two pictures in a row differ in the caret at most", at_rest)
+    taken = [shown]
+    while len(taken) < most and taken[-1] == shown:
+        taken.append(device.screen())
+        assert only_a_caret_apart(shown, taken[-1], density), "the page changed after it was at rest"
+    return taken
 
 
 def main():

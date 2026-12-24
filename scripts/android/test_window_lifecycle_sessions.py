@@ -5,6 +5,7 @@ import re
 import time
 
 import pytest
+from hypothesis import example, given, strategies as st
 
 import window_lifecycle as rig
 
@@ -214,7 +215,8 @@ class LatePhone:
 
     def screen(self):
         # Each picture of a moving screen differs from the one before.
-        return 1, [b"still" if self.there("rest of the screen") else str(self.clock).encode()]
+        text = "still" if self.there("rest of the screen") else str(self.clock)
+        return 20, [(text * 80).encode()[:80]]
 
     def mcp(self, tool, arguments):
         if tool == "list_tables" and not self.there("MCP"):
@@ -373,4 +375,112 @@ def test_an_app_that_stays_in_front_is_an_error(monkeypatch, name):
 
 
 def test_a_moving_screen_gives_no_picture_for_the_comparison(monkeypatch):
-    assert rig.pictures(LatePhone(monkeypatch, "rest of the screen", 3.8), 3) == [(1, [b"still"])] * 3
+    assert rig.pictures(LatePhone(monkeypatch, "rest of the screen", 3.8), 3) == [(20, [b"still" * 16])] * 3
+
+
+# At a density of 420, 3 x 20 dp are 7 x 52 pixels. The caret of the app has 5 x 45, and 6 x 51 at 480.
+@given(
+    density=st.sampled_from([320, 420, 480]),
+    left=st.integers(0, 40),
+    top=st.integers(0, 40),
+    width=st.integers(1, 20),
+    height=st.integers(1, 80),
+    turns=st.integers(2, 9),
+    seconds=st.floats(0.1, 4),
+)
+@example(420, 9, 9, 5, 45, 2, 3)
+@example(480, 9, 9, 6, 51, 2, 3)
+@example(420, 9, 9, 7, 52, 2, 3)
+@example(420, 9, 9, 8, 52, 2, 3)
+@example(420, 9, 9, 7, 53, 2, 3)
+@example(320, 9, 9, 7, 40, 2, 3)
+@example(480, 9, 9, 6, 60, 2, 3)
+@example(480, 9, 9, 6, 61, 2, 3)
+@example(420, 0, 0, 20, 20, 8, 3)
+def test_only_a_spot_as_small_as_the_caret_may_change_for_ever(density, left, top, width, height, turns, seconds):
+    """The spot shows `turns` pictures one after the other, for ever. One picture takes `seconds`: 3 on GitHub, 0.3 on a Mac."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        phone = LatePhone(monkeypatch, "rest of the screen", 0.0)
+        phone.density, taken = lambda: density, 0
+
+        def screen():
+            nonlocal taken
+            phone.clock += seconds
+            taken += 1
+            row = bytearray(60 * 4)
+            row[left * 4 : (left + width) * 4] = bytes([taken % turns]) * width * 4
+            return 60, [bytes(row) if top <= y < top + height else bytes(60 * 4) for y in range(120)]
+
+        phone.screen = screen
+        if width <= 3 * density // 160 and height <= 20 * density // 160:
+            assert len(rig.pictures(phone, 1)) == 1
+            assert taken == 2
+        else:
+            with pytest.raises(AssertionError, match="not within 20 s: "):
+                rig.pictures(phone, 1)
+
+
+@given(st.lists(st.booleans(), min_size=21, max_size=21))
+@example([True] * 9 + [False] * 12)
+@example([True] * 20 + [False])
+@example([True] * 21)
+@example([False] * 21)
+def test_the_pictures_show_the_page_without_the_caret_too(caret):
+    """A picture comes at any moment of the blink, so many in a row can show the caret."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        phone = LatePhone(monkeypatch, "rest of the screen", 0.0)
+        states = iter(caret)
+        phone.screen = lambda: (20, [b"|" * 4 + bytes(76) if next(states) else bytes(80)])
+        shown = [rows[0][:1] == b"|" for _, rows in rig.pictures(phone, rig.MOST_PICTURES)]
+    first, *others = caret[1:]
+    until_it_changes = [first, *others[: others.index(not first) + 1]] if (not first) in others else caret[1:]
+    assert shown == until_it_changes
+
+
+def spots_screen(spots, frame):
+    """60 x 120 pixels; each spot (left, top, width, height) shows the value `frame`."""
+    rows = [bytearray(60 * 4) for _ in range(120)]
+    for left, top, width, height in spots:
+        for y in range(top, top + height):
+            rows[y][left * 4 : (left + width) * 4] = bytes([frame % 251 + 1]) * width * 4
+    return 60, [bytes(row) for row in rows]
+
+
+
+@given(still=st.integers(0, rig.MOST_PICTURES), caret=st.booleans())
+@example(still=10, caret=False)
+def test_the_pictures_after_the_rest_differ_in_the_caret_at_most(still, caret):
+    """A page that is still for `still` pictures and then changes in more than the caret is no page at rest."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        phone = LatePhone(monkeypatch, "rest of the screen", 0.0)
+        caret_spot, page_spot = [(9, 9, 2, 40)], [(0, 0, 60, 120)]
+        frames = iter([spots_screen([], 0)] * (2 + still) + [spots_screen(caret_spot if caret else page_spot, 7)] * 30)
+        phone.screen = lambda: next(frames)
+        try:
+            taken = rig.pictures(phone, rig.MOST_PICTURES)
+        except AssertionError:
+            return
+    assert all(rig.only_a_caret_apart(taken[0], picture, 420) for picture in taken)
+
+
+@given(
+    density=st.sampled_from([320, 420, 480]),
+    spots=st.lists(st.tuples(st.integers(0, 50), st.integers(0, 100), st.integers(1, 10), st.integers(1, 20)), min_size=1, max_size=3),
+)
+@example(420, [(9, 0, 1, 1), (9, 100, 1, 1)])
+@example(420, [(9, 9, 2, 1), (0, 10, 40, 1)])
+def test_only_changes_inside_one_caret_box_are_at_rest(density, spots):
+    """Several spots that change at once count as one box around all of them."""
+    lefts = [l for l, _, _, _ in spots]
+    rights = [l + w - 1 for l, _, w, _ in spots]
+    tops = [t for _, t, _, _ in spots]
+    bottoms = [t + h - 1 for _, t, _, h in spots]
+    inside = max(rights) - min(lefts) < 3 * density // 160 and max(bottoms) - min(tops) < 20 * density // 160
+    assert rig.only_a_caret_apart(spots_screen(spots, 0), spots_screen(spots, 1), density) == inside
+
+
+@pytest.mark.parametrize("wider, higher", [(1, 0), (0, 1), (1, 1)])
+def test_a_screen_that_changes_its_size_is_not_at_rest(wider, higher):
+    """All three ways to differ from a screen of 20 x 30 pixels."""
+    before, after = ((width, [bytes(width * 4)] * height) for width, height in ((20, 30), (20 + wider, 30 + higher)))
+    assert not rig.only_a_caret_apart(before, after, 420)

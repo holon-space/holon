@@ -159,6 +159,30 @@ It prints `red` (exit 0), `survived` or `not-reached` (exit 1), or
 `no-verdict` (exit 2). `not-reached` means no test process hit the fault, so a
 green or red run says nothing about it.
 
+## Android window cases on GitHub
+
+`scripts/android/window_lifecycle.py` drives an emulator through every way in which Android keeps, ends or replaces the
+window of the app. It runs on GitHub's Linux machines, so that no emulator runs on the Mac:
+
+```sh
+gh workflow run android-window-cases.yml --ref <branch> -f commit=<commit id> [-f cases="home back-key"]
+```
+
+The app is built from `commit`, which must be public. The cases and the workflow come from the branch. Each case has a
+machine of its own and runs two times. The job "Verdict" names each run without a result, so a missing case is red. After a
+red run, the thread stacks of the app are in the files of the run.
+
+The tests of the scripts need no emulator:
+
+```sh
+cd scripts/android && uv run --no-project --with hypothesis --with pytest python -m pytest -q
+```
+
+It does not replace:
+
+- a phone, for a real touch screen, a real keyboard app, ARM graphics and everything that depends on speed
+- the Mac, for an app of a commit that is not public yet, for example one with an open security fault
+
 ## Code Coverage
 
 Code coverage helps identify dead code for elimination. We use `cargo-llvm-cov` to collect coverage data from tests.

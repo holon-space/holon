@@ -1,0 +1,136 @@
+# The window cases of scripts/android/window_lifecycle.py on emulators of GitHub.
+#
+#   gh workflow run android-window-cases.yml --ref <branch> -f commit=<commit id> [-f cases="home back-key"]
+#
+# The app is built from `commit`. The cases and this file come from the branch.
+name: Android window cases
+run-name: Android window cases of ${{ inputs.commit }}
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The commit of the app, 40 hex signs. It must be public.
+        type: string
+        required: true
+      cases:
+        description: Names of cases with a space between them, or "all"
+        type: string
+        default: all
+permissions:
+  contents: read
+# The app can come from any public commit, so its build gets no access to the cache of the repository.
+cache-mode: none
+jobs:
+  plan:
+    name: Check the inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cases: ${{ steps.plan.outputs.cases }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/android
+      - id: plan
+        env:
+          COMMIT: ${{ inputs.commit }}
+          CASES: ${{ inputs.cases }}
+        run: |
+          cases=$(python3 -B scripts/android/github_cases.py plan "$COMMIT" "$CASES")
+          echo "cases=$cases" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build the x86_64 app
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - name: Build the library
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "false"
+          RUSTFLAGS: -Zthreads=8
+        run: |
+          packages() { # a download can break, then the next try starts from nothing
+            rm -rf "$ANDROID_HOME/.temp" "$ANDROID_HOME/.downloadIntermediates"
+            (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "ndk;29.0.14206865" "build-tools;36.0.0" "platforms;android-36" >/dev/null
+          }
+          packages || packages || packages
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          rustup target add x86_64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo ndk -t x86_64 -P 33 build --locked -p holon-gpui --no-default-features --features mobile --lib --release
+      # The build script of the app packs an ARM app on a Mac. The key is made here and is good for this run only.
+      - name: Pack the app
+        run: |
+          mkdir -p ~/.android app
+          keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -dname "CN=Android Debug" -keyalg RSA -validity 30
+          sed -e 's/darwin-x86_64/linux-x86_64/g' -e 's/aarch64-linux-android/x86_64-linux-android/g' -e 's/arm64-v8a/x86_64/g' \
+            frontends/gpui/android/build-apk.sh > frontends/gpui/android/build-apk-x86_64.sh
+          ANDROID_SDK_HOME="$ANDROID_HOME" bash frontends/gpui/android/build-apk-x86_64.sh release
+          cp frontends/gpui/android/build/holon.apk app/
+          unzip -l app/holon.apk | grep lib/x86_64/
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: app
+          path: app
+          if-no-files-found: error
+          retention-days: 3
+
+  case:
+    name: ${{ matrix.case }}
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.plan.outputs.cases) }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/android
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: app
+          path: app
+      - env:
+          CASE: ${{ matrix.case }}
+        run: bash scripts/android/emulator_case.sh app/holon.apk "result/case-$CASE" "$CASE"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: case-${{ matrix.case }}
+          path: result
+          retention-days: 7
+
+  # GitHub shows a run without a single case as green. This job is red then, and names each run without a result.
+  verdict:
+    name: Verdict
+    needs: [plan, build, case]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/android
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: case-*
+          path: results
+          merge-multiple: true # without it, a single result has no folder of its own
+      - env:
+          CASES: ${{ needs.plan.outputs.cases }}
+          JOBS: ${{ needs.case.result }}
+        run: |
+          set -o pipefail
+          python3 -B scripts/android/github_cases.py verdict "$CASES" results "$JOBS" | tee -a "$GITHUB_STEP_SUMMARY"
