@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use holon_api::repository::CoreOperations;
 use holon_core::OriginTaggedWrites;
+use holon_integration_tests::pbt::engine_views::engine_caught_up;
 use holon_loro::DocScope;
 use holon_loro::LoroBackend;
 use holon_loro::LoroDocument;
@@ -182,7 +183,7 @@ async fn rows_follow_both_docs(peer_id: Option<u64>, steps: &[Step]) -> Result<(
         holon_api::block_read_model::BlockReadModel::new(),
         Arc::new(holon_conditions::ConditionBus::new()),
         clock,
-        engine,
+        engine.clone(),
     );
     projection.install_doc_subscriptions().await?;
     projection.arm();
@@ -219,6 +220,7 @@ async fn rows_follow_both_docs(peer_id: Option<u64>, steps: &[Step]) -> Result<(
             }
             Step::Project => {
                 projection.project().await?;
+                engine_caught_up(&engine)?;
                 assert!(
                     docs.settled(&projection)?,
                     "step {i}: the pass did not settle"

@@ -10,11 +10,13 @@
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::time::Duration;
 
 use anyhow::Result;
 use holon_api::commit_clock::CommitSource;
 use holon_core::OriginTaggedWrites;
 use holon_core::ProjectionPass;
+use holon_integration_tests::pbt::engine_views::engine_caught_up;
 use holon_loro::CONTENT_RAW;
 use holon_loro::CONTENT_TYPE;
 use holon_loro::DocScope;
@@ -32,6 +34,8 @@ use super::projection_harness::MemorySink;
 use super::projection_harness::delete_block_in;
 use super::projection_harness::insert_root_block;
 use super::projection_harness::insert_root_block_in;
+
+const SETTLE_LIMIT: Duration = Duration::from_secs(30);
 
 struct Fixture {
     _tempdir: tempfile::TempDir,
@@ -84,25 +88,82 @@ impl Fixture {
         settled(&self.projection, &self.global, &self.layout)
     }
 
-    fn set_sidecar_dir_mode(&self, mode: u32) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            self._tempdir.path().join("sidecar"),
-            std::fs::Permissions::from_mode(mode),
-        )?;
+    /// The views engine feeds the commit clock on its own thread, so a pass
+    /// can return before the settle it leads to.
+    async fn assert_settles(&self, what: &str) {
+        tokio::time::timeout(SETTLE_LIMIT, self.projection.wait_settled())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{what}: not settled within {SETTLE_LIMIT:?}, open: {}",
+                    self.open().join(", ")
+                )
+            })
+            .expect("the settle wait reads");
+    }
+
+    /// What keeps the projection from being settled. The layout watermark has
+    /// no reader, so it is named only when nothing else is open.
+    fn open(&self) -> Vec<String> {
+        let head = self
+            .global
+            .with_read(|d| Ok(d.oplog_frontiers()))
+            .expect("reading the oplog frontiers under the read guard");
+        let watermark = self.projection.last_synced_value();
+        let mut open = Vec::new();
+        if watermark != head {
+            open.push(format!("global watermark {watermark:?} behind {head:?}"));
+        }
+        if !self.projection.pending_is_empty() {
+            open.push("pending changes".to_string());
+        }
+        for source in [CommitSource::LoroGlobal, CommitSource::LoroLayout] {
+            let stamps = self.projection.commit_clock().outstanding(source);
+            if !stamps.is_empty() {
+                open.push(format!("unfed {source:?} stamps {stamps:?}"));
+            }
+        }
+        if open.is_empty() {
+            open.push("layout watermark".to_string());
+        }
+        open
+    }
+
+    /// Asked at once, and again after the engine fed all it was given: a late
+    /// feed cannot stand in for the reason the caller expects.
+    #[track_caller]
+    fn assert_not_settled(&self, why: &str) -> Result<()> {
+        assert!(!self.settled(), "{why}");
+        engine_caught_up(&self.engine)?;
+        assert!(!self.settled(), "{why} (asked after the feed)");
         Ok(())
+    }
+
+    /// One pass with a folder in the place of the sidecar file, which refuses
+    /// the write for every user, root included.
+    async fn project_with_unwritable_sidecar(&self) -> Result<ProjectionPass> {
+        let sidecar = self._tempdir.path().join("sidecar").join("sc.sync");
+        if sidecar.exists() {
+            std::fs::remove_file(&sidecar).expect("the sidecar file makes room");
+        }
+        std::fs::create_dir_all(&sidecar).expect("the folder takes the sidecar's place");
+        let pass = self.projection.project().await;
+        std::fs::remove_dir(&sidecar).expect("the folder is still there and empty");
+        pass
     }
 
     /// Record the settle verdict at the moment the sink write starts.
     fn observe_settle_mid_apply(&self) -> Arc<StdMutex<Vec<bool>>> {
         let seen = Arc::new(StdMutex::new(Vec::new()));
-        let (projection, global, layout, out) = (
+        let (engine, projection, global, layout, out) = (
+            self.engine.clone(),
             self.projection.clone(),
             self.global.clone(),
             self.layout.clone(),
             seen.clone(),
         );
         self.sink.set_apply_hook(Arc::new(move || {
+            engine_caught_up(&engine).expect("the views engine handles the pass's feeds");
             out.lock()
                 .unwrap()
                 .push(settled(&projection, &global, &layout));
@@ -139,13 +200,10 @@ async fn a_layout_create_is_not_settled_before_its_row_lands() -> Result<()> {
     insert_root_block(&fx.doc_store, "global-id", "global").await?;
     let parent = insert_root_block_in(&fx.doc_store, DocScope::Layout, "panel-id", "panel").await?;
     assert_eq!(fx.projection.project().await?, ProjectionPass::Converged);
-    assert!(fx.settled(), "the seed pass settles both documents");
+    fx.assert_settles("the seed pass over both documents").await;
 
     insert_child_in(&fx.layout, parent, "panel-child-id")?;
-    assert!(
-        !fx.settled(),
-        "a committed layout create is owed to the sink"
-    );
+    fx.assert_not_settled("a committed layout create is owed to the sink")?;
 
     let mid_apply = fx.observe_settle_mid_apply();
     assert_eq!(fx.projection.project().await?, ProjectionPass::Converged);
@@ -162,7 +220,7 @@ async fn a_layout_create_is_not_settled_before_its_row_lands() -> Result<()> {
         "the create reached the sink: {:?}",
         fx.sink.row_ids()
     );
-    assert!(fx.settled(), "settled once the row landed");
+    fx.assert_settles("the pass that landed the row").await;
     Ok(())
 }
 
@@ -183,15 +241,21 @@ async fn a_pass_that_owes_a_withheld_op_is_not_settled() -> Result<()> {
         fx.projection.project().await?,
         ProjectionPass::Incomplete { withheld: 1 }
     );
-    assert!(
-        !fx.settled(),
-        "the withheld delete is still owed to the sink, so the projection is not settled"
+    fx.assert_not_settled(
+        "the withheld delete is still owed to the sink, so the projection is not settled",
+    )?;
+    // The half-born node also keeps the clock unfed, so ask the watermark too.
+    assert_ne!(
+        fx.projection.last_synced_value(),
+        fx.global.with_read(|d| Ok(d.oplog_frontiers()))?,
+        "the watermark passed a delete the sink does not have"
     );
 
     delete_block_in(&fx.doc_store, DocScope::Global, half_born).await?;
     assert_eq!(fx.projection.project().await?, ProjectionPass::Converged);
     assert_eq!(fx.sink.row_ids(), ["block:keep-id"]);
-    assert!(fx.settled());
+    fx.assert_settles("the pass that paid the withheld delete")
+        .await;
     Ok(())
 }
 
@@ -230,6 +294,7 @@ async fn a_pass_over_an_unsettled_snapshot_reports_unsettled_until_the_node_sett
             clock.outstanding(CommitSource::LoroGlobal),
             clock.outstanding(CommitSource::LoroLayout),
         );
+        engine_caught_up(&fx.engine)?;
         assert!(
             !fx.settled() || model_holds(&fx, "block:late-id"),
             "settled while the read model lacks block:late-id"
@@ -246,7 +311,7 @@ async fn a_pass_over_an_unsettled_snapshot_reports_unsettled_until_the_node_sett
             Ok(())
         })?;
     assert_eq!(fx.projection.project().await?, ProjectionPass::Converged);
-    assert!(fx.settled());
+    fx.assert_settles("the pass after the node settled").await;
     assert!(model_holds(&fx, "block:late-id") && model_holds(&fx, "block:grown-id"));
     Ok(())
 }
@@ -292,12 +357,12 @@ async fn a_pass_whose_sidecar_write_fails_is_not_settled_and_recovers() -> Resul
     assert_eq!(fx.projection.project().await?, ProjectionPass::Converged);
 
     let b = insert_root_block(&fx.doc_store, "b-id", "b").await?;
-    fx.set_sidecar_dir_mode(0o500)?;
-    let failed = fx.projection.project().await;
-    fx.set_sidecar_dir_mode(0o700)?;
-    let err = failed.expect_err("an unwritable sidecar fails the pass");
+    let err = fx
+        .project_with_unwritable_sidecar()
+        .await
+        .expect_err("an unwritable sidecar fails the pass");
     assert!(format!("{err:#}").contains("sidecar"), "{err:#}");
-    assert!(!fx.settled(), "a pass that returned Err reported settled");
+    fx.assert_not_settled("a pass that returned Err reported settled")?;
 
     delete_block_in(&fx.doc_store, DocScope::Global, b).await?;
     assert_eq!(fx.projection.project().await?, ProjectionPass::Converged);
@@ -306,7 +371,7 @@ async fn a_pass_whose_sidecar_write_fails_is_not_settled_and_recovers() -> Resul
         ["block:a-id"],
         "the delete after the failed pass never reached the sink"
     );
-    assert!(fx.settled());
+    fx.assert_settles("the pass after the failed one").await;
     Ok(())
 }
 
@@ -351,7 +416,7 @@ async fn a_commit_to_one_doc_while_the_pass_reads_the_other_settles_in_that_pass
         0,
         "the pass after the one that wrote every row walked the whole tree"
     );
-    assert!(fx.settled());
+    fx.assert_settles("the pass that read both documents").await;
     Ok(())
 }
 
@@ -442,8 +507,7 @@ async fn every_settle_change_wakes_the_wait(steps: &[Step]) -> Result<()> {
         let fed = fx.projection.commit_clock().fed();
         fx.sink.set_apply_hook(Arc::new(move || {
             let fx = fx_hook.upgrade().expect("the fixture outlives its passes");
-            holon_integration_tests::pbt::engine_views::engine_caught_up(&fx.engine)
-                .expect("the views engine handles the pass's feeds");
+            engine_caught_up(&fx.engine).expect("the views engine handles the pass's feeds");
             check_wait(&fx, &waiter, "mid-apply").expect("the settle wait reads");
             *fed_in_last_apply.lock().unwrap() = Some(*fed.borrow());
         }));
@@ -483,15 +547,12 @@ async fn every_settle_change_wakes_the_wait(steps: &[Step]) -> Result<()> {
                 if let Step::Project = step {
                     fx.projection.project().await?;
                 } else {
-                    std::fs::create_dir_all(fx._tempdir.path().join("sidecar"))?;
-                    fx.set_sidecar_dir_mode(0o500)?;
-                    let failed = fx.projection.project().await;
-                    fx.set_sidecar_dir_mode(0o700)?;
-                    if let Err(e) = failed {
+                    // A pass with nothing to write returns before the sidecar.
+                    if let Err(e) = fx.project_with_unwritable_sidecar().await {
                         assert!(format!("{e:#}").contains("sidecar"), "{e:#}");
                     }
                 }
-                holon_integration_tests::pbt::engine_views::engine_caught_up(&fx.engine)?;
+                engine_caught_up(&fx.engine)?;
                 if let Some(at_apply) = *fed_in_last_apply.lock().unwrap() {
                     assert_eq!(
                         *fed.borrow(),

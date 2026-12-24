@@ -561,6 +561,7 @@ async fn a_changed_column_type_refuses_only_that_type_until_the_user_drops_the_t
     )
     .await
     .expect("after the remedy the type must be writable");
+    settled(&later).await;
     let sugar = engine_read(&later, "from pantry_item")
         .await
         .expect("after the remedy the type reads again");
@@ -748,6 +749,7 @@ async fn run_remedy_then_write(booted: &Booted, foreign: &[&str]) {
     stock(booted, "pantry-item:sugar", &[])
         .await
         .expect("after the remedy the type must be writable");
+    settled(booted).await;
     let rows = engine_read(booted, "from pantry_item")
         .await
         .expect("after the remedy the type reads again");
