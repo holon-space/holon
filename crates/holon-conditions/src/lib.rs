@@ -8,6 +8,7 @@
 /// flutter_rust_bridge:ignore
 pub mod condition_bus;
 pub mod condition_detail;
+pub mod condition_follower;
 pub mod condition_profile;
 pub mod condition_source;
 

@@ -58,7 +58,7 @@ pub enum DatabaseHold {
 }
 
 /// Why a share is in a degraded state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ConditionKind {
     /// Writing `<subject>.loro` failed. The in-memory doc still
     /// holds the edit; the next commit will retry. String carries the
@@ -1347,7 +1347,7 @@ impl DerivedFieldSeat {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Condition {
     pub subject: String,
     pub reason: ConditionKind,
@@ -1470,7 +1470,9 @@ pub struct ConditionSubscription {
 /// afterwards.
 ///
 /// Senders never block. Slow subscribers get `RecvError::Lagged` on
-/// their next `recv()` and must catch up — they do not stall producers.
+/// their next `recv()` and must catch up, as
+/// [`ConditionFollower`](crate::condition_follower::ConditionFollower) does —
+/// they do not stall producers.
 pub struct ConditionBus {
     tx: broadcast::Sender<ConditionChange>,
     /// The conditions in effect, as the sanctioned holder rather than a
