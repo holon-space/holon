@@ -856,8 +856,8 @@ impl DevicePairing {
         let doc = self.store.get_doc(DocScope::Global).await?;
         doc.with_write(WriteOrigin::DevicePairing, |txn| {
             txn.import(&updates)
-                .map_err(|e| anyhow::anyhow!("importing the owner's history: {e}"))?;
-            Ok(())
+                .and_then(|outcome| outcome.all_visible())
+                .map_err(|e| anyhow::anyhow!("importing the owner's history: {e}"))
         })?;
         self.flush_projection("adopted store").await
     }

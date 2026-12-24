@@ -46,6 +46,7 @@ mod adapter {
     use holon_api::sharing::Capabilities;
     use holon_conditions::condition_bus::Condition;
     use holon_conditions::condition_bus::ConditionBus;
+    use holon_conditions::condition_bus::ConditionKey;
     use holon_conditions::condition_bus::ConditionKind;
     use iroh::Endpoint;
     use iroh::EndpointAddr;
@@ -58,7 +59,9 @@ mod adapter {
     use tracing::info;
     use tracing::warn;
 
+    use crate::loro_document::LoroDocument;
     use crate::peer_import::AdmittedPeer;
+    use crate::peer_import::PeerEditsWait;
     use crate::peer_import::PeerReadAccess;
     use crate::peer_import::PeerUpdateRefused;
     use crate::peer_import::authorize_peer_read;
@@ -68,6 +71,7 @@ mod adapter {
     use crate::share_enrollment::PeerFingerprint;
     use crate::share_enrollment::peer_fingerprint;
     use crate::shared_tree::SharedTreeStore;
+    use crate::waiting_edits::WaitingRange;
 
     const MAX_MSG_SIZE: usize = 10 * 1024 * 1024;
 
@@ -110,7 +114,8 @@ mod adapter {
     }
 
     /// Raise on `bus` the condition a failed sync stands for, when it is a
-    /// refused peer update or a protocol mismatch. Returns whether it was one.
+    /// refused peer update, a protocol mismatch or a round whose edits wait for
+    /// missing history. Returns whether it was one.
     pub fn disclose_sync_refusal(bus: &ConditionBus, subject: &str, err: &anyhow::Error) -> bool {
         let reason = if let Some(refused) = err.downcast_ref::<PeerUpdateRefused>() {
             ConditionKind::PeerUpdateRefused {
@@ -121,19 +126,71 @@ mod adapter {
             ConditionKind::SyncProtocolMismatch {
                 peer: format!("{:?}", mismatch.peer),
             }
+        } else if let Some(left) = err.downcast_ref::<PeerEditsWait>() {
+            ConditionKind::PeerEditsWaiting {
+                peer: format!("{:?}", left.peer),
+                over_limit: left.over_limit,
+            }
         } else {
             return false;
         };
         warn!("[sync] {subject}: {err:#}");
-        bus.emit(Condition {
-            subject: subject.to_string(),
-            reason,
-        });
+        // A peer that repeats its round does not raise the same notice again.
+        let stands = matches!(&reason, ConditionKind::PeerEditsWaiting { peer, over_limit }
+        if bus.current().iter().any(|c| {
+            c.subject == subject
+                && matches!(&c.reason, ConditionKind::PeerEditsWaiting { peer: p, over_limit: o }
+                    if p == peer && o == over_limit)
+        }));
+        if !stands {
+            bus.emit(Condition {
+                subject: subject.to_string(),
+                reason,
+            });
+        }
         true
     }
 
-    /// End the notice that edits of `subject` wait, once none does.
-    pub fn clear_waiting_notice(_bus: &ConditionBus, _subject: &str, _doc: &Arc<LoroDoc>) {}
+    /// End the notice that edits of `subject` wait, once none does. For the
+    /// success of a sync round.
+    pub fn clear_waiting_notice(
+        bus: &ConditionBus,
+        subject: &str,
+        doc: &Arc<LoroDoc>,
+    ) -> Result<()> {
+        if !LoroDocument::from_existing(doc.clone(), subject).edits_wait()? {
+            bus.clear(&ConditionKey {
+                subject: subject.to_string(),
+                kind: ConditionKind::PEER_EDITS_WAITING,
+            });
+        }
+        Ok(())
+    }
+
+    /// A version recorded while edits of its round wait would count as history
+    /// this device holds.
+    fn record_if_visible(
+        versions: Option<&PeerVersions>,
+        hello: &Hello,
+        waiting: &Option<WaitingRange>,
+    ) -> Result<()> {
+        match versions {
+            Some(versions) if waiting.is_none() => versions.record(hello),
+            _ => Ok(()),
+        }
+    }
+
+    fn ensure_visible(admitted: &AdmittedPeer, waiting: Option<WaitingRange>) -> Result<()> {
+        match waiting {
+            None => Ok(()),
+            Some(left) => Err(PeerEditsWait {
+                peer: admitted.peer(),
+                container: admitted.container().to_string(),
+                over_limit: left.over_limit,
+            }
+            .into()),
+        }
+    }
 
     /// Upper bound on any single acceptor-side network await. The initiator is
     /// already bounded by `CONNECT_TIMEOUT` at its call sites; this stops a
@@ -413,13 +470,14 @@ mod adapter {
         let peer_hello = decode_hello(&peer_hello_frame, admitted.peer())?;
         debug!("[init] got hello, importing delta...");
 
-        if !peer_delta.is_empty() {
+        let waiting = if peer_delta.is_empty() {
+            None
+        } else {
             import_peer_delta(doc, admitted, &peer_delta)
-                .context("[init] Failed to import peer delta")?;
-        }
-        if let Some(versions) = versions {
-            versions.record(&peer_hello)?;
-        }
+                .context("[init] Failed to import peer delta")?
+                .waiting
+        };
+        record_if_visible(versions, &peer_hello, &waiting)?;
 
         let peer_vv = peer_hello.version()?;
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "init")?;
@@ -445,6 +503,7 @@ mod adapter {
         conn.close(0u32.into(), b"sync complete");
         debug!("[init] done");
 
+        ensure_visible(admitted, waiting)?;
         Ok(conn)
     }
 
@@ -558,14 +617,14 @@ mod adapter {
             .await
             .context("[accept] Failed to read peer delta")?;
         debug!("[accept] got peer delta ({} bytes)", peer_delta.len());
-        if !peer_delta.is_empty() {
+        let waiting = if peer_delta.is_empty() {
+            None
+        } else {
             import_peer_delta(doc, admitted, &peer_delta)
-                .context("[accept] Failed to import peer delta")?;
-            debug!("Applied {} bytes from peer", peer_delta.len());
-        }
-        if let Some(versions) = versions {
-            versions.record(&peer_hello)?;
-        }
+                .context("[accept] Failed to import peer delta")?
+                .waiting
+        };
+        record_if_visible(versions, &peer_hello, &waiting)?;
 
         send.finish()?;
         debug!("[accept] send finished, draining recv until peer EOF...");
@@ -595,7 +654,7 @@ mod adapter {
             our_delta.len(),
             peer_delta.len()
         );
-        Ok(())
+        ensure_visible(admitted, waiting)
     }
 
     // -- SyncBackend trait --

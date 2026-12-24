@@ -3,10 +3,11 @@
 //!
 //! Each sync handshake carries the sender's own version vector and its map
 //! `device -> last known version vector` ([`Hello`]). The receiver merges both
-//! into its own map, per device the larger vector. Every entry is a version the
-//! receiver itself holds after the round, so the meet of the map
-//! ([`PeerVersions::floor`]) and the own version is history every device
-//! already has: an
+//! into its own map, per device the larger vector, but only when every edit of
+//! the round can be seen: edits that wait for missing history are not held.
+//! Every entry is a version the receiver itself holds after the round, so the
+//! meet of the map ([`PeerVersions::floor`]) and the own version is history
+//! every device already has: an
 //! update any of them sends later depends only on ops above it.
 
 use std::collections::BTreeMap;
@@ -125,7 +126,8 @@ impl PeerVersions {
     }
 
     /// Merge what `hello` says into the map. Call it only after the round
-    /// imported the sender's delta: an entry is history this device holds.
+    /// imported the sender's delta and none of its edits waits for missing
+    /// history: an entry is history this device holds.
     pub fn record(&self, hello: &Hello) -> Result<()> {
         let Some(sender) = hello.device else {
             return Ok(());

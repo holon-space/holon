@@ -9,6 +9,9 @@ use tracing::debug;
 use tracing::info;
 
 use crate::doc_lock::DocLock;
+use crate::waiting_edits;
+use crate::waiting_edits::ImportOutcome;
+use crate::waiting_edits::WaitingState;
 use crate::write_origin::WriteOrigin;
 
 pub struct LoroDocument {
@@ -76,10 +79,10 @@ impl<'a> WriteTxn<'a> {
     /// The ops in `update` belong to whichever peer authored them; the origin
     /// labels the local application of them, which is what a subscriber keys
     /// on.
-    pub fn import(&self, update: &[u8]) -> Result<()> {
-        self.doc.import_with(update, &self.origin.as_origin())?;
+    pub fn import(&self, update: &[u8]) -> Result<ImportOutcome> {
+        let outcome = waiting_edits::import(self.doc, &self.origin.as_origin(), update)?;
         self.doc.set_next_commit_origin(&self.origin.as_origin());
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -211,15 +214,37 @@ impl LoroDocument {
         })
     }
 
+    /// Import an update that must stand on history this doc has.
     pub fn apply_update(&self, update: &[u8]) -> Result<()> {
-        self.apply_update_with_origin(WriteOrigin::Reconcile, update)
+        self.apply_update_with_origin(WriteOrigin::Reconcile, update)?
+            .all_visible()
     }
 
-    pub fn apply_update_with_origin(&self, origin: WriteOrigin, update: &[u8]) -> Result<()> {
+    pub fn apply_update_with_origin(
+        &self,
+        origin: WriteOrigin,
+        update: &[u8],
+    ) -> Result<ImportOutcome> {
         self.lock.write(&self.doc_id, || {
-            self.doc.import_with(update, &origin.as_origin())?;
+            let outcome = waiting_edits::import(&self.doc, &origin.as_origin(), update)?;
             debug!("Applied update of {} bytes", update.len());
-            Ok(())
+            Ok(outcome)
+        })
+    }
+
+    /// Whether this doc received edits that cannot be seen yet.
+    pub fn edits_wait(&self) -> Result<bool> {
+        self.lock.read(&self.doc_id, || {
+            let slot = crate::doc_lock::waiting_edits_of(&self.doc);
+            Ok(waiting_edits::any_waits(&self.doc, &slot))
+        })
+    }
+
+    /// Where the edits `range` of an earlier import are now.
+    pub fn waiting_state(&self, range: &loro::VersionRange) -> Result<WaitingState> {
+        self.lock.read(&self.doc_id, || {
+            let slot = crate::doc_lock::waiting_edits_of(&self.doc);
+            Ok(waiting_edits::state_of(&self.doc, &slot, range))
         })
     }
 
@@ -929,7 +954,9 @@ mod tests {
 
         let target = LoroDocument::new("scope-origin-target".to_string())?;
         let (seen, _sub) = watch_origins(&target);
-        target.with_write(WriteOrigin::DevicePairing, |txn| txn.import(&updates))?;
+        target.with_write(WriteOrigin::DevicePairing, |txn| {
+            txn.import(&updates)?.all_visible()
+        })?;
 
         assert_eq!(target.get_text("content")?, "from the owner");
         let got = seen.lock().unwrap().clone();

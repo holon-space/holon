@@ -34,6 +34,7 @@ use loro::LoroDoc;
 use crate::loro_document::LoroDocument;
 use crate::share_enrollment::AuthorizedPeer;
 use crate::share_enrollment::PeerFingerprint;
+use crate::waiting_edits::ImportOutcome;
 use crate::write_origin::WriteOrigin;
 
 /// Proof that a specific remote peer is admitted to a specific container, and
@@ -154,6 +155,17 @@ pub struct PeerUpdateRefused {
     pub error: String,
 }
 
+/// Edits of a peer's round build on history this replica lacks, so they
+/// cannot be seen yet and the round does not count as synced. The rest of the
+/// round took place.
+#[derive(Debug, thiserror::Error)]
+#[error("edits of peer {peer:?} for container `{container}` wait for missing history")]
+pub struct PeerEditsWait {
+    pub peer: PeerFingerprint,
+    pub container: String,
+    pub over_limit: bool,
+}
+
 /// Apply an admitted peer's delta into `doc`.
 ///
 /// Two things happen here that a bare `LoroDoc::import` does not do: the
@@ -165,7 +177,11 @@ pub struct PeerUpdateRefused {
 /// `doc` is the raw `Arc<LoroDoc>` the transport carries. Re-wrapping it
 /// resolves to the SAME lock (the registry is keyed by the `Arc`'s identity —
 /// see [`crate::doc_lock`]), so the seal survives the transport's escape.
-pub fn import_peer_delta(doc: &Arc<LoroDoc>, admitted: &AdmittedPeer, delta: &[u8]) -> Result<()> {
+pub fn import_peer_delta(
+    doc: &Arc<LoroDoc>,
+    admitted: &AdmittedPeer,
+    delta: &[u8],
+) -> Result<ImportOutcome> {
     if !admitted.capabilities.contains(Capability::Write) {
         return Err(admitted
             .refuse(
@@ -296,7 +312,9 @@ mod tests {
                 .push(event.origin.to_string());
         }));
 
-        import_peer_delta(&doc, &admitted, &source_delta()).expect("an admitted write imports");
+        import_peer_delta(&doc, &admitted, &source_delta())
+            .and_then(|outcome| outcome.all_visible())
+            .expect("an admitted write imports");
 
         assert_eq!(doc.get_tree(TREE_NAME).nodes().len(), 1);
         assert_eq!(

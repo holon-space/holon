@@ -9866,7 +9866,9 @@ mod peer_interference {
                 "remote-peer".to_string(),
                 Some(super::engine_harness::THEIR_PEER),
             )?);
-            theirs.apply_update_with_origin(WriteOrigin::SyncImport, &ours.export_snapshot()?)?;
+            theirs
+                .apply_update_with_origin(WriteOrigin::SyncImport, &ours.export_snapshot()?)?
+                .all_visible()?;
             LoroBackend::from_document(theirs.clone(), std::sync::Arc::new(holon_api::SystemClock))
                 .create_block_with_properties(
                     EntityUri::block("root"),
@@ -9877,7 +9879,8 @@ mod peer_interference {
                 )
                 .await
                 .map_err(|e| format!("peer create: {e}"))?;
-            ours.apply_update_with_origin(WriteOrigin::SyncImport, &theirs.export_snapshot()?)?;
+            ours.apply_update_with_origin(WriteOrigin::SyncImport, &theirs.export_snapshot()?)?
+                .all_visible()?;
             Err("move_block fails after the peer's write landed".into())
         }
     }

@@ -237,7 +237,7 @@ impl Device {
         )
         .await;
         match dialed {
-            Ok(_) => clear_waiting_notice(&self.bus, ROOT_CONTAINER_ID, &doc),
+            Ok(_) => clear_waiting_notice(&self.bus, ROOT_CONTAINER_ID, &doc)?,
             Err(e) => {
                 anyhow::ensure!(
                     disclose_sync_refusal(&self.bus, ROOT_CONTAINER_ID, &e),

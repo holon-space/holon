@@ -369,6 +369,8 @@ fn import_delivers_remote_creates_and_id_rewrites() {
     let recorder = Recorder::on(&doc);
     let (update, whole, half, shared) = peer_b_ops(&snapshot);
     doc.apply_update_with_origin(WriteOrigin::SyncImport, &update)
+        .unwrap()
+        .all_visible()
         .unwrap();
     let seen = recorder.take();
     assert_peer_b_delivered(&seen, whole, half, shared);
@@ -381,8 +383,10 @@ fn import_inside_a_write_batch_is_delivered() {
     let (doc, snapshot) = seeded("probe-txn-import");
     let recorder = Recorder::on(&doc);
     let (update, whole, half, shared) = peer_b_ops(&snapshot);
-    doc.with_write(WriteOrigin::SyncImport, |txn| txn.import(&update))
-        .unwrap();
+    doc.with_write(WriteOrigin::SyncImport, |txn| {
+        txn.import(&update)?.all_visible()
+    })
+    .unwrap();
     let seen = recorder.take();
     assert_peer_b_delivered(&seen, whole, half, shared);
 }
@@ -406,6 +410,8 @@ fn large_import_reports_every_create() {
         WriteOrigin::SyncImport,
         &b.export(loro::ExportMode::updates(&start)).unwrap(),
     )
+    .unwrap()
+    .all_visible()
     .unwrap();
     let seen = recorder.take();
     let missing: Vec<_> = made

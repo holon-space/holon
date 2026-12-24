@@ -107,10 +107,12 @@ async fn every_root_delivery_holds_the_doc_write_guard() -> Result<()> {
         .get_meta(node)?
         .insert(STABLE_ID, "peer-0")?;
     peer.commit();
-    global.apply_update_with_origin(
-        WriteOrigin::Probe("root_delivery_imported"),
-        &peer.export(loro::ExportMode::all_updates())?,
-    )?;
+    global
+        .apply_update_with_origin(
+            WriteOrigin::Probe("root_delivery_imported"),
+            &peer.export(loro::ExportMode::all_updates())?,
+        )?
+        .all_visible()?;
 
     // The editor's keystroke, which commits through the cell's own guard.
     let text = global.with_write(WriteOrigin::Probe("root_delivery_guarded"), |txn| {
