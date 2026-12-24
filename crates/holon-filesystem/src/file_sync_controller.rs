@@ -4292,7 +4292,11 @@ impl FileSyncController {
             self.forget_tried(&doc);
         }
         self.drive_writeback_net().await?;
-        if outcome.is_ok() {
+        // A refused text was read too.
+        if outcome
+            .as_ref()
+            .map_or_else(|e| e.is::<AdapterRefusal>(), |_| true)
+        {
             self.file_answers(path);
         }
         outcome
@@ -13451,9 +13455,22 @@ impl FileSyncController {
             if !seen.insert(sibling_canonical) {
                 continue;
             }
-            let content = read_disk_or_empty(&self.fs, &sibling).await?;
-            if !content.trim().is_empty() {
-                grounding.siblings.push((sibling, content));
+            let content = match read_disk_or_empty(&self.fs, &sibling).await {
+                Ok(content) => grounding_adapter
+                    .parse(&sibling, &content, &parent, &self.root_dir)
+                    .map(|_| content),
+                Err(e) => Err(e),
+            };
+            match content {
+                Ok(content) if content.trim().is_empty() => {}
+                Ok(content) => grounding.siblings.push((sibling, content)),
+                // It proves nothing about any block; this write goes on.
+                Err(e) => tracing::warn!(
+                    path = %path.display(),
+                    sibling = %sibling.display(),
+                    "[FileSyncController] the file that has the moved block gives no evidence \
+                     for this write: {e:#}"
+                ),
             }
         }
         Ok(grounding)
