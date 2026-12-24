@@ -803,7 +803,7 @@ fn register_subtree_share(injector: &Injector) {
     // Whole-store pairing. Shares the identity with the subtree shares above:
     // one endpoint per device, so a paired peer and a share peer are the same
     // QUIC identity to every acceptor roster.
-    // The re-import leg (D78.d) writes through the SHARED `BlockOrdering`: a
+    // The re-import leg writes through the SHARED `BlockOrdering`: a
     // second ordering built here would be a Loro-blind writer.
     injector.provide::<Arc<holon_loro::device_pairing_op::DevicePairing>>(Provider::root_async(
         |resolver| async move {
@@ -817,7 +817,7 @@ fn register_subtree_share(injector: &Injector) {
             // The third import seam's write-tier authority. The re-import
             // writes through `BlockOrdering`, bypassing the dispatcher's gate,
             // so it asks the same authority itself. Every container binds one,
-            // the explicit no-op included (SEC-bound.a).
+            // the explicit no-op included.
             let write_tier = holon_core::resolve_bound_async::<dyn holon_core::WriteTierAuthority>(
                 &resolver,
                 "[LoroModule] device-pairing write-tier gate",
