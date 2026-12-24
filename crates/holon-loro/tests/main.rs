@@ -24,6 +24,7 @@ mod stable_id_index_cost;
 mod stable_id_index_create_cost;
 mod stable_id_index_pbt;
 mod text_undo_contract;
+mod text_write_keeps_deletes_pbt;
 mod transient_text_merge_pbt;
 mod trim_keeps_history_peers_need_pbt;
 mod typed_entity_block_projection;
