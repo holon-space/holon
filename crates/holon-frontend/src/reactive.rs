@@ -2799,17 +2799,12 @@ impl ReactiveEngine {
             .signal_cloned()
             .to_stream();
         self.runtime_handle.spawn(async move {
-            let mut focused: Option<EntityUri> = None;
-            while let Some(next) = focus.next().await {
-                let left = std::mem::replace(&mut focused, next);
+            // The signal can skip a block that had the focus for a moment.
+            while let Some(focused) = focus.next().await {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
-                if let Some(left) = left.filter(|left| Some(left) != focused.as_ref()) {
-                    let sent = session.leave_block(&left);
-                    drop(session);
-                    tokio::spawn(sent);
-                }
+                tokio::spawn(session.leave_blocks(focused.as_ref()));
             }
         });
     }
