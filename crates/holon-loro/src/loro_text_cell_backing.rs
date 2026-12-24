@@ -10,7 +10,6 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use anyhow::anyhow;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -31,6 +30,7 @@ use loro::event::Diff;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::block_text_write::write_block_text;
 use crate::doc_lock::DocLock;
 use crate::doc_lock::mutate_guarded;
 use crate::write_origin::WriteOrigin;
@@ -220,8 +220,7 @@ impl CellBacking<String> for LoroTextCellBacking {
                 lock.write(&label, || {
                     doc.set_next_commit_origin(&WriteOrigin::UiValueSet.as_origin());
                     mutate_guarded(&doc, "a text cell value-set", || {
-                        text.update(&v, loro::UpdateOptions::default())
-                            .map_err(|e| anyhow!("LoroText::update failed: {e:?}"))
+                        write_block_text(&text, &v)
                     })?;
                     doc.commit();
                     Ok(())

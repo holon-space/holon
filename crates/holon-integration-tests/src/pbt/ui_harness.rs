@@ -67,8 +67,7 @@ pub fn set_memory_multiplier_if_unset(default: &str) {
 /// for global P2P uniqueness; this override is test-only. Loro breaks
 /// concurrent-op ties by (lamport, peer id), so a large random primary id
 /// can flip merge order relative to the shadow's primary=1 < peers=100+idx
-/// layout — see `crates/holon/examples/loro_text_update_vs_delete_insert.rs`
-/// for the worked-through repro.
+/// layout.
 ///
 /// Call before the PBT thread spawns; the env var is read by
 /// `LoroDocument::new` / `load_from_file` at primary doc creation

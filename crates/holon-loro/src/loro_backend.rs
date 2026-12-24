@@ -1097,8 +1097,7 @@ fn update_text_field(
 ) -> anyhow::Result<()> {
     let text = crate::mergeable_child::ensure_text(meta, key)?;
     crate::doc_lock::mutate_guarded(doc, "a block text-field write", || {
-        text.update(new_text, Default::default())
-            .map_err(|e| anyhow::anyhow!("LoroText update failed: {:?}", e))
+        crate::block_text_write::write_block_text(&text, new_text)
     })
 }
 

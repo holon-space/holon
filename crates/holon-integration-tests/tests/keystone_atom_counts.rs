@@ -21,6 +21,7 @@ use holon_integration_tests::pbt::composed::wide_e2e::WideE2E;
 use holon_integration_tests::pbt::composed::wide_e2e::WideE2EMachine;
 use holon_integration_tests::pbt::known_reds::KnownReds;
 use holon_integration_tests::pbt::transitions::E2ETransition;
+use holon_loro::block_text_write::write_block_text;
 use holon_loro::multi_peer::lamport_height;
 use holon_loro_testing::atom_counts;
 use loro::LoroDoc;
@@ -237,10 +238,8 @@ fn loro_op_shape_atom_counts() {
         atoms(&doc, || text.insert(0, "abc").expect("insert"))
     );
     println!(
-        "| text.update(\"abd\") — 1-char diff | {} |",
-        atoms(&doc, || text
-            .update("abd", Default::default())
-            .expect("update"))
+        "| write_block_text(\"abd\") — one word written new | {} |",
+        atoms(&doc, || write_block_text(&text, "abd").expect("write"))
     );
     println!(
         "| meta.insert(\"content_type\", …) — one map set | {} |",

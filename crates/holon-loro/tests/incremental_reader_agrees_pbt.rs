@@ -20,6 +20,7 @@ use holon_loro::PendingChange;
 use holon_loro::SnapshotBlock;
 use holon_loro::TREE_NAME;
 use holon_loro::WriteOrigin;
+use holon_loro::block_text_write::write_block_text;
 use holon_loro::build_tid_index;
 use holon_loro::extract_pending_changes;
 use holon_loro::incremental_block_changes;
@@ -510,7 +511,7 @@ impl Case {
                         else {
                             panic!("{node:?} has no text container");
                         };
-                        Ok(old.update(&text, Default::default())?)
+                        write_block_text(&old, &text)
                     });
                 }
                 on
