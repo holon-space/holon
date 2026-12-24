@@ -700,3 +700,87 @@ fn other_containers_go_on_while_one_waits() {
         );
     });
 }
+
+/// One author's envelopes in the order of their arrival, and one more, before
+/// the envelope at `at`, that claims `claimed` edits of the same author on
+/// history nobody has.
+#[derive(Clone, Debug)]
+struct Claimed {
+    order: Vec<usize>,
+    at: usize,
+    claimed: usize,
+}
+
+fn envelopes_and_a_false_claim() -> impl Strategy<Value = Claimed> {
+    (2usize..6).prop_flat_map(|count| {
+        (
+            Just((0..count).collect::<Vec<_>>()).prop_shuffle(),
+            0..count,
+            1..=count,
+        )
+            .prop_map(|(order, at, claimed)| Claimed { order, at, claimed })
+    })
+}
+
+/// Differential: the container shows what a plain Loro doc shows that imports
+/// the same envelopes in the same order.
+#[test]
+fn a_false_claim_hides_no_edit_that_loro_shows() {
+    let runtime = runtime();
+    let span = |from: usize, to: usize| {
+        loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(1, from as i32, to as i32)])
+    };
+    let write = |doc: &LoroDoc, count: usize| {
+        for n in 0..count {
+            doc.get_map(EDITS).insert(&key((0, n)), 1).unwrap();
+            doc.commit();
+        }
+    };
+    TestRunner::new(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&envelopes_and_a_false_claim(), |case| {
+        runtime.block_on(async {
+            let author = LoroDoc::new();
+            author.set_peer_id(1).unwrap();
+            write(&author, case.order.len());
+            let unknown = LoroDoc::new();
+            unknown.set_peer_id(99).unwrap();
+            unknown.get_map("other").insert("x", 1).unwrap();
+            unknown.commit();
+            let liar = LoroDoc::new();
+            liar.set_peer_id(1).unwrap();
+            liar.import(&unknown.export(loro::ExportMode::all_updates()).unwrap())
+                .unwrap();
+            write(&liar, case.claimed);
+
+            let mut payloads: Vec<Vec<u8>> = case
+                .order
+                .iter()
+                .map(|n| author.export(span(*n, n + 1)).unwrap())
+                .collect();
+            payloads.insert(case.at, liar.export(span(0, case.claimed)).unwrap());
+
+            let plain = LoroDoc::new();
+            let mut receiver = Receiver::open().await;
+            for payload in payloads {
+                plain.import(&payload).unwrap();
+                receiver.arrive(ROOT_CONTAINER_ID, 0, payload).await;
+                receiver.pull().await;
+            }
+            for n in 0..case.order.len() {
+                let edit = key((0, n));
+                prop_assert_eq!(
+                    receiver.sees(&edit),
+                    plain.get_map(EDITS).get(&edit).is_some(),
+                    "edit {}: the container (left) against Loro alone (right)",
+                    n
+                );
+            }
+            Ok(())
+        })
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}

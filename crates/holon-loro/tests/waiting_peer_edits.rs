@@ -557,3 +557,91 @@ fn a_round_that_leaves_edits_waiting_is_not_synced() {
     println!("{counts:?}");
     assert!(counts.iter().all(|(_, n)| *n > 0), "vacuous: {counts:?}");
 }
+
+/// Rounds of a peer that first leaves edits waiting, then claims all of its
+/// edits while it sends none.
+fn claims_without_edits() -> impl Strategy<Value = Vec<Round>> {
+    (any::<bool>(), any::<bool>(), 1..PEER_EDITS).prop_map(|(first, second, from)| {
+        let round = |peer_dials, sent| Round {
+            peer_dials,
+            sent,
+            end: End::Clean,
+        };
+        vec![
+            round(first, from..PEER_EDITS),
+            round(second, PEER_EDITS..PEER_EDITS),
+        ]
+    })
+}
+
+#[test]
+#[serial]
+fn a_round_without_edits_does_not_record_a_version_whose_edits_wait() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let witness = Witness::default();
+    TestRunner::new(ProptestConfig {
+        cases: 8,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&claims_without_edits(), |case| {
+        runtime.block_on(check(&case, &witness))
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Per round, which of two peers brings its waiting edit again.
+fn rounds_of_two_peers() -> impl Strategy<Value = Vec<usize>> {
+    prop::collection::vec(0usize..2, 1..9)
+}
+
+#[test]
+fn two_peers_whose_edits_wait_raise_no_notice_in_each_round() {
+    let update = |peer: u64| {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(peer).unwrap();
+        doc.get_map(EDITS).insert("first", 1).unwrap();
+        doc.commit();
+        let first = doc.oplog_vv();
+        doc.get_map(EDITS).insert("second", 1).unwrap();
+        doc.commit();
+        doc.export(loro::ExportMode::updates(&first)).unwrap()
+    };
+    let updates = [update(11), update(12)];
+    TestRunner::new(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&rounds_of_two_peers(), |rounds| {
+        let bus = Arc::new(ConditionBus::new());
+        let mut changes = bus.subscribe().changes;
+        let doc = LoroDocument::new("page".into()).unwrap();
+        doc.tell_waiting_edits(&bus, "page").unwrap();
+        for peer in &rounds {
+            let _ = doc
+                .with_write(WriteOrigin::SyncImport, |txn| {
+                    txn.import_from(&format!("peer {peer}"), &updates[*peer])
+                })
+                .unwrap();
+        }
+        let mut raises = 0;
+        while let Ok(change) = changes.try_recv() {
+            raises += usize::from(matches!(change, ConditionChange::Raised(_)));
+        }
+        let peers = rounds.iter().collect::<BTreeSet<_>>().len();
+        prop_assert!(
+            raises <= peers,
+            "{} peers wait, {} notices in rounds {:?}",
+            peers,
+            raises,
+            rounds
+        );
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}

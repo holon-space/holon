@@ -303,3 +303,62 @@ mod loro_facts {
         }
     }
 }
+
+#[cfg(test)]
+mod account_size {
+    use loro::ExportMode;
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+
+    /// The second edit of `peer`, `bytes` large, without the first.
+    fn waiting_update(peer: u64, bytes: usize) -> Vec<u8> {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(peer).unwrap();
+        doc.get_map("m").insert("first", 1).unwrap();
+        doc.commit();
+        let first = doc.oplog_vv();
+        let noise: Vec<u8> = (0..bytes).map(|_| rand::random()).collect();
+        doc.get_map("m").insert("second", noise).unwrap();
+        doc.commit();
+        doc.export(ExportMode::updates(&first)).unwrap()
+    }
+
+    /// How many updates of other peers arrive after the limit is reached.
+    fn updates_over_the_limit() -> impl Strategy<Value = u64> {
+        100u64..400
+    }
+
+    #[test]
+    fn updates_over_the_limit_do_not_grow_the_account() {
+        let fill = waiting_update(1, MAX_WAITING_BYTES - 1024);
+        TestRunner::new(ProptestConfig {
+            cases: 4,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })
+        .run(&updates_over_the_limit(), |more| {
+            let doc = Arc::new(LoroDoc::new());
+            let _lock = doc_lock::DocLock::for_doc(&doc);
+            let _ = import(&doc, "test", &fill).unwrap();
+            for peer in 0..more {
+                let _ = import(&doc, "test", &waiting_update(peer + 2, 1)).unwrap();
+            }
+            let slot = doc_lock::waiting_edits_of(&doc);
+            let waiting = slot.lock();
+            let not_kept = waiting.parts.iter().filter(|p| p.kept.is_none()).count();
+            let held = not_kept * std::mem::size_of::<Part>();
+            prop_assert!(
+                waiting.kept_bytes() + held <= MAX_WAITING_BYTES,
+                "{} updates: {} bytes counted, {} parts over the limit hold {} bytes more",
+                more,
+                waiting.kept_bytes(),
+                not_kept,
+                held
+            );
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
