@@ -25,13 +25,6 @@ use tracing::Instrument;
 const SPINNING_WRITE: &str = "UPDATE block SET parent_id = 'b' WHERE id = 'a' AND \
      (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c) > 0";
 
-fn slow_count_sql(n: u64) -> String {
-    format!(
-        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {n}) \
-         SELECT count(*) AS n FROM c"
-    )
-}
-
 fn runtime() -> ManuallyDrop<tokio::runtime::Runtime> {
     ManuallyDrop::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -112,57 +105,22 @@ fn wait_for_clear(bus: &ConditionBus, within: Duration) {
     }
 }
 
-fn run_slow_query(rt: &tokio::runtime::Runtime, handle: &DbHandle, rows: u64) -> Duration {
-    rt.block_on(async {
-        let t0 = Instant::now();
-        handle
-            .query(&slow_count_sql(rows), Default::default())
-            .await
-            .expect("slow count query");
-        t0.elapsed()
+/// Runs one healthy command that ends when `until` returns: the actor calls it
+/// in the middle of the command.
+async fn run_until(handle: &DbHandle, until: impl FnOnce() + Send + 'static) {
+    handle
+        .listen_from_snapshot("SELECT 1 AS n", |_| {}, move |_| until())
+        .await
+        .expect("the slow command");
+}
+
+/// Runs a healthy command that is still busy when the watchdog reports it.
+async fn run_past_the_bound(handle: &DbHandle, bus: &Arc<ConditionBus>) {
+    let bus = bus.clone();
+    run_until(handle, move || {
+        wait_for_stuck(&bus, Duration::from_secs(60));
     })
-}
-
-/// A slow query on this machine and build. Each test's margin over it absorbs
-/// load that changes between the calibration and the test.
-struct Calibration {
-    rows: u64,
-    fastest: Duration,
-    slowest: Duration,
-}
-
-/// The rows whose query runs for at least 200 ms in each of three runs.
-fn calibrate_slow_query() -> Calibration {
-    const SLOW: Duration = Duration::from_millis(200);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("calibration runtime");
-    let (_backend, handle) = rt
-        .block_on(TursoBackend::new_in_memory())
-        .expect("in-memory db");
-    let mut rows = 10_000;
-    loop {
-        let first = run_slow_query(&rt, &handle, rows);
-        if first >= SLOW {
-            let runs = [
-                first,
-                run_slow_query(&rt, &handle, rows),
-                run_slow_query(&rt, &handle, rows),
-            ];
-            let fastest = *runs.iter().min().expect("three runs");
-            if fastest >= SLOW {
-                eprintln!("calibration: {rows} rows ran for {runs:?}");
-                return Calibration {
-                    rows,
-                    fastest,
-                    slowest: *runs.iter().max().expect("three runs"),
-                };
-            }
-        }
-        rows *= 2;
-    }
+    .await;
 }
 
 /// The `DatabaseStuck` changes so far, a repeated raise once.
@@ -235,20 +193,17 @@ fn a_spinning_commit_is_disclosed_with_its_command_kind_and_redacted_sql() {
 
 #[test]
 fn a_slow_healthy_command_past_the_bound_is_disclosed_then_cleared() {
-    let slow = calibrate_slow_query();
-    let bound = slow.fastest / 4;
     let rt = runtime();
     let bus = Arc::new(ConditionBus::new());
-    let handle = open(&rt, &bus, bound);
+    let handle = open(&rt, &bus, Duration::from_millis(100));
     let mut changes = bus.subscribe().changes;
 
-    let took = run_slow_query(&rt, &handle, slow.rows * 4);
+    rt.block_on(run_past_the_bound(&handle, &bus));
     wait_for_clear(&bus, CLEAR_WITHIN);
 
     assert_eq!(
         stuck_changes(&mut changes),
-        ["raised Query", "cleared"],
-        "a query that ran {took:?} against a bound of {bound:?}"
+        ["raised ListenFromSnapshot", "cleared"]
     );
     ManuallyDrop::into_inner(rt).shutdown_background();
 }
@@ -279,19 +234,13 @@ fn the_stuck_report_is_logged_in_the_span_of_the_code_that_sent_the_command() {
             .with_writer(move || writer.clone())
             .with_ansi(false),
     );
-    let slow = calibrate_slow_query();
     let rt = runtime();
     let bus = Arc::new(ConditionBus::new());
-    let handle = open(&rt, &bus, slow.fastest / 4);
+    let handle = open(&rt, &bus, Duration::from_millis(100));
 
     rt.block_on(
-        async move {
-            handle
-                .query(&slow_count_sql(slow.rows * 4), Default::default())
-                .await
-                .expect("slow count query");
-        }
-        .instrument(tracing::info_span!("sender_of_the_slow_query")),
+        run_past_the_bound(&handle, &bus)
+            .instrument(tracing::info_span!("sender_of_the_slow_command")),
     );
     wait_for_clear(&bus, CLEAR_WITHIN);
 
@@ -301,7 +250,7 @@ fn the_stuck_report_is_logged_in_the_span_of_the_code_that_sent_the_command() {
         .find(|l| {
             l.contains("ERROR")
                 && l.contains("SQL actor stuck")
-                && l.contains("sender_of_the_slow_query")
+                && l.contains("sender_of_the_slow_command")
         })
         .unwrap_or_else(|| {
             panic!(
@@ -314,22 +263,19 @@ fn the_stuck_report_is_logged_in_the_span_of_the_code_that_sent_the_command() {
 
 #[test]
 fn a_slow_healthy_command_under_the_bound_is_not_disclosed() {
-    let slow = calibrate_slow_query();
-    // At least 1.6 s, longer than the watchdog's longest check interval (1 s).
-    let rows = slow.rows * 8;
-    // Eight busy threads per core, from the end of the calibration on, slow
-    // the query about 23x.
-    let bound = slow.slowest * 8 * 64;
     let rt = runtime();
     let bus = Arc::new(ConditionBus::new());
-    let handle = open(&rt, &bus, bound);
+    let handle = open(&rt, &bus, Duration::from_secs(120));
     let mut changes = bus.subscribe().changes;
 
-    let took = run_slow_query(&rt, &handle, rows);
+    // Longer than the watchdog's longest check interval (1 s).
+    rt.block_on(run_until(&handle, || {
+        std::thread::sleep(Duration::from_millis(1600))
+    }));
 
     assert!(
         changes.try_recv().is_err(),
-        "a query that ran {took:?} against a bound of {bound:?} raised a condition: {:?}",
+        "a command that ran 1.6 s against a bound of 120 s raised a condition: {:?}",
         bus.current()
     );
     ManuallyDrop::into_inner(rt).shutdown_background();
