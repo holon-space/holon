@@ -476,6 +476,8 @@ impl ShareUiState {
                     self.push_surfaceless_toast("banner", event, profile, condition, detail);
                 }
             }
+            // The block's own row draws it.
+            ConditionPlacement::Row => {}
             ConditionPlacement::Toast | ConditionPlacement::Section(_) => {
                 self.push_condition_toast(event, profile, condition, detail);
             }

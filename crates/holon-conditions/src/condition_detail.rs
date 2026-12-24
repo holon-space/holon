@@ -758,6 +758,20 @@ impl ConditionKind {
                  until the next computation succeeds."
             )),
 
+            Self::RequiredTargetMissing { targets } => ConditionDetail::prose(format!(
+                "{subject} requires {}, which does not exist. Make it, or change the requirement.",
+                targets.join(", ")
+            )),
+            Self::RequiredTargetWithoutState { targets } => ConditionDetail::prose(format!(
+                "{subject} requires {}, which has no task state, so nobody can do it. Give it a \
+                 task state, or change the requirement.",
+                targets.join(", ")
+            )),
+            Self::RequirementCircle { members } => ConditionDetail::prose(format!(
+                "These tasks wait for each other, so none of them can start: {}. Take one of the \
+                 requirements out.",
+                members.join(", ")
+            )),
             Self::BlockFieldUnreadable {
                 block_id,
                 field,
