@@ -99,6 +99,9 @@ enum Step {
     /// The user copies a line from the file `Other` into the file of the page,
     /// in this form of [`COPIES`], and then cuts it from `Other`.
     TakeLine(usize, usize),
+    /// Holon writes a page whose file the user has just saved, and the user
+    /// deletes a line of the page in Holon before that write is done.
+    DeleteDuringWrite(usize, Told),
     /// Holon makes a page whose name is the one of the file `Other`.
     TakeName,
     /// The user saves the text of the line `of`, which has no file of its own,
@@ -124,6 +127,19 @@ const COPIES: [&str; 6] = [
     "\n\n* a line\nDRAWER",
     "* other words  \nDRAWER",
 ];
+
+/// When the write-back hears of a line that is gone from Holon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Told {
+    /// Before it writes the page.
+    First,
+    /// Right after the write that found the line gone.
+    Next,
+    /// After a poll and a pass over all files.
+    Late,
+}
+
+const TOLD: [Told; 3] = [Told::First, Told::Next, Told::Late];
 
 /// What fails for a file.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,6 +186,8 @@ pub(crate) struct CountedReads {
     before: AtomicUsize,
     starts: AtomicUsize,
     fails: Mutex<HashMap<PathBuf, Answer>>,
+    /// Runs before each read of a file.
+    at_read: Mutex<Option<Box<dyn Fn(&Path) + Send>>>,
 }
 
 impl CountedReads {
@@ -190,6 +208,9 @@ impl CountedReads {
         let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
         let read = read - self.before.load(Ordering::SeqCst);
         assert!(read <= MOST_READS, "the sync stands still: {read} reads");
+        if let Some(run) = &*self.at_read.lock().unwrap() {
+            run(path);
+        }
         self.answer(path, Answer::NoRead)
     }
 
@@ -299,6 +320,7 @@ impl Step {
             | Step::SaveUnderNewName(p, ..)
             | Step::SaveUnanswered(p, ..)
             | Step::SavedWhileClosed(p, ..)
+            | Step::DeleteDuringWrite(p, _)
             | Step::TakeLine(p, _) => p == page,
             Step::SaveOther { into, .. } => into == page,
             Step::SwapTexts => true,
@@ -854,6 +876,101 @@ impl Page {
         );
     }
 
+    /// The write that finds the line gone does not take it out of the file,
+    /// because nobody has told that the user deleted it. The file gets the text
+    /// that Holon has when the deletion is told.
+    async fn delete_during_write(
+        &mut self,
+        v: &mut Vault,
+        fs: &CountedReads,
+        n: usize,
+        told: Told,
+    ) {
+        let [gone, added] =
+            ["g", "a"].map(|kind| EntityUri::block(&format!("20261225T13{n:04}{kind}")));
+        let with_line = |words: &str| {
+            let own = self.on_disk.replace(&self.words, words);
+            let id = gone.id();
+            format!("{own}* to delete\n:PROPERTIES:\n:ID: {id}\n:END:\n")
+        };
+        std::fs::write(&self.path, with_line(&self.words)).unwrap();
+        assert!(read(v, &self.path).await, "the line is refused");
+        v.controller
+            .seed_holder_from_authority(&self.id)
+            .await
+            .unwrap();
+
+        let saved = format!("saved beside {n}");
+        std::fs::write(&self.path, with_line(&saved)).unwrap();
+        let removed = BlockDelta::Remove(gone.clone());
+        if told == Told::First {
+            v.forget(&gone);
+            v.controller
+                .on_block_changed(&self.id, &removed)
+                .await
+                .unwrap();
+        } else {
+            let (path, child, saved) = (self.path.clone(), self.child(), saved.clone());
+            let (store, children) = (v.store.clone(), v.children.clone());
+            let page = self.id.clone();
+            *fs.at_read.lock().unwrap() = Some(Box::new(move |read| {
+                let mut store = store.lock().unwrap();
+                if read == path && store[&child].content == saved {
+                    store.remove(&gone);
+                    let mut children = children.lock().unwrap();
+                    children.get_mut(&page).unwrap().retain(|c| *c != gone);
+                }
+            }));
+        }
+        let line = Block::new_text(added.clone(), self.id.clone(), format!("added {n}"));
+        v.put(line.clone());
+        let line = BlockDelta::Upsert {
+            block: line,
+            prev: Some(self.child()),
+        };
+        let written = v.controller.on_block_changed(&self.id, &line).await;
+        *fs.at_read.lock().unwrap() = None;
+        if told == Told::Late {
+            poll(v).await;
+            v.controller
+                .re_render_all_tracked(&HashSet::new())
+                .await
+                .unwrap();
+        }
+        if told != Told::First {
+            reads_nothing_again(v, fs).await;
+        }
+        let child = v.store.lock().unwrap()[&self.child()].clone();
+        assert_eq!(child.content, saved, "the save is not read in");
+        let ingested = BlockDelta::Upsert {
+            block: child,
+            prev: None,
+        };
+        for delta in [Some(ingested), (told != Told::First).then_some(removed)] {
+            let Some(delta) = delta else { continue };
+            v.controller
+                .on_block_changed(&self.id, &delta)
+                .await
+                .unwrap();
+        }
+        let own = self.on_disk.replace(&self.words, &saved);
+        self.on_disk = std::fs::read_to_string(&self.path).unwrap();
+        let id = added.id();
+        assert_eq!(
+            self.on_disk,
+            format!("{own}* added {n}\n:PROPERTIES:\n:ID: {id}\n:END:\n"),
+            "the file has not the text that Holon has"
+        );
+        assert_eq!(
+            written.is_err(),
+            told != Told::First,
+            "the write that found the line gone: {written:?}"
+        );
+        self.words = saved;
+        self.base = self.words.clone();
+        self.taken_in = self.fs.starts();
+    }
+
     async fn make_line(&mut self, v: &mut Vault) {
         let notes = EntityUri::block(DOC_ID);
         self.undo = v.docs.by_id.lock().unwrap()[&self.id].clone();
@@ -1393,6 +1510,11 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 Step::TakeLine(p, _)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
                 Step::TakeLine(p, form) => pages[p].take_line(&mut v, n, COPIES[form]).await,
+                Step::DeleteDuringWrite(p, _)
+                    if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
+                Step::DeleteDuringWrite(p, told) => {
+                    pages[p].delete_during_write(&mut v, &fs, n, told).await
+                }
                 Step::TakeName if name_taken => {}
                 Step::TakeName => {
                     take_name(&mut v).await;
@@ -1461,6 +1583,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => fails.clone().prop_map(Step::NewFiles),
         1 => fails.prop_map(Step::NewPages),
         2 => (0..PAGES, 0..COPIES.len()).prop_map(|(p, form)| Step::TakeLine(p, form)),
+        2 => (0..PAGES, prop::sample::select(&TOLD[..]))
+            .prop_map(|(p, told)| Step::DeleteDuringWrite(p, told)),
         1 => Just(Step::TakeName),
         1 => Just(Step::Poll),
         1 => Just(Step::Restart),
@@ -1808,6 +1932,26 @@ fn a_page_that_takes_a_line_of_another_page_is_not_set_aside() {
     for form in 0..COPIES.len() {
         check(&[Step::TakeLine(0, form)]);
     }
+}
+
+fn a_line_goes_during_a_write(told: Told) {
+    let step = Step::DeleteDuringWrite(0, told);
+    check(&[step, Step::Restart, step]);
+}
+
+#[test]
+fn a_write_after_a_told_deletion_is_made() {
+    a_line_goes_during_a_write(Told::First);
+}
+
+#[test]
+fn a_refused_write_is_made_when_the_deletion_is_told() {
+    a_line_goes_during_a_write(Told::Next);
+}
+
+#[test]
+fn a_refused_write_is_made_when_the_deletion_is_told_after_a_pass_over_all_files() {
+    a_line_goes_during_a_write(Told::Late);
 }
 
 #[test]
