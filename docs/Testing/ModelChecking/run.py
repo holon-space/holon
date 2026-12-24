@@ -616,6 +616,13 @@ KEYSTROKE = {
     "Keystroke_queue_join": keystroke_rows({"NoLostKeystroke": JOIN_AHEAD}) | OP_LANDS,
     "Keystroke_queue_opstarves": {"StructuralOpLands": ("PROPERTY", True,
                                                         "teeth: text typed later passes an op that waits for its block")},
+    "Keystroke_queue_refuse": {
+        "NoSilentLoss": ("PROPERTY", False, "property"), "NoClobber": ("PROPERTY", False, "property"),
+        "MonotoneViews": ("PROPERTY", False, "property"), **OP_LANDS,
+        "NothingHeld": ("INVARIANT", True, "witness of NoSilentLoss")},
+    "Keystroke_queue_refusedrops": {"NoSilentLoss": ("PROPERTY", True, "teeth: a refused text is dropped")},
+    "Keystroke_queue_leavekeeps": {"NoSilentLoss": ("PROPERTY", True, "teeth: a leave does not send the kept text")},
+    "Keystroke_queue_losssilent": {"NoSilentLoss": ("PROPERTY", True, "teeth: no notice names a text that is given up")},
     "Keystroke_queue_delta": keystroke_rows(witnesses=[("NoWriteOvertakesAWaitingKey", "ExternalWriteKept")]),
     "Keystroke_queue_quiet": keystroke_rows({"ExternalWriteKept": WAITING_KEY, "NoClobber": WAITING_KEY,
                                              "MonotoneViews": WAITING_KEY}),
@@ -624,7 +631,7 @@ KEYSTROKE = {
 # liveness property -> its witness, an invariant that every config where the
 # property's subject occurs violates.
 LIVENESS_WITNESS = {"NoLostKeystroke": "NotTypedAndStopped", "ExternalWriteKept": "ExternalNeverAdopted",
-                    "StructuralOpLands": "NoOpWaits"}
+                    "StructuralOpLands": "NoOpWaits", "NoSilentLoss": "NothingTold"}
 
 
 def with_witnesses(spec, rows):
