@@ -120,9 +120,11 @@ def body(recipe, step):
     return function.group(1) if function else command
 
 
-def green_line(script):
-    """What the stub of `script` prints last: the green line of the step that runs it."""
-    lines = [GREEN[step] for recipe, steps in STEPS.items() for step in steps if re.search(rf"{re.escape(script)}(?![\w-])", body(recipe, step))]
+def green_line(script, self_check=False):
+    """What the stub of `script` prints last, with or without `--self-check`: the green line of the step that runs it so."""
+    call = re.compile(rf"{re.escape(script)}(?![\w-])(?P<own> --self-check)?")
+    lines = [GREEN[step] for recipe, steps in STEPS.items() for step in steps
+             if (m := call.search(body(recipe, step))) and bool(m["own"]) == self_check]
     return lines[0] if lines else ""
 
 
@@ -273,7 +275,7 @@ def cli(check, paths):
 
 
 STUB_BODY = {
-    ".py": "#!/usr/bin/env python3\nimport json, os, sys\nstart = ' '.join([{rel!r}, *sys.argv[1:]])\nopen(os.environ['RAN'], 'a').write(start + '\\n')\nprint({last!r})\n"
+    ".py": "#!/usr/bin/env python3\nimport json, os, sys\nstart = ' '.join([{rel!r}, *sys.argv[1:]])\nopen(os.environ['RAN'], 'a').write(start + '\\n')\nprint({own!r} if sys.argv[1:] == ['--self-check'] else {last!r})\n"
            "sys.exit(json.loads(os.environ['RED']).get(start, 0))\n",
     ".sh": "#!/bin/sh\nstart=\"{rel}${{*:+ $*}}\"\necho \"$start\" >>\"$RAN\"\necho {quoted}\ncase $RED in *'\"'\"$start\"'\": '*) exit 3 ;; esac\n",
 }
@@ -300,7 +302,7 @@ class ScratchRepo:
         for path in scripts:
             rel = path.relative_to(REPO).as_posix()
             text = path.read_text() if rel in LIVE_SCRIPTS else STUB_BODY[path.suffix].format(
-                rel=rel, last=green_line(rel), quoted=shlex.quote(green_line(rel)))
+                rel=rel, last=green_line(rel), own=green_line(rel, True), quoted=shlex.quote(green_line(rel)))
             self.write(rel, text, 0o755)
         for rel in DATA_FILES:
             self.write(rel, f"{rel}\n" * 8)

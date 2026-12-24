@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by a justfile recipe with a shebang. The recipe names its checks with `check`, then ends with `run_checks`:
 #   skip="<names>"     optional; a check of these names prints its skip line of scripts/lane-check-map.py instead
 #   row <names>        these checks never run at the same time; the other checks still run beside them

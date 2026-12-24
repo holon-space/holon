@@ -7,7 +7,7 @@ Generator: every test-running nextest call site of the justfile (a recipe) and o
 Property: each site is reached from a gate-integrate.sh step through `just <recipe>` and `scripts/<file>` references.
 A site also counts as checked when a reached step runs scripts/check-nextest-no-tests.py and its `--list` names it.
 Reach follows code only (comments and docstrings dropped). The source check counts as run only when a reached recipe
-under `set -euo pipefail` runs it as a command whose failure is not caught (`|| ...`, `if`, `!`), not when a text
+under `set -euo pipefail` runs it as a command or a `check` whose failure is not caught (`|| ...`, `if`, `!`), not when a text
 names it.
 """
 import ast
@@ -90,8 +90,10 @@ def runs_source_check(name, text):
     if not any(words == ["set", "-euo", "pipefail"] for _, words, _ in statements):
         return False
     for before, words, after in statements:
-        argv = words[1:] if words[0] in ("python3", "/usr/bin/python3") else words
-        if argv[0] in ("./" + SOURCE_CHECK[1], SOURCE_CHECK[1]) and "--list" not in argv \
+        # `check <kind> <name> <log> <last line> <command>` of scripts/side-by-side.sh: a red command fails the recipe.
+        argv = words[5:] if words[0] == "check" else words
+        argv = argv[1:] if argv[:1] in (["python3"], ["/usr/bin/python3"]) else argv
+        if argv and argv[0] in ("./" + SOURCE_CHECK[1], SOURCE_CHECK[1]) and "--list" not in argv \
                 and "||" not in before + after and after.strip("\n") != "&":
             return True
     return False

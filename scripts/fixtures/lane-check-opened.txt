@@ -1,5 +1,5 @@
 # The files of the repository that a run of each step opened: <step><tab><path>; a path that ends in `/` stands for every
-# file below it. Recorded on Linux, in a clean copy of the tree, one run of each step's command:
+# file below it. The steps down to the next note: recorded on Linux, in a clean copy of the tree, one run of each step's command:
 #   strace -f -y -e trace=%file -o trace.txt bash -c '<command of the step in the justfile>'
 # Left out: what jj itself reads for its snapshot, and paths that were only asked for (stat, a directory listing).
 # strace sees nothing that only macOS opens.
@@ -252,3 +252,5 @@ target-gc	scripts/compile-shape-baseline.txt
 target-gc	scripts/count-hash-folders.py
 target-gc	scripts/target-gc.py
 target-gc	scripts/test-target-gc.py
+known-reds-gating-seed	scripts/known-reds-property-checks.py
+known-reds-gating-seed	scripts/test-known-reds-property-checks.py
