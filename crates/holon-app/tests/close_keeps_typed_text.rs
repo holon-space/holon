@@ -1,0 +1,481 @@
+//! Text that a person typed is in the store after the quit, or in a file
+//! beside the database.
+//!
+//! @pbt covers close-keeps-typed-text — for each answer of the store to typed
+//! text (accepts, refuses, answers late, never answers), over two sessions on
+//! one directory: no letter is lost, the quit ends in time, and a file that
+//! cannot be written is an error with the text in it
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use fluxdi::Provider;
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use holon_api::BEFORE_TEXT_PARAM;
+use holon_api::EntityName;
+use holon_api::OpOrigin;
+use holon_api::OpOutcome;
+use holon_api::OperationDescriptor;
+use holon_api::OperationEngine;
+use holon_api::SourceKeystroke;
+use holon_api::StorageEntity;
+use holon_api::UndoOutcome;
+use holon_api::Value;
+use holon_api::admission::OpRequest;
+use holon_api::admission::Ticket;
+use holon_core::storage::BlockQuerySource;
+use holon_core::storage::BlockSnapshot;
+use holon_core::storage::FocusRoot;
+use holon_frontend::FrontendSession;
+use holon_frontend::config::HolonConfig;
+use holon_frontend::config::SessionConfig;
+use holon_frontend::config::VaultConfig;
+use holon_frontend::typed_writes::UnsavedText;
+use proptest::prelude::*;
+use proptest::test_runner::Config;
+use proptest::test_runner::TestRunner;
+
+const UNSAVED_FILE: &str = "holon.unsaved-text.jsonl";
+/// The person feels the quit; the store of this test has nothing to save.
+const QUIT_WITHIN: Duration = Duration::from_secs(6);
+const BLOCKS: [&str; 2] = ["block:a", "block:b"];
+
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    Accept { after_ms: u64 },
+    Refuse { after_ms: u64 },
+    Never,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Key {
+    block: usize,
+    then_wait_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Session {
+    keys: Vec<Key>,
+    /// One for each write, then `rest` for all others.
+    answers: Vec<Answer>,
+    rest: Answer,
+    /// The place of the file is taken, so it cannot be written.
+    file_blocked: bool,
+}
+
+fn session() -> impl Strategy<Value = Session> {
+    let answer = || {
+        prop_oneof![
+            4 => (0..9_000u64).prop_map(|after_ms| Answer::Accept { after_ms }),
+            3 => (0..3_000u64).prop_map(|after_ms| Answer::Refuse { after_ms }),
+            1 => Just(Answer::Never),
+        ]
+    };
+    let key =
+        (0..BLOCKS.len(), prop_oneof![Just(0), 0..2_000u64]).prop_map(|(block, then_wait_ms)| {
+            Key {
+                block,
+                then_wait_ms,
+            }
+        });
+    (
+        prop::collection::vec(key, 0..8),
+        prop::collection::vec(answer(), 0..6),
+        answer(),
+        prop::bool::weighted(0.2),
+    )
+        .prop_map(|(keys, answers, rest, file_blocked)| Session {
+            keys,
+            answers,
+            rest,
+            file_blocked,
+        })
+}
+
+fn fixed_sessions() -> Vec<[Session; 2]> {
+    let of = |answers: &[Answer], rest, file_blocked| Session {
+        keys: vec![
+            Key {
+                block: 0,
+                then_wait_ms: 100,
+            },
+            Key {
+                block: 1,
+                then_wait_ms: 0,
+            },
+            Key {
+                block: 0,
+                then_wait_ms: 0,
+            },
+        ],
+        answers: answers.to_vec(),
+        rest,
+        file_blocked,
+    };
+    let now = Answer::Accept { after_ms: 0 };
+    let on_the_way = Answer::Accept { after_ms: 1_000 };
+    let late = Answer::Accept { after_ms: 20_000 };
+    let refuse = Answer::Refuse { after_ms: 10 };
+    vec![
+        [of(&[], now, false), of(&[], on_the_way, false)],
+        [of(&[], refuse, false), of(&[], refuse, false)],
+        [of(&[], Answer::Never, false), of(&[], refuse, false)],
+        [of(&[], late, false), of(&[], now, false)],
+        [of(&[refuse, refuse], now, false), of(&[], now, false)],
+        [of(&[], refuse, true), of(&[], Answer::Never, true)],
+        [of(&[], refuse, false), of(&[], refuse, true)],
+    ]
+}
+
+/// Answers typed text as the script says.
+struct Store {
+    stored: Arc<Mutex<BTreeMap<String, String>>>,
+    answers: Mutex<VecDeque<Answer>>,
+    rest: Answer,
+}
+
+#[async_trait::async_trait]
+impl OperationEngine for Store {
+    fn execute_operation(
+        &self,
+        _entity_name: &EntityName,
+        op_name: &str,
+        params: StorageEntity,
+        _origin: OpOrigin,
+    ) -> BoxFuture<'static, anyhow::Result<OpOutcome>> {
+        assert_eq!(op_name, "set_field");
+        let text = |key: &str| {
+            params
+                .get(key)
+                .and_then(|v| v.as_string())
+                .expect("a typed write has its texts")
+                .to_string()
+        };
+        let (block, before, value) = (text("id"), text(BEFORE_TEXT_PARAM), text("value"));
+        let stored = Arc::clone(&self.stored);
+        let answer = self
+            .answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(self.rest);
+        async move {
+            match answer {
+                Answer::Accept { after_ms } => {
+                    tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                    let mut stored = stored.lock().unwrap();
+                    let typed = value.chars().filter(|c| !before.contains(*c));
+                    stored.entry(block).or_default().extend(typed);
+                    Ok(OpOutcome::proven(None))
+                }
+                Answer::Refuse { after_ms } => {
+                    tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                    Err(anyhow::anyhow!("the store refuses"))
+                }
+                Answer::Never => std::future::pending().await,
+            }
+        }
+        .boxed()
+    }
+
+    fn admit(&self, _: OpRequest) -> anyhow::Result<Ticket> {
+        unreachable!("typed text goes through execute_operation")
+    }
+    fn run(&self, _: Ticket) -> BoxFuture<'static, anyhow::Result<OpOutcome>> {
+        unreachable!("typed text goes through execute_operation")
+    }
+    fn commit_keystroke(
+        &self,
+        _: SourceKeystroke,
+    ) -> BoxFuture<'static, anyhow::Result<OpOutcome>> {
+        unreachable!("this test types content")
+    }
+    async fn available_operations(&self, _: &str) -> Vec<OperationDescriptor> {
+        Vec::new()
+    }
+    async fn has_operation(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    async fn undo(&self) -> anyhow::Result<UndoOutcome> {
+        unreachable!("this test does not undo")
+    }
+    async fn redo(&self) -> anyhow::Result<UndoOutcome> {
+        unreachable!("this test does not undo")
+    }
+    async fn can_undo(&self) -> bool {
+        false
+    }
+    async fn can_redo(&self) -> bool {
+        false
+    }
+}
+
+/// The parts of a session that the quit looks at, over `store`.
+fn session_over(dir: &Path, store: Store) -> (fluxdi::Injector, Arc<FrontendSession>) {
+    let injector = fluxdi::Injector::root();
+    holon_app::vault_lock::SessionVault::Absent.register(&injector);
+    let shutdown = Arc::new(holon_api::lifecycle::SessionShutdown::new());
+    let source = Arc::new(holon_core::storage::from_sync(|| {
+        Ok(BlockSnapshot::from_ordered(
+            Vec::new(),
+            Vec::<FocusRoot>::new(),
+        ))
+    })) as Arc<dyn BlockQuerySource>;
+    let session = Arc::new(holon_app::from_block_query_source(
+        source,
+        Some(Arc::new(store)),
+        holon_profiles::create_default_registry().expect("the default types"),
+        &shutdown,
+        Arc::new(holon_conditions::ConditionBus::new()),
+    ));
+    injector.provide::<holon_api::lifecycle::SessionShutdown>(Provider::root(move |_| {
+        Arc::clone(&shutdown)
+    }));
+    injector.provide::<holon::di::StorageSelector>(Provider::root(|_| {
+        Arc::new(holon::di::StorageSelector::LoroMemory)
+    }));
+    let config = Arc::new(HolonConfig {
+        db_path: Some(dir.join("holon.db")),
+        ..Default::default()
+    });
+    injector.provide::<HolonConfig>(Provider::root(move |_| Arc::clone(&config)));
+    let config_dir = Arc::new(holon_app::ConfigDir(dir.to_path_buf()));
+    injector.provide::<holon_app::ConfigDir>(Provider::root(move |_| Arc::clone(&config_dir)));
+    let provided = Arc::clone(&session);
+    injector.provide::<FrontendSession>(Provider::root(move |_| Arc::clone(&provided)));
+    (injector, session)
+}
+
+fn type_text(
+    session: &FrontendSession,
+    block: &str,
+    before: &str,
+    value: &str,
+) -> BoxFuture<'static, anyhow::Result<OpOutcome>> {
+    let param = |key: &str, value: &str| (key.to_string(), Value::String(value.to_string()));
+    session.execute_operation(
+        &EntityName::new("block"),
+        "set_field",
+        HashMap::from([
+            param("id", block),
+            param("field", "content"),
+            param(BEFORE_TEXT_PARAM, before),
+            param("value", value),
+        ]),
+    )
+}
+
+fn unsaved_texts(file: &Path) -> Vec<UnsavedText> {
+    if !file.exists() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(file)
+        .expect("read the unsaved texts")
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("each line is one unsaved text"))
+        .collect()
+}
+
+async fn check(sessions: [Session; 2]) {
+    let dir = tempfile::tempdir().expect("a state dir");
+    let file = dir.path().join(UNSAVED_FILE);
+    let aside = dir.path().join("aside");
+    let stored: Arc<Mutex<BTreeMap<String, String>>> = Arc::default();
+    let mut letters = (0x4E00..).map(|c| char::from_u32(c).expect("a letter"));
+
+    for script in sessions {
+        let earlier = unsaved_texts(&file);
+        let all_in_time = script
+            .answers
+            .iter()
+            .chain([&script.rest])
+            .all(|answer| matches!(answer, Answer::Accept { after_ms } if *after_ms <= 1_000));
+        let (injector, session) = session_over(
+            dir.path(),
+            Store {
+                stored: Arc::clone(&stored),
+                answers: Mutex::new(script.answers.into()),
+                rest: script.rest,
+            },
+        );
+        let mut on_screen = stored.lock().unwrap().clone();
+        let mut typed: Vec<(String, char)> = Vec::new();
+        for key in script.keys {
+            let block = BLOCKS[key.block].to_string();
+            let letter = letters.next().expect("enough letters");
+            let text = on_screen.entry(block.clone()).or_default();
+            let before = text.clone();
+            text.push(letter);
+            tokio::spawn(type_text(&session, &block, &before, text));
+            typed.push((block, letter));
+            tokio::time::sleep(Duration::from_millis(key.then_wait_ms)).await;
+        }
+
+        let had_file = file.exists();
+        if script.file_blocked {
+            if had_file {
+                std::fs::rename(&file, &aside).expect("move the file aside");
+            }
+            std::fs::create_dir(&file).expect("take the place of the file");
+        }
+        let quit = tokio::time::Instant::now();
+        let closed = holon_app::shutdown_session(&injector).await;
+        assert!(
+            quit.elapsed() <= QUIT_WITHIN,
+            "the quit took {:?}",
+            quit.elapsed()
+        );
+        let in_store = stored.lock().unwrap().clone();
+        if script.file_blocked {
+            std::fs::remove_dir(&file).expect("nothing is in the place of the file");
+            if had_file {
+                std::fs::rename(&aside, &file).expect("move the file back");
+            }
+        }
+
+        let kept = unsaved_texts(&file);
+        assert_eq!(
+            kept.get(..earlier.len()),
+            Some(&earlier[..]),
+            "the texts of an earlier quit stay"
+        );
+        let missing: Vec<&(String, char)> = typed
+            .iter()
+            .filter(|(block, letter)| {
+                !in_store
+                    .get(block)
+                    .is_some_and(|text| text.contains(*letter))
+            })
+            .collect();
+        if script.file_blocked && !missing.is_empty() {
+            let error = format!("{:#}", closed.expect_err("text is lost without an error"));
+            for (block, _) in missing {
+                assert!(
+                    error.contains(&on_screen[block]) && error.contains(UNSAVED_FILE),
+                    "the error does not have the text of {block}: {error}"
+                );
+            }
+            continue;
+        }
+        if !script.file_blocked {
+            closed.expect("the quit keeps the text, so it succeeds");
+        }
+        for (block, letter) in missing {
+            let last = kept[earlier.len()..]
+                .iter()
+                .rev()
+                .find(|t| t.block == *block);
+            assert_eq!(
+                last.map(|text| &text.value),
+                Some(&on_screen[block]),
+                "{letter} of {block} is not in the store, and the whole text is not in the file"
+            );
+        }
+        assert!(
+            !all_in_time || kept.len() == earlier.len(),
+            "the store took all text, so nothing is unsaved: {kept:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quit_loses_no_typed_text() {
+    let run = |sessions| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("a runtime")
+            .block_on(check(sessions))
+    };
+    fixed_sessions().into_iter().for_each(run);
+    TestRunner::new(Config::with_cases(256))
+        .run(&[session(), session()], |sessions| {
+            run(sessions);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+const VAULT_ORG: &str = "\
+* Close page
+:PROPERTIES:
+:ID: close-page
+:END:
+** Before
+:PROPERTIES:
+:ID: close-child
+:END:
+";
+
+async fn boot(vault: &Path, state: &Path) -> (fluxdi::Injector, Arc<FrontendSession>) {
+    let (session, _engine, injector) = crate::isolated_boot::new_from_config_with_di(
+        HolonConfig {
+            db_path: Some(state.join("holon.db")),
+            vault: VaultConfig {
+                root: Some(vault.to_path_buf()),
+            },
+            ..Default::default()
+        },
+        SessionConfig::new(
+            holon_api::UiInfo::permissive(),
+            Arc::new(holon_api::SystemClock),
+        ),
+        state.to_path_buf(),
+        HashSet::new(),
+        Arc::new(holon_conditions::ConditionBus::new()),
+        |injector| {
+            holon::testing::database_stuck_guard::report_database_stuck_in(injector);
+            Ok(())
+        },
+        |injector| injector.clone(),
+    )
+    .await
+    .expect("the session boots");
+    (injector, session)
+}
+
+/// Not a PBT: the property above draws the answers of the store; this shows
+/// that the shipped wiring gives the quit its session and its folder, and that
+/// text on the way still reaches the page file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shipped_app_keeps_text_typed_just_before_the_quit() {
+    let vault = tempfile::tempdir().expect("a vault dir");
+    let state = tempfile::tempdir().expect("a state dir");
+    let page: PathBuf = vault.path().join("page.org");
+    let file = state.path().join(UNSAVED_FILE);
+    std::fs::write(&page, VAULT_ORG).expect("write the page");
+
+    let (injector, session) = boot(vault.path(), state.path()).await;
+    let on_the_way = type_text(&session, "block:close-child", "Before", "Before the quit");
+    let refused = type_text(&session, "block:never-made", "", "No place for this");
+    holon_app::shutdown_session(&injector)
+        .await
+        .expect("the quit succeeds");
+    drop((on_the_way, refused, session, injector));
+
+    let on_disk = std::fs::read_to_string(&page).expect("read the page");
+    assert!(on_disk.contains("** Before the quit"), "{on_disk}");
+    let kept = unsaved_texts(&file);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].value, "No place for this");
+
+    let (injector, _session) = boot(vault.path(), state.path()).await;
+    holon_app::shutdown_session(&injector)
+        .await
+        .expect("the second quit succeeds");
+    assert_eq!(
+        unsaved_texts(&file),
+        kept,
+        "a start and a quit keep the file"
+    );
+}

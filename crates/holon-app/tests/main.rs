@@ -9,6 +9,7 @@ mod catalog_totality;
 mod cell_leg_delta_delivery;
 mod clock_out_of_range_boots_degraded;
 mod clock_seed_failure_boots_degraded;
+mod close_keeps_typed_text;
 mod computed_persisted_boot_column;
 mod condition_follower_pbt;
 mod core_schema_failure_boots_degraded;
