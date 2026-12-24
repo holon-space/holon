@@ -10,7 +10,8 @@ DAMAGE: a line is nowhere and no notice names it, an edit of a file does not com
 the vault never comes to rest. A text without a class is damage, a class of its own, until CLASSES names it. REST: every
 other red. The classes of KNOWN_ENDS take a text out of damage only when the log of the same case holds their proof.
 Exit 1, a finding: the lane has a damage class that the base lacks, or more cases of one than the base beyond chance
-(one-sided Fisher exact test, p below 0.05 for the class). Exit 2: a side did not run all its cases.
+(one-sided Fisher exact test, p below 0.05 for the class), or one case of a class of IN_NO_STORE, whatever the base has:
+a line is in no store and the user did not delete it. Exit 2: a side did not run all its cases.
 """
 import collections
 import math
@@ -116,10 +117,15 @@ CLASSES = [
     ("move-lost-to-an-overruled-edit", REST, "Holon moves lost by an overruled file edit that did not hold the move",
      "Holon moves lost by an overruled file edit that did not hold the move: a moved from below notes-page to below e",
      "Holon moves: a moved from below notes-page to below e"),
-    ("moved-line-in-no-store", DAMAGE, MOVES + "None",
+    ("moved-line-in-no-store", DAMAGE, MOVES + r"None(?!, a save of \S+ by the user took it out)",
      'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None"]',
      'Holon moves whose block the store lost or put elsewhere: '
      r'["a moved from below f to below b, the store has Some(\"c\")"]'),
+    ("changed-line-gone-with-the-users-deletion", DAMAGE, MOVES + r"None, a save of \S+ by the user took it out",
+     'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None, a '
+     'save of Notes.org by the user took it out, and no notice names it though Holon had changed the line too"]',
+     'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None, '
+     'and no save of the user took it out"]'),
     ("move-gone-with-a-line-the-user-deleted", REST, "Holon moves of lines a user save took out, gone with the line: ",
      'Holon moves of lines a user save took out, gone with the line: ["a moved from below f to below b, the store has '
      'None, a save of Notes.org by the user took it out"]',
@@ -137,6 +143,7 @@ CLASSES = [
      r"|^every page is in the store, and the file sync creates |^move the line \S+ to \S+: no file holds it as a leaf",
      "no file states a block the store does not hold: block:b below block:other-page", "a store block of b"),
 ]
+IN_NO_STORE = ("moved-line-in-no-store", "line-deleted-by-no-save", "line-the-user-moved-lost")
 KNOWN_ENDS = (COPY_CLASS, STOPPED_CLASS, AFTER_ITSELF_CLASS, MOVED_OUT_CLASS)
 BY_CHANCE = (
     "a class that both sides have in 2 of 640 cases is missing on the base in about 1 of 8 series, so a class that the "
@@ -267,7 +274,7 @@ def compare(lane, base, cases):
             here, there = lane.get(name, []), base.get(name, [])
             p = chance(len(here), len(there), cases)
             print(f"{name} | {len(here)} | {len(there)} | {p:.3f}")
-            if level == DAMAGE and here and (not there or p < 0.05):
+            if level == DAMAGE and here and (not there or p < 0.05 or name in IN_NO_STORE):
                 findings.append(name)
                 print(f"    lane cases: {' '.join(here)}")
     return findings
@@ -302,6 +309,8 @@ def self_check():
     for lane, base, found in [(1, 0, True), (20, 20, False), (40, 20, True), (0, 9, False)]:
         assert bool(compare({k: v for k, v in red(lane).items() if v}, {k: v for k, v in red(base).items() if v}, 640)) == found
     assert compare({"deleted-line-came-back": ["x"] * 40}, {}, 640) == []
+    for name in IN_NO_STORE:
+        assert compare({name: ["x"]}, {name: ["x"] * 40}, 640) == [name] and compare({}, {name: ["x"]}, 640) == []
     assert compare({"NO CLASS: z": ["x"]}, {}, 640) == ["NO CLASS: z"]
     print("org-sync-series: self-check ok")
 

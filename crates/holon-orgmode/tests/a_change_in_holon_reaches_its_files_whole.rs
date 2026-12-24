@@ -6,6 +6,9 @@
 //! `home_by` stream, the forwarder and the file loop are the ones a session
 //! runs, on a runtime with several threads.
 //!
+//! Run it with nextest, one process for each test: the counts of the drawn
+//! classes and the one held render belong to the process.
+//!
 //! @pbt kind harness
 //! @pbt covers writeback-whole-bursts — every file the write-back writes holds
 //! sibling orders the store had
@@ -9064,20 +9067,6 @@ fn kept_only_in(red: &str, file: &str) -> bool {
             })
 }
 
-/// The class of an accepted red of the fixed case
-/// `a_page_deleted_in_another_file_after_holon_moves`: a line lost to a Holon
-/// change after the ingest read the store, or blocks the old file a.org keeps,
-/// never both.
-fn deleted_page_red_class(red: &str) -> Option<&'static str> {
-    if only_class(red, LOST_AFTER_THE_READ) {
-        Some(LOST_AFTER_THE_READ)
-    } else if kept_only_in(red, "a.org") {
-        Some(COPY_KEPT)
-    } else {
-        None
-    }
-}
-
 /// The card of a red of the fixed case `a_move_out_of_a_file_the_user_edits`:
 /// the old file keeps the known line, alone or with kept copies that are all
 /// in Notes.org.
@@ -9159,37 +9148,6 @@ fn a_fixed_case_keeps_exactly_its_pinned_copies() {
         }
     }
     assert!(!kept_exactly(&Ok(()), &E3RED_COPIES));
-}
-
-/// The old case accepts only copies in a.org, or only a line lost to a Holon
-/// change after the read. Every combination of these copies with and without a
-/// second class, so not a PBT.
-#[test]
-fn a_deleted_page_keeps_copies_only_in_a_org() {
-    let copies = ["b in a.org", "new12 in a.org", "a in b.org", "e in aa.org"];
-    for mask in 0..1usize << copies.len() {
-        let kept: Vec<&str> = (0..copies.len())
-            .filter(|n| mask & (1 << n) != 0)
-            .map(|n| copies[n])
-            .collect();
-        let only_a = mask != 0 && mask & 0b1100 == 0;
-        for other in [None, Some(LOST_AFTER_THE_READ), Some(OLD_FILE_KEEPS)] {
-            let parts = [
-                other.and_then(|class| class_red(class, &["x"])),
-                class_red(COPY_KEPT, &kept),
-            ];
-            let parts: Vec<String> = parts.into_iter().flatten().collect();
-            let red = format!("Case failed: {} at x.rs:1", parts.join(ALSO));
-            let want = match other {
-                None => only_a.then_some(COPY_KEPT),
-                Some(LOST_AFTER_THE_READ) => kept.is_empty().then_some(LOST_AFTER_THE_READ),
-                Some(_) => None,
-            };
-            assert_eq!(deleted_page_red_class(&red), want, "{red}");
-        }
-    }
-    let before_the_read = "Case failed: 0 orders that nobody made: [] at rest: [\"c is gone\"]";
-    assert_eq!(deleted_page_red_class(before_the_read), None);
 }
 
 /// The moved subtree's old file excuses kept copies in Notes.org, and nothing
@@ -9431,29 +9389,82 @@ fn put_elsewhere(lost: &[String]) -> String {
     format!("Holon moves whose block the store lost or put elsewhere: {lost:?}")
 }
 
-/// The card of a red of the fixed case `a_conflict_copy_beside_a_file`: an
-/// overruled file edit that did not hold the move, or the ingest of the older
-/// Notes.org that puts c below the page as the only lost move.
+/// The move that the store undoes in `a_conflict_copy_beside_a_file`.
+const C_MOVED_BACK: &str = r#"c moved from below b to below d, the store has Some("notes-page")"#;
+
+/// The card of a red of the fixed case `a_conflict_copy_beside_a_file`: c back
+/// below the page as the only lost move, after an overruled file edit that did
+/// not hold the move, or after the ingest of the older Notes.org.
 fn conflict_copy_red_card(red: &str) -> Option<&'static str> {
-    let undone_by_ingest = [r#"c moved from below b to below d, the store has Some("notes-page")"#];
-    if only_class(red, &format!("{MOVED_LOST}{EACH_AS_2076}")) {
+    let overruled = format!("{MOVED_LOST}{EACH_AS_2076}: {C_MOVED_BACK}; {AS_2076};");
+    if names_only(red, &overruled) && red.matches(AS_2076).count() == 1 {
         Some("move-lost-to-an-overruled-edit")
-    } else if names_only(red, &put_elsewhere(&undone_by_ingest.map(String::from))) {
+    } else if names_only(red, &put_elsewhere(&[C_MOVED_BACK.to_string()])) {
         Some("change-after-the-read")
     } else {
         None
     }
 }
 
-/// The card of a red of the fixed case `foundf`: the ingest deleted a block
-/// after Holon moved it, or the lifted quarantine of Notes.org that misses c.
-fn foundf_red_card(red: &str) -> Option<&'static str> {
-    if only_class(red, DELETED_IN_THE_2050_WINDOW) {
-        Some("change-after-the-read")
-    } else if only_class(red, LIFTED_2009) {
-        Some("quarantine-lifted-at-rest")
-    } else {
-        None
+/// The move that the ingest undoes in
+/// `a_line_holon_moved_below_a_deleted_line`.
+const A_GONE: &str = "a moved from below notes-page to below f, the store has None";
+
+/// The cards of a red of the fixed case `foundf`: the ingest deleted a after
+/// Holon moved it, the lifted quarantine of Notes.org that misses c, or both.
+fn foundf_red_cards(red: &str) -> Option<Vec<&'static str>> {
+    let a_gone = class_red(DELETED_IN_THE_2050_WINDOW, &[A_GONE]).unwrap();
+    let lifted = format!("{LIFTED_2009}: ");
+    red.strip_prefix("Case failed: ")?
+        .split(ALSO)
+        .map(|class| {
+            if class.starts_with(&a_gone) {
+                Some("change-after-the-read")
+            } else if class.starts_with(&lifted) {
+                Some("quarantine-lifted-at-rest")
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Another line, a second line and a third class are no known red of the two
+/// cases. Every combination of the forms, so not a PBT.
+#[test]
+fn a_known_undone_move_names_its_line_and_its_side() {
+    let window = |lost: &[&str]| class_red(DELETED_IN_THE_2050_WINDOW, lost).unwrap();
+    let lifted = format!("{LIFTED_2009}: []");
+    let near = A_GONE.replace("a moved", "b moved");
+    let elsewhere = A_GONE.replace("None", "Some(\"e\")");
+    let foundf = |parts: &[&str]| {
+        foundf_red_cards(&TestCaseError::fail(parts.join(ALSO)).to_string()).map(|c| c.len())
+    };
+    let known = window(&[A_GONE]);
+    assert_eq!(foundf(&[&known]), Some(1));
+    assert_eq!(foundf(&[&lifted]), Some(1));
+    assert_eq!(foundf(&[&known, &lifted]), Some(2));
+    for other in [
+        window(&[&near]),
+        window(&[&elsewhere]),
+        window(&[A_GONE, &near]),
+        class_red(WORD_LOST, &["user1"]).unwrap(),
+    ] {
+        assert_eq!(foundf(&[&other]), None, "{other}");
+        assert_eq!(foundf(&[&known, &lifted, &other]), None, "{other}");
+    }
+
+    let rests = format!("; {AS_2076}; the move at change 1");
+    let overruled = |lost: &[&str]| {
+        let lost: Vec<String> = lost.iter().map(|l| format!("{l}{rests}")).collect();
+        let red = format!("{MOVED_LOST}{EACH_AS_2076}: {}", lost.join("\n"));
+        conflict_copy_red_card(&TestCaseError::fail(red).to_string()).is_some()
+    };
+    let near = C_MOVED_BACK.replace("c moved", "b moved");
+    let gone = C_MOVED_BACK.replace(r#"Some("notes-page")"#, "None");
+    assert!(overruled(&[C_MOVED_BACK]));
+    for lost in [&[&near[..]][..], &[&gone], &[C_MOVED_BACK, &near]] {
+        assert!(!overruled(lost), "{lost:?}");
     }
 }
 
@@ -10250,11 +10261,7 @@ fn a_deleted_copy_stays_in_the_file_of_its_page() {
 /// moved line ends in a file or leaves the store, never in neither.
 #[test]
 fn a_move_into_a_deleted_line_leaves_no_orphan() {
-    known_red(
-        "old-file-keeps-lines",
-        OLD_FILE_KEEPS,
-        on_a_fresh_rig(&a_move_into_a_line_the_user_deletes()),
-    );
+    on_a_fresh_rig(&a_move_into_a_line_the_user_deletes()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// The user's save of a leaf line `line` landed right after Holon's write of
@@ -12732,11 +12739,13 @@ fn a_written_file_holds_only_orders_the_store_had() {
     reds.case("a_line_holon_moved_below_a_deleted_line", || {
         if let Err(e) = on_a_fresh_rig(&a_line_holon_moved_below_a_deleted_line()) {
             let e = e.to_string();
-            let card = foundf_red_card(&e).unwrap_or_else(|| {
+            let cards = foundf_red_cards(&e).unwrap_or_else(|| {
                 panic!("a red other than change-after-the-read or quarantine-lifted-at-rest: {e}")
             });
-            eprintln!("known red of {card}: {e}");
-            note_known(card);
+            for card in cards {
+                eprintln!("known red of {card}: {e}");
+                note_known(card);
+            }
         }
     });
     reds.case(
@@ -12847,28 +12856,8 @@ fn cases_red_under_load_leave_only_orders_the_store_had() {
     }
     // Which comes first: the user's save, or Holon's write of the page's lines.
     reds.case("a_page_deleted_in_another_file_after_holon_moves", || {
-    let class = on_a_fresh_rig(&a_page_deleted_in_another_file_after_holon_moves())
-        .err()
-        .map(|e| {
-            let e = e.to_string();
-            let class = deleted_page_red_class(&e).unwrap_or_else(|| {
-                panic!("fixed case a_page_deleted_in_another_file_after_holon_moves: {e}")
-            });
-            eprintln!("known red of a page deleted in another file: {e}");
-            class
-        });
-    for (card, known) in [
-        ("change-after-the-read lost line", LOST_AFTER_THE_READ),
-        ("user-save-keeps-the-old-page copies kept in a.org", COPY_KEPT),
-    ] {
-        eprintln!(
-            "known reds of fixed case a_page_deleted_in_another_file_after_holon_moves ({card}): {}",
-            usize::from(class == Some(known))
-        );
-        if class == Some(known) {
-            note_known(card);
-        }
-    }
+        on_a_fresh_rig(&a_page_deleted_in_another_file_after_holon_moves())
+            .unwrap_or_else(|e| panic!("{e}"));
     });
     reds.case(
         "a page deleted in another file, the delete before all Holon steps",

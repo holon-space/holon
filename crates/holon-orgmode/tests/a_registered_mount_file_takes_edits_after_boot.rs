@@ -8021,23 +8021,32 @@ fn an_ambiguous_boot_takes_the_base_per_block() {
 /// Fixed cases, not a PBT: one instant and two saves.
 #[tokio::test]
 async fn a_save_of_older_text_after_the_exchange_keeps_holons_change() -> Result<(), String> {
-    let mut lost = Vec::new();
+    let (mut lost, mut ends) = (Vec::new(), Vec::new());
     for save in [
         OutsideEdit::IdlessHeadline,
         OutsideEdit::Content { pick: 0 },
     ] {
-        if let Some(e) = a_save_of_older_text_after_the_exchange(&save).await? {
-            lost.push(format!("--- save {save:?}\n{e}"));
+        let (texts, end) = a_save_of_older_text_after_the_exchange(&save).await?;
+        if !texts.is_empty() {
+            lost.push(format!("{save:?}: {}", texts.join(", ")));
+            ends.push(format!("--- save {save:?}\n{end}"));
         }
     }
-    assert!(lost.is_empty(), "a change is lost.\n{}", lost.join("\n"));
+    // The known-red row matches the first line only.
+    assert!(
+        lost.is_empty(),
+        "a change is lost. {}\n{}",
+        lost.join("; "),
+        ends.join("\n")
+    );
     Ok(())
 }
 
-/// What the store, the file and the disclosures hold when a change is lost.
+/// The texts that are lost, and what the store, the file and the disclosures
+/// hold.
 async fn a_save_of_older_text_after_the_exchange(
     save: &OutsideEdit,
-) -> Result<Option<String>, String> {
+) -> Result<(Vec<&'static str>, String), String> {
     let mut run = Run::start(
         MountKind::PageShare,
         Registered::BeforeBoot,
@@ -8075,16 +8084,29 @@ async fn a_save_of_older_text_after_the_exchange(
                 .filter_map(|name| std::fs::read_to_string(name).ok())
                 .any(|copy| copy.contains("* edit 0\n"))
         });
-    let kept = match &expect {
+    let checks = match &expect {
         Expect::Content { id, text, .. } => {
             assert_eq!(*id, line, "both sides change one headline");
             in_the_line_or_a_conflict_copy(&run, id, text)?;
-            both("edit 0") && calls.contains(&format!("overruled {id}"))
+            let told = calls.contains(&format!("overruled {id}"));
+            // Without Holon's text there is nothing to tell the user about.
+            let holons = both("edit 0");
+            [
+                (holons, "Holon's \"edit 0\""),
+                (told || !holons, "the notice of the user's save"),
+            ]
         }
-        _ => both("outside 1") && (both("edit 0") || copied),
+        _ => [
+            (both("edit 0") || copied, "Holon's \"edit 0\""),
+            (both("outside 1"), "the user's \"outside 1\""),
+        ],
     };
-    Ok((!kept)
-        .then(|| format!("--- store\n{store:?}\n--- file\n{page}\n--- disclosures\n{calls:?}")))
+    let lost = checks
+        .iter()
+        .filter_map(|(kept, text)| (!kept).then_some(*text))
+        .collect();
+    let end = format!("--- store\n{store:?}\n--- file\n{page}\n--- disclosures\n{calls:?}");
+    Ok((lost, end))
 }
 
 /// The user saves before Holon's exchange and again over Holon's text, while
