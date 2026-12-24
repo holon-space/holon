@@ -131,8 +131,8 @@ def problems(root, meta, env, changed, default, seen):
     env = {k: v for k, v in env.items() if k != "NEXTEST_NO_TESTS"} | ({"NEXTEST_NO_TESTS": default} if default else {})
     args = shlex.split(line.removeprefix("nextest: "))
     tests = len(listed := matched(root, env, args))
-    run = subprocess.run([str(RUN_STEP), line], cwd=root, env=env, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True)
+    # stderr stays out of the log, as in `run-step.sh | tee`: the fixture has no jj repo, and jj says so there.
+    run = subprocess.run([str(RUN_STEP), line], cwd=root, env=env, stdout=subprocess.PIPE, text=True)
     print(f"{changed}, NEXTEST_NO_TESTS={default}: `{line}` matches {tests} test(s), run exit {run.returncode}")
     if not tests and not crates_of(line) & TESTLESS:
         found.append(f"`{line}` matches no test and names no crate without tests")
