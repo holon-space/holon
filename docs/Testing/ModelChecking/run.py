@@ -256,6 +256,11 @@ WORK_RUNTIME = {
         "NoticeStays": ("INVARIANT", False, "property"),
         "NoFalseAside": ("INVARIANT", False, "property"),
     },
+    "RefusedFile_line_tried_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a read for a line that counts as a try of its page: the "
+                            "page comes back with the same texts and is set aside, and its save never comes in"),
+        "NoFalseAside": ("INVARIANT", True, "the same replay: the page could go on"),
+    },
     "RefusedFile_line_aside_holds": {
         "OtherGoesOn": ("PROPERTY", False, "property"),
         "ComesToRest": ("PROPERTY", False, "property"),
@@ -291,10 +296,8 @@ WORK_RUNTIME = {
         "ComesToRest": ("PROPERTY", False, "property"),
         "RefusedTextKept": ("PROPERTY", False, "property"),
         "SavesInOrder": ("PROPERTY", False, "property"),
-        "WaitingEditWritten": ("PROPERTY", False, "property"),
         "NoUserTextLost": ("INVARIANT", False, "property"),
         "NoticeStays": ("INVARIANT", False, "property"),
-        "NoFalseAside": ("INVARIANT", False, "property"),
         "NeverPageAgain": ("INVARIANT", True, "witness of SavesInOrder: a line is a page again and its newest save is "
                             "taken"),
     },

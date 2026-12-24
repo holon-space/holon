@@ -28,6 +28,7 @@
 (* text, or is "silent" and trusts the mark that the line left.            *)
 (* Records: the Base of a refused text is the text that was refused (the   *)
 (* "read" one), or the one of the disk read before it (the "seen" one).    *)
+(* LineTried: a read for a line that rests counts as a try of its page.     *)
 (* Not modelled: a save during Holon's write (ShareFileBase.tla).          *)
 (* Not modelled: a rename of the page, which is a second file path.        *)
 (* Not modelled: a read or a write that never returns.                     *)
@@ -35,13 +36,13 @@
 EXTENDS Naturals
 
 CONSTANTS U, H, MaxCrash, Design, MaxTurns, Line, Stuck, Aside, Kept,
-          Again, Records
+          Again, Records, LineTried
 
 ASSUME U \cap H = {} /\ MaxCrash \in Nat /\ Design \in {"forget", "wait"}
        /\ MaxTurns \in Nat /\ Line \in {"loops", "rests"}
        /\ Stuck \in BOOLEAN /\ Aside \in BOOLEAN /\ Kept \in {"page", "text"}
        /\ Again \in {"asks", "silent"}
-       /\ Records \in {"read", "seen"}
+       /\ Records \in {"read", "seen"} /\ LineTried \in BOOLEAN
 
 VARIABLES
     store,      \* the edits the store holds
@@ -131,11 +132,12 @@ MakeLine ==
     /\ page' = FALSE /\ turns' = turns + 1
     /\ NetUnchanged /\ UNCHANGED <<store, file>>
 
-\* Modelling choice: the user makes the line a page again; its file is read.
+\* Modelling choice: the user makes the line a page again; Holon asks for a
+\* read of its file.
 MakePage ==
     /\ ~page /\ turns < MaxTurns
     /\ page' = TRUE /\ turns' = turns + 1
-    /\ unread' = "outside"
+    /\ unread' = IF unread = "no" THEN "own" ELSE unread
     /\ mark' = IF Again = "asks" /\ mark.kind # "refused-read"
                THEN Mark("ingested") ELSE mark
     /\ UNCHANGED <<store, base, good, refused, crashes, seen, tried,
@@ -173,7 +175,8 @@ OtherTaken ==
 \* crates/holon-filesystem/src/file_sync_controller/writeback.rs:catch_up_ingest
 Ingest ==
     /\ ReadIn /\ ~ReadInAside
-    /\ tried' = [tried EXCEPT !.read = {Pair}]
+    /\ tried' = IF ~page /\ Line = "rests" /\ ~LineTried THEN tried
+                ELSE [tried EXCEPT !.read = {Pair}]
     /\ refused' = disk.bad
     /\ CASE disk.bad ->
               /\ seen' = IF Records = "read" THEN disk ELSE seen
