@@ -284,6 +284,8 @@ struct Expected {
     owner: Option<&'static str>,
     tags: BTreeSet<&'static str>,
     parents: (String, String),
+    /// Whether the probe stands before `Other`, where one parent holds both.
+    probe_first: Option<bool>,
     conflicts: BTreeSet<&'static str>,
 }
 
@@ -360,6 +362,12 @@ fn expected(case: usize, change: &Case, file: &Fields) -> Expected {
         owner,
         tags,
         parents: parents_of,
+        probe_first: match place {
+            _ if conflicts.contains("place") || both => None,
+            Place::Base => Some(true),
+            Place::ProbeAfterOther => Some(false),
+            _ => None,
+        },
         conflicts,
     }
 }
@@ -1038,6 +1046,12 @@ impl Vault {
             return Ok(());
         }
         let disk = self.disk(&self.path(at)).await;
+        let on_disk = |block: &str| disk.find(&format!(":ID: {}-{block}\n", page(at)));
+        if let (Some(first), Some(other)) = (want.probe_first, on_disk("other"))
+            && on_disk("probe").is_none_or(|probe| (probe < other) != first)
+        {
+            return Err(format!("Probe before Other: want {first}:\n{disk}"));
+        }
         let headline = row.content.lines().next().expect("a headline");
         let headline = if row.bold {
             headline.replacen(&format!("Probe{at}"), &format!("*Probe{at}*"), 1)
@@ -2638,8 +2652,115 @@ fn lines_with_one_sort_key_keep_their_order_sqlonly() {
     });
 }
 
+/// In ms. The losses are races, so the likely waits stand more than once.
+const WAITS_TO_A_PAGE: [u64; 5] = [0, 2, 2, 2, 5];
+const WAITS_TO_A_RENAME: [u64; 4] = [0, 2, 10, 10];
+
+impl Vault {
+    /// The user saves the page of `case` with a new word in `line`. Returns the
+    /// word.
+    async fn type_a_word(&self, case: usize, names: &[&str], line: &str) -> String {
+        self.save(case, &file_of(case, names, None)).await;
+        self.saved().await;
+        assert_eq!(self.rest().await, [""; 0], "RIG: {case}: before the save");
+        let word = format!("typed{case}w");
+        let heading = format!("* {}-{line}\n", page(case));
+        let old = self.disk(&self.path(case)).await;
+        assert!(old.contains(&heading), "RIG: {case}: no {line}: {old}");
+        let typed = heading.replace('\n', &format!(" {word}\n"));
+        self.save(case, &old.replacen(&heading, &typed, 1)).await;
+        word
+    }
+
+    /// Whether the store, a file or a current notice has `word`, which the user
+    /// typed in `line`.
+    async fn has_word(&self, case: usize, line: &str, word: &str) -> bool {
+        let row = self.row(case, line).await.expect("the line's row");
+        let mut texts = self.conditions(case);
+        texts.push(row.content);
+        let root = self.env.org_root();
+        let scan = self.env.org_fs.scan_directory(root).await;
+        for file in scan.expect("scan the vault").files {
+            texts.push(self.disk(&file).await);
+        }
+        texts.iter().any(|text| text.contains(word))
+    }
+}
+
+fn with_vault<T>(test: impl AsyncFnOnce(&Vault) -> T) -> T {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(4).enable_all();
+    attach_scope_to_runtime(&mut builder, begin_test_scope());
+    let rt = Arc::new(builder.build().expect("build runtime"));
+    let mut vault = rt.block_on(Vault::boot(rt.clone(), true));
+    rt.block_on(async {
+        let result = test(&vault).await;
+        vault.env.stop_app().await.expect("stop_app");
+        result
+    })
+}
+
+/// Fixed cases: the waits between the save and Holon's change are the input.
+#[test]
+fn a_typed_word_stays_when_its_line_becomes_a_page_loro() {
+    let lost = with_vault(async |vault| {
+        let mut lost = Vec::new();
+        for (at, wait) in WAITS_TO_A_PAGE.into_iter().enumerate() {
+            let word = vault.type_a_word(at, &["e", "f"], "f").await;
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            vault.become_pages(at, &["f"]).await;
+            vault.saved().await;
+            assert_eq!(vault.rest().await, [""; 0], "wait {wait} ms: no rest");
+            if !vault.has_word(at, "f", &word).await {
+                lost.push(wait);
+            }
+        }
+        lost
+    });
+    assert!(
+        lost.is_empty(),
+        "a word typed in f is lost when f becomes a page, and no notice names it: waits {lost:?} ms"
+    );
+}
+
+/// Fixed cases: the waits between Holon's move and the rename are the input.
+#[test]
+fn a_move_of_a_typed_line_stays_when_its_file_is_renamed_loro() {
+    let (words, moves) = with_vault(async |vault| {
+        let (mut words, mut moves) = (Vec::new(), Vec::new());
+        for (at, wait) in WAITS_TO_A_RENAME.into_iter().enumerate() {
+            let word = vault.type_a_word(at, &["a", "b", "c", "d"], "c").await;
+            vault.move_line(&id(at, "c"), &id(at, "a")).await;
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let to = vault.env.org_root().join(format!("Renamed{at}.org"));
+            let renamed = vault.env.org_fs.rename(&vault.path(at), &to).await;
+            renamed.expect("the user renames the file");
+            vault.saved().await;
+            assert_eq!(vault.rest().await, [""; 0], "wait {wait} ms: no rest");
+            if !vault.has_word(at, "c", &word).await {
+                words.push(wait);
+            }
+            let row = vault.row(at, "c").await.expect("the row of c");
+            let named = format!("{}-c", page(at));
+            let told = vault.conditions(at).iter().any(|c| c.contains(&named));
+            if row.parent != id(at, "a") && !told {
+                moves.push(wait);
+            }
+        }
+        (words, moves)
+    });
+    assert!(
+        words.is_empty(),
+        "a typed word is lost at a rename: waits {words:?} ms"
+    );
+    assert!(
+        moves.is_empty(),
+        "Holon's move of c is lost when the user renames the file, and no notice names it: waits {moves:?} ms"
+    );
+}
+
 /// Longer than the changes of Holon and the saves of one batch take.
-const LAG_MS: &str = "4000";
+const LAG_MS: &str = "10000";
 
 #[test]
 fn an_outside_save_keeps_an_edit_the_table_lacks_loro() {
