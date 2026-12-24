@@ -256,6 +256,10 @@ impl WriteQueue {
         unsaved
     }
 
+    pub(crate) fn held_back(&self) -> usize {
+        self.lock().writes.held_back()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()

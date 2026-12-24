@@ -255,6 +255,20 @@ impl<K, P: Clone, O> TypedWrites<K, P, O> {
             .collect()
     }
 
+    /// Keys and operations without a call of their own into the store: they
+    /// wait here, or an earlier key of the same write has the call.
+    pub fn held_back(&self) -> usize {
+        let waiting = self.turns.iter().map(|turn| match turn {
+            Turn::Text(waiting) => waiting.typed.keys.len(),
+            Turn::Op(..) => 1,
+        });
+        let joined = self
+            .on_the_way
+            .values()
+            .map(|write| write.typed.keys.len().saturating_sub(1));
+        waiting.chain(joined).sum()
+    }
+
     fn landed(&mut self, block: &str) -> OnTheWay<K, P> {
         self.on_the_way
             .remove(block)
