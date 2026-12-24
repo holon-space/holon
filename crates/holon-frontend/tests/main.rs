@@ -28,6 +28,7 @@ mod render_spec_context_id;
 mod repeated_builder_panic_is_reported_once;
 mod row_id_boundary;
 mod row_notice;
+mod row_notices_follow_the_bus;
 mod secret_account_collisions;
 mod secret_custody_rows;
 mod secret_preference_storage;

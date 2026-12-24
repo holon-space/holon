@@ -702,6 +702,14 @@ pub trait BuilderServices: Send + Sync {
             .clone()
     }
 
+    /// What `row_notice()` listens to. Default: a holder without a feed, so no
+    /// row ever shows a notice.
+    fn row_notices(&self) -> Arc<crate::row_notices::RowNotices> {
+        static EMPTY: std::sync::OnceLock<Arc<crate::row_notices::RowNotices>> =
+            std::sync::OnceLock::new();
+        EMPTY.get_or_init(Arc::default).clone()
+    }
+
     /// Build a live tree over a named source's rows — the `Named` counterpart
     /// of [`Self::watch_query_live`].
     ///
@@ -2696,6 +2704,8 @@ pub struct ReactiveEngine {
     /// is refused by name — the disclosure a silently-empty collection would
     /// not give.
     row_sources: Arc<std::sync::OnceLock<Arc<holon_api::row_source::RowSourceRegistry>>>,
+
+    row_notices: Arc<crate::row_notices::RowNotices>,
 }
 
 impl ReactiveEngine {
@@ -2756,6 +2766,7 @@ impl ReactiveEngine {
             advice_sidecar: Arc::new(Mutex::new(HashMap::new())),
             advice_weaver_started: std::sync::atomic::AtomicBool::new(false),
             row_sources: Arc::new(std::sync::OnceLock::new()),
+            row_notices: Arc::default(),
         };
         engine.register_memstats();
         engine
@@ -4991,6 +5002,10 @@ impl BuilderServices for ReactiveEngine {
             .get()
             .cloned()
             .unwrap_or_else(|| Arc::new(holon_api::row_source::RowSourceRegistry::new()))
+    }
+
+    fn row_notices(&self) -> Arc<crate::row_notices::RowNotices> {
+        Arc::clone(&self.row_notices)
     }
 
     fn unwatch(&self, block_id: &EntityUri) {
