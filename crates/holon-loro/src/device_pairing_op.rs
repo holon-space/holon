@@ -1469,8 +1469,6 @@ impl OperationProvider for DevicePairing {
     }
 }
 
-/// A wire value the decoder refuses, and the credential inside it: as raw
-/// text, or as a JSON string that serde would quote in its error.
 /// The owner's history has to be complete: edits that wait would be missing
 /// from the adopted store without a word.
 fn import_owner_history(doc: &crate::LoroDocument, updates: &[u8]) -> anyhow::Result<()> {
@@ -1481,6 +1479,8 @@ fn import_owner_history(doc: &crate::LoroDocument, updates: &[u8]) -> anyhow::Re
     })
 }
 
+/// A wire value the decoder refuses, and the credential inside it: as raw
+/// text, or as a JSON string that serde would quote in its error.
 #[cfg(test)]
 pub(crate) fn malformed_secret() -> impl proptest::strategy::Strategy<Value = (String, String)> {
     use proptest::prelude::*;

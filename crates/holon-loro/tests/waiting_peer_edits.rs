@@ -42,6 +42,7 @@ use holon_loro::share_enrollment::ExpiryTime;
 use holon_loro::share_enrollment::ShareRoster;
 use holon_loro::share_enrollment::acceptor_enroll;
 use holon_loro::share_enrollment::initiator_enroll;
+use holon_loro::waiting_edits::MAX_WAITING_BYTES;
 use loro::LoroDoc;
 use loro::VersionVector;
 use proptest::prelude::*;
@@ -311,6 +312,38 @@ fn notices(bus: &ConditionBus) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// What a window shows of the notice: closing it there tells the bus nothing.
+#[derive(Default)]
+struct Screen {
+    shows: bool,
+}
+
+impl Screen {
+    /// Takes in what the bus sent since the last call, which is one step;
+    /// returns how often the notice was raised.
+    fn draw(&mut self, changes: &mut tokio::sync::broadcast::Receiver<ConditionChange>) -> usize {
+        let mut raises = 0;
+        let mut ended = false;
+        while let Ok(change) = changes.try_recv() {
+            match change {
+                ConditionChange::Raised(c)
+                    if matches!(c.reason, ConditionKind::PeerEditsWaiting { .. }) =>
+                {
+                    assert!(!ended, "the notice ends and rises again in one step");
+                    self.shows = true;
+                    raises += 1;
+                }
+                ConditionChange::Cleared(key) if key.kind == ConditionKind::PEER_EDITS_WAITING => {
+                    self.shows = false;
+                    ended = true;
+                }
+                _ => {}
+            }
+        }
+        raises
+    }
+}
+
 #[derive(Default)]
 struct Witness {
     waits_as_dialer: Cell<usize>,
@@ -374,9 +407,14 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
         .map_err(|_| TestCaseError::fail(format!("round {n} took over {BUDGET:?}")))?
         .map_err(broken)?;
 
+        let news: Vec<_> = round
+            .sent
+            .clone()
+            .filter(|n| !arrived.contains(n))
+            .collect();
         arrived.extend(round.sent.clone());
         // Counted at the import: the history can come before the round ends.
-        if any_waits(&arrived) && !waited {
+        if news.iter().any(|n| *n >= first_missing(&arrived)) {
             expected_raises += 1;
         }
         if let Some(told) = told {
@@ -455,18 +493,11 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
         .drop_share(ROOT_CONTAINER_ID)
         .await
         .map_err(broken)?;
-    let mut raises = 0;
-    while let Ok(change) = raised.try_recv() {
-        if let ConditionChange::Raised(c) = change
-            && matches!(c.reason, ConditionKind::PeerEditsWaiting { .. })
-        {
-            raises += 1;
-        }
-    }
+    let mut screen = Screen::default();
     prop_assert_eq!(
-        raises,
+        screen.draw(&mut raised),
         expected_raises,
-        "one notice per wait, not per round"
+        "one notice per round that brings new waiting edits"
     );
     Ok(())
 }
@@ -639,10 +670,7 @@ fn two_peers_whose_edits_wait_raise_no_notice_in_each_round() {
                 })
                 .unwrap();
         }
-        let mut raises = 0;
-        while let Ok(change) = changes.try_recv() {
-            raises += usize::from(matches!(change, ConditionChange::Raised(_)));
-        }
+        let raises = Screen::default().draw(&mut changes);
         let peers = rounds.iter().collect::<BTreeSet<_>>().len();
         prop_assert!(
             raises <= peers,
@@ -731,10 +759,22 @@ fn updates() -> BTreeMap<Update, Vec<u8>> {
     ])
 }
 
+/// The ids of the edits in `update`, but for those that need nothing.
+fn ids(update: Update) -> &'static [(u64, i32)] {
+    match update {
+        Update::A0 | Update::B0 => &[],
+        Update::A1 => &[(1, 1)],
+        Update::SecondOfBoth => &[(1, 1), (2, 1)],
+        Update::Large => &[(3, 1)],
+        Update::FalseClaim => &[(1, 0), (1, 1)],
+    }
+}
+
 /// Imports `order` and compares after each update what can be seen, the
-/// notice, and how often it was raised.
+/// notice, and how often it was raised. With `true` beside an update the
+/// person closes the notice after it.
 fn check_updates(
-    order: &[Update],
+    order: &[(Update, bool)],
     updates: &BTreeMap<Update, Vec<u8>>,
 ) -> Result<(), TestCaseError> {
     let bus = Arc::new(ConditionBus::new());
@@ -745,7 +785,10 @@ fn check_updates(
     let mut arrived = BTreeSet::new();
     let mut large_seen = false;
     let mut notice: Option<bool> = None;
-    for (n, update) in order.iter().enumerate() {
+    let mut screen = Screen::default();
+    let mut shows = false;
+    let mut told_of: BTreeSet<(u64, i32)> = BTreeSet::new();
+    for (n, (update, closes)) in order.iter().enumerate() {
         let outcome = doc
             .with_write(WriteOrigin::SyncImport, |txn| {
                 txn.import_from(&format!("sender {n}"), &updates[update])
@@ -790,9 +833,21 @@ fn check_updates(
             "what the import of update {} says",
             n
         );
-        // A notice that told of a refusal does not take it back.
-        let told = notice;
-        notice = waits.then(|| large || told == Some(true));
+        let new = ids(*update)
+            .iter()
+            .filter(|(peer, edit)| !reached(*peer, edit + 1) || (*update == Update::Large && large))
+            .filter(|_| update_waits)
+            .filter(|id| told_of.insert(**id))
+            .count()
+            > 0;
+        notice = match notice {
+            _ if !waits => None,
+            _ if new => Some(large),
+            stands => stands,
+        };
+        if notice.is_none() {
+            told_of.clear();
+        }
         let bus_says: Vec<bool> = notices(&bus).into_iter().map(|(_, over)| over).collect();
         prop_assert_eq!(
             bus_says,
@@ -800,12 +855,18 @@ fn check_updates(
             "the notice after update {}",
             n
         );
-        let mut raises = 0;
-        while let Ok(change) = changes.try_recv() {
-            raises += usize::from(matches!(change, ConditionChange::Raised(_)));
+        prop_assert_eq!(
+            screen.draw(&mut changes),
+            usize::from(new),
+            "the raises at update {}",
+            n
+        );
+        shows = waits && (shows || new);
+        prop_assert_eq!(screen.shows, shows, "the window after update {}", n);
+        if *closes {
+            screen.shows = false;
+            shows = false;
         }
-        let raised = notice.is_some() && notice != told;
-        prop_assert_eq!(raises, usize::from(raised), "the raises at update {}", n);
     }
     Ok(())
 }
@@ -814,7 +875,7 @@ fn check_updates(
 fn updates_in_any_order_show_and_tell_what_the_document_holds() {
     use Update::*;
     let updates = updates();
-    let fixed: [&[Update]; 7] = [
+    let fixed: [&[Update]; 8] = [
         // The history of one of two authors ends nothing.
         &[SecondOfBoth, A0, B0],
         // A refusal is told although a notice stands.
@@ -826,9 +887,14 @@ fn updates_in_any_order_show_and_tell_what_the_document_holds() {
         &[FalseClaim, A1, A0],
         &[A1, FalseClaim, A0],
         &[FalseClaim, FalseClaim, SecondOfBoth, A0, B0],
+        // One import ends a wait and starts another.
+        &[FalseClaim, A0, SecondOfBoth],
     ];
     for order in fixed {
-        check_updates(order, &updates).unwrap_or_else(|e| panic!("{order:?}: {e}"));
+        for closes in [false, true] {
+            let order: Vec<_> = order.iter().map(|update| (*update, closes)).collect();
+            check_updates(&order, &updates).unwrap_or_else(|e| panic!("{order:?}: {e}"));
+        }
     }
     let update = prop_oneof![
         3 => Just(A0),
@@ -843,8 +909,152 @@ fn updates_in_any_order_show_and_tell_what_the_document_holds() {
         failure_persistence: None,
         ..ProptestConfig::default()
     })
-    .run(&prop::collection::vec(update, 1..9), |order| {
-        check_updates(&order, &updates)
-    })
+    .run(
+        &prop::collection::vec((update, any::<bool>()), 1..9),
+        |order| check_updates(&order, &updates),
+    )
     .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Edits of one author in [`check_cuts`]; the first arrives last.
+const CUT_EDITS: usize = 7;
+const CUT_EDIT_BYTES: usize = 1024 * 1024;
+
+/// Sends the edits of one author in the cuts `cuts`, all without the first
+/// edit, then the first. Returns whether the document refused a cut.
+fn check_cuts(author: &LoroDoc, cuts: &[(Range<usize>, bool)]) -> Result<bool, TestCaseError> {
+    let export = |edits: &Range<usize>| {
+        author
+            .export(loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(
+                PEER,
+                edits.start as i32,
+                edits.end as i32,
+            )]))
+            .map_err(|e| broken(e.into()))
+    };
+    let bus = Arc::new(ConditionBus::new());
+    let mut changes = bus.subscribe().changes;
+    let doc = LoroDocument::new("page".into()).map_err(broken)?;
+    doc.tell_waiting_edits(&bus, "page").map_err(broken)?;
+    let import = |n: usize, update: &[u8]| {
+        doc.with_write(WriteOrigin::SyncImport, |txn| {
+            txn.import_from(&format!("sender {n}"), update)
+        })
+        .map_err(broken)
+    };
+    let shown = || {
+        doc.with_read(|d| {
+            Ok((0..CUT_EDITS)
+                .filter(|n| d.get_map(EDITS).get(&format!("p{n}")).is_some())
+                .collect::<BTreeSet<_>>())
+        })
+        .map_err(broken)
+    };
+    let mut screen = Screen::default();
+    let mut shows = false;
+    let mut kept: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut refused: Vec<Range<usize>> = Vec::new();
+    for (n, (cut, closes)) in cuts.iter().enumerate() {
+        let update = export(cut)?;
+        // One range names the refused edits of an author, with what lies
+        // between.
+        let refused_from = refused.iter().map(|r| r.start).min().unwrap_or(0);
+        let refused_to = refused.iter().map(|r| r.end).max().unwrap_or(0);
+        let new = cut.clone().any(|edit| {
+            !(refused_from..refused_to).contains(&edit)
+                && !kept.keys().any(|(from, to)| (*from..*to).contains(&edit))
+        });
+        let left = import(n, &update)?.waiting;
+        let Some(left) = left else {
+            return Err(TestCaseError::fail(format!("cut {n} does not wait")));
+        };
+        if left.over_limit {
+            refused.push(cut.clone());
+        } else {
+            kept.insert((cut.start, cut.end), update.len());
+        }
+        let bytes: usize = kept.values().sum();
+        prop_assert!(
+            bytes <= MAX_WAITING_BYTES,
+            "{} bytes are kept after cut {}",
+            bytes,
+            n
+        );
+        prop_assert_eq!(notices(&bus).len(), 1, "the notice after cut {}", n);
+        prop_assert_eq!(
+            screen.draw(&mut changes),
+            usize::from(new),
+            "raises at {}",
+            n
+        );
+        shows |= new;
+        prop_assert_eq!(screen.shows, shows, "the window after cut {}", n);
+        if *closes {
+            screen.shows = false;
+            shows = false;
+        }
+    }
+    let _ = import(cuts.len(), &export(&(0..1))?)?;
+    // The edits that `cuts` hold without a gap after the first.
+    let reach = |cuts: &[Range<usize>]| {
+        let mut to = 1;
+        while let Some(cut) = cuts.iter().find(|cut| cut.contains(&to)) {
+            to = cut.end;
+        }
+        (0..to).collect::<BTreeSet<_>>()
+    };
+    let mut held: Vec<_> = kept.keys().map(|(from, to)| *from..*to).collect();
+    prop_assert_eq!(shown()?, reach(&held), "what the kept cuts show");
+    refused.sort_by_key(|cut| cut.start);
+    for (n, cut) in refused.iter().enumerate() {
+        let _ = import(n, &export(cut)?)?;
+    }
+    held.extend(refused.iter().cloned());
+    prop_assert_eq!(shown()?, reach(&held), "with the refused cuts sent again");
+    Ok(!refused.is_empty())
+}
+
+#[test]
+fn the_same_edits_in_other_cuts_stay_below_the_limit_and_none_is_lost() {
+    let author = LoroDoc::new();
+    author.set_peer_id(PEER).unwrap();
+    for n in 0..CUT_EDITS {
+        let noise: Vec<u8> = (0..CUT_EDIT_BYTES).map(|_| rand::random()).collect();
+        author
+            .get_map(EDITS)
+            .insert(&format!("p{n}"), noise)
+            .unwrap();
+        author.commit();
+    }
+    let fixed: [&[Range<usize>]; 2] = [
+        // Parts that together name the edits of the whole.
+        &[1..3, 3..5, 1..5, 2..4],
+        // Copies of kept edits fill the limit; then a new edit is refused.
+        &[1..6, 1..5, 6..7, 2..7],
+    ];
+    for cuts in fixed {
+        for closes in [false, true] {
+            let cuts: Vec<_> = cuts.iter().map(|cut| (cut.clone(), closes)).collect();
+            check_cuts(&author, &cuts).unwrap_or_else(|e| panic!("{cuts:?}: {e}"));
+        }
+    }
+    let cut = (1..CUT_EDITS)
+        .prop_flat_map(|from| (Just(from), from + 1..=CUT_EDITS))
+        .prop_map(|(from, to)| from..to);
+    let refusing = Cell::new(0);
+    TestRunner::new(ProptestConfig {
+        cases: 24,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(
+        &prop::collection::vec((cut, any::<bool>()), 1..12),
+        |cuts| {
+            refusing.set(refusing.get() + usize::from(check_cuts(&author, &cuts)?));
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    println!("cases that refuse a cut: {}", refusing.get());
+    assert!(refusing.get() > 0, "vacuous: no cut was refused");
 }

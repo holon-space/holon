@@ -12,7 +12,9 @@ use holon_conditions::Condition;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKey;
 use holon_conditions::ConditionKind;
+use loro::Counter;
 use loro::LoroDoc;
+use loro::PeerID;
 use loro::VersionRange;
 use loro::VersionVector;
 use parking_lot::Mutex;
@@ -59,19 +61,11 @@ struct Notice {
 }
 
 impl Notice {
-    /// Raise it, unless one stands that says as much.
     fn raise(&self, over_limit: bool) {
-        let stands = self.bus.current().iter().any(|c| {
-            c.subject == self.subject
-                && matches!(c.reason, ConditionKind::PeerEditsWaiting { over_limit: told }
-                    if told || !over_limit)
+        self.bus.emit(Condition {
+            subject: self.subject.clone(),
+            reason: ConditionKind::PeerEditsWaiting { over_limit },
         });
-        if !stands {
-            self.bus.emit(Condition {
-                subject: self.subject.clone(),
-                reason: ConditionKind::PeerEditsWaiting { over_limit },
-            });
-        }
     }
 }
 
@@ -82,6 +76,9 @@ pub(crate) struct WaitingEdits {
     /// Refused edits that the refused part has no room to name. Nothing can
     /// show that they arrived, so this ends only with the document.
     unnamed: bool,
+    /// Edits wait that no notice told of yet. The bus cannot say this: a notice
+    /// the user closed still stands there.
+    untold: bool,
     notice: Option<Notice>,
 }
 
@@ -98,6 +95,33 @@ impl WaitingEdits {
                 kind: ConditionKind::PEER_EDITS_WAITING,
             });
         }
+    }
+
+    /// Whether the parts name every edit of `peer` from `from` up to `to`.
+    fn names(&self, peer: &PeerID, from: Counter, to: Counter) -> bool {
+        let mut spans: Vec<_> = self
+            .parts
+            .iter()
+            .filter_map(|part| part.range.get(peer).copied())
+            .collect();
+        spans.sort_unstable();
+        let named_to = spans.iter().fold(
+            from,
+            |at, (start, end)| {
+                if *start <= at { at.max(*end) } else { at }
+            },
+        );
+        named_to >= to
+    }
+
+    fn keep(&mut self, range: &VersionRange, kept: Kept) {
+        self.untold |= range
+            .iter()
+            .any(|(peer, (start, end))| !self.names(peer, *start, *end));
+        self.parts.push(Part {
+            range: range.clone(),
+            kept: Some(kept),
+        });
     }
 
     fn keeps(&self, update: &blake3::Hash) -> bool {
@@ -141,15 +165,21 @@ impl WaitingEdits {
                 });
                 self.parts.len() - 1
             });
-        let named = &mut self.parts[at].range;
         for (peer, (start, end)) in range.iter() {
+            let new = !self.names(peer, *start, *end);
+            let named = &mut self.parts[at].range;
             match named.get(peer).copied() {
                 Some((from, to)) => named.insert(*peer, from.min(*start), to.max(*end)),
                 None if named.inner().len() < MAX_REFUSED_AUTHORS => {
                     named.insert(*peer, *start, *end);
                 }
-                None => self.unnamed = true,
+                None => {
+                    self.untold |= !self.unnamed;
+                    self.unnamed = true;
+                    continue;
+                }
             }
+            self.untold |= new;
         }
     }
 }
@@ -259,12 +289,18 @@ pub(crate) fn tell_on(doc: &LoroDoc, bus: Arc<ConditionBus>, subject: &str) {
 }
 
 /// Tell the user that edits wait in `doc`, whose write guard the caller holds
-/// since the import that left edits of `peer` waiting.
+/// since the import that left edits of `peer` waiting. Edits the user was told
+/// of are not told again.
 pub(crate) fn tell(doc: &LoroDoc, peer: &str) {
     let slot = doc_lock::waiting_edits_of(doc);
-    let waiting = slot.lock();
+    let mut waiting = slot.lock();
     match &waiting.notice {
-        Some(notice) => notice.raise(waiting.refused_any()),
+        Some(notice) => {
+            if waiting.untold {
+                notice.raise(waiting.refused_any());
+            }
+            waiting.untold = false;
+        }
         None => {
             warn!("[sync] edits of peer {peer} wait for missing history, and no bus tells the user")
         }
@@ -332,13 +368,11 @@ fn settle(
     };
     let hash = blake3::hash(update);
     if given {
-        waiting.parts.push(Part {
-            range: range.clone(),
-            kept: Some(Kept {
-                bytes: update.len(),
-                hash,
-            }),
-        });
+        let kept = Kept {
+            bytes: update.len(),
+            hash,
+        };
+        waiting.keep(&range, kept);
     } else if !waiting.keeps(&hash) {
         waiting.refuse(&range);
     }
@@ -494,7 +528,8 @@ mod account_size {
         }
 
         /// Refused edits of more authors than the record can name: it stays
-        /// small, and the notice does not end when the named edits are here.
+        /// small, the same edits again are not news, and the notice does not
+        /// end when the named edits are here.
         #[test]
         fn a_refusal_that_cannot_be_named_is_not_forgotten(
             over in -3i64..=3,
@@ -506,8 +541,10 @@ mod account_size {
                 notice: Some(Notice { bus: bus.clone(), subject: "page".into() }),
                 ..WaitingEdits::default()
             };
-            for _ in 0..updates {
+            for n in 0..updates {
                 waiting.refuse(&of_authors(authors));
+                prop_assert_eq!(waiting.untold, n == 0);
+                waiting.untold = false;
             }
             prop_assert_eq!(waiting.parts.len(), 1);
             prop_assert!(record_bytes(&waiting.parts[0].range) <= REFUSED_BYTES);
