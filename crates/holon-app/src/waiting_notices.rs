@@ -29,7 +29,9 @@ use holon_core::storage::types::StorageEntity;
 use holon_orgmode::VaultBacklogDrained;
 use tokio_stream::StreamExt;
 
-const KINDS: [(&str, fn(Vec<String>) -> ConditionKind); 3] = [
+type KindOf = fn(Vec<String>) -> ConditionKind;
+
+const KINDS: [(&str, KindOf); 3] = [
     (ConditionKind::REQUIRED_TARGET_MISSING, |targets| {
         ConditionKind::RequiredTargetMissing { targets }
     }),
