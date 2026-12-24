@@ -33,8 +33,9 @@ transaction in the entity's authority store. Creates are total, or they are refu
 with zero side effects. This is one instance of the general rule that user-intent
 operations are PN transitions; the enforcement point is the reification machinery of
 ADR 0031 (macros generate guard-then-fire, so an author cannot write a partial birth by
-accident). Until that machinery's guard gate lands, the dispatcher's create arms carry
-the contract manually.
+accident). The dispatcher evaluates a declared guard before the operation fires
+(`enforce_guard`), but `create` declares none, so the create arms carry the contract
+manually.
 
 Two qualifications. (i) "Zero side effects" is enforced by the firing transaction's
 rollback; any step that writes OUTSIDE that transaction is part of the firing and must
@@ -63,9 +64,13 @@ intent (the Layer-1 replica contract, Model.md — `on_file_changed` 3-way-merge
 diverged file INTO the store), not damage; repair-by-re-derivation applies only where
 an ownership proof shows the divergence is not user intent (the store-wins /
 `doc_home` proof machinery) or where the mirror is a declared one-way sink.
-Disclosure: the general divergence-detect-and-re-project loop (file and SQL) is
-UNBUILT today; what exists is forward propagation (`on_block_changed`), missing-file
-materialization (`materialize_page_identity_file`), and single-purpose healers. The
+Disclosure: for SQL, `LoroProjection` compares all Loro blocks with the SQL rows and
+writes the difference on the first pass of a session, and again when it cannot use the
+list of changed blocks (for example after a failed write); no periodic check looks for
+a divergence. For files, the general
+divergence-detect-and-re-project loop is UNBUILT today; what exists is forward
+propagation (`on_block_changed`), missing-file materialization
+(`materialize_page_identity_file`), and single-purpose healers. The
 authority remains the durable record of what must exist; no per-birth intent log is
 needed.
 
@@ -80,13 +85,12 @@ re-entering through the mirror door:
    because org files are also an ingest source: a torn mirror re-ingested becomes
    authority corruption. This clause covers every non-transactional durable mirror,
    not only org files. Known inventory today: org write-back (`fs_port.rs` —
-   satisfied, see Enforcement), sync-base JSON sidecars (`sync_base_store.rs` —
-   satisfied through the same helper; torn bases feed the 3-way diff exactly as
-   torn org files feed ingest), share snapshots and roster sidecars (audited —
+   satisfied, see Enforcement), the merge bases in `.holon/bases/`
+   (`base_sidecar.rs` — satisfied through the same port; torn bases feed the 3-way
+   diff exactly as torn org files feed ingest), share snapshots and roster sidecars (audited —
    already tmp+fsync+rename), the content-hash / `doc_home` persistence. Anything writing a durable derived artifact is in scope by
    default; exemptions must be argued, not assumed. (The Loro snapshot writer already
-   complies via `write_atomic`, `loro_document.rs:274` — the authority writer got
-   this right; the mirror writers didn't.)
+   complies: `LoroDocumentStore::save_all` writes it with `write_durable_blocking`.)
 2. **Divergence is disclosed and repaired by re-derivation, never persisted
    silently.** The existing store-wins stance and the file-sync ownership-proof
    machinery are instances of this.
@@ -95,17 +99,17 @@ re-entering through the mirror door:
 touches two authorities (identity mint in SQL per ADR 0029, then structure in the
 block authority), the crash window between the firings must leak in the harmless
 direction: **mint first**. Today the mint executor persists nothing (recognition is
-a read plus a pure decision, `sql_operation_provider.rs:1971`; unique-random is pure
+a read plus a pure decision, `IdentityMinting::mint` in `sql_operation_provider.rs`; unique-random is pure
 generation), so the window currently leaks nothing at all; the ordering rule exists
 so that if minting ever becomes a durable registration, the leak stays a harmless
 unused id. Same-title convergence is carried by derived-id determinism plus
-recognition (`bless_carried_*`, `identity_minting.rs:330`), NOT by mint-side
+recognition (`bless_carried`, `identity_minting.rs`), NOT by mint-side
 reservation — the mint arbitrates nothing; collisions are settled at the INSERT
 (`ON CONFLICT`) and by CRDT merge in the Loro arm. The current create paths already
-order this way (create arm `sql_operation_provider.rs:2696` mints before the
-transaction at `:2760`; `create_page_from_link` `:3100`; `block_to_page_plan` mints
-in a read-only planner phase `:3455`; template instantiation pre-mints all node ids,
-`template_instantiation.rs:319`); the Loro arm takes only pre-minted ids, enforced by
+order this way (`SqlOperationProvider::create_row` mints before its transaction;
+`create_page_from_link` and `convert_block_to_page` take their page ids from the
+read-only planners `page_chain_plan` and `block_to_page_plan`; template instantiation
+pre-mints all node ids, `template_instantiation.rs`); the Loro arm takes only pre-minted ids, enforced by
 the ADR 0029 lint rather than code shape. The reverse leak — structure without
 minted identity — is a defect, and reordering that way is forbidden.
 
@@ -119,7 +123,8 @@ the store is not involved. Consequently repair-by-re-derivation (D2/D3.2) is sco
 it may regenerate only store-owned facets and must preserve file-authoritative
 ones. A "mirror" is a mirror only facet-wise; blind full-file regeneration from the
 store is a data-loss bug, not a repair. Today the split exists only as
-parser/renderer behavior (`models.rs:53-57`, `:853-913` — no registry answers "who
+parser/renderer behavior (`file_drawer` and `is_hidden_drawer_key` in
+`holon-org-format/src/models.rs` — no registry answers "who
 owns this facet"), so repair-by-re-derivation for file mirrors is BLOCKED on reifying
 this declaration (target: the ADR 0031 catalog — whether it folds in there is ADR 0031's
 deferred-open ruling P4). Until then, no automated file repair beyond the existing
@@ -127,7 +132,7 @@ proof-gated paths may land.
 
 ## Enforcement
 
-- **Guard-then-fire:** the ADR 0031 macros; until their guard gate lands, create arms validate
+- **Guard-then-fire:** the ADR 0031 macros; while `create` declares no guard, the create arms validate
   the full birth contract before the first write (the marks F3 fix is the
   pattern). Keystone invariant target: no observer ever sees an entity that fails
   its type's birth contract.
@@ -136,9 +141,11 @@ proof-gated paths may land.
   "never existed" and "fully born (mirrors eventually converged)". This is the
   checkable form of "no permanent loss". It additionally requires an ordering
   guarantee D3 does not yet state: a mirror application must not become durable
-  before the authority commit it derives from is durable (Loro authority durability
-  is the snapshot save, `loro_document_store.rs:196`; org files and SQL projection
-  currently have no such ordering). Until that holds, a crash can yield a third end
+  before the authority commit it derives from is durable. For the blocks of the global
+  and the layout document the code keeps it: `LoroProjection::apply_ops` calls
+  `LoroDocumentStore::save_all` (update log or snapshot) before it writes SQL, and org
+  write-back renders from the SQL rows. The blocks of a share (`ShareProjection`) and
+  typed entity rows (`project_entities`) have no such ordering. Where it does not hold, a crash can yield a third end
   state — the birth reborn from the org mirror via boot ingest, carrying only
   file-representable facets, with store-only facets silently gone — which the PBT
   must either forbid (once the ordering lands) or classify as the disclosed
@@ -147,13 +154,14 @@ proof-gated paths may land.
   first thing to become durable.
 - **Atomic file replacement:** SATISFIED for every write through the port.
   `FileSystem::write` now *contracts* atomic replacement and both adapters
-  implement it: `RealFileSystem` via `fs_port::write_atomic_blocking` (sibling
+  implement it: `RealFileSystem` via `write_atomic_blocking` in `fs_port.rs` (sibling
   temp, target permissions carried over, rename over the target, temp dropped on
   failure), the in-memory double via the same two steps with an injectable
-  commit-boundary failure. Every port caller inherits it — org write-back
-  (`file_sync_controller.rs`), ingest normalization write-back, image
-  materialization. The sync-base JSON sidecar (`sync_base_store.rs`) writes
-  through the same helper. The temp is invisible to ingest on two independent
+  commit-boundary failure. Every port caller inherits it, among them the merge bases
+  (`base_sidecar.rs`) and image materialization. Org write-back and ingest
+  normalization (`file_sync_controller.rs`) use the port's conditional forms
+  `write_if_unchanged`, `write_new` and `write_swapping`, which also put a whole file
+  in place in one step. The temp is invisible to ingest on two independent
   counts (dot-prefixed → the `hidden(true)` walk skips it; non-`.org` → every
   org-relevance filter tests the extension), and a backend that pairs both
   rename sides now reads a from-outside-org-space rename as a `Create`, never as
@@ -164,8 +172,8 @@ proof-gated paths may land.
   ever sees an interior) comes from the rename alone.
   V5 discharged by inspection while auditing the callers: `SharedSnapshotStore`
   already writes every artifact it owns (snapshot, peers roster, port,
-  generation) as tmp → `fsync` → rename. Still open: the write-outruns-authority
-  ORDERING hole above is untouched by this — atomic application says nothing about *when* the mirror
+  generation) as tmp → `fsync` → rename. The write-outruns-authority
+  ORDERING above is a separate matter — atomic application says nothing about *when* the mirror
   becomes durable relative to its authority commit.
 - **Mint ordering:** already satisfied; guarded by the existing identity tests.
 - **Order-mint atomicity:** SATISFIED for the SQL block authority. Minting a
@@ -190,8 +198,7 @@ proof-gated paths may land.
   `BlockWriteField::parse`). Those filters compensated for a channel that should
   never have existed. The re-keys are now a TYPED field: `MintedPosition` travels
   whole (`into_parts`) to `create_row` / `place_row`, and per-op through
-  `BatchOp { position: Option<MintedPosition> }`; the map codec
-  (`into_params` / `decode_rekeys` / `order_rekey_statements`) is deleted. A data
+  `BatchOp { position: Option<MintedPosition> }`; no map codec exists. A data
   key literally named `_order_rekeys` is now inert — the writer never reads it, so
   it cannot reach the re-key channel (parse-don't-validate: the illegal state is
   unrepresentable). `prove_rekeys_are_siblings` survives as the in-process
@@ -220,8 +227,9 @@ proof-gated paths may land.
   row born in one INSERT inside one transaction is a tier-complete firing; the rule
   writers must keep is "never split one logical birth across transactions".
 - The saga/intent-log family is dropped entirely; crash recovery for mirrors is
-  re-projection — which exists today only as forward propagation and boot ingest;
-  the divergence-triggered repair loop is a named residual, not current code. The
+  re-projection — which exists today as forward propagation, boot ingest and the
+  comparison of Loro with SQL at the start of a session; a divergence-triggered repair
+  loop for files is a named residual, not current code. The
   machinery that does exist is already load-bearing.
 - The share-mount half-born case reclassifies as authority ambiguity: the on-disk
   marker (a mirror artifact) was treated as authoritative for mount existence while
@@ -240,9 +248,9 @@ proof-gated paths may land.
 
 - RESOLVED by ADR 0031: the per-type birth contracts live in the Holon-native
   transition catalog, which also brings the macro enforcement. This ADR is enforced
-  manually until that catalog's guard gate lands.
+  manually while `create` declares no guard there.
 - Ingest currently records file ownership AFTER accepting a file
-  (`file_sync_controller.rs:2367`) and gates only on echo-suppression/hash — with
+  (`FileSyncController::note_doc_home`) and gates only on echo-suppression/hash — with
   D3.1's atomic writes this is acceptable (nothing torn can come from our writer;
   what remains on disk is user intent by definition), but the ownership-before-
   ingest question stays open alongside the reunification residual (#34).
@@ -256,31 +264,35 @@ proof-gated paths may land.
 
 ## Validation log
 
-**V1 — is there a full boot-time Loro→SQL re-projection? Answer: NO.**
+**V1 — is there a full boot-time Loro→SQL re-projection? Answer: YES, for block rows.**
 
-Evidence (`crates/holon-loro/src/loro_sync_controller.rs:361-436`). `start_gated`
-registers `doc.subscribe_root` (line 391 — the callback extracts each commit's
-dirty facts and appends them to the projection's pending queue), fires ONE
-synthetic wake for startup drift, then spawns a task that waits on the boot gate
-and enters `run_loop()` (line 425). No branch walks the whole tree to rebuild SQL
-from the authority; the loop's only input is the incremental pending queue.
+Evidence (`LoroProjection::project_pass` in
+`crates/holon-loro/src/loro_sync_controller.rs`). Until `seeded` is set, a pass takes
+the full walk: it reads all blocks of the global and the layout document, reads the SQL
+rows, and writes the difference. Later passes read only the changed blocks, and fall
+back to the full walk when that is not safe (for example an unsettled read or a very
+large batch). A failed write clears `seeded`, so the next pass is a full walk again.
+`start_gated` fires one wake, and `run_loop` repeats a pass that did not converge a bounded number of times,
+then raises a visible condition.
 
-Consequence: SQL divergence is not self-healing at boot. Anything the mirror
-missed or mis-applied stays missing, so the D3 ordering hole is wider than the
-review assumed — it is not bounded by "the next boot repairs it".
+Consequence: a block row that is missing or wrong in SQL is repaired at the next boot.
+A surplus row is not always removed: an unsettled read withholds deletes, and until the
+projection is armed only rows of blocks that Loro tombstoned are deleted. So a row that
+reached SQL and not Loro can stay (the D3 ordering hole). The rows of a loaded share are left to the projection of that share. Typed entity rows are not compared.
 
-**V2 — is the mirror-outruns-authority window real? Answer: only for org files;
-the Loro authority is durable first.**
+**V2 — is the mirror-outruns-authority window real? Answer: not for the blocks of the
+global and the layout document; for the blocks of a share and for typed entity rows it
+is.**
 
-Evidence (`crates/holon-loro/src/loro_block_operations.rs:112-116`). `save_doc`
-awaits `LoroDocumentStore::save_all` synchronously, and every block op ends with
-`self.save_doc(...).await?` (call sites at lines 159, 241, 305, 718, 1036, 1147,
-1390, 1445, 1478, 1532). The `subscribe_root` callback only queues facts and
-notifies; SQL projection runs on the separately spawned `run_loop` task.
+Evidence. `LoroProjection::apply_ops` awaits `LoroDocumentStore::save_all` before it
+hands the batch to the SQL writer. Org write-back is driven by the `block` matview feed
+and renders through `CacheBlockReader`, which reads SQL. `project_entities` writes typed
+entity rows at the start of a pass, before that save. A share has one worker that saves
+its snapshot and another that writes its SQL rows, and neither waits for the other.
 
-Consequence: for the SQL mirror the window is closed by construction — the
-authority is durable before the projection is applied. Org write-back ordering is
-NOT covered by this measurement and stays unmeasured.
+Consequence: for the blocks of the global and the layout document, and their org files,
+the window is closed by construction. The operation itself does not save: a crash between the Loro commit and the next projection
+pass loses the change in the authority and in the mirrors together.
 
 **V3 — crash-injection over the order re-key mid-loop. Answer: MIS-ORDERING, not a
 benign later re-key — but only for some keyspaces, which is worse than either horn
@@ -311,21 +323,19 @@ benignly" as a defence for any future keyspace rewrite.
 did — fixed in increment A0 (commit `d4657d26`).**
 
 Evidence. Proposals are ordinary blocks recorded under `block:proposals`
-(`crates/holon/src/api/operation_engine.rs:2050-2056` — `coerce_to_proposal`;
-`:2143-2146` — `ensure_proposals_root`). A proposal block is parentless, so it
+(`coerce_to_proposal` and `ensure_proposals_root` in
+`crates/holon/src/api/operation_engine.rs`). A proposal block is parentless, so it
 homed `DocHome::Unresolved` and routed the authoritative bulk re-render: one
 proposal write re-rendered the whole vault.
 
-Fix: `route_homed_block` (`crates/holon-orgmode/src/di.rs:778-791`) drops
+Fix: `route_homed_block` (`crates/holon-orgmode/src/di.rs`) drops
 proposal blocks — `is_proposal_block` on the properties, `is_proposals_place` on
 the id/parent pair — BEFORE the `DocHome` match can pick `Recover` and arm the
 bulk pass. Rung `proposal_writes_do_not_amplify`, red at base (one proposal write
 wrote 6 vault files), green after.
 
-Latent residual: `HomedDiff::Remove` is key-only, so a proposal DELETION would
-still arm the bulk pass. No current op deletes a proposal (rejection arrives as an
-`Upsert` still carrying the proposal marker and is dropped), so this is latent,
-not live.
+A proposal DELETION arms no bulk pass either: its chain reaches the root with no page,
+so its home is `DocHome::Untracked`, and `route_remove` routes nothing for that home.
 
 ## Alternatives rejected
 

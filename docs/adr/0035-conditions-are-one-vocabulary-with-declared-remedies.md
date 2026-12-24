@@ -56,8 +56,8 @@ keeps both crates free of a storage backend and a frontend toolkit, so the
 vocabulary stays usable in a configuration that has neither.
 
 **The profile is declared per kind, as data.** `ConditionKind::profile()` is a
-total match returning severity, label, placement, the all-clear and the legal
-remedies. Four consequences were ratified individually in D121.a:
+total match returning severity, label, icon, placement, the all-clear and the
+legal remedies. Four consequences were ratified individually in D121.a:
 
 - **Severity is per kind, not per instance.** Per-instance severity is exactly
   what turned a colour lookup into a 22-arm match.
@@ -91,9 +91,11 @@ panic declares one into the crash history (D-crash-history.a), so its toast
 stays a one-line doorbell and the records are read in full behind it.
 
 **The all-clear is a typed moment.** `AllClear` names it: a `ClearingEvent`, a
-clean ingest, a remedy applied, an elapsed duration, or `UntilRestart`. The last
-is legal and disclosed as such — a condition true for the whole session should
-say so rather than disappear and look resolved.
+clean ingest, a faithful write-back render, a block that is in one file again, a
+block that leaves a file, a remedy applied, an elapsed duration, the end of the
+raising operation, or `UntilRestart`. The last is legal and disclosed as such —
+a condition true for the whole session should say so rather than disappear and
+look resolved.
 
 `ClearingEvent` is deliberately **not** `OpId`. A snapshot save, a SQL
 projection and a rehydration are internal moments with no dispatcher operation

@@ -20,8 +20,8 @@ fixes to it must be forward-compatible with this ADR).
 were served by one destructive mechanism: extract the subtree into its own
 LoroDoc, prune the source, leave a mount node. Root-share is therefore
 structurally impossible (empirically: silent UI collapse, dogfood 2026-07-20),
-live share sync is dead (`fork_at` on shallow-snapshot docs is unimplemented
-inside loro 1.11.1), and sharing degrades the owner's own vault (mounts, scars).
+live share sync needs a loro fork (`fork_at` on shallow-snapshot docs, §6),
+and sharing degrades the owner's own vault (mounts, scars).
 
 ## 2. First principles (ratified)
 
@@ -52,8 +52,8 @@ the owner side.
 
 ### Ratified sub-decisions
 
-- **D1 — crossings are deliberate.** Outdent on a *direct page child* becomes a
-  forbidden op (today it silently re-parents out of the page). Boundary
+- **D1 — crossings are deliberate.** Outdent on a *direct page child* is a
+  forbidden op: `outdent` refuses it with `PageBoundaryRefused`. Boundary
   crossings happen only by a deliberate placement: a drop or
   the placement picker (ADR 0031 UT3); crossings that add a **new
   audience** require explicit confirmation (Drive-style). Device-sync (self)
@@ -142,11 +142,13 @@ machinery, which this design removes from the critical path.
 
 ## 6. Loro fork/upstream decision (W2)
 
-`fork_at` on shallow-snapshot docs is a loro-internal gap (loro 1.11.1,
-crates.io). Ruling: check upstream issues/PRs/releases first — if unfixed,
+Holon builds against a loro fork (`[patch.crates-io]` in `Cargo.toml`) that
+implements `fork_at` on shallow-snapshot docs at or after the shallow root.
+Ruling: check upstream issues/PRs/releases first — if unfixed,
 **fork and contribute upstream** (cleaner than a private fork; precedent:
-turso). The same investment reopens live share sync
-(`loro_share_backend.rs:362`) and upgrades H4 rotation. Research artifact:
+turso). Live share sync depends on the fork (the projection worker in
+`crates/holon-loro/src/loro_share_backend.rs`), and so does the planned upgrade
+of H4 rotation. Research artifact:
 `loro-fork-shallow-research.md` (orchestrator session 2026-07-20).
 
 ## 7. Costs accepted (eyes open)

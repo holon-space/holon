@@ -37,8 +37,8 @@ first:
 1. **What is the marking, exactly?** Change-data-capture events look like
    tokens (they arrive, they trigger, they are consumed), and treating them as
    tokens is the obvious implementation shortcut.
-2. **Does the net exist anywhere?** Today the net is implicit — spread across
-   rule blocks, operation descriptors, and per-rule watchers. Nothing can be
+2. **Does the net exist anywhere?** Without a compiled net it is implicit — spread across
+   rule blocks, operation descriptors, and per-rule watchers — and nothing can be
    drawn, simulated, or checked for conflicts.
 3. **What refuses a firing?** Authorization is enforced; structural legality of
    the resulting marking is not. Placement rules live wherever a provider
@@ -142,7 +142,8 @@ honest list:
   seen rather than inferred.
 
 The projection's **arc language is the projection increment's design surface**,
-not fixed here. One extension is anticipated from review: **correlated
+not fixed here. One extension is in the arc language (`holon_net::CorrelatedGroup` in
+`crates/holon-net/src/net.rs`): **correlated
 multi-arc bindings** — a transition takes both a block and its parent as
 inputs, with variables unified across the arcs — which is the CPN-orthodox
 join and what expresses relational guards (a parent-hop predicate like
@@ -201,12 +202,15 @@ authorization (BoundaryEnforcer)  →  declared guards (GuardWorld)  →  net gu
 The net guard reads the derived projection and the durable marking, and
 returns one of: **confirm**, **refuse** (loud `Err`, never a silent drop), or
 **arbitrate** (the reserved slot for the fairness policies deferred in item 5).
+Today `net_guard::NetVerdict` has confirm and refuse only, and the one policy
+(`holon-app/src/move_guard.rs`) reads the stored blocks, the block profile and the
+capability profiles, not the net projection.
 It is the one place that knows what the resulting marking would be, which is
 why placement legality belongs to it and not to individual providers.
 
 In code it is the third **gate**, following the two existing gates' shape — an
 `Option<Arc<dyn …>>` field with a dedicated `enforce_*` method at their call
-site (`operation_dispatcher.rs:911-915`) — not a new interceptor abstraction
+site (`OperationDispatcher` in `crates/holon/src/api/operation_dispatcher.rs`) — not a new interceptor abstraction
 (Concerns §1). **Ruled (D12.a, 2026-08-24): the net guard stays a distinct
 gate.** It overlaps `GuardWorld` conceptually — both are enabledness — so both
 seams carry a comment stating when and how they unify: *when* the derived
@@ -221,11 +225,10 @@ when either half fails:
 - **Machinery containment** — a machinery block may not be moved out of the
   structure that owns it.
 - **Destination capability** — the destination's home must declare that it can
-  store an entity of the moved kind. This needs a *supported entity kinds*
-  clause in capability profiles; the existing `hosted_kinds` axis
-  (`Hierarchical` / `FreeStanding`, `crates/holon-capability/src/axes.rs:305`)
-  describes a shape, not a kind vocabulary, so it is a neighbour rather than
-  the field itself.
+  store an entity of the moved kind. The capability profile declares this in
+  `hosted_entity_kinds`; the neighbouring `hosted_kinds` axis
+  (`Hierarchical` / `FreeStanding`, `crates/holon-capability/src/axes.rs`)
+  describes a shape, not a kind vocabulary.
 
 **Two paths bypass the dispatcher by declaration, not by omission:**
 
@@ -330,7 +333,8 @@ invariant for structure, last-writer-wins for plain values, deterministic
 identity for idempotence.
 
 **Leased consumption is the opt-in coordination discipline**, and the only one
-that gives exclusion across processes or replicas:
+that gives exclusion across processes or replicas (today the code has no lease,
+no claims set and no `contest` declaration for tokens):
 
 - **begin-T** moves the input tokens into the in-flight place `<T>.Running`
   (§9.2) — ADR 0024's `in-transition` attribute shape, which exists for exactly
@@ -441,7 +445,7 @@ token yields to a user or agent that wants it.
 
 **Rules cannot shortcut the dispatcher.** This is structurally true today, not
 a policy to be enforced later: rule firing routes through `execute_operation`
-with `OpOrigin::Rule` (`crates/holon/src/api/holon_rule_watcher.rs:421-427`),
+with `OpOrigin::Rule` (`fire_emit` in `crates/holon/src/api/holon_rule_watcher.rs`),
 so the same seams that judge a user's intent judge a rule's.
 
 **The firing axiom, stated explicitly because implementations drift from it:**
@@ -513,11 +517,11 @@ blends the two.
 
 **NET-layers.a.** The net crates are three layers with a strict boundary:
 
-- `petri-net` (L0, planned): an ordinary coloured Petri net.
-- `petri-workflow` (L1, planned): workflow features compiled to L0;
+- `petri-net` (L0): an ordinary coloured Petri net.
+- `petri-workflow` (L1): workflow features compiled to L0;
   independent of Holon.
-- `holon-net` (L2): Holon values, the Loro store, Holon names, the derived
-  projection.
+- `holon-net` (L2): Holon values, the Loro store (planned), Holon names, the
+  derived projection.
 
 `holon-net` is the single instantiation point of the two generic crates.
 Reason: a kernel that knows no workflow feature and no Holon name keeps the
@@ -546,6 +550,11 @@ special case for producer choice, run state, retry, failure or undo. Worked
 examples and the experiment evidence are in the design note
 plans/PlacesTransitionsExpressions.md (holon-work). The layering and its
 evidence are in [PetriNetLayers.md](../Architecture/PetriNetLayers.md).
+
+Today the executor (`crates/petri-workflow/src/exec.rs`) keeps run state, retry
+counts and failure marks itself, an outside write puts a token without a firing,
+a data-class place cannot be consumed, a device-class place is refused at load,
+and `holon_storage_provider::StorageProvider` has test implementations only.
 
 **NET-level.a.** The firing rule is level semantics with interleaving, on L0
 (`petri-net`):
@@ -772,6 +781,7 @@ on other devices.
 - Every process-class place is observable: it exposes its marking (state, generation, cause, elapsed) as a watchable value. A consumer that waits observes the place; a snapshot read never waits.
 - A lowering of a derived place out of the net (a SQL row, a condition-bus entry) runs at one executor write site, in the commit that changes its inputs. A failed lowering raises a condition and is written again at the next commit; it is never only logged.
 - Reason: a live connection is state of the process, and the views that report it must be a function of that state. A token that keys the handle, an observable place and one lowering site make the report follow the state, with no hand-written status write.
+- Today `Shell::subscribe` (`crates/holon-net-shell/src/lib.rs`) wakes a reader on every change of the whole net; a place has no watchable value of its own, and each net's own code writes its conditions.
 
 #### 9.5 Watched sources (NET-watch.a, REV11-lockless.a, REV11-xfile.a, ARC-subjects.a)
 
@@ -813,7 +823,8 @@ on other devices.
   omits it with a disclosed per-block condition (for example "not in a.cook: an
   empty step cannot be written"). The base merge keeps an omitted block (base
   and file both lack it), so an omission never comes back as a deletion.
-- **`Base` and `Writing` are process class (Q4.a).** Durability is the merge-base
+- **`Base` and `Writing` are process class (Q4.a).** The net has no `Writing`
+  place: the marker `CatchUpWrite.Running` is that state. Durability is the merge-base
   sidecar and the file row, not the marking. Boot emits `DiskChanged` for every
   tracked file, so a write the crash cut off is a file that is Behind again: the
   next catch-up ingests or writes it. No `StateProbe` exists for it.
@@ -827,13 +838,17 @@ on other devices.
 - **The production subnet (WB-net.a).** One net per vault, subject = document
   (`crates/holon-filesystem/src/writeback_net.rs`). Places: `DiskChanged`,
   `OnDisk{hash}`, `Base{hash, authority}`, `Authority{hash}` (the hash
-  of the store's render of the document), `Refused{seen, authority}`. `Behind`
-  and `InSync` are derived. `ReadDisk` and `Resume` are auto. The catch-up is two auto,
+  of the store's render of the document), `Refused{seen, authority}`,
+  `Held{seen}` (a share mount file that Holon neither ingests nor writes),
+  `SlugRefused` (a file refused because another file declares one of its block
+  slugs), `SlugInputChanged` (an input of that check changed). `Behind` is derived; `InSync` is its
+  absence. `ReadDisk`, `Resume`, `ResumeHeld` and `RecheckSlug` are auto. The catch-up is two auto,
   effectful transitions: `CatchUpIngest` ingests a file that left the base, and
   `CatchUpWrite` makes one compare-and-set write of a store that left the base
   over a file at its base. Each has its own retry timer and count bound, so a
   write the disk refuses never holds back the ingest of new file content.
-  `Refused` inhibits both. `AcceptRemoval` and
+  `Refused`, `Held`, `SlugRefused` and `DiskChanged` inhibit both.
+  `DiscardFileEdit`, `KeepFileCopy` and `PublishHere` leave `Held` by hand. `AcceptRemoval` and
   `RewriteFromStore` are manual with `()` input and answer
   `ACCEPTED(occurrence)` (ops `writeback.accept_removal`, `writeback.rewrite_from_store`).
   The hash is `BaseSidecars::hash`.
@@ -874,7 +889,8 @@ slot, a candidate place and a swap — covers alternative providers of one
 interface, a late result, a provider the user switches at runtime, and a plugin
 that brings a better store. Evidence: `crates/holon-net/tests/net_rev2_storage.rs`
 on the real executor with fake providers, each property beside a naive net twin
-that is red for its own reason (#315). The worked examples, the rulings ledger
+that is red for its own reason (#315). Today only that test runs this net: no
+product net has a candidate place or a standby. The worked examples, the rulings ledger
 and what revision 2 replaces are in the design note section 14.
 
 Two terms. An **extension point** is a place with a contract (its token type)
@@ -1004,13 +1020,14 @@ after it.
 4. **`OperationDescriptor` → `Transition` rename.**
 5. **Quiescence detection and cross-rule fairness.** The net guard reserves
    the arbiter slot (§3); the policies that would occupy it are not chosen.
-6. **The declared-guard → arc-language merge gate.** Two primitives the arc
-   language deliberately lacks decide whether declared guards can ever compile
-   to arcs: a **correlated place predicate (relational hop)** — a place
+6. **The declared-guard → arc-language merge gate.** Two primitives decide
+   whether declared guards can ever compile to arcs: a
+   **correlated place predicate (relational hop)** — a place
    definition that references a second entity's attributes, correlated per
    firing (the shape of `parent(...)` guards) — and an **inhibitor over an
    uncorrelated place** — emptiness of a place as an enabledness condition
-   (the shape of negated `block_exists`). The unification in §3 is on the
+   (the shape of negated `block_exists`). The arc language has the first
+   (`holon_net::CorrelatedGroup`) and deliberately lacks the second. The unification in §3 is on the
    table only when both are expressible as arcs; while either is missing,
    declared guards stay a guard-side language.
 7. **Meta-transitions over the net's own structure** (§2). Which structural
@@ -1064,8 +1081,8 @@ after it.
 **First increment — three pieces, each independently useful:**
 
 1. **Declared marking deltas on operation descriptors.** Data only: every
-   transition states what it consumes, reads, and produces. Nothing consumes
-   the declarations yet, and ADR 0031's equality oracle is what keeps them
+   transition states what it consumes, reads, and produces. `derive_net`
+   compiles the declarations into the net, and ADR 0031's equality oracle is what keeps them
    truthful.
 2. **Projection derivation as a pure read artifact.** Compile rule blocks and
    descriptors into the net; run conflict and cycle detection over it. No
@@ -1097,34 +1114,36 @@ missing, then passes.
 These are inconsistencies noticed while recording the design. They are
 surfaced, not resolved.
 
-1. **"Third interceptor" is off by one.** The dispatcher already has two
+1. **"Third interceptor" is off by one.** Before the net guard the dispatcher has two
    pre-provider gates — `BoundaryEnforcer` (authorization, ADR 0028) and
-   `GuardWorld` (ADR 0031 declared guards) — called in that order at
-   `crates/holon/src/api/operation_dispatcher.rs:911` and `:915`. The net
-   guard is the **third gate**, making four stages including the provider.
+   `GuardWorld` (ADR 0031 declared guards) — called in that order by
+   `OperationDispatcher` (`enforce_boundary`, `enforce_guard`). The net
+   guard (`enforce_net_guard`) is the **third gate**. The write-tier gate and
+   the shape gate run after it, before the provider.
    Neither existing gate is called an "interceptor" in the code; both are
    `Option<Arc<dyn …>>` fields with dedicated `enforce_*` methods, and the net
-   guard should follow that shape rather than introduce an interceptor
-   abstraction.
+   guard follows that shape.
 
 2. **The declared-guard seam overlaps the net guard's job.** ADR 0031's
    `GuardWorld` already evaluates subject-bound relational predicates against
    the current world and refuses before the provider runs — which is
    "enabledness" under §8's own bridge table. Whether the net guard is a
    distinct seam or a *generalization* of `GuardWorld` (marking-aware, whole-
-   delta rather than subject-bound) is worth settling before both exist.
+   delta rather than subject-bound) is ruled in §3: it stays a distinct gate
+   (D12.a).
 
 3. **Undo's current storage is not what the design assumed.** The migration
    concern was framed as "history in process-local state". Measured: `UndoStack`
    is persisted per replica database through the `UndoStore` trait
-   (`crates/holon-core/src/undo.rs:39-44`), so it survives restarts. The real
+   (`crates/holon-core/src/undo.rs`), so it survives restarts. The real
    gap is *scope* — replica-wide and unsynced, versus the container-scoped,
    optionally-shared journal §7 requires.
 
-4. **Capability profiles have a neighbouring axis, not the needed one.**
+4. **`hosted_kinds` is a neighbouring axis, not the needed one.**
    `FidelityAxes::hosted_kinds` carries `Hierarchical` / `FreeStanding` — the
-   shape of a hosted thing, not a vocabulary of entity kinds. Whether the
-   destination-capability check extends this axis or adds a new one is open.
+   shape of a hosted thing, not a vocabulary of entity kinds. The
+   destination-capability check reads the separate field
+   `hosted_entity_kinds`.
 
 5. **Model.md invariant numbering.** The design discussion referenced
    "invariant 3" for the intent boundary. In the current Model.md, invariant 3

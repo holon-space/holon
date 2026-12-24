@@ -1,8 +1,8 @@
 # ADR 0025: Op-Grounded Projections and the Two Intent-less Boundaries
 
 **Status:** RATIFIED (Martin, 2026-07-12) — ROOT ITEM IMPLEMENTED (2026-07-12): per-block
-`Remove` deltas are threaded feed→writeback end-to-end. Since 2026-07-24 the routing is
-`LiveData::group_by` (stateful: element→last-owning-doc accumulator), so `di.rs` delivers
+`Remove` deltas are threaded feed→writeback end-to-end. The routing is
+`LiveData::home_by` (stateful: it keeps the owning document of each block), so `di.rs` delivers
 both feed removals AND cross-doc departures as `OrgRerender::Block { doc, Remove(id) }`
 directly to the owning doc, with the id sanctioned (`on_block_changed`); the former
 `on_block_removed` reverse lookup is deleted. Since 2026-08-01 the block-driven guard is

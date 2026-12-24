@@ -126,7 +126,7 @@ on a phone, use it for a week, and pair later without losing anything.
 Pairing a non-empty receiver does NOT merge two CRDT histories. Three steps run
 on the receiver before it joins replication:
 
-1. **Archive.** The receiver's `holon.loro` moves aside into a timestamped
+1. **Archive.** The receiver's `holon_tree.loro` moves aside into a timestamped
    archive directory. Nothing is deleted, so the step is reversible.
 2. **Bootstrap.** The receiver's document is CREATED by importing the owner's
    snapshot. Creating it by import is what makes a shallow (compacted) owner
@@ -165,7 +165,7 @@ nothing at all.
 
 ### 7. Unkeyed `BlobSig` is deferred; own-device pairing is direct iroh only
 
-`BlobSig` (module `acceptor` of `holon-sharing`) carries a blake3 digest
+`BlobSig` (module `sync_transport` of `holon-loro`) carries a blake3 digest
 with no sender authentication. Own-device pairing ships over direct iroh/QUIC
 only, where the QUIC peer identity is the authentication and the device list of
 §9 is the admission: a peer is admitted only when its authenticated key has an
@@ -179,8 +179,7 @@ security item, not a closed one.
 
 The pair (§1-§6) copies the owner's store to the receiver ONCE. Today nothing
 runs after that copy: no worker dials the other device, the receiver fetches
-from a throw-away network identity, and the owner serves the store only for the
-15 minutes of the offer. The two-instance property drives every sync round from
+from a throw-away network identity, and the owner's offer admits a new device for 15 minutes only. The two-instance property drives every sync round from
 its harness, so it cannot see that production has no driver. This section is
 the model for the missing part. Names marked "proposed" do not exist in code.
 

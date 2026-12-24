@@ -23,7 +23,7 @@ constructor, `for_page_under`, landed afterwards without amending the doc).
 scheme; page-ness is the `Page` tag), ADR 0015 §1a (entity identity vs element
 identity), ADR 0016 (occurrence-keyed focus identity — still **Proposed**),
 `docs/Architecture/Model.md` invariants 2/10/11,
-`docs/Architecture/Replication.md` §"ID policy" (line 59),
+`docs/Architecture/Replication.md` §2, row "ID policy",
 `archlint/smells/order_minting.toml` (the precedent this ADR copies).
 
 ---
@@ -31,6 +31,10 @@ identity), ADR 0016 (occurrence-keyed focus identity — still **Proposed**),
 ## Problem
 
 ### Identity is minted everywhere and owned nowhere
+
+This Problem section describes the revision of the census, `6252d5003e47`, with
+its paths and line numbers. Today Model.md invariant 13 states the rule, and
+`archlint/smells/identity_minting.toml` checks a part of it.
 
 An exhaustive census of every site in the tree that *decides what a thing's id
 is* (mint, derive, adopt, default, override, re-mint), taken at
@@ -175,9 +179,9 @@ The model to generalize already exists in the tree:
 instance, trust proposal, connector intent key), each with a fixed checked-in
 UUIDv5 namespace, each derived from typed newtype inputs (`RuleId`, `FiringKey`,
 `OutputSlot`), each with exactly one minting function and **no fallback arm** —
-`deterministic_block_id` (`:85`), `deterministic_instance_id` (`:106`),
-`deterministic_proposal_id` (`:126`), `deterministic_intent_key` (`:149`).
-`FiringKey::from_row` (`:50-62`) even excludes `_`-prefixed CDC columns because
+`deterministic_block_id`, `deterministic_instance_id`,
+`deterministic_proposal_id`, `deterministic_intent_key`.
+`FiringKey::from_row` even excludes `_`-prefixed CDC columns because
 their `Value` type differs between the Created and Updated paths and would
 otherwise "mint path-dependent ids and break cross-replica convergence". That is
 the standard every other family is now held to.
@@ -193,11 +197,11 @@ construction-witness note below.)
 
 | Derivation class | Owning constructor | Current users | Notes |
 |---|---|---|---|
-| **(a) convergent-by-path** | `PageId::for_path` (`crates/holon-api/src/link_parser.rs:158`), `PageId::for_page_under` (`:181`) | pages, journals | Same inputs → same id on every peer. Both funnel through the single canonicalization `segments` (`:138`) → `from_segments` (`:143`). `for_page_under` is hereby **ratified** as a sanctioned sibling of `for_path` (it treats the leaf as one segment because it comes from block *content*, a title, not a path). **The property belongs to the derivation, not to page-ness** — any name-addressable entity minted this way converges; today's users happen to be pages and journals. `from_segments` stays private-in-effect: `classify_link`'s direct call (`:268`) is a violation to burn down (see OQ2). |
-| **(b) unique-random** | `EntityUri::block_random()` (`crates/holon-api/src/entity_uri.rs:77`) | non-page blocks | Uniqueness by construction, no convergence. Hand-formatted `format!("block:{…}")` / `format!("{}:{}", entity_name, uuid)` are forbidden — go through the primitive. Which *component* is the minting boundary is settled by D1c (mode-selected executor, OQ1 resolved). |
+| **(a) convergent-by-path** | `PageId::for_path`, `PageId::for_page_under` (`crates/holon-api/src/link_parser.rs`) | pages, journals | Same inputs → same id on every peer. Both funnel through the single canonicalization `segments` → `from_segments`. `for_page_under` is hereby **ratified** as a sanctioned sibling of `for_path` (it treats the leaf as one segment because it comes from block *content*, a title, not a path). **The property belongs to the derivation, not to page-ness** — any name-addressable entity minted this way converges; today's users happen to be pages and journals. `from_segments` stays private-in-effect: `classify_link`'s direct call is a violation to burn down (see OQ2). |
+| **(b) unique-random** | `EntityUri::block_random()` (`crates/holon-api/src/entity_uri.rs`) | non-page blocks | Uniqueness by construction, no convergence. Hand-formatted `format!("block:{…}")` / `format!("{}:{}", entity_name, uuid)` are forbidden — go through the primitive. Which *component* is the minting boundary is settled by D1c (mode-selected executor, OQ1 resolved). |
 | **(c) deterministic-by-typed-inputs** | `crates/holon-api/src/effect_id.rs` (the four functions) | rule effect, template instance, trust proposal, connector intent key | Already exemplary; unchanged. Cited as the pattern for the whole ADR. |
-| **(d) positional** | — (no sanctioned owner) | `parser.rs:361-364` (`::src::`), `:475` (`::img::`), `crates/holon-markdown/src/logseq.rs:235-238` / `obsidian.rs:194-200` (`::b::`) | **Reclassified as a DEFECT CLASS to burn down, not a family.** Deriving identity from ordinal position means reordering re-assigns identity. No sanctioned constructor exists or will; every site is debt (burn-down sequencing in OQ4). |
-| **(e) doc / file id** | `generate_file_id` (`crates/holon-org-format/src/parser.rs:44-51`) | transient parse-time only | Unchanged. `generate_file_id`, `generate_file_id_from_relative_path` (`:54-56`). `file:` is **transient, parse-time only** (ADR 0014): a `file:` id that reaches the DB is a defect. |
+| **(d) positional** | — (no sanctioned owner) | `emit_section_children` in `crates/holon-org-format/src/parser.rs` (`::src::`, `::img::`), `crates/holon-markdown/src/logseq.rs` / `obsidian.rs` (`::b::`) | **Reclassified as a DEFECT CLASS to burn down, not a family.** Deriving identity from ordinal position means reordering re-assigns identity. No sanctioned constructor exists or will; every site is debt (burn-down sequencing in OQ4). |
+| **(e) doc / file id** | `generate_file_id` (`crates/holon-org-format/src/parser.rs`) | transient parse-time only | Unchanged. `generate_file_id`, `generate_file_id_from_relative_path`. `file:` is **transient, parse-time only** (ADR 0014): a `file:` id that reaches the DB is a defect. |
 
 **`PageId` is a construction-witness, not a second id type.** `PageId` is a
 newtype *witness* over the single `block:` id space that records **how** an id
@@ -208,7 +212,7 @@ attests to, not of the entity being a page.
 
 Out of scope, deliberately: **element identity** (`(EntityUri, Occurrence)`,
 ADR 0015 §1a / ADR 0016) is a render-slot identity, not entity identity, and
-`RowIdentity` (`crates/holon-api/src/widget_spec.rs:195-198`) is query-result row
+`RowIdentity` (`crates/holon-api/src/widget_spec.rs`) is query-result row
 keying. Both are correct as they stand and are not governed by this ADR. So is
 the cross-system entity *resolution* concern (`IdentityProvider`, merge/propose/
 accept/reject) tracked in the vault as G2 work — that is entity **matching**, not
@@ -229,6 +233,11 @@ a periodic tick — must not error-storm: they treat a collision-`Err` as
 **already-satisfied**, skipping with a single disclosed log rather than
 re-raising an error every cycle.
 
+Today the generic `create` op refuses with `IdentityCollision`, and the rule
+watcher skips that firing. For a path-derived page id, org ingest and a link
+click do not refuse: `holon_api::page_slot` gives the new page the next free id
+along the `PageId::for_path_beside` chain.
+
 **End-state (RULED 2026-07-26):** the **first** creation of a name-addressable
 entity stays **convergent-by-path**. A **recreate at a freed/collided path mints
 UNIQUE-RANDOM** and binds the name to that id through the existing name→id
@@ -237,6 +246,10 @@ resolution machinery (`resolve_page_name` / the junction `resolved_id`) — so t
 construction. Cross-peer concurrent recreate-at-the-same-freed-path then yields
 two random ids, the rare shape the existing `(name, parent)` repair already
 covers, confined to that corner instead of being the general regime.
+
+This is the target. Today `PageId::for_path_beside` derives the second id from
+the path and the id already held, and no code repairs a duplicate `(name, parent)`
+pair.
 
 **The prior open question — a "convergent disambiguation input" (a suffix such
 that every peer disambiguates a collision identically) — is RESOLVED AS
@@ -254,11 +267,17 @@ mode-selected implementations**: a Turso-backed impl, a Loro-backed impl, and a
 standalone **pure** impl (unique-random only; for storeless contexts such as the
 `holon-markdown` converters). The active implementation is reached through a
 consolidator DI accessor cloning the `order_key_minter` pattern
-(`crates/holon-core/src/traits.rs:886`). Org ingest is **not** a fourth minter:
+(`crates/holon-core/src/traits.rs`). Org ingest is **not** a fourth minter:
 a separate org **INGEST-RESOLUTION** trait resolves `Recognized | AdoptForeign |
 NeedsMint`, and its `NeedsMint` arm delegates to the *active* minter —
 consistent with `Replication.md`'s ID-policy row (org = AcceptForeign +
 mint-on-new).
+
+Today the trait is `IdentityMinting` (`crates/holon-api/src/identity_minting.rs`)
+with one implementation, `SqlOperationProvider`, reached through
+`identity_minter()`. The Loro-backed and the pure implementation and the
+ingest-resolution trait are not built. `LoroBackend` and the org parser call
+`Uuid::new_v4` themselves.
 
 **The principle, stated explicitly: the mode selects the mint EXECUTOR, never
 the id VALUE.** Ids must agree across modes and peers; order never had to.
@@ -281,25 +300,26 @@ checkable:
    replay, an undo/redo, or a re-ingest must reproduce the *same* id, never a
    fresh one. The 721-copy group is exactly this rule being violated.
 2. **Hand-formatting an id string.** `format!("block:{…}")`,
-   `format!("{}:{}", entity_name, uuid)`, and string-level prefixing such as
-   `ensure_block_prefix` (`frontends/mcp/src/tools.rs:179-185`) bypass the
+   `format!("{}:{}", entity_name, uuid)`, and string-level prefixing bypass the
    constructor and its guards. Go through the owning type.
 3. **Minting outside a sanctioned boundary component.** In particular, a
    frontend never mints entity identity
-   (`frontends/gpui/src/views/editor_view.rs:1507` is a violation to burn down),
-   and `Default` impls never mint (`crates/holon-api/src/block.rs:375`).
+   (the image paste in `frontends/gpui/src/views/editor_view.rs` and the
+   creation-slot newborn in `crates/holon-frontend/src/reactive.rs` are
+   violations to burn down), and `Default` impls never mint (`Default for Block`
+   in `crates/holon-api/src/block.rs` does, and is debt).
 4. **Adopting an id from a non-boundary source, or overwriting an existing id in
-   place.** `set_external_id` (`crates/holon-loro/src/loro_backend.rs:3245-3260`)
+   place.** `set_external_id` (`crates/holon-loro/src/loro_backend.rs`)
    rewriting `STABLE_ID` from a foreign system's id is the canonical example.
-   Foreign ids belong in a mapping (`Replication.md:59`'s `OwnForeign(map)`
+   Foreign ids belong in a mapping (`Replication.md`'s `OwnForeign(map)`
    policy), never written over an entity's own identity.
 5. **Encoding page-ness, or any other classification, in the id.** ADR 0014:
    page-ness is the `Page` tag, exclusively.
 6. **Silent substitution or defaulting.** `LiveDocumentManager::create`
-   (`turso_seams.rs:552-566`) discarding the caller's `PageId`-minted id at
-   `debug!` level violates the project's fail-loud rule; so does
-   `EntityUri::from_raw` (`entity_uri.rs:194-218`) silently re-scheming an
-   unparseable string as `block:<garbage>`.
+   (`crates/holon-app/src/turso_seams.rs`) discarding the caller's
+   `PageId`-minted id at `debug!` level violates the project's fail-loud rule; so
+   does `EntityUri::from_raw` silently filing a string without a scheme as
+   `block:<string>`.
 
 **Required where an override is legitimate:** a *stated precedence chain*, in
 this ADR or an amendment, not only in code comments. Today's page precedence,
@@ -308,16 +328,17 @@ reconstructed from the code, is:
 > companion-folder `#+ID` ≻ file `#+ID:` ≻ `PageId::for_path`
 
 — with the disclosed non-resolution that an **already-existing** `(parent,
-title)` page beats all three, and the disagreement is only WARN-logged
-(`file_sync_controller.rs:1196-1220`). That precedence is hereby recorded as the
-intended rule; the unresolved contention case is OQ3.
+title)` page beats the companion id and the path-derived id.
+`resolve_dir_page_chain` (`crates/holon-filesystem/src/file_sync_controller.rs`)
+logs the disagreement with a companion id at WARN and reports it through
+`companion_page_id_overruled`. A file's own `#+ID:` is kept beside such a page
+(`create_forcing_id`). That precedence is hereby recorded as the intended rule;
+the unresolved contention case is OQ3.
 
 ### D3 — The invariant is stated where agents read it
 
-`docs/Architecture/Model.md` gains an identity invariant (13) stating the
-minting monopoly, worded parallel to invariant 2's "Monopolist of order". Until
-that lands, this ADR is the statement of record. (This ADR does not itself edit
-Model.md.)
+`docs/Architecture/Model.md` invariant 13 states the minting monopoly, parallel
+to invariant 2's "Monopolist of order".
 
 ---
 
@@ -328,21 +349,22 @@ order/identity asymmetry.** This ADR is not satisfied until the lint exists.
 
 ### The lint
 
-A new smell `archlint/smells/identity_minting.toml`, modelled directly on
+The smell `archlint/smells/identity_minting.toml`, modelled directly on
 `archlint/smells/order_minting.toml`, with the same four structural elements:
 
 1. **A pattern** matching id minting: `Uuid::new_v4` in a context that produces
    an entity id, `EntityUri::block_random`, and hand-formatted
-   `format!("block:{…}")` / `format!("{}:{}", …uuid…)` shapes.
+   `format!("block:{…}")` / `format!("{}:{}", …uuid…)` shapes. Today the pattern
+   matches only calls of `EntityUri::block_random` and `Uuid::new_v4`.
 2. **A named owner in the header comment** — the `## Decision` table above, with
    the same "route the intent through the owner instead" instruction that
    `order_minting.toml` gives for `BlockOrdering`.
 3. **An explicit `exclude` list enumerating today's sites, each with a written
-   reason.** The defining modules (`entity_uri.rs`, `link_parser.rs`,
-   `effect_id.rs`) are permanent exclusions; every other entry is a debt entry
+   reason.** The defining modules (`entity_uri.rs`, `effect_id.rs`,
+   `identity_minting.rs`) are permanent exclusions; every other entry is a debt entry
    naming why it is still there. Non-entity uuid mints (session handles, temp
-   paths, watch tokens — `crates/holon-loro/src/container_registry.rs:268`,
-   `frontends/mcp/src/server.rs:407`, `:440`, and similar) are excluded as
+   paths, watch tokens — `crates/holon-loro/src/container_registry.rs`,
+   `frontends/mcp/src/server.rs`, and similar) are excluded as
    out-of-family, not as debt.
 4. **An `// ALLOW(identity_minting): <reason>` escape** for in-line
    justification, matching `// ALLOW(order_minting): <reason>`.
@@ -363,6 +385,12 @@ random id never collides with anything, so nothing at the mint site stops a
 sanctioned caller from minting for a thing that already exists. Recognition is
 the cure; the lint and traits are prophylaxis against the next mint site.
 
+Today `recognize_derived_id` (`crates/holon-api/src/identity_recognition.rs`)
+compares the title of an id's holder with the requested title. The org parser
+mints before recognition. `TieredMatcher` then maps the fresh id onto an
+unclaimed stored block of the same page with equal content; without one, the
+fresh id stays.
+
 ### Witness types complement the lint at the type level
 
 **[Added 2026-07-26.]** The lint sees textual mint *expressions*, not id data
@@ -376,56 +404,49 @@ longer typechecks into a create); and `address_of` returns a non-creatable
 closes the caller-supplied-id-string back door that a regex structurally cannot
 see.
 
-### Precondition: the arch gate cannot currently fail
+Today the witness types exist in `identity_minting.rs`. Only
+`SqlOperationProvider::create_row` builds a `CreateId`, inside the function; the
+create operation still takes the id as a string parameter.
 
-`justfile:475-476`:
+### Precondition: the arch gate can fail
 
-```
-analyze-arch:
-    ./archlint/archlint --all 2>&1 | tee /tmp/holon-analyze-arch.log
-```
-
-The recipe pipes into `tee` without `set -o pipefail`, so the recipe's exit
-status is `tee`'s — **always 0**. `analyze-arch` reports green on a red archlint
-run. This is the same false-green class as the four recipes fixed in
-`2b021fd3f8`. **Fixing this recipe is a precondition for the `identity_minting`
-lint to mean anything**; until it is fixed, adding the lint changes nothing that
-CI can observe. (This ADR does not itself edit the justfile.)
+The recipe `analyze-arch` in the `justfile` pipes archlint into `tee` under
+`set -euo pipefail`, so a red archlint run fails the recipe. **This is a
+precondition for the `identity_minting` lint to mean anything**: without
+`pipefail` the exit status is that of `tee`, always 0.
 
 ---
 
 ## Consequences
 
-- **The burn-down is incremental and independently landable.** Each of the ~19
-  block-id sites is a separate exclusion entry; each removal is a small PR that
-  routes one site through the owner and deletes one line from the toml. No big-
-  bang refactor, and progress is measurable as a monotonically shrinking list.
+- **The burn-down is incremental and independently landable.** Each debt entry
+  of the exclude list names a file that still mints outside the authority; each
+  removal is a small PR that routes the sites of one file through the owner and
+  deletes one line from the toml. No big-bang refactor, and progress is
+  measurable as a monotonically shrinking list.
 - **Stopping the pump precedes any dedup migration.** Deduping the vault while
-  `parser.rs:741` still re-mints on every parse just refills it — the 5.5-hour
-  spread of the 721-copy group is the measurement of how fast. Order of work:
-  (1) close the id-less-headline re-mint carve-out **and** the re-ingest loop
-  that drives it (both halves -- see the motivating incident), (2) verify on the
-  live vault that duplicate counts have stopped growing, (3) only then run a
-  dedup migration, and that migration must cover **blocks**, not only `Page`s,
-  since `dedup_pages` would fix 0 of the 5,787 rows. The block-level migration
-  needs a dry-run mode, which `dedup_pages` does not have: the tail of the
-  duplicate distribution is ambiguous (`Frontends` x4, `Holon` x2 may be
-  legitimate) where the 721- and 365-copy groups plainly are not.
-- **`dedup_pages` needs a decision.** It has no production caller. Either it
-  gains one (boot health sweep / MCP maintenance op) or it is deleted as
-  unreachable; leaving a ruled repair as dead code misrepresents the system's
-  state to the next agent.
+  `extract_or_generate_id` still re-mints on every parse just refills it — the
+  5.5-hour spread of the 721-copy group is the measurement of how fast. Order of
+  work: (1) close the id-less-headline re-mint carve-out **and** the re-ingest
+  loop that drives it (both halves -- see the motivating incident), (2) verify
+  on the live vault that duplicate counts have stopped growing, (3) only then
+  run a dedup migration, and that migration must cover **blocks**, not only
+  `Page`s, since the census found a single duplicated `Page` pair. The
+  block-level migration needs a dry-run mode: the tail of the duplicate
+  distribution is ambiguous (`Frontends` x4, `Holon` x2 may be legitimate) where
+  the 721- and 365-copy groups plainly are not. Today `poll_new_files` skips a
+  new file whose ingest failed until the file changes, which stops the loop
+  within a session; the parser still mints on every parse.
 - **Two page-creation routines must become one.** `resolve_dir_page_chain` and
   `get_or_create_by_name_chain` cannot both stay reachable — a replacement that
   did not remove what it replaced is exactly the hazard the project's own
   refactoring rule forbids.
 - **The PBT `IdResolver` is the measurement of the drift, and should shrink with
-  it.** `crates/holon-integration-tests/src/pbt/op_write_cap.rs:43-47` exists
-  solely because the SUT mints ids the oracle cannot predict; its own doc says so
-  (`:53-56`). Relatedly, a test-only id shape (`block::split-N`) has forced a
-  carve-out into the *production* URI parser (`entity_uri.rs:206-213`) — prod
-  identity semantics coupled to test scaffolding, which the burn-down should
-  retire.
+  it.** `IdResolver` in `crates/holon-integration-tests/src/pbt/op_write_cap.rs`
+  exists solely because the SUT mints ids the oracle cannot predict. Relatedly,
+  a test-only id shape (`block::split-N`) has forced a carve-out into the
+  *production* URI parser (`EntityUri::schemed`) — prod identity semantics
+  coupled to test scaffolding, which the burn-down should retire.
 - **Some cost is accepted.** Routing every mint through an owner is more
   ceremony than `Uuid::new_v4()` at the call site, and the lint will occasionally
   fire on a legitimate new case. The `ALLOW` escape plus a reasoned exclusion
@@ -447,49 +468,48 @@ no ruling for them and this ADR will not manufacture one.
   mints, delegating its `NeedsMint` arm to the active minter. The mode selects
   the mint *executor*, never the id *value* — ids must agree across modes and
   peers; a consolidator handover is identity-preserving.
-- **OQ2 — the `from_segments` bypass in `classify_link`** (`link_parser.rs:268`)
+- **OQ2 — the `from_segments` bypass in `classify_link`** (`link_parser.rs`)
   produces an optimistic link-target id for input that `for_path` would reject
   (`[[a//b]]`). The write is refused downstream, but the link *mark* still
   carries the ghost id. Fail-loud at parse, or keep the optimistic id and accept
   a mark that can never resolve?
 - **OQ3 — the companion-`#+ID`-vs-existing-page contention has no runtime
-  resolution** (`file_sync_controller.rs:1196-1220`): first writer wins, the
-  disagreement is WARN-logged, repair is deferred to a migration that does not
-  run. What is the resolution rule?
+  resolution** (`resolve_dir_page_chain`): first writer wins, the
+  disagreement is WARN-logged and reported, repair is deferred to a migration
+  that does not exist. What is the resolution rule?
 - **OQ4 — positional identity.** Four families derive identity from ordinal
-  position (`parser.rs:361-364`, `:475`, `logseq.rs:235-238`,
-  `obsidian.rs:194-200`), so reordering re-assigns identity. Two different infix
+  position (`emit_section_children` in `parser.rs`, `logseq.rs`,
+  `obsidian.rs`), so reordering re-assigns identity. Two different infix
   conventions (`::src::`/`::img::` vs `::b::`) exist for the same idea. Is
   positional derivation acceptable for these child families, or is it a defect
   class to close?
 - **OQ5 — the two `block:`-scheme identity spaces inside Loro.** A node has both
   a `STABLE_ID` (`block:<uuid>`) and a TreeID address
-  (`block:{peer}:{counter}`, `loro_backend.rs:299-303`), and
-  `resolve_to_tree_id` (`:3209-3220`) picks between them by *string shape*. No
+  (`block:{peer}:{counter}`, `tree_id_to_uri` in `loro_backend.rs`), and
+  `resolve_to_tree_id` picks between them by *string shape*. No
   live cross-crate caller today, so it is latent — but the resolver precedence
   runs on every write.
-- **OQ6 — three id-string normalizers with different strictness read the same
-  `id` column:** `entity_uri_from_id_str` (permissive,
-  `widget_spec.rs:56-60`), `row_id`/`uri_from_row` (strict `Result`,
-  `crates/holon-api/src/lib.rs:661-682`), and `ensure_block_prefix`
-  (string-level, `frontends/mcp/src/tools.rs:179-185`). Which is canonical?
-- **OQ7 — `EntityUri::from_raw` is still infallible** (`entity_uri.rs:194-218`),
-  silently inventing `block:<garbage>`; the fail-loud conversion to `Result` was
-  chosen but never landed (184 call sites). Related: `EntityUri::new`'s
-  double-scheme guard and `EntityName::new`'s scheme-validity check are both
-  `debug_assert!` (`entity_uri.rs:40-48`, `crates/holon-api/src/types.rs:31-55`)
-  and therefore absent in release builds — and `EntityName` feeds the block-id
-  mint at `sql_operation_provider.rs:2436`.
+- **OQ6 — several readers of the `id` column differ in strictness:**
+  `row_id_of` (`crates/holon-api/src/widget_spec.rs`) accepts a bare id as a
+  block id and names an unusable one, and `row_id`/`uri_from_row`
+  (`crates/holon-api/src/lib.rs`) return a strict `Result`. Which is canonical?
+- **OQ7 — `EntityUri::from_raw` is still infallible**: it files a string without
+  a scheme as `block:<string>` and panics on one that forms no URI. The fallible
+  forms are `try_from_raw` and `try_from_raw_param`. The fail-loud conversion of
+  `from_raw` itself to `Result` was chosen but never landed. Related:
+  `EntityUri::new`'s double-scheme guard and `EntityName::new`'s scheme-validity
+  check are both `debug_assert!` (`entity_uri.rs`,
+  `crates/holon-api/src/types.rs`) and therefore absent in release builds.
 - **OQ8 — `holon-sharing`'s identity types are unencapsulated.** `BlockId`,
   `ContainerId`, `CrossingId`, `PolicyEditId` are `pub String`
-  (`crates/holon-sharing/src/types.rs:13-14` and following) while the module doc
-  three lines above claims parse-don't-validate. They are a parallel string space
+  (`crates/holon-sharing/src/types.rs`) while the module doc
+  above them claims parse-don't-validate. They are a parallel string space
   with no checked conversion to `EntityUri`.
 - **OQ9 — the block→page identity fork was never ruled.**
   `docs/Plans/BlockToPageTransform-Options-2026-07-17.md:282` poses it (preserve
   the block's id, or mint a new page id?); the implementation chose "mint a new
   page id" via `PageId::for_page_under`
-  (`sql_operation_provider.rs:3020`). D1 ratifies the *constructor*; whether that
+  (`sql_operation_provider.rs`). D1 ratifies the *constructor*; whether that
   was the right semantic choice is still Martin's call.
 
 ---
@@ -498,12 +518,12 @@ no ruling for them and this ADR will not manufacture one.
 
 **A — Keep point-patching each defect as it is found.** This is what has been
 happening, and the patches are individually correct. The redo re-mint fix at
-`crates/holon/src/api/operation_engine.rs:1237-1251` is the clearest example: a
+`crates/holon/src/api/operation_engine.rs` is the clearest example: a
 `create` whose caller omitted `id` has one minted by the provider, the stored
 forward op lacks it, so redo would re-mint and dangle every reference — the fix
 grafts the minted id off the *inverse* op onto the redo op. It works. It is also
-gated on `op_name == "create"` (`:1245`) and fires only on the single-op branch,
-so it does not compose: `split_block` (`traits.rs:1232`) also mints and returns
+gated on `op_name == "create"` and fires only on the single-op branch,
+so it does not compose: `split_block` (`traits.rs`) also mints and returns
 its id in the op *response* rather than in params, and is not covered. Every such
 patch reconstructs, after the fact, an id that a single minting boundary would
 never have lost. Rejected: it treats the symptom, does not shrink the surface,

@@ -49,7 +49,10 @@ family (`#[affects]`, `#[placement]`, `#[menu_exposure]`, `#[boundary_behavior]`
 `#[require]` — note `target_scope` is hardcoded to `TargetScope::Block` in the macro, not
 a parsed attribute), extended with guard and arc declarations. The macro's
 output is a plain, serializable value on `OperationDescriptor`. One declaration, every
-consumer derived.
+consumer derived. The guard and arc attributes are `#[require]`, `#[reads]`, `#[emits]`
+and `#[marking_delta]`. Today an operation that no trait declares carries the same fields
+in a hand-written descriptor, `holon_net::derive_net` compiles the catalog into the
+derived net, and `holon-engine` does not read the catalog yet.
 
 ### Why option (b) was refused
 
@@ -75,11 +78,13 @@ becomes a runtime lookup miss instead of a compile error.
 These are binding on every increment (they predate this ADR; it restates them so they
 are enforceable in-repo):
 
-1. **The Petri net coordinates Holon, also on the live dispatch path.** Today the
-   net evaluates guards and ranks tasks; it does not yet plan or run transitions
-   on the live path. The direction is that a pull planner also runs at boot and
-   pure transitions run inline, while effectful transitions always go through the
-   normal dispatcher
+1. **The Petri net coordinates Holon, also on the live dispatch path.** Today `holon-petri`
+   ranks tasks, and some subsystems (file write-back, the device key) run their
+   own nets in the `petri-workflow` executor. The dispatcher evaluates a declared
+   guard with a SQL query. The net derived from the catalog does not guard, plan or
+   run an operation on the live dispatch path. The direction is that a pull planner
+   also runs at boot and pure transitions run inline, while effectful transitions
+   always go through the normal dispatcher
    ([Vision-PetriNetCoordination.md](../Architecture/Vision-PetriNetCoordination.md)).
    Simulation works only on a copy and never writes the real state. A plan commits
    only when its transitions fire through the dispatcher. Guard evaluation stays a
@@ -140,7 +145,7 @@ string parser (`Guard::parse`), an in-memory `evaluate()` over an `InMemoryWorld
 `to_sql()` compiler against a projection-owned `SchemaAbstraction`, and a
 mutation-proven in-memory ≡ SQL agreement PBT (`holon-advice/tests/pattern_agreement.rs`).
 Its first consumer is already the ADR 0024 user rule block surface
-(`holon-advice/src/holon_rule.rs`, the `when:` guard string).
+(`holon-rules/src/lib.rs`, the `when:` guard string).
 
 The catalog therefore does **not** introduce a guard AST. It adopts that one. Two
 consequences follow and are binding:
@@ -186,9 +191,9 @@ untruthfulness: the set may never outrun its oracle.
 
 ### Ruled: op-precondition guards are RELATIONAL-ONLY (P6=A)
 
-`holon_pattern::pattern::Subject` is `Block | Clock`, and a guard evaluates by iterating
-that relation and returning bindings — "enabled" means at least one binding. An op
-precondition such as "this parameter is non-empty" iterates nothing and binds nothing.
+`holon_pattern::pattern::Subject` is a block, the clock or a declared relation, and a
+guard evaluates by iterating that relation and returning bindings — "enabled" means at
+least one binding. An op precondition such as "this parameter is non-empty" iterates nothing and binds nothing.
 The open question was whether the catalog's guards gain a parameter subject.
 
 **They do not.** A guard is a predicate over the state the op touches; **parameter
@@ -270,8 +275,8 @@ repair-by-re-derivation for file mirrors stays blocked exactly as ADR 0030 state
   current state. `crates/holon/tests/block_op_catalog_parity.rs` asserts something
   narrower: that *catalog-owned bespoke* descriptors are byte-identical across the two
   providers. It does not assert "every advertised op has a catalog entry". Promoting it
-  is blocked until the exhaustiveness set is substantially complete — with one op in the
-  set, the refusal would reject essentially every op in the system.
+  is blocked until the exhaustiveness set is substantially complete — the refusal would
+  reject every op that declares no arcs.
 - What this deliberately does NOT do: it does not prove a provider body opens a
   transaction, nor that no write escapes it. That obligation stays with ADR 0030's
   fault-injection PBT. A typestate firing token would make a forgotten guard a *compile*

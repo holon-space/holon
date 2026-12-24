@@ -11,7 +11,7 @@ support boundary), ADR 0019 (CapMap dependency injection),
 
 ## Problem
 
-`ReferenceState` (`crates/holon-integration-tests/src/pbt/reference_state.rs:325`)
+`ReferenceState` (`crates/holon-integration-tests/src/pbt/reference_state.rs`)
 holds the subsystem-private fragments `loro: LoroRefExt`, `files:
 FileAdapterState`, `mcp: MCPServerActorState` as plain named fields.
 PbtCompositionDesign §5.5 sketches, as backlog item (b), an *open registry* so a
@@ -132,12 +132,12 @@ possible later upgrade *after* §8.9 proves inventory in the transition registry
 
 ## Key files
 
-`crates/holon-integration-tests/src/pbt/reference_state.rs` (:325 struct, :383
-`Resolved`, :436 `with_resolved_doc_uris`),
-`crates/holon-integration-tests/src/pbt/ref_caps/peers.rs` (the 123-line cap
-chokepoint), `crates/holon-loro-testing/src/ref_ext.rs` (Clone seams :22–40,
-`clock_feed` :108, `shadow_catch_up_primary(&self)` :442),
-`crates/holon-pbt-core/src/composition.rs` (CapMap :124 — `#[derive(Default)]`,
+`crates/holon-integration-tests/src/pbt/reference_state.rs` (struct,
+`Resolved`, `with_resolved_doc_uris`),
+`crates/holon-integration-tests/src/pbt/ref_caps/peers.rs` (the cap
+chokepoint), `crates/holon-loro-testing/src/ref_ext.rs` (Clone seams,
+`clock_feed`, `shadow_catch_up_primary(&self)`),
+`crates/holon-pbt-core/src/composition.rs` (CapMap — `#[derive(Default)]`,
 not Clone), `docs/Testing/PbtCompositionDesign.md` §5.3/§5.5/§8.9,
 `docs/Plans/RefStateSplit-2026-07-12.md` §3 Increment 6.
 

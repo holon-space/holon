@@ -9,7 +9,7 @@ three-OS feasibility research
 **Relates to:** ADR 0015 (canonical vs display placement — the desk extends its
 P2 contract), ADR 0016 (occurrence-keyed focus authority — the desk's rendering
 prerequisite), ADR 0024 (PN actions — time-as-data for arrivals/sweeps),
-`docs/Architecture/Model.md` (five layers, invariants 1–12).
+`docs/Architecture/Model.md` (five layers, invariants).
 
 ## Problem
 
@@ -48,7 +48,7 @@ block properties:
 No new edge type, junction table, parser, or writer. (A senior review of this
 ADR's first draft found that a `desk → block` *edge with structured payload* —
 the draft's design — does not exist as machinery: `EdgeField`/`EdgeFieldUpdate`
-(`crates/holon-api/src/edge_field.rs:105-116`) supports only flat target sets
+(`crates/holon-api/src/edge_field.rs`) supports only flat target sets
 mapped to two-column junctions. The placement block uses only shipped
 primitives instead; the edge design is Rejected below.)
 
@@ -75,7 +75,7 @@ untouched: the referent's sibling order never depends on desk state; the
 placement block's own order is minted by the consolidator like any block's.
 
 **Row-key safety for non-editable cards (pre-P2):** GPUI keyed rows map to
-`(EntityUri, Occurrence::Canonical)` (`reactive.rs:617-625`), so a desk card
+`(EntityUri, Occurrence::Canonical)` (`ReactiveRowSet::keyed_signal_vec`), so a desk card
 rendering a ref-known id must never share a `ReactiveRowProvider` with the main
 panel or the keys collide regardless of editability. The desk renders in its
 own panel with its own provider instance; `inv-main-panel-rows-match-focus`
@@ -139,19 +139,20 @@ Query-authoring constraints (code-verified 2026-07-13):
 - `now` is a **JOIN against the `clock` relation** (`holon-api/src/clock.rs`,
   `holon-turso/sql/schema/clock.sql`), never `date('now')` — Turso IVM rejects
   non-deterministic expressions when the query is matview-ized by
-  `watch_query` (BugFunnel F4). One-shot queries would pass; the desk's watched
-  source block would not.
+  `watch_query` (BugFunnel F4). One-shot queries pass; a watched
+  source block falls back to eager re-execution, disclosed as degraded.
 - **Hard dependency disclosed:** the time-critical ramp fires when the clock
-  relation *beats* (ADR 0024's clock effect writing time-as-data). Without the
-  clock beat wired, the gate degrades — visibly, per fail-loud policy — to
+  relation *beats* (ADR 0024's time-as-data; the clock scheduler in
+  `clock_scheduler.rs` writes it and starts with the engine). Without the clock
+  beat, the gate degrades — visibly, per fail-loud policy — to
   interaction-driven shore advance only: time-critical items surface at the
   next desk event rather than as the deadline approaches. Slice 5 lists this.
 - Author the gate in `holon_sql`/PRQL, not GQL (the external gql-transform
   fails loud on unmapped expressions like this predicate), keep it within
   sqlparser-0.61-parseable SQL (`apply_sql_transforms` silently skips
   `_change_origin` injection on parse failure — CDC trace loss), and keep a
-  `TABLES_WITH_CHANGE_ORIGIN` base table (e.g. `block`) in the FROM so the
-  watch propagates origins (`sql_parser.rs:734-741`).
+  relation that declares `_change_origin` (e.g. `block`) in the FROM so the
+  watch propagates origins (`inject_change_origin` in `sql_parser.rs`).
 
 The contract stays **Holon-native**: OS do-not-disturb is unreadable via public
 API on macOS and Windows (research verdict), so the OS is never the source of
@@ -184,8 +185,8 @@ zoom_levels: [
 
 The engine/frontend state machine holds only `current_level: index` plus
 transitions (zoom in/out = ±1, jump = set). **Nothing matches on level names**;
-behavior reads the level's flags. Honesty about "config": Holon today has no
-config-file system (env vars, constants, DI wiring only) — v1 ships the level
+behavior reads the level's flags. Honesty about "config": the config file
+of today (`holon.toml`, `HolonConfig`) has no zoom levels — v1 ships the level
 list as a hard-coded **default data structure**. The commitment "data, not
 code" means an open list consumed by flag-reading logic rather than an enum
 matched by name — cheap to extend, and file-based configurability plugs in
@@ -243,11 +244,13 @@ takeover are progressive enhancement, never core UX. Presence is also a
 
 ### 8. Sequencing — desk-first, launcher later, gate work pulled forward
 
-Verified state of the ADR 0015/0016 gate (2026-07-13, code-checked): Phase 1b
+Verified state of the ADR 0015/0016 gate in the code: Phase 1b
 spike **landed on main** (`focused_occurrence`, mirror keying, both spike
 tests); Phase 0 `RowOrigin` **landed**; `RowIdentity` **landed** (LiveCell
 suffix rows already carry `OccurrenceId`); ADR 0016 **Proposed, not ratified**;
-Phase 1a invariant **not started**. Three product clusters (advice, Later,
+Phase 1a invariant
+(`inv-display-placement-canonical-inert`) **in the composed catalog**, skipped
+unless `HOLON_PBT_DISPLAY_PLACED` is set. Three product clusters (advice, Later,
 desk-card-editing) queue behind ADR 0016 — it is pulled forward.
 
 | # | Slice | Gate dependency | Notes |
@@ -295,7 +298,7 @@ witnessing, zone capacity) — new invariant work.
   needlessly, since only card *interiors* need occurrences.
 - **Desk placement as a typed edge with structured payload (this ADR's first
   draft).** `EdgeField`/`EdgeFieldUpdate` supports only flat target sets
-  mapped to two-column junctions (`edge_field.rs:105-116`); a payload-carrying
+  mapped to two-column junctions (`edge_field.rs`); a payload-carrying
   edge means a new junction, update variant, org drawer format, and writer —
   all to reinvent what a child block with properties already provides. Rejected
   on senior review.

@@ -27,7 +27,9 @@ third-party shopping app is a hard-coded client (`shopping.rs` 680,
 same again. The feature is not the point; being able to attach without writing
 Rust is.
 
-The two halves are not equally bespoke, and saying so is what shapes the answer:
+The two halves are not equally bespoke, and saying so is what shapes the answer.
+The table describes the code before this decision; Consequences says what
+replaced it:
 
 | Concern | Where | Verdict |
 |---|---|---|
@@ -55,18 +57,21 @@ Android (GPUI native: no shell, no runtime compiler) and the `wasm32` web worker
 from one code path. **Fail loud** — an unsatisfiable sidecar errors at boot,
 never degrades into a missing feature. **Secrets never in sidecars** — only
 `${VAR}`, and writing `${VAR}` is what *marks* a value secret and strips it from
-logs (`crates/holon-mcp-client/src/rest_transport.rs:50`,
-`crates/holon-frontend/src/integration_vars.rs`).
+logs (`expand_vars` in `crates/holon-mcp-client/src/integration_config.rs`
+registers each value with the `Redactor`;
+`crates/holon-frontend/src/integration_vars.rs` finds the value).
 
 ### 2. The neutral contract: JSON Lines of typed rows
 
 Every provider — a format plugin, a remote system, a future CLI tool — emits
 typed lines defined by one shared crate, `holon-plugin-rows`
 (`guests/plugin-rows`, contract version 2). The host parses them into the
-existing `TypedRowSet` (`crates/holon-core/src/file_format.rs:52`), so the sink
-(`DispatchingTypedRowSink`, `crates/holon/src/core/typed_row_sink.rs:34`) is
-unchanged. The wire is JSON Lines; the host's one parse point is
-`Stream::from_jsonl` in `crates/holon-plugin-host/src/adapter.rs`.
+existing `TypedRowSet` (`crates/holon-core/src/file_format.rs`), so the sink
+(`DispatchingTypedRowSink`, `crates/holon/src/core/typed_row_sink.rs`) is
+unchanged. Today this crate serves the format plugins only: a remote system's
+response mapping emits the stream of a second crate, `crates/holon-rows`, with
+its own contract version, owners as text and the id as an ordinary cell. The
+wire is JSON Lines; the host's one parse point for plugins is `Stream::from_jsonl` in `crates/holon-plugin-host/src/adapter.rs`.
 
 ```
 {"holon_rows":2,"scopes":[{"type":"recipe","owner_column":"source_path","owner":{"text":"Rezepte/Pfannkuchen.cook"}},
@@ -119,8 +124,8 @@ is a clean native/browser split but single-maintainer; it is the escape hatch if
 interpreter speed bites.
 
 The ABI is **core wasm, not the component model** — no runtime offers components
-on all three targets. Four functions (`alloc`, `dealloc`, `parse`, `last_error`)
-with JSON Lines through linear memory.
+on all three targets. Four functions (`holon_alloc`, `holon_dealloc`, `holon_parse`,
+`holon_last_error`) with JSON Lines through linear memory.
 
 **Guests are pure functions.** Bytes plus context in, rows out: no filesystem, no
 clock, no network. That capability model also disposes of the WASI question —
@@ -136,7 +141,9 @@ platform-complete. Instead one generic guest per grammar, built from a template
 (a pure-Rust tree-sitter runtime + the grammar + jaq), with the `.scm` query and
 the jaq filter passed as *data* at call time. Adding a format is dropping a
 grammar `.wasm` beside a sidecar. Stated cost: a *new* grammar needs a build
-step, so grammars are low-code, not no-code.
+step, so grammars are low-code, not no-code. Today no tree-sitter template
+exists: the one shipped guest, `guests/cooklang`, is Rust compiled to wasm and
+uses no jaq.
 
 A CLI host is desktop-only and refused loudly on Android and web, so a feature is
 never silently missing. It gets built only when a real connection needs it.
@@ -163,7 +170,8 @@ exists to end. Stated cost: users must learn jq, and its errors are terse.
 
 ### 5. Sidecar shape: a verbatim UTCP manual plus a `holon:` section
 
-A connection sidecar has two top-level sections:
+A connection sidecar describes its calls in two top-level sections. Keys such as
+`schema_version`, `display_name` and `icon` stand beside them:
 
 ```yaml
 utcp:                       # a VERBATIM UTCP 1.x manual; exportable unchanged
@@ -263,15 +271,22 @@ built by `crates/holon-mcp-client/src/roster.rs`. One typed load at boot with `d
 loudly on: an extension two adapters claim; an undeclared type or owner column; a
 `${VAR}` with no preference definition
 (`crates/holon-frontend/src/preferences.rs`); a non-HTTPS non-localhost URL; an
-absent declared export; a `cli` provider where no shell exists.
+absent declared export; a `cli` provider where no shell exists. Today a `${VAR}`
+of an introduced connection gets its preference definition from the sidecar
+(`introduced_secret_preferences`), a `cli` tool is skipped with a warning on
+every platform, and no sidecar has a replicate flag.
 
 A user-dropped `.wasm` guest is **allowed by default**. The guests are pure
 functions with no ambient authority (§3), so the trust decision is about what the
-rows say, not about what the guest can reach.
+rows say, not about what the guest can reach. Today the app loads only the
+bundled formats (`PluginFormatAdapter::bundled`); no code in the app reads a
+plugin directory, so a dropped guest has no effect.
 
 Write-back is `WriteTier::ReadOnly` by default
-(`crates/holon-core/src/file_format.rs:248`). A sidecar earns `ReadWrite` only by
+(`crates/holon-plugin-host/src/sidecar.rs`). A sidecar earns `ReadWrite` only by
 declaring a reverse export, and the `writeback_drops` grounding applies unchanged.
+Today the contract has no reverse export, so a sidecar that declares
+`write_tier: read_write` is refused.
 
 ### 7. Where this sits in the model
 
