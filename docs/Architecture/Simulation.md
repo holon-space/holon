@@ -47,20 +47,21 @@ Four rules follow from this table.
 - **Alternatives are normal content.** Research drafts and candidate plans
   are kept, linked and searched, so they are real blocks. An agent writes them
   under its own subtree, for example `research/<topic>/<agent>`. `OpOrigin`
-  records who wrote them (`crates/holon-api/src/operation_engine.rs:37`).
+  records who wrote them (`crates/holon-api/src/operation_engine.rs`).
   Only Preview keeps its changes away from the real state until a human
   accepts them.
 
 ## Built today
 
 - `holon-engine` is a small Petri-net engine. `Engine::enabled` finds the
-  transitions that can fire (`crates/holon-engine/src/engine.rs:49`).
+  transitions that can fire (`crates/holon-engine/src/engine.rs`).
   `Engine::fire` fires one and moves the marking's clock forward by the
   transition's duration (`crates/holon-engine/src/engine.rs`).
 - `Engine::rank` fires each enabled transition once, on a copy of the
   marking. It sorts them by change in score per minute (WSJF, ADR 0017)
-  (`crates/holon-engine/src/engine.rs`). The score is an expression from the net file
-  (`ObjectiveDef`, `crates/holon-engine/src/yaml/net.rs:31`).
+  (`crates/holon-engine/src/engine.rs`). The score of a YAML net is an expression from the
+  net file (`ObjectiveDef`, `crates/holon-engine/src/yaml/net.rs`);
+  `holon-petri` generates the score of the task net (`build_objective_expr`).
 - `holon-petri` turns task blocks into a net and a `TaskMarking`
   (`TaskMarking` and `materialize` in `crates/holon-petri/src/lib.rs`).
   `rank_tasks` in the same file ranks them. The MCP tool `rank_tasks` calls it
@@ -68,16 +69,24 @@ Four rules follow from this table.
   search.
 - The `holon-engine` command line has `simulate` (fire the best transition,
   N times) and `whatif` (fire one transition on a copy)
-  (`crates/holon-engine/src/main.rs:89`, `:113`). These work on YAML nets, not
+  (`Command` in `crates/holon-engine/src/main.rs`). These work on YAML nets, not
   on the vault.
 - The trust gate can turn an operation into a proposal instead of a real
-  change (`TrustDecision::Propose`, `crates/holon-profiles/src/trust.rs:71`).
+  change (`TrustDecision::Propose`, `crates/holon-profiles/src/trust.rs`).
   This is a first part of Preview.
-- ADR 0031 derives one transition catalog from the operation definitions. A
-  test checks that a declared transition writes only the places it declares
-  (`crates/holon-integration-tests/tests/catalog_suite/arc_marking_equality.rs`).
+- ADR 0031 derives one transition catalog from the operation definitions. Two
+  tests in `crates/holon-integration-tests/tests/catalog_suite/` check that an
+  operation writes only the places it declares: `arc_marking_equality.rs` for
+  `set_field` in the reference model, and
+  `arc_truthfulness_over_the_sql_authority.rs` for block operations in the SQL
+  store.
+- `petri-net`, the kernel of the coordination nets, has the backward step of a
+  pull: `Bound::plan` goes from a goal transition back to the steps that enable
+  it, and names the external steps, which the net does not fire by itself
+  (`crates/petri-net/src/plan.rs`). It does not evaluate guards and knows no
+  durations. Only tests call it.
 
-Not built: the pull, a check of a multi-step plan, random durations, the
+Not built: a pull in the product, a check of a multi-step plan, random durations, the
 preview store (a copy plus a list of firings), and copies of external systems
 (Todoist, calendar) for simulation.
 

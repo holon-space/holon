@@ -137,7 +137,7 @@ decides (ADR 0032 §9.2). After two attempts the count bound stops it.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `trigger` | yes | `auto` (the executor fires it) or `manual` (only a caller does) |
-| `priority` | yes | the order among the producers of one place; higher fires first |
+| `priority` | yes | the order among all enabled `auto` transitions; higher fires first |
 | `consumes` | no | input arcs that take the token |
 | `reads` | no | input arcs that leave the token, and go stale when it changes |
 | `inhibits` | no | input arcs that enable the transition only while the place is empty |
@@ -149,8 +149,9 @@ decides (ADR 0032 §9.2). After two attempts the count bound stops it.
 | `receiver` | with `effect` | `keyed`, `state_probe` or `none` — what an unknown outcome does (ADR 0032 §9.2) |
 | `timers` | no | `run`, `abandon`, `count_bound` with `backoff` — at least one (ADR 0032 §9.1) |
 
-A `facts` output commits even when a read input changed while the effect ran;
-a `produces` output does not (ADR 0032 §9.2). "No X, in flight included" is
+A `facts` output commits even when a read input changed while the effect ran,
+unless the fact goes into that changed row; a `produces` output does not commit
+(ADR 0032 §9.2). "No X, in flight included" is
 two inhibitor arcs: one on the place, one on `<T>.Running`.
 
 Timers are process class and monotonic (ADR 0032 §9.1): `run` bounds one run,
@@ -260,7 +261,8 @@ rewrites a net file a human authored.
 
 `NetFile::parse` returns a `NetFileError`, never a net with a field guessed
 for it. There is no default that hides a missing field: an absent arc list
-means no arcs of that kind, and every other absent field is an error.
+means no arcs of that kind, any other absent optional field means that the net
+does not have that part, and an absent required field is an error.
 
 - an unknown key, a missing field, an unknown `kind` — the message carries the
   key and the position
@@ -307,18 +309,14 @@ firing runs. The caller owns what the format cannot hold — the guard and
 binding of each transition, and the body of each transition that runs no
 effect — and hands them in per transition name as a `Logic`.
 
-The executor scans the transitions in file order. In the current executor,
-`priority` acts only among the producers of one place, the transitions whose
-`produces` names it: in a round, of the enabled producers of one place for
-one subject, only the one with the highest priority fires; on equal priority,
-the one declared first. The others decide again in the next round. The
-executor still takes the outputs from the firing itself; `produces` only
-names the producers. The target firing rule is interleaving in priority
-order, with no per-place rule (ADR 0032 NET-level.a,
-[PetriNetLayers.md](PetriNetLayers.md)).
+The executor fires one enabled `auto` transition for one subject, then checks
+again. It takes the highest `priority` over all `auto` transitions first; on
+equal priority, the one that the file declares first (ADR 0032 NET-level.a,
+[PetriNetLayers.md](PetriNetLayers.md)). The executor takes the outputs from the
+firing itself; `produces` only names the producers.
 
-Every refusal names the file, the line of the declaration it refused and the
-field, so a reader can open the file at that line:
+Every refusal of the loader names the file. The refusal of a declaration in
+block style also names its line, so a reader can open the file at that line:
 
 ```
 nets/work-runtime-replay.yaml:45: transition `JobEnded`: `consumes` names the place `Cpuu`, which the file does not declare

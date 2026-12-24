@@ -47,10 +47,10 @@ unknown and the transition's `receiver` decides.
 ## No durable marking
 
 The marking lives in memory only. On start, netd runs every probe once and
-commits its facts before it listens, so after a crash or a restart the
-marking is what the probes report and nothing else. Put facts and the tokens
-of firings are lost on a restart; a net that must survive one keeps its
-state where a probe reads it.
+commits its facts before it listens. So after a crash or a restart the marking
+is what follows from full pools and the facts the probes report, with the
+firings these enable. Put facts and the tokens of earlier firings are lost on a
+restart; a net that must survive one keeps its state where a probe reads it.
 
 The shell effects of each net keep their process groups in
 `<state-dir>/<net>.pid`. A start that finds groups of a netd that died still

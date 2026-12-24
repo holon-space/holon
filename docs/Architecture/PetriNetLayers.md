@@ -145,8 +145,8 @@ Constraints:
   `agenda_laws`). An agenda of another net, or a fresh one (boot, crash,
   clone), makes every pair pending. Every store carries an agenda and marks
   every row it changes (store law touch-complete).
-- **Analysis.** Structural analysis over the declared arcs: conflicts, cycles,
-  the self-feed check (ADR 0032 §9.3).
+- **Analysis** (planned, not in the code). Structural analysis over the
+  declared arcs: conflicts, cycles, the self-feed check (ADR 0032 §9.3).
 - **Why-not.** Structural: which arc or bind blocks a pair.
 - **Pull.** `Bound::plan(goal, key)` chains backward from a goal pair over
   the arcs and the marking and changes nothing. It returns the steps in
@@ -166,8 +166,9 @@ Constraints:
 
 - **Typed bookkeeping tokens.** `Token<V>` holds an `Envelope` header
   (`tries` per contribution id (planned, not in the code), `cause` (planned, not in the code), `next_try`) around a `Record<V>`
-  payload. The Running, Clock and undo tokens are typed variants, never
-  encoded into `V`.
+  payload. Today nothing sets `next_try`: the due time of a retry is a
+  `<T>.RetryPending` token. The Running, Clock (planned, not in the code) and
+  undo tokens are typed variants, never encoded into `V`.
 - **The stamp covers the payload only.** A take raises `tries` (planned, not in the code) in the header
   and keeps the payload stamp, so the take is a move that changes no content
   and no version (ADR 0032 REV11-running.a) and still counts the try
@@ -186,9 +187,9 @@ Constraints:
   - candidate places;
   - facts;
   - retry: a definite failure returns the input to its place with `tries` (planned, not in the code),
-    `cause` (planned, not in the code) and `next_try` in the header; the retry guard compares
-    `next_try` with the Clock place;
-  - run timers and abandon timers, as guards over the Clock place;
+    `cause` (planned, not in the code) and `next_try` (planned, not in the code) in the header; the
+    retry guard compares `next_try` with the Clock place (planned, not in the code);
+  - run timers and abandon timers, as guards over the Clock place (planned, not in the code);
   - failure and timeout ports;
   - the fail or restore of a take, which moves the old token back to its
     row:
@@ -263,7 +264,8 @@ Rules:
   attempt that fails definitely parks the take again, because an earlier
   attempt may have taken effect.
 - An ask reads the committed view (`Reader::committed`, through
-  `Executor::committed_front`, which uses `Executor::superseded`): a token
+  `Marking::committed_front`, which skips the held tokens that a take's marker
+  records as superseded): a token
   an open take holds reads as still in its row. No take's outcome changes
   such a read, so it waits on nothing; an ask is never offered on a hole,
   and its `Answer` never waits.
@@ -305,8 +307,8 @@ Rules:
 | round bound | firing bound, error | NoQuiescence condition | |
 | write and retract from outside | external transitions | | |
 | `step(now)`, `complete`, `resolve` | external transitions | driver | |
-| time, timers, retry wait | none: the Clock place is an ordinary place | Clock place, `Tick`, next-due index, `next_try` guard | |
-| manual fire with occurrence id | Manual trigger | occurrence ids | |
+| time, timers, retry wait | none: the Clock place is an ordinary place | Clock place, `Tick`, next-due index, `next_try` guard (planned, not in the code) | |
+| manual fire with occurrence id | External trigger | occurrence ids | |
 | undo | | UndoRow tokens, inverse transitions, undo mark; UndoHeld as why-not | |
 | answers, asks, expiry | | offer, witness, fire-if-witness-unchanged, expiry (a second transition with the negated bind) | `Answer.T`, `AskRow` |
 | derived places, candidates | | yes | |
@@ -316,7 +318,7 @@ Rules:
 | deliberately wrong twins | with each rule | with each rule | with each rule |
 | net file, loader, probes | | yes | |
 | uft lowering | | | yes |
-| conflict and cycle analysis | over declared arcs | | over the projection |
+| conflict and cycle analysis | over declared arcs (planned, not in the code) | | over the projection |
 | decompile to high-level state | | yes | |
 
 ## Durable state and laws
@@ -411,12 +413,11 @@ Measured on today's executor, with its PBT:
   always checked again. An auto transition that does not disable itself does
   not settle and is refused with NoQuiescence. The agenda is only an
   optimisation.
-- **The per-place producer-priority rule exists because rounds are step
-  semantics.** Without it, only the priority PBT fails: two producers with an
-  inhibitor on a common empty output both pass the check in one round and
-  both fire. Under interleaving the first firing fills the output and the
-  inhibitor blocks the second. So interleaving makes the rule unnecessary,
-  and priority only orders firings.
+- **Interleaving needs no per-place producer-priority rule.** Under step
+  rounds, two producers with an inhibitor on a common empty output both pass
+  the check in one round and both fire. Under interleaving the first firing
+  fills the output and the inhibitor blocks the second. So priority only
+  orders firings.
 - **The extra L0 firings fit.** Rounds per quiescence stay small (at most a
   few in both the executor PBT and the drawn nets). Three L0 firings per
   high-level firing stay far below the firing bound.
@@ -451,8 +452,8 @@ run is open. The retry step picks the unit of a retry.
 
 Example: `T0` (Keyed) takes `x` from `P0[s]` and fails retryably; its run
 stays open with 1 attempt and a backoff. `T1` consumes `x`. After the
-backoff an outside write puts `y` with the same content into `P0[s]`. The
-failure mark sees the same input, so the run of (`T0`, s) is still open.
+backoff an outside write puts `y` with the same content into `P0[s]`. The due
+retry timer lifted the failure mark and left the run of (`T0`, s) open.
 `T0` takes `y`: attempt 2 of the run, but `y` has never been taken.
 
 - (A) The token is the unit. A run ends when the token it counts on leaves
@@ -508,7 +509,8 @@ Recommendation: out of scope now.
 ### Projection analysis in L0
 
 The conflict and cycle analysis of the derived projection lives in
-`holon-net`; L0 has its own structural analysis over declared arcs.
+`holon-net`; L0 gets its own structural analysis over declared arcs (planned,
+not in the code).
 
 - (a) Later, compile the projection to an L0 net and use L0's analysis.
 - (b) Keep the two analyses separate.

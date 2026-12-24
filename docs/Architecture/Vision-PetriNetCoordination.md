@@ -26,9 +26,11 @@ decide.*
 
 ## 1. The coordination-layer idea
 
-Holon has one logical net (ADR 0032 §1, `docs/adr/0032-petri-net-execution-semantics.md:51-110`).
-Today the net covers operations and rules. In the target, the net also
-covers how services, data and documents become available.
+Holon has one logical net (ADR 0032 §1). Today the net that
+`BackendEngine::derived_net` derives from the catalog describes operations and
+rules. Only tests call it, and it fires nothing. Some subsystems (file write-back, the device key, the share
+credentials) run their own nets in the `petri-workflow` executor. In the target,
+the net also covers how services, data and documents become available.
 
 The net executes service construction itself: it replaces fluxdi as the DI
 executor (ruling D-di-2b.replace), so factory chains, cache and scopes become
@@ -68,7 +70,7 @@ Four rules make it efficient and safe:
   The DI cache is this memo.
 - **Ancestor path.** A place that appears again on its own path is a cycle.
   Report it with the path. fluxdi does this per resolve with `ResolveGuard`
-  (fluxdi `24b6eeb`, `fluxdi/src/resolve_guard.rs:66`) and across tasks with
+  (`fluxdi/src/resolve_guard.rs`) and across tasks with
   the wait-for graph (`~/.claude/plans/fluxdi-live-edges.md` §7).
 - **Rank alternatives.** When several transitions can fill a place, rank them.
   ADR 0017's ranking engine supplies the order
@@ -107,9 +109,8 @@ Two token states need a rule:
   table) cannot fire by itself. The pull keeps it in the plan as a
   **frontier** step. The frontier is what the system offers the user.
 
-An **environment place** has no producer in the net (ADR 0032 §1,
-`:70-82`). The clock, "shop open" and a file on disk are examples. The pull
-cannot fill it. It can only wait for it or report it.
+An **environment place** has no producer in the net (ADR 0032 §1). The clock,
+"shop open" and a file on disk are examples. The pull cannot fill it. It can only wait for it or report it.
 
 ### 2.3 Worked example: boot
 
@@ -122,7 +123,7 @@ window shows a session
          └─ BackendEngine factory    needs: schema roots, OperationDispatcher
              ├─ schema roots         needs: Turso open
              │   └─ Turso open       needs: db path (core: marked)
-             └─ OperationDispatcher  needs: LiveSet<dyn OperationProvider>
+             └─ OperationDispatcher  needs: every bound `dyn OperationProvider`
 ```
 
 The chain is real today. `main.rs` resolves `FrontendSession`
@@ -135,8 +136,8 @@ implicitly, without a plan as output.
 Now let `Turso open` hold `Failed(SchemaStepFailed)`. The pull continues:
 
 1. `Turso open (gen 1)` is `Failed`. Look for producers of `gen 2`.
-2. Producers: `recovery.retry_boot` and `recovery.recreate_database`. Both are
-   intent transitions. A condition token `BootComponentFailed{database}`
+2. Producers: `recovery.retry_boot` and `recovery.recreate_database` (planned,
+   not in the code). Both are intent transitions. A condition token `BootComponentFailed{database}`
    enables both (boot-always draft §5, `~/.claude/plans/adr-draft-boot-always.md:127-139`).
 3. Rank: retry first (cheap, no data loss), recreate second.
 4. Plan: `[retry_boot (frontier) | recreate_database (frontier)] → Turso open
@@ -244,10 +245,11 @@ two or three alternative plans that the pull produced. See
 `Engine::rank` today simulates one firing per enabled transition on a clone
 (`crates/holon-engine/src/engine.rs`); that is a one-step forward check.
 
-The net itself runs on the live path: the planner on boot, pure transitions
-inline (section 4). Simulation does not: it works on a copy and never writes
+In the target, the net itself runs on the live path: the planner on boot, pure
+transitions inline (section 4). Today only tests call the planner. Simulation
+does not run on the live path: it works on a copy and never writes
 the real state. A plan commits by firing real transitions through the
-dispatcher (ADR 0024 P2, `docs/adr/0024-unified-action-execution.md:98-105`).
+dispatcher (ADR 0024 P2).
 [ADR 0031](../adr/0031-native-transition-catalog-and-macro-reification.md) guard 1
 now states this direction.
 
@@ -266,7 +268,7 @@ output. Fast path:
 - Allowed on the render path.
 
 **Effectful** — asynchronous, or it changes the world. It takes the full
-path: dispatcher gates (`docs/adr/0032-petri-net-execution-semantics.md:192-206`),
+path: dispatcher gates (ADR 0032 §3),
 occurrence journal, admission, cancellation, generations.
 
 Do not give a pure transition the effectful path "to be safe". Do not put an
@@ -302,8 +304,7 @@ places only until the net replaces it (ruling D-di-2b.replace).
 
 **Input-arc rule.** A transition's input arcs are exactly the places it reads when it fires; nothing else. A DI provider is a transition, and its dependencies are its input arcs. A provider that uses only part of a dependency is split, so that each provider reads only what it uses and no arc is wider than the read.
 
-Text edits stay inside Loro and bypass the dispatcher
-(`docs/adr/0032-petri-net-execution-semantics.md:229-234`). The net observes
+Text edits stay inside Loro and bypass the dispatcher (ADR 0032 §3). The net observes
 their results as marking.
 
 **Companion rules.** These bind the places, tokens and guards of every net
@@ -324,7 +325,7 @@ that wraps an engine. The effect-body, read-modify-write and time rules are in
   example `Sidecar[c] := Failed(Panicked)`, with no retry. Only a handle
   place gets a `Poisoned` companion (ADR 0031 UT6).
 - Keystrokes stay off the net: text edits bypass the dispatcher
-  (`docs/adr/0032-petri-net-execution-semantics.md:229-234`, see above).
+  (ADR 0032 §3, see above).
 
 **First contract (ruling D-di-2b.replace, Martin 2026-10-10):** the net
 replaces fluxdi as the DI executor; it is not a mirror of fluxdi. Services are
@@ -340,13 +341,13 @@ Colored subnets are a requirement, not a cost. Holon needs one subnet
 instance per color: per scope, per document, per user, per integration. CPN
 Tools calls these page instances. Examples that exist today in other forms:
 
-- one fluxdi set slot per integration
+- one connect task per enabled integration
   (`IntegrationSupervisor`, `crates/holon-app/src/mcp_integrations.rs`);
-- one Loro document per document id;
+- one Loro document per share;
 - one matview per (query, context params).
 
 Colors are unbounded domains. Do not promise model checking
-(`docs/adr/0032-petri-net-execution-semantics.md:150-153`).
+(ADR 0032 §2).
 
 ## 7. The kernel net and self-extension
 
@@ -360,8 +361,8 @@ A small **kernel net**, hard-coded in Rust, boots Holon. It holds:
 
 The kernel then **extends itself** with subnets declared in data: vault rule
 blocks, capability profiles, connection sidecars, integration configs. One
-meta-transition does this (ADR 0032 §2 anticipates such transitions,
-`:149-171`; deferred item 7, `:505-508`):
+meta-transition does this (ADR 0032 §2 anticipates such transitions;
+deferred item 7):
 
 1. Load the subnet declaration.
 2. Validate it before activation: compile, then run conflict and cycle
@@ -376,24 +377,26 @@ supersedes it.
 
 | Today | Role in the target |
 |---|---|
-| fluxdi live cells (`Pending`/`Partial`/`Ready`/`Failed`, generations; fluxdi note §4, §15 inc 4) | process-class places that DI transitions write (D-di-2b.replace) |
+| fluxdi live cells (`Pending`/`Partial`/`Ready`/`Failed`, generations; fluxdi note §4, §15 inc 4); Holon does not use them | process-class places that DI transitions write (D-di-2b.replace) |
 | fluxdi `ResolveGuard` (per-task resolve set) | ancestor-path cycle check of a pull |
 | fluxdi wait-for graph (fluxdi note §7) | cycle check across concurrent demands |
 | fluxdi cache and in-flight cells (fluxdi note §15 inc 2) | memo; "marked = solved" |
 | ADR 0017 `Engine::rank` (`crates/holon-engine/src/engine.rs`) | ranking of alternative producers; core of plan checking |
-| ADR 0032 §1 read-only places (`:70-82`) | interface places of engines |
-| ADR 0032 §2 derived projection, meta-transitions (`:104-171`) | the net as artifact; self-extension |
-| ADR 0032 §3 dispatcher gates (`:192-206`) | the effectful path |
-| ADR 0032 deferred item 6: relational hop, inhibitor (`:496-504`) | also needed by the planner to read guards |
+| ADR 0032 §1 read-only places | interface places of engines |
+| ADR 0032 §2 derived projection, meta-transitions | the net as artifact; self-extension |
+| ADR 0032 §3 dispatcher gates | the effectful path |
+| ADR 0032 deferred item 6: relational hop, inhibitor | also needed by the planner to read guards |
 | `holon_net::evaluate` and `Offer` (`crates/holon-net/src/enabledness.rs`) | forward enabledness; pull is its backward dual |
-| `holon_net::Marking` (`crates/holon-net/src/marking.rs:16`) | read side of the planner's marking |
+| `holon_net::Marking` (`crates/holon-net/src/marking.rs`) | read side of the planner's marking |
 | ADR 0035 conditions with declared remedies | recovery transitions on the plan frontier |
 | boot-always places (draft §7) | first contract: process-class DI places |
 | ADR 0031 one catalog, two consumers | transition source for planner, dispatcher and simulator |
 
 `holon_net::evaluate` has no production caller yet; only tests call it. The
-integration supervisor subnet (epic holon-work #1339) is the first production
-net that derives conditions and the dispatcher's enabledness from its marking.
+integration supervisor subnet (epic holon-work #1339, not built) is the first
+production net that derives both conditions and the dispatcher's enabledness
+from its marking. The share credential net derives a condition already
+(`crates/holon-loro-wiring/src/share_credential_net.rs`).
 
 ## 9. Nudges for any change near these areas
 
@@ -439,9 +442,9 @@ net that derives conditions and the dispatcher's enabledness from its marking.
    and which duration the pull uses (expected or pessimistic).
 7. How does the pull treat a guard the marking cannot decide
    (`Offer::Unknown`)? Optimistic for planning, fail closed for protective
-   arcs (ADR 0032 §3, `:258-266`)?
+   arcs (ADR 0032 §3)?
 8. A token can hold a value that is not complete yet. Example: the vault
-   index is a fluxdi live cell in state `Partial`; the writable files are
+   index as a live cell in state `Partial`; the writable files are
    indexed, the recipes are still loading. The transition "show search
    results" needs the vault index as input. Does it fire now with the
    partial index, or does it wait for the complete one? Proposal: each input
@@ -459,13 +462,15 @@ net that derives conditions and the dispatcher's enabledness from its marking.
 11. How does undo fit the net? Today two mechanisms act, split by content
     type: text edits undo through the Loro undo manager (`holon-loro`
     `text_undo`), and structural operations undo through the inverse
-    operations of the `UndoStack` ([Operations.md](Operations.md)). L1 plans
-    `UndoRow` tokens with compiled inverse transitions
+    operations of the `UndoStack` ([Operations.md](Operations.md)). L1 has
+    `Executor::undo`, which reverses the work of one answer and which only
+    tests call. L1 plans `UndoRow` tokens with compiled inverse transitions
     ([PetriNetLayers.md](PetriNetLayers.md)). Options: (a) keep both
     mechanisms and leave undo outside the net; (b) move structural undo to
     `UndoRow` and keep Loro undo for text; (c) one mechanism for both.
     Still to check: whether Loro undo and `UndoRow` undo can both act on the
-    same block state without one invalidating the other. Not ruled.
+    same block state without one invalidating the other. Ruled: option (b),
+    not built.
 12. *Design idea, not ruled:* an atomic subnet, to split a transactional
     transition without losing the transaction. On the parent net it is one
     transition (substitution transition, section 1). Inside, the steps (read,
