@@ -6,9 +6,9 @@
 
 It reads the `random case` lines of `drawn_steps_leave_only_orders_the_store_had` and counts the red cases per class
 of their text, a case once in each class that it names.
-DAMAGE: a typed text is nowhere and no notice names it, store and file differ at rest, or the vault never comes to
-rest. A text without a class is damage, a class of its own, until CLASSES names it. REST: every other red. The classes
-of KNOWN_ENDS take a text out of damage only when the log of the same case holds their proof.
+DAMAGE: a line is nowhere and no notice names it, an edit of a file does not come in, store and file differ at rest, or
+the vault never comes to rest. A text without a class is damage, a class of its own, until CLASSES names it. REST: every
+other red. The classes of KNOWN_ENDS take a text out of damage only when the log of the same case holds their proof.
 Exit 1, a finding: the lane has a damage class that the base lacks, or more cases of one than the base beyond chance
 (one-sided Fisher exact test, p below 0.05 for the class). Exit 2: a side did not run all its cases.
 """
@@ -18,18 +18,22 @@ import pathlib
 import random
 import re
 import sys
+import tempfile
 
 DAMAGE, REST = "DAMAGE", "REST"
 OLD_FILE_KEEPS = "the old file of a Holon move keeps lines of the moved subtree"
 COPY_CLASS = "fault of the test: names a line that the store holds as no page"
 STOPPED_CLASS = "fault of the test: does not settle"
 AFTER_ITSELF_CLASS = "the ingest asks to put a line after itself"
+INGEST_FAILED, INGEST_WHOLE = "ingest-failed-partway", "ingest failed partway, and the case is whole at rest"
+WHOLE_AT_REST = "beside it: nothing at rest, no loss class"
+MOVES = r'Holon moves whose block the store lost or put elsewhere: \[(?:"(?:[^"\\]|\\.)*", )*"[^"\\]*, the store has '
 MOVED_OUT_CLASS = "reported copy in the old file of a put-back line that Holon moved"
 # (class, level, what its texts hold, a text that fits, a near text that does not).
 CLASSES = [
-    # `known_ends` writes the texts of these four.
+    # `known_ends` writes the texts of these, and `classes_of` the class INGEST_WHOLE.
     *((name, REST, f"^{name}: ", f"{name}: sent 13", f"{name} sent 13")
-      for name in (COPY_CLASS, STOPPED_CLASS, AFTER_ITSELF_CLASS)),
+      for name in (COPY_CLASS, STOPPED_CLASS, AFTER_ITSELF_CLASS, INGEST_WHOLE)),
     # Its text can stand behind others.
     (MOVED_OUT_CLASS, REST, f"{MOVED_OUT_CLASS}: ", f"{MOVED_OUT_CLASS}: ", MOVED_OUT_CLASS),
     ("never-at-rest", DAMAGE, r"the write-back does not settle: |the write-back works at rest: ",
@@ -80,16 +84,16 @@ CLASSES = [
      "a conflict copy for the put-back of e: []", "a conflict copy for e: []"),
     ("deleted-copy-reported-again", REST, r"the deleted copy of \S+ is reported again",
      "the deleted copy of b is reported again", "the deleted copy of b is reported"),
-    ("file-refused-after-its-correction", REST, "is refused after its correction",
+    ("file-refused-after-its-correction", DAMAGE, "is refused after its correction",
      "/tmp/Other/f.org is refused after its correction", "/tmp/Other/f.org is refused"),
-    ("refusal-disagrees-with-the-files", REST,
+    ("refusal-disagrees-with-the-files", DAMAGE,
      r"a refusal at rest disagrees with the slug check at rest|\S+ refused for block:|while it was refused for block:"
      r"|^block:\S+ is contested by .* but no refusal is live",
      'a refusal at rest disagrees with the slug check at rest: ["Other.org refused for block:d"]',
      "a refusal at rest agrees with the slug check at rest"),
     ("order-nobody-made", REST, r"\b[1-9]\d* orders that nobody made|\.org held \[",
      '1 orders that nobody made: ["Other.org held [e f d]"]', "0 orders that nobody made: []"),
-    ("ingest-failed-partway", REST, r"ingest FAILED partway|doc walk \(`get_blocks`\)",
+    (INGEST_FAILED, DAMAGE, r"ingest FAILED partway|doc walk \(`get_blocks`\)",
      "[on_file_changed] doc walk (`get_blocks`) returned 3 of 4 expected blocks", "[on_file_changed] ingest done"),
     ("removal-without-a-reason-refused", REST,
      "UNGROUNDED WRITE-BACK REMOVAL|write-back would remove on-disk blocks that no op sanctioned",
@@ -101,9 +105,14 @@ CLASSES = [
     ("move-lost-to-an-overruled-edit", REST, "Holon moves lost by an overruled file edit that did not hold the move",
      "Holon moves lost by an overruled file edit that did not hold the move: a moved from below notes-page to below e",
      "Holon moves: a moved from below notes-page to below e"),
-    ("move-lost-or-put-elsewhere", REST, "Holon moves whose block the store lost or put elsewhere",
-     'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b"]',
-     'Holon moves whose block the store lost: ["a moved from below f to below b"]'),
+    ("moved-line-in-no-store", DAMAGE, MOVES + "None",
+     'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None"]',
+     'Holon moves whose block the store lost or put elsewhere: '
+     r'["a moved from below f to below b, the store has Some(\"c\")"]'),
+    ("move-put-elsewhere", REST, MOVES + "Some",
+     'Holon moves whose block the store lost or put elsewhere: '
+     r'["a moved from below f to below b, the store has Some(\"c\")"]',
+     'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None"]'),
     ("change-after-the-read", REST,
      "Holon moves of blocks a user save deleted before the move|Holon moves that the store undid",
      'Holon moves that the store undid: ["b moved from below a to below d"]', "Holon moves that the store kept: []"),
@@ -117,7 +126,7 @@ BY_CHANCE = (
     "a class that both sides have in 2 of 640 cases is missing on the base in about 1 of 8 series, so a class that the "
     "base lacks needs a forced or replayed case"
 )
-HIDDEN = "a red `move-lost-or-put-elsewhere` ends its case before the loss classes are judged, so it can hide a loss"
+HIDDEN = "a red `move-put-elsewhere` ends its case before the loss classes are judged, so it can hide a loss"
 QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 LISTS = re.compile(r"at rest: (?=\[)|the write-back reports (?=\[)")
 LEVEL = {name: level for name, level, *_ in CLASSES}
@@ -199,6 +208,8 @@ def classes_of(red, log=""):
     text = kept.sub("", text)
     parts = list(parts_of(text))
     found |= fits(text).union(*map(fits, parts)) | {no_class(part) for part in parts if not fits(part)}
+    if INGEST_FAILED in found and WHOLE_AT_REST in text:
+        found = found - {INGEST_FAILED} | {INGEST_WHOLE}
     return found or {no_class(text)}
 
 
@@ -262,10 +273,14 @@ def self_check():
         draw.shuffle(parts)
         inside = ", ".join(f'"{quote(part)}"' for part in parts)
         head = draw.choice(["0 orders that nobody made: [] at rest: ", "the write-back reports "])
-        got = classes_of(f"Case failed: {head}[{inside}] reported: [] beside it: nothing at rest, no loss class")
+        beside = draw.choice([WHOLE_AT_REST, "beside it, at rest: [] [] classes: []"])
+        got = classes_of(f"Case failed: {head}[{inside}] reported: [] {beside}")
         want = {name for name, _ in drawn} | {no_class(part) for part in unknown}
+        if INGEST_FAILED in want and beside == WHOLE_AT_REST:
+            want = want - {INGEST_FAILED} | {INGEST_WHOLE}
         assert got == want, (seed, got ^ want)
     known_ends_check()
+    verdicts_check()
     assert no_class("new12 lies 3.5ms in /tmp/.tmpAb1/f.org") == no_class("a lies 41ms in /tmp/.tmpXy/f.org")
     assert abs(chance(3, 1, 4) - 17 / 70) < 1e-12 and chance(0, 5, 640) == 1
     red = lambda n: {"never-at-rest": ["x"] * n}
@@ -274,6 +289,34 @@ def self_check():
     assert compare({"deleted-line-came-back": ["x"] * 40}, {}, 640) == []
     assert compare({"NO CLASS: z": ["x"]}, {}, 640) == ["NO CLASS: z"]
     print("org-sync-series: self-check ok")
+
+
+def verdicts_check():
+    """The exit code of 40 red cases against none, for lines in no store and edits that do not come in."""
+    failed = ('the write-back reports ["[on_file_changed] doc walk (`get_blocks`) returned 3 of 4 expected blocks", '
+              '"ingest FAILED partway"] ')
+    moves = "Holon moves whose block the store lost or put elsewhere: "
+    lost = "b moved from below a to below d, the store has None"
+    put = 'c moved from below a to below d, the store has Some("e")'
+    for text, code in [
+        (f'{moves}["{lost}"]', 1),
+        (f'{moves}["{quote(put)}", "{lost}"]', 1),
+        (f'{moves}["{lost}", "{quote(put)}"]', 1),
+        (f'{moves}["{quote(put)}"]', None),
+        ('0 orders that nobody made: [] at rest: ["/tmp/.tmpA/Notes.org is refused after its correction"] reported: []', 1),
+        ('a refusal at rest disagrees with the slug check at rest: ["/tmp/.tmpA/Notes.org refused for block:d but the check '
+         'at rest admits it: no other file declares it"]', 1),
+        ('a refusal at rest disagrees with the slug check at rest: ["block:c is contested by [\\"/tmp/.tmpA/Other.org\\", '
+         '\\"/tmp/.tmpA/Notes.org\\"] but no refusal is live"]', 1),
+        (failed + "beside it, at rest: [] [] classes: []", 1),
+        (failed + WHOLE_AT_REST, None),
+    ]:
+        with tempfile.TemporaryDirectory() as folder:
+            sides = [pathlib.Path(folder, side) for side in ("lane", "base")]
+            for side, end in zip(sides, (f"red: Case failed: {text}", "green")):
+                side.mkdir()
+                (side / "1.log").write_text("".join(f"random case {n}: {end}\n" for n in range(40)))
+            assert main(["40", *map(str, sides)]) == code, text
 
 
 def known_ends_check():
