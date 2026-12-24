@@ -35,12 +35,26 @@ enum Place {
     BelowE,
     /// Below `e`, after a source block `o` of the page itself.
     AfterO,
+    /// Below `e`, before `o`.
+    BeforeO,
+}
+
+/// How the lines around the text of a source block copy are written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Form {
+    Plain,
+    /// Indented, with a list behind the last source block beside it.
+    ListBehind,
+    /// Indented, with a list and two empty lines before the first source
+    /// block beside it.
+    ListBefore,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Case {
     kind: Kind,
     place: Place,
+    form: Form,
     edited: bool,
     /// The user pastes the whole heading `d` first and takes `c` out of it.
     out_of_d: bool,
@@ -48,18 +62,20 @@ struct Case {
     restarted: bool,
 }
 
-fn cases() -> Vec<Case> {
+const WAYS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+/// Every way to copy a block of `kind` in the places and forms given.
+fn cases(kind: Kind, places: &[Place], forms: &[Form], edited: &[bool]) -> Vec<Case> {
     let mut all = Vec::new();
-    for kind in [Kind::Source, Kind::Heading] {
-        for place in [Place::Top, Place::BelowE, Place::AfterO] {
-            for edited in [false, true] {
-                for (out_of_d, restarted) in
-                    [(false, false), (false, true), (true, false), (true, true)]
-                {
+    for place in places {
+        for form in forms {
+            for edited in edited {
+                for (out_of_d, restarted) in WAYS {
                     all.push(Case {
                         kind,
-                        place,
-                        edited,
+                        place: *place,
+                        form: *form,
+                        edited: *edited,
                         out_of_d,
                         restarted,
                     });
@@ -123,12 +139,35 @@ impl Case {
         self.page(at, "pa", &lines)
     }
 
-    fn own_lines(&self, at: usize) -> String {
+    /// The section that takes the copy: its own source block, the copy when
+    /// `c` is given, and its list.
+    fn section(&self, at: usize, c: &str) -> String {
         let o = match self.place {
-            Place::AfterO => source(at, "o", "echo o"),
+            Place::AfterO | Place::BeforeO => source(at, "o", "echo o"),
             Place::Top | Place::BelowE => String::new(),
         };
-        [heading(at, "*", "e"), o].concat()
+        let c = match self.form {
+            Form::Plain => c.to_string(),
+            Form::ListBehind | Form::ListBefore => c.replace("#+", "  #+"),
+        };
+        let sources = match self.place {
+            Place::BeforeO => [c, o].concat(),
+            Place::Top | Place::BelowE | Place::AfterO => [o, c].concat(),
+        };
+        match self.form {
+            Form::Plain => sources,
+            Form::ListBehind => sources + "- item\n",
+            Form::ListBefore => format!("- item\n\n\n{sources}"),
+        }
+    }
+
+    /// The lines of the second page around the copy `c`.
+    fn own_lines(&self, at: usize, c: &str) -> String {
+        let (e, section) = (heading(at, "*", "e"), self.section(at, c));
+        match self.place {
+            Place::Top => [section, e].concat(),
+            Place::BelowE | Place::AfterO | Place::BeforeO => [e, section].concat(),
+        }
     }
 
     fn pasted(&self, at: usize) -> String {
@@ -137,15 +176,12 @@ impl Case {
         } else {
             String::new()
         };
-        self.page(at, "pb", &[self.own_lines(at), d].concat())
+        self.page(at, "pb", &[self.own_lines(at, ""), d].concat())
     }
 
     fn put(&self, at: usize) -> String {
-        let own = self.own_lines(at);
-        let mut lines = match self.place {
-            Place::Top => [self.c(at, "*", self.edited), own].concat(),
-            Place::BelowE | Place::AfterO => [own, self.c(at, "**", self.edited)].concat(),
-        };
+        let stars = if self.place == Place::Top { "*" } else { "**" };
+        let mut lines = self.own_lines(at, &self.c(at, stars, self.edited));
         if self.out_of_d {
             lines.push_str(&heading(at, "*", "d"));
         }
@@ -155,7 +191,7 @@ impl Case {
     fn below(&self) -> &'static str {
         match self.place {
             Place::Top => "pb",
-            Place::BelowE | Place::AfterO => "e",
+            Place::BelowE | Place::AfterO | Place::BeforeO => "e",
         }
     }
 }
@@ -165,6 +201,19 @@ struct App {
 }
 
 impl App {
+    async fn restart(&mut self) {
+        self.rig.stop_app().await.expect("stop_app");
+        self.rig.start_app(true).await.expect("restart");
+        self.rig.settle().await;
+    }
+
+    async fn text(&self, at: usize, page: &str) -> String {
+        let path = self.rig.org_root().join(format!("{}.org", name(at, page)));
+        FileSystem::read_to_string(self.rig.org_fs.as_ref(), &path)
+            .await
+            .expect("the page file")
+    }
+
     async fn save(&self, at: usize, page: &str, text: &str) {
         self.rig
             .write_org_file(&format!("{}.org", name(at, page)), text)
@@ -195,13 +244,25 @@ impl App {
         self.rig.settle().await;
     }
 
+    /// Holon adds `line` as above, and it is in the file.
+    async fn a_line_reaches_the_file(&self, at: usize, page: &str, line: &str) -> Vec<String> {
+        self.holon_writes(at, line).await;
+        let there = self.file(at, page).await;
+        if there
+            .iter()
+            .any(|(id, below, _)| *id == uri(at, line) && *below == uri(at, "e"))
+        {
+            Vec::new()
+        } else {
+            vec![format!("{page} has no {line}: {there:?}")]
+        }
+    }
+
     /// Each block of the page file with the id it is below and its text.
     async fn file(&self, at: usize, page: &str) -> Vec<(String, String, String)> {
         let root = self.rig.org_root();
         let path = root.join(format!("{}.org", name(at, page)));
-        let text = FileSystem::read_to_string(self.rig.org_fs.as_ref(), &path)
-            .await
-            .expect("the page file");
+        let text = self.text(at, page).await;
         holon_org_format::parser::parse_org_file(
             &path,
             &text,
@@ -290,8 +351,16 @@ impl App {
         // alone and in this session. Else it cannot tell which side the user
         // edited, and may keep both.
         let base_unknown = case.restarted || case.out_of_d;
-        if !wrong.is_empty() && case.edited && base_unknown {
-            return self.while_both_stand(at, case).await;
+        // The indent of the block's own lines is a part of what it compares.
+        let differs = case.edited || case.form != Form::Plain;
+        if !wrong.is_empty() && differs && base_unknown {
+            let wrong = self.while_both_stand(at, case).await;
+            println!(
+                "TWICE loro={} {at} {case:?} told={}",
+                self.rig.loro_enabled(),
+                wrong.is_empty()
+            );
+            return wrong;
         }
         wrong
     }
@@ -308,7 +377,129 @@ impl App {
     }
 }
 
-fn the_copy_stays_and_becomes_the_block(loro: bool) {
+/// A page whose own source block `o` is indented beside `text`, below `e`.
+#[derive(Debug, Clone, Copy)]
+struct OwnBlock {
+    indent: usize,
+    text: &'static str,
+    behind: bool,
+}
+
+fn own_blocks() -> Vec<OwnBlock> {
+    let mut all = Vec::new();
+    for indent in [2, 4] {
+        for text in ["para\n", "- item\n", "1. num\n", "- item\n  - nested\n"] {
+            for behind in [false, true] {
+                // Two empty lines end only the inner list for our parser: it
+                // reads no source block in this page.
+                if text.contains("nested") && !behind {
+                    continue;
+                }
+                all.push(OwnBlock {
+                    indent,
+                    text,
+                    behind,
+                });
+            }
+        }
+    }
+    all
+}
+
+impl OwnBlock {
+    /// The page after Holon wrote it. Text behind the source block goes in
+    /// front of it, and there a list would take an indented block in.
+    fn written(&self, at: usize) -> String {
+        if !self.behind {
+            return self.page(at);
+        }
+        let o = source(at, "o", "  echo o");
+        let own = if self.text == "para\n" {
+            let indent = " ".repeat(self.indent);
+            format!("{}{}", self.text, o.replace("#+", &format!("{indent}#+")))
+        } else {
+            format!("{}\n{o}", self.text)
+        };
+        self.around(at, &own)
+    }
+
+    fn page(&self, at: usize) -> String {
+        let o =
+            source(at, "o", "  echo o").replace("#+", &format!("{}#+", " ".repeat(self.indent)));
+        let lines = if self.behind {
+            o + self.text
+        } else {
+            format!("{}\n\n{o}", self.text)
+        };
+        self.around(at, &lines)
+    }
+
+    fn around(&self, at: usize, lines: &str) -> String {
+        let id = name(at, "po");
+        format!(
+            "#+TITLE: {id}\n#+ID: {id}\n{}{lines}",
+            heading(at, "*", "e")
+        )
+    }
+}
+
+fn an_own_indented_block_stays(loro: bool) {
+    with_app(loro, |mut app| async move {
+        let cases = own_blocks();
+        let mut red = Vec::new();
+        for (at, case) in cases.iter().enumerate() {
+            app.save(at, "po", &case.page(at)).await;
+        }
+        for when in ["saved", "restarted"] {
+            for (at, case) in cases.iter().enumerate() {
+                let text = app.text(at, "po").await;
+                let kept = text == case.page(at);
+                println!("BYTES loro={loro} {when} {at} {case:?} kept={kept}");
+                if text != case.written(at) {
+                    red.push(format!("{when}, {at} {case:?}: nobody edited, now\n{text}"));
+                }
+            }
+            if when == "saved" {
+                app.restart().await;
+            }
+        }
+        for line in ["y", "z", "w"] {
+            if line == "w" {
+                app.restart().await;
+            }
+            for (at, case) in cases.iter().enumerate() {
+                let before = app.text(at, "po").await;
+                let mut wrong = app.a_line_reaches_the_file(at, "po", line).await;
+                let after = app.text(at, "po").await;
+                if !after.starts_with(&before) {
+                    wrong.push(format!("the write changed more than {line}:\n{after}"));
+                }
+                let o = (uri(at, "o"), uri(at, "e"), "  echo o".to_string());
+                let there = app.file(at, "po").await;
+                if !there.contains(&o) {
+                    wrong.push(format!("the file has no {o:?}: {there:?}"));
+                }
+                println!("OWN loro={loro} {line} {at} {case:?} {wrong:?}");
+                if !wrong.is_empty() {
+                    red.push(format!("{line}, {at} {case:?}: {wrong:#?}"));
+                }
+            }
+        }
+        assert!(red.is_empty(), "{} red:\n{}", red.len(), red.join("\n"));
+    });
+}
+
+#[test]
+fn an_own_indented_block_beside_a_list_stays_loro() {
+    an_own_indented_block_stays(true);
+}
+
+#[test]
+fn an_own_indented_block_beside_a_list_stays_sqlonly() {
+    an_own_indented_block_stays(false);
+}
+
+fn with_app<F: Future<Output = ()>>(loro: bool, steps: impl FnOnce(App) -> F) {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -320,8 +511,12 @@ fn the_copy_stays_and_becomes_the_block(loro: bool) {
         let rig = TestEnvironment::new(rt).expect("TestEnvironment::new");
         rig.set_enable_loro(loro);
         rig.start_app(true).await.expect("start_app");
-        let mut app = App { rig };
-        let cases = cases();
+        steps(App { rig }).await;
+    });
+}
+
+fn the_copies_stay_and_become_the_blocks(loro: bool, cases: Vec<Case>) {
+    with_app(loro, |mut app| async move {
         let mut red = Vec::new();
         let mut note = |when: &str, at: usize, wrong: Vec<String>| {
             println!("COPIED loro={loro} {when} {at} {:?} {wrong:?}", cases[at]);
@@ -333,22 +528,37 @@ fn the_copy_stays_and_becomes_the_block(loro: bool) {
             app.save(at, "pa", &case.first(at, true)).await;
             app.save(at, "pb", &case.pasted(at)).await;
             app.save(at, "pb", &case.put(at)).await;
-            app.holon_writes(at, "y").await;
+            note(
+                "write",
+                at,
+                app.a_line_reaches_the_file(at, "pb", "y").await,
+            );
             note("both", at, app.while_both_stand(at, case).await);
             if !case.restarted {
                 app.save(at, "pa", &case.first(at, false)).await;
                 note("cut", at, app.after_the_cut(at, case).await);
+                note(
+                    "write",
+                    at,
+                    app.a_line_reaches_the_file(at, "pb", "x").await,
+                );
             }
         }
-        app.rig.stop_app().await.expect("stop_app");
-        app.rig.start_app(true).await.expect("restart");
-        app.rig.settle().await;
+        app.restart().await;
         for (at, case) in cases.iter().enumerate() {
-            app.holon_writes(at, "z").await;
+            note(
+                "write",
+                at,
+                app.a_line_reaches_the_file(at, "pb", "z").await,
+            );
             if case.restarted {
                 note("both, restarted", at, app.while_both_stand(at, case).await);
                 app.save(at, "pa", &case.first(at, false)).await;
-                app.holon_writes(at, "w").await;
+                note(
+                    "write",
+                    at,
+                    app.a_line_reaches_the_file(at, "pb", "w").await,
+                );
             }
             note("cut, restarted", at, app.after_the_cut(at, case).await);
         }
@@ -356,12 +566,51 @@ fn the_copy_stays_and_becomes_the_block(loro: bool) {
     });
 }
 
+const PLACES: [Place; 4] = [Place::Top, Place::BelowE, Place::AfterO, Place::BeforeO];
+
+fn a_copied_source_block_stays(loro: bool) {
+    let cases = cases(Kind::Source, &PLACES, &[Form::Plain], &[false, true]);
+    the_copies_stay_and_become_the_blocks(loro, cases);
+}
+
+fn a_copied_heading_stays(loro: bool) {
+    let cases = cases(Kind::Heading, &PLACES[..3], &[Form::Plain], &[false, true]);
+    the_copies_stay_and_become_the_blocks(loro, cases);
+}
+
+/// Holon takes the indent of such a copy as an edit, so no text is edited here.
+fn a_copied_source_block_beside_a_list_stays(loro: bool) {
+    let forms = [Form::ListBehind, Form::ListBefore];
+    let cases = cases(Kind::Source, &PLACES, &forms, &[false]);
+    the_copies_stay_and_become_the_blocks(loro, cases);
+}
+
 #[test]
 fn a_copied_block_below_another_heading_stays_loro() {
-    the_copy_stays_and_becomes_the_block(true);
+    a_copied_source_block_stays(true);
 }
 
 #[test]
 fn a_copied_block_below_another_heading_stays_sqlonly() {
-    the_copy_stays_and_becomes_the_block(false);
+    a_copied_source_block_stays(false);
+}
+
+#[test]
+fn a_copied_heading_below_another_heading_stays_loro() {
+    a_copied_heading_stays(true);
+}
+
+#[test]
+fn a_copied_heading_below_another_heading_stays_sqlonly() {
+    a_copied_heading_stays(false);
+}
+
+#[test]
+fn a_copied_block_beside_a_list_stays_loro() {
+    a_copied_source_block_beside_a_list_stays(true);
+}
+
+#[test]
+fn a_copied_block_beside_a_list_stays_sqlonly() {
+    a_copied_source_block_beside_a_list_stays(false);
 }

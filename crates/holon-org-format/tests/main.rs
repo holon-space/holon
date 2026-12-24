@@ -1,3 +1,4 @@
+mod a_source_block_beside_a_list;
 mod compass_property_key_probe;
 mod decision_block_adapter_pbt;
 mod decision_block_shape;
