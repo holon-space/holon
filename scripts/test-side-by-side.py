@@ -1,0 +1,252 @@
+#!/usr/bin/python3
+"""The gate recipes give the same names and verdicts however many of their checks run at once.
+
+Run: `scripts/test-side-by-side.py` (CASES=<n> draws n cases, default 12; SEED=<n> replays a run).
+Each case takes the real text of a recipe, puts 1 to 6 stand-in checks in the place of its check lines and runs it with
+limit 1 and with a limit from 2 to 4. For each run:
+- one `PASS <name>` or `FAIL <name> (exit N)` line per check, in list order; the recipe fails iff a check is red;
+- a check is red when its exit is not 0, when a signal ends it, when it passes its time limit, or when it exits 0 and its
+  last line is not its verdict line;
+- each log, and its place in the recipe's output, holds that check's whole output and no other's;
+- at most `limit` checks run at the same time.
+EXAMPLES holds one case per behaviour, two checks that need each other to run, and the check lines that bash can lose.
+A recipe that gets INT or TERM ends, and no process of its checks is left.
+"""
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+RECIPES = ("cargo-free-checks", "gate-arch")
+RUN_SECONDS = 40
+CHECK_SECONDS = 3
+VERDICT = re.compile(r"(?:PASS [a-z-]+|FAIL [a-z-]+ \(exit \d+\))")
+NAMES = ["ash", "birch", "cedar", "elm", "fir", "hazel"]
+LONG = 40000
+# behaviour -> (what the stand-in does after its start line, the output of that, the exit in its verdict or None for PASS).
+# `@` stands for the check's name; `@ all good` is the verdict line.
+BEHAVIOURS = {
+    "green": ("echo '@ all good'", "@ all good\n", None),
+    "blank lines at the end": ("printf '@ all good\\n\\n \\n'", "@ all good\n\n \n", None),
+    "no line end": ("printf '@ all good'", "@ all good", None),
+    "very long": (f"yes '@ line' | head -n {LONG}; printf '@ \\377\\n'; echo '@ all good'",
+                  "@ line\n" * LONG + "@ \udcff\n@ all good\n", None),
+    "exit 1": ("echo '@ all good'; exit 1", "@ all good\n", 1),
+    "exit 77": ("echo '@ broke' >&2; exit 77", "@ broke\n", 77),
+    "killed": ("echo '@ all good'; kill -KILL $$", "@ all good\n", 137),
+    "no output": ("exit 0", "", 0),
+    "verdict line missing": ("echo '@ began'", "@ began\n", 0),
+    "verdict line not last": ("echo '@ all good'; echo '@ began again'", "@ all good\n@ began again\n", 0),
+    "hangs": ("sleep 600 & echo $! >>pids; wait", "", 124),
+}
+SILENT = {"no output"}
+# How a check line can stand in a recipe so that bash does not see its red or does not run it.
+LOST = ["( {} ) || true", "if false; then {}; fi"]
+
+
+def stand_in(name, behaviour, pause):
+    start = "" if behaviour in SILENT else f"echo '{name} starts'\n"
+    if behaviour.startswith("meets "):
+        body = (f"touch met-{name}; for _ in $(seq 50); do [ ! -e met-{behaviour[6:]} ] || {{ echo '{name} all good'; exit 0; }}; "
+                "sleep 0.1; done; exit 1")
+    elif behaviour == "ignores signals":
+        body = "trap '' INT TERM; echo $$ >>pids; sleep 600 & echo $! >>pids; while :; do sleep 0.1; done"
+    else:
+        body = BEHAVIOURS[behaviour][0].replace("@", name)
+    return (f"#!/bin/bash\necho $$ >>pids\necho 'start {name}' >>events\n{start}sleep {pause}\n"
+            f"echo 'end {name}' >>events\n{body}\n")
+
+
+def expected(name, behaviour):
+    """(the check's whole output, its verdict line)"""
+    if behaviour.startswith("meets "):
+        return f"{name} starts\n{name} all good\n", f"PASS {name}"
+    _, out, rc = BEHAVIOURS[behaviour]
+    start = "" if behaviour in SILENT else f"{name} starts\n"
+    return start + out.replace("@", name), f"PASS {name}" if rc is None else f"FAIL {name} (exit {rc})"
+
+
+def recipe_text(recipe, lines):
+    """The recipe with `lines` in the place of its check lines; the text around them is the real one."""
+    text = subprocess.run(["just", "--show", recipe], cwd=REPO, check=True, stdout=subprocess.PIPE, universal_newlines=True).stdout
+    rows = text.splitlines()
+    first = next(i for i, row in enumerate(rows) if re.match(r" *check (tree|scoped|script) ", row))
+    tail = next(i for i, row in enumerate(rows) if row.strip() == 'if [ -n "$failed" ]; then')
+    assert first < tail, f"{recipe}: no check line before its end"
+    return "\n".join(rows[:first] + ["    " + line for line in lines] + rows[tail:]) + "\n"
+
+
+def check_line(name):
+    return f"check script {name} target/gate-logs/{name}.log ./{name}"
+
+
+class Run:
+    def __init__(self, scratch, recipe, checks, limit, form="{}", seconds=CHECK_SECONDS):
+        self.dir = Path(tempfile.mkdtemp(dir=scratch))
+        for name, behaviour, pause in checks:
+            path = self.dir / name
+            path.write_text(stand_in(name, behaviour, pause))
+            path.chmod(0o755)
+        (self.dir / "scripts").symlink_to(REPO / "scripts")
+        (self.dir / "justfile").write_text(
+            recipe_text(recipe, [form.format(check_line(checks[0][0]))] + [check_line(c[0]) for c in checks[1:]]))
+        env = {**os.environ, "HOLON_CHECKS_AT_ONCE": str(limit), "HOLON_CHECK_SECONDS": str(seconds)}
+        self.out = self.dir / "out"
+        with open(self.out, "wb") as out:
+            self.proc = subprocess.Popen(["just", recipe], cwd=self.dir, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+
+    def text(self, rel):
+        path = self.dir / rel
+        return path.read_text(errors="surrogateescape") if path.exists() else ""
+
+    def pids(self):
+        return [int(pid) for pid in self.text("pids").split()]
+
+    def left(self):
+        return [pid for pid in self.pids() if alive(pid)]
+
+    def wait(self, seconds):
+        """The exit code, or None when the recipe did not end; then its processes are ended here."""
+        try:
+            return self.proc.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def sweep(self):
+        for pid in self.left():
+            os.kill(pid, signal.SIGKILL)
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.proc.wait()
+
+
+def alive(pid):
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+def most_at_once(events):
+    now = most = 0
+    for event in events.splitlines():
+        now += 1 if event.startswith("start ") else -1
+        most = max(most, now)
+    return most
+
+
+def problems(scratch, recipe, checks, limit):
+    run = Run(scratch, recipe, checks, limit)
+    rc = run.wait(RUN_SECONDS)
+    left = run.left()
+    run.sweep()
+    bad = []
+    if rc is None:
+        return [f"the recipe did not end in {RUN_SECONDS} s; its last line: {run.text('out').splitlines()[-1:]}"]
+    if left:
+        bad.append(f"{len(left)} process(es) of the checks outlive the recipe")
+    want = {name: expected(name, behaviour) for name, behaviour, _ in checks}
+    verdicts = [verdict for _, verdict in want.values()]
+    lines = run.text("out").splitlines()
+    got = [line for line in lines if VERDICT.fullmatch(line)]
+    if got != verdicts:
+        bad.append(f"verdict lines {got}, want {verdicts}")
+    if (rc != 0) != any(v.startswith("FAIL") for v in verdicts):
+        bad.append(f"exit {rc} with the verdicts {verdicts}")
+    printed = [line for line in lines if line.split(" ")[0] in want]
+    whole = [line for out, _ in want.values() for line in out.splitlines() if line.strip()]
+    if printed != whole:
+        bad.append(f"the recipe's output holds {len(printed)} lines of its checks, want {len(whole)} in list order")
+    for name, (out, _) in want.items():
+        if not run.text(f"target/gate-logs/{name}.log").startswith(out):
+            bad.append(f"the log of {name} does not hold its whole output")
+        others = [n for n in want if n != name and f"{n} " in run.text(f"target/gate-logs/{name}.log")]
+        if others:
+            bad.append(f"the log of {name} holds lines of {others}")
+    if most_at_once(run.text("events")) > limit:
+        bad.append(f"{most_at_once(run.text('events'))} checks at once")
+    return bad
+
+
+def lost_problems(scratch, recipe, form):
+    """A red check whose line bash can lose, before a green one: the recipe is red and names it."""
+    run = Run(scratch, recipe, [("ash", "exit 1", 0), ("birch", "green", 0)], 2, form)
+    rc = run.wait(RUN_SECONDS)
+    run.sweep()
+    if rc in (0, None) or not re.search(r"\bash\b", run.text("out")):
+        return [f"exit {rc}, the red check ash is lost: {run.text('out').splitlines()}"]
+    return []
+
+
+def stop_problems(scratch, recipe, how, limit):
+    run = Run(scratch, recipe, [(name, "ignores signals", 0) for name in NAMES[:4]], limit, seconds=600)
+    started = time.monotonic()
+    while run.text("events").count("end ") < limit and time.monotonic() - started < 20:
+        time.sleep(0.05)
+    count = run.text("events").count("end ")
+    time.sleep(0.3)
+    if how == "INT to the group":
+        os.killpg(run.proc.pid, signal.SIGINT)
+    else:
+        os.kill(run.proc.pid, signal.SIGTERM)
+    rc = run.wait(15)
+    # A process that got its end signal may need a moment to leave the process table.
+    time.sleep(0.5)
+    left = run.left()
+    run.sweep()
+    bad = []
+    if count != limit:
+        bad.append(f"{count} checks ran at once before the stop, want {limit}")
+    if rc in (0, None):
+        bad.append(f"exit {rc} after the stop")
+    if left:
+        bad.append(f"{len(left)} process(es) of the checks are left")
+    return bad
+
+
+def draw(rng):
+    kinds = [b for b in BEHAVIOURS if b != "hangs"]
+    count = rng.randrange(1, 7)
+    checks = [(name, rng.choice(kinds), round(rng.random() / 5, 2)) for name in rng.sample(NAMES, count)]
+    return rng.choice(RECIPES), checks, rng.randrange(2, 5)
+
+
+def main():
+    seed = int(os.environ.get("SEED", random.randrange(2**32)))
+    rng = random.Random(seed)
+    print(f"SEED={seed}")
+    failures = []
+
+    def report(what, bad):
+        print(f"{'FAIL' if bad else 'ok'}: {what}" + "".join(f"\n  {b}" for b in bad), flush=True)
+        failures.extend(bad)
+
+    with tempfile.TemporaryDirectory() as scratch:
+        for recipe in RECIPES:
+            for behaviour in BEHAVIOURS:
+                checks = [("ash", "green", 0.2), ("birch", behaviour, 0), ("cedar", "green", 0)]
+                report(f"{recipe}, `{behaviour}` between two green checks, limit 3", problems(scratch, recipe, checks, 3))
+            report(f"{recipe}, two checks that need each other, limit 2",
+                   problems(scratch, recipe, [("ash", "meets birch", 0), ("birch", "meets ash", 0)], 2))
+            for form in LOST:
+                report(f"{recipe}, `{form.format('check ...')}`", lost_problems(scratch, recipe, form))
+            for how in ("INT to the group", "TERM to just"):
+                for limit in (1, 3):
+                    report(f"{recipe}, {how}, limit {limit}", stop_problems(scratch, recipe, how, limit))
+        for _ in range(int(os.environ.get("CASES", "12"))):
+            recipe, checks, limit = draw(rng)
+            for at_once in (1, limit):
+                report(f"{recipe}, {checks}, limit {at_once}", problems(scratch, recipe, checks, at_once))
+    print(f"test-side-by-side: {len(failures)} failure(s) (SEED={seed})")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

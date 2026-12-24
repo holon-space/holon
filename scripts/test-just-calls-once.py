@@ -9,12 +9,16 @@ SEED=<n> replays a run. Properties:
 - calls that run no recipe never count;
 - the shim records the argv it got and runs the next `just` with that argv and its exit code; with
   HOLON_JUST_RECORD unset or HOLON_JUST_RECORD_ARMED unset it records nothing, and the just it starts is
-  not armed, so a `just` call below it records nothing.
+  not armed, so a `just` call below it records nothing;
+- a `just` on PATH that calls the shim again ends with an error instead of running for ever, and the shims of two
+  trees on one PATH lead to the real `just`.
 """
 import collections
 import json
 import os
 import random
+import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -97,6 +101,43 @@ def shim_test():
         assert [json.loads(line) for line in open(rec)] == [{"argv": ["r", "a b"]}]
 
 
+def tool(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o755)
+
+
+def run_or_end(argv, path):
+    """(exit code, output); the exit code is None when the call still runs after 8 s, then its processes are ended."""
+    env = {**os.environ, "PATH": os.pathsep.join(path + [os.environ["PATH"]])}
+    p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        return p.wait(timeout=8), p.stdout.read()
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        return None, p.communicate()[0]
+
+
+def shim_loop_test():
+    bad = []
+    with tempfile.TemporaryDirectory() as d:
+        shim, real, other = os.path.join(SHIM_DIR, "just"), os.path.join(d, "real"), os.path.join(d, "other/scripts/shims")
+        tool(os.path.join(real, "just"), '#!/bin/sh\necho "real $*"\n')
+        shutil.copytree(SHIM_DIR, other)
+        for how, call in (("exec", 'exec "%s" "$@"'), ("child process", '"%s" "$@"; exit $?')):
+            stubs = os.path.join(d, how)
+            tool(os.path.join(stubs, "just"), "#!/bin/sh\n" + call % shim + "\n")
+            rc, out = run_or_end(["just", "r"], [SHIM_DIR, stubs, real])
+            if rc in (0, None) or "just shim: " not in out:
+                bad.append("a just that calls the shim by %s: exit %s, output %r" % (how, rc, out[-200:]))
+        for path in ([SHIM_DIR, other, real], [other, SHIM_DIR, real], [SHIM_DIR, other, SHIM_DIR, real]):
+            rc, out = run_or_end(["just", "r"], path)
+            if (rc, out) != (0, "real r\n"):
+                bad.append("the shims of two trees on PATH, %d entries: exit %s, output %r" % (len(path), rc, out[-200:]))
+    assert not bad, "\n".join(["the shim is entered again and again:", *bad])
+
+
 def main():
     cases = int(sys.argv[1]) if len(sys.argv) > 1 else 200
     seed = int(os.environ.get("SEED", random.randrange(10**9)))
@@ -111,6 +152,7 @@ def main():
         rng.shuffle(calls)
         check_case(calls)
     shim_test()
+    shim_loop_test()
     print("ok: %d cases + %d static + shim" % (cases, len(STATIC)))
 
 
