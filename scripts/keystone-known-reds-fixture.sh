@@ -814,7 +814,7 @@ expect_outcome violation/iroh-accept-drain-recv-stream 0 '^PRIMARY: \[known-red:
 cat >"$work/writeback-undone-deletion-prune-deadline.log" <<'EOF'
         FAIL [  11.424s] (1/1) holon-integration-tests::integration org_suite::writeback_stale_cross_doc_prune::an_undone_deletion_stands_when_the_copy_lets_go_while_closed
   stderr ───
-    thread 'org_suite::writeback_stale_cross_doc_prune::an_undone_deletion_stands_when_the_copy_lets_go_while_closed' (249187321) panicked at crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs:1295:9:
+    thread 'org_suite::writeback_stale_cross_doc_prune::an_undone_deletion_stands_when_the_copy_lets_go_while_closed' (249187321) panicked at crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs:1345:9:
     DayPage.org still holds the child the user deleted in an_undone_deletion_stands_when_the_copy_lets_go_while_closed:
     #+TITLE: DayPage
     ** child line
@@ -828,7 +828,7 @@ EOF
 expect_outcome violation/writeback-undone-deletion-prune-deadline-load-flake 0 '^PRIMARY: \[known-red:writeback-undone-deletion-prune-deadline-load-flake\]' \
     "$work/writeback-undone-deletion-prune-deadline.log"
 # The same message from another line of the test is not this row.
-sed 's/prune\.rs:1295:9/prune.rs:1301:9/' \
+sed 's/prune\.rs:1345:9/prune.rs:1301:9/' \
     "$work/writeback-undone-deletion-prune-deadline.log" >"$work/writeback-undone-deletion-prune-other-site.log"
 expect_outcome writeback-undone-deletion-prune-other-site 1 '^\[known-reds\] FAIL: cross-family match: writeback-undone-deletion-prune-deadline-load-flake at ' \
     "$work/writeback-undone-deletion-prune-other-site.log"
