@@ -266,10 +266,10 @@ Two loads that draw one id hit B2, at a chance of 2^-64 per pair.
 
 ## Device endpoint
 
-A device has one iroh endpoint, bound with the device key
-(`iroh_advertiser.rs`). It serves every share of the device: each served share
-adds its ALPN `loro-sync/<shared_tree_id>` to the endpoint, and the accept loop
-gives a connection to the share that its ALPN names. A peer that offers the
+A device serves and syncs its shares from one iroh endpoint, bound with the
+device key (`iroh_advertiser.rs`); the pairing dial has its own. Each served
+share adds its ALPN `loro-sync/<shared_tree_id>` to the endpoint, and the accept
+loop gives a connection to the share that its ALPN names. A peer that offers the
 ALPN of a share that is not served fails at the TLS handshake. Sync dials go out
 from the same endpoint, so a peer always sees the device key.
 

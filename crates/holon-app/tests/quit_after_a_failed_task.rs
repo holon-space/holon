@@ -1,8 +1,10 @@
 //! A quit does all its steps after a background task failed, and its
 //! error names each failure.
 //!
-//! The four tests cover the whole input space (a panic in a task of a share or
-//! none, a watcher that never ends or none), so nothing is drawn at random.
+//! The input space is small and listed, so nothing is drawn at random: each
+//! failure of a background task (a panic in a task of a share, a watcher that
+//! never ends) with and without the other, each later step that can fail (the
+//! checkpoint, the close of the database), all failures at once, and a kill.
 //! Each has its own test because the quit waits its whole write-back budget for
 //! the edit that no projection pass reads.
 //!
@@ -300,4 +302,135 @@ async fn a_quit_after_a_panic_in_a_share_task_saves_the_edit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quit_after_both_failures_saves_the_edit() {
     quit_saves_and_frees(true, true).await;
+}
+
+/// What fails beside a panic in a share task.
+#[derive(Default)]
+struct Failing {
+    watcher: bool,
+    checkpoint: bool,
+    close: bool,
+}
+
+#[derive(PartialEq)]
+enum End {
+    Quit,
+    #[cfg(feature = "crash-injection")]
+    Kill,
+}
+
+/// Every step after a failed one still runs, and the error names exactly the
+/// failed steps. A kill does the same without the checkpoint.
+async fn later_steps_run(failing: Failing, end: End) {
+    let vault = tempfile::tempdir().expect("create the vault dir");
+    std::fs::write(vault.path().join("page.org"), VAULT_ORG).expect("write the vault page");
+    let state = tempfile::tempdir().expect("state dir");
+    let first = boot(vault.path(), state.path())
+        .await
+        .expect("the first boot");
+    let share = share(&first.engine).await;
+    panic_in_a_task_of(&first.injector, &share).await;
+    if failing.watcher {
+        first
+            .injector
+            .resolve::<SessionShutdown>()
+            .spawn(STUCK, std::future::pending());
+    }
+    edit_that_no_pass_reads(&first.injector).await;
+    let store = first.injector.resolve::<LoroDocumentStore>();
+    let dir = store.storage_dir().to_path_buf();
+    let aside = dir.with_extension("aside");
+    if failing.checkpoint {
+        std::fs::rename(&dir, &aside).expect("move the document folder away");
+        std::fs::write(&dir, "a file in the way").expect("block the document folder");
+    }
+    if failing.close {
+        first
+            .engine
+            .db_handle()
+            .shutdown()
+            .await
+            .expect("close the database before the quit");
+    }
+    let ending = async {
+        match end {
+            End::Quit => holon_app::shutdown_session(&first.injector).await,
+            #[cfg(feature = "crash-injection")]
+            End::Kill => holon_app::kill_session(&first.injector).await,
+        }
+    };
+    let error = tokio::time::timeout(std::time::Duration::from_secs(90), ending)
+        .await
+        .expect("the session never ended: hung")
+        .err()
+        .map(|e| format!("{e:#}"))
+        .unwrap_or_default();
+
+    let mut violations = Vec::new();
+    if first.engine.db_handle().shutdown().await.is_ok() {
+        violations.push("the database actor still runs".to_string());
+    }
+    if failing.checkpoint {
+        std::fs::remove_file(&dir).expect("free the document folder");
+        std::fs::rename(&aside, &dir).expect("move the document folder back");
+    }
+    let kept = saved(&first.injector).await;
+    if kept != (end == End::Quit && !failing.checkpoint) {
+        violations.push(format!("the edit is saved: {kept}"));
+    }
+    match boot(vault.path(), state.path()).await {
+        Err(e) => violations.push(format!("the next session does not boot: {e:#}")),
+        Ok(second) => holon_app::shutdown_session(&second.injector)
+            .await
+            .expect("the next session quits"),
+    }
+    for (name, wanted) in [
+        (share.as_str(), true),
+        (STUCK, failing.watcher),
+        ("checkpointing the Loro store failed", failing.checkpoint),
+        ("Turso actor shutdown failed", failing.close),
+    ] {
+        if error.contains(name) != wanted {
+            violations.push(format!("the error names {name:?}: {}", !wanted));
+        }
+    }
+    assert!(violations.is_empty(), "{violations:#?}\n{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_checkpoint_stops_no_later_step_of_the_quit() {
+    let failing = Failing {
+        checkpoint: true,
+        ..Default::default()
+    };
+    later_steps_run(failing, End::Quit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_database_close_stops_no_later_step_of_the_quit() {
+    let failing = Failing {
+        close: true,
+        ..Default::default()
+    };
+    later_steps_run(failing, End::Quit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quit_names_every_failure_when_all_steps_fail() {
+    let failing = Failing {
+        watcher: true,
+        checkpoint: true,
+        close: true,
+    };
+    later_steps_run(failing, End::Quit).await;
+}
+
+#[cfg(feature = "crash-injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_after_failures_saves_nothing() {
+    let failing = Failing {
+        watcher: true,
+        ..Default::default()
+    };
+    later_steps_run(failing, End::Kill).await;
 }

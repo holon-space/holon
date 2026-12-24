@@ -226,7 +226,7 @@ See [ADR 0001: Hybrid Sync Architecture](../adr/0001-hybrid-sync-architecture.md
 | Component | Location | Purpose |
 |-----------|----------|---------|
 | `SharedTreeSyncManager` / `sync_doc_*` | `crates/holon-loro/src/iroh_sync_adapter.rs` | `SharedTreeSyncManager` is the registry of the loaded shared documents. The `sync_doc_*` functions exchange version vectors and updates over an `iroh` connection |
-| `IrohAdvertiser` | `crates/holon-loro/src/iroh_advertiser.rs` | Owns the one `iroh::Endpoint` of the device: serves every share by its ALPN and dials from the same endpoint ([Device endpoint](../Reference/SUBTREE_SHARING.md#device-endpoint)) |
+| `IrohAdvertiser` | `crates/holon-loro/src/iroh_advertiser.rs` | Owns the one `iroh::Endpoint` that serves and syncs shares: serves every share by its ALPN and dials from the same endpoint; the pairing dial has its own ([Device endpoint](../Reference/SUBTREE_SHARING.md#device-endpoint)) |
 | `LoroShareBackend` | `crates/holon-loro/src/loro_share_backend.rs` | Coordinates document sharing over P2P; produces / consumes Loro export bytes |
 | `multi_peer` (module) | `crates/holon-loro/src/multi_peer.rs` | Multi-peer sync infrastructure for property-based tests (`DirectSync`, `PeerState`, `GroupState`); no product code uses it |
 

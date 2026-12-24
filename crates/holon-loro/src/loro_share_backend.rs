@@ -10676,6 +10676,14 @@ mod tests {
                 });
                 unserved_dial = Some((running, dial, None, peer));
                 other_in_close = Some((release, closing, conn));
+                // An end waits for a dial only from the dial's call on.
+                tokio::time::timeout(STOP_HANG, async {
+                    while backend.advertiser_for_test().called_dials() < 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .map_err(|_| "the waiting dial was never called: hung".to_string())?;
             }
             let doc = backend.manager.get_doc(&id).unwrap();
             let held = match at {

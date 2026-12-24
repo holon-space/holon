@@ -198,7 +198,7 @@ pub async fn quit_session(mut app: fluxdi::Application) -> Result<()> {
     }
     drop(app);
 
-    // A failed shutdown leaves the database open, and its error says why.
+    // A failed shutdown can leave the database open, and its error says why.
     if let (Some(database), Ok(())) = (database, &session_shutdown) {
         match database.freed(QUIT_FREE_WITHIN).await {
             Ok(()) => tracing::info!("the session's database is free"),
@@ -279,8 +279,8 @@ async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result
     let stopped = and_step(stopped, stop_share_workers(injector, teardown).await);
     let stopped = and_step(stopped, checkpoint_document(injector, teardown).await);
     let stopped = and_step(stopped, close_storage_actor(injector).await);
-    // Last: nothing of this session writes the vault any more, so the next
-    // writer may take it.
+    // Last, so the next writer may take the vault. A watcher that the error
+    // names as stuck can still write it until the process ends.
     #[cfg(not(target_arch = "wasm32"))]
     let stopped = match &*vault {
         crate::vault_lock::SessionVault::Held(lock) => and_step(stopped, lock.release()),
