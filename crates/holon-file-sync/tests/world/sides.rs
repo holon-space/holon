@@ -413,6 +413,8 @@ impl Touched {
 pub struct Sides {
     pub holon: Touched,
     pub file: Touched,
+    /// At this rest the page is deleted in Holon.
+    pub page_deleted: bool,
     /// Why this window cannot be judged line by line.
     pub not_judged: Option<&'static str>,
     /// Texts with an id two times that deleted a line.
@@ -440,6 +442,51 @@ pub struct Sides {
     pub places: Places,
 }
 
+/// Holon takes nothing in from a text that is no outline or that is blank.
+pub fn refused(text: &str) -> bool {
+    read_outline(text).is_err() || text.trim().is_empty()
+}
+
+pub fn ids_of(text: &str) -> BTreeSet<String> {
+    read_outline(text)
+        .map(|o| o.lines.into_iter().filter_map(|l| l.id).collect())
+        .unwrap_or_default()
+}
+
+/// The ids that the program read and that its text lacks. A text that Holon
+/// refuses takes no line away.
+pub fn taken_out(read: &str, text: &str) -> BTreeSet<String> {
+    match refused(text) {
+        true => BTreeSet::new(),
+        false => &ids_of(read) - &ids_of(text),
+    }
+}
+
+#[test]
+pub fn only_a_text_that_holon_takes_in_takes_a_line_out() {
+    let line = |id: &str| match is_org() {
+        true => format!("* {id}\n:PROPERTIES:\n:ID: {id}\n:END:\n"),
+        false => format!("- {id} <<{id}>>\n"),
+    };
+    let both = [line("l1"), line("l2")].concat();
+    let garbled = |text: &str| {
+        super::editors::edit_text(text, super::editors::TextOp::Garble, 0, 0, "w9").unwrap()
+    };
+    let cases: [(String, &[&str]); 7] = [
+        (both.clone(), &[]),
+        (line("l1"), &["l2"]),
+        (garbled(&both), &[]),
+        (garbled(&line("l1")), &[]),
+        (garbled(""), &[]),
+        ("".to_string(), &[]),
+        ("\n".to_string(), &[]),
+    ];
+    for (text, want) in cases {
+        let out = taken_out(&both, &text);
+        assert!(out.iter().eq(want), "{text:?}: {out:?}");
+    }
+}
+
 /// The lines that the buffer read with their id, that its whole text of the
 /// page lacks, and that the last sync has.
 pub fn sure_deletions(
@@ -462,6 +509,10 @@ pub fn sure_deletions(
         .filter(|(id, _)| !new.has(id) && base.has(id));
     sure.map(|(id, row)| (id, row.parent)).collect()
 }
+
+/// A late save of the slot of a deleted page.
+pub const SHOWN_IN_COPY_OF_DELETED: &str =
+    "a value of a program for a page that Holon deleted is in a kept copy with its notice";
 
 /// The value of the page save is no news, and the slot
 /// value stands.
@@ -547,7 +598,12 @@ impl Sides {
     /// The file got `new` in place of `replaced`, from a buffer that read
     /// `read`.
     pub fn saved(&mut self, replaced: &str, read: &str, new: &str, page: &PageId, slot: bool) {
-        self.places.file_did(replaced, new, page);
+        // Holon refuses a page without a text, so such a save deletes no line.
+        let blank = !slot && new.trim().is_empty();
+        if !blank {
+            self.places.file_did(replaced, new, page);
+        }
+        let gone_before = blank.then(|| self.file.gone.clone());
         for line in read_outline(new).map(|o| o.lines).unwrap_or_default() {
             if let Some(id) = line.id.map(|id| EntityUri::block(&id)) {
                 self.sure_gone.remove(&id);
@@ -618,6 +674,9 @@ impl Sides {
                     };
                 }
             }
+        }
+        if let Some(gone) = gone_before {
+            self.file.gone = gone;
         }
     }
 
@@ -730,7 +789,10 @@ impl Sides {
                 continue;
             }
             judged += 1;
-            let told = notices.iter().any(|n| n.about == About::Line(id.clone()));
+            let told = notices.iter().any(|n| {
+                n.about == About::Line(id.clone())
+                    || super::notices::lines_stay(n).is_some_and(|lines| lines.contains(id))
+            });
             if now.has(id) && file.has(id) && !told {
                 return Err(format!(
                     "a program deleted {id}, nothing else changed it, it stands at rest, and no notice says so: {notices:?}"
@@ -834,6 +896,11 @@ impl Sides {
                     continue;
                 }
                 let Some(row) = now.rows.get(id) else {
+                    let copied = |c: &Rows| c.rows.get(id).is_some_and(|r| r.get(*field) == *value);
+                    if self.page_deleted && who == "the file" && copies.iter().any(copied) {
+                        excused.push(SHOWN_IN_COPY_OF_DELETED);
+                        continue;
+                    }
                     return Err(format!(
                         "{field:?} of {id} was changed by {who} alone to {value:?}, nobody deleted the line, and it is gone"
                     ));
@@ -1321,6 +1388,31 @@ fn a_hidden_value_goes_only_with_a_line_that_the_file_took_away() {
     assert_eq!(sides.hidden_gone(&before, &now), ["w9"]);
 }
 
+/// Holon keeps the lines under a blank page and asks. A line that goes all the
+/// same is a loss, until a text with lines takes it out.
+#[test]
+pub fn a_blank_page_takes_no_line_and_no_hidden_value_away() {
+    let page = super::case::page_id();
+    let text = |lines: &str| format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n{lines}");
+    let (with, without) = (text("- w2 <<l2>>\n"), text(""));
+    let start = Rows::of_text(&with, &page).unwrap();
+    let lost = Rows::of_text(&without, &page).unwrap();
+    let before = BTreeMap::from([(EntityUri::block("l2"), Value::String("w9".into()))]);
+    for blank in ["", "\n", " \n\n"] {
+        for read in [&with, blank] {
+            let mut sides = Sides::at_rest(Places::at_rest(&start));
+            sides.saved(&with, read, blank, &page, false);
+            assert!(sides.hidden_gone(&before, &lost).is_empty(), "{blank:?}");
+            assert!(sides.places.check(&start, &page).is_ok(), "{blank:?}");
+            assert!(sides.places.check(&lost, &page).is_err(), "{blank:?}");
+            // Over the blank text the core compares with the last sync.
+            sides.saved(&with, &with, &without, &page, false);
+            assert_eq!(sides.hidden_gone(&before, &lost), ["w9"], "{blank:?}");
+            assert!(sides.places.check(&lost, &page).is_ok(), "{blank:?}");
+        }
+    }
+}
+
 /// In a random case nearly always one line fits, so the texts where the store
 /// does not say which line is meant are called directly.
 #[test]
@@ -1548,5 +1640,39 @@ fn a_late_save_over_an_id_two_times_is_read_from_the_first_line() {
         sides.saved(&slot, &read, &text(&[late]), &page, true);
         let judged = sides.check(&now, &[], &[], &mut Vec::new(), &mut Vec::new());
         assert_eq!(judged.is_err(), red, "late {late}: {judged:?}");
+    }
+}
+
+/// The kept copy is the end of a late save only for a page that Holon deleted,
+/// and only with the value of the program.
+#[test]
+fn a_value_for_a_deleted_page_stands_only_in_a_kept_copy() {
+    let page = super::case::page_id();
+    let text = |word: &str| format!("#+ID: p1\n#+TITLE: page\n- {word} <<l1>>\n- w2 <<l2>>\n");
+    let rows = |t: &str| Rows::of_text(t, &page).unwrap();
+    let base = text("w1");
+    let none = rows("#+ID: p1\n#+TITLE: page\n- w2 <<l2>>\n");
+    for form in 0..8 {
+        let [deleted, by_file, same] = [1, 2, 4].map(|bit| form & bit != 0);
+        let mut sides = Sides {
+            page_deleted: deleted,
+            ..Sides::default()
+        };
+        match by_file {
+            true => sides.saved(&base, &base, &text("w3"), &page, false),
+            false => (sides.holon).change(&rows(&base), &rows(&text("w3")), &page, false),
+        }
+        let check = |copies: &[Rows]| {
+            let mut excused = Vec::new();
+            let judged = sides.check(&none, copies, &[], &mut Vec::new(), &mut excused);
+            judged.map(|_| excused)
+        };
+        let copy = rows(&text(if same { "w3" } else { "w9" }));
+        let end = check(&[copy]);
+        match deleted && by_file && same {
+            true => assert_eq!(end, Ok(vec![SHOWN_IN_COPY_OF_DELETED])),
+            false => assert!(end.is_err(), "{form}: {end:?}"),
+        }
+        assert!(check(&[]).is_err(), "{form}");
     }
 }

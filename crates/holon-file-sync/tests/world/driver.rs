@@ -378,6 +378,18 @@ struct TakeInSeen {
     folder_gone: bool,
 }
 
+pub const READ_BACK_DIFFERS: &str = "a read-back that differs from the written text";
+
+fn reads_back_another_text(change: &FileChange, end: &FileEnd) -> bool {
+    match (change, end) {
+        (
+            FileChange::New { text, .. } | FileChange::Exchange { text, .. },
+            FileEnd::Changed { now: Some(now), .. },
+        ) => !matches!(now, DiskSeen::Text(shown) if shown.text == *text),
+        _ => false,
+    }
+}
+
 pub const HIDDEN_BACK: &str = "a hidden value came back with its line";
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -510,9 +522,9 @@ pub struct World<'a> {
     /// The text of a take-in whose end nobody knows, until the next one that
     /// ends well.
     pub in_doubt: Option<Doubt>,
-    /// For each take-in that changed the store: the text it read, and the
-    /// number of the change before it.
-    pub took: Vec<(String, u64)>,
+    /// The lines that a take-in made, each with the number of the start it ran
+    /// in.
+    pub made: BTreeMap<EntityUri, u64>,
     /// What the mark in the saved record names. A stop brings the doubt back.
     marked: Option<Doubt>,
     /// The take-in after such a one read another text.
@@ -533,6 +545,8 @@ pub struct World<'a> {
     /// [`World::count_jobs_from_here`].
     pub jobs: u64,
     pub starts: u64,
+    /// A start found a record or a page without a file.
+    pub loaded_records: bool,
     /// The one file of the world.
     pub file: FileKey,
     /// Writes on a disk without an exchange of names that are half done.
@@ -621,6 +635,7 @@ pub struct World<'a> {
     pub since_rest: SinceRest,
     pub hidden_away: BTreeMap<EntityUri, HiddenAway>,
     file_texts: super::bases::Bases,
+    pub came: super::came::Came,
     slot_work: BTreeMap<EffectId, BTreeSet<u64>>,
     /// The words of each text of the page that a read gave to the core. A page
     /// cut in a letter gives none: the core refuses it as a whole.
@@ -726,7 +741,7 @@ impl<'a> World<'a> {
             wait_limit: None,
             early: Vec::new(),
             in_doubt: None,
-            took: Vec::new(),
+            made: BTreeMap::new(),
             marked: None,
             doubt_used: false,
             deleted_again: Vec::new(),
@@ -740,6 +755,7 @@ impl<'a> World<'a> {
             counts: Counts::default(),
             jobs: 0,
             starts: 0,
+            loaded_records: false,
             file,
             stages: BTreeMap::new(),
             hung: Vec::new(),
@@ -772,6 +788,7 @@ impl<'a> World<'a> {
             since_rest: SinceRest::default(),
             hidden_away: BTreeMap::new(),
             file_texts: Default::default(),
+            came: Default::default(),
             slot_work: BTreeMap::new(),
             page_reads: BTreeSet::new(),
             page_read_texts: Vec::new(),
@@ -839,8 +856,9 @@ impl<'a> World<'a> {
         (self.disk.folder_gone, self.back_unlisted) = (false, false);
         let loaded = self
             .records
-            .load(&self.disk.slots())
+            .load(&self.disk.slot_texts())
             .expect("the world record store loads");
+        self.loaded_records |= !(loaded.files.is_empty() && loaded.no_file.is_empty());
         let (core, effects) = FileSync::start(loaded, super::property::format(), self.now);
         self.core = Some(core);
         self.spawn(effects);
@@ -867,6 +885,7 @@ impl<'a> World<'a> {
         self.in_doubt = self.in_doubt.take().or(self.marked.clone());
         self.parked.clear();
         self.hung.clear();
+        self.came.crash();
         self.hung_write = None;
         // The core does not load the mark of a file without a record.
         self.mark_forgotten = self.records.marked_without_record.contains(&self.file);
@@ -970,6 +989,9 @@ impl<'a> World<'a> {
                     Poll::Pending => true,
                 }
             });
+            for id in self.hub.open_ids() {
+                self.came.asked(id, self.hub.holds(id), self.now.awake);
+            }
             if ended.is_empty() {
                 self.note_opened();
                 return;
@@ -1181,6 +1203,16 @@ impl<'a> World<'a> {
             true => &self.bases,
             false => &self.bases[self.bases.len().saturating_sub(1)..],
         }
+    }
+
+    /// No start can make the row of this slot again, so its text waits for the
+    /// user: the row was cut, or it went with the last commits and the file of
+    /// the page lacks a word of the text.
+    pub fn row_is_lost(&self, slot: &SlotName) -> bool {
+        let words = |name: &str| self.disk.text(name).map(words_in).unwrap_or_default();
+        self.records.lost_slot_rows.contains(slot)
+            || self.records.rows_gone.contains(slot)
+                && !words(&slot.0).is_subset(&words(super::case::FILE))
     }
 
     pub fn page_is_deleted(&self) -> bool {
@@ -1432,18 +1464,23 @@ impl<'a> World<'a> {
             self.trace.push(line);
         }
         if let Event::Answer(asked, answer) = &event {
+            if self.came.answered(&self.traced, asked, answer) {
+                self.counts
+                    .add("an answer ends a question that came since the rest");
+            }
             let given = (asked.clone(), answer.clone());
             if !self.answers_waiting.contains(&given) {
                 self.answers_waiting.push(given);
             }
         }
         let effects = core.step(event, self.now);
-        self.file_texts.saw(self.disk.text(self.file.as_str()));
         let notices = core.notices();
         if notices != self.traced {
             self.trace.push(format!("  notices {notices:?}"));
-            self.traced = notices;
+            self.traced = notices.clone();
         }
+        self.look_at_notices(notices);
+        self.file_texts.saw(self.disk.text(self.file.as_str()));
         self.spawn(effects);
     }
 
@@ -1575,6 +1612,13 @@ impl<'a> World<'a> {
         marked.filter_map(|m| m.unsure(id, text)).max()
     }
 
+    /// [`super::page_deleted::unread`] for the text of the page file.
+    pub fn unread_text(&self) -> Option<&'static str> {
+        let file = self.file.as_str();
+        let garbled = (self.disk.text(file)).is_some_and(|text| read_outline(text).is_err());
+        super::page_deleted::unread(self.disk.is_cut(file), garbled, self.page_is_deleted())
+    }
+
     /// A program saved into the page.
     pub fn page_saved(&mut self) {
         self.saved_since_removal = true;
@@ -1584,8 +1628,9 @@ impl<'a> World<'a> {
             let same = super::page_deleted::is_last_sync_but_ids;
             self.page_is_deleted() && record && same(&self.last_page_sync, text)
         });
-        let cut = self.disk.is_cut(self.file.as_str());
-        self.removal.page_saved(&self.records.disk, &self.file, cut);
+        let unread = self.unread_text();
+        self.removal
+            .page_saved(&self.records.disk, &self.file, unread);
         let ids = |text: &str| -> BTreeSet<EntityUri> {
             let lines = read_outline(text).map(|o| o.lines).unwrap_or_default();
             lines
@@ -1775,9 +1820,6 @@ impl<'a> World<'a> {
                     ));
                 }
             }
-            if matches!(change, FileChange::Remove { path, .. } if *path == self.file) {
-                self.saved_since_removal = false;
-            }
             let step = self
                 .disk
                 .change_step(change, slot, work, self.stages.remove(&id));
@@ -1790,6 +1832,7 @@ impl<'a> World<'a> {
                     self.counts.add(match stage {
                         Stage::Off { .. } => "no-swap page off",
                         Stage::Part { .. } => "no-swap first part",
+                        Stage::Twice => "no-swap file twice",
                     });
                     self.stages.insert(id, stage);
                     self.hub.put_back(id, call);
@@ -1797,6 +1840,16 @@ impl<'a> World<'a> {
                 }
                 Ok(end) => {
                     if *change.path() == self.file {
+                        let removes = matches!(change, FileChange::Remove { .. });
+                        let nothing = matches!(end, FileEnd::NotStarted(_));
+                        if removes && nothing && self.saved_since_removal {
+                            self.counts.add(super::page_deleted::SAVE_STAYS);
+                        }
+                        self.saved_since_removal = super::page_deleted::save_stays(
+                            self.saved_since_removal,
+                            removes,
+                            nothing,
+                        );
                         self.write_not_read.ended(change, &end);
                         self.free_by_holon = matches!(change, FileChange::Remove { .. })
                             && self.disk.text(self.file.as_str()).is_none();
@@ -1806,6 +1859,9 @@ impl<'a> World<'a> {
                             self.removal.ran(slot.clone());
                             self.counts.add(super::page_deleted::REMOVAL_RAN);
                         }
+                    }
+                    if reads_back_another_text(change, &end) {
+                        self.counts.add(READ_BACK_DIFFERS);
                     }
                     if end != FileEnd::NotNew {
                         self.inbox.push(Outside::Touched(change.path().clone()));
@@ -1894,6 +1950,7 @@ impl<'a> World<'a> {
                     {
                         if fault != Fault::Hang {
                             self.page_read_texts.push(TextHash::of(&seen.text));
+                            self.came.page_was_read(&seen.text, true);
                         }
                         self.read_since_start = true;
                     }
@@ -1916,6 +1973,7 @@ impl<'a> World<'a> {
                         if fault != Fault::Hang {
                             self.page_reads.extend(words_in(&page));
                             self.page_read_texts.push(TextHash::of(&page));
+                            self.came.page_was_read(&page, false);
                             self.told_text();
                             if let Some(text) = self.not_told.take_if(|t| *t == self.known_text) {
                                 self.new_base(text);
@@ -1958,7 +2016,11 @@ impl<'a> World<'a> {
                 let hidden = super::oracle::hidden_values(&self.store, &page);
                 let no = self.store.change_no;
                 let applies = matches!(call.kind(), Kind::Apply | Kind::ApplyDecided);
+                let blocks = applies.then(|| self.store.mem.blocks.clone());
                 let reply = self.store.answer(call, work);
+                if let Some(blocks) = blocks {
+                    self.came.landed(&blocks, &self.store.mem.blocks);
+                }
                 if let Some(text) = shown_text {
                     self.rows_owed = owed_after(self.rows_owed.take(), &reply, (id, text));
                 }
@@ -2005,7 +2067,10 @@ impl<'a> World<'a> {
                         self.after_apply.landed(&read, &before);
                     }
                     if self.store.change_no != no {
-                        self.took.push((read.clone(), no));
+                        let after = Rows::of_store(&self.store, &super::case::page_id());
+                        for line in after.ids().filter(|id| !before.has(id)) {
+                            self.made.insert(line.clone(), self.starts);
+                        }
                         self.after_apply.applied(read, fault);
                     }
                 }
@@ -2209,9 +2274,13 @@ impl<'a> World<'a> {
 
     fn finish(&mut self, id: u64, fault: Fault, reply: Reply) {
         self.file_texts.saw(self.disk.text(self.file.as_str()));
+        self.came.failed(id, &reply);
         if fault == Fault::Hang {
             self.hung.push((id, reply));
         } else {
+            let disk = &self.disk;
+            let came_off = |slot: &SlotName| disk.inodes[&disk.inode_of(&slot.0)?].came_off.clone();
+            self.came.looked(id, &reply, came_off);
             self.hub.end(id, reply);
         }
         self.take_told();

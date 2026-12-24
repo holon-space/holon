@@ -279,6 +279,24 @@ fn pair(a: &EntityUri, b: &EntityUri) -> (EntityUri, EntityUri) {
 }
 
 impl Hand {
+    /// This side put no line anywhere.
+    fn is_empty(&self) -> bool {
+        self.parents.is_empty() && self.pairs.is_empty()
+    }
+
+    /// Each line and each pair stands in `file` as this side put it.
+    fn stands_in(&self, file: &Layout) -> bool {
+        let below = |(id, parent): (&EntityUri, &EntityUri)| {
+            file.parent(id).is_some_and(|p| p.as_ref() == Some(parent))
+        };
+        let in_order = |((a, b), first): (&(EntityUri, EntityUri), &Option<bool>)| match first {
+            Some(true) => file.before(a, b),
+            Some(false) => file.before(b, a),
+            None => file.has(a) && file.has(b) && !file.beside(a, b),
+        };
+        self.parents.iter().all(below) && self.pairs.iter().all(in_order)
+    }
+
     fn change(&mut self, old: &Layout, new: &Layout) {
         self.moved.extend(moved(old, new).maybe);
         for (id, parent) in old.lines.iter().chain(&new.lines) {
@@ -327,6 +345,9 @@ pub struct Places {
     start: Option<Layout>,
     did: Vec<Did>,
     names: Names,
+    /// Holon deleted the page: the number of edits before that, and the texts
+    /// of all files then.
+    deleted: Option<(usize, Vec<String>)>,
     /// Why nobody can say where the lines belong.
     pub not_judged: Option<&'static str>,
 }
@@ -400,6 +421,42 @@ impl Places {
         }
         let step = Did::File(replaced.to_string(), new.to_string());
         self.did.push(step);
+    }
+
+    /// The user deletes the page in Holon. `texts`: of all files at this
+    /// moment.
+    pub fn page_deleted<'a>(&mut self, texts: impl Iterator<Item = &'a str>) {
+        self.deleted = Some((self.did.len(), texts.map(String::from).collect()));
+    }
+
+    /// Without the edits of Holon that stood in no file when Holon deleted the
+    /// page. `None`: there is no such edit.
+    pub fn without_unwritten(&self, now: &Rows, page: &PageId) -> Option<Self> {
+        let (before, texts) = self.deleted.as_ref()?;
+        let mut names = self.names.clone();
+        learn(&mut names, now);
+        let files: Vec<Layout> = (texts.iter())
+            .map(|text| Layout::of_text(text, &names, page).0)
+            .collect();
+        let unwritten = |(at, did): (usize, &Did)| match did {
+            Did::Holon(old, new) if at < *before => {
+                let mut hand = Hand::default();
+                hand.change(old, new);
+                !hand.is_empty() && !files.iter().any(|file| hand.stands_in(file))
+            }
+            _ => false,
+        };
+        let stays: Vec<bool> = (self.did.iter().enumerate())
+            .map(|did| !unwritten(did))
+            .collect();
+        if stays.iter().all(|stays| *stays) {
+            return None;
+        }
+        let mut less = self.clone();
+        let mut stays = stays.into_iter();
+        less.did
+            .retain(|_| stays.next().expect("one for each edit"));
+        Some(less)
     }
 
     /// What Holon and what the file did.
@@ -779,4 +836,60 @@ fn a_moved_line_is_outside_the_longest_row() {
             "{old} -> {new}"
         );
     }
+}
+
+/// Holon moves a line, and the page is deleted: only the edits that no file had
+/// go, and only the ones before the deletion.
+#[test]
+fn only_places_of_holon_that_no_file_had_go_with_the_page() {
+    super::format::use_org(false);
+    let page = super::case::page_id();
+    let rows = |lines: &str| Rows::of_text(&page_of(lines), &page).unwrap();
+    for (holon, files, goes) in [
+        ("b a c", vec!["a b c"], true),
+        ("b a c", vec![], true),
+        ("b a c", vec!["b a c"], false),
+        ("b a c", vec!["a b c", "b a c"], false),
+        ("a .b c", vec!["a b c"], true),
+        ("a .b c", vec!["a .b c"], false),
+        // It takes a and b apart.
+        ("a x b c", vec!["a b c"], true),
+        ("a x b c", vec!["a x b c"], false),
+        // No place changed.
+        ("a b c", vec![], false),
+        // It only deletes a line.
+        ("a b", vec![], false),
+    ] {
+        let texts: Vec<String> = files.iter().map(|text| page_of(text)).collect();
+        let texts = || texts.iter().map(String::as_str);
+        let base = rows("a b c");
+        let mut before = Places::at_rest(&base);
+        before.holon_did(&base, &rows(holon));
+        let mut after = Places::at_rest(&base);
+        before.page_deleted(texts());
+        after.page_deleted(texts());
+        after.holon_did(&base, &rows(holon));
+        let case = format!("{holon}, files {files:?}");
+        let less = before.without_unwritten(&base, &page);
+        assert_eq!(less.is_some(), goes, "{case}");
+        if let Some(less) = less {
+            assert!(before.check(&base, &page).is_err(), "{case}");
+            assert!(less.check(&base, &page).is_ok(), "{case}");
+        }
+        assert!(after.without_unwritten(&base, &page).is_none(), "{case}");
+    }
+    let base = rows("a .b c");
+    let mut under = Places::at_rest(&base);
+    under.holon_did(&base, &rows("a c .b"));
+    under.page_deleted([page_of("a .b c").as_str()].into_iter());
+    assert!(under.without_unwritten(&base, &page).is_some());
+    let base = rows("a b c d");
+    let mut both = Places::at_rest(&base);
+    assert!(both.without_unwritten(&base, &page).is_none());
+    both.holon_did(&base, &rows("b a c d"));
+    both.file_did(&page_of("a b c d"), &page_of("a b d c"), &page);
+    both.page_deleted([page_of("a b d c").as_str()].into_iter());
+    let less = both.without_unwritten(&base, &page).unwrap();
+    assert!(less.check(&rows("a b d c"), &page).is_ok());
+    assert!(less.check(&base, &page).is_err());
 }

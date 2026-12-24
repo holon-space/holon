@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use holon_api::RenderLoss;
 
 use crate::types::FileKey;
 use crate::types::PageId;
@@ -57,14 +58,23 @@ pub enum FileChange {
         path: FileKey,
         expect: Shown,
     },
+    /// The file gets the name `to`, only when nothing is there, and never over
+    /// another file. The pages below it lie in the folder of its own name:
+    /// that folder moves first, when no folder has the new name.
+    Move {
+        path: FileKey,
+        expect: Shown,
+        to: FileKey,
+    },
 }
 
 impl FileChange {
     pub fn path(&self) -> &FileKey {
         match self {
-            Self::New { path, .. } | Self::Exchange { path, .. } | Self::Remove { path, .. } => {
-                path
-            }
+            Self::New { path, .. }
+            | Self::Exchange { path, .. }
+            | Self::Remove { path, .. }
+            | Self::Move { path, .. } => path,
         }
     }
 }
@@ -72,13 +82,15 @@ impl FileChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileEnd {
     /// `came_off`: what the file held at the exchange; it is in the slot now.
-    /// `now`: what was read back; `None` when a program can still write into
-    /// the page, so that only a later look counts.
+    /// `None` for a [`FileChange::Move`] that is one step on the disk.
+    /// `now`: what was read back (for a move at the new path); `None` when a
+    /// program can still write into the page, so that only a later look counts.
     Changed {
         came_off: Option<Shown>,
         now: Option<DiskSeen>,
     },
-    /// [`FileChange::New`] found a file at its path, or
+    /// [`FileChange::New`] or [`FileChange::Move`] found a file at the path
+    /// that has to be free, or
     /// [`FileChange::Exchange`] found none. Nothing was changed.
     NotNew,
     /// Not one step was done on the disk.
@@ -176,6 +188,9 @@ pub struct KeptCopy {
     pub beside: Option<FileKey>,
     pub page: PageId,
     pub text: Arc<str>,
+    /// The values that the store has and `text` does not hold. None for the
+    /// text of a file.
+    pub lost: Vec<RenderLoss>,
 }
 
 #[async_trait]

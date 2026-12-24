@@ -404,9 +404,6 @@ pub struct Case<'a> {
     /// The program whose first half was the last one, and the page before all
     /// first halves that stand open.
     pub emptied: (usize, String),
-    /// A refusal had no question, and no saved record links the file to the
-    /// page: at rest the page has a file.
-    pub own_file_due: bool,
     /// Text and shown field of the lines that an older store has and the saved
     /// base lacks, until the first good take-in.
     pub older_only: BTreeMap<EntityUri, (String, Option<String>)>,
@@ -503,6 +500,8 @@ pub struct Case<'a> {
     /// At this rest the page that Holon deleted is live by a save that the
     /// record did not know.
     pub page_lives_by_save: bool,
+    /// And a note about its life says so.
+    pub life_told: bool,
     /// The words of the file as a person deleted it, until a file is there
     /// again.
     pub person_deleted: Option<BTreeSet<String>>,
@@ -589,24 +588,23 @@ fn a_word_of_the_saved_base_was_synced_only_when_holon_took_it_out() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// The words that stand in both of these texts and in none of the others.
-fn never_read(both: [&str; 2], none: [&str; 3]) -> Vec<String> {
-    let [shown, old] = both.map(words_in);
-    let there = shown.intersection(&old);
-    let known = none.map(words_in);
-    there
-        .filter(|w| known.iter().all(|k| !k.contains(*w)))
+/// The words that stand in all of these texts and in none of the others.
+fn never_read<const N: usize>(all: [&str; N], none: [&str; 3]) -> Vec<String> {
+    let (all, none) = (all.map(words_in), none.map(words_in));
+    all[0]
+        .iter()
+        .filter(|w| all.iter().all(|t| t.contains(*w)) && !none.iter().any(|t| t.contains(*w)))
         .cloned()
         .collect()
 }
 
 #[test]
-fn a_word_was_never_read_only_when_both_page_texts_and_no_text_of_the_program_have_it() {
-    for bits in 0..32 {
-        let [shown, old, opened, read, saved] =
-            [1, 2, 4, 8, 16].map(|b| if bits & b != 0 { "- w8 w1\n" } else { "- w2\n" });
-        let words = never_read([shown, old], [opened, read, saved]);
-        assert_eq!(words.contains(&"w8".to_string()), bits == 3, "{bits}");
+fn only_a_word_that_arrived_and_that_no_text_of_the_program_has_was_never_read() {
+    for bits in 0..128 {
+        let [shown, old, synced, store, opened, read, saved] =
+            [1, 2, 4, 8, 16, 32, 64].map(|b| if bits & b != 0 { "- w8 w1\n" } else { "- w2\n" });
+        let words = never_read([shown, old, synced, store], [opened, read, saved]);
+        assert_eq!(words.contains(&"w8".to_string()), bits == 15, "{bits}");
     }
 }
 
@@ -643,6 +641,10 @@ fn known_by_start(
     }
     by_core
 }
+
+/// #2082, then the line comes back as the last sync has it.
+pub const OLD_WINDOW_BACK: &str =
+    "Holon brings a line back, and the word that an old window took out may stay away (#2082)";
 
 /// #2082 after a save that never came into the page.
 pub const OLD_OVER_KNOWN: &str = "an old buffer saves without a word of Holon that the core has and the file no longer shows (#2082)";
@@ -940,7 +942,7 @@ fn a_save_at_the_free_path_removes_only_a_word_of_the_last_sync_that_it_read() {
 }
 
 pub const OLD_TEXT_IN_SLOT: &str = "a second half writes its old text into the slot, over a word of Holon that it never read (#2082)";
-/// Known limit, wider.
+/// #2082: Holon had taken the word in.
 pub const OTHER_WORD_IN_SLOT: &str = "a second half writes its old text into the slot, over a word of another program that it never read";
 /// Known limit.
 pub const OLD_TEXT_AFTER_DELETION: &str = "a program saves its old text at the path of the page that the user deleted, over a word of Holon that it never read (#2082)";
@@ -1259,11 +1261,7 @@ impl Case<'_> {
                 new,
                 store: store.clone(),
             },
-            false => Step::Page {
-                old,
-                new,
-                half: false,
-            },
+            false => Step::Page(new),
         };
         self.overs.add(self.ledger.by, step);
         let read_rows = Rows::of_old_text(&buf.read, &page_id())
@@ -1408,6 +1406,12 @@ impl Case<'_> {
             .into_iter()
             .filter(|w| self.ledger.words.get(w).is_some_and(|w| w.pending))
             .collect::<Vec<_>>();
+        // Over a text without lines the core compares with the last sync. A
+        // page off its path has no text to save over.
+        let synced = self.world.synced_text();
+        let there = self.world.disk.text(FILE).is_some();
+        let old = synced.filter(|_| !slot && there && super::sides::refused(&before));
+        let old = old.unwrap_or(&before).to_string();
         let over = self
             .ledger
             .over_old(&replaced, &known, &buf.read, &buf.text, buf.opened_at);
@@ -1416,7 +1420,9 @@ impl Case<'_> {
         }
         if !slot {
             let hidden = hidden_values(&self.world.store, &page_id());
-            allows.hidden_over = hidden_over(&page_rows, &buf.text, &over, &hidden);
+            let old_rows = Rows::of_old_text(&old, &page_id()).unwrap_or_default();
+            let over = (self.ledger).over_unread(&old, &known, &buf.read, &buf.text, buf.opened_at);
+            allows.hidden_over = hidden_over(&old_rows.values(), &buf.text, &over, &hidden);
         }
         let by = self.ledger.by;
         self.over_old.1.extend(over.into_iter().map(|w| (by, w)));
@@ -1494,14 +1500,10 @@ impl Case<'_> {
         } else {
             self.only_slot.retain(|w| !words_in(&buf.text).contains(w));
         }
-        let ids = |text: &str| -> BTreeSet<String> {
-            read_outline(text)
-                .map(|o| o.lines.into_iter().filter_map(|l| l.id).collect())
-                .unwrap_or_default()
-        };
+        let ids = super::sides::ids_of;
         let (opened_at, store) = (buf.opened_at, &self.world.store);
-        for id in ids(&buf.read).difference(&ids(&buf.text)) {
-            let id = EntityUri::block(id);
+        for id in super::sides::taken_out(&buf.read, &buf.text) {
+            let id = EntityUri::block(&id);
             if let Some(Value::String(h)) = store
                 .mem
                 .blocks
@@ -1550,16 +1552,8 @@ impl Case<'_> {
             self.sides.sure_gone.extend(sure);
         }
         let title_before = self.sides.file.title.clone();
-        // Over a text without lines the core compares with the last sync.
-        let synced = self.world.synced_text();
-        let old = synced.filter(|_| !slot && read_outline(&before).is_err());
-        self.sides.saved(
-            old.unwrap_or(&before),
-            &buf.read,
-            &buf.text,
-            &page_id(),
-            slot,
-        );
+        self.sides
+            .saved(&old, &buf.read, &buf.text, &page_id(), slot);
         match slot {
             true => self
                 .sides
@@ -1669,6 +1663,7 @@ impl Case<'_> {
             &store_words(&self.world.store, &page_id()),
             &in_step(self.world.synced_texts(), &self.world.store),
         );
+        (self.last_saves).typed_over_before(self.ledger.typed_over_in_holon());
         if !slot {
             match (has_title_line(&before), has_title_line(&buf.text)) {
                 (_, Ok(true)) => self.title_line_gone = false,
@@ -1934,7 +1929,13 @@ impl Case<'_> {
         if let Some([shown, read, _]) = &first_half
             && let Some(old) = self.world.old_text_of_slot(buf.inode)
         {
-            let mut other = never_read([shown, &old], [&buf.opened, read, &buf.read]);
+            let store = store_words(&self.world.store, &page_id());
+            let store = store.into_iter().collect::<Vec<_>>().join(" ");
+            let synced = self.world.synced_text().unwrap_or_default();
+            let mut other = never_read(
+                [shown, &old, synced, &store],
+                [&buf.opened, read, &buf.read],
+            );
             other.retain(|w| self.ledger.words[w].side == Side::Editor);
             if self.ledger.overwritten(&other, read, &buf.read) {
                 self.world.counts.add(OTHER_WORD_IN_SLOT);
@@ -2015,16 +2016,6 @@ impl Case<'_> {
         } else {
             &over
         };
-        if !slot {
-            let rows = |text| Rows::of_old_text(text, &page_id()).unwrap_or_default();
-            let (old, new) = (rows(replaced), rows(&buf.read));
-            let step = Step::Page {
-                old,
-                new,
-                half: true,
-            };
-            self.overs.add(self.ledger.by, step);
-        }
         let sides_before = self.sides.file.clone();
         let texts = [replaced.clone(), buf.read.clone(), buf.read.clone()];
         self.sides
@@ -2066,6 +2057,7 @@ impl Case<'_> {
             &store_words(&self.world.store, &page_id()),
             &in_step(self.world.synced_texts(), &self.world.store),
         );
+        (self.last_saves).typed_over_before(self.ledger.typed_over_in_holon());
         match how {
             SaveHow::DeleteCreate => buf.inode = self.world.disk.create(FILE, &buf.read),
             _ => {
@@ -2467,8 +2459,9 @@ impl Case<'_> {
                 let cut = self.world.disk.is_cut(FILE);
                 if in_page {
                     let world = &mut self.world;
+                    let unread = world.unread_text();
                     let saved = &world.records.disk;
-                    world.removal.page_saved(saved, &world.file, cut);
+                    world.removal.page_saved(saved, &world.file, unread);
                 }
                 if in_page && cut {
                     self.sides.not_judged = Some(PAGE_CUT);
@@ -2822,6 +2815,9 @@ impl Case<'_> {
             return false;
         }
         self.page_deleted = Some(w.store.mem.subtree(&page_id()));
+        self.sides
+            .places
+            .page_deleted(w.disk.names.keys().filter_map(|n| w.disk.text(n)));
         w.removal_ran = false;
         w.saved_since_removal = w.has_unread_save() || w.has_unread_slot();
         w.removal.page_deleted();
@@ -2846,6 +2842,10 @@ impl Case<'_> {
         };
         self.world.counts.add(super::page_deleted::CAME_BACK);
         self.back_seen = Some(self.world.deletion_seen);
+        if self.restarted {
+            // Its file could go at the start before it came back.
+            self.copy_allowed = Some(super::page_deleted::BACK_AFTER_START);
+        }
         self.holon_changes(HolonOp::BringBack, blocks.into_iter().map(create).collect())
     }
 
@@ -3063,6 +3063,10 @@ impl Case<'_> {
             w.as_synced.insert(id.clone(), (words.clone(), back));
         }
         self.ledger.back(&words, as_synced, &w.slot_reads);
+        let old = |w: &String| self.ledger.words[w].excused == Some(Why::OldBuffer);
+        if words.iter().any(old) {
+            w.counts.add(OLD_WINDOW_BACK);
+        }
         if self.over_old.0 == w.new_bases {
             let over = self.over_old.1.iter().map(|(_, word)| word);
             let over: Vec<String> = over.filter(|w| words.contains(*w)).cloned().collect();

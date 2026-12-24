@@ -81,7 +81,36 @@ pub enum Kind {
     Follow,
 }
 
+/// What cannot go on while a call fails or hangs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Holds {
+    /// The page with its file and its store.
+    Page,
+    Slot(SlotName),
+    /// Only news about files.
+    Listing,
+}
+
 impl Call {
+    pub fn holds(&self) -> Holds {
+        match self {
+            Call::List(_) => Holds::Listing,
+            Call::LookAtSlot(slot) | Call::ReadSlot(slot) | Call::RemoveSlot(slot, _) => {
+                Holds::Slot(slot.clone())
+            }
+            Call::Read(_)
+            | Call::Change(..)
+            | Call::FreeSlot(_)
+            | Call::Keep(_)
+            | Call::View(_)
+            | Call::Apply(_)
+            | Call::ApplyDecided(..)
+            | Call::Save(_)
+            | Call::SaveRecords(_)
+            | Call::Follow(..) => Holds::Page,
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
             Call::Read(_) => Kind::Read,
@@ -136,6 +165,10 @@ impl Hub {
 
     pub fn open_kind(&self, id: u64) -> Kind {
         self.0.lock().unwrap().open[&id].kind()
+    }
+
+    pub fn holds(&self, id: u64) -> Holds {
+        self.0.lock().unwrap().open[&id].holds()
     }
 
     pub fn take(&self, id: u64) -> Call {

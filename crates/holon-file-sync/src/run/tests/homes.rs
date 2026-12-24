@@ -127,6 +127,34 @@ fn a_page_whose_file_went_goes_only_when_a_file_had_each_of_its_texts() {
     }
 }
 
+#[test]
+fn the_copy_of_a_page_that_goes_at_a_start_names_the_value_that_no_file_showed() {
+    for (page, value) in [("one\ntwo", None), ("one\ntwo p=~9", Some("p = ~9"))] {
+        for first_look in [false, true] {
+            let case = format!("{page:?} {first_look}");
+            let world = World {
+                no_file: Some(going()),
+                ..world(gone(), page)
+            };
+            let mut job = world.job(lost(), None);
+            job.given.first_look = first_look;
+            let end = now(job.finish());
+            assert_eq!(store_changes(&world), 1, "{case}: {end:?}");
+            let named = value.map(|detail| RenderLoss {
+                block: EntityUri::block("m"),
+                detail: detail.into(),
+            });
+            let copies = Vec::from_iter(first_look.then(|| Vec::from_iter(named)));
+            let kept = Vec::from_iter(end.kept.iter().map(|row| row.lost.clone()));
+            assert_eq!(kept, copies, "{case}");
+            let saved = world.saved.lock().expect("no panic");
+            let rows = end.kept.iter().filter(|row| !row.lost.is_empty());
+            let is_saved = |row: &KeptRow| saved.contains(&RecordChange::Kept(row.clone()));
+            assert!(rows.into_iter().all(is_saved), "{case}: {saved:?}");
+        }
+    }
+}
+
 /// The steps with a stop after each one, and what happens before the next
 /// start. `kept`: the end of the job before the stop was saved.
 #[test]

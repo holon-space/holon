@@ -1,0 +1,307 @@
+//! The name of a file and the title of its page follow each other.
+
+use super::Facts;
+use super::StorePage;
+use super::shown;
+use super::store_page;
+use super::take::known_text;
+use super::write::shows_base;
+use crate::file_port::DiskSeen;
+use crate::format::Format;
+use crate::format::Parsed;
+use crate::lines;
+use crate::record::Base;
+use crate::record::Cause;
+use crate::record::FileRecord;
+use crate::record::NewId;
+use crate::record::Refusal;
+use crate::record::Row;
+use crate::record::Wait;
+use crate::store_port::StoreDoc;
+use crate::store_port::StoredBlock;
+use crate::types::FileKey;
+
+pub(super) enum NameCase {
+    Stays,
+    /// This path is read first.
+    Read(FileKey),
+    Move(FileKey),
+    Refused(Cause, FileKey),
+}
+
+fn name(file: &FileKey) -> &str {
+    let path = file.as_str();
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// The key of the name that a file of this title gets. `None`: it gives none.
+fn title_key(format: &dyn Format, title: &str) -> Option<String> {
+    let file = format.page_file(&[title]).ok()?;
+    let name = FileKey::parse(name(&file)).expect("the last part of a path is one");
+    Some(format.collision_key(&name))
+}
+
+pub(super) fn same_name(format: &dyn Format, one: &str, other: &str) -> bool {
+    one == other || title_key(format, one).is_some_and(|key| title_key(format, other) == Some(key))
+}
+
+/// The path for this title: folder and ending are those of the file.
+fn path_for(format: &dyn Format, file: &FileKey, title: &str) -> Option<FileKey> {
+    let new = format.page_file(&[title]).ok()?;
+    let stem = |name: &str| {
+        name.rsplit_once('.')
+            .map_or(name, |(stem, _)| stem)
+            .to_string()
+    };
+    let ending = &name(file)[stem(name(file)).len()..];
+    let folder = &file.as_str()[..file.as_str().len() - name(file).len()];
+    let path = format!("{folder}{}{ending}", stem(name(&new)));
+    Some(FileKey::parse(&path).expect("a name in the folder of a file"))
+}
+
+/// What the title of the store asks of the path of the file, while the file
+/// shows the last sync.
+pub(super) fn name_case(facts: &Facts<'_>) -> NameCase {
+    let (StorePage::Here { doc, blocks, .. }, Some(record)) =
+        (store_page(facts.view), facts.record)
+    else {
+        return NameCase::Stays;
+    };
+    let shows = matches!(facts.disk, DiskSeen::Text(s) if shows_base(facts, s));
+    if !shows || *doc != StoreDoc::Global || facts.view.older_than_known {
+        return NameCase::Stays;
+    }
+    let base = known_text(&record.base).expect("the file shows the last sync");
+    let at = record.base_file.as_ref().unwrap_or(&record.file);
+    let Ok(base) = facts.format.parse(at, &base) else {
+        return NameCase::Stays;
+    };
+    let title = blocks[0].block.title();
+    let waits = matches!(&record.refusal, Some(r) if matches!(r.cause, Cause::PathTaken { .. }));
+    let Some(to) = path_for(facts.format, &record.file, &title) else {
+        return NameCase::Stays;
+    };
+    let key = |file: &FileKey| facts.format.collision_key(file);
+    if !waits && same_name(facts.format, &title, &base.blocks[0].block.title())
+        || key(&to) == key(&record.file)
+        || planted_faults::fault!(
+            "holon-file-sync::a-new-title-leaves-the-name-of-the-file",
+            false,
+            true
+        )
+    {
+        return NameCase::Stays;
+    }
+    let Some(there) = facts.others.get(&to) else {
+        return NameCase::Read(to);
+    };
+    if let Some(cause) = facts.name_refused {
+        return NameCase::Refused(cause.clone(), to);
+    }
+    match &there.now {
+        DiskSeen::Gone(_) => NameCase::Move(to),
+        DiskSeen::FolderNotPresent => NameCase::Stays,
+        now => {
+            let named = shown(now)
+                .and_then(|s| facts.format.parse(&to, &s.text).ok())
+                .and_then(|parsed| parsed.page);
+            let by = named.unwrap_or_else(|| lines::page_of_file(&to));
+            NameCase::Refused(Cause::PathTaken { by }, to)
+        }
+    }
+}
+
+/// The refusal beside a text that was written or stands in the file, and the
+/// waits of its record.
+pub(super) fn name_refusal(facts: &Facts<'_>) -> (Option<Refusal>, Vec<Wait>) {
+    let mut waits = facts.record.map_or(Vec::new(), |r| r.waits.clone());
+    waits.retain(|wait| !matches!(wait.row, Row::FreePath(_)));
+    let NameCase::Refused(cause, to) = name_case(facts) else {
+        return (None, waits);
+    };
+    waits.push(Wait {
+        row: Row::FreePath(to),
+        held: None,
+    });
+    let refusal = Refusal {
+        cause,
+        saw: None,
+        names: Default::default(),
+        page: facts.record.and_then(|r| super::page_hash(facts, &r.file)),
+    };
+    (Some(refusal), waits)
+}
+
+/// The record at its new path. The base keeps its text, so a write of a
+/// changed text is still owed. `now`: the file at the new path, which is a new
+/// file on a disk without a swap.
+pub(super) fn moved(
+    record: &FileRecord,
+    to: &FileKey,
+    now: Option<&DiskSeen>,
+    format: &dyn Format,
+) -> FileRecord {
+    let base = known_text(&record.base).expect("only a file with a last sync moves");
+    let stamp = planted_faults::fault!(
+        "holon-file-sync::a-moved-file-keeps-the-stamp-of-its-old-path",
+        now.and_then(shown).filter(|now| now.text == base),
+        None
+    )
+    .map(|now| now.stamp);
+    let at = record.base_file.as_ref().unwrap_or(&record.file);
+    let ids = |file| {
+        let parsed = format.parse(file, &base).expect("name_case parsed it");
+        parsed.blocks.into_iter().map(|b| b.block.id)
+    };
+    let places: Vec<_> = ids(at).zip(ids(to)).collect();
+    let new_ids = record.new_ids.iter().map(|new| {
+        let place = places.iter().find(|(old, _)| *old == new.place);
+        NewId {
+            place: planted_faults::fault!(
+                "holon-file-sync::a-moved-file-keeps-the-places-of-its-old-path",
+                place.map_or(&new.place, |(_, place)| place),
+                &new.place
+            )
+            .clone(),
+            ..new.clone()
+        }
+    });
+    let mut waits = record.waits.clone();
+    waits.retain(|wait| !matches!(wait.row, Row::FreePath(_)));
+    FileRecord {
+        file: to.clone(),
+        base: match stamp {
+            Some(_) => Base::Known { text: base, stamp },
+            None => record.base.clone(),
+        },
+        base_file: None,
+        new_ids: new_ids.collect(),
+        refusal: None,
+        waits,
+        ..record.clone()
+    }
+}
+
+/// A person and Holon gave the file of this take-in two new names, and its
+/// title stands in the text: the name of the person gives way.
+pub(super) fn outside_name_gives_way(file: &FileKey, parsed: &Parsed, facts: &Facts<'_>) -> bool {
+    let (StorePage::Here { doc, blocks, .. }, Some(record)) =
+        (store_page(facts.view), facts.record)
+    else {
+        return false;
+    };
+    let Some(old) = record
+        .base_file
+        .as_ref()
+        .filter(|old| name(old) != name(file))
+    else {
+        return false;
+    };
+    let base = known_text(&record.base).and_then(|text| facts.format.parse(old, &text).ok());
+    let title = blocks[0].block.title();
+    *doc == StoreDoc::Global
+        && base.is_some_and(|base| {
+            let base = base.blocks[0].block.title();
+            base == parsed.blocks[0].block.title() && !same_name(facts.format, &title, &base)
+        })
+        && !path_for(facts.format, file, &title)
+            .is_none_or(|to| facts.format.collision_key(&to) == facts.format.collision_key(file))
+}
+
+/// The titles of a renamed file, when its path gives them.
+pub(super) struct PathTitles {
+    /// False without a record: nobody knows which side gave its name last.
+    known: bool,
+    base: String,
+    file: String,
+    store: String,
+}
+
+impl PathTitles {
+    /// `None`: the file has its old name, or its title stands in the text.
+    pub(super) fn of(
+        file: &FileKey,
+        parsed: &Parsed,
+        text: &str,
+        facts: &Facts<'_>,
+    ) -> Option<Self> {
+        let StorePage::Here { blocks, .. } = store_page(facts.view) else {
+            return None;
+        };
+        let store = blocks[0].block.title();
+        let known = facts.record.is_some();
+        let old = match facts.record {
+            Some(record) => record.base_file.clone()?,
+            None => planted_faults::fault!(
+                "holon-file-sync::a-file-without-a-record-goes-back-to-the-title-of-its-page",
+                path_for(facts.format, file, &store),
+                None
+            )?,
+        };
+        let base = facts.format.parse(&old, text).ok()?.blocks[0].block.title();
+        let file = parsed.blocks[0].block.title();
+        (base != file).then_some(Self {
+            known,
+            base,
+            file,
+            store,
+        })
+    }
+
+    /// The title of the store as this name of a file stands for it.
+    fn same_as_store<'a>(&'a self, title: &'a str, format: &dyn Format) -> &'a str {
+        if planted_faults::fault!(
+            "holon-file-sync::a-name-takes-the-place-of-a-title-that-no-path-can-hold",
+            same_name(format, title, &self.store),
+            false
+        ) {
+            &self.store
+        } else {
+            title
+        }
+    }
+
+    pub(super) fn file_title(&self, shared: bool, format: &dyn Format) -> &str {
+        if shared {
+            return self.base_title(format);
+        }
+        self.same_as_store(&self.file, format)
+    }
+
+    pub(super) fn base_title(&self, format: &dyn Format) -> &str {
+        self.same_as_store(&self.base, format)
+    }
+
+    /// The title that goes from the page of Holon, when no file shows it.
+    pub(super) fn lost_title(&self, format: &dyn Format) -> Option<&str> {
+        let store = &self.store;
+        let untold = planted_faults::fault!(
+            "holon-file-sync::a-file-without-a-record-takes-the-title-without-a-note",
+            !self.known,
+            false
+        );
+        ((untold || *store != self.base && same_name(format, store, &self.base))
+            && !same_name(format, store, &self.file))
+        .then_some(store)
+    }
+
+    /// The page as `line`, with the title that goes with a note and so needs no
+    /// kept copy.
+    pub(super) fn told_page(&self, line: &StoredBlock) -> Option<Vec<StoredBlock>> {
+        (!self.known).then(|| {
+            let mut page = vec![line.clone()];
+            set_title(&mut page, &self.store);
+            page
+        })
+    }
+
+    pub(super) fn store_title(&self) -> &str {
+        &self.store
+    }
+}
+
+pub(super) fn set_title(blocks: &mut [StoredBlock], title: &str) {
+    let content = &mut blocks[0].block.content;
+    let end = content.find('\n').unwrap_or(content.len());
+    content.replace_range(..end, title);
+}

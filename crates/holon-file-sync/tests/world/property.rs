@@ -168,11 +168,6 @@ fn kind() -> impl Strategy<Value = Kind> {
     ])
 }
 
-/// Off: the core does not yet compare again when its records are older.
-pub fn records_go_back() -> bool {
-    planted_faults::fault!("holon-file-sync::world-records-go-back", false, true)
-}
-
 fn action() -> impl Strategy<Value = Action> {
     let holon_op = prop_oneof![
         3 => Just(HolonOp::Edit),
@@ -270,7 +265,7 @@ fn action() -> impl Strategy<Value = Action> {
             .prop_map(|(at, pick, agent, old)| Action::Answer { at, pick, agent, old }),
         1 => (0..4usize).prop_map(|at| Action::Close { at }),
         2 => kind().prop_map(Action::RunUntil),
-        1 => (back, 0..if records_go_back() { MOST_LOST + 1 } else { 1 }).prop_map(|(back, commits)| match commits {
+        1 => (back, 0..=MOST_LOST).prop_map(|(back, commits)| match commits {
             0 => Action::Crash { back },
             commits => Action::CrashOldRecords { commits },
         }),
@@ -645,6 +640,8 @@ pub fn first_record(start: Start, disk: &SimDisk, store: &SimStore) -> Option<Fi
         file: file_key(),
         page: page_id(),
         base,
+        base_file: None,
+        old_title: None,
         store: version,
         stored: None,
         paired: !matches!(start, Start::Upgraded),
@@ -909,7 +906,6 @@ pub fn run_case(
         before_half: Default::default(),
         back_in_half: Default::default(),
         emptied: Default::default(),
-        own_file_due: false,
         older_only: BTreeMap::new(),
         older_values: BTreeMap::new(),
         older_extra: BTreeMap::new(),
@@ -918,6 +914,7 @@ pub fn run_case(
         given_up: BTreeSet::new(),
         page_deleted: None,
         page_lives_by_save: false,
+        life_told: false,
         person_deleted: None,
         common: Rows::default(),
         deleted_in: None,
@@ -1149,7 +1146,28 @@ fn not_in_org(step: &Action) -> Option<&'static str> {
 }
 
 /// What only a fixed case reaches, each with the reason.
-const ONLY_FIXED: [(&str, &str); 0] = [];
+const ONLY_FIXED: [(&str, &str); 5] = [
+    (
+        super::rest::MADE_BEFORE_THE_START,
+        "a store call without an answer, a save of the store, a crash and a cut of the same line",
+    ),
+    (
+        super::rest::CUT_LINE_NAMED,
+        "a store call without an answer, and a cut of a line that the same save did not change",
+    ),
+    (
+        super::rest::SIDES_WITHOUT_RECORDS,
+        "the records lose 2 commits: an outside edit after a write",
+    ),
+    (
+        super::came::ANSWER_WITHOUT_ID,
+        "the program empties the page for its save of the same text while the answer reads",
+    ),
+    (
+        super::came::PAGE_IS_BACK,
+        "a page comes back while its file goes at a start",
+    ),
+];
 
 /// In how many random cases each count came up, and how often in all.
 #[derive(Default)]
@@ -1262,14 +1280,9 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         .map(|(name, start, steps, want)| (name.to_string(), start, steps, want))
         .chain(super::fault_cases::stops_at_each_byte())
         .chain(super::block_cases::block_cases())
+        .chain(super::examples::older_records())
         .chain(super::lost_words::cases())
         .chain(super::words_back::cases())
-        .chain(
-            records_go_back()
-                .then(super::examples::older_records)
-                .into_iter()
-                .flatten(),
-        )
         .collect();
     for kind in FAULT_KINDS {
         for fault in FAULTS {
@@ -1401,6 +1414,9 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         .collect();
     let statics: Vec<OnceLock<Result<(), String>>> =
         pieces.iter().map(|_| OnceLock::new()).collect();
+    let drawn = super::drawn_deletions::cases();
+    let drawn_ends: Vec<OnceLock<Result<(), String>>> =
+        drawn.iter().map(|_| OnceLock::new()).collect();
     let randoms: Vec<OnceLock<Option<String>>> = (0..RUNNERS).map(|_| OnceLock::new()).collect();
     let next = AtomicUsize::new(0);
     let begin = Instant::now();
@@ -1415,7 +1431,12 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
                     .and_then(|found| quality::check_named(name, *org, &found));
                 LAST_COUNTS.with_borrow(|case| {
                     let mut least = least_cases.lock().unwrap();
-                    for what in case.keys().filter(|what| what.contains("excused: ")) {
+                    for what in case.keys().filter(|what| {
+                        what.contains("excused: ")
+                            || what.contains(" stood ")
+                            || what.starts_with("a slot is told")
+                            || what.contains("the older save in the slot")
+                    }) {
                         let this = (steps.len(), name.clone());
                         let least = least.entry(what.clone()).or_insert_with(|| this.clone());
                         *least = this.min(least.clone());
@@ -1424,9 +1445,14 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
                 statics[at].set(result).unwrap();
                 let mut end = static_end.lock().unwrap();
                 *end = begin.elapsed().max(*end);
-            } else if let Some(result) = randoms.get(at - pieces.len()) {
+            } else if let Some(case) = drawn.get(at - pieces.len()) {
+                let end = super::drawn_deletions::run(case);
+                drawn_ends[at - pieces.len()].set(end).unwrap();
+                let mut end = static_end.lock().unwrap();
+                *end = begin.elapsed().max(*end);
+            } else if let Some(result) = randoms.get(at - pieces.len() - drawn.len()) {
                 random_begin.get_or_init(|| begin.elapsed());
-                result.set(random(at - pieces.len())).unwrap();
+                result.set(random(at - pieces.len() - drawn.len())).unwrap();
             } else {
                 return;
             }
@@ -1451,6 +1477,13 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
             Err(e) => red.push(format!("RED {name}: {e}")),
         }
     }
+    for ((n, why, ..), end) in drawn.iter().zip(drawn_ends) {
+        let name = format!("static example \"a drawn deletion of the page, {n}\", {why:?}");
+        match end.into_inner().unwrap() {
+            Ok(()) => println!("GREEN {name}"),
+            Err(e) => red.push(format!("RED {name}: {e}")),
+        }
+    }
     red.extend(
         randoms
             .into_iter()
@@ -1466,7 +1499,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
     red.extend(quality_red);
     println!(
         "{} static runs took {:.1} s, {RUNNERS} random runners took {:.1} s, {THREADS} threads",
-        pieces.len(),
+        pieces.len() + drawn.len(),
         static_end.into_inner().unwrap().as_secs_f64(),
         random_time.as_secs_f64()
     );
@@ -1501,6 +1534,11 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::page_deleted::WHOLE_LATER,
         super::page_deleted::STORE_BEHIND,
         super::page_deleted::MADE_LATER,
+        super::page_deleted::READABLE_LATER,
+        super::page_deleted::SAVE_STAYS,
+        super::page_deleted::VALUE_OF_DELETED,
+        super::page_deleted::PLACES_OF_DELETED,
+        super::sides::SHOWN_IN_COPY_OF_DELETED,
         super::page_deleted::STOP_NEVER_READ,
         super::page_deleted::BOTH_DELETED,
         super::page_deleted::BACK_UNSEEN,
@@ -1548,6 +1586,13 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "refused Emptied",
         "refused NoPage",
         "refused DiskRefuses",
+        "refused CutInLetter",
+        "refused CannotWrite",
+        "Refused NoPath came",
+        "Refused SecondNameOfSlot came",
+        super::driver::READ_BACK_DIFFERS,
+        super::rest::SIDES_AFTER_A_RESTART,
+        super::rest::SLOW_IN_TIME,
         "rows followed",
         "values of one side judged",
         "values of one side beside the other",
@@ -1571,7 +1616,6 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "an answer is forgotten at the end of the process",
         "a forgotten answer has its question again",
         "a save of the records of an answer failed",
-        "a refusal of a file that never named its page to the core",
         "a page is damaged before the job of an answer ends",
         "a deleted line of an older store is put back",
         "another text after a take-in in doubt",
@@ -1590,6 +1634,11 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "a refusal of a page of the store has its question",
         "a refusal of a page that the store lacks",
         "O4 excused: an older store",
+        "O4 excused: the page went at a start",
+        "O4 excused: an earlier start named the copy of the page",
+        "O4 excused: the page came back after a start that found it deleted",
+        "O4 excused: a text waits in a slot whose row is lost",
+        "places not judged: the page went at a start with older records",
         "O4 excused: a value that the store shows in part is replaced in the file",
         "O4 excused: no base before the first take-in",
         "O4 excused: a page that only the file had, before its first good take-in",
@@ -1630,7 +1679,6 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "Holon deletes a line after the Apply of its text failed",
         "a take-in without an Apply while the folder is gone is no base",
         super::ends::WRITE_NOT_READ,
-        "a refusal of a file that no saved record links to its page",
         "a save over a page that the first half of another save emptied",
         super::rest::UNDONE_WORD,
         super::rest::OLDER_VALUE,
@@ -1677,8 +1725,8 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "a text that an answer put aside is saved again before the end of its job",
         "a text that an answer put aside has only words of the last sync",
         "a typed word of a text that an answer put aside is kept",
-        "the old text of a slot comes back in the page, the older save in the slot stands",
-        "a value that the file does not show, set after the save, is in no copy",
+        super::rest::VALUE_IN_LIST,
+        super::rest::VALUE_ROW_LOST,
         super::rest::DELETED_VALUE_BACK,
         super::rest::CUT_COPY,
         "a deleted and made file is compared with the page from before",
@@ -1808,6 +1856,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
             .chain(random_must())
             .filter(|_| full),
     )
+    .chain(ONLY_FIXED.map(|(name, _)| name.into()))
     .filter(|what| {
         let only_fixed = ONLY_FIXED.iter().any(|(name, _)| name == what);
         let times = if full && !only_fixed {

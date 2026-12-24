@@ -22,6 +22,7 @@ use holon_file_sync::file_port::SlotSeen;
 use holon_file_sync::file_port::UnreadableFolder;
 use holon_file_sync::notice::Notice;
 use holon_file_sync::notice::What;
+use holon_file_sync::record::LostSlot;
 use holon_file_sync::types::FileKey;
 use holon_file_sync::types::Reason;
 use holon_file_sync::types::Shown;
@@ -80,6 +81,8 @@ pub enum Stage {
         inode: u64,
         part: String,
     },
+    /// A renamed file is there under both names.
+    Twice,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -345,6 +348,15 @@ impl SimDisk {
             .collect()
     }
 
+    /// The files of the slot folder as the load of the records reads them.
+    pub fn slot_texts(&self) -> Vec<LostSlot> {
+        let read = |name: SlotName| LostSlot {
+            now: self.read(&name.0, SLOT_FOLDER),
+            name,
+        };
+        self.slots().into_iter().map(read).collect()
+    }
+
     /// The vault content: no part of the path begins with a dot.
     pub fn vault_files(&self) -> Vec<String> {
         self.names
@@ -471,7 +483,7 @@ impl SimDisk {
         if self.placeholders.contains(&path) {
             return match change {
                 FileChange::New { .. } | FileChange::Exchange { .. } => FileEnd::NotNew,
-                FileChange::Remove { .. } => {
+                FileChange::Remove { .. } | FileChange::Move { .. } => {
                     FileEnd::NotStarted(Failure::Never(Reason("a placeholder".into())))
                 }
             };
@@ -507,12 +519,79 @@ impl SimDisk {
                 }
                 Some(now)
             }
+            FileChange::Move { to, .. } => {
+                if self.names.contains_key(to.as_str()) || came_off.is_none() {
+                    return FileEnd::NotNew;
+                }
+                self.folder_moves(&path, to.as_str());
+                let inode = self.names.remove(&path).expect("the file is there");
+                self.names.insert(to.as_str().to_string(), inode);
+                let now = self.read(to.as_str(), to.folder());
+                return match fault {
+                    Fault::After => FileEnd::NotKnown(Reason("the disk did not answer".into())),
+                    _ => FileEnd::Changed {
+                        came_off: None,
+                        now: Some(now),
+                    },
+                };
+            }
         };
         if fault == Fault::After {
             return FileEnd::NotKnown(Reason("the disk did not answer".into()));
         }
         let now = now.filter(|_| !std::mem::take(&mut self.page_open));
         FileEnd::Changed { came_off, now }
+    }
+
+    /// The pages below a page lie in the folder of its name. A folder that is
+    /// there stays, and so do the files below.
+    fn folder_moves(&mut self, from: &str, to: &str) {
+        let folder = |path: &str| format!("{}/", path.rsplit_once('.').map_or(path, |p| p.0));
+        let (from, to) = (folder(from), folder(to));
+        if self.names.keys().any(|name| name.starts_with(&to)) {
+            return;
+        }
+        let below: Vec<String> = (self.names.keys())
+            .filter(|name| name.starts_with(&from))
+            .cloned()
+            .collect();
+        for name in below {
+            let inode = self.names.remove(&name).expect("just listed");
+            self.names
+                .insert(format!("{to}{}", &name[from.len()..]), inode);
+        }
+    }
+
+    /// [`FileChange::Move`] on a disk without a rename that never replaces.
+    fn move_step(
+        &mut self,
+        path: &FileKey,
+        to: &FileKey,
+        slot: &SlotName,
+        stage: Option<Stage>,
+    ) -> Result<FileEnd, Stage> {
+        let Some(shown) = self.shown(path.as_str()) else {
+            return Ok(match stage {
+                None => FileEnd::NotNew,
+                Some(_) => FileEnd::Changed {
+                    came_off: None,
+                    now: Some(self.read(to.as_str(), to.folder())),
+                },
+            });
+        };
+        if stage.is_none() {
+            if self.names.contains_key(to.as_str()) {
+                return Ok(FileEnd::NotNew);
+            }
+            self.folder_moves(path.as_str(), to.as_str());
+            self.create(to.as_str(), &shown.text);
+            return Err(Stage::Twice);
+        }
+        self.comes_off(path.as_str(), slot);
+        Ok(FileEnd::Changed {
+            came_off: Some(shown),
+            now: Some(self.read(to.as_str(), to.folder())),
+        })
     }
 
     /// One step of a change. `Err`: the change goes on at a later step.
@@ -523,6 +602,12 @@ impl SimDisk {
         fault: Fault,
         stage: Option<Stage>,
     ) -> Result<FileEnd, Stage> {
+        if let FileChange::Move { path, to, .. } = change
+            && self.no_swap
+            && fault == Fault::None
+        {
+            return self.move_step(path, to, slot, stage);
+        }
         let (path, text) = match change {
             FileChange::Exchange { path, text, .. } => (path, text),
             FileChange::New { path, text, .. } if self.part_bytes.is_some() => (path, text),
@@ -549,6 +634,7 @@ impl SimDisk {
                 Err(Stage::Off { came_off })
             }
             Some(_) if fault != Fault::None => Ok(broke()),
+            Some(Stage::Twice) => unreachable!("only a move has a file twice"),
             Some(Stage::Off { came_off }) => {
                 if self.names.contains_key(path.as_str()) {
                     return Ok(FileEnd::Changed {

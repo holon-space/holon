@@ -221,6 +221,8 @@ impl RecordPort for Kept {
                 RecordChange::Notes(notes) => {
                     *self.notes.lock().expect("no panic") = notes.clone();
                 }
+                // Its values are judged in run.rs.
+                RecordChange::Kept(_) => {}
                 other => panic!("{other:?}"),
             }
         }

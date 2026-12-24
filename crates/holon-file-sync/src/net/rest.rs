@@ -11,6 +11,7 @@ use super::hang::hang_reason;
 use super::note_told;
 use super::places::*;
 use crate::decide::Asked;
+use crate::decide::Job;
 use crate::file_port::SlotName;
 use crate::net::Work;
 use crate::notice::About;
@@ -24,6 +25,7 @@ use crate::record::FileRecord;
 use crate::record::NoFile;
 use crate::types::FileKey;
 use crate::types::PageId;
+use crate::types::Phase;
 
 impl FileSync {
     pub(super) fn subjects(&self, place: &str) -> Vec<String> {
@@ -115,11 +117,7 @@ impl FileSync {
         }
         if !stopping
             && let Some(file) = self.subjects(LISTED).iter().find(|file| {
-                !self.records.contains_key(&super::file_key(file))
-                    && self
-                        .text_of(ON_DISK, file, "seen")
-                        .is_some_and(|seen| seen.starts_with("t:") || seen.starts_with("cut:"))
-                    && !self.damage_waits(file, &self.field_of(ON_DISK, file, "look"))
+                !self.records.contains_key(&super::file_key(file)) && self.new_text_waits(file)
             })
         {
             return Some(format!("{file} is not taken in yet"));
@@ -205,6 +203,37 @@ impl FileSync {
         })
     }
 
+    /// The file of the page is there, and nothing is owed for it. A file that
+    /// still has to go with its deleted page has its removal owed.
+    pub(super) fn rests_with_its_file(&self, page: &PageId) -> bool {
+        self.home_of(page.as_str()).is_some_and(|home| {
+            // A file that only names the page can still be refused.
+            (self.text_of(RECORD, &home, "base")).is_some_and(|base| base != "none")
+                && self.text_of(ON_DISK, &home, "seen").as_deref() != Some("gone")
+                && self.record_rests(&super::file_key(&home))
+        })
+    }
+
+    /// A listing can find the copy of such a job before the job says why it
+    /// made it.
+    pub(super) fn first_look_runs(&self) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::a-copy-of-a-start-is-told-before-its-job-ends",
+            self.running.values().any(|run| {
+                matches!(&run.work, Work::Job(Job::WriteOut(page) | Job::PageLost(page))
+                    if !run.hung && self.not_compared.contains(page))
+            }),
+            false
+        )
+    }
+
+    /// The take-in of a file without a record is still owed.
+    fn new_text_waits(&self, file: &str) -> bool {
+        self.text_of(ON_DISK, file, "seen")
+            .is_some_and(|seen| seen.starts_with("t:") || seen.starts_with("cut:"))
+            && !self.damage_waits(file, &self.field_of(ON_DISK, file, "look"))
+    }
+
     /// The text in the slot can be taken in only after its page is repaired.
     fn slot_waits_for_repair(&self, slot: &str) -> bool {
         planted_faults::fault!(
@@ -243,31 +272,70 @@ impl FileSync {
 
     /// Only the user or a program can end this wait, and each has its notice.
     fn loss_waits(&self, page: &PageId, at: &str) -> bool {
+        self.loss_needs_a_repair(page)
+            || self.files_before_loss(page, at).next().is_some()
+            || self.waiting_slots(page).next().is_some()
+    }
+
+    fn loss_needs_a_repair(&self, page: &PageId) -> bool {
         let folder_closed = self.text_of(PROOF_OWED, VAULT, "at").as_deref() == Some("");
+        let page = page.as_str();
         let damaged = || {
-            let page = page.as_str();
             self.token(WAITED_LOST, page).is_some_and(|c| {
                 field(&c, "until").is_empty()
                     && num(&field(&c, "page_no")) == self.num_of_page(page)
             })
         };
-        let path_taken = || {
-            let seen = self.text_of(ON_DISK, at, "seen");
-            seen.is_some_and(|seen| seen != "gone") && self.field_of(ON_DISK, at, "page").is_empty()
+        folder_closed || !self.placeholders.is_empty() || damaged()
+    }
+
+    /// The files that can be the file of the page: each that names it, and a
+    /// text without a page at the old path.
+    fn files_before_loss<'a>(
+        &'a self,
+        page: &PageId,
+        at: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        let seen = self.text_of(ON_DISK, at, "seen");
+        let taken = seen.is_some_and(|seen| seen != "gone")
+            && self.field_of(ON_DISK, at, "page").is_empty();
+        let named = self.shown.get(page).into_iter().flatten();
+        named.map(|file| file.as_str()).chain(taken.then_some(at))
+    }
+
+    fn waiting_slots(&self, page: &PageId) -> impl Iterator<Item = &crate::record::SlotRow> {
+        let slots = self.slots_of.get(page).into_iter().flatten();
+        slots.map(|slot| &self.slots[slot]).filter(|row| {
+            let field = |name| self.field_of(SLOT, &row.name.0, name);
+            field("removed") == "0" && field("seen") != field("decided")
+        })
+    }
+
+    /// The page does not go its normal way out of the store: its job failed or
+    /// hangs, or a named cause lets it not start.
+    fn loss_is_held(&self, page: &PageId, at: &str) -> bool {
+        let file_is_held = |file: &str| {
+            let look = self.text_of(ON_DISK, file, "look");
+            self.work_is_held(file)
+                || self.told.unreadable.contains_key(&super::file_key(file))
+                || (self.records.get(&super::file_key(file)))
+                    .is_some_and(|record| record.refusal.is_some())
+                || look.is_some() && look == self.text_of(WAITED_FILE, file, "look")
         };
-        let slot_waits = || {
-            let slots = self.slots_of.get(page).into_iter().flatten();
-            slots.into_iter().any(|slot| {
-                let row = |name| self.field_of(SLOT, &slot.0, name);
-                row("removed") == "0" && row("seen") != row("decided")
-            })
+        let slot_is_held = |row: &crate::record::SlotRow| {
+            self.slot_is_held(row)
+                || self.work_is_held(&row.name.0)
+                || self.told.slot_unreadable.contains_key(&row.name)
+                || self.field_of(SLOT, &row.name.0, "seen") == SECOND_NAME
         };
-        folder_closed
-            || !self.placeholders.is_empty()
-            || self.shown.get(page).is_some_and(|files| !files.is_empty())
-            || path_taken()
-            || slot_waits()
-            || damaged()
+        self.loss_needs_a_repair(page)
+            || self.told.scan_failed.is_some()
+            || self.loss_fails(page, at, self.num_of_page(page.as_str()))
+            || [page.as_str(), at]
+                .into_iter()
+                .any(|key| self.work_is_held(key))
+            || self.files_before_loss(page, at).any(file_is_held)
+            || self.waiting_slots(page).any(slot_is_held)
     }
 
     /// The job of a page that lost its file failed and starts again. `at`: the
@@ -292,7 +360,7 @@ impl FileSync {
         )
     }
 
-    fn record_rests(&self, file: &FileKey) -> bool {
+    pub(super) fn record_rests(&self, file: &FileKey) -> bool {
         self.record_moves(file, false).is_none()
     }
 
@@ -341,10 +409,12 @@ impl FileSync {
                 .then(|| format!("{f} shows another text than the refused one"));
         };
         let at_base = at_base(&seen, &r("base"));
-        let page_refused = num(&r("refused_page")) >= page_no && refusal_counts(&refused, &seen);
         // A refused copy of the file of the page gets no write.
         let copy = r("base") == "none" && self.home_of(&r("page")).is_some_and(|home| home != f);
         let synced = pages_synced(|place, s, name| self.text_of(place, s, name), f);
+        let page_refused = num(&r("refused_page")) >= page_no
+            && refusal_counts(&refused, &seen)
+            && !path_is_free(&synced);
         let written = num(&r("taken")) >= page_no && synced.is_empty()
             || page_refused
             || copy
@@ -412,6 +482,36 @@ impl FileSync {
         self.slots
             .get(slot)
             .map_or(About::Vault, |row| About::Page(row.page.clone()))
+    }
+
+    /// The text in the slot does not go its normal way into the store: a job
+    /// ended without it, or a fault holds its take-in back.
+    fn slot_is_held(&self, row: &crate::record::SlotRow) -> bool {
+        // A later save of the page waits for the earlier one.
+        let ended_without = self.slots_of[&row.page].iter().any(|slot| {
+            self.text_of(WAITED_FILE, &slot.0, "look")
+                .is_some_and(|look| {
+                    look == self.field_of(SLOT, &slot.0, "seen")
+                        && look != self.field_of(SLOT, &slot.0, "decided")
+                })
+        });
+        ended_without || self.work_is_held(self.file_of_slot(row).as_str())
+    }
+
+    /// A fault holds back each job of this file, slot or page without a file.
+    fn work_is_held(&self, key: &str) -> bool {
+        let pending = |place| self.text_of(place, key, "pending").as_deref() == Some("1");
+        let save_fails =
+            !self.told.record_not_saved.is_empty() || !self.told.store_not_saved.is_empty();
+        self.told.vault_not_there
+            || pending(HANGS)
+            || pending(UNSAVED) && save_fails
+            || self.told.failed.contains_key(key)
+            || self
+                .told
+                .follow_failed
+                .keys()
+                .any(|file| file.as_str() == key)
     }
 
     pub fn notices(&self) -> Vec<Notice> {
@@ -564,8 +664,27 @@ impl FileSync {
         for (page, cause) in &self.told.refused {
             tell(About::Page(page.clone()), What::Refused(cause.clone()));
         }
-        for at in self.told.kept.keys() {
-            let lost = self.lost_in_copies.get(at).cloned().unwrap_or_default();
+        let (gone, kept): (Vec<_>, Vec<_>) = (self.told.kept.keys().cloned()).partition(|at| {
+            let page = self.told.gone_at_start.get(at);
+            // A page that waits for a path lives without a file.
+            page.is_some_and(|page| !self.told.refused.contains_key(page))
+        });
+        if !gone.is_empty() {
+            tell(About::Vault, What::GoneAtStart { copies: gone });
+        }
+        let at_start = self.first_look_runs();
+        for at in kept.iter().filter(|_| {
+            planted_faults::fault!(
+                "holon-file-sync::a-kept-copy-is-told-to-nobody",
+                true,
+                false
+            )
+        }) {
+            if at_start && self.told.kept_without_reason.contains(at) {
+                continue;
+            }
+            let row = self.lost_in_copies.get(at);
+            let lost = row.map(|row| row.lost.clone()).unwrap_or_default();
             tell(
                 About::File(at.clone()),
                 What::KeptCopy {
@@ -574,8 +693,20 @@ impl FileSync {
                 },
             );
         }
-        for slot in &self.told.lost_slots {
-            tell(About::Vault, What::TextWaitsInSlot(slot.clone()));
+        // The first looks and the take-ins after them can still find its text.
+        let text_comes = planted_faults::fault!(
+            "holon-file-sync::a-lost-slot-is-told-before-the-take-in-that-can-find-its-text",
+            self.subjects(LISTED).iter().any(|file| {
+                !self.records.contains_key(&super::file_key(file))
+                    && self.new_text_waits(file)
+                    && !self.work_is_held(file)
+            }),
+            false
+        );
+        if self.phase() != Phase::Start && !text_comes {
+            for slot in &self.told.lost_slots {
+                tell(About::Vault, What::TextWaitsInSlot(slot.name.clone()));
+            }
         }
         for (slot, reason) in self.told.slot_unreadable.iter().filter(|_| own_cause) {
             tell(self.about_slot(slot), What::CannotRead(reason.clone()));
@@ -603,8 +734,20 @@ impl FileSync {
                     false
                 }
                 "unreadable" => self.field_of(SLOT, name, "news_before") == "1",
-                _ => seen != self.field_of(SLOT, name, "decided"),
+                _ => {
+                    seen != self.field_of(SLOT, name, "decided")
+                        && planted_faults::fault!(
+                            "holon-file-sync::a-text-in-a-slot-is-told-before-its-take-in-had-its-turn",
+                            self.slot_is_held(row),
+                            true
+                        )
+                }
             };
+            let news = planted_faults::fault!(
+                "holon-file-sync::a-text-that-waits-in-a-slot-is-told-to-nobody",
+                news,
+                false
+            );
             if news {
                 tell(
                     About::Page(row.page.clone()),
@@ -623,7 +766,24 @@ impl FileSync {
             let about = About::Page(no_file.page.clone());
             let what = What::NoFile(no_file.why.clone());
             let Some(state) = no_file.state else {
-                tell(about, what);
+                let held = |at: &FileKey| {
+                    planted_faults::fault!(
+                        "holon-file-sync::a-page-that-goes-is-told-before-its-job-had-its-turn",
+                        self.loss_is_held(&no_file.page, at.as_str()),
+                        true
+                    ) && planted_faults::fault!(
+                        "holon-file-sync::a-page-that-went-is-told-until-its-row-is-saved",
+                        self.unsaved_no_file(&no_file.page) != Some(false),
+                        true
+                    ) && planted_faults::fault!(
+                        "holon-file-sync::a-page-that-cannot-go-is-told-to-nobody",
+                        true,
+                        false
+                    )
+                };
+                if going(no_file).is_none_or(held) {
+                    tell(about, what);
+                }
                 continue;
             };
             if !self.asks_about(&no_file.page) {

@@ -1,5 +1,6 @@
 //! The fixed cases, each in both formats and in several orders of the looks.
 
+use super::super::records::MOST_LOST;
 use super::Step::*;
 use super::check::Case;
 use super::check::Stats;
@@ -26,6 +27,10 @@ fn all(cases: impl IntoIterator<Item = Vec<Step>>) {
 
 /// The next case takes the next orders.
 fn in_orders(cases: impl IntoIterator<Item = Vec<Step>>, orders: usize) {
+    stats_of(cases, orders).report();
+}
+
+fn stats_of(cases: impl IntoIterator<Item = Vec<Step>>, orders: usize) -> Stats {
     let mut stats = Stats::default();
     for (n, steps) in cases.into_iter().enumerate() {
         for org in [false, true] {
@@ -37,7 +42,7 @@ fn in_orders(cases: impl IntoIterator<Item = Vec<Step>>, orders: usize) {
             });
         }
     }
-    stats.report();
+    stats
 }
 
 const fn carry(from: &'static str, at: usize, to: &'static str, what: CarryWhat) -> Carried {
@@ -283,6 +288,16 @@ fn files_unreadable() {
         vec![Rename(A, C), Readable(C, false), Go(9), Readable(C, true)],
         vec![Rename(A, C), Readable(C, false), Rest, Readable(C, true)],
         vec![Readable(A, false), NewPage("a"), Rest, Rename(A, C)],
+        // The notice of the page that waits ends when it gets the path.
+        vec![
+            Readable(A, false),
+            NewPage("a"),
+            Rest,
+            Rename(A, C),
+            Rest,
+            Readable(C, true),
+            Rest,
+        ],
         vec![Readable(A, false), NewPage("a"), Rest, DeleteFile(A)],
         vec![Readable(A, false), Rest, NewPage("a"), Readable(A, true)],
     ]);
@@ -422,6 +437,24 @@ fn files_a_file_is_deleted() {
             Crash(2),
         ],
     ]);
+}
+
+/// GOINGNOTICE1987: a person deletes the file, and a placeholder keeps the page
+/// in the store, with a stop between the two or without one. The notice stands
+/// until the placeholder is gone.
+#[test]
+fn files_a_page_cannot_leave_the_store_after_its_file_went() {
+    let mut cases = Vec::new();
+    for go in 0..14 {
+        let gone = [DeleteFile(A), Go(go)];
+        let held = [Placeholder(B, true), Rest, Placeholder("", false)];
+        cases.push([&gone[..], &held].concat());
+        cases.push([&gone[..], &[Crash(0)], &held].concat());
+    }
+    let stats = stats_of(cases, 3);
+    let told = stats.times_excused(super::judge::CANNOT_GO);
+    stats.report();
+    assert!(told > 0, "no page had to wait");
 }
 
 #[test]
@@ -681,6 +714,279 @@ fn files_neighbours_move_on_both_sides() {
     in_orders(cases, 2);
 }
 
+#[test]
+fn files_a_renamed_file_names_its_page() {
+    all([
+        vec![Rename(A, C), Rest, Called("p1", "c")],
+        vec![Rename(A, C), Lose, Rest, Called("p1", "c")],
+        vec![
+            Edit(A, Op::Append, 0),
+            Rename(A, C),
+            Rest,
+            Called("p1", "c"),
+        ],
+        vec![Rename(A, C), Rest, Rename(C, A), Rest, Called("p1", "a")],
+        vec![Rename(A, C), Crash(0), Rest, Called("p1", "c")],
+    ]);
+}
+
+#[test]
+fn files_a_page_with_a_new_title_names_its_file() {
+    let mut cases = vec![
+        vec![Name("p1", "c"), Rest, Called("p1", "c")],
+        vec![
+            Name("p1", "c"),
+            Holon("p1", Op::Add, 2),
+            Rest,
+            Called("p1", "c"),
+        ],
+        vec![
+            Edit(A, Op::Append, 0),
+            Name("p1", "c"),
+            Rest,
+            Called("p1", "c"),
+        ],
+        vec![
+            Name("p1", "c"),
+            Rest,
+            Name("p1", "a"),
+            Rest,
+            Called("p1", "a"),
+        ],
+    ];
+    for between in 0..=12 {
+        cases.push(vec![
+            Name("p1", "c"),
+            Go(between),
+            Crash(0),
+            Rest,
+            Called("p1", "c"),
+        ]);
+        cases.push(vec![
+            Name("p1", "c"),
+            Go(between),
+            Edit(A, Op::Append, 0),
+            Rest,
+            Called("p1", "c"),
+        ]);
+    }
+    in_orders(cases, 3);
+}
+
+/// The path is free again when the page there goes or gets another name.
+#[test]
+fn files_a_page_waits_for_the_name_of_another_one() {
+    let waits = |more: Vec<Step>| [vec![Name("p1", "b"), Rest], more].concat();
+    all([
+        waits(vec![DeletePage("p2"), Rest, Called("p1", "b")]),
+        waits(vec![
+            Rename(B, D),
+            Rest,
+            Called("p1", "b"),
+            Called("p2", "d"),
+        ]),
+        waits(vec![
+            Name("p2", "c"),
+            Rest,
+            Called("p1", "b"),
+            Called("p2", "c"),
+        ]),
+        waits(vec![Name("p1", "a"), Rest, Called("p1", "a")]),
+        waits(vec![
+            Edit(A, Op::Append, 0),
+            Rest,
+            Rename(B, D),
+            Rest,
+            Called("p1", "b"),
+        ]),
+        waits(vec![Crash(0), Rest, Rename(B, D), Rest, Called("p1", "b")]),
+        waits(vec![Rename(A, C), Rest]),
+        vec![Name("p1", "b"), Name("p2", "a"), Rest, Rename(B, D), Rest],
+        vec![Name("p1", "c"), Name("p2", "c"), Rest],
+        vec![Exchange(A, B), Rest, Called("p1", "b"), Called("p2", "a")],
+    ]);
+}
+
+#[test]
+fn files_both_sides_give_a_page_a_name() {
+    let mut cases = vec![
+        vec![Name("p1", "c"), Rename(A, D), Rest],
+        vec![Rename(A, D), Name("p1", "c"), Rest],
+        vec![Name("p1", "c"), Rename(A, C), Rest, Called("p1", "c")],
+        vec![Name("p1", "c"), Edit(A, Op::Append, 0), Rename(A, D), Rest],
+        vec![Name("p1", "a more"), Rename(A, D), Rest],
+        vec![Rename(A, D), Name("p1", "a more"), Rest],
+        vec![Name("p1", "a more"), Rest, Rename(A, D), Rest],
+        vec![
+            Name("p1", "a more"),
+            Rename(A, D),
+            Rest,
+            Edit(D, Op::Append, 0),
+            Rename(D, C),
+            Rest,
+        ],
+        vec![Name("p1", "c"), Rename(A, D), Rest, Crash(0), Rest],
+    ];
+    for between in 0..=12 {
+        let stop = [Go(between), Crash(0), Rest];
+        cases.push([&[Name("p1", "c"), Rename(A, D)], &stop[..]].concat());
+        cases.push([&[Name("p1", "c"), Rename(A, C)], &stop[..]].concat());
+        cases.push([&[Name("p1", "a more"), Rename(A, D)], &stop[..]].concat());
+        cases.push(vec![
+            Name("p1", "a more"),
+            Rename(A, D),
+            Go(between),
+            Hang,
+            Rest,
+        ]);
+    }
+    for between in 1..=12 {
+        cases.push(vec![Name("p1", "c"), Go(between), Rename("#0", D), Rest]);
+        cases.push(vec![Rename(A, D), Go(between), Name("p1", "c"), Rest]);
+    }
+    in_orders(cases, 2);
+}
+
+/// PATHTAKEN1987: a new file without an id goes over the file of a page, before
+/// and after Holon made a page of it; the next one names a page of its own.
+#[test]
+fn files_a_new_file_goes_over_the_file_of_a_page() {
+    let mut cases = Vec::new();
+    for between in 0..=14 {
+        for page in [None, Some("n1")] {
+            cases.push(vec![NewFile(C, page), Go(between), Rename(C, A), Rest]);
+        }
+    }
+    in_orders(cases, 2);
+}
+
+/// SLOTOFOTHERPAGE1987: the file of one page goes over the one of another page,
+/// into which Holon writes at that moment.
+#[test]
+fn files_a_file_goes_over_one_that_holon_writes() {
+    let mut cases = Vec::new();
+    let new = || NewFile(C, Some("n1"));
+    for between in 0..=12 {
+        let title = [Name("n1", "c more"), Go(between)];
+        for start in [vec![new(), CopyFile(A, D), Rest], vec![new(), Rest]] {
+            cases.push([&start[..], &title, &[Rename(A, C), Rest]].concat());
+        }
+        // The text that comes off is of the same page.
+        let edit = [Edit(C, Op::Append, 0), Rest];
+        cases.push([&[new(), Rest], &title[..], &edit].concat());
+    }
+    in_orders(cases, 2);
+}
+
+/// A disk without a rename that never replaces a file: after a stop between
+/// the two steps the page has two files, and one of them is refused.
+#[test]
+fn files_a_rename_in_two_steps_loses_no_file() {
+    let mut cases = vec![vec![NoSwap, Name("p1", "c"), Rest, Called("p1", "c")]];
+    for between in 0..=14 {
+        let start = [NoSwap, Name("p1", "c"), Go(between)];
+        cases.push(
+            [
+                &start[..],
+                &[Edit(A, Op::Append, 0), Rest, Called("p1", "c")],
+            ]
+            .concat(),
+        );
+        cases.push([&start[..], &[Crash(0), Rest]].concat());
+    }
+    in_orders(cases, 3);
+}
+
+/// The last part of a title names the file, and the file does not change the
+/// title back.
+#[test]
+fn files_a_title_that_no_path_can_hold_stays() {
+    all([
+        vec![
+            Name("p1", "x/c"),
+            Rest,
+            Called("p1", "x/c"),
+            Edit("c.outline", Op::Append, 0),
+            Rest,
+            Called("p1", "x/c"),
+        ],
+        vec![Name("p1", "x/c"), Rest, Rename(C, "f/c.outline"), Rest],
+        vec![Name("p1", "x/c"), Rest, Crash(0), Rest, Called("p1", "x/c")],
+        vec![
+            Name("p1", "x/c"),
+            Rest,
+            Name("p1", "y/c"),
+            Rest,
+            Called("p1", "y/c"),
+        ],
+    ]);
+}
+
+#[test]
+fn files_the_pages_below_go_with_the_name_of_their_page() {
+    let below = "a/b.outline";
+    all([
+        vec![
+            Rename(B, below),
+            Rest,
+            Name("p1", "c"),
+            Rest,
+            Called("p1", "c"),
+            Called("p2", "c/b"),
+        ],
+        vec![
+            NoSwap,
+            Rename(B, below),
+            Rest,
+            Name("p1", "c"),
+            Rest,
+            Called("p1", "c"),
+            Called("p2", "c/b"),
+        ],
+        vec![
+            Rename(B, below),
+            Rest,
+            Name("p1", "c"),
+            Go(3),
+            Edit(below, Op::Append, 0),
+            Rest,
+            Called("p1", "c"),
+        ],
+    ]);
+}
+
+#[test]
+fn files_a_new_name_that_nobody_can_read_waits() {
+    all([
+        vec![
+            Rename(A, C),
+            Readable(C, false),
+            Rest,
+            Readable(C, true),
+            Rest,
+            Called("p1", "c"),
+        ],
+        vec![
+            Readable(A, false),
+            Name("p1", "c"),
+            Rest,
+            Readable(A, true),
+            Rest,
+            Called("p1", "c"),
+        ],
+        vec![
+            Readable(B, false),
+            Name("p1", "b"),
+            Rest,
+            Readable(B, true),
+            Rest,
+            Rename(B, D),
+            Rest,
+            Called("p1", "b"),
+        ],
+    ]);
+}
+
 /// The store can lose both the page and its deletion: then only the records
 /// have the hidden values.
 #[test]
@@ -718,6 +1024,56 @@ fn files_a_file_comes_to_the_path_of_a_page_that_holon_changes() {
     for step in [DeletePage("p1"), Holon("p1", Op::Append, 0)] {
         let came = |go| vec![step, Go(go), Rename(B, A), Wait(1), DeletePage("p2")];
         cases.extend((0..14).map(came));
+    }
+    let stats = stats_of(cases, 3);
+    stats.report();
+    assert!(stats.compared.times(super::judge::DELETED_COPY) > 0);
+}
+
+/// Holon takes the file of the deleted page off, and it is the file of p2.
+/// The judge finds the words in a told copy too, so the page has its own check.
+#[test]
+fn files_a_live_page_comes_to_the_path_of_a_page_that_holon_deletes() {
+    let came = |go| vec![DeletePage("p1"), Go(go), Rename(B, A)];
+    let mut went = Vec::new();
+    for go in 0..14 {
+        for org in [false, true] {
+            for order in ORDERS {
+                let mut files = Files::new(org, order);
+                let lives = |seen: Seen| seen.store.contains_key("p2");
+                if !files.run(&came(go)).is_ok_and(lives) {
+                    went.push((org, order, go));
+                }
+            }
+        }
+    }
+    println!(
+        "p2 does not live after {} of 168 runs: {went:?}",
+        went.len()
+    );
+    in_orders((0..14).map(came), 3);
+    assert!(went.is_empty(), "the user renamed p2, and Holon deleted it");
+}
+
+/// The only file with a new word comes off as the one of another page, both
+/// pages were deleted, and Holon stops before or after it decided that.
+#[test]
+fn files_a_typed_word_comes_off_with_a_deleted_page_and_holon_stops() {
+    let mut cases = Vec::new();
+    for typed in [0, 4, 8, 16] {
+        for stop in [2, 4, 8] {
+            cases.push(vec![
+                Edit(B, Op::Append, 0),
+                Go(typed),
+                DeletePage("p1"),
+                Go(2),
+                Rename(B, A),
+                Wait(1),
+                DeletePage("p2"),
+                Go(stop),
+                Crash(0),
+            ]);
+        }
     }
     in_orders(cases, 3);
 }
@@ -879,6 +1235,159 @@ fn files_cases_that_the_draw_found() {
     stats.report();
 }
 
+/// A person deletes files while Holon is off: their pages go at the start, each
+/// in its own kept copy, and one notice names all of them.
+#[test]
+fn files_a_file_goes_while_holon_is_off() {
+    for org in [false, true] {
+        for order in ORDERS {
+            for (paths, pages) in [(vec![A], vec!["p1"]), (vec![A, B], vec!["p1", "p2"])] {
+                let mut steps: Vec<_> = paths.into_iter().map(DeleteFile).collect();
+                steps.push(Crash(0));
+                let seen = Files::new(org, order).run(&steps).expect("the rules hold");
+                let gone = |n: &Notice| match &n.what {
+                    What::GoneAtStart { copies } => Some(copies.len()),
+                    _ => None,
+                };
+                let told: Vec<_> = seen.notices.iter().map(gone).collect();
+                assert_eq!(told, [Some(pages.len())], "{:?}", seen.notices);
+                assert_eq!(seen.kept.len(), pages.len());
+                for page in pages {
+                    assert!(!seen.store.contains_key(page), "{page} stands");
+                    let copies = seen.kept.values().filter(|text| text.contains(page));
+                    assert_eq!(copies.count(), 1, "{page}: {:?}", seen.kept);
+                }
+            }
+        }
+    }
+}
+
+/// The file of a page that went at a start is there again: the page lives, so
+/// only its kept copy is told.
+#[test]
+fn files_a_file_comes_back_after_its_page_went_at_a_start() {
+    for org in [false, true] {
+        for order in ORDERS {
+            let steps = [DeleteFile(A), Crash(0), Rest, BringBack, Rest];
+            let seen = Files::new(org, order).run(&steps).expect("the rules hold");
+            assert!(seen.store.contains_key("p1"), "p1 is gone");
+            let whats: Vec<_> = seen.notices.iter().map(|n| &n.what).collect();
+            let gone = |w: &&What| matches!(w, What::GoneAtStart { .. });
+            assert!(!whats.iter().any(gone), "{whats:?}");
+            let copies = whats.iter().filter(|w| matches!(w, What::KeptCopy { .. }));
+            assert_eq!((copies.count(), seen.kept.len()), (1, 1), "{whats:?}");
+        }
+    }
+}
+
+/// A page goes at a start while the copy of another page stands since an
+/// earlier start: the notice of that copy stands all the time.
+#[test]
+fn files_the_notice_of_an_old_copy_comes_once_in_a_start() {
+    for org in [false, true] {
+        for order in ORDERS {
+            let mut files = Files::new(org, order);
+            files
+                .run(&[DeleteFile(A), Crash(0), Rest])
+                .expect("the rules hold");
+            let came = |files: &Files| files.done.get("CAME KeptCopy").copied().unwrap_or(0);
+            let before = came(&files);
+            files.step(DeleteFile(B));
+            files.step(Crash(0));
+            let seen = files.rest().expect("the rules hold");
+            assert_eq!(seen.kept.len(), 2, "{order:?}");
+            assert_eq!(came(&files) - before, 1, "{order:?}");
+        }
+    }
+}
+
+/// The value of a line of a deleted page is only in a row of the records. The
+/// loss of a saved row is the only excuse: without a loss the value is back,
+/// and a row that Holon never wrote excuses nothing.
+#[test]
+fn files_only_a_lost_row_excuses_a_hidden_value_of_a_deleted_page() {
+    for (last, written, excused) in [
+        (Crash(0), true, false),
+        (CrashOldRecords(3), true, true),
+        (CrashOldRecords(3), false, false),
+    ] {
+        let mut files = Files::new(false, &[0]);
+        files.run(&[DeleteFile(A)]).expect("the rules hold");
+        assert!(files.hidden_rows().contains_key("l1"), "no row of l1");
+        if !written {
+            files.records.disk.hidden.clear();
+        }
+        files.step(BringBack);
+        files.step(last);
+        let end = files.rest();
+        let form = format!("{last:?}, written {written}");
+        match written {
+            true => assert_eq!(end.unwrap().hidden.contains_key("l1"), !excused, "{form}"),
+            false => assert!(
+                end.unwrap_err().iter().any(|(rule, _)| *rule == 5),
+                "{form}"
+            ),
+        }
+        let counted = files.excused.get(super::HIDDEN_LOST_WITH_RECORDS);
+        assert_eq!(counted.is_some_and(|n| *n > 0), excused, "{form}");
+        let page = "only the lost records knew that the page went with its file";
+        assert_eq!(files.excused.contains_key(page), excused, "{form}");
+    }
+}
+
+/// RECORDBACK1987: the last commits of the records are gone at a start, and
+/// the files and the store stay.
+#[test]
+fn files_the_records_go_back() {
+    let made = || vec![NewPage("c"), Rest];
+    let read = || vec![NewFile(C, None), Rest];
+    let then = |mut first: Vec<Step>, more: Vec<Step>| {
+        first.extend(more);
+        first
+    };
+    let before = [
+        vec![],
+        vec![Edit(A, Op::Append, 0), Rest],
+        vec![Holon("p1", Op::Append, 0), Rest],
+        made(),
+        read(),
+        // Both sides change, and the file has no record.
+        then(
+            made(),
+            vec![Holon("p3", Op::Append, 0), Edit(C, Op::Add, 0)],
+        ),
+        then(made(), vec![Edit(C, Op::Append, 0), Edit(A, Op::Append, 0)]),
+        then(
+            read(),
+            vec![Edit(C, Op::Append, 0), Holon("p1", Op::Append, 0)],
+        ),
+        then(made(), vec![DeleteFile(C)]),
+        then(read(), vec![DeleteFile(C)]),
+        then(made(), vec![Rename(C, D)]),
+        then(made(), vec![Name("p3", "d")]),
+        then(made(), vec![Rename(C, D), Name("p3", "e")]),
+        then(made(), vec![DeletePage("p3")]),
+        then(made(), vec![DeletePage("p3"), Rest]),
+        vec![DeletePage("p1"), Rest],
+        vec![DeleteFile(A), Rest],
+        vec![DeleteFile(A), Rest, BringBack],
+        vec![DeleteFile(A), Rest, BringBack, Rest],
+        vec![Rename(A, C), Rest],
+        vec![Rename(A, C), Rest, Holon("p1", Op::Append, 0)],
+        vec![Name("p1", "d"), Rest],
+        vec![Exchange(A, B), Rest],
+        vec![Carry(carry(A, 0, B, CarryWhat::CutWithAllBelow)), Rest],
+        vec![CopyFile(A, C), Rest],
+    ];
+    let mut cases = Vec::new();
+    for steps in before {
+        for commits in 1..=MOST_LOST {
+            cases.push(then(steps.clone(), vec![CrashOldRecords(commits)]));
+        }
+    }
+    in_orders(cases, 2);
+}
+
 /// OLDFILEBACK1987: a file that goes and comes back before Holon looks changes
 /// nothing of what Holon and the person did to its lines.
 #[test]
@@ -997,6 +1506,24 @@ fn files_a_new_file_comes_beside_the_rename_of_the_old_one() {
     in_orders(cases, 3);
 }
 
+/// The same between the read and the exchange of a write: the new text comes
+/// into a slot of the page.
+#[test]
+fn files_a_new_file_comes_beside_the_rename_while_holon_writes() {
+    let mut cases = Vec::new();
+    for n in 0..20 {
+        let steps = vec![
+            Holon("p1", Op::Append, 0),
+            Go(n),
+            Rename(A, C),
+            NewFile(A, None),
+        ];
+        cases.push([&steps[..], &[Go(n % 5), Crash(0)]].concat());
+        cases.push(steps);
+    }
+    in_orders(cases, 3);
+}
+
 /// Two files change their names, and Holon deletes one of the pages before a
 /// look at its new file.
 #[test]
@@ -1027,4 +1554,44 @@ fn files_two_names_change_and_holon_deletes_a_page() {
         ],
     });
     stats.report();
+}
+
+/// The mark of a new file is saved, but the save ends with a failure. When the
+/// file goes before its page lands, neither a page nor a record is left.
+/// Fixed: the draw of the files has no failed calls.
+#[test]
+fn files_a_new_file_whose_mark_failed_goes_before_its_page_lands() {
+    let marked = Fails(Kind::SaveRecords, Fault::After);
+    let not_landed = Fails(Kind::Apply, Fault::Before);
+    for before in [
+        vec![marked],
+        vec![marked, not_landed],
+        vec![marked, Crash(0)],
+        vec![marked, not_landed, Crash(0)],
+    ] {
+        for goes in [true, false] {
+            for org in [false, true] {
+                for order in ORDERS {
+                    let mut steps = vec![NewFile(C, None)];
+                    steps.extend(&before);
+                    steps.extend(goes.then_some(DeleteFile(C)));
+                    let form = format!("{steps:?} {org} {order:?}");
+                    let mut files = Files::new(org, order);
+                    let seen = (files.run(&steps))
+                        .unwrap_or_else(|e| panic!("{form}: {e:?}\n{}", files.trace.join("\n")));
+                    let trace = files.trace.join("\n");
+                    let idle = files.done.keys().find(|name| name.ends_with("did nothing"));
+                    assert_eq!(idle, None, "{form}\n{trace}");
+                    let told = files.done.contains_key("CAME WriteWaits");
+                    assert!(told, "{form}: no notice of the failure\n{trace}");
+                    let records = files.records.disk.files.iter();
+                    let records: Vec<_> = records.map(|r| r.file.as_str()).collect();
+                    let there = 2 + usize::from(!goes);
+                    assert_eq!(records.len(), there, "{form}: {records:?}\n{trace}");
+                    assert_eq!(seen.store.len(), there, "{form}\n{trace}");
+                    assert!(files.waits.is_empty(), "{form}: {:?}\n{trace}", files.waits);
+                }
+            }
+        }
+    }
 }

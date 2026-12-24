@@ -85,6 +85,8 @@ impl FileSync {
             self.put_rows(requests, rows);
             self.complete(requests, &run, Vec::new());
             self.running.insert(id, run);
+            let proof = Vec::from_iter(self.proof_row());
+            self.put_rows(requests, proof);
         }
     }
 

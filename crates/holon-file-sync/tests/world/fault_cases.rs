@@ -37,6 +37,7 @@ use super::editors::TextOp;
 use super::editors::page_lines;
 use super::format::SHOWN;
 use super::format::is_org;
+use super::format::left_out;
 use super::format::root;
 use super::format::shown_in_part;
 use super::notices::gone_with_news;
@@ -113,6 +114,8 @@ pub enum Extra {
     /// The saved mark of a text permits a notice about the life of this line,
     /// or not.
     MarkExcuses(&'static str, bool),
+    /// The case counted this up to now, or not.
+    Counted(&'static str, bool),
     /// Outline has no input for this case.
     OnlyOrg,
     /// No notice asks a question.
@@ -185,6 +188,8 @@ pub enum Extra {
     OrderStands,
     /// A file of the slot folder that a notice names has this word.
     WaitsInSlot(&'static str),
+    /// A notice says that a text waits in a slot.
+    SlotIsTold,
     /// Each remembered line is below the same line still, by the ids.
     ParentsStand,
     /// The buffer has no text at all.
@@ -532,6 +537,14 @@ impl Case<'_> {
                     ));
                 }
             }
+            Extra::Counted(what, wanted) => {
+                let times = self.world.counts.get(what);
+                if (times > 0) != wanted {
+                    self.world
+                        .violations
+                        .push(format!("counted {times} times, wanted {wanted}: {what}"));
+                }
+            }
             Extra::MarkExcuses(line, wanted) => {
                 if self.marked_back.contains(&EntityUri::block(line)) != wanted {
                     self.world.violations.push(format!(
@@ -783,6 +796,17 @@ impl Case<'_> {
                     self.world
                         .violations
                         .push(format!("the order was {was:?}, now it is {now:?}"));
+                }
+            }
+            Extra::SlotIsTold => {
+                let notices = self.world.core.as_ref().unwrap().notices();
+                if !notices
+                    .iter()
+                    .any(|n| matches!(n.what, What::TextWaitsInSlot(_)))
+                {
+                    self.world.violations.push(format!(
+                        "a text waits in a slot, and no notice says it: {notices:?}"
+                    ));
                 }
             }
             Extra::WaitsInSlot(word) => {
@@ -1833,6 +1857,16 @@ const FIRST_ANSWER: Action = Action::Answer {
     agent: false,
     old: false,
 };
+
+/// A late save goes into the slot, `cause` holds its take-in back, and the
+/// notice stands until the rest.
+fn slot_text_held(cause: Vec<Action>) -> Vec<Action> {
+    let mut steps = slot_open();
+    steps.extend([typed(0, TextOp::Edit, 1), late(0)]);
+    steps.extend(cause);
+    steps.extend([Action::Extra(Extra::SlotIsTold), Action::Rest]);
+    steps
+}
 
 /// A save of line 2 lands late in a slot, and nobody can read the slot. A write
 /// of Holon changes the line, then the program saves the page over it: with the
@@ -9343,6 +9377,38 @@ pub fn fault_cases() -> Vec<Example> {
             }),
         ),
         both(
+            "a text in a slot, and the read of its take-in fails",
+            slot_text_held(vec![
+                Advance { ms: 600_100 },
+                ReleaseKind {
+                    kind: Kind::ReadSlot,
+                    fault: Fault::Before,
+                },
+                release(Kind::View),
+            ]),
+        ),
+        both(
+            "a text in a slot, and the read of its take-in hangs",
+            slot_text_held(vec![
+                Advance { ms: 600_100 },
+                ReleaseKind {
+                    kind: Kind::ReadSlot,
+                    fault: Fault::Hang,
+                },
+                Advance { ms: 11_000 },
+            ]),
+        ),
+        both(
+            "a text in a slot of a page that is damaged",
+            slot_text_held(vec![
+                DamagePage {
+                    at: 0,
+                    lines_gone: false,
+                },
+                Pass { ms: 8_000 },
+            ]),
+        ),
+        both(
             "an old text in a slot, a stop, and the rows are whole",
             slot_text_and_a_stop(None, false),
         ),
@@ -10268,6 +10334,73 @@ fn values_that_holon_sets_two_times() -> Vec<Example> {
         ]),
         kept,
     ));
+    // The value stands in no text at the end, so only the list has it.
+    let named = Want::Stays("KeptCopy that names the value", |n| {
+        let seven = left_out(SHOWN, &Value::Integer(7));
+        matches!(&n.what, What::KeptCopy { lost, .. } if lost.iter().any(|l| l.detail == seven))
+    });
+    for (name, page_goes, stops) in [
+        ("a kept copy names the value that it lacks", false, false),
+        (
+            "a kept copy names the value that it lacks, also after a stop",
+            false,
+            true,
+        ),
+        (
+            "a kept copy names the value that it lacks, the page was away",
+            true,
+            false,
+        ),
+        (
+            "a kept copy names the value that it lacks, the page was away, also after a stop",
+            true,
+            true,
+        ),
+    ] {
+        let mut steps = vec![
+            open(0),
+            typed(0, TextOp::SetShown, 1),
+            save(0),
+            holon(HolonOp::SetUnseen, 1),
+        ];
+        if page_goes {
+            steps.extend([Action::DeletePage, Action::PageBack]);
+        }
+        steps.extend([Action::Rest, Action::Extra(Extra::ShownInPart(0))]);
+        if stops {
+            steps.extend([CRASH, Action::Rest]);
+        }
+        cases.push((name, Start::Both, steps, named));
+    }
+    let empty = Want::Stays(
+        "KeptCopy without a named value",
+        |n| matches!(&n.what, What::KeptCopy { lost, .. } if lost.is_empty()),
+    );
+    for (name, stop, want) in [
+        (
+            "a stop after the take-in landed, the records are whole: the copy names the value",
+            CRASH,
+            named,
+        ),
+        (
+            "a stop after the take-in landed, and its mark went with a lost commit",
+            Action::CrashOldRecords { commits: 1 },
+            empty,
+        ),
+    ] {
+        let steps = vec![
+            open(0),
+            typed(0, TextOp::SetShown, 1),
+            save(0),
+            holon(HolonOp::SetUnseen, 1),
+            Action::RunUntil(Kind::Apply),
+            release(Kind::Apply),
+            Action::RunUntil(Kind::SaveRecords),
+            stop,
+            Action::Rest,
+        ];
+        cases.push((name, Start::Both, steps, want));
+    }
     cases
 }
 
@@ -11544,37 +11677,25 @@ fn a_cut_after_a_take_in_that_did_not_land() -> Vec<Example> {
 
 fn a_cut_file_at_the_path_of_a_page_that_is_back() -> Vec<Example> {
     use Action as A;
-    let asked = || A::Extra(Extra::CutAsked);
+    // A rest lets the program save its whole text.
+    let settled = || vec![A::Settle, A::Advance { ms: 20_000 }, A::Settle];
     let gone = |then: Vec<Action>| {
         let gone = vec![open(2), A::DeletePage, A::DeleteFile, A::Rest];
-        [gone, then, vec![A::Rest]].concat()
+        let cut = vec![A::CutSlots, save(2), save(2)];
+        let asked = vec![A::Extra(Extra::CutAsked), A::Rest];
+        [gone, cut, then, vec![A::PageBack], settled(), asked].concat()
     };
     vec![
         (
             "a page is back, and the text at its path ends in the middle of a letter",
             Start::Both,
-            gone(vec![
-                A::CutSlots,
-                save(2),
-                save(2),
-                A::PageBack,
-                A::Rest,
-                asked(),
-            ]),
+            gone(vec![]),
             Want::Nothing,
         ),
         (
             "a text that ends in the middle of a letter stands, and then its page is back",
             Start::Both,
-            gone(vec![
-                A::CutSlots,
-                save(2),
-                save(2),
-                A::Rest,
-                A::PageBack,
-                A::Rest,
-                asked(),
-            ]),
+            gone(settled()),
             Want::Nothing,
         ),
     ]
@@ -11622,6 +11743,21 @@ fn a_cut_of_a_line_that_only_the_first_try_made() -> Vec<Example> {
             cut_after(Fault::After, vec![A::Crash { back: 0 }]),
             Want::Lacks("that the lines stay", stays),
         ),
+        (
+            "a new line lands without an answer, the store is saved, Holon crashes, and a program cuts it",
+            Start::Both,
+            cut_after(
+                Fault::After,
+                vec![
+                    A::ReleaseKind {
+                        kind: Kind::Save,
+                        fault: Fault::None,
+                    },
+                    A::Crash { back: 0 },
+                ],
+            ),
+            Want::Lacks("that the lines stay", stays),
+        ),
     ]
 }
 
@@ -11646,15 +11782,13 @@ fn a_mark_of_a_new_file_that_landed_with_a_failure() -> Vec<Example> {
             Want::Nothing,
         ),
         (
-            "the mark of a new file lands with a failure, its store change does not land, and the file goes",
+            "the mark of a new file lands with a failure, its store change has no answer, and page and file go",
             Start::FileOnly,
-            marked(vec![fails(Kind::Apply, Fault::Before), A::DeleteFile]),
-            Want::Nothing,
-        ),
-        (
-            "the mark of a new file lands with a failure, its store change has no answer, and the file goes",
-            Start::FileOnly,
-            marked(vec![fails(Kind::Apply, Fault::After), A::DeleteFile]),
+            marked(vec![
+                fails(Kind::Apply, Fault::After),
+                A::DeletePage,
+                A::DeleteFile,
+            ]),
             Want::Nothing,
         ),
         (
@@ -11664,12 +11798,13 @@ fn a_mark_of_a_new_file_that_landed_with_a_failure() -> Vec<Example> {
             Want::Nothing,
         ),
         (
-            "the mark of a new file lands with a failure, and a crash comes before the file goes",
+            "the mark of a new file lands with a failure, page and file go, and Holon crashes",
             Start::FileOnly,
             marked(vec![
                 fails(Kind::Apply, Fault::After),
-                A::Crash { back: 0 },
+                A::DeletePage,
                 A::DeleteFile,
+                A::Crash { back: 0 },
             ]),
             Want::Nothing,
         ),

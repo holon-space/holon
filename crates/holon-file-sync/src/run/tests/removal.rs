@@ -3,6 +3,7 @@
 use proptest::prelude::*;
 
 use super::*;
+use crate::record::LineMark;
 
 const LINES: [&str; 3] = ["one", "two", "three"];
 
@@ -588,14 +589,85 @@ fn the_text_of_a_removed_file_goes_to_a_copy_when_the_store_lacks_the_page() {
                 if let Some(row) = row {
                     assert_eq!(row.decided.1, TextHash::of(in_slot), "{case}");
                     assert_eq!(row.old, slot_row(&base).old, "{case}");
+                    let (stamp, hash) = row.decided;
+                    let saved_again = Stamp {
+                        modified_ns: stamp.modified_ns + 1,
+                        ..stamp
+                    };
+                    for (last_sync, unwanted) in [
+                        ((stamp, hash), true),
+                        ((saved_again, hash), false),
+                        ((stamp, TextHash::of("another text")), false),
+                    ] {
+                        let world = World {
+                            slot: Some((slot_row(&base), in_slot)),
+                            unwanted: BTreeMap::from([(EntityUri::block("p2"), last_sync)]),
+                            ..without_page(gone(), store)
+                        };
+                        assert_eq!(
+                            copies(&slot_plan(&world)),
+                            Vec::from_iter((kept && !unwanted).then_some(in_slot)),
+                            "{case}, {last_sync:?}"
+                        );
+                    }
                 }
             }
         }
     }
 }
 
+// All cases, not drawn ones: each reason why the store shows no page, with and
+// without a line that only the file has.
+#[test]
+fn the_last_sync_of_a_page_is_unwanted_only_after_its_deletion_in_holon() {
+    let base = page_text("one");
+    let of_file = Stamp {
+        modified_ns: 7,
+        ..slot_row(&base).decided.0
+    };
+    let waits = LineMark::Waits {
+        was: None,
+        left: None,
+    };
+    for store in [
+        Store::Deleted,
+        Store::Older,
+        Store::Damaged,
+        Store::PageNotLoaded,
+        Store::LineNotLoaded,
+        Store::LineBelowNoPage,
+    ] {
+        for marks in [
+            BTreeMap::new(),
+            BTreeMap::from([(EntityUri::block("l"), waits.clone())]),
+        ] {
+            let case = format!("{store:?}, {marks:?}");
+            let last_sync = store == Store::Deleted && marks.is_empty();
+            let record = FileRecord {
+                base: Base::Known {
+                    text: base.as_str().into(),
+                    stamp: Some(of_file),
+                },
+                lines: marks,
+                ..synced(&base, None)
+            };
+            let world = without_page(gone(), store);
+            for job in [Job::WriteOut(p1()), Job::TakeIn(file())] {
+                let case = format!("{case}, {job:?}");
+                let end = world.run(job, Some(&record));
+                assert_eq!(
+                    end.after.and_then(|after| after.unwanted),
+                    last_sync.then(|| (p1(), (of_file, TextHash::of(&base)))),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
 // All cases, not drawn ones: what the program did to the text, how the text
-// names its page, and what Holon did to the page that is back.
+// names its page, what Holon did to the page that is back, and whether another
+// file has the page.
 #[test]
 fn the_text_of_a_removed_file_goes_into_its_page_that_is_back() {
     const OLD: &str = "page block:p1\n1 {l}\n2 {m}";
@@ -606,17 +678,26 @@ fn the_text_of_a_removed_file_goes_into_its_page_that_is_back() {
         ("2 {m}", None),
     ] {
         for head in ["page block:p1", "page", "page block:other"] {
-            for in_store in ["1\n2", "9\n2", "1"] {
+            for (in_store, alone) in [
+                ("1\n2", true),
+                ("1\n2", false),
+                ("9\n2", true),
+                ("9\n2", false),
+                ("1", true),
+                ("1", false),
+            ] {
                 let in_slot: &str = format!("{head}\n{lines}").leak();
-                let case = format!("{in_slot:?}, the store has {in_store:?}");
+                let case = format!("{in_slot:?}, the store has {in_store:?}, {alone}");
                 let world = World {
                     format: &MarkedLines,
                     lands: Some(0),
+                    look: Some(in_slot),
+                    alone,
                     slot: Some((slot_row(OLD), in_slot)),
                     ..World::new(gone(), &[(p1(), in_store)])
                 };
                 let plan = slot_plan(&world);
-                let other = head == "page block:other";
+                let other = head == "page block:other" || (head == "page" && !alone);
                 assert_eq!(
                     copies(&plan),
                     Vec::from_iter(other.then_some(in_slot)),

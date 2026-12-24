@@ -462,7 +462,7 @@ impl Case<'_> {
         (self.cut_state, self.doubt) = (None, None);
         // After an end of the process the core is not sure of its last sync.
         self.sides.sure_gone.clear();
-        let places = Layout::of(&Rows::of_store(&self.world.store, &page_id()));
+        let rows = Rows::of_store(&self.world.store, &page_id());
         // The answer whose job did not end is gone with the process.
         self.discarded = None;
         self.discarded_again.clear();
@@ -517,6 +517,9 @@ impl Case<'_> {
         not_saved.retain(|id, value| has_shown(&self.world.store.mem, id, value));
         let gone = self.world.store.mem.deleted.clone();
         let kept = self.plain_of_page() == self.plain;
+        // A save brought the deleted page back, and the stop saved all of it.
+        let lived = saved_all && self.page_deleted.is_some() && !self.world.page_is_deleted();
+        let saved_before = lived && self.world.saved_since_removal;
         self.world.crash();
         // The load moved the damaged notes aside and told it to the core that
         // ends.
@@ -603,11 +606,18 @@ impl Case<'_> {
         }
         // The base of an older record is not the text of the last sync.
         let base = self.saved_text();
-        self.world.saved_since_removal =
-            self.world.has_unread_slot() || (self.world.disk.text(FILE)).is_some_and(|t| t != base);
+        self.world.saved_since_removal = saved_before
+            || self.world.has_unread_slot()
+            || (self.world.disk.text(FILE)).is_some_and(|t| t != base);
         self.world.start();
-        if Layout::of(&Rows::of_store(&self.world.store, &page_id())) != places {
+        let kept_rows = Rows::of_store(&self.world.store, &page_id());
+        if Layout::of(&kept_rows) != Layout::of(&rows) {
             self.sides.places.not_judged = Some("a crash before the places in Holon were saved");
+        }
+        if kept_rows != rows {
+            self.sides
+                .not_judged
+                .get_or_insert("a crash before the texts in Holon were saved");
         }
         let files = &self.world.records.disk.files;
         let removes = files.iter().any(|r| {
@@ -624,7 +634,7 @@ impl Case<'_> {
             self.back_seen = Some(false);
         }
         // The deletion went with the crash: the page is live, or not yet made.
-        if !self.world.page_is_deleted() {
+        if !self.world.page_is_deleted() && !lived {
             self.page_deleted = None;
         }
         self.hidden_before
@@ -774,8 +784,13 @@ impl Case<'_> {
     }
 
     pub fn bad_lines(&self) -> Vec<StoredBlock> {
-        let mut lines = page_lines(&self.world.store, &page_id());
-        lines.retain(|l| super::format::is_bad(&l.block.content));
-        lines
+        bad_lines(&self.world.store)
     }
+}
+
+/// The lines of the page in the store that the format cannot write.
+pub fn bad_lines(store: &super::store::SimStore) -> Vec<StoredBlock> {
+    let mut lines = page_lines(store, &page_id());
+    lines.retain(|l| super::format::is_bad(&l.block.content));
+    lines
 }

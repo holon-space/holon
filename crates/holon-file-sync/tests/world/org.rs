@@ -44,6 +44,7 @@ use super::format::SHOWN;
 use super::format::TOP;
 use super::format::TYPED_NAME;
 use super::format::has_title_line;
+use super::format::left_out;
 use super::format::read_outline;
 use super::format::root;
 use super::format::use_org;
@@ -178,7 +179,7 @@ impl Format for OrgFormat {
                 if !same && !org_props::PARSER_CARRIERS.contains(&key.as_str()) {
                     rendered.losses.push(RenderLoss {
                         block: id.clone(),
-                        detail: key.clone(),
+                        detail: left_out(key, value),
                     });
                 }
             }

@@ -178,7 +178,16 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
             "holon-file-sync::a-copy-with-the-last-text-of-a-deleted-page-brings-it-back",
             left.is_some_and(|(_, r)| known_text(&r.base).as_ref() == text.map(|s| &s.text)),
             false
-        );
+        ) || left.is_none()
+            && planted_faults::fault!(
+                "holon-file-sync::a-refused-file-that-gets-its-page-forgets-the-last-sync",
+                facts.no_file.is_some_and(|row| {
+                    row.page == page
+                        && has_page(facts)
+                        && known_text(&row.base).as_ref() == text.map(|s| &s.text)
+                }),
+                false
+            );
         if !renamed {
             // Its text is not the last common one. Without a version of the
             // store, no line goes and each replaced text is kept.
@@ -214,6 +223,11 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
         (None, None) => None,
         (_, Some(row)) => Some(FileRecord {
             base: row.base.clone(),
+            // shortcut: a row that names no path gives no old title.
+            base_file: match &row.why {
+                WhyNoFile::Replaced { at, .. } | WhyNoFile::Going { at } => Some(at.clone()),
+                WhyNoFile::GoneWithNews => None,
+            },
             store: row.store.clone(),
             ..own
         }),
@@ -299,11 +313,17 @@ fn renamed(record: &FileRecord, file: &FileKey, before: Option<&FileRecord>) -> 
     if let Some(OpenWrite { change, .. }) = &mut open {
         let (FileChange::New { path, .. }
         | FileChange::Exchange { path, .. }
-        | FileChange::Remove { path, .. }) = change;
+        | FileChange::Remove { path, .. }
+        | FileChange::Move { path, .. }) = change;
         *path = file.clone();
     }
     FileRecord {
         file: file.clone(),
+        base_file: planted_faults::fault!(
+            "holon-file-sync::a-renamed-file-leaves-the-title-of-its-page",
+            Some(record.base_file.as_ref().unwrap_or(&record.file).clone()),
+            None
+        ),
         open_write: open,
         being_taken_in: marks
             .into_iter()

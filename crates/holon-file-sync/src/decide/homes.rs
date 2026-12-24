@@ -3,6 +3,8 @@
 //! One job does one step, and the net saves its end before the next one: the
 //! record ends, then the page goes from the store, then its row ends.
 
+use holon_api::RenderLoss;
+
 use super::Act;
 use super::ActEnd;
 use super::After;
@@ -12,6 +14,7 @@ use super::Job;
 use super::Plan;
 use super::StorePage;
 use super::absent_page;
+use super::at_first_look;
 use super::base_ids;
 use super::nothing;
 use super::path_of_page;
@@ -128,6 +131,7 @@ fn page_and_file_gone(record: &FileRecord, facts: &Facts<'_>) -> Plan {
                 beside: Some(record.file.clone()),
                 page: record.page.clone(),
                 text,
+                lost: Vec::new(),
             });
             plan.copies = planted_faults::fault!(
                 "holon-file-sync::a-page-that-an-older-store-lacks-goes-without-a-copy",
@@ -224,6 +228,23 @@ fn page_goes(here: &Here<'_>, facts: &Facts<'_>) -> Plan {
             facts,
         ));
     } else {
+        // Without news the base has all that the page shows.
+        let text = known_text(&row.base).expect("a page without a known base has news");
+        // A refusal for the layout of a text alone is no news.
+        let lost = match facts.format.render(at, here.blocks) {
+            Ok(rendered) => rendered.losses,
+            Err(reason) => vec![RenderLoss {
+                block: row.page.clone(),
+                detail: reason.0,
+            }],
+        };
+        let copy = KeptCopy {
+            beside: Some(at.clone()),
+            page: row.page.clone(),
+            text,
+            lost,
+        };
+        plan.copies.extend(at_first_look(facts, copy));
         plan.act = Act::Store(removal(here));
         plan.marks.end_no_file = true;
     }
@@ -401,8 +422,8 @@ fn answered(answer: &Answer, here: &Here<'_>, facts: &Facts<'_>) -> Plan {
                 Ok(file) => file,
                 Err(reason) => return refuse(Cause::NoPath(reason)),
             };
-            let text = match render(facts.format, &file, here.blocks) {
-                Ok(text) => text,
+            let rendered = match facts.format.render(&file, here.blocks) {
+                Ok(rendered) => rendered,
                 Err(reason) => {
                     return refuse(cannot_write(facts.format, &file, here.blocks, reason));
                 }
@@ -420,7 +441,8 @@ fn answered(answer: &Answer, here: &Here<'_>, facts: &Facts<'_>) -> Plan {
                 plan.copies.push(KeptCopy {
                     beside: None,
                     page: page.clone(),
-                    text,
+                    text: rendered.text.into(),
+                    lost: rendered.losses,
                 });
             }
             plan.act = Act::Store(removal(here));

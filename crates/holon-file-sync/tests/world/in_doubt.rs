@@ -34,19 +34,10 @@ pub struct InDoubt {
     stands: BTreeMap<EntityUri, Value>,
     /// The words of the texts that do not stand.
     copies: BTreeSet<String>,
-    /// The lines that only the store has: a stopped take-in made them.
-    only_tried: BTreeSet<EntityUri>,
-    cut: Option<Cut>,
-}
-
-/// The lines that the save cuts while the store lacks the marked text.
-#[derive(Debug, Clone)]
-struct Cut {
-    lines: BTreeSet<EntityUri>,
-    /// The number of the last store change at the save.
-    at: u64,
-    /// The take-ins that changed the store before the save.
-    took: usize,
+    /// The lines that only the store has.
+    only_there: BTreeSet<EntityUri>,
+    /// The lines that the save cuts while the store lacks the marked text.
+    cut: BTreeSet<EntityUri>,
 }
 
 impl InDoubt {
@@ -86,11 +77,11 @@ impl InDoubt {
             text: text.to_string(),
             stands: BTreeMap::new(),
             copies: BTreeSet::new(),
-            only_tried: (store.keys())
+            only_there: (store.keys())
                 .filter(|id| !file.contains_key(id) && !base.contains_key(id))
                 .cloned()
                 .collect(),
-            cut: None,
+            cut: BTreeSet::new(),
         };
         for id in file.keys().chain(store.keys()) {
             let (old, here, there) = (base.get(id), file.get(id), store.get(id));
@@ -134,44 +125,42 @@ impl InDoubt {
                 .cloned()
                 .collect();
             doubt.stands.retain(|id, _| !lines.contains(id));
-            doubt.cut = Some(Cut {
-                lines,
-                at: world.store.change_no,
-                took: world.took.len(),
-            });
+            doubt.cut = lines;
         }
         Some(doubt)
     }
 
-    /// The line that only a stopped take-in made stands, and no notice names
-    /// it.
-    pub fn stays_in_silence(&self, now: &Rows, notices: &[Notice]) -> bool {
+    /// A line that only a stopped take-in made stands, and no notice names it.
+    /// `true`: the process that made it ended, so nobody can know it.
+    pub fn stays_in_silence(
+        &self,
+        now: &Rows,
+        notices: &[Notice],
+        world: &World,
+    ) -> Result<bool, String> {
         let told = |id| (notices.iter()).any(|n| lines_stay(n).is_some_and(|l| l.contains(id)));
-        self.only_tried.iter().any(|id| now.has(id) && !told(id))
+        let silent = self.only_there.iter().filter(|id| now.has(id) && !told(id));
+        let made: Vec<_> = silent
+            .filter_map(|id| Some((id, *world.made.get(id)?)))
+            .collect();
+        match made.iter().find(|(_, start)| *start == world.starts) {
+            Some((id, _)) => Err(format!(
+                "a stopped take-in of this start made {id}, a save cut it, it stays and no notice names it"
+            )),
+            None => Ok(!made.is_empty()),
+        }
     }
 
     /// Gives the name of what was judged.
-    pub fn check(
-        &self,
-        now: &Rows,
-        in_copies: &BTreeSet<String>,
-        world: &World,
-    ) -> Result<&'static str, String> {
+    pub fn check(&self, now: &Rows, in_copies: &BTreeSet<String>) -> Result<&'static str, String> {
         let now = now.values();
         let mut judged = "a save after a stop in a take-in judged";
-        if let Some(cut) = self.cut.as_ref().filter(|cut| !cut.lines.is_empty()) {
-            let took = (world.took[cut.took..].iter()).find(|(text, _)| *text == self.text);
-            let before = took.map_or(world.store.change_no, |(_, before)| *before);
-            if before == cut.at {
-                judged = "a cut after a take-in that did not land holds";
-                if let Some(id) = cut.lines.iter().find(|id| now.contains_key(id)) {
-                    return Err(format!(
-                        "the take-in before the save did not land and the store did not change: the cut line {id} must go"
-                    ));
-                }
-            } else {
-                // The take-in read the store before or after that change.
-                judged = "a cut after a take-in that did not land, and the store changed before the next one";
+        if !self.cut.is_empty() {
+            judged = "a cut after a take-in that did not land holds";
+            if let Some(id) = self.cut.iter().find(|id| now.contains_key(id)) {
+                return Err(format!(
+                    "the take-in before the save did not land: the cut line {id} must go"
+                ));
             }
         }
         for (id, value) in &self.stands {

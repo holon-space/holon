@@ -167,6 +167,11 @@ pub fn shown_in_part(value: &Value) -> bool {
     shown_part(value).map(Value::String).as_ref() != Some(value)
 }
 
+/// The detail of the loss of a field: its name and its value.
+pub fn left_out(key: &str, value: &Value) -> String {
+    format!("{key} = {value:?}")
+}
+
 pub const STATE: &str = "task_state";
 pub const CATEGORY: &str = "task_state_category";
 
@@ -531,7 +536,7 @@ impl Format for OutlineFormat {
             }
             losses.push(RenderLoss {
                 block: page.block.id.clone(),
-                detail: key.clone(),
+                detail: left_out(key, value),
             });
         }
         for stored in lines {
@@ -552,7 +557,7 @@ impl Format for OutlineFormat {
             if block.marks != marks_of(&block.content) {
                 losses.push(RenderLoss {
                     block: block.id.clone(),
-                    detail: "marks".into(),
+                    detail: format!("marks = {:?}", block.marks),
                 });
             }
             let task = task_of(block.properties.get(SHOWN));
@@ -574,7 +579,7 @@ impl Format for OutlineFormat {
                 if key != SHOWN || shown_in_part(value) {
                     losses.push(RenderLoss {
                         block: block.id.clone(),
-                        detail: key.clone(),
+                        detail: left_out(key, value),
                     });
                 }
             }
@@ -664,8 +669,8 @@ impl Merge for CharMerge {
         );
         let mut out = String::new();
         for gap in 0..=base.len() {
-            out.push_str(&of_store.inserts[gap]);
-            out.push_str(&of_file.inserts[gap]);
+            out.extend(&of_store.inserts[gap]);
+            out.extend(&of_file.inserts[gap]);
             if gap < base.len() && of_store.keeps[gap] && of_file.keeps[gap] {
                 out.push(base[gap]);
             }
@@ -674,17 +679,74 @@ impl Merge for CharMerge {
     }
 }
 
+/// Merges by words. Only two new words for one word of the base are joined, as
+/// the real merge joins their letters.
+pub struct WordMerge;
+
+impl Merge for WordMerge {
+    fn merge(&self, base: &str, file: &str, store: &str) -> MergeEnd {
+        let [base, file, store] = [base, file, store].map(|t| Vec::from_iter(t.split(' ')));
+        let of_store = Edit::between(&base, &store);
+        let of_file = Edit::between(&base, &file);
+        let mut out: Vec<String> = Vec::new();
+        // What each side put between two words that stay, in the order of the
+        // result, and whether both sides deleted a word there.
+        let (mut new, mut by, mut both) = (Vec::new(), [false; 2], false);
+        for gap in 0..=base.len() {
+            for (side, edit) in [&of_store, &of_file].into_iter().enumerate() {
+                let words = edit.inserts[gap].iter().copied();
+                let words = Vec::from_iter(words.filter(|w| side == 0 || !store.contains(w)));
+                by[side] |= !words.is_empty();
+                new.extend(words);
+            }
+            let stays = base
+                .get(gap)
+                .filter(|_| of_store.keeps[gap] && of_file.keeps[gap]);
+            both |= gap < base.len() && !of_store.keeps[gap] && !of_file.keeps[gap];
+            if stays.is_some() || gap == base.len() {
+                let new = std::mem::take(&mut new);
+                match both && by == [true; 2] {
+                    true => out.push(new.concat()),
+                    false => out.extend(new.into_iter().map(str::to_string)),
+                }
+                out.extend(stays.map(|w| w.to_string()));
+                (by, both) = ([false; 2], false);
+            }
+        }
+        MergeEnd::Merged(out.join(" "))
+    }
+}
+
+#[test]
+fn merges_two_words_only_when_no_word_was_changed_by_both() {
+    for (base, file, store, merged) in [
+        ("a", "d", "c", "cd"),
+        ("a", "d", "c more", "cmored"),
+        ("a", "d", "a more", "d more"),
+        ("page", "page w5", "page w6", "page w6 w5"),
+        ("w1 w2", "w1 w5", "w6 w2", "w6 w5"),
+        ("w1 w2", "w1", "w1 w2 w3", "w1 w3"),
+        ("w1", "w5 w3", "w1 w3", "w5 w3"),
+    ] {
+        assert_eq!(
+            WordMerge.merge(base, file, store),
+            MergeEnd::Merged(merged.into()),
+            "{base:?} {file:?} {store:?}"
+        );
+    }
+}
+
 /// What one side did to the base.
-struct Edit {
-    /// The new text before each character of the base, and at its end.
-    inserts: Vec<String>,
+struct Edit<T> {
+    /// The new text before each part of the base, and at its end.
+    inserts: Vec<Vec<T>>,
     keeps: Vec<bool>,
 }
 
-impl Edit {
-    fn between(base: &[char], side: &[char]) -> Self {
+impl<T: Copy + Eq + std::hash::Hash + Ord> Edit<T> {
+    fn between(base: &[T], side: &[T]) -> Self {
         let mut edit = Self {
-            inserts: vec![String::new(); base.len() + 1],
+            inserts: vec![Vec::new(); base.len() + 1],
             keeps: vec![true; base.len()],
         };
         let mut hook = similar::algorithms::Capture::new();

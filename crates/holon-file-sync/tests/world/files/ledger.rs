@@ -4,7 +4,15 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use holon_file_sync::format::Merge;
+use holon_file_sync::format::MergeEnd;
+use holon_file_sync::notice::About;
+use holon_file_sync::notice::What;
+
+use super::super::format::WordMerge;
+use super::super::format::is_org;
 use super::super::oracle::word_list;
+use super::judge;
 use super::judge::Seen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,8 +204,17 @@ pub struct Ledger {
     /// The paths of the files that a person deleted or wrote over since the
     /// last rest.
     pub gone_paths: BTreeSet<String>,
-    /// A person deleted a file, and a start came before the next rest.
-    pub gone_at_start: bool,
+    /// The process ended once and started again.
+    pub started_again: bool,
+    /// The last commits of the records were lost since the last rest.
+    pub older_records: bool,
+    /// The deleted lines and pages whose saved rows these commits took.
+    pub lost_rows: BTreeSet<String>,
+    /// The pages whose file a person deleted before a start that came after
+    /// the last rest.
+    pub off_at_start: View,
+    /// The kept copies that a notice GoneAtStart named.
+    pub gone_copies: BTreeSet<String>,
     /// The files that nobody can read now.
     pub unreadable: BTreeSet<String>,
     /// The same sets with those that were in them since the last rest.
@@ -213,6 +230,9 @@ pub struct Ledger {
     /// The calls of this process that never end, with the file of those that
     /// have one.
     pub hung: Vec<Option<String>>,
+    /// The calls that ended with a failure since the last rest: the file of a
+    /// save of records, and the reason that Holon got.
+    pub failed: Vec<(Option<String>, String)>,
     /// The files of which a read never ends: the job that waits for it holds
     /// the file, also when another job can read it.
     pub hung_reads: BTreeSet<String>,
@@ -232,13 +252,17 @@ pub struct Ledger {
     /// One side moved it and the other one deleted it.
     pub moved_and_deleted: BTreeSet<String>,
     words: usize,
-    /// The names that the persons gave to a page since the last rest. Empty: a
-    /// crash can have lost one of them.
-    pub names: BTreeMap<String, BTreeSet<String>>,
+    names: BTreeMap<String, Names>,
+    /// The notices of titles that the judge accepted. They stay until the user
+    /// read them.
+    pub titles_gone: BTreeSet<(String, String)>,
     /// The lines and pages that the user deleted in Holon, and that a person
     /// put back with a file that shows them, since the last rest.
     pub came_back: BTreeSet<String>,
     pub came_back_before: BTreeSet<String>,
+    /// The pages that Holon wrote over the file of another page, since the last
+    /// rest.
+    pub stands_again: BTreeSet<String>,
     /// The pages with a file that Holon took off with a text that it had not
     /// read, since the last rest.
     pub came_off: BTreeSet<String>,
@@ -249,6 +273,53 @@ pub struct Ledger {
     /// Since the last rest: the page of each such path, and the text that came
     /// off.
     pub written_over: BTreeMap<String, String>,
+    /// The path that a person gave to the file of a page, and the whole text of
+    /// the new file that Holon took off its old path.
+    pub off_the_old_path: BTreeMap<String, String>,
+}
+
+/// The names of a page and of its file.
+#[derive(Debug, Clone, Default)]
+struct Names {
+    /// Those at the last rest: of the file, and the title.
+    was: Option<[String; 2]>,
+    /// The last one that each side gave since then.
+    given: [Option<String>; 2],
+    /// Those that a crash, or a file that a person took away, made possible.
+    also: BTreeSet<String>,
+    /// Holon ran after the first of them.
+    heard: bool,
+    /// Holon ran between two of them, so it can know one before the other.
+    apart: bool,
+}
+
+/// What two new names of one page end in (TWONAMES1987).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoNames {
+    pub title: String,
+    /// The name of its file.
+    pub file: String,
+    /// The name that a person gave the file, when it stands in a kept copy
+    /// alone.
+    pub given_way: Option<String>,
+    /// Holon met both at once, so no other end is right.
+    pub at_once: bool,
+}
+
+/// The page and the title of each notice about an old title.
+pub fn old_titles(seen: &Seen) -> impl Iterator<Item = (String, String)> {
+    seen.notices
+        .iter()
+        .filter_map(|n| match (&n.about, &n.what) {
+            (About::Line(page), What::OldTitle(title)) => Some((page.id().into(), title.clone())),
+            _ => None,
+        })
+}
+
+/// The first word of the last part of a title names the file.
+pub fn file_name(title: &str) -> &str {
+    let stem = judge::stem(title);
+    stem.split_once(' ').map_or(stem, |(first, _)| first)
 }
 
 pub fn is_word(token: &str) -> bool {
@@ -286,6 +357,9 @@ impl Ledger {
                 Some(lines) => _ = self.left[side as usize].insert(page.clone(), lines.clone()),
                 None => _ = self.left[side as usize].remove(page),
             }
+        }
+        if side == Side::Holon {
+            self.off_at_start.retain(|page, _| new.contains_key(page));
         }
         if side == Side::Outside {
             for (page, lines) in new
@@ -404,6 +478,7 @@ impl Ledger {
     pub fn twin_is_home(&mut self, page: &str, copy: [&str; 2], lines: [&[Line]; 2]) {
         let [new, old] = copy;
         assert!(self.copies.remove(new), "{new} is no copy");
+        self.can_be_called(page, [judge::stem(new).to_string()]);
         self.copies.insert(old.into());
         self.were_copies.insert(old.into());
         self.twins.insert(old.into());
@@ -442,6 +517,10 @@ impl Ledger {
             let old = std::mem::take(files);
             *files = old.iter().map(|f| new(f).unwrap_or(f).clone()).collect();
         }
+        self.off_the_old_path = std::mem::take(&mut self.off_the_old_path)
+            .into_iter()
+            .map(|(path, off)| (new(&path).cloned().unwrap_or(path), off))
+            .collect();
         self.emptied = std::mem::take(&mut self.emptied)
             .into_iter()
             .map(|key| {
@@ -462,20 +541,214 @@ impl Ledger {
         });
     }
 
-    /// A person gave the page this name, in Holon or with the name of its file.
-    pub fn named(&mut self, page: &str, name: &str) {
-        self.names
-            .entry(page.into())
-            .or_default()
-            .insert(name.into());
-    }
-
     fn other_keys(&mut self, other: impl Fn(&str) -> Option<String>) {
         for token in self.tokens.values_mut() {
             token.at = std::mem::take(&mut token.at)
                 .into_iter()
                 .map(|key| other(&key).unwrap_or(key))
                 .collect();
+        }
+    }
+
+    /// In org a file with a new name gives its page a new title.
+    pub fn named(&mut self, page: &str, side: Side, name: &str) {
+        let names = self.names.entry(page.into()).or_default();
+        names.given[side as usize] = Some(name.into());
+        names.apart |= names.heard;
+        if side == Side::Holon || is_org() {
+            self.touched.entry(page.into()).or_default()[side as usize].text = true;
+        }
+    }
+
+    pub fn holon_listened(&mut self) {
+        for names in self.names.values_mut() {
+            names.heard |= names.given.iter().any(Option::is_some);
+        }
+    }
+
+    /// `None`: not both sides gave the page a new name, or a crash or a second
+    /// file makes other names possible.
+    pub fn two_names(&self, page: &str) -> Option<TwoNames> {
+        let names = self.names.get(page).filter(|n| n.also.is_empty())?;
+        let ([Some(outside), Some(holon)], Some([file, title])) = (&names.given, &names.was) else {
+            return None;
+        };
+        if outside == file {
+            return None;
+        }
+        // In org the title of a file that waits for its name is its old name.
+        let base = if is_org() && file_name(title) != file {
+            file
+        } else {
+            title
+        };
+        let merged = || match WordMerge.merge(base, outside, holon) {
+            MergeEnd::Merged(text) => {
+                let typed = |w: &str| {
+                    [outside, holon]
+                        .iter()
+                        .any(|t| t.split(' ').any(|x| x == w))
+                };
+                text.split(' ').all(typed).then_some(text)
+            }
+            MergeEnd::TooLarge => unreachable!("the merge by words has no limit"),
+        };
+        let end = |title: &str, file: &str, gone: bool| TwoNames {
+            title: title.into(),
+            file: file.into(),
+            given_way: gone.then(|| outside.clone()),
+            at_once: !names.apart,
+        };
+        let of_holon = file_name(holon);
+        Some(if of_holon == outside || holon == base {
+            end(holon, outside, false)
+        } else if is_org() && of_holon == file_name(base) {
+            end(outside, outside, false)
+        } else if is_org() {
+            match merged() {
+                Some(title) => end(&title, file_name(&title), false),
+                None => end(holon, of_holon, true),
+            }
+        } else if of_holon == file_name(base) {
+            end(holon, outside, false)
+        } else {
+            end(holon, of_holon, true)
+        })
+    }
+
+    /// The title that went because no file name shows it (LONGTITLE1987), and
+    /// whether the user gave it since the last rest. `None` also when a crash
+    /// or a second file makes other titles possible.
+    pub fn title_lost(&self, page: &str, now: &str) -> Option<(String, bool)> {
+        let names = self
+            .names
+            .get(page)
+            .filter(|n| n.also.is_empty() && is_org())?;
+        let [outside, holon] = &names.given;
+        let [file, title] = names.was.as_ref()?;
+        let last = holon.as_ref().unwrap_or(title);
+        let lost = outside.as_ref().is_some_and(|name| name != file)
+            && file_name(last) == file
+            && last != file
+            && last != now;
+        lost.then(|| (last.clone(), holon.is_some()))
+    }
+
+    /// Whether a new name of its file can have taken this title from the page.
+    pub fn title_can_go(&self, page: &str, title: &String) -> bool {
+        let now = self.names.get(page).is_some_and(|names| {
+            let [outside, holon] = &names.given;
+            let was = names.was.as_ref().map(|[_, title]| title);
+            let had = [holon.as_ref(), was].contains(&Some(title));
+            let of_file = (names.was.as_ref()).is_some_and(|[file, _]| file_name(title) == file);
+            is_org()
+                && file_name(title) != title
+                && (had && of_file && outside.is_some()
+                    || !names.also.is_empty() && (had || names.also.contains(title)))
+        });
+        now || self.title_of_older_records(page, title)
+            || self.titles_gone.contains(&(page.into(), title.clone()))
+    }
+
+    /// The records of the page are lost: they cannot tell which side gave its
+    /// name last, so the name of the file wins and the title gets a note.
+    pub fn title_of_older_records(&self, page: &str, title: &String) -> bool {
+        let had = |names: &Names| {
+            let was = names.was.as_ref().map(|[_, title]| title);
+            [names.given[1].as_ref(), was].contains(&Some(title))
+        };
+        is_org() && self.older_records && self.names.get(page).is_some_and(had)
+    }
+
+    /// The new title goes with its page. The file can have it already.
+    pub fn deleted_in_holon(&mut self, page: &str) {
+        if let Some(names) = self.names.get_mut(page) {
+            names.also.extend(names.given[Side::Holon as usize].take());
+        }
+    }
+
+    pub fn can_be_called(&mut self, page: &str, names: impl IntoIterator<Item = String>) {
+        self.names
+            .entry(page.into())
+            .or_default()
+            .also
+            .extend(names);
+    }
+
+    /// Whether the file of the page can have this name, and the page this
+    /// title.
+    pub fn can_have(&self, page: &str, file: &str, title: &str) -> [bool; 2] {
+        let names = self.names.get(page).cloned().unwrap_or_default();
+        let was = names.was.as_ref();
+        let of = |given: &[&Option<String>], was: Option<&String>, is: &str| {
+            let given: Vec<&String> = given.iter().filter_map(|name| name.as_ref()).collect();
+            let same = |name: &str| [name, judge::stem(name), file_name(name)].contains(&is);
+            names.also.iter().any(|name| same(name))
+                || given.iter().any(|name| same(name))
+                || (given.is_empty() || !names.also.is_empty()) && was.is_none_or(|was| same(was))
+        };
+        let [outside, holon] = &names.given;
+        let titles: &[_] = if is_org() {
+            &[outside, holon]
+        } else {
+            &[holon]
+        };
+        [
+            of(&[outside, holon], was.map(|[file, _]| file), file),
+            of(titles, was.map(|[_, title]| title), title),
+        ]
+    }
+
+    /// The page whose file had this name at the last rest.
+    pub fn page_called(&self, stem: &str) -> Option<String> {
+        let had = |n: &Names| n.was.as_ref().is_some_and(|[file, _]| file == stem);
+        let page = self.names.iter().find(|(_, names)| had(names));
+        page.map(|(page, _)| page.clone())
+    }
+
+    /// The file of the page had this name at the last rest.
+    pub fn was_called(&self, page: &str, file: &str) -> bool {
+        let was = self.names.get(page).and_then(|n| n.was.as_ref());
+        was.is_some_and(|[old, _]| old == file)
+    }
+
+    /// The page had this title at the last rest.
+    pub fn was_titled(&self, page: &str, title: &str) -> bool {
+        let was = self.names.get(page).and_then(|n| n.was.as_ref());
+        was.is_some_and(|[_, old]| old == title)
+    }
+
+    /// Both sides gave the page a name since the last rest.
+    pub fn both_named(&self) -> BTreeSet<String> {
+        let both = self
+            .names
+            .iter()
+            .filter(|(_, n)| n.given.iter().all(Option::is_some));
+        both.map(|(page, _)| page.clone()).collect()
+    }
+
+    /// After [`Self::accept`]. A file that still waits for the title of its
+    /// page can get it at each later time.
+    pub fn names_now(&mut self, seen: &Seen) {
+        if !self.unreadable.is_empty() {
+            return;
+        }
+        self.titles_gone = old_titles(seen).collect();
+        self.names.retain(|page, _| seen.store.contains_key(page));
+        for (page, [title, _]) in &seen.titles {
+            let names = self.names.entry(page.clone()).or_default();
+            let Some(home) = judge::home(page, seen) else {
+                names.also.extend(names.was.take().into_iter().flatten());
+                names.also.insert(title.clone());
+                continue;
+            };
+            *names = Names {
+                was: Some([judge::stem(&home).into(), title.clone()]),
+                ..Names::default()
+            };
+            if judge::waits_for_its_name(&home, seen) {
+                names.given[Side::Holon as usize] = Some(title.clone());
+            }
         }
     }
 
@@ -517,7 +790,8 @@ impl Ledger {
     /// page are copies.
     pub fn has_a_page(&mut self, path: &str, page: &str, others: &[String]) {
         self.new_files.remove(path);
-        self.adopted.insert(path.into(), page.into());
+        // Of the page that Holon made of it before, this one has all lines.
+        let before = (self.adopted.insert(path.into(), page.into())).filter(|old| old != page);
         if self.emptied.remove(&new_key(path)) {
             self.emptied.insert(page.into());
         }
@@ -531,11 +805,25 @@ impl Ledger {
             let other = others.iter().find(|other| new_key(other) == old);
             match other {
                 Some(other) => Some(copy_key(other)),
-                None => (old == key).then(|| page.to_string()),
+                None => (old == key || before.as_deref() == Some(old)).then(|| page.to_string()),
             }
         });
+        if let Some(before) = before {
+            (self.tokens.get_mut(&before))
+                .expect("an adopted page")
+                .at
+                .clear();
+        }
         let token = self.tokens.entry(page.into()).or_default();
         token.at.insert(page.into());
+    }
+
+    /// Holon wrote `page` over the file `name` of another page. Returns whether
+    /// this file was only a copy.
+    pub fn stands_again(&mut self, page: &str, name: &str) -> bool {
+        self.stands_again.insert(page.into());
+        self.taken.remove(page);
+        self.copies.remove(name)
     }
 
     /// The person took the file of the page away, and only this copy is left:
@@ -543,6 +831,7 @@ impl Ledger {
     /// (OLDCOPY1987, rule c).
     pub fn only_the_copy_is_left(&mut self, page: &str, copy: &str) {
         assert!(self.copies.remove(copy), "{copy} is no copy");
+        self.can_be_called(page, [judge::stem(copy).to_string()]);
         self.contested.insert(page.into());
         for left in &mut self.left {
             left.insert(page.into(), Vec::new());
@@ -579,6 +868,14 @@ impl Ledger {
         self.decided.insert(copy.into(), given);
     }
 
+    /// The copy decided about the deleted page, and a person edited it before
+    /// or after the deletion.
+    pub fn is_edited_copy(&self, copy: &str, page: &str) -> bool {
+        (self.decided.get(copy)).is_some_and(|words| {
+            !words.is_empty() || self.left[Side::Outside as usize].contains_key(page)
+        })
+    }
+
     /// A crash took the deletion of the page back, and its file still stands.
     pub fn is_a_copy_again(&mut self, page: &str, copy: &str) {
         for name in self.decided.remove(copy).expect("it decided") {
@@ -603,6 +900,7 @@ impl Ledger {
             }
         }
         let pages = saved;
+        let files_have: BTreeSet<_> = files.keys().cloned().collect();
         let [mem, saved, files] = [mem, saved, files].map(tokens);
         let mut excused = [0; 3];
         for (name, token) in &mut self.tokens {
@@ -630,8 +928,11 @@ impl Ledger {
                 }
             }
         }
-        self.gone_at_start |= !self.taken.is_empty();
-        self.names.values_mut().for_each(BTreeSet::clear);
+        self.started_again = true;
+        self.off_at_start = (pages.iter())
+            .filter(|(page, _)| self.taken.contains(*page) && !files_have.contains(*page))
+            .map(|(page, lines)| (page.clone(), lines.clone()))
+            .collect();
         excused
     }
 
@@ -652,6 +953,8 @@ impl Ledger {
 
     /// Before the judge looks: what both sides changed since the last rest.
     pub fn at_rest(&mut self) {
+        let gave_way = Vec::from_iter(self.names.keys().filter(|p| self.name_gave_way(p)).cloned());
+        self.contested.extend(gave_way);
         for (id, [a, b]) in self.touched.clone() {
             if a.meets(b) {
                 if (a.gone && b.place) || (a.place && b.gone) {
@@ -777,7 +1080,12 @@ impl Ledger {
     }
 
     pub fn contested(&self, id: &str) -> bool {
-        self.contested.contains(id) || self.contested_now(id)
+        self.contested.contains(id) || self.contested_now(id) || self.name_gave_way(id)
+    }
+
+    fn name_gave_way(&self, page: &str) -> bool {
+        self.two_names(page)
+            .is_some_and(|names| names.given_way.is_some())
     }
 
     /// A person took this text out of a file of the page.
@@ -819,6 +1127,14 @@ impl Ledger {
         }
     }
 
+    /// A person changed the file of the page of this copy, and the records are
+    /// from before Holon's write of it: they cannot tell the word of Holon that
+    /// the person saw from one that nobody saw.
+    pub fn copy_of_older_records(&self, text: &str) -> bool {
+        self.older_records
+            && (self.left[Side::Outside as usize].keys()).any(|page| text.contains(page.as_str()))
+    }
+
     /// A value that went with an excuse is not wanted any more.
     pub fn hidden_now(&mut self, seen: &Seen) {
         let ids = seen.store.values().flatten().filter_map(|l| l.id.as_ref());
@@ -843,11 +1159,14 @@ impl Ledger {
         self.twins.clear();
         self.were_unreadable.clear();
         self.gone_paths.clear();
-        self.names.clear();
         self.came_back_before.append(&mut self.came_back);
+        self.older_records = false;
+        self.lost_rows.clear();
+        self.off_at_start.clear();
         self.back.clear();
         self.came_off.clear();
         self.written_over.clear();
+        self.stands_again.clear();
         self.left = Default::default();
         let store = tokens(store);
         for (name, keys) in &store {

@@ -1753,7 +1753,12 @@ pub(crate) fn meaning(
         rules.store_stands,
         false
     );
-    let moves = Moves::new(file, base, old, store);
+    let placed_before = planted_faults::fault!(
+        "holon-file-sync::a-move-that-only-holon-made-gives-way-to-the-file",
+        base,
+        base.map(|_| store)
+    );
+    let moves = Moves::new(file, placed_before, old, store);
     let mut below_itself = BTreeSet::new();
     // The parent in the file if it lives, else its nearest ancestor that lives.
     let parent_for = |f: &StoredBlock, tree: &Tree<'_>| {
@@ -1800,7 +1805,7 @@ pub(crate) fn meaning(
             out.touched.insert(id.clone());
         }
         out.file_loses |= file_moved && places_stand;
-        let is_in_order = (base.is_none_or(|b| b.parent(id) == Some(&s.place.parent)))
+        let is_in_order = (placed_before.is_none_or(|b| b.parent(id) == Some(&s.place.parent)))
             && f.place.parent == s.place.parent;
         if !places_stand && !is_in_order && moves.of_file_alone.contains(id) {
             let parent = parent_for(f, &tree);
@@ -1815,7 +1820,7 @@ pub(crate) fn meaning(
     let orders = match tree.by_file.is_empty() && moves.of_file.is_empty() {
         // The lines stand as in the store.
         true => Default::default(),
-        false => orders(file, base, old, store, &tree, &moves, places_stand),
+        false => orders(file, placed_before, old, store, &tree, &moves, places_stand),
     };
     let stopped = match base {
         Some(base) if !places_stand && !moves.of_file.is_empty() => planted_faults::fault!(
@@ -1834,13 +1839,15 @@ pub(crate) fn meaning(
             what: Overruled::Place,
         });
     }
-    place_writes(file, store, &orders, rules.now, &mut out);
+    let (gone, put_back) = gone_lines(file, store, &tree, rules);
+    let settled = planted_faults::fault!(
+        "holon-file-sync::a-line-that-goes-moves-out-of-the-way-first",
+        orders_without(orders, &gone),
+        orders
+    );
+    place_writes(file, store, &settled, rules.now, &mut out);
 
-    let Some(base) = rules.deleted_from else {
-        return out;
-    };
-    // Without a deletion a missing line puts nothing back either.
-    if !rules.deletes {
+    if let Some(base) = rules.deleted_from.filter(|_| !rules.deletes) {
         out.lacking = planted_faults::fault!(
             "holon-file-sync::a-line-that-a-saved-text-lacks-stays-without-a-word",
             base.ids()
@@ -1850,7 +1857,40 @@ pub(crate) fn meaning(
                 .collect(),
             BTreeSet::new()
         );
-        return out;
+    }
+    out.touched.extend(gone.iter().copied().cloned());
+    out.notes.extend(put_back);
+    if !gone.is_empty() {
+        delete(&gone, store, below, &mut out);
+    }
+    out
+}
+
+/// The lines go after each move, so no other line has to stand beside them.
+fn orders_without<'t>(
+    mut orders: BTreeMap<&'t LineId, Vec<&'t LineId>>,
+    gone: &BTreeSet<&LineId>,
+) -> BTreeMap<&'t LineId, Vec<&'t LineId>> {
+    for row in orders.values_mut() {
+        row.retain(|id| !gone.contains(id));
+    }
+    orders
+}
+
+/// The lines of the store that the user deleted, and a note for each one that
+/// stays all the same. `tree`: the page after the moves of the file.
+fn gone_lines<'a>(
+    file: &Side<'_>,
+    store: &Side<'_>,
+    tree: &Tree<'_>,
+    rules: &Rules<'a>,
+) -> (BTreeSet<&'a LineId>, Vec<LineNote>) {
+    let Some(base) = rules.deleted_from else {
+        return Default::default();
+    };
+    // Without a deletion a missing line puts nothing back either.
+    if !rules.deletes {
+        return Default::default();
     }
     let before_write = planted_faults::fault!(
         "holon-file-sync::f54-an-absent-line-counts-as-deleted-while-a-write-is-open",
@@ -1913,7 +1953,7 @@ pub(crate) fn meaning(
         tree.with_above(not_reached()),
         not_reached().collect()
     );
-    let mut gone: BTreeSet<&LineId> = BTreeSet::new();
+    let (mut gone, mut put_back) = (BTreeSet::new(), Vec::new());
     for b in base.lines() {
         visit();
         let id = &b.block.id;
@@ -1929,18 +1969,14 @@ pub(crate) fn meaning(
             unchanged(id)
         ) {
             gone.insert(id);
-            out.touched.insert(id.clone());
         } else {
-            out.notes.push(LineNote::PutBack {
+            put_back.push(LineNote::PutBack {
                 line: id.clone(),
                 seen: TextHash::of(&store.by_id[id].block.content),
             });
         }
     }
-    if !gone.is_empty() {
-        delete(&gone, store, below, &mut out);
-    }
-    out
+    (gone, put_back)
 }
 
 /// Deletes the lines `gone`, with which every line below them goes. A page
@@ -2474,6 +2510,18 @@ fn values(
             false
         );
         if same_as_base && !brought_back && !rules.chosen_later.contains(id) {
+            if planted_faults::fault!(
+                "holon-file-sync::a-take-in-drops-a-value-that-the-file-cannot-show",
+                false,
+                !layout.contains(&key)
+                    && (rules.shown)(id).is_some_and(|s| !split_fields(&s.block).contains_key(key))
+            ) {
+                out.writes.push(BlockWrite::SetField {
+                    block: id.clone(),
+                    field: field_of(key),
+                    value: None,
+                });
+            }
             continue;
         }
         let sv = if bv.as_ref() == Some(&raw) {
@@ -6376,6 +6424,7 @@ pub(crate) mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
         #[test]
         fn a_page_below_a_deleted_line_stands_at_the_place_of_the_line(case in with_pages()) {
             pages_below_deleted_lines_stay(&case);
@@ -6403,6 +6452,40 @@ pub(crate) mod tests {
                 vec![],
                 vec!["l2", "l4", "l5"],
             ),
+            // The line that goes stands where the line above it goes to.
+            (
+                vec![
+                    (0, InHolon::Same, InFile::Same),
+                    (0, InHolon::Same, InFile::Same),
+                    line(0, Deleted),
+                    (1, InHolon::Deleted, InFile::Same),
+                ],
+                vec![(1, 2, 0)],
+                vec![],
+            ),
+            (
+                vec![
+                    line(0, InFile::Same),
+                    line(0, InFile::Same),
+                    page(0),
+                    line(0, Deleted),
+                ],
+                vec![(0, 1, 0)],
+                vec![],
+            ),
+            (
+                vec![
+                    line(0, InFile::Same),
+                    line(0, InFile::Same),
+                    (1, InHolon::Deleted, InFile::Same),
+                    line(0, Deleted),
+                    line(1, InFile::Same),
+                ],
+                vec![(4, 1, 0)],
+                vec![],
+            ),
+            // The deleted line stands behind a page.
+            (vec![page(0), line(0, Deleted)], vec![], vec![]),
             // The line is cut and pasted in the file.
             (
                 vec![line(0, InFile::Same), page(1), line(0, InFile::Same)],
@@ -6432,6 +6515,17 @@ pub(crate) mod tests {
                 vec![(0, 1, 0)],
                 vec!["l2"],
             ),
+            // The line that moves stood two lines before the deleted one.
+            (
+                vec![
+                    (0, InHolon::Edited, InFile::Same),
+                    line(0, InFile::Same),
+                    line(0, Deleted),
+                    page(1),
+                ],
+                vec![(2, 3, 0)],
+                vec!["l3"],
+            ),
             // Holon changed a line below the deleted one.
             (
                 vec![
@@ -6458,6 +6552,64 @@ pub(crate) mod tests {
             };
             let moved: Vec<LineId> = moved.into_iter().map(EntityUri::block).collect();
             assert_eq!(pages_below_deleted_lines_stay(&case), moved, "{case:?}");
+        }
+        // A line moves past others, and the last line of the page goes.
+        let past_others = [
+            WithPages {
+                entries: vec![
+                    (0, InHolon::Edited, InFile::Same),
+                    (1, InHolon::Page, InFile::Same),
+                    (1, InHolon::Page, InFile::Deleted),
+                    (0, InHolon::Same, InFile::Same),
+                    (1, InHolon::Page, InFile::Edited),
+                    (0, InHolon::Same, InFile::Deleted),
+                ],
+                moves: vec![(7, 0, 0), (9, 5, 0)],
+                new: vec![(5, 3)],
+            },
+            WithPages {
+                entries: vec![
+                    (0, InHolon::Page, InFile::Deleted),
+                    (0, InHolon::Same, InFile::Deleted),
+                    (0, InHolon::Same, InFile::Same),
+                    (1, InHolon::Page, InFile::Deleted),
+                    (1, InHolon::New, InFile::Deleted),
+                    (0, InHolon::Page, InFile::Deleted),
+                    (0, InHolon::New, InFile::Same),
+                    (1, InHolon::Page, InFile::Same),
+                    (0, InHolon::Same, InFile::Same),
+                ],
+                moves: vec![(9, 7, 0), (7, 4, 0)],
+                new: vec![(4, 1), (9, 3)],
+            },
+            WithPages {
+                entries: vec![
+                    (0, InHolon::Page, InFile::Edited),
+                    (0, InHolon::Edited, InFile::Edited),
+                    (1, InHolon::Edited, InFile::Same),
+                    (0, InHolon::Edited, InFile::Same),
+                    (1, InHolon::Page, InFile::Deleted),
+                    (1, InHolon::Same, InFile::Edited),
+                    (0, InHolon::Same, InFile::Deleted),
+                    (1, InHolon::Same, InFile::Deleted),
+                ],
+                moves: vec![(4, 8, 0), (9, 9, 3)],
+                new: vec![(1, 2)],
+            },
+            WithPages {
+                entries: vec![
+                    (0, InHolon::Same, InFile::Same),
+                    (1, InHolon::Same, InFile::Same),
+                    (0, InHolon::Same, InFile::Same),
+                    (0, InHolon::Same, InFile::Same),
+                    (0, InHolon::Same, InFile::Deleted),
+                ],
+                moves: vec![(3, 0, 0)],
+                new: vec![],
+            },
+        ];
+        for case in &past_others {
+            pages_below_deleted_lines_stay(case);
         }
     }
 

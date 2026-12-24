@@ -13,7 +13,12 @@ use super::Plan;
 use super::StorePage;
 use super::TookOff;
 use super::absent_page;
+use super::at_first_look;
 use super::base_ids;
+use super::name::NameCase;
+use super::name::moved;
+use super::name::name_case;
+use super::name::name_refusal;
 use super::nothing;
 use super::old_blocks;
 use super::page_hash;
@@ -182,6 +187,27 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
             WriteCase::Wait
         };
     }
+    if let Some(record) = facts.record.filter(|_| !rewrite && open.is_none()) {
+        let shows = shown(facts.disk).filter(|s| shows_base(facts, s));
+        if planted_faults::fault!(
+            "holon-file-sync::a-write-comes-before-the-new-name-of-its-file-is-read",
+            record.base_file.is_some() && shows.is_some(),
+            false
+        ) {
+            return WriteCase::TakeFirst;
+        }
+        if let (NameCase::Move(to), Some(shown)) = (name_case(facts), shows) {
+            return WriteCase::Write {
+                change: FileChange::Move {
+                    path: file,
+                    expect: shown.clone(),
+                    to,
+                },
+                lines: BTreeSet::new(),
+                copies: Vec::new(),
+            };
+        }
+    }
     let page = &blocks[0].block.id;
     let store = || shown_page(facts, &file, page);
     let Some(base_blocks) = lines_of_base(facts, &file, page, store, rewrite) else {
@@ -247,6 +273,7 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
         beside: Some(file.clone()),
         page: page.clone(),
         text,
+        lost: Vec::new(),
     };
     // A text without a parse holds no value that can be found again.
     let blocks_of = |text: &str| {
@@ -325,6 +352,19 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
                     })
                     .map(copy_of),
                 );
+            }
+            // Somebody wrote the text of the last sync again after that sync.
+            let synced = facts.record.and_then(|r| match &r.base {
+                Base::Known { stamp, .. } => *stamp,
+                Base::None | Base::NotKnown(_) => None,
+            });
+            let written_again = planted_faults::fault!(
+                "holon-file-sync::an-older-text-that-is-back-at-a-start-goes-without-a-copy",
+                facts.first_look && synced != Some(shown.stamp),
+                false
+            );
+            if !rewrite && written_again && has_other_value(&shown.text, &[&new_blocks]) {
+                copies.push(copy_of(shown.text.clone()));
             }
             WriteCase::Write {
                 change: FileChange::Exchange {
@@ -557,6 +597,7 @@ pub(super) fn page_gone<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
         beside: Some(record.file.clone()),
         page: record.page.clone(),
         text: shown.text.clone(),
+        lost: Vec::new(),
     };
     WriteCase::Write {
         change: FileChange::Remove {
@@ -564,7 +605,11 @@ pub(super) fn page_gone<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
             expect: shown.clone(),
         },
         lines: BTreeSet::new(),
-        copies: Vec::from_iter(discarded.then_some(copy)),
+        copies: Vec::from_iter(if discarded {
+            Some(copy)
+        } else {
+            at_first_look(facts, copy)
+        }),
     }
 }
 
@@ -674,6 +719,7 @@ pub(crate) fn opened(plan: &Plan, facts: &Facts<'_>, slot: SlotName) -> FileReco
             saved_by_person(facts.record, expect)
         }
         FileChange::New { .. } => facts.record.and_then(|r| r.saved),
+        FileChange::Move { .. } => unreachable!("a move opens no write"),
     };
     FileRecord {
         open_write: Some(open),
@@ -699,6 +745,7 @@ pub(super) fn new_record(file: &FileKey, page: PageId) -> FileRecord {
         file: file.clone(),
         page,
         base: Base::None,
+        base_file: None,
         store: None,
         stored: None,
         paired: true,
@@ -706,6 +753,7 @@ pub(super) fn new_record(file: &FileKey, page: PageId) -> FileRecord {
         saved: None,
         over: BTreeMap::new(),
         being_taken_in: None,
+        old_title: None,
         open_write: None,
         lines: BTreeMap::new(),
         new_ids: Vec::new(),
@@ -771,28 +819,46 @@ pub(crate) fn slot_row(
     let expect = match &open.change {
         FileChange::Exchange { expect, .. } | FileChange::Remove { expect, .. } => expect,
         FileChange::New { .. } => return None,
+        FileChange::Move { .. } => unreachable!("a move opens no write"),
     };
-    let is_base = known_text(&opened.base).as_ref() == Some(&expect.text);
-    Some(SlotRow {
-        name: open.slot.clone(),
-        page: opened.page.clone(),
-        file: opened.file.clone(),
+    Some(row_of_slot(
+        open.slot.clone(),
+        opened,
+        expect,
+        came_off,
+        was_page_for,
+    ))
+}
+
+/// The row of a slot that holds `shown`, which was the file of `record`.
+pub(crate) fn row_of_slot(
+    name: SlotName,
+    record: &FileRecord,
+    shown: &Shown,
+    came_off: WallTime,
+    was_page_for: Duration,
+) -> SlotRow {
+    let is_base = known_text(&record.base).as_ref() == Some(&shown.text);
+    SlotRow {
+        name,
+        page: record.page.clone(),
+        file: record.file.clone(),
         old: Base::Known {
-            text: expect.text.clone(),
-            stamp: Some(expect.stamp),
+            text: shown.text.clone(),
+            stamp: Some(shown.stamp),
         },
         new_ids: if is_base {
-            opened.new_ids.clone()
+            record.new_ids.clone()
         } else {
             Vec::new()
         },
-        decided: (expect.stamp, TextHash::of(&expect.text)),
+        decided: (shown.stamp, TextHash::of(&shown.text)),
         came_off,
         changed: None,
         back: BTreeSet::new(),
         store: None,
         was_page_for,
-    })
+    }
 }
 
 /// `facts.record` is the record with the open write; the view is the one of
@@ -848,13 +914,17 @@ pub(super) fn conclude_write(
         }),
         (WriteCase::Settle(_), _) => {
             let r = facts.record.expect("only a file with a record is settled");
+            let (refusal, waits) = name_refusal(facts);
             record(FileRecord {
                 base: plan.marks.base.expect("a settled plan has its base"),
+                base_file: None,
                 store: Some(facts.view.version.clone()),
                 format: Some(facts.format.version()),
                 being_taken_in: None,
+                old_title: None,
                 new_ids: Vec::new(),
-                refusal: None,
+                refusal,
+                waits,
                 saved: shown(facts.disk).and_then(|s| saved_by_person(Some(r), s)),
                 over: BTreeMap::new(),
                 ..r.clone()
@@ -867,6 +937,26 @@ pub(super) fn conclude_write(
             },
             ActEnd::File(end),
         ) => removed(end, facts),
+        (
+            WriteCase::Write {
+                change: FileChange::Move { to, .. },
+                ..
+            },
+            ActEnd::File(FileEnd::Changed { now, .. }),
+        ) => {
+            let r = facts.record.expect("only a file with a record moves");
+            let moved = moved(r, to, now.as_ref(), facts.format);
+            After {
+                changes: vec![
+                    RecordChange::Record(Arc::new(moved)),
+                    RecordChange::End {
+                        file: r.file.clone(),
+                        page: r.page.clone(),
+                    },
+                ],
+                ..After::default()
+            }
+        }
         (WriteCase::Write { .. }, ActEnd::File(end)) => {
             let r = facts.record.expect("the open write is in the record");
             assert!(r.open_write.is_some(), "the record holds the open write");
@@ -875,7 +965,9 @@ pub(super) fn conclude_write(
             };
             let new = match change {
                 FileChange::New { text, .. } | FileChange::Exchange { text, .. } => text,
-                FileChange::Remove { .. } => unreachable!("a removal has its own arm"),
+                FileChange::Remove { .. } | FileChange::Move { .. } => {
+                    unreachable!("a removal and a move have their own arms")
+                }
             };
             let closed = || FileRecord {
                 open_write: None,
@@ -906,13 +998,17 @@ pub(super) fn conclude_write(
                     );
                     match done.map(|s| s.stamp) {
                         stamp if stamp.is_some() || unseen => {
+                            // The write saw the file at its last base.
+                            let (refusal, waits) = name_refusal(facts);
                             let done = FileRecord {
                                 base: Base::Known {
                                     text: new.clone(),
                                     stamp,
                                 },
+                                base_file: None,
                                 new_ids: Vec::new(),
-                                refusal: None,
+                                refusal,
+                                waits,
                                 over: BTreeMap::new(),
                                 ..closed()
                             };
@@ -927,6 +1023,7 @@ pub(super) fn conclude_write(
                                     store: Some(facts.view.version.clone()),
                                     format: Some(facts.format.version()),
                                     being_taken_in: None,
+                                    old_title: None,
                                     ..done
                                 }
                             })

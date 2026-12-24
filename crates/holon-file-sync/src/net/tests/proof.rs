@@ -164,8 +164,8 @@ enum Step {
     AnyEnds(u8),
     /// Never drawn, as the job has to run.
     TakeInEnds(u8),
-    /// The listing that proves, which has to run. Never drawn.
-    ProofEnds,
+    /// All ends but the looks at this file. Never drawn.
+    SettleBut(u8),
     Settle,
     /// Until the record of a page that lost its file ended on the disk.
     RecordEnds,
@@ -413,9 +413,22 @@ impl Vault {
             Holder::Page(page) => Some(file_key(&sync.home_of(page.as_str())?)),
             _ => None,
         });
-        let rows = lines.values().flatten().map(|row| match row {
-            Holder::Record(file) | Holder::OnDisk(file) => file.clone(),
-            other => panic!("not in this vault: {other:?}"),
+        // The slot of a removal that a start found open.
+        let slots = lines.values().flatten().filter_map(|row| match row {
+            Holder::Slot(name) => Some(name),
+            _ => None,
+        });
+        let given_slots = given.holder_slots.iter().map(|slot| &slot.name);
+        assert_eq!(
+            given_slots.collect::<BTreeSet<_>>(),
+            slots.collect(),
+            "{file:?}\n{}",
+            self.hand.table()
+        );
+        let rows = lines.values().flatten().filter_map(|row| match row {
+            Holder::Record(file) | Holder::OnDisk(file) => Some(file.clone()),
+            Holder::Slot(_) => None,
+            Holder::Page(_) | Holder::FreePath(_) => panic!("{row:?} is no text"),
         });
         let records = rows.chain(pages).collect::<BTreeSet<_>>().into_iter();
         let records = records.filter_map(|f| Some((f.clone(), sync.records.get(&f)?.clone())));
@@ -437,6 +450,8 @@ impl Vault {
             _ => None,
         };
         assert_eq!(given.look_named, named, "{}", table());
+        let no_id = matches!(sync.names.get(file), Some(Names::Page(None)));
+        assert_eq!(given.look_without_id, no_id, "{}", table());
         let waits = (given.record.as_ref()).is_some_and(|r| !lines_wait(r).is_empty());
         let waited = if waits {
             self.hand.clock - self.lines_since[file]
@@ -871,11 +886,12 @@ impl Vault {
                         expect,
                     },
                     lines: BTreeSet::new(),
-                    slot: SlotName("removed".into()),
+                    slot: SlotName(format!("removed-{n}")),
                 }),
                 ..self.saved[file].clone()
             })));
         } else if matches!(disk, DiskSeen::Gone(_)) && alone {
+            self.removed.insert(page.clone());
             changes.push(RecordChange::End {
                 file: file.clone(),
                 page: page.clone(),
@@ -914,6 +930,9 @@ impl Vault {
         }
         let before = given.record.as_deref();
         let old = before.filter(|r| r.base != Base::None);
+        if *names == Names::Page(None) && old.is_some() && !given.look_without_id {
+            return Vec::new();
+        }
         let (page, cause) = match names {
             Names::Page(Some(page)) => {
                 let home_record = given.home.as_ref().and_then(|home| home.record.as_ref());
@@ -1131,11 +1150,15 @@ impl Vault {
     }
 
     fn settle(&mut self) {
+        self.settle_but(None);
+    }
+
+    fn settle_but(&mut self, slow: Option<Work>) {
         for _ in 0..1_000 {
-            if self.hand.open.is_empty() {
+            let Some(i) = self.first(|w| Some(w) != slow.as_ref()) else {
                 return;
-            }
-            self.ends(0, false);
+            };
+            self.ends(i, false);
         }
         panic!("the net never waits\n{}", self.hand.table());
     }
@@ -1225,11 +1248,8 @@ impl Vault {
                 let i = self.first(|w| *w == take_in);
                 self.ends(i.unwrap_or_else(|| panic!("{}", self.hand.table())), false);
             }
-            ProofEnds => {
-                let i = self.first(|w| matches!(w, Work::Scan { proof: true, .. }));
-                self.ends(i.unwrap_or_else(|| panic!("{}", self.hand.table())), false);
-            }
             Settle => self.settle(),
+            SettleBut(file) => self.settle_but(Some(Work::Look(path_of(file)))),
             RecordEnds => {
                 while self.no_file.is_empty() && !self.hand.open.is_empty() {
                     self.ends(0, false);
@@ -1361,7 +1381,8 @@ impl Vault {
 impl Vault {
     /// A text that does not parse and names a deleted page can be its file, and
     /// the file of a deleted page can have a text that is not taken in. Each is
-    /// told, and the record of the page stays as long as the text.
+    /// told, and the record of the page stays as long as the text. Of two
+    /// copies of a deleted page none is taken in: the user leaves one.
     fn files_beside_a_deleted_page_go(&mut self) {
         let of_deleted = |r: &FileRecord| r.base != Base::None && !self.store.contains(&r.page);
         let holds = |(n, f): &(&u8, &OnDisk)| {
@@ -1369,7 +1390,14 @@ impl Vault {
             self.saved.get(&path_of(**n)).is_some_and(of_deleted)
                 || self.saved.values().any(|r| of_deleted(r) && names_it(r))
         };
-        let refused: Vec<u8> = self.disk.iter().filter(holds).map(|(n, _)| *n).collect();
+        let mut refused: BTreeSet<u8> = self.disk.iter().filter(holds).map(|(n, _)| *n).collect();
+        for record in self.saved.values().filter(|r| of_deleted(r)) {
+            let copies = self.disk.iter().filter(|(n, f)| {
+                f.names == Names::Page(Some(record.page.clone()))
+                    && (self.saved.get(&path_of(**n))).is_some_and(|r| second_home(r).is_some())
+            });
+            refused.extend(copies.skip(1).map(|(n, _)| *n));
+        }
         for n in &refused {
             let record = self.saved.get(&path_of(*n));
             assert!(
@@ -1387,6 +1415,12 @@ impl Vault {
                 self.wait(6);
                 self.settle();
             }
+            assert_eq!(
+                self.copies_left(),
+                Vec::<&FileKey>::new(),
+                "{}",
+                self.hand.table()
+            );
         }
     }
 }
@@ -1401,6 +1435,38 @@ fn a_page_goes_when_its_last_file_went(steps: &[Step]) -> usize {
 
 /// The orders in which a page can go too early or never.
 const ORDERS: &[(&str, &[Step])] = &[
+    (
+        "Holon deletes a page with two copies, and both are asked again",
+        &[
+            Settle,
+            Write(1, Holds::Page(1), true),
+            Write(3, Holds::Page(1), true),
+            Settle,
+            DeletePage(1),
+            Settle,
+        ],
+    ),
+    (
+        "Holon deletes a page whose file went, and later a listing finds a new file with it",
+        &[
+            Remove(2, false),
+            DeletePage(1),
+            Settle,
+            Wait(2),
+            Settle,
+            Write(1, Holds::Page(1), false),
+        ],
+    ),
+    (
+        "a start finds a removal open, and a copy of the page has its lines",
+        &[
+            Write(1, Holds::Page(0), false),
+            DeletePage(0),
+            Settle,
+            Restart,
+            Write(2, Holds::Page(1), false),
+        ],
+    ),
     ("the file goes", &[Settle, Remove(0, true), Settle]),
     (
         "a listing finds the new name, and the file is renamed again before its first look",
@@ -1568,17 +1634,18 @@ const ORDERS: &[(&str, &[Step])] = &[
         ],
     ),
     (
-        "a file takes the path of another page, and the look from before ends after the listing",
+        "a file takes the path of a page that nothing has to write, the look from before ends after the listing, and the next look is slow",
         &[
+            Settle,
+            Write(2, Holds::Page(1), true),
             Settle,
             Hide(2, Hidden::No, true),
             Rename(0, 2, true, false),
-            LookEnds(0, false),
-            TakeInEnds(0),
+            SettleBut(2),
             Wait(2),
-            ProofEnds,
-            LookEnds(0, false),
+            SettleBut(2),
             LookEnds(2, true),
+            SettleBut(2),
             Settle,
         ],
     ),
@@ -2240,6 +2307,10 @@ const ORDERS: &[(&str, &[Step])] = &[
             Wait(2),
             Settle,
         ],
+    ),
+    (
+        "Holon deletes two pages, and a start finds both removals open",
+        &[DeletePage(1), DeletePage(0), Settle, Restart, Settle],
     ),
     (
         "a file is replaced while the app is off",
@@ -2922,6 +2993,14 @@ fn each_wait_of_a_page_that_lost_its_file_is_told_with_its_cause() {
                 let damage = told(&About::Line(line.clone()), &What::CannotRead(no()));
                 assert_eq!(damage, matches!(why, DamagedPage | Slot), "{case}");
                 assert_eq!(hand.sync.not_at_rest(), None, "{case}\n{}", hand.table());
+                let goes = |n: &crate::notice::Notice| {
+                    n.what == What::NoFile(WhyNoFile::Going { at: file() })
+                };
+                assert_eq!(
+                    notices.iter().any(goes),
+                    record_ended,
+                    "{case}: {notices:?}"
+                );
             }
             if why != Slot {
                 continue;

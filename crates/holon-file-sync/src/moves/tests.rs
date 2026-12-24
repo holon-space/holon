@@ -1063,6 +1063,7 @@ fn told(note: &LineNote) -> String {
             },
             line,
         ),
+        LineNote::OldTitle { .. } => unreachable!("no file has a new name"),
         LineNote::Lacking { .. } => unreachable!("a move names one line"),
         LineNote::MovedTo { .. } => unreachable!("all pages are in one document"),
     };

@@ -3,6 +3,7 @@
 
 mod hidden;
 mod homes;
+mod name;
 mod second;
 mod take;
 mod write;
@@ -18,22 +19,26 @@ use std::time::Duration;
 use holon_api::BlockWriteField;
 use homes::conclude_home;
 use homes::home_plan;
+use name::NameCase;
+use name::name_case;
 use second::Place;
 use second::place;
 pub(crate) use second::record_now;
 use take::answer_case;
 use take::conclude_take;
-use take::known_text;
+pub(crate) use take::known_text;
 use take::last_text;
 use take::refused;
 pub(crate) use take::refused_slot;
 use take::shown_blocks;
+pub(crate) use take::slot_lost_id;
 use take::take_plan;
 use write::conclude_write;
 pub(crate) use write::not_opened;
 pub(crate) use write::opened;
 use write::owe_removal;
 use write::rewrite_case;
+pub(crate) use write::row_of_slot;
 pub(crate) use write::slot_row;
 use write::unless_renamed;
 use write::write_case;
@@ -51,6 +56,7 @@ use crate::lines;
 use crate::notice::Answer;
 use crate::notice::Choice;
 use crate::record::Base;
+use crate::record::Cause;
 use crate::record::FileRecord;
 use crate::record::Hidden;
 use crate::record::LineMark;
@@ -135,6 +141,8 @@ pub struct Facts<'a> {
     pub record: Option<&'a FileRecord>,
     /// See [`crate::job::Given`], as for the next two.
     pub no_file: Option<&'a NoFile>,
+    /// See [`crate::job::Given`].
+    pub unwanted: &'a BTreeMap<PageId, (Stamp, TextHash)>,
     pub home: Option<&'a Home>,
     pub alone: bool,
     /// See [`crate::job::Given::look_named`].
@@ -159,8 +167,12 @@ pub struct Facts<'a> {
     /// See [`crate::job::Given`].
     pub cut_before: Option<(Stamp, TextHash)>,
     pub took_off: TookOff,
+    /// See [`crate::job::Given`].
+    pub first_look: bool,
     pub format: &'a dyn Format,
     pub merge: &'a dyn Merge,
+    /// Why the file cannot get the name of its page in this job.
+    pub name_refused: Option<&'a Cause>,
 }
 
 /// What the take-ins of a file did whose end no record tells. Only the memory
@@ -173,6 +185,8 @@ pub struct Begun {
     pub brings_back: bool,
     /// The lines that the store changes made.
     pub made: BTreeSet<LineId>,
+    /// [`Marks::old_title`] of the last store change.
+    pub old_title: Option<String>,
     /// The store had this page while the file showed this text.
     pub beside: Option<(PageId, TextHash)>,
 }
@@ -245,6 +259,10 @@ pub struct Marks {
     /// The base of the new record (for [`Job::TakeSlot`] the new old text of
     /// the slot). `None`: the job keeps the base and the row of the slot.
     pub base: Option<Base>,
+    /// See [`FileRecord::base_file`].
+    pub base_file: Option<FileKey>,
+    /// See [`FileRecord::old_title`].
+    pub old_title: Option<String>,
     /// The record of this file ends with the job: the new record takes its
     /// place.
     pub takes_over: Option<FileKey>,
@@ -282,6 +300,8 @@ pub struct After {
     /// What the take-in of a slot adds to [`FileRecord::over`]. A stop before
     /// that save leaves the mark `being_taken_in`, which keeps the word too.
     pub over: BTreeMap<LineId, i128>,
+    /// The page of the record was deleted in Holon: the last sync of its file.
+    pub unwanted: Option<(PageId, (Stamp, TextHash))>,
 }
 
 /// What the job must see before the first [`decide`].
@@ -417,6 +437,12 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
         view: &view,
         ..*facts
     };
+    if let (Job::WriteOut(_), NameCase::Read(file)) = (job, name_case(facts)) {
+        return Decision::More(Needs {
+            files: BTreeSet::from([file]),
+            ..Needs::default()
+        });
+    }
     let second = place.as_ref().and_then(|p| p.refused.clone());
     let gets_page = second.is_none();
     let mut plan = if let Some((cause, waits)) = second {
@@ -488,6 +514,39 @@ fn take_plan_once(job: &Job, facts: &Facts<'_>) -> Plan {
         return nothing(facts);
     }
     take_plan(job, facts)
+}
+
+/// The copy without which a whole page or a whole file does not go: at the
+/// first look after a start no record proves that the user wants it away.
+fn at_first_look(facts: &Facts<'_>, copy: KeptCopy) -> Option<KeptCopy> {
+    planted_faults::fault!(
+        "holon-file-sync::a-page-or-a-file-goes-at-a-start-without-a-copy",
+        facts.first_look,
+        false
+    )
+    .then_some(copy)
+}
+
+/// The last sync has each value of a text that came off its file.
+pub(crate) fn base_has(record: &FileRecord, text: &str, format: &dyn Format) -> bool {
+    let (file, page) = (&record.file, &record.page);
+    let Some(base) = take::known_text(&record.base) else {
+        return false;
+    };
+    if *base == *text {
+        return true;
+    }
+    let (Ok(base), Ok(parsed)) = (
+        base_ids(file, page, Some(record), Vec::new, None, format),
+        format.parse(file, text),
+    ) else {
+        return false;
+    };
+    parsed.page.as_ref() == Some(page)
+        && !lines::has_other_value(
+            &old_blocks(file, page, &parsed, &base.blocks),
+            &[&base.blocks],
+        )
 }
 
 fn placed<'a>(facts: &Facts<'a>, place: Option<&'a Place>) -> Facts<'a> {
@@ -569,7 +628,59 @@ pub fn conclude(job: &Job, mut plan: Plan, end: ActEnd, facts: &Facts<'_>) -> Af
         store_of_version(&after, facts).or(after.store),
         after.store
     );
-    After { store, ..after }
+    After {
+        store,
+        unwanted: match job {
+            Job::WriteOut(_) => last_sync_of_deleted(facts),
+            // The file has another name, and the look at the old one comes
+            // first.
+            Job::TakeIn(_) if matches!(facts.disk, DiskSeen::Gone(_)) => {
+                planted_faults::fault!(
+                    "holon-file-sync::the-last-sync-of-a-deleted-page-is-forgotten-by-the-look-at-its-old-path",
+                    last_sync_of_deleted(facts),
+                    None
+                )
+            }
+            _ => None,
+        },
+        ..after
+    }
+}
+
+/// The record of a page ends before Holon deletes the page because its file
+/// went, so a page that is deleted beside its record was deleted by the user.
+/// A line with a mark can have words that only the file has.
+fn last_sync_of_deleted(facts: &Facts<'_>) -> Option<(PageId, (Stamp, TextHash))> {
+    let record = facts.record.filter(|r| {
+        r.being_taken_in.is_none()
+            && r.open_write.is_none()
+            && planted_faults::fault!(
+                "holon-file-sync::the-last-sync-of-a-deleted-page-counts-as-unwanted-with-its-marks",
+                r.lines.is_empty(),
+                true
+            )
+    })?;
+    let Base::Known {
+        text,
+        stamp: Some(stamp),
+    } = &record.base
+    else {
+        return None;
+    };
+    // As for the removal of its own file: a line that the store does not show
+    // can have its only text here.
+    let unknown = planted_faults::fault!(
+        "holon-file-sync::the-last-sync-of-a-deleted-page-counts-as-unwanted-with-a-line-that-the-store-lacks",
+        facts.view.lines.values().any(|line| {
+            matches!(
+                line,
+                LineNow::NotHeld | LineNow::NotLoaded | LineNow::NotReachable(_)
+            )
+        }),
+        false
+    );
+    (page_is_deleted(facts) && !unknown)
+        .then(|| (record.page.clone(), (*stamp, TextHash::of(text))))
 }
 
 /// The store change that must be on the disk before a record or a slot row of
@@ -649,7 +760,7 @@ fn base_ids(
     let Some((r, text)) = record.and_then(|r| Some((r, known_text(&r.base)?))) else {
         return Ok(lines::WithIds::default());
     };
-    let parsed = format.parse(file, &text)?;
+    let parsed = format.parse(r.base_file.as_ref().unwrap_or(&r.file), &text)?;
     let store = planted_faults::fault!(
         "holon-file-sync::a-last-sync-without-ids-has-the-ids-of-the-parser",
         if parsed.without_id.is_empty() {
@@ -825,6 +936,7 @@ fn nothing(facts: &Facts<'_>) -> Plan {
 
 fn marks_of(record: &FileRecord) -> Marks {
     Marks {
+        base_file: record.base_file.clone(),
         lines: record.lines.clone(),
         new_ids: record.new_ids.clone(),
         refusal: record.refusal.clone(),

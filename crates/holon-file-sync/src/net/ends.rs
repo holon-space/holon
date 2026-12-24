@@ -216,11 +216,31 @@ impl FileSync {
     }
 
     /// `Proof` says now if a file is unread.
-    fn proof_row(&self) -> Option<Row> {
-        let unread = flag(!self.unread.is_empty());
+    pub(super) fn proof_row(&self) -> Option<Row> {
+        let now = self.unread_now();
         let proof = self.token(PROOF, VAULT)?;
-        (field(&proof, "unread") != unread)
-            .then(|| (PROOF, VAULT.to_string(), with(proof, [("unread", unread)])))
+        (now.iter())
+            .any(|(name, now)| field(&proof, name) != *now)
+            .then(|| (PROOF, VAULT.to_string(), with(proof, now)))
+    }
+
+    fn unread_now(&self) -> [(&'static str, String); 2] {
+        let read_comes = |file: &FileKey| {
+            !self.placeholders.contains(file)
+                && !self.told.unreadable.contains_key(file)
+                && !self.look_hangs(file.as_str())
+        };
+        [
+            ("unread", flag(!self.unread.is_empty())),
+            (
+                "read_comes",
+                flag(planted_faults::fault!(
+                    "holon-file-sync::a-text-without-an-id-waits-for-ever-for-a-file-that-nobody-can-read",
+                    self.unread.iter().any(read_comes),
+                    !self.unread.is_empty()
+                )),
+            ),
+        ]
     }
 
     fn disk_row(&self, file: &str, disk: &DiskSeen) -> Row {
@@ -387,7 +407,6 @@ impl FileSync {
                 ) {
                     self.unread.remove(&key);
                 }
-                rows.extend(self.proof_row());
                 rows
             }
             DiskSeen::Unreadable(_) | DiskSeen::FolderNotPresent => planted_faults::fault!(
@@ -434,6 +453,7 @@ impl FileSync {
                 }
             }
         }
+        rows.extend(self.proof_row());
         let key = file_key(file);
         rows.extend(self.count_home(&key, self.token(LISTED, file).is_some(), Some(&seen(disk))));
         rows.push(self.disk_row(file, disk));
@@ -463,6 +483,7 @@ impl FileSync {
             if field(&wait, "file").is_empty()
                 && field(&wait, "until").is_empty()
                 && field(&wait, "absent") == flag(false)
+                && field(&wait, "path").is_empty()
             {
                 waiting.push((page, wait));
             }
@@ -605,10 +626,8 @@ impl FileSync {
             );
             rows.push(owed(at));
         } else if proves && still && !run.overtaken {
-            let proof = content([
-                ("at", run.started.to_string()),
-                ("unread", flag(!self.unread.is_empty())),
-            ]);
+            let at = content([("at", run.started.to_string())]);
+            let proof = with(at, self.unread_now());
             rows.push((PROOF, VAULT.to_string(), proof));
         } else if proves {
             rows.extend(self.owe_proof(RETRY_MS));
@@ -719,6 +738,7 @@ impl FileSync {
                         .is_some_and(|below| below.is_empty() || below.starts_with('/'))
             })
         };
+        let known: BTreeSet<FileKey> = self.told.kept.keys().cloned().collect();
         self.told.kept.retain(|copy, told| {
             planted_faults::fault!(
                 "holon-file-sync::a-listing-ends-the-notice-of-a-newer-kept-copy",
@@ -735,11 +755,31 @@ impl FileSync {
             .iter()
             .filter(|l| l.kind == ListedKind::KeptCopy)
         {
+            let new = planted_faults::fault!(
+                "holon-file-sync::the-notice-of-an-old-copy-goes-while-a-page-goes-at-a-start",
+                !known.contains(&copy.file),
+                true
+            );
+            if new && self.first_look_runs() {
+                self.told.kept_without_reason.insert(copy.file.clone());
+            }
             self.told
                 .kept
                 .entry(copy.file.clone())
                 .or_insert(EffectId(0));
         }
+        let ends: Vec<RecordChange> = (self.lost_in_copies.values())
+            .filter(|row| {
+                let there = self.told.kept.contains_key(&row.at)
+                    || in_unreadable(&row.at)
+                    || listing.files.iter().any(|l| l.file == row.at);
+                listing.still && !there
+            })
+            .map(|row| RecordChange::EndKept {
+                copy: row.at.clone(),
+                saved: row.saved,
+            })
+            .collect();
         let conflicts = (listing.files.iter())
             .filter(|l| l.kind == ListedKind::SyncConflict)
             .map(|l| l.file.clone());
@@ -748,6 +788,17 @@ impl FileSync {
             .cloned();
         self.sync_conflicts = conflicts.chain(hidden).collect();
         let mut rows = Vec::new();
+        // A save that fails is tried again with its own rows.
+        if !ends.is_empty()
+            && !self.pending.contains_key(NOTES)
+            && planted_faults::fault!(
+                "holon-file-sync::the-values-of-a-copy-that-is-gone-stay-for-ever",
+                true,
+                false
+            )
+        {
+            rows.extend(self.pending_rows(NOTES, ends.into(), None));
+        }
         // The text of such a file names a page, but it is never its file.
         for l in &listing.files {
             if planted_faults::fault!(
@@ -1355,7 +1406,7 @@ impl FileSync {
     }
 
     /// The memory takes what is on the disk now.
-    fn apply(
+    pub(super) fn apply(
         &mut self,
         changes: Vec<RecordChange>,
         reached: &BTreeMap<String, Reached>,
@@ -1475,8 +1526,15 @@ impl FileSync {
                 RecordChange::Kept(row) => {
                     unreachable!("the job saves {row:?} itself")
                 }
-                RecordChange::EndKept(copy) => {
-                    self.lost_in_copies.remove(&copy);
+                RecordChange::EndKept { copy, saved } => {
+                    let named = (self.lost_in_copies.get(&copy)).is_some_and(|r| r.saved == saved);
+                    if planted_faults::fault!(
+                        "holon-file-sync::the-end-of-an-older-copy-ends-the-values-of-a-newer-one",
+                        named,
+                        true
+                    ) {
+                        self.lost_in_copies.remove(&copy);
+                    }
                 }
                 // See `notes_landed`.
                 RecordChange::Notes(_) | RecordChange::History { .. } => {}
@@ -1724,6 +1782,21 @@ impl FileSync {
             self.marked.insert(file_key(key), mark);
         }
         self.keep_begun(run);
+        // The record of a deleted page stands until a listing proves that its
+        // file is gone, so only the open write tells that the file goes.
+        let gone_page = (end.opened.as_ref())
+            .or(self.records.get(&file_key(key)).map(|r| &**r))
+            .filter(|record| {
+                let change = record.open_write.as_ref().map(|open| &open.change);
+                *run.transition == *WRITE_OUT
+                    && matches!(change, Some(FileChange::Remove { .. }))
+                    && planted_faults::fault!(
+                        "holon-file-sync::a-page-that-goes-later-is-told-as-gone-at-a-start",
+                        self.not_compared.contains(&record.page),
+                        true
+                    )
+            })
+            .map(|record| record.page.clone());
         let homeless = run.first_write();
         // The job ended the row on the disk in the save of its open write.
         if planted_faults::fault!(
@@ -1856,9 +1929,28 @@ impl FileSync {
         for hidden in end.hidden.drain(..) {
             Arc::make_mut(&mut self.hidden).insert(hidden.line.clone(), hidden);
         }
-        for (copy, lost) in end.kept.drain(..) {
+        let lost_page = || {
+            let changes = end.after.iter().flat_map(|a| &a.changes);
+            changes.into_iter().find_map(|c| match c {
+                RecordChange::EndNoFile(page) | RecordChange::End { page, .. }
+                    if *run.transition == *PAGE_LOST && self.not_compared.contains(page) =>
+                {
+                    Some(page.clone())
+                }
+                _ => None,
+            })
+        };
+        let went = gone_page.or_else(lost_page);
+        for row in end.kept.drain(..) {
+            let copy = row.at.clone();
+            if let Some(page) = &went {
+                self.told.gone_at_start.insert(copy.clone(), page.clone());
+            }
             self.told.kept.insert(copy.clone(), EffectId(self.next_id));
-            self.lost_in_copies.insert(copy, lost);
+            if !row.lost.is_empty() {
+                let row = row.over(self.lost_in_copies.get(&copy));
+                self.lost_in_copies.insert(copy, row);
+            }
         }
         rows
     }
@@ -1970,6 +2062,23 @@ impl FileSync {
         let answers_about_a_page = run.answers_about_a_page();
         let homeless = (matches!(&*run.transition, WRITE_OUT | PAGE_LOST) || answers_about_a_page)
             && key == run.subject;
+        let unread = self
+            .unreadable_file_at_path(run, &end)
+            .map(|(path, cause)| {
+                end.refused = Some(cause);
+                end.after = Some(After::default());
+                path
+            });
+        let concluded = end.after.is_some();
+        let leaves = end.asks_path.take_if(|_| concluded);
+        let left = leaves.as_ref().is_some_and(|path| {
+            self.path_owner(path)
+                .is_none_or(|by| by.as_str() == run.subject)
+        });
+        let wait_path = unread.or(leaves).map(|path| {
+            let shows = path_shows(|place, s, name| self.text_of(place, s, name), path.as_str());
+            (path, shows)
+        });
         if homeless && end.failed.is_none() && end.refused.is_none() {
             end.failed = match &end.seen {
                 Some(DiskSeen::Unreadable(reason)) => Some(reason.clone()),
@@ -1981,6 +2090,13 @@ impl FileSync {
             }
         }
         if homeless {
+            if let Some(by) = planted_faults::fault!(
+                "holon-file-sync::a-page-whose-path-is-the-file-of-another-page-is-told-nothing",
+                self.page_at_path(run, &end),
+                None
+            ) {
+                end.refused = Some(Cause::PathTaken { by });
+            }
             let waited = self.homeless.remove(&run.subject);
             let listed_since = waited.is_some_and(|tried| tried != self.homeless_tried);
             if end.failed.is_none()
@@ -2010,6 +2126,7 @@ impl FileSync {
         let next_listing_helps = homeless
             && !answers_about_a_page
             && end.failed.is_none()
+            && wait_path.is_none()
             && (path_went
                 || end.refused.is_none() && end.seen.is_some() && !self.path_is_taken(&end));
         if planted_faults::fault!(
@@ -2043,7 +2160,15 @@ impl FileSync {
             end.failed = None;
             end.after.get_or_insert_default();
         }
-        if let Some(PageSeen { page, damaged, .. }) = end.page_seen.take() {
+        if let Some(PageSeen {
+            page,
+            absent,
+            damaged,
+        }) = end.page_seen.take()
+        {
+            if !absent && self.unwanted.contains_key(&page) {
+                Arc::make_mut(&mut self.unwanted).remove(&page);
+            }
             if planted_faults::fault!(
                 "holon-file-sync::the-notice-of-a-damaged-page-stays-after-its-repair",
                 true,
@@ -2097,7 +2222,8 @@ impl FileSync {
                     RecordChange::Slot(row) if row.name.0 == run.subject => Some(row.decided),
                     _ => None,
                 })
-                .or(end.slot_moved);
+                .or(end.slot_moved)
+                .or(end.slot_lost_id);
             if let Some((stamp, hash)) = read
                 && stamp_only(&stamp) != field(&run.input, "seen")
             {
@@ -2106,6 +2232,16 @@ impl FileSync {
                     format!("{}|{}", slot_stamp(&stamp), hex(&hash)),
                 ));
             }
+        }
+        if end.slot_lost_id.is_some() {
+            let slot = &run.subject;
+            let last = (rows.iter().rev())
+                .find(|(place, subject, _)| *place == SLOT && subject == slot)
+                .map(|(_, _, c)| c.clone())
+                .or_else(|| self.token(SLOT, slot))
+                .expect("a slot of a job has its row");
+            rows.push((SLOT, slot.clone(), with(last, [("lost_id", flag(true))])));
+            rows.extend(self.left_rows());
         }
         let input = &run.input;
         let (waited, look, page_no) = match &*run.transition {
@@ -2150,7 +2286,14 @@ impl FileSync {
             if !owed {
                 self.answers.remove(asked);
             }
-            let at = if done { "0".into() } else { self.at(RETRY_MS) };
+            let asks_first = (end.asks_path.as_ref()).is_some_and(|path| {
+                self.asked_paths.get(&super::page_id(&run.subject)) != Some(path)
+            });
+            let at = if done || asks_first {
+                "0".into()
+            } else {
+                self.at(RETRY_MS)
+            };
             let seen = last_look(&rows, "seen").unwrap_or_else(|| field(input, "seen"));
             rows.push((
                 ANSWER,
@@ -2209,7 +2352,10 @@ impl FileSync {
                         ),
                         (
                             "synced",
-                            planted_faults::fault!(
+                            match &wait_path {
+                                Some((_, shows)) => shows.clone(),
+                                None if run.first_write() => String::new(),
+                                None => planted_faults::fault!(
                                 "holon-file-sync::the-wait-of-a-write-does-not-hold-the-file-of-the-other-page",
                                 if *run.transition == *WRITE_OUT {
                                     field(input, "synced")
@@ -2218,6 +2364,13 @@ impl FileSync {
                                 },
                                 String::new()
                             ),
+                            },
+                        ),
+                        (
+                            "path",
+                            wait_path
+                                .as_ref()
+                                .map_or_else(String::new, |(path, _)| path.as_str().to_string()),
                         ),
                         (
                             "damaged",
@@ -2236,6 +2389,12 @@ impl FileSync {
         }
         match end.after {
             Some(mut after) => {
+                if (*run.transition == *WRITE_OUT || answers_about_a_page) && wait_path.is_none() {
+                    self.asked_paths.remove(&super::page_id(&run.subject));
+                }
+                if let Some((page, last_sync)) = after.unwanted.take() {
+                    Arc::make_mut(&mut self.unwanted).insert(page, last_sync);
+                }
                 let back = self.pages_with_a_file_again(&after);
                 after.changes.extend(back);
                 // This job runs only when the page changed since the answer.
@@ -2304,6 +2463,8 @@ impl FileSync {
                     let until = match &damaged {
                         Some((page, _, read)) if page == read => String::new(),
                         Some(_) => "0".into(),
+                        // The path got free while this job ran.
+                        None if left => "0".into(),
                         None if *run.transition == *WRITE_OUT => String::new(),
                         // The page stays, and the store still has it.
                         None if planted_faults::fault!(
@@ -2367,7 +2528,8 @@ impl FileSync {
                         run.first_write(),
                         false
                     );
-                    let home = (*run.transition == *TAKE_IN || first_write).then(|| {
+                    let moved = moved(run, &changes);
+                    let home = (*run.transition == *TAKE_IN || first_write || moved).then(|| {
                         changes.iter().find_map(|c| match c {
                             RecordChange::Record(r)
                                 if (first_write && r.refusal.is_some())
@@ -2405,7 +2567,18 @@ impl FileSync {
                         })
                         .map_or(0, |no| num(&no));
                     let failed = end.failed.is_some();
+                    let waits_for_path = (changes.iter()).any(|c| matches!(c, RecordChange::Record(r) if r.waits.iter().any(|wait| matches!(wait.row, Holder::FreePath(_)))));
                     let reached = Reached::of(run, &changes, &page_no, written, failed);
+                    let reached = planted_faults::fault!(
+                        "holon-file-sync::a-page-is-written-again-many-times-after-its-write",
+                        reached,
+                        Reached {
+                            taken: (*run.transition == *WRITE_OUT && self.next_id % 64 < 60)
+                                .then(|| "0".to_string())
+                                .or(reached.taken),
+                            refused: reached.refused,
+                        }
+                    );
                     let (changes, store) = planted_faults::fault!(
                         "holon-file-sync::f7-the-record-of-a-take-in-is-saved-before-its-store-change",
                         (changes, after.store),
@@ -2431,6 +2604,8 @@ impl FileSync {
                     if end.failed.is_some() {
                         let wait = wait_row(&rows, self.at(RETRY_MS));
                         rows.extend(wait);
+                    } else if waits_for_path {
+                        rows.extend(wait_row(&rows, String::new()));
                     }
                 }
             }
@@ -2438,7 +2613,14 @@ impl FileSync {
                 if let Some(reason) = end.failed {
                     self.told.failed.insert(key.clone(), (about, reason));
                 }
-                let until = self.at(RETRY_MS);
+                let until = match end.asks_path {
+                    Some(path) => {
+                        let page = super::page_id(&run.subject);
+                        self.asked_paths.insert(page, path);
+                        "0".into()
+                    }
+                    None => self.at(RETRY_MS),
+                };
                 let wait = wait_row(&rows, until);
                 rows.extend(wait);
             }
@@ -2464,6 +2646,31 @@ impl FileSync {
         )
     }
 
+    /// The other page whose file stands at the path of a page without a file.
+    fn page_at_path(&self, run: &Running, end: &JobEnd) -> Option<PageId> {
+        let nothing_changes = end.after.as_ref().is_some_and(|a| a.changes.is_empty());
+        if end.failed.is_some() || end.refused.is_some() || !nothing_changes {
+            return None;
+        }
+        let path = end.path.as_ref()?;
+        // The refusal of such a file has its own notice, and no page is known.
+        let made_from_path = |by: &PageId| {
+            *by == crate::lines::page_of_file(path)
+                && (self.unsaved_record(path).or_else(|| self.records.get(path)))
+                    .is_some_and(|r| r.only_refused())
+        };
+        self.path_owner(path).filter(|by| {
+            // An unread file can be the one of the other page: only then the
+            // record at this path stays.
+            let went = planted_faults::fault!(
+                "holon-file-sync::a-page-behind-a-file-that-went-unread-is-told-nothing",
+                matches!(end.seen, Some(DiskSeen::Gone(_))) && !self.unread.is_empty(),
+                false
+            );
+            by.as_str() != run.subject && !made_from_path(by) && (went || self.path_is_taken(end))
+        })
+    }
+
     fn is_known_file(&self, path: &FileKey) -> bool {
         self.token(LISTED, path.as_str()).is_some() || self.records.contains_key(path)
     }
@@ -2481,12 +2688,34 @@ impl FileSync {
                 && !self.is_known_file(path),
             false
         )
-        .then(|| {
-            Cause::NoPath(Reason(format!(
-                "the page belongs in {}, but another file is there",
-                path.as_str()
-            )))
-        })
+        .then(|| another_file_at(path))
+    }
+
+    /// The path of a page without a file holds a file that the looks watch and
+    /// cannot read.
+    fn unreadable_file_at_path(&self, run: &Running, end: &JobEnd) -> Option<(FileKey, Cause)> {
+        let path = end.path.as_ref()?;
+        let watched = *run.transition == *WRITE_OUT
+            && run.first_write()
+            && end.opened.is_none()
+            && end.failed.is_none()
+            && end.refused.is_none()
+            && matches!(end.seen, Some(DiskSeen::Unreadable(_)))
+            && self.text_of(ON_DISK, path.as_str(), "seen").as_deref() == Some("unreadable");
+        if planted_faults::fault!(
+            "holon-file-sync::a-page-whose-path-holds-an-unreadable-file-is-tried-each-5-seconds",
+            !watched,
+            true
+        ) {
+            return None;
+        }
+        let owner = self
+            .unsaved_record(path)
+            .or_else(|| self.records.get(path))
+            .map(|record| record.page.clone())
+            .filter(|by| by.as_str() != run.subject);
+        let cause = owner.map_or_else(|| another_file_at(path), |by| Cause::PathTaken { by });
+        Some((path.clone(), cause))
     }
 
     /// The end of a write of a page without a file. When the file at its path
@@ -2577,6 +2806,13 @@ fn saved_too_early(
     (changes, store.map(|(doc, _)| (doc, ChangeNo(0))))
 }
 
+/// The write gave the file of the page a new name.
+fn moved(run: &Running, changes: &[RecordChange]) -> bool {
+    *run.transition == *WRITE_OUT
+        && (changes.iter()).any(|c| matches!(c, RecordChange::Record(_)))
+        && (changes.iter()).any(|c| matches!(c, RecordChange::End { .. }))
+}
+
 fn stamp_text(stamp: &Stamp) -> String {
     format!("{}/{}/{}", stamp.modified_ns, stamp.size, stamp.inode)
 }
@@ -2591,7 +2827,8 @@ impl Reached {
         written: i64,
         failed: bool,
     ) -> Self {
-        if failed {
+        // The text of the page is still owed to the file with the new name.
+        if failed || moved(run, changes) {
             return Self {
                 taken: None,
                 refused: Some("-1".into()),
@@ -2621,4 +2858,11 @@ impl Reached {
             refused: Some(page_no.to_string()),
         }
     }
+}
+
+fn another_file_at(path: &FileKey) -> Cause {
+    Cause::NoPath(Reason(format!(
+        "the page belongs in {}, but another file is there",
+        path.as_str()
+    )))
 }

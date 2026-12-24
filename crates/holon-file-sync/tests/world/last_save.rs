@@ -250,6 +250,7 @@ pub struct LastSaves(
     u64,
     Vec<Written>,
     Rewritten,
+    BTreeMap<u64, BTreeSet<String>>,
 );
 
 /// For each line the words that the last sync and the store both have in it.
@@ -455,6 +456,16 @@ impl LastSaves {
                 at,
             });
         }
+    }
+
+    /// The words that Holon typed over before the last save. Typed in that
+    /// save, such a word is the later choice.
+    pub fn typed_over_before(&mut self, words: BTreeSet<String>) {
+        self.5.insert(self.2, words);
+    }
+
+    fn chosen_after_holon(&self, at: u64, word: &String) -> bool {
+        self.5.get(&at).is_some_and(|words| words.contains(word))
     }
 
     /// The number of the last save.
@@ -714,7 +725,14 @@ impl LastSaves {
                 let under_window =
                     |w: &&String| !over(w) && self.went_under_old_window(bare, &id, w);
                 old_window += typed.iter().filter(missing).filter(under_window).count() as u64;
-                let by_holon = |w: &&String| typed_over.contains(*w);
+                let chosen = |w: &&String| {
+                    let typed_in = |s: &&Save| s.typed.iter().flatten().any(|t| t == *w);
+                    bare.typed.contains(*w) && self.chosen_after_holon(bare.at, w)
+                        || with_id
+                            .filter(typed_in)
+                            .is_some_and(|s| self.chosen_after_holon(s.at, w))
+                };
+                let by_holon = |w: &&String| typed_over.contains(*w) && !chosen(w);
                 let alone = |w: &&String| by_holon(w) && !over(w) && !under_window(w);
                 in_holon += typed.iter().filter(missing).filter(alone).count() as u64;
                 let mut lost = typed.iter().filter(missing);
@@ -881,7 +899,10 @@ impl LastSaves {
             }
             let stands = words_in(&block.content);
             let new_line = !typed.is_subset(&stands) && typed.is_subset(&on_page);
-            let by_holon = |w: &String| on_page.contains(w) || typed_over.contains(w);
+            let by_holon = |w: &String| {
+                on_page.contains(w)
+                    || typed_over.contains(w) && !self.chosen_after_holon(last.at, w)
+            };
             let in_holon = !typed.is_subset(&stands) && !new_line && typed.iter().all(by_holon);
             let again = self.saved_again(&id, &last);
             used.new_line += u64::from(new_line);
@@ -2399,6 +2420,13 @@ fn a_word_of_a_new_line_goes_only_when_a_person_types_over_it_in_holon() {
             let words = BTreeSet::from(["w2".to_string(), "w3".to_string()]);
             assert_eq!(found, Ok((words, [0, 0, 1])), "{by:?}");
             assert_eq!(last.unwrap().3.typed_over, 1, "{by:?}");
+            // The save came after the typing in Holon: it needs a copy.
+            saves.typed_over_before(typed_over.clone());
+            let (disk, nobody) = (SimDisk::default(), BTreeSet::new());
+            let red = saves.check_bare(&nobody, &typed_over, &store, &disk, &[]);
+            assert!(red.is_err_and(|e| e.starts_with("O9: w2, typed in block:l3")));
+            let red = saves.check(&nobody, &typed_over, &store, &disk, &[], &none);
+            assert!(red.is_err_and(|e| e.starts_with("O9: the last save of block:l3")));
         } else {
             let red = last.unwrap_err();
             let want = "O9: the last save of block:l3 typed {\"w2\"}";

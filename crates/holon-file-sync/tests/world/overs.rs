@@ -27,12 +27,7 @@ pub enum Step {
         new: Rows,
         store: Rows,
     },
-    /// `half`: the second half of a save, whose first half is a step too.
-    Page {
-        old: Rows,
-        new: Rows,
-        half: bool,
-    },
+    Page(Rows),
     /// Holon brought this line back beside another text of it in the page.
     Beside(EntityUri, OverSlot),
     Holon {
@@ -50,9 +45,6 @@ pub struct Overs {
     /// Lines that Holon brought back with the text of the last sync, while the
     /// page has another text of them that nobody took in yet.
     pub page: BTreeMap<EntityUri, OverSlot>,
-    /// Lines that a program changed in a slot. `back`: a later save of the page
-    /// brought the old text of the slot back.
-    pub old_back: BTreeMap<EntityUri, OverSlot>,
     steps: Vec<(u64, Step)>,
 }
 
@@ -81,11 +73,6 @@ impl Overs {
                         back: false,
                         arrived: false,
                     };
-                    let saved = self
-                        .old_back
-                        .entry(id.clone())
-                        .or_insert_with(|| first.clone());
-                    (saved.typed, saved.back) = (typed.clone(), false);
                     if let Some(over) = self.slot.get_mut(id) {
                         over.typed = typed;
                     } else if first.old != typed && store.has(id) && store.text_of(id) == first.old
@@ -94,15 +81,7 @@ impl Overs {
                     }
                 }
             }
-            Step::Page { old, new, half } => {
-                for (id, saved) in &mut self.old_back {
-                    let both = old.has(id) && new.has(id);
-                    saved.back =
-                        both && old.text_of(id) != saved.old && new.text_of(id) == saved.old;
-                }
-                if *half {
-                    return;
-                }
+            Step::Page(new) => {
                 // The page has another text of the line too.
                 self.slot
                     .retain(|id, over| over.arrived || new.has(id) && new.text_of(id) == over.old);

@@ -53,7 +53,8 @@ pub const LAST_LEFT: &str = "LastLeft";
 pub const PROOF_OWED: &str = "ProofOwed";
 /// Of the vault. `at` (ms awake): the start of the last listing that proves a
 /// file gone when it does not name it. `unread` 1|0: a listing found a file
-/// whose text no look gave since.
+/// whose text no look gave since. `read_comes` 1|0: a look can still give the
+/// text of one of them.
 pub const PROOF: &str = "Proof";
 /// `pending` 1|0, per page: it stays without a file. `at`: the file that took
 /// the page with it, while the page still has to leave the store; "": the page
@@ -73,7 +74,9 @@ pub const NO_PAGE: &str = "-";
 /// subject ended without a change and is not started again before one of them
 /// moved. `damaged`, `damaged_no`: the damaged page that it read ("" = none),
 /// and the change of this page before the read. `alone`, `synced` (see
-/// [`pages_synced`]): as in the input of the job.
+/// [`pages_synced`]): as in the input of the job. `path` ("" = none): the page
+/// waits until this path, which another page has or which nobody can read,
+/// shows something else (`synced`: see [`path_shows`]).
 pub const WAITED_FILE: &str = "WaitedFile";
 pub const WAITED_PAGE: &str = "WaitedPage";
 /// Per page, of the job that decides about a page that lost its file.
@@ -97,7 +100,8 @@ pub const STORE_SAVED: &str = "StoreSaved";
 /// `removed` 1|0, `compare` 1|0 (its text was taken in before the start, and
 /// no job compared it with the store since), `old` 1|0 (came off more than a
 /// day before the row was made), `news_before` 1|0 (an unreadable slot held
-/// news at its last readable look).
+/// news at its last readable look), `lost_id` 1|0 (a job read a text without
+/// the page id that the text before it had).
 pub const SLOT: &str = "Slot";
 /// Present: no look, take-in or removal of this slot runs, also none that
 /// hangs. A look in the middle of a removal would see an empty slot.
@@ -252,6 +256,7 @@ pub fn wait_lines(waits: &[Wait]) -> String {
             Row::Record(file) => (RECORD, file.as_str()),
             Row::Slot(slot) => (SLOT, slot.0.as_str()),
             Row::Page(page) => (HOME, page.as_str()),
+            Row::FreePath(file) => (FREE_PATH, file.as_str()),
         };
         let held = wait.held.as_ref().map(hex).unwrap_or_default();
         format!("{place} {held} {subject}")
@@ -259,12 +264,17 @@ pub fn wait_lines(waits: &[Wait]) -> String {
     waits.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
+/// A wait for a path that no other file has now, with the number of the last
+/// look at it. It is no hash.
+const FREE: &str = "free";
+const FREE_PATH: &str = "FreePath";
+
 type RowOf<'a> = dyn FnMut(&str, &str, &str) -> Option<String> + 'a;
 
 /// What each row that a wait of `file` names held, and what it holds now: the
 /// text of a file, of its last sync with the marks, or decided in a slot.
-/// `pages`: the waits for the file of another page, which a write ends; else
-/// those of a take-in.
+/// `pages`: the waits for the file or the path of another page, which a write
+/// ends; else those of a take-in.
 /// Reads only these rows.
 fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, String)> {
     let waits = row(RECORD, file, "waits").unwrap_or_default();
@@ -273,11 +283,34 @@ fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, Str
         let mut part = || parts.next().expect("a wait has three parts").to_string();
         (part(), part(), part())
     });
-    let lines = lines.filter(|(place, ..)| (place == HOME) == pages);
+    let lines = lines.filter(|(place, ..)| [HOME, FREE_PATH].contains(&place.as_str()) == pages);
+    let is_free = |row: &mut RowOf<'_>, path: &str| {
+        row(ON_DISK, path, "seen").is_none_or(|seen| seen == "gone")
+            && row(RECORD, path, "open").is_none()
+            && row(UNSAVED, path, "pending").as_deref() != Some("1")
+    };
     let synced = |row: &mut RowOf<'_>, file: &str| {
         row(RECORD, file, "synced").map(|hash| format!("t:{hash}"))
     };
     let now = |(place, held, subject): (String, String, String)| {
+        if place == FREE_PATH {
+            let free = planted_faults::fault!(
+                "holon-file-sync::a-page-waits-for-ever-for-the-name-of-another-one",
+                is_free(row, &subject),
+                false
+            );
+            return (
+                held,
+                if free {
+                    format!(
+                        "{FREE}{}",
+                        row(ON_DISK, &subject, "look").unwrap_or_default()
+                    )
+                } else {
+                    String::new()
+                },
+            );
+        }
         let now = match place.as_str() {
             ON_DISK => row(ON_DISK, &subject, "seen"),
             RECORD => synced(row, &subject),
@@ -339,6 +372,19 @@ pub fn pages_synced(mut row: impl FnMut(&str, &str, &str) -> Option<String>, fil
     }
     let now: Vec<String> = rows.into_iter().map(|(_, now)| format!("{now};")).collect();
     now.concat()
+}
+
+/// See [`pages_synced`]: the path that the file waits for is free.
+pub fn path_is_free(synced: &str) -> bool {
+    synced.split(';').any(|now| now.starts_with(FREE))
+}
+
+/// What a page without a file waits for at its path: the text there, the page
+/// of the record, and if a save of it is still owed.
+pub fn path_shows(mut row: impl FnMut(&str, &str, &str) -> Option<String>, path: &str) -> String {
+    [(ON_DISK, "seen"), (RECORD, "page"), (UNSAVED, "pending")]
+        .map(|(place, name)| row(place, path, name).unwrap_or_default())
+        .join(";")
 }
 
 pub fn flag(b: bool) -> String {

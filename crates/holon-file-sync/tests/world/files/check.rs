@@ -57,10 +57,8 @@ const UNREADABLE_PATH_TOLD: &str = r#"WriteWaits(Reason("no permission"))"#;
 /// The card of the core that a red waits for. Such reds are counted, and the
 /// case goes on.
 pub fn waits_for((rule, why): &(u8, String)) -> Option<&'static str> {
-    if *rule == judge::NAME {
-        Some("PAGERENAME1987")
-    } else if why.starts_with(judge::PATH_TAKEN) {
-        Some("PATHTAKEN1987")
+    if *rule == judge::CAME && why.contains("NoFile(Replaced") {
+        Some("REPLACEDNOTICE1987")
     } else if [judge::CAME, 7].contains(rule) && why.contains(UNREADABLE_PATH_TOLD) {
         Some(UNREADABLE_PATH)
     } else {
@@ -84,6 +82,12 @@ pub struct Compared {
     not: u64,
     /// The differences that ORDERFREE1987 permits.
     but: BTreeMap<String, u64>,
+}
+
+impl Compared {
+    pub fn times(&self, what: &str) -> u64 {
+        self.but.get(what).copied().unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -156,7 +160,7 @@ fn ends(seen: &Seen) -> impl Iterator<Item = String> {
 }
 
 impl Stats {
-    fn run(&mut self, case: &Case, order: &[usize]) -> Result<Seen, Red> {
+    pub fn run(&mut self, case: &Case, order: &[usize]) -> Result<Seen, Red> {
         quiet_panics();
         let mut files = Files::new(case.org, order);
         IN_A_CASE.set(true);
@@ -215,7 +219,12 @@ impl Stats {
 
     /// The case in each of its orders; the first red ends it.
     pub fn try_case(&mut self, case: &Case) -> Result<(), Red> {
-        let no_two_alike = |step: &Step| matches!(step, Step::Lose | Step::Hang | Step::Crash(_));
+        let no_two_alike = |step: &Step| {
+            matches!(
+                step,
+                Step::Lose | Step::Hang | Step::Crash(_) | Step::CrashOldRecords(_)
+            )
+        };
         let full = self.compared.full;
         let at_once = !(case.steps.iter()).any(|s| matches!(s, Step::Go(_) | Step::Wait(_)));
         self.at_once.0 += u64::from(at_once);
@@ -295,6 +304,10 @@ impl Stats {
         for (_, (count, case, red)) in other.reds {
             self.red(count, case, red);
         }
+    }
+
+    pub fn times_excused(&self, what: &str) -> u64 {
+        self.excused.get(what).copied().unwrap_or(0)
     }
 
     /// Prints the counts. Red when a case is.

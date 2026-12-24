@@ -309,11 +309,18 @@ fn check(
             (&before, &[][..], &[][..]),
             "{case}"
         );
-        let next = World {
+        let next = || World {
             format: &MarkedLines,
             ..World::new(text(text_now), &[(p1(), page)])
         };
-        next.run(Job::WriteOut(p1()), Some(new));
+        // The new name of the file is taken in before the write.
+        assert_eq!(new.base_file, Some(home()), "{case}");
+        let named = next().run(Job::TakeIn(file()), Some(new));
+        let [named] = records(changes(&named))[..] else {
+            panic!("{case}: the new name is not taken in: {named:?}")
+        };
+        let next = next();
+        next.run(Job::WriteOut(p1()), Some(named));
         let file_now = shown_text(&next.disk.lock().expect("no panic"));
         let file_now = file_now.map(|shown| lines_of(&shown.text));
         assert_eq!(file_now, Some(before), "{case}");
@@ -342,7 +349,7 @@ fn check(
         }
     }
     // An old value goes only with a common text that has it.
-    let common = has_base || row.is_some() && !was_second;
+    let common = has_base || row.is_some() && (!was_second || text_now == BASE);
     let is_old = |id: &str, value: &str| {
         common && lines_of(BASE).get(id).is_some_and(|v| v == value)
             || old == Old::GoneWithOpenWrite
@@ -364,7 +371,7 @@ fn check(
             "{case}: the deletion of Holon is undone"
         );
     }
-    if was_second && !renamed {
+    if was_second && !common {
         taken[2] += 1;
         assert!(
             shown.iter().all(|(id, v)| after.get(id) == Some(v)),
@@ -746,6 +753,7 @@ fn a_rename_marks_the_record_whose_base_it_uses() {
     let mark = |file| RecordChange::Mark {
         file,
         text: TakenText::Known(TextHash::of(EDITED)),
+        old_title: None,
     };
     let saved = world.saved.lock().expect("no panic");
     assert_eq!(saved[..], [mark(file()), mark(home())]);
@@ -811,7 +819,7 @@ fn an_edit_that_is_undone_after_a_stop_in_a_rename_is_kept() {
         assert!(end.after.is_none(), "{end:?}");
         let (mut own, mut old) = (own, old);
         for change in &stopped.saved.lock().expect("no panic")[..] {
-            let RecordChange::Mark { file, text } = change else {
+            let RecordChange::Mark { file, text, .. } = change else {
                 panic!("{change:?}")
             };
             for record in own.iter_mut().chain([&mut old]) {
@@ -972,6 +980,55 @@ fn a_text_that_names_another_page_than_the_look_decides_nothing() {
         }
     }
     assert!(decided.iter().all(|n| *n > 0), "{decided:?}");
+    // The record names the page as before, but another file can have the id.
+    const LOST_ID: &str = "page\none {l}\ntwo {m}";
+    for (look, waits) in [(BASE, true), (LOST_ID, false)] {
+        let world = World {
+            format: &MarkedLines,
+            lands: Some(0),
+            look: Some(look),
+            ..World::new(text(LOST_ID), &[(p1(), "one\ntwo")])
+        };
+        let end = world.run(Job::TakeIn(file()), Some(&record_at(file(), p1(), BASE)));
+        assert_eq!(changes(&end).is_empty(), waits, "{look:?}: {end:?}");
+        assert_eq!(end.seen, Some(text(LOST_ID)), "{look:?}");
+    }
+}
+
+/// All cases of what the net knows when a slot has a text without the page id:
+/// it is an edit of the page only when no other file has the id.
+#[test]
+fn a_text_without_an_id_in_a_slot_is_an_edit_only_of_a_page_without_another_file() {
+    const EDIT: &str = "page\none {l}\nedit {m}";
+    let page = [(p1(), "one\ntwo")];
+    for (look, alone) in [(BASE, true), (BASE, false), (EDIT, true), (EDIT, false)] {
+        let world = World {
+            format: &MarkedLines,
+            lands: Some(0),
+            look: Some(look),
+            alone,
+            slot: Some((slot_row(BASE), EDIT)),
+            ..World::new(text(BASE), &page)
+        };
+        let job = Job::TakeSlot(SlotName("slot".into()));
+        let end = world.run(job, Some(&record_at(file(), p1(), BASE)));
+        let case = format!("{look:?} {alone}: {end:?}");
+        let read = shown(EDIT);
+        let not_known = (look == BASE).then_some((read.stamp, TextHash::of(&read.text)));
+        assert_eq!(end.slot_lost_id, not_known, "{case}");
+        assert_eq!(changes(&end).is_empty(), not_known.is_some(), "{case}");
+        let calls = world.calls.lock().expect("no panic");
+        assert_eq!(
+            calls.contains(&"apply"),
+            look == EDIT && alone,
+            "{case}, {calls:?}"
+        );
+        assert_eq!(
+            end.kept.len(),
+            usize::from(look == EDIT && !alone),
+            "{case}"
+        );
+    }
 }
 
 /// The file gets its page id between the last look and the job.

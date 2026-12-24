@@ -203,34 +203,102 @@ fn taken_out_and_back() -> Vec<(String, Start, Vec<Action>, Want)> {
 }
 
 /// Holon sets a value on a line, and an old window saves the page without the
-/// new line. The text in between has lines, or not.
+/// new line. A window that read the new line, or not, garbled the text before,
+/// or none did. Both read no id of the new line.
 fn hidden_over_garbled() -> Vec<(String, Start, Vec<Action>, Want)> {
     let mut cases = Vec::new();
     for (op, garbled) in [
-        (HolonOp::SetHidden, true),
-        (HolonOp::SetHidden, false),
-        (HolonOp::Edit, true),
+        (HolonOp::SetHidden, Some(1)),
+        (HolonOp::SetHidden, Some(2)),
+        (HolonOp::SetHidden, None),
+        (HolonOp::Edit, Some(1)),
     ] {
         for at in 0..3 {
             let mut steps = vec![
                 open(0),
                 open(1),
+                open(2),
                 text(1, TextOp::AddBlock(1)),
                 save(1),
                 Action::Settle,
             ];
-            if garbled {
-                steps.extend([open(1), text(1, TextOp::Garble), save(1), Action::Settle]);
+            if let Some(by) = garbled {
+                steps.extend([text(by, TextOp::Garble), save(by), Action::Settle]);
             }
             steps.extend([Action::Holon { op, at, other: 0 }, save(0), Action::Rest]);
             cases.push((
-                format!("Holon does {op:?} at line {at}, and an old window saves the page without a new line, garbled before: {garbled}"),
+                format!("Holon does {op:?} at line {at}, and an old window saves the page without a new line, garbled before by {garbled:?}"),
                 Start::Both,
                 steps,
                 Want::Nothing,
             ));
         }
     }
+    cases.push((
+        "Holon sets a value on a new line, and over a garbled text the program that typed the line saves the page without it".into(),
+        Start::Both,
+        vec![
+            open(1),
+            text(1, TextOp::AddBlock(1)),
+            save(1),
+            open(2),
+            Action::Settle,
+            text(2, TextOp::Garble),
+            save(2),
+            Action::Settle,
+            Action::Holon {
+                op: HolonOp::SetHidden,
+                at: 1,
+                other: 0,
+            },
+            text(1, TextOp::DeleteBlock(1)),
+            save(1),
+            Action::Rest,
+        ],
+        Want::Nothing,
+    ));
+    cases.push((
+        "a program saves a garbled text over a line with a hidden value, and the line stands"
+            .into(),
+        Start::Both,
+        vec![
+            Action::Holon {
+                op: HolonOp::SetHidden,
+                at: 1,
+                other: 0,
+            },
+            Action::Rest,
+            open(1),
+            text(1, TextOp::Garble),
+            save(1),
+            Action::Rest,
+        ],
+        Want::Nothing,
+    ));
+    cases.push((
+        "a window opens the page while a save has emptied it, and saves the blank text over a line with a hidden value"
+            .into(),
+        Start::Both,
+        vec![
+            Action::Holon {
+                op: HolonOp::SetHidden,
+                at: 1,
+                other: 0,
+            },
+            Action::Rest,
+            open(2),
+            Action::Save {
+                buffer: 2,
+                how: SaveHow::EmptyThenWrite,
+            },
+            open(1),
+            open(2),
+            Action::Settle,
+            save(1),
+            Action::Rest,
+        ],
+        Want::Nothing,
+    ));
     cases
 }
 

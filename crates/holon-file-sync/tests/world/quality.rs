@@ -113,6 +113,11 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             &[EarlierWord],
         ),
         (
+            "a stop after a take-in made a new line, before its record; then Holon edits that line",
+            Both,
+            &[NeedlessNotice, ValueInCopy],
+        ),
+        (
             "a garbled save between two late halves keeps the later slot word in a copy",
             Both,
             &[NeedlessNotice],
@@ -257,6 +262,16 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             &[NeedlessNotice],
         ),
         (
+            "a person takes a word back in the page while a slot with it writes the store, and a stop after the copy",
+            Both,
+            &[EarlierWord],
+        ),
+        (
+            "another program saves the page as it is while a slot writes the store, and a stop after the copy",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
             "a stop before the record of a take-in, then the user types the line again",
             Both,
             &[NeedlessNotice],
@@ -284,6 +299,46 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
         ),
         (
             "two programs save one line late, and one pastes a line with its id and saves over the page",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the records lose 1 commits: an outside edit after a write",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the records lose 2 commits: an outside edit after a write",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the records lose 3 commits: an outside edit after a write",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the records lose 2 commits: an outside edit after a take-in",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the records lose 2 commits: the file goes back to its older text",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the records lose 3 commits: the file goes back to its older text",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the first record loses 3 commits, FileOnly: an outside edit",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the first record loses 2 commits, PageOnly: an outside edit",
             Both,
             &[NeedlessNotice],
         ),

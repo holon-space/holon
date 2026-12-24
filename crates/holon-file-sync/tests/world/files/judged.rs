@@ -9,12 +9,16 @@ use holon_file_sync::notice::Notice;
 use holon_file_sync::notice::Question;
 use holon_file_sync::notice::Versions;
 use holon_file_sync::notice::What;
+use holon_file_sync::record::Base;
 use holon_file_sync::record::Cause;
+use holon_file_sync::record::FileRecord;
 use holon_file_sync::record::Overruled;
 use holon_file_sync::record::WhyNoFile;
 
+use super::judge::NAME;
 use super::judge::Same;
 use super::judge::has_a_reason;
+use super::ledger::file_name;
 use super::*;
 
 fn line(id: &str) -> About {
@@ -261,6 +265,56 @@ fn rule_8_two_orders_end_differently() {
     assert_eq!(same(&b), Ok(Same::Words), "only the words count");
     both_sides(&mut b, 1, "");
     assert!(judge::same_end(&a, &b).is_err(), "a word is lost");
+}
+
+/// Holon wrote p1 over the file of p2, and only one of two orders has the copy.
+/// The four conditions are all inputs.
+#[test]
+fn two_orders_may_differ_by_the_told_copy_of_a_deleted_page_beside_a_live_one() {
+    for form in 0..16 {
+        let [lives, deleted, unchanged, told] = [1, 2, 4, 8].map(|bit| form & bit != 0);
+        let end = |copy: bool| {
+            let mut files = Files::new(false, &[0]);
+            let [old, mut off] =
+                ["a.outline", "b.outline"].map(|f| files.disk.text(f).unwrap().to_string());
+            if !unchanged {
+                off = off.replace("w4", "w4 w9");
+            }
+            files.file_came_off("a.outline", &old, &off);
+            files.lose_file("b.outline");
+            if !lives {
+                files.delete_page("p1").unwrap();
+            }
+            if copy {
+                files.copy_came(off.clone());
+            }
+            if deleted {
+                files.delete_page("p2").unwrap();
+            }
+            let mut seen = files.seen();
+            if copy {
+                let at = "a.kept-1.outline";
+                seen.kept.insert(at.into(), off);
+                let what = What::KeptCopy {
+                    at: path(at),
+                    lost: Vec::new(),
+                };
+                seen.notices
+                    .extend(told.then(|| notice(About::File(path(at)), what)));
+            }
+            seen
+        };
+        let (with, without) = (end(true), end(false));
+        for (x, y) in [(&with, &without), (&without, &with)] {
+            let same = judge::same_end(x, y);
+            let excused = same == Ok(Same::But(judge::DELETED_COPY));
+            assert_eq!(excused, form == 15, "{form}: {same:?}");
+            // The words of a page that lives, or of a copy that nobody is
+            // told of, are no difference between the orders.
+            let differs = told && (deleted || !unchanged);
+            assert_eq!(same.is_err(), differs && form != 15, "{form}: {same:?}");
+        }
+    }
 }
 
 #[test]
@@ -536,6 +590,64 @@ fn a_write_waits_only_for_the_call_that_hangs() {
     }
 }
 
+#[test]
+fn a_file_waits_for_its_title_only_while_its_own_call_hangs() {
+    for (hung, at, end) in [
+        (Some("a.outline"), "a.outline", vec![]),
+        (Some("b.outline"), "a.outline", vec![NAME, 7]),
+        (None, "a.outline", vec![NAME, 7]),
+        (Some("b.outline"), "b.outline", vec![NAME]),
+    ] {
+        let (mut seen, mut ledger) = sound();
+        seen.files.get_mut("a.outline").unwrap().title = Some("b".into());
+        ledger.hung = Vec::from_iter(hung.map(|file| Some(file.to_string())));
+        let what = What::WriteWaits(Reason("TakeIn hangs".into()));
+        seen.notices = vec![notice(About::File(path(at)), what)];
+        assert_eq!(rules(&seen, &ledger), end, "{hung:?} {at}");
+    }
+}
+
+#[test]
+fn a_vault_is_unreadable_only_while_a_call_hangs() {
+    for (hung, why, end) in [
+        (vec![None], "Scan hangs", vec![]),
+        (vec![], "Scan hangs", vec![7]),
+        (vec![None], "no permission", vec![7]),
+    ] {
+        let (mut seen, mut ledger) = sound();
+        seen.notices = vec![notice(About::Vault, What::CannotRead(Reason(why.into())))];
+        ledger.hung = hung.clone();
+        assert_eq!(rules(&seen, &ledger), end, "{hung:?} {why}");
+    }
+}
+
+#[test]
+fn a_write_waits_only_for_the_call_that_failed() {
+    let of = |file: &str| Some(file.to_string());
+    for (failed, why, holds) in [
+        (Some((of("a.outline"), "no space".into())), "no space", true),
+        (Some((None, "no space".into())), "no space", true),
+        (
+            Some((of("b.outline"), "no space".into())),
+            "no space",
+            false,
+        ),
+        (
+            Some((of("a.outline"), "no space".into())),
+            "no answer",
+            false,
+        ),
+        (None, "no space", false),
+    ] {
+        let (mut seen, mut ledger) = known();
+        let what = What::WriteWaits(Reason(why.into()));
+        seen.notices = vec![notice(About::File(path("a.outline")), what)];
+        ledger.failed = Vec::from_iter(failed.clone());
+        let end = if holds { vec![] } else { vec![7] };
+        assert_eq!(rules(&seen, &ledger), end, "{failed:?} {why}");
+    }
+}
+
 /// Rule 10.
 #[test]
 fn a_second_file_is_told_only_after_both_were_read() {
@@ -595,17 +707,22 @@ fn rule_12_a_file_or_folder_that_holon_does_not_read_is_told_once() {
 /// when no listing could show it.
 #[test]
 fn only_a_conflict_file_that_no_listing_showed_is_told_as_unreadable() {
-    let cannot = notice(
-        About::File(path("x")),
-        What::CannotRead(Reason("no permission".into())),
-    );
     let (mut seen, ledger) = known();
-    seen.never_listed.insert("x".into());
+    seen.never_listed.insert("f/x".into());
+    seen.closed.insert("f".into());
+    seen.notices = vec![cannot_read("f")];
     assert_eq!(rules(&seen, &ledger), [0; 0], "the folder tells it");
-    seen.notices = vec![cannot];
+    seen.notices.push(cannot_read("f/x"));
     assert_eq!(rules(&seen, &ledger), [0; 0]);
-    seen.notices = vec![notice(About::File(path("x")), What::SyncConflictFile)];
+    seen.notices[1] = notice(About::File(path("f/x")), What::SyncConflictFile);
     assert_eq!(rules(&seen, &ledger), [7]);
+    // A folder that opened again shows its files.
+    seen.closed.clear();
+    seen.notices.clear();
+    assert_eq!(rules(&seen, &ledger), [12], "no folder is closed");
+    seen.closed.insert("g".into());
+    seen.notices = vec![cannot_read("g")];
+    assert_eq!(rules(&seen, &ledger), [12], "another folder is closed");
 }
 
 /// Assures that a broken file excuses no other one.
@@ -705,6 +822,48 @@ fn a_copy_of_the_file_of_another_page_is_right_only_with_the_whole_text() {
     }
 }
 
+/// The three conditions are all inputs.
+#[test]
+fn a_renamed_file_is_refused_only_beside_the_told_copy_of_a_new_one_at_its_old_path() {
+    for form in 0..8 {
+        let [renamed, without_id, told] = [1, 2, 4].map(|bit| form & bit != 0);
+        let mut files = Files::new(false, &[0]);
+        let old = files.disk.text("a.outline").unwrap().to_string();
+        if renamed {
+            files.rename(&[("a.outline".into(), "c.outline".into())]);
+        }
+        files.disk.write_in_place("a.outline", &old);
+        let head = if without_id { "" } else { "#+ID: p1\n" };
+        let off = format!("{head}#+TITLE: a\n- w8\n");
+        files.file_came_off("a.outline", &old, &off);
+        let mut seen = files.seen();
+        let at = "a.kept-1.outline";
+        seen.kept.insert(at.into(), off);
+        let copy = What::KeptCopy {
+            at: path(at),
+            lost: Vec::new(),
+        };
+        let copy = notice(About::File(path(at)), copy);
+        seen.notices = Vec::from_iter(told.then(|| copy.clone()));
+        let home = path("a.outline");
+        let refused = What::Refused(Cause::SecondFile { home });
+        let refused = notice(About::File(path("c.outline")), refused);
+        let holds = |notice| has_a_reason(notice, &seen, &files.ledger);
+        assert_eq!(holds(&refused), form == 7, "{form}");
+        assert_eq!(holds(&copy), renamed && without_id, "{form}");
+        if renamed {
+            files.ledger.names_now(&sound().0);
+            files.ledger.named("p1", Side::Outside, "c");
+            seen.notices.push(refused);
+            let red = rules(&seen, &files.ledger);
+            assert_eq!(red.contains(&NAME), form != 7, "{form}: {red:?}");
+            seen.notices.pop();
+            let red = rules(&seen, &files.ledger);
+            assert!(red.contains(&NAME) || red.contains(&2), "{form}: {red:?}");
+        }
+    }
+}
+
 #[test]
 fn a_notice_about_work_in_hand_has_no_reason_at_rest() {
     for by in [vec![Side::Outside], vec![Side::Outside, Side::Holon]] {
@@ -791,6 +950,200 @@ fn a_crash_excuses_only_a_page_that_has_a_deletion_back() {
     }
 }
 
+fn call(seen: &mut Seen, file: &str, name: &str) {
+    seen.titles.insert("p1".into(), [name.into(), name.into()]);
+    seen.files.get_mut(file).unwrap().title = Some(name.into());
+}
+
+#[test]
+fn rule_11_the_name_of_a_page_and_its_file() {
+    let (mut seen, ledger) = sound();
+    call(&mut seen, "a.outline", "c");
+    let mut called = ledger.clone();
+    called.names_now(&sound().0);
+    assert_eq!(rules(&seen, &called), [NAME], "nobody gave it this title");
+    let mut behind = sound().0;
+    behind.files.get_mut("a.outline").unwrap().title = Some("b".into());
+    assert_eq!(
+        rules(&behind, &ledger),
+        [NAME],
+        "the file shows another one"
+    );
+    called.named("p1", Side::Holon, "c");
+    assert_eq!(rules(&seen, &called), [NAME], "its file has the old name");
+    let file = seen.files.remove("a.outline").unwrap();
+    seen.files.insert("c.outline".into(), file);
+    assert_eq!(rules(&seen, &called), Vec::<u8>::new());
+    let mut taken = notice(
+        About::File(path("c.outline")),
+        What::Refused(Cause::PathTaken {
+            by: EntityUri::block("p2"),
+        }),
+    );
+    seen.notices.push(taken.clone());
+    assert_eq!(rules(&seen, &called), [7], "the file has the name");
+    taken.about = About::File(path("a.outline"));
+    seen.notices = vec![taken];
+    let file = seen.files.remove("c.outline").unwrap();
+    seen.files.insert("a.outline".into(), file);
+    assert_eq!(
+        rules(&seen, &called),
+        Vec::<u8>::new(),
+        "it waits for the name"
+    );
+}
+
+/// All inputs of the rule: the records are lost, the notice tells the title
+/// that Holon gave.
+#[test]
+fn rule_11_only_lost_records_and_a_notice_let_the_old_name_of_a_file_win() {
+    use_org(true);
+    let files = Files::new(true, &[0]);
+    for form in 0..4 {
+        let [lost, told] = [1, 2].map(|bit| form & bit != 0);
+        let mut ledger = files.ledger.clone();
+        let mut seen = files.seen();
+        ledger.names_now(&seen);
+        ledger.older_records = lost;
+        ledger.named("p1", Side::Holon, "c");
+        let old = What::OldTitle("c".into());
+        let of_page = notice(About::Line(EntityUri::block("p1")), old);
+        seen.notices.extend(told.then_some(of_page));
+        let red = rules(&seen, &ledger).contains(&NAME);
+        assert_eq!(red, form != 3, "{form}");
+    }
+    use_org(false);
+}
+
+/// Assures that two new names of one page have one end when Holon met both at
+/// once: the name of Holon, and the other one in exactly one kept copy.
+#[test]
+fn rule_11_two_new_names_of_one_page() {
+    for org in [false, true] {
+        use_org(org);
+        let files = Files::new(org, &[0]);
+        let mut old = files.ledger.clone();
+        old.names_now(&files.seen());
+        // The new title and name, the wanted ones, whether the name goes into a
+        // copy, whether a notice tells the title.
+        for (title, name, [end_title, end_name], copy, note) in [
+            ("c", "d", ["c", "c"], true, false),
+            ("c", "c", ["c", "c"], false, false),
+            ("c more", "c", ["c more", "c"], false, false),
+            (
+                "a more",
+                "d",
+                if org { ["d", "d"] } else { ["a more", "d"] },
+                false,
+                org,
+            ),
+        ] {
+            let mut ledger = old.clone();
+            ledger.named("p1", Side::Holon, title);
+            ledger.named("p1", Side::Outside, name);
+            let old_title = notice(
+                About::Line(EntityUri::block("p1")),
+                What::OldTitle(title.into()),
+            );
+            let end = |title: &str, name: &str, copies: usize| {
+                let mut seen = files.seen();
+                call(&mut seen, "a.outline", title);
+                let file = seen.files.remove("a.outline").unwrap();
+                let home = format!("{name}.outline");
+                for n in 0..copies {
+                    let at = path(&format!("d.kept-{n}.outline"));
+                    seen.kept.insert(at.as_str().into(), file.text.clone());
+                    let what = What::KeptCopy {
+                        at: at.clone(),
+                        lost: Vec::new(),
+                    };
+                    seen.notices.push(notice(About::File(at), what));
+                }
+                seen.files.insert(home, file);
+                seen.notices.extend(note.then(|| old_title.clone()));
+                seen
+            };
+            let what = format!("{org} {title} {name}");
+            let copies = usize::from(copy);
+            let right = end(end_title, end_name, copies);
+            let broken = judge(&right, &ledger, &mut Excused::new());
+            assert_eq!(broken, [], "{what}");
+            let mut other = right.clone();
+            other.notices.retain(|n| *n != old_title);
+            if note {
+                assert_eq!(rules(&other, &ledger), [NAME], "{what}: no notice");
+                other.notices = vec![old_title.clone(); 2];
+                assert_eq!(rules(&other, &ledger), [NAME], "{what}: two notices");
+                let mut later = ledger.clone();
+                later.accept(&right.store);
+                later.names_now(&right);
+                assert_eq!(rules(&right, &later), [0; 0], "{what}: it stays");
+                other.notices.clear();
+                assert_eq!(rules(&other, &later), [NAME], "{what}: it went");
+            } else {
+                other.notices.push(old_title.clone());
+                assert_eq!(rules(&other, &ledger), [7], "{what}: a notice of nothing");
+            }
+            for joined in ["c d", "a"] {
+                let red = rules(&end(joined, file_name(joined), copies), &ledger);
+                assert!(red.contains(&NAME), "{what} ends as {joined}: {red:?}");
+            }
+            if copy {
+                for copies in [0, 2] {
+                    let red = rules(&end(end_title, end_name, copies), &ledger);
+                    assert!(red.contains(&NAME), "{what} with {copies} copies: {red:?}");
+                }
+            }
+        }
+    }
+    use_org(false);
+}
+
+/// Assures that two new names stand beside each other only while a call of this
+/// file hangs, and that a name of nobody stays red.
+#[test]
+fn two_new_names_wait_for_each_other_only_while_a_call_of_the_file_hangs() {
+    for (org, hung, title, right) in [
+        (false, Some("d.outline"), "a more", true),
+        (true, Some("d.outline"), "a more", true),
+        (true, Some("b.outline"), "a more", false),
+        (true, None, "a more", false),
+        (true, Some("d.outline"), "e", false),
+    ] {
+        use_org(org);
+        let files = Files::new(org, &[0]);
+        let (mut seen, mut ledger) = (files.seen(), files.ledger.clone());
+        ledger.names_now(&seen);
+        ledger.named("p1", Side::Holon, "a more");
+        ledger.named("p1", Side::Outside, "d");
+        call(&mut seen, "a.outline", title);
+        let mut file = seen.files.remove("a.outline").unwrap();
+        file.title = Some("a".into());
+        seen.files.insert("d.outline".into(), file);
+        let why = What::WriteWaits(Reason("TakeIn hangs".into()));
+        seen.notices = vec![notice(About::File(path("d.outline")), why)];
+        ledger.hung = Vec::from_iter(hung.map(|file| Some(file.to_string())));
+        let red = rules(&seen, &ledger);
+        let what = format!("{org} {hung:?} {title}: {red:?}");
+        assert_eq!(red.is_empty(), right, "{what}");
+        assert_eq!(red.contains(&NAME), !right, "{what}");
+    }
+    use_org(false);
+}
+
+/// Assures that a read of the old path that hangs keeps only the page that had
+/// this path, also after another read found the path empty.
+#[test]
+fn a_read_of_an_old_path_that_hangs_is_of_the_page_that_left_it() {
+    let files = Files::new(false, &[0]);
+    let mut ledger = files.ledger.clone();
+    ledger.names_now(&files.seen());
+    let page = |stem: &str| ledger.page_called(stem);
+    assert_eq!(page("a").as_deref(), Some("p1"));
+    assert_eq!(page("b").as_deref(), Some("p2"));
+    assert_eq!(page("d"), None);
+}
+
 /// Assures that a line can go after the question about its emptied file, and
 /// not when the person had filled the file again before the rest.
 #[test]
@@ -820,36 +1173,6 @@ fn a_line_goes_only_after_the_question_about_its_file() {
             lines.remove(1);
         }
         assert_eq!(rules(&seen, &ledger), end, "{fills}");
-    }
-}
-
-/// R-024: the person's name stands in Holon, the file shows the title, and in
-/// org the name is the one of the file.
-#[test]
-fn rule_11_a_page_has_another_name_than_its_file() {
-    let (sound, ledger) = sound();
-    let mut seen = sound.clone();
-    seen.files.get_mut("a.outline").unwrap().title = Some("b".into());
-    assert_eq!(rules(&seen, &ledger), [judge::NAME], "the file is behind");
-
-    let mut named = ledger.clone();
-    named.named("p1", "d");
-    assert_eq!(rules(&sound, &named), [judge::NAME], "both are behind");
-    named.named("p1", "a");
-    assert_eq!(rules(&sound, &named), [0; 0], "two names, one stands");
-
-    let store = View::new();
-    named = ledger;
-    named.named("p1", "d");
-    named.crash(&store, &store, &store);
-    assert_eq!(rules(&sound, &named), [0; 0], "a crash can lose a name");
-
-    for (org, end) in [(false, vec![]), (true, vec![judge::NAME])] {
-        let files = Files::new(org, &[0]);
-        let mut seen = files.seen();
-        let file = seen.files.remove("a.outline").unwrap();
-        seen.files.insert("f/d.outline".into(), file);
-        assert_eq!(rules(&seen, &files.ledger), end, "org: {org}");
     }
 }
 
@@ -1115,6 +1438,30 @@ fn a_copy_that_becomes_the_file_brings_no_deleted_line_back() {
     assert_eq!(["l1", "l2", "w7"].map(at_page), [true, false, true]);
 }
 
+/// Assures that a new file over the file of a page is the file of this page
+/// only when it names no page and Holon knew the page at this path.
+#[test]
+fn a_new_file_over_the_file_of_a_page_stands_for_it_only_without_an_id() {
+    for (id, knew, stands) in [
+        (None, true, true),
+        (Some("n1"), true, false),
+        (None, false, false),
+    ] {
+        let mut files = Files::new(false, &[0]);
+        if knew {
+            let text = files.disk.text("a.outline").unwrap().to_string();
+            files.known.insert("a.outline".into(), text);
+        }
+        files.new_file("c.outline", id).unwrap();
+        files.lose_file("a.outline");
+        files.rename(&[("c.outline".into(), "a.outline".into())]);
+        let page = files.ledger.adopted.get("a.outline");
+        let what = format!("{id:?} {knew}");
+        assert_eq!(page.is_some_and(|p| p == "p1"), stands, "{what}");
+        assert_eq!(files.ledger.taken.contains("p1"), !stands, "{what}");
+    }
+}
+
 /// The path of a lost copy was never the path of the page.
 #[test]
 fn a_new_file_at_the_path_of_a_lost_copy_is_a_new_page() {
@@ -1155,6 +1502,40 @@ fn a_page_waits_beside_a_read_that_hangs_only_while_the_user_is_told() {
             told,
             "{hangs} {told}"
         );
+    }
+}
+
+/// GOINGNOTICE1987: the page is told exactly while a named cause keeps it.
+#[test]
+fn a_page_that_cannot_go_is_told_only_beside_the_cause() {
+    for (cause, told, end) in [
+        (true, true, vec![]),
+        (true, false, vec![2]),
+        (false, true, vec![2, 7]),
+    ] {
+        let (mut seen, mut ledger) = known();
+        seen.files.remove("a.outline");
+        let mut new = seen.store.clone();
+        new.remove("p1");
+        ledger.did(Side::Outside, &seen.store, &new);
+        ledger.taken.insert("p1".into());
+        ledger.gone_paths.insert("a.outline".into());
+        ledger.gone_beside_unreadable.insert("p1".into());
+        seen.going.insert("p1".into());
+        assert!(!judge::something_holds_pages(&seen, &ledger));
+        if cause {
+            ledger.unreadable.insert("b.outline".into());
+            seen.placeholders.insert("b.outline".into());
+            let about = About::File(path("b.outline"));
+            seen.notices.push(notice(about, What::NotOnThisDisk));
+        }
+        assert_eq!(judge::something_holds_pages(&seen, &ledger), cause);
+        if told {
+            let at = path("a.outline");
+            let going = What::NoFile(WhyNoFile::Going { at });
+            seen.notices.push(notice(page("p1"), going));
+        }
+        assert_eq!(rules(&seen, &ledger), end, "{cause} {told}");
     }
 }
 
@@ -1225,6 +1606,28 @@ fn a_new_file_is_the_file_of_the_page_that_holon_last_read_there() {
         files.stand_in();
         let is_file = files.page_at("b.outline").as_deref() == Some("p2");
         assert_eq!(is_file, read && went, "{read} {went}");
+    }
+}
+
+/// The file of p1 went and came back. Only when the person then moved it away
+/// is the new file at its old path a new page.
+#[test]
+fn a_new_file_at_the_path_that_a_page_was_moved_from_is_a_new_page() {
+    for moved in [false, true] {
+        let mut files = Files::new(false, &[0]);
+        files.lose_file("a.outline");
+        let (name, text) = files.lost.last().cloned().unwrap();
+        files.bring_back(&name, &text).unwrap();
+        if moved {
+            files.rename(&[("a.outline".into(), "d.outline".into())]);
+        } else {
+            files.lose_file("a.outline");
+        }
+        files.new_file("a.outline", None).unwrap();
+        files.stand_in();
+        assert_eq!(files.ledger.new_files.contains("a.outline"), moved);
+        let page = files.page_at("a.outline");
+        assert_eq!(page.as_deref(), (!moved).then_some("p1"));
     }
 }
 
@@ -1349,4 +1752,306 @@ fn a_copy_is_the_file_only_when_nobody_can_tell_the_two_apart() {
     });
     seen.notices = vec![notice(About::File(path("d.outline")), refused)];
     assert_eq!(rules(&seen, &files.ledger), [0; 0], "one is refused");
+}
+
+/// UNREADBYNAME1987: the page p3 waits for the path that p1 had, and nobody can
+/// read the file of p1, which has another name now.
+#[test]
+fn a_page_behind_a_file_that_nobody_can_read_waits_only_with_one_notice() {
+    for (unread, by, notices, reds) in [
+        (true, "p1", 1, vec![]),
+        (true, "p1", 0, vec![2]),
+        (true, "p1", 2, vec![2]),
+        (true, "p2", 1, vec![2, 7]),
+        (false, "p1", 1, vec![2, 7]),
+    ] {
+        let mut files = Files::new(false, &[0]);
+        let place = files.store.mem.last_place();
+        let (writes, _) = files.page_with("a", &[0], place);
+        files.holon(&writes);
+        files.rename(&[("a.outline".into(), "c.outline".into())]);
+        let mut seen = files.seen();
+        if unread {
+            files.ledger.unreadable.insert("c.outline".into());
+            seen.notices.push(cannot_read("c.outline"));
+        }
+        let cause = Cause::PathTaken {
+            by: EntityUri::block(by),
+        };
+        let told = notice(page("p3"), What::Refused(cause));
+        seen.notices.extend(vec![told; notices]);
+        let red = rules(&seen, &files.ledger);
+        assert_eq!(red, reds, "{unread} {by} {notices}");
+    }
+}
+
+/// The notice names the page that Holon made of the file, so this page is in
+/// the store, and the file stands at the path of the other one.
+#[test]
+fn a_new_file_takes_a_path_only_with_a_page_of_the_store() {
+    for (title, by, reason) in [
+        ("c", "p2", true),
+        ("c", "p9", false),
+        ("c", "p3", false),
+        ("d", "p2", false),
+    ] {
+        let mut files = Files::new(false, &[0]);
+        let place = files.store.mem.last_place();
+        let (writes, _) = files.page_with(title, &[0], place);
+        files.holon(&writes);
+        files.new_file("c.outline", None).unwrap();
+        let mut seen = files.seen();
+        let cause = Cause::PathTaken {
+            by: EntityUri::block(by),
+        };
+        seen.notices = vec![notice(page("p3"), What::Refused(cause))];
+        let red = rules(&seen, &files.ledger);
+        assert_eq!(!red.contains(&7), reason, "{title} {by}: {red:?}");
+    }
+}
+
+/// Holon deleted the page p1, and the copy c is its only file then.
+#[test]
+fn the_name_of_a_copy_stands_only_when_it_was_edited_and_is_alone() {
+    for (edited, alone, title, right) in [
+        (true, true, "a", true),
+        (true, true, "x", false),
+        (true, false, "a", false),
+        (false, true, "a", false),
+    ] {
+        let mut files = Files::new(false, &[0]);
+        let text = files.disk.text("a.outline").unwrap().to_string();
+        files.known.insert("a.outline".into(), text);
+        files.ledger.names_now(&files.seen());
+        let before = files.seen();
+        files.copy_file("a.outline", "c.outline").unwrap();
+        if edited {
+            files.edit("c.outline", Op::Append, 0).unwrap();
+        }
+        files.delete_page("p1").unwrap();
+        let mut seen = files.seen();
+        if alone {
+            seen.files.remove("a.outline");
+        }
+        let lines = lines_of(&mut seen, "c.outline").clone();
+        seen.store.insert("p1".into(), lines);
+        seen.hidden = before.hidden;
+        call(&mut seen, "c.outline", title);
+        seen.notices = vec![notice(line("p1"), What::Overruled(Overruled::Life))];
+        let red = rules(&seen, &files.ledger);
+        assert_eq!(red.is_empty(), right, "{edited} {alone} {title}: {red:?}");
+    }
+}
+
+/// SLOTOFOTHERPAGE1987: Holon wrote p2 over the file of p1, whose copy is left.
+#[test]
+fn a_page_that_stands_again_over_another_file_has_one_notice() {
+    for (stands_again, notices, reds) in [
+        (true, 1, vec![]),
+        (true, 0, vec![6]),
+        (true, 2, vec![6]),
+        (false, 1, vec![7]),
+    ] {
+        let (mut seen, mut ledger) = sound();
+        if stands_again {
+            ledger.stands_again("p2", "b.outline");
+            ledger.named("p2", Side::Holon, "b");
+            let old = view_of(&Files::new(false, &[0]).store.mem);
+            let mut new = old.clone();
+            new.remove("p2");
+            ledger.did(Side::Outside, &old, &new);
+        }
+        seen.notices = vec![notice(line("p2"), What::PutBack); notices];
+        let red = rules(&seen, &ledger);
+        assert_eq!(red, reds, "{stands_again} {notices}");
+    }
+}
+
+/// All inputs of the rule: the lost commits had the row of the page, a file
+/// shows the page, the note is about the page.
+#[test]
+fn only_a_lost_row_excuses_the_note_that_a_page_with_its_file_back_lives() {
+    for form in 0..8 {
+        let [lost, back, of_page] = [1, 2, 4].map(|bit| form & bit != 0);
+        let (mut seen, mut ledger) = sound();
+        ledger.older_records = true;
+        // The row of the line went in each form: it never excuses the line.
+        ledger.lost_rows.insert("l1".into());
+        if lost {
+            ledger.lost_rows.insert("p1".into());
+        }
+        if !back {
+            seen.files.remove("a.outline").unwrap();
+        }
+        let about = line(if of_page { "p1" } else { "l1" });
+        seen.notices = vec![notice(about, What::Overruled(Overruled::Life))];
+        let red = rules(&seen, &ledger).contains(&7);
+        assert_eq!(red, form != 7, "{form}");
+    }
+}
+
+#[test]
+fn a_copy_without_a_reason_is_right_only_when_a_start_named_it() {
+    for named in [false, true] {
+        let (mut seen, mut ledger) = sound();
+        let at = "a.kept-1.outline";
+        seen.kept
+            .insert(at.into(), "#+ID: p1\n#+TITLE: a\n- w1 <<l1>>\n".into());
+        if named {
+            ledger.gone_copies.insert(at.into());
+        }
+        let what = What::KeptCopy {
+            at: path(at),
+            lost: Vec::new(),
+        };
+        seen.notices = vec![notice(About::File(path(at)), what)];
+        assert_eq!(rules(&seen, &ledger).contains(&7), !named);
+    }
+}
+
+/// The person took the file of p1 away, and it stands there again: all inputs.
+#[test]
+fn a_page_whose_file_went_comes_back_untold_only_after_lost_records() {
+    for form in 0..4 {
+        let [lost, taken] = [1, 2].map(|bit| form & bit != 0);
+        let (seen, mut ledger) = sound();
+        let mut without = seen.store.clone();
+        without.remove("p1");
+        ledger.did(Side::Outside, &seen.store, &without);
+        ledger.at_rest();
+        ledger.older_records = lost;
+        ledger.taken.clear();
+        if taken {
+            ledger.taken.insert("p1".into());
+        }
+        let red = rules(&seen, &ledger).contains(&6);
+        assert_eq!(red, form != 3, "{form}");
+    }
+}
+
+/// All inputs of the rule: the records lost commits, a person changed the file
+/// of p1, the copy is of p1.
+#[test]
+fn a_needless_copy_is_excused_only_after_lost_records() {
+    for form in 0..8 {
+        let [lost, changed, of_page] = [1, 2, 4].map(|bit| form & bit != 0);
+        let (mut seen, mut ledger) = sound();
+        if changed {
+            let mut edited = seen.store.clone();
+            edited.get_mut("p1").unwrap()[0].text = "w1 w2".into();
+            ledger.did(Side::Outside, &seen.store, &edited);
+            ledger.did(Side::Outside, &edited, &seen.store);
+        }
+        ledger.at_rest();
+        ledger.older_records = lost;
+        let at = "a.kept-1.outline";
+        let page = if of_page { "p1" } else { "p2" };
+        seen.kept
+            .insert(at.into(), format!("#+ID: {page}\n#+TITLE: a\n- old\n"));
+        let what = What::KeptCopy {
+            at: path(at),
+            lost: Vec::new(),
+        };
+        seen.notices = vec![notice(About::File(path(at)), what)];
+        let red = rules(&seen, &ledger).contains(&7);
+        assert_eq!(red, form != 7, "{form}");
+    }
+}
+
+/// All inputs of the rule: the lost commits had the row of the slot, and no
+/// file has all the words of its text.
+#[test]
+fn a_text_waits_in_a_slot_only_when_its_row_is_lost_and_no_file_has_it() {
+    for (lost, text, right) in [
+        (true, "- w1 old", true),
+        (true, "- w1 w2", false),
+        (false, "- w1 old", false),
+        (false, "- w1 w2", false),
+    ] {
+        let (mut seen, ledger) = sound();
+        let slot = ".holon/slots/s1";
+        if lost {
+            seen.lost_slots.insert(slot.into(), text.into());
+        }
+        let what = What::TextWaitsInSlot(SlotName(slot.into()));
+        seen.notices = vec![notice(page("p1"), what)];
+        let red = rules(&seen, &ledger).contains(&7);
+        assert_eq!(red, !right, "{lost} {text}");
+    }
+}
+
+/// LOSTTITLE1987: each place that still has the title makes its loss red.
+#[test]
+fn a_title_is_lost_with_the_store_only_when_no_file_and_no_record_has_it() {
+    let row = |of: &str, file: &str, title: &str, old_title: Option<&str>| FileRecord {
+        file: path(file),
+        page: EntityUri::block(of),
+        base: Base::Known {
+            text: format!("#+ID: {of}\n#+TITLE: {title}\n- w1\n").into(),
+            stamp: None,
+        },
+        base_file: None,
+        old_title: old_title.map(String::from),
+        store: None,
+        stored: None,
+        paired: true,
+        format: None,
+        saved: None,
+        over: BTreeMap::new(),
+        being_taken_in: None,
+        open_write: None,
+        lines: BTreeMap::new(),
+        new_ids: Vec::new(),
+        refusal: None,
+        waits: Vec::new(),
+        owes: Default::default(),
+    };
+    for (what, rows, file, lost) in [
+        ("nobody has it", vec![], "a.outline", true),
+        ("the file name", vec![], "c.outline", false),
+        (
+            "a record without it",
+            vec![row("p1", "a.outline", "a", None)],
+            "a.outline",
+            true,
+        ),
+        (
+            "the path of a record",
+            vec![row("p1", "c.outline", "a", None)],
+            "a.outline",
+            false,
+        ),
+        (
+            "the text of a record",
+            vec![row("p1", "a.outline", "c", None)],
+            "a.outline",
+            false,
+        ),
+        (
+            "the old title",
+            vec![row("p1", "a.outline", "a", Some("c"))],
+            "a.outline",
+            false,
+        ),
+        (
+            "another page",
+            vec![row("p2", "c.outline", "c", Some("c"))],
+            "a.outline",
+            true,
+        ),
+    ] {
+        let mut files = Files::new(false, &[0]);
+        if file != "a.outline" {
+            files.rename(&[("a.outline".into(), file.into())]);
+        }
+        files.records.disk.files = rows;
+        assert_eq!(files.only_the_store_had("p1", "c"), lost, "{what}");
+    }
+    let mut files = Files::new(false, &[0]);
+    let text = files.disk.text("a.outline").unwrap();
+    let text = text.replace("TITLE: a", "TITLE: c");
+    assert!(text.contains("TITLE: c"), "{text}");
+    files.disk.remove("a.outline");
+    files.disk.create("a.outline", &text);
+    assert!(!files.only_the_store_had("p1", "c"), "the text of the file");
 }

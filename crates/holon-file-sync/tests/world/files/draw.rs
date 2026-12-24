@@ -12,6 +12,7 @@ use proptest::test_runner::RngSeed;
 use proptest::test_runner::TestRunner;
 
 use super::super::property::random_seed;
+use super::super::records::MOST_LOST;
 use super::check::Case;
 use super::check::Stats;
 use super::check::WAITS;
@@ -51,8 +52,9 @@ fn page() -> impl Strategy<Value = &'static str> {
 }
 
 /// One of an old file, two that are free, and one with two words.
+/// The last part of a title names the file.
 fn title() -> impl Strategy<Value = &'static str> {
-    prop::sample::select(&["a", "c", "d", "c more"][..])
+    prop::sample::select(&["a", "b", "c", "c more", "d", "n", "x/n"][..])
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -115,7 +117,7 @@ fn persons_step() -> impl Strategy<Value = Step> {
         3 => (page(), 0..8_usize, page(), 0..8_usize)
             .prop_map(|(page, at, to, to_at)| Step::Move { page, at, to, to_at }),
         1 => page().prop_map(Step::DeletePage),
-        1 => (page(), title()).prop_map(|(p, t)| Step::Name(p, t)),
+        3 => (page(), title()).prop_map(|(p, title)| Step::Name(p, title)),
         1 => Just(Step::BringBack),
         1 => Just(Step::Checkout(true)),
         1 => title().prop_map(Step::NewPage),
@@ -142,6 +144,7 @@ fn case() -> impl Strategy<Value = Case> {
         Just(Step::Lose),
         Just(Step::Hang),
         (0..3_usize).prop_map(Step::Crash),
+        (1..=MOST_LOST).prop_map(Step::CrashOldRecords),
     ];
     let gap = prop_oneof![
         1 => Just(None),
@@ -156,76 +159,80 @@ fn case() -> impl Strategy<Value = Case> {
         prop::option::weighted(0.25, (machine, 0..14_usize)),
         prop::collection::vec(step, 6..=10),
         0..14_usize,
+        prop::bool::weighted(0.25),
         not_read(),
     )
-        .prop_map(|(org, orders, at_once, machine, drawn, later, not_read)| {
-            let mut steps = Vec::new();
-            let mut readable = None;
-            let mut out = false;
-            for (n, (step, gap, rest)) in drawn.into_iter().enumerate() {
-                if let Some((what, from, more)) = not_read {
-                    if from == n {
-                        if let Step::Closed(..) = what {
-                            steps.extend([Step::Rename("#0", "f/d.outline"), Step::Rest]);
+        .prop_map(
+            |(org, orders, at_once, machine, drawn, later, no_swap, not_read)| {
+                let mut steps = Vec::from_iter(no_swap.then_some(Step::NoSwap));
+                let mut readable = None;
+                let mut out = false;
+                for (n, (step, gap, rest)) in drawn.into_iter().enumerate() {
+                    if let Some((what, from, more)) = not_read {
+                        if from == n {
+                            if let Step::Closed(..) = what {
+                                steps.extend([Step::Rename("#0", "f/d.outline"), Step::Rest]);
+                            }
+                            steps.push(what);
+                        } else if from + more == n {
+                            steps.push(match what {
+                                Step::Conflict(..) => Step::Conflict("", false),
+                                Step::Placeholder(..) => Step::Placeholder("", false),
+                                _ => Step::Closed("f", false),
+                            });
                         }
-                        steps.push(what);
-                    } else if from + more == n {
-                        steps.push(match what {
-                            Step::Conflict(..) => Step::Conflict("", false),
-                            Step::Placeholder(..) => Step::Placeholder("", false),
-                            _ => Step::Closed("f", false),
-                        });
                     }
-                }
-                if let Step::RenameFolder(folder, _) = step {
-                    let into = if folder == "f" {
-                        "f/d.outline"
-                    } else {
-                        "g/d.outline"
-                    };
-                    steps.extend([Step::Rename("#0", into), Step::Rest]);
-                }
-                match step {
-                    Step::Checkout(_) => {
-                        out = !out;
-                        steps.push(Step::Checkout(out));
+                    if let Step::RenameFolder(folder, _) = step {
+                        let into = if folder == "f" {
+                            "f/d.outline"
+                        } else {
+                            "g/d.outline"
+                        };
+                        steps.extend([Step::Rename("#0", into), Step::Rest]);
                     }
-                    Step::BringBack => {
-                        let gap = [Step::Go(later), Step::Rest][usize::from(rest)];
-                        steps.extend([Step::DeleteFile("#0"), gap, step]);
+                    match step {
+                        Step::Checkout(_) => {
+                            out = !out;
+                            steps.push(Step::Checkout(out));
+                        }
+                        Step::BringBack => {
+                            let gap = [Step::Go(later), Step::Rest][usize::from(rest)];
+                            steps.extend([Step::DeleteFile("#0"), gap, step]);
+                        }
+                        // The person deletes or cuts the line above the new
+                        // page.
+                        Step::NewPageBelow(_, _, at) => {
+                            steps.push(step);
+                            steps.extend(rest.then_some(Step::Rest));
+                            steps.push(match later % 2 {
+                                0 => Step::Edit("#0", Op::Delete, at),
+                                _ => Step::Carry(Carried {
+                                    from: "#0",
+                                    at,
+                                    to: "*0",
+                                    to_at: later,
+                                    what: CarryWhat::CutWithAllBelow,
+                                    paste_first: at % 2 == 0,
+                                    between: later,
+                                }),
+                            });
+                        }
+                        step => steps.push(step),
                     }
-                    // The person deletes or cuts the line above the new page.
-                    Step::NewPageBelow(_, _, at) => {
-                        steps.push(step);
-                        steps.extend(rest.then_some(Step::Rest));
-                        steps.push(match later % 2 {
-                            0 => Step::Edit("#0", Op::Delete, at),
-                            _ => Step::Carry(Carried {
-                                from: "#0",
-                                at,
-                                to: "*0",
-                                to_at: later,
-                                what: CarryWhat::CutWithAllBelow,
-                                paste_first: at % 2 == 0,
-                                between: later,
-                            }),
-                        });
+                    if matches!(step, Step::Readable(..)) {
+                        readable = Some(n + later % 6);
                     }
-                    step => steps.push(step),
+                    if readable.is_some_and(|at| at <= n) {
+                        readable = None;
+                        steps.push(Step::Readable("!0", true));
+                    }
+                    steps.extend(gap.filter(|_| !at_once));
+                    steps.extend(machine.filter(|(_, at)| *at == n).map(|(step, _)| step));
+                    steps.extend(rest.then_some(Step::Rest));
                 }
-                if matches!(step, Step::Readable(..)) {
-                    readable = Some(n + later % 6);
-                }
-                if readable.is_some_and(|at| at <= n) {
-                    readable = None;
-                    steps.push(Step::Readable("!0", true));
-                }
-                steps.extend(gap.filter(|_| !at_once));
-                steps.extend(machine.filter(|(_, at)| *at == n).map(|(step, _)| step));
-                steps.extend(rest.then_some(Step::Rest));
-            }
-            Case { org, orders, steps }
-        })
+                Case { org, orders, steps }
+            },
+        )
 }
 
 /// Takes steps out as long as the case has a red of the same class.
@@ -245,7 +252,7 @@ fn smaller(mut case: Case, class: &str, begin: Instant) -> Case {
 }
 
 /// Each of these must come up in a run of the whole number of cases.
-const MUST_COME: [&str; 40] = [
+const MUST_COME: [&str; 43] = [
     "Conflict",
     "Placeholder",
     "Closed",
@@ -255,6 +262,8 @@ const MUST_COME: [&str; 40] = [
     "NewPageBelow",
     LEFT,
     "Name",
+    "Holon renamed a file",
+    "a file is there twice",
     "BringBack",
     "Checkout",
     "NewFile",
@@ -277,6 +286,7 @@ const MUST_COME: [&str; 40] = [
     "Lose",
     "Hang",
     "Crash",
+    "CrashOldRecords",
     "Go",
     "Wait",
     "a read found no file",
@@ -287,6 +297,72 @@ const MUST_COME: [&str; 40] = [
     "REST beside a file that nobody can read",
     "REST beside a call that hangs",
 ];
+
+/// A start after a rest brings no new notice and no new kept copy, whatever the
+/// steps before it were.
+#[test]
+fn files_a_start_without_a_change_is_silent() {
+    let seed = random_seed();
+    println!("SEED {seed}: RANDOM_SEED={seed} gives it again");
+    let mut runner = TestRunner::new(Config {
+        failure_persistence: None,
+        rng_seed: RngSeed::Fixed(seed),
+        ..Config::default()
+    });
+    let (mut judged, mut long, mut red) = (0, 0, Vec::new());
+    for _ in 0..Config::default().cases.max(16) {
+        let mut drawn = case().new_tree(&mut runner).unwrap().current();
+        // A call that hung can end after the start.
+        drawn.steps.retain(|step| *step != Step::Hang);
+        let mut stats = Stats::default();
+        for order in &drawn.orders {
+            // The other property judges the steps that a rule stops.
+            let mut case = drawn.clone();
+            let before = loop {
+                match stats.run(&case, order) {
+                    Ok(seen) => break seen,
+                    Err(red) => _ = case.steps.pop().expect(&red.why),
+                }
+            };
+            long += usize::from(case.steps.len() >= 5);
+            let mut again = case.clone();
+            again.steps.extend([Step::Rest, Step::Crash(0)]);
+            judged += 1;
+            match stats.run(&again, order) {
+                Ok(after) => {
+                    let (notices, kept) = (news(&before, &after), &after.kept);
+                    if !notices.is_empty() || *kept != before.kept {
+                        red.push(format!("{again:?}\n  {notices:?}\n  {kept:?}"));
+                    }
+                }
+                Err(why) => red.push(format!("{again:?}\n  {}", why.why)),
+            }
+        }
+    }
+    red.sort_by_key(String::len);
+    println!(
+        "{judged} starts judged, {long} after five steps or more, {} red",
+        red.len()
+    );
+    assert!(
+        2 * long >= judged,
+        "{long} of {judged} starts came after five steps"
+    );
+    assert!(red.is_empty(), "{}", red[..red.len().min(5)].join("\n"));
+}
+
+/// The notices of `after` that tell something which none of `before` told. The
+/// copies of an earlier start are told as copies.
+fn news<'a>(before: &Seen, after: &'a Seen) -> Vec<&'a Notice> {
+    let named = |at: &FileKey| {
+        (before.notices.iter())
+            .any(|n| matches!(&n.what, What::GoneAtStart { copies } if copies.contains(at)))
+    };
+    let new = |n: &&Notice| {
+        !before.notices.contains(n) && !matches!(&n.what, What::KeptCopy { at, .. } if named(at))
+    };
+    after.notices.iter().filter(new).collect()
+}
 
 /// Assures the nine rules over several files for orders and steps that nobody
 /// wrote down.

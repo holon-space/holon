@@ -1669,6 +1669,7 @@ impl World {
 fn line_of(note: &LineNote) -> LineId {
     match note {
         LineNote::PutBack { line, .. } | LineNote::Overruled { line, .. } => line.clone(),
+        LineNote::OldTitle { .. } => panic!("no file has a new name"),
         LineNote::Lacking { .. } => panic!("a move names one line"),
         LineNote::MovedTo { .. } => panic!("there is one document"),
     }

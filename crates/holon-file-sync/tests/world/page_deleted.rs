@@ -25,6 +25,7 @@ use holon_file_sync::record::SlotRow;
 use holon_file_sync::record::TakenText;
 use holon_file_sync::store_port::StoreVersion;
 use holon_file_sync::types::FileKey;
+use holon_file_sync::types::Reason;
 use holon_file_sync::types::Stamp;
 use holon_file_sync::types::TextHash;
 use holon_file_sync::types::WallTime;
@@ -59,17 +60,29 @@ use super::oracle::words_in;
 use super::places::To;
 use super::property::Start;
 use super::property::Want;
-use super::property::records_go_back;
+use super::sides::SHOWN_IN_COPY_OF_DELETED;
 use super::store::StoreState;
+
+/// A whole page or a whole file went at the first look after a start.
+pub const WENT_AT_START: Want = Want::Has("what went at the start", |n| {
+    matches!(n.what, What::GoneAtStart { .. })
+});
 
 pub const REMOVAL_RAN: &str = "a removal of Holon took the file off";
 pub const HELD_BACK: &str = "a save held the removal of a deleted page back";
+pub const BACK_AFTER_START: &str = "the page came back after a start that found it deleted";
 pub const CAME_BACK: &str = "Holon brings its deleted page back";
 pub const NEVER_READ: &str = "a deleted page is live, and its file was never read before";
 pub const NEW_FILE: &str = "a deleted page is live, and its file is new after the removal";
 pub const STORE_BEHIND: &str = "a deleted page is live, and a crash took its store back";
 pub const WHOLE_LATER: &str =
     "a deleted page is live by the whole text of a cut save, and its file is new after the removal";
+pub const READABLE_LATER: &str = "a deleted page is live by the first readable save, after a text that is no outline, and its file is new after the removal";
+pub const VALUE_OF_DELETED: &str =
+    "a value of Holon that no file had goes with the page that the same user deleted";
+pub const PLACES_OF_DELETED: &str =
+    "places of Holon that no file had go with the page that the same user deleted";
+pub const SAVE_STAYS: &str = "a save beside a removal of Holon that did nothing";
 pub const MADE_LATER: &str =
     "a deleted page is live, and its file was made after a start that found nothing of the page";
 pub const STOP_NEVER_READ: &str =
@@ -147,23 +160,25 @@ pub fn unread_in_slot(saved: &Loaded, text: impl Fn(&SlotName) -> Option<TextHas
     rows.any(|row| text(&row.name).is_some_and(|text| text != row.decided.1))
 }
 
-/// `saved` without the refusal of a cut text at `file` that no sync ever had.
-fn without_cut_refusal(saved: &Loaded, file: &FileKey) -> Loaded {
-    let cut = |r: &FileRecord| {
+/// `saved` without the refusal of a text at `file` that nobody can read and
+/// that no sync ever had.
+fn without_unread_refusal(saved: &Loaded, file: &FileKey) -> Loaded {
+    let unread = |r: &FileRecord| {
         r.file == *file
             && r.base == Base::None
-            && (r.refusal.as_ref()).is_some_and(|x| x.cause == Cause::CutInLetter)
+            && (r.refusal.as_ref())
+                .is_some_and(|x| matches!(x.cause, Cause::CutInLetter | Cause::NoPage(_)))
     };
     let mut saved = saved.clone();
-    saved.files.retain(|r| !cut(r));
+    saved.files.retain(|r| !unread(r));
     saved
 }
 
-/// [`stands`] at a save. After a cut save the refusal of its text is not
-/// counted.
-fn stands_at_save(cut_before: bool, saved: &Loaded, file: &FileKey) -> bool {
-    match cut_before {
-        true => stands(&without_cut_refusal(saved, file), file),
+/// [`stands`] at a save. After a save that nobody can read, the refusal of its
+/// text is not counted.
+fn stands_at_save(unread_before: bool, saved: &Loaded, file: &FileKey) -> bool {
+    match unread_before {
+        true => stands(&without_unread_refusal(saved, file), file),
         false => stands(saved, file),
     }
 }
@@ -202,8 +217,9 @@ struct Taken {
     /// The first save of a program since then came after the end of the
     /// removal.
     saved_after_end: Option<bool>,
-    /// Before that one the page file had a text that was cut in a letter.
-    cut_before: bool,
+    /// Before that one the page file had a text that nobody can read: the count
+    /// of a page that is live by the save after it.
+    unread_before: Option<&'static str>,
 }
 
 impl Taken {
@@ -213,7 +229,7 @@ impl Taken {
             record_ended: false,
             row_ended: false,
             saved_after_end: None,
-            cut_before: false,
+            unread_before: None,
         }
     }
 
@@ -318,19 +334,19 @@ impl RemovalSeen {
         }
     }
 
-    /// `cut`: the save ended in the middle of a letter. Holon never takes such
-    /// a text in, and it replaces the save before it.
-    pub fn page_saved(&mut self, saved: &Loaded, file: &FileKey, cut: bool) {
+    /// `unread`: the count for a text that Holon never takes in; it replaces
+    /// the save before it.
+    pub fn page_saved(&mut self, saved: &Loaded, file: &FileKey, unread: Option<&'static str>) {
         let Some(taken) = &mut self.taken else {
             return;
         };
-        if cut {
+        if unread.is_some() {
             if taken.saved_after_end != Some(true) {
-                (taken.cut_before, taken.saved_after_end) = (true, None);
+                (taken.unread_before, taken.saved_after_end) = (unread, None);
             }
             return;
         }
-        let at_end = taken.at_end(stands_at_save(taken.cut_before, saved, file));
+        let at_end = taken.at_end(stands_at_save(taken.unread_before.is_some(), saved, file));
         taken.saved_after_end.get_or_insert(at_end);
     }
 
@@ -365,6 +381,59 @@ fn wants_page_gone(expect: Option<&Expect>) -> bool {
 /// deletion is still wanted.
 fn file_overrules(live: bool, permits: Permits, gone: bool) -> bool {
     live && (permits.no_note || gone)
+}
+
+/// Nobody can read this text of the page file: the count for the save after
+/// it. A page that lives took a text in before a garbled one.
+pub fn unread(cut: bool, garbled: bool, deleted: bool) -> Option<&'static str> {
+    if cut {
+        return Some(WHOLE_LATER);
+    }
+    (garbled && deleted).then_some(READABLE_LATER)
+}
+
+#[test]
+fn a_garbled_text_is_no_save_only_while_the_page_is_deleted() {
+    for form in 0..8 {
+        let [cut, garbled, deleted] = [1, 2, 4].map(|bit| form & bit != 0);
+        let wanted = match (cut, garbled, deleted) {
+            (true, ..) => Some(WHOLE_LATER),
+            (_, true, true) => Some(READABLE_LATER),
+            _ => None,
+        };
+        assert_eq!(unread(cut, garbled, deleted), wanted, "{form}");
+    }
+}
+
+/// The save is still one since the last removal, after a change of the page
+/// file ended.
+pub fn save_stays(saved: bool, removes: bool, did_nothing: bool) -> bool {
+    saved && (!removes || did_nothing)
+}
+
+#[test]
+fn only_a_removal_that_did_something_has_no_save_after_it() {
+    for form in 0..4 {
+        let [removes, did_nothing] = [1, 2].map(|bit| form & bit != 0);
+        let ends = removes && !did_nothing;
+        assert_eq!(save_stays(true, removes, did_nothing), !ends, "{form}");
+        assert!(!save_stays(false, removes, did_nothing));
+    }
+}
+
+/// Holon deleted the line after it set the value, and a save of a program
+/// brought the page back. `told`: a note says so.
+pub fn went_with_its_page(told: bool, deleted: &BTreeSet<EntityUri>, id: &EntityUri) -> bool {
+    told && deleted.contains(id)
+}
+
+#[test]
+fn a_value_goes_with_its_page_only_when_a_note_tells_it_and_holon_set_it_before() {
+    let [l1, l2] = ["l1", "l2"].map(EntityUri::block);
+    let deleted = BTreeSet::from([l1.clone()]);
+    let goes = [(true, &l1), (true, &l2), (false, &l1), (false, &l2)]
+        .map(|(told, id)| went_with_its_page(told, &deleted, id));
+    assert_eq!(goes, [true, false, false, false]);
 }
 
 #[test]
@@ -461,6 +530,7 @@ fn a_store_behind_the_record_is_unknown_until_the_record_is_saved() {
     let mark = |file| RecordChange::Mark {
         file,
         text: TakenText::Known(TextHash::of("a")),
+        old_title: None,
     };
     let mut seen = RemovalSeen {
         file_named: true,
@@ -507,13 +577,13 @@ fn refusal(cause: Cause) -> Refusal {
 }
 
 #[test]
-fn only_the_refusal_of_a_cut_text_without_a_base_is_left_out() {
+fn only_the_refusal_of_a_text_that_nobody_reads_without_a_base_is_left_out() {
     let RecordChange::Record(record) = record() else {
         unreachable!("it is a record")
     };
     let other = FileKey::parse("other.outline").unwrap();
-    for form in 0..16 {
-        let [here, no_base, refused, cut] = [1, 2, 4, 8].map(|bit| form & bit != 0);
+    for form in 0..32 {
+        let [here, no_base, refused, cut, garbled] = [1, 2, 4, 8, 16].map(|bit| form & bit != 0);
         let mut record = (*record).clone();
         if !here {
             record.file = other.clone();
@@ -522,9 +592,10 @@ fn only_the_refusal_of_a_cut_text_without_a_base_is_left_out() {
             record.base = Base::None;
         }
         record.refusal = refused.then(|| {
-            refusal(match cut {
-                true => Cause::CutInLetter,
-                false => Cause::Emptied,
+            refusal(match (cut, garbled) {
+                (true, _) => Cause::CutInLetter,
+                (_, true) => Cause::NoPage(Reason("a bad line".into())),
+                _ => Cause::Emptied,
             })
         });
         let saved = Loaded {
@@ -532,8 +603,11 @@ fn only_the_refusal_of_a_cut_text_without_a_base_is_left_out() {
             slots: vec![slot_row("s1", page_id())],
             ..Loaded::default()
         };
-        let left = without_cut_refusal(&saved, &FileKey::parse(FILE).unwrap());
-        assert_eq!(left.files.is_empty(), here && no_base && refused && cut);
+        let left = without_unread_refusal(&saved, &FileKey::parse(FILE).unwrap());
+        assert_eq!(
+            left.files.is_empty(),
+            here && no_base && refused && (cut || garbled)
+        );
         assert_eq!(left.slots, saved.slots);
     }
 }
@@ -606,7 +680,7 @@ fn a_removal_is_at_its_end_only_by_the_commits_of_its_own_file_and_slot() {
         for (at, change) in commits {
             seen.records_saved(&[change], &file, WallTime(at));
         }
-        seen.page_saved(left, &file, false);
+        seen.page_saved(left, &file, None);
         seen
     };
     let new = |commits, left: &Loaded| after(commits, left).permits().no_note;
@@ -663,15 +737,15 @@ fn a_removal_is_at_its_end_only_by_the_commits_of_its_own_file_and_slot() {
         let mut seen = after(Vec::new(), &nothing);
         seen.page_deleted();
         seen.ran(slot("s1"));
-        seen.page_saved(&nothing, &file, false);
-        seen.page_saved(&nothing, &file, sees_cut);
+        seen.page_saved(&nothing, &file, None);
+        seen.page_saved(&nothing, &file, sees_cut.then_some(WHOLE_LATER));
         let (steps, mut refused) = (whole(), (*of_page).clone());
         for (at, change) in steps.into_iter().take(if late { 4 } else { 3 }) {
             seen.records_saved(&[change], &file, WallTime(at));
         }
         refused.base = Base::None;
         refused.refusal = Some(refusal(Cause::CutInLetter));
-        seen.page_saved(&files(refused.clone()), &file, false);
+        seen.page_saved(&files(refused.clone()), &file, None);
         assert_eq!(seen.permits().no_note, late && sees_cut);
         // Without a cut save a refusal at the path counts as before.
         let refused = files(refused);
@@ -679,14 +753,14 @@ fn a_removal_is_at_its_end_only_by_the_commits_of_its_own_file_and_slot() {
         assert_eq!(stands_at_save(sees_cut, &refused, &file), !sees_cut);
     }
     let mut cut_later = after(whole(), &nothing);
-    cut_later.page_saved(&nothing, &file, true);
-    cut_later.page_saved(&files((*of_page).clone()), &file, false);
+    cut_later.page_saved(&nothing, &file, Some(WHOLE_LATER));
+    cut_later.page_saved(&files((*of_page).clone()), &file, None);
     assert!(cut_later.permits().no_note);
     let mut early = after(Vec::new(), &nothing);
     for (at, change) in whole() {
         early.records_saved(&[change], &file, WallTime(at));
     }
-    early.page_saved(&nothing, &file, false);
+    early.page_saved(&nothing, &file, None);
     assert!(!early.permits().no_note);
     let mut again = after(whole(), &nothing);
     again.page_deleted();
@@ -697,7 +771,11 @@ fn a_removal_is_at_its_end_only_by_the_commits_of_its_own_file_and_slot() {
 fn only_a_record_with_a_base_names_the_file() {
     let key = |name: &str| FileKey::parse(name).unwrap();
     let text = TakenText::Known(TextHash::of("a"));
-    let mark = |file| RecordChange::Mark { file, text };
+    let mark = |file| RecordChange::Mark {
+        file,
+        text,
+        old_title: None,
+    };
     let slot = RecordChange::EndSlot(SlotName("s1".into()));
     let file = key(FILE);
     let with = |base| {
@@ -731,7 +809,7 @@ fn a_file_is_new_without_a_removal_only_after_the_end_of_its_own_record() {
             page: page_id(),
         });
         seen.records_saved(ends.as_slice(), &file, WallTime(0));
-        seen.page_saved(&Loaded::default(), &file, false);
+        seen.page_saved(&Loaded::default(), &file, None);
         assert_eq!(seen.permits().no_note, ended == Some(FILE), "{ended:?}");
     }
 }
@@ -1093,6 +1171,7 @@ impl Case<'_> {
             false => self.world.store.mem.deleted.contains_key(&page_id()),
         };
         self.page_lives_by_save = deleted && end.live;
+        self.life_told = self.page_lives_by_save && self.world.removal.told(notices);
         if deleted {
             let told = self.world.removal.told(notices);
             let permits = self.world.removal.permits();
@@ -1101,11 +1180,10 @@ impl Case<'_> {
                 .map_err(|e| format!("{e}: {permits:?}, {:?}", self.world.removal))?;
             let removal = &self.world.removal;
             let new_file = removal.taken.as_ref().is_some_and(Taken::is_new_file);
-            let cut = removal.taken.as_ref().is_some_and(|t| t.cut_before);
+            let unread = removal.taken.as_ref().and_then(|t| t.unread_before);
             let used = [
                 (NEVER_READ, removal.never_named && !told),
-                (NEW_FILE, new_file && !cut && !told),
-                (WHOLE_LATER, new_file && cut && !told),
+                (unread.unwrap_or(NEW_FILE), new_file && !told),
                 (MADE_LATER, removal.nothing_at_start && !told),
                 (STORE_BEHIND, removal.unknown && !(saved && told)),
             ];
@@ -1684,25 +1762,15 @@ fn crashes() -> Vec<Example> {
         kind: Kind::Change,
         fault: Fault::Hang,
     };
-    // With the number of commits that hold the row of a slot on the disk.
     let points = [
-        ("before its removal is saved", vec![saved()], 2),
-        (
-            "with its removal open",
-            vec![saved(), until(Kind::Change)],
-            3,
-        ),
-        (
-            "after a removal without a known end",
-            vec![saved(), landed],
-            1,
-        ),
+        ("before its removal is saved", vec![saved()]),
+        ("with its removal open", vec![saved(), until(Kind::Change)]),
+        ("after a removal without a known end", vec![saved(), landed]),
         (
             "after the removal, before the record ends",
             vec![saved(), release(Kind::Change), until(Kind::SaveRecords)],
-            1,
         ),
-        ("after the record ended", vec![Rest, gone()], 2),
+        ("after the record ended", vec![Rest, gone()]),
     ];
     let mut cases = vec![(
         "a crash before the deletion of the page is saved",
@@ -1716,7 +1784,8 @@ fn crashes() -> Vec<Example> {
         ],
         quiet,
     )];
-    for (point, steps, row) in points {
+    let told = WENT_AT_START;
+    for (at, (point, steps)) in points.into_iter().enumerate() {
         let ends = [
             ("", Crash { back: 0 }, gone()),
             (", on an older store", Crash { back: 1 }, stand()),
@@ -1728,17 +1797,57 @@ fn crashes() -> Vec<Example> {
             ),
         ];
         for (how, crash, end) in ends {
-            // A slot whose row goes with the commits is told for ever.
-            if matches!(crash, CrashOldRecords { commits } if commits >= row) && !records_go_back()
-            {
-                continue;
-            }
             let name = format!("a crash {point}{how}").leak();
             let first = vec![Action::Extra(Extra::RememberLines), DeletePage];
             let steps = after(after(first, steps.clone()), vec![crash, Rest, end]);
-            cases.push((name, Start::Both, steps, quiet));
+            // The start finds the file of the deleted page.
+            let goes = at < 2 && !matches!(steps[steps.len() - 3], Crash { back: 1 });
+            cases.push((name, Start::Both, steps, if goes { told } else { quiet }));
         }
     }
+    // The notice of the first start names the copy, the later start tells of
+    // the copy itself.
+    cases.push((
+        "a crash before its removal is saved, and one more start",
+        Start::Both,
+        vec![
+            DeletePage,
+            saved(),
+            Crash { back: 0 },
+            Rest,
+            Crash { back: 0 },
+            Rest,
+            gone(),
+        ],
+        Want::Stays("a kept copy", tells_copy),
+    ));
+    let went = |n: &Notice| matches!(n.what, What::GoneAtStart { .. });
+    let starts = |first: Vec<Action>, then: Vec<Action>| {
+        let crash = vec![Crash { back: 0 }];
+        let end = vec![Action::PageBack, Rest, stand()];
+        [
+            vec![Action::Extra(Extra::RememberLines)],
+            first,
+            crash,
+            then,
+            end,
+        ]
+        .concat()
+    };
+    cases.extend([
+        (
+            "a page comes back while its file goes at a start",
+            Start::Both,
+            starts(vec![DeletePage, saved()], vec![until(Kind::Change)]),
+            Want::Lacks("that a live page went", went),
+        ),
+        (
+            "a page comes back after its file went at a start",
+            Start::Both,
+            starts(vec![DeletePage, saved()], vec![Rest]),
+            Want::Ends("what went at the start", went),
+        ),
+    ]);
     let edit_then = |then| {
         let first = vec![open(0), typed(0, TextOp::Edit, 0), save(0), Rest];
         after(first, then)
@@ -1819,7 +1928,7 @@ fn before_the_page() -> Vec<Example> {
                 gone(),
                 Action::Extra(Extra::OneCopy("w3")),
             ],
-            Want::Has("a kept copy", tells_copy),
+            WENT_AT_START,
         ),
         (
             "a crash after a removal without a known end, on a store from before the page",
@@ -1946,8 +2055,9 @@ fn live_again() -> Vec<Example> {
     let gone = || Action::Extra(Extra::PageGone);
     let remember = || Action::Extra(Extra::RememberLines);
     let stand = || Action::Extra(Extra::LinesStand);
-    let copied = Want::Has("a kept copy", tells_copy);
+    let told = WENT_AT_START;
     let quiet = Want::Lacks("of any kind", |_| true);
+    let copied = Want::Has("a kept copy", tells_copy);
     let saved = |how| Action::Save { buffer: 0, how };
     let old_text = |how| {
         vec![
@@ -2140,7 +2250,7 @@ fn live_again() -> Vec<Example> {
             "the second half of a save makes the file after a start that found a row of the page",
             Start::Both,
             half(false, false, false),
-            quiet,
+            told,
         ),
         (
             "the second half of an edited save makes the file after a start that found a row of the page",
@@ -2263,13 +2373,155 @@ fn live_again() -> Vec<Example> {
                 ],
                 goes(),
             ),
-            quiet,
+            told,
         ),
         (
             "a crash beside an edit that the store and the file have, and the page is deleted",
             Start::Both,
             store_back(HolonOp::Edit, 0, 0, goes()),
+            told,
+        ),
+    ]
+}
+
+/// Beside each rule for a page that the same user deleted: a case where the
+/// core knew enough, so the rule does not count.
+fn known_deletions() -> Vec<Example> {
+    use Action::DeletePage;
+    use Action::PageBack;
+    use Action::Rest;
+    let counted = |what, wanted| Action::Extra(Extra::Counted(what, wanted));
+    let lives = Want::Has("that the page lives on", page_lives_on);
+    let quiet = Want::Lacks("of any kind", |_| true);
+    let garbled = |ms| {
+        vec![
+            open(0),
+            open(1),
+            DeletePage,
+            Rest,
+            Action::Extra(Extra::PageGone),
+            typed(0, TextOp::Garble, 0),
+            save(0),
+            Action::Extra(Extra::Pass { ms }),
+            typed(1, TextOp::Edit, 0),
+            save(1),
+            Rest,
+            counted(READABLE_LATER, ms > 600_000),
+        ]
+    };
+    let moves = || Action::Holon {
+        op: HolonOp::Move,
+        at: 2,
+        other: 2,
+    };
+    let moved = || {
+        Action::Extra(Extra::LineIsOneOf {
+            at: 0,
+            texts: &["w3"],
+        })
+    };
+    let case = |name, steps, want| (name, Start::Both, steps, want);
+    vec![
+        case(
+            "a garbled text at a deleted page is good again before the row of the removed file ended",
+            garbled(10_000),
+            lives,
+        ),
+        case(
+            "a garbled text at a deleted page is good again after the row of the removed file ended",
+            garbled(601_000),
             quiet,
+        ),
+        case(
+            "a move of Holon that the file has comes back with the deleted page",
+            vec![
+                moves(),
+                Rest,
+                open(0),
+                DeletePage,
+                typed(0, TextOp::Edit, 1),
+                save(0),
+                Rest,
+                counted(PLACES_OF_DELETED, false),
+                moved(),
+            ],
+            lives,
+        ),
+        case(
+            "a move of Holon that no file has stands when the user undoes the deletion of the page",
+            vec![
+                moves(),
+                DeletePage,
+                PageBack,
+                Rest,
+                counted(PLACES_OF_DELETED, false),
+                moved(),
+            ],
+            Want::Nothing,
+        ),
+        case(
+            "a move of Holon stands beside a save when the user undoes the deletion of the page",
+            vec![
+                open(0),
+                typed(0, TextOp::Edit, 1),
+                save(0),
+                moves(),
+                DeletePage,
+                PageBack,
+                Rest,
+                counted(PLACES_OF_DELETED, false),
+                moved(),
+            ],
+            Want::Nothing,
+        ),
+        case(
+            "a value of Holon that no file has is in the list of a kept copy when the user undoes the deletion of the page",
+            vec![
+                open(0),
+                typed(0, TextOp::SetShown, 1),
+                save(0),
+                holon(HolonOp::SetUnseen, 1),
+                Action::Extra(Extra::ShownInPart(1)),
+                DeletePage,
+                PageBack,
+                Rest,
+                counted(VALUE_OF_DELETED, false),
+                Action::Extra(Extra::ShownInPart(0)),
+            ],
+            Want::Nothing,
+        ),
+        case(
+            "the note that a deleted page lives stands after a stop",
+            vec![
+                open(0),
+                DeletePage,
+                typed(0, TextOp::Edit, 0),
+                save(0),
+                Rest,
+                Action::Stop,
+                Rest,
+            ],
+            Want::Nothing,
+        ),
+        case(
+            "a late value for a page that the user deleted and brought back stands on its line",
+            vec![
+                open(0),
+                typed(0, TextOp::SetShown, 1),
+                DeletePage,
+                Rest,
+                PageBack,
+                Rest,
+                Action::Late { buffer: 0 },
+                Rest,
+                counted(SHOWN_IN_COPY_OF_DELETED, false),
+            ],
+            Want::Nothing,
+        ),
+        case(
+            "a removal that did its work has no save after it",
+            vec![DeletePage, Rest, counted(SAVE_STAYS, false)],
+            Want::Nothing,
         ),
     ]
 }
@@ -2551,6 +2803,7 @@ pub fn cases() -> Vec<Example> {
     cases.extend(before_the_page());
     cases.extend(faults());
     cases.extend(live_again());
+    cases.extend(known_deletions());
     cases.extend(old_texts());
     cases
 }

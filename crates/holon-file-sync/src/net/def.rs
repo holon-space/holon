@@ -241,16 +241,27 @@ fn id_can_be_elsewhere(r: &mut Reader<'_>, file: &str, page: &str) -> bool {
     if text(r, ON_DISK, file, "page").is_none_or(|named| !named.is_empty()) {
         return false;
     }
-    // Not while a folder is closed: that can stay so.
-    let listing_comes = text(r, PROOF_OWED, VAULT, "at").is_some_and(|at| !at.is_empty());
     let others = text(r, SHOWN, page, "files").unwrap_or_default();
-    listing_comes
+    new_file_comes(r)
         || others.lines().any(|other| {
             other != file
                 && r.present(LISTED, other)
                 && !r.present(RECORD, other)
                 && !pending(r, HANGS, other)
         })
+}
+
+/// A file that no look read yet can have an id that another text lost.
+fn new_file_comes(r: &mut Reader<'_>) -> bool {
+    // Not while a folder is closed: that can stay so.
+    let listing_comes = text(r, PROOF_OWED, VAULT, "at").is_some_and(|at| !at.is_empty());
+    // A listing found a new file, and no look read it yet.
+    let read_comes = planted_faults::fault!(
+        "holon-file-sync::a-text-without-an-id-is-taken-in-before-a-new-file-was-read",
+        text(r, PROOF, VAULT, "read_comes").is_some_and(|comes| comes == "1"),
+        false
+    );
+    listing_comes || read_comes
 }
 
 /// The page has another file, and the save of its record did not end. A job
@@ -457,7 +468,9 @@ fn write_out(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
                 !marked && (taken < now || !synced.is_empty()) && at_base(&seen, &base)
             };
             if !due
-                || refused_page >= now && refusal_counts(&refused_saw, &seen)
+                || refused_page >= now
+                    && refusal_counts(&refused_saw, &seen)
+                    && !path_is_free(&synced)
                 || pending(r, UNSAVED, &file)
                 || pending(r, HANGS, &file)
                 // Its first write, from before it had a file.
@@ -473,6 +486,13 @@ fn write_out(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
         None => {
             if pending(r, HANGS, page) {
                 return None;
+            }
+            if let Some(path) = text(r, WAITED_PAGE, page, "path").filter(|p| !p.is_empty()) {
+                synced = planted_faults::fault!(
+                    "holon-file-sync::a-page-waits-for-ever-for-a-file-that-nobody-could-read",
+                    path_shows(|place, s, name| text(r, place, s, name), &path),
+                    text(r, WAITED_PAGE, page, "synced").unwrap_or_default()
+                );
             }
             "0".into()
         }
@@ -663,6 +683,15 @@ fn take_slot(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     if planted_faults::fault!(
         "holon-file-sync::a-slot-is-taken-in-before-the-file-of-its-page-comes-back",
         file_comes_back(r, &page, &file),
+        false
+    ) {
+        return None;
+    }
+    // The take-in of the other file waits for this slot, so only its look
+    // counts.
+    if planted_faults::fault!(
+        "holon-file-sync::a-slot-text-that-lost-its-id-is-taken-in-before-a-new-file-was-read",
+        text(r, SLOT, slot, "lost_id")? == "1" && new_file_comes(r),
         false
     ) {
         return None;

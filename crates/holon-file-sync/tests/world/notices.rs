@@ -206,7 +206,7 @@ pub const UNWRITABLE_IN_HELP: &str =
 /// The cause fits the text of the file (as it reads, `cut` in a letter) and
 /// the page in Holon. `names`: its reason names a line of the page that the
 /// format cannot write. `never`: a call ended with "no try will work".
-fn cause_fits(
+pub fn cause_fits(
     cause: &Cause,
     read: &Result<Outline, String>,
     cut: bool,
@@ -614,11 +614,7 @@ impl Case<'_> {
                 turn => turn,
             };
             // Only its program can help a cut page that the store lacks.
-            let turn = if question.is_none() && !page_there {
-                0
-            } else {
-                turn
-            };
+            let turn = if question.is_none() && !live { 0 } else { turn };
             if cut && turn < 2 {
                 if turn == 0 {
                     self.world.counts.add("a cut page saved whole");
@@ -680,27 +676,8 @@ impl Case<'_> {
             } else if matches!(cause, Cause::DiskRefuses(_)) {
                 self.holon(HolonOp::AddAfter, n as usize, 0);
                 self.expect = None;
-            } else if self.never && odd || question.is_none() && !page_there {
-                if question.is_none() && live {
-                    let told = |n: &Notice| {
-                        n.about == About::File(self.world.file.clone())
-                            && matches!(
-                                n.what,
-                                What::Refused(Cause::NoPage(_) | Cause::CutInLetter)
-                            )
-                    };
-                    if !notices.iter().any(told) {
-                        return Err(format!(
-                            "no NoPage about a file that was never read whole: {notices:?}"
-                        ));
-                    }
-                    self.own_file_due |= self.world.linked;
-                    self.world.counts.add(if self.world.linked {
-                        "a refusal of a file that no saved record links to its page"
-                    } else {
-                        "a refusal of a file that never named its page to the core"
-                    });
-                } else if question.is_none() {
+            } else if self.never && odd || question.is_none() && !live {
+                if question.is_none() {
                     self.world
                         .counts
                         .add("a refusal of a page that the store lacks");
@@ -778,7 +755,10 @@ impl Case<'_> {
         let About::Line(line) = closed.about.clone() else {
             panic!("{closed:?} is not about a line");
         };
-        let ends = matches!(closed.what, What::PutBack | What::Overruled(_));
+        let ends = matches!(
+            closed.what,
+            What::PutBack | What::Overruled(_) | What::OldTitle(_)
+        );
         self.world.counts.add(if ends {
             "close a line notice"
         } else {

@@ -8,8 +8,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use holon_api::RenderLoss;
-
 use crate::decide::After;
 use crate::decide::Begun;
 use crate::decide::Home;
@@ -22,6 +20,7 @@ use crate::net::Now;
 use crate::record::Cause;
 use crate::record::FileRecord;
 use crate::record::Hidden;
+use crate::record::KeptRow;
 use crate::record::LineNote;
 use crate::record::NoFile;
 use crate::record::RecordError;
@@ -60,14 +59,21 @@ pub(crate) struct Given {
     /// The row of the page of this job; for a take-in the page that the last
     /// look of its file named.
     pub no_file: Option<NoFile>,
+    /// For each page that the user deleted in Holon: the stamp and the text of
+    /// its last sync.
+    pub unwanted: Arc<BTreeMap<PageId, (Stamp, TextHash)>>,
     /// The file that the net knows as the one of the page that the last look of
     /// this file named. Never this file itself.
     pub home: Option<Home>,
     /// The page that the last look of the file named. The text that the job
     /// reads can name another one; then `home` and `no_file` say nothing.
     pub look_named: Option<PageId>,
+    /// The last look read a text without a page id, or a job read one in this
+    /// slot. The net starts the job then only after each new file was read.
+    pub look_without_id: bool,
     /// No other file has the page: a listing that began after the last look
-    /// that found the home gone, with each new file read, names none.
+    /// that found the home gone, with each new file read, names none. For a
+    /// slot: no file but the one that it came off.
     pub alone: bool,
     /// The rows whose text names a line, never a [`Row::Page`]. A line that is
     /// no key was not named by the look.
@@ -80,6 +86,9 @@ pub(crate) struct Given {
     /// The page that has the path which the last try of this page found.
     /// `None` also when no try found one yet.
     pub path_owner: Option<PageId>,
+    /// The path for the new title that the last try of this page asked about;
+    /// `path_owner` is the answer.
+    pub asked_path: Option<FileKey>,
     /// The time awake since the lines of the record began to wait for the time
     /// that is left in their marks.
     pub waited: Duration,
@@ -92,6 +101,9 @@ pub(crate) struct Given {
     pub notes: Arc<[LineNote]>,
     pub phase: Phase,
     pub now: Now,
+    /// Since the start the file and the page were not compared yet, so the
+    /// record can be older than both.
+    pub first_look: bool,
     /// For how long the file that an exchange takes off was the page.
     pub was_page_for: Duration,
     /// The mark in the saved record, which an earlier try can have set.
@@ -174,6 +186,9 @@ pub(crate) struct JobEnd {
     /// A take-in of a slot read this text, which is newer than
     /// [`Given::other_save`], and took nothing in.
     pub slot_moved: Option<(Stamp, TextHash)>,
+    /// A take-in of a slot read this text, which lost the page id, and took
+    /// nothing in: another file can have the id.
+    pub slot_lost_id: Option<(Stamp, TextHash)>,
     /// The last look of the job at its own file. After an exchange only the
     /// read-back counts: `None` when a program can still write into the page,
     /// so the net looks again one second later.
@@ -190,9 +205,14 @@ pub(crate) struct JobEnd {
     /// Why a page without a file gets none; `after` is empty then. The refusal
     /// of a page with a file stands in its record.
     pub refused: Option<Cause>,
+    /// The next try needs to know who has this path. `after` is `None` then.
+    /// With an empty `after`: a page that has no file yet waits until the
+    /// record of another page at this path ends. An answer about such a page
+    /// is tried again after a time.
+    pub asks_path: Option<FileKey>,
     /// The kept copies, in the order in which they were saved, each with the
     /// values that its text does not hold.
-    pub kept: Vec<(FileKey, Vec<RenderLoss>)>,
+    pub kept: Vec<KeptRow>,
     /// With an `after` that changes a record: the write did not start and is
     /// still owed, so the next try comes soon. With an empty `after`: no try
     /// helps before the page or its file changes. Without `after`: a port

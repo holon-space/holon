@@ -4,9 +4,11 @@
 mod bases;
 pub mod block_cases;
 pub mod calls;
+pub mod came;
 pub mod case;
 pub mod contents;
 pub mod disk;
+mod drawn_deletions;
 pub mod driver;
 pub mod editors;
 pub mod ends;

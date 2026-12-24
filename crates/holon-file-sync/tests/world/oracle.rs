@@ -57,14 +57,8 @@ pub enum Why {
     OtherEditor,
     /// Typed in Holon, on no disk at the end of the process.
     Crash,
-    /// The page got the old text of a slot back, and an older save of this slot
-    /// stands at the line.
-    OldTextBack,
     /// In the last sync of a page that Holon deleted, saved again by a program.
     LastSyncOfDeleted,
-    /// Written into a slot while its removal ran, and the disk did not take it
-    /// back. A notice names the slot.
-    NotPutBack,
 }
 
 /// What happened to a word.
@@ -616,10 +610,12 @@ pub fn copied_words(
     let before = told.iter().filter_map(|at| disk.text(at).map(words_in));
     notices
         .iter()
-        .filter_map(|n| match &n.what {
-            What::KeptCopy { at, .. } => disk.text(at.as_str()).map(words_in),
-            _ => None,
+        .flat_map(|n| match &n.what {
+            What::KeptCopy { at, .. } => std::slice::from_ref(at),
+            What::GoneAtStart { copies } => copies,
+            _ => &[],
         })
+        .filter_map(|at| disk.text(at.as_str()).map(words_in))
         .chain(before)
         .flatten()
         .collect()
@@ -862,11 +858,25 @@ impl Ledger {
         saved: &str,
         opened_at: u64,
     ) -> BTreeSet<String> {
+        let mut over = self.over_unread(file, known, held, saved, opened_at);
+        over.retain(|w| self.words[w].side == Side::Holon);
+        over
+    }
+
+    /// As [`Self::over_old`], with the words of other programs.
+    pub fn over_unread(
+        &self,
+        file: &str,
+        known: &str,
+        held: &str,
+        saved: &str,
+        opened_at: u64,
+    ) -> BTreeSet<String> {
         let (known, held, saved) = (words_in(known), words_in(held), words_in(saved));
         let old = |w: &String| {
             let of = self.words.get(w);
             of.is_some_and(|of| {
-                of.side == Side::Holon && of.on_disk_at.is_some_and(|t| t > opened_at)
+                of.side == Side::Editor || of.on_disk_at.is_some_and(|t| t > opened_at)
             })
         };
         let there = words_in(file).into_iter();
@@ -1645,24 +1655,32 @@ fn an_old_text_goes_only_with_what_its_program_never_saw() {
     }
 }
 
-/// In a case the core never takes a hidden value alone, so each input is called
-/// directly.
+/// In a case the core never takes a hidden value alone, and no case sees the
+/// reason, so each input is called directly.
 #[test]
-fn a_hidden_value_goes_unread_only_with_its_line() {
+pub fn a_hidden_value_goes_unread_only_with_its_line() {
     let id = EntityUri::block("l2");
     let hidden = BTreeMap::from([(id.clone(), Value::String("w9".into()))]);
-    for form in 0..16 {
-        let [in_page, in_saved, word_over, lives] = [1, 2, 4, 8].map(|bit| form & bit != 0);
-        let line = (id.clone(), ("w2".to_string(), None));
+    for form in 0..64 {
+        let [in_page, in_saved, read, lives, known, of_holon] =
+            [1, 2, 4, 8, 16, 32].map(|bit| form & bit != 0);
+        let mut ledger = Ledger::default();
+        let side = if of_holon { Side::Holon } else { Side::Editor };
+        let word = ledger.type_word(side, false);
+        ledger.entered([&word]);
+        let opened_at = ledger.tick;
+        ledger.saw_file(&word);
+        let line = (id.clone(), (word.clone(), None));
         let page = in_page.then_some(line).into_iter().collect();
         let saved = match (in_saved, super::format::is_org()) {
             (false, _) => "",
             (true, true) => ":ID: l2\n",
-            (true, false) => "- w2 <<l2>>\n",
+            (true, false) => "- w8 <<l2>>\n",
         };
-        let over = BTreeSet::from([if word_over { "w2" } else { "w3" }.to_string()]);
+        let text = |has: bool| if has { word.as_str() } else { "" };
+        let over = ledger.over_unread(&word, text(known), text(read), saved, opened_at);
         let gone = hidden_with_its_line(&hidden_over(&page, saved, &over, &hidden), |_| lives);
-        let wanted = in_page && !in_saved && word_over && !lives;
+        let wanted = in_page && !in_saved && !read && known && !lives;
         assert_eq!(gone == ["w9"], wanted, "form {form}");
         assert_eq!(gone.is_empty(), !wanted, "form {form}");
     }

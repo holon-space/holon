@@ -5331,6 +5331,87 @@ pub fn older_records() -> Vec<(String, Start, Vec<Action>, Want)> {
                 vec![Rest, OPEN, typed(TextOp::Delete, 1), SAVE, Rest],
                 Want::Nothing,
             ),
+            ("nothing else changed", vec![Rest], Want::Nothing),
+            (
+                "Holon deletes the page, and it comes back",
+                vec![
+                    Rest,
+                    DeletePage,
+                    Rest,
+                    PageBack,
+                    super::fault_cases::release(Kind::Save),
+                ],
+                // The third record from the end has an open write, so the page
+                // gets its file again.
+                match commits {
+                    2 => super::page_deleted::WENT_AT_START,
+                    _ => Want::Nothing,
+                },
+            ),
+            (
+                "Holon deletes the page, it comes back, and its file is written",
+                vec![Rest, DeletePage, Rest, PageBack, Rest],
+                Want::Nothing,
+            ),
+            (
+                "the file goes back to its older text",
+                vec![
+                    Rest,
+                    OPEN,
+                    typed(TextOp::Edit, 0),
+                    SAVE,
+                    Rest,
+                    Undo { buffer: 0 },
+                    SAVE,
+                ],
+                match commits {
+                    1 => Want::Nothing,
+                    _ => Want::Has("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+                },
+            ),
+            (
+                "the file goes back to its older text, and Holon changes the line",
+                vec![
+                    Rest,
+                    OPEN,
+                    typed(TextOp::Edit, 0),
+                    SAVE,
+                    Rest,
+                    Undo { buffer: 0 },
+                    SAVE,
+                    holon(HolonOp::Edit, 0),
+                    super::fault_cases::release(Kind::Save),
+                ],
+                match commits {
+                    1 => Want::Nothing,
+                    _ => Want::Has("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+                },
+            ),
+            (
+                "an outside edit after a take-in",
+                vec![
+                    Rest,
+                    OPEN,
+                    typed(TextOp::Edit, 0),
+                    SAVE,
+                    Rest,
+                    typed(TextOp::Edit, 1),
+                    SAVE,
+                ],
+                Want::Nothing,
+            ),
+            (
+                "an outside edit after a write",
+                vec![
+                    Rest,
+                    holon(HolonOp::Edit, 0),
+                    Rest,
+                    OPEN,
+                    typed(TextOp::Edit, 0),
+                    SAVE,
+                ],
+                Want::Nothing,
+            ),
         ] {
             steps.extend([lost.clone(), Rest]);
             cases.push((
@@ -5339,6 +5420,37 @@ pub fn older_records() -> Vec<(String, Start, Vec<Action>, Want)> {
                 steps,
                 want,
             ));
+        }
+        for start in [Start::FileOnly, Start::PageOnly] {
+            for (name, steps) in [
+                ("nothing else changed", vec![Rest]),
+                (
+                    "an outside edit",
+                    vec![Rest, OPEN, typed(TextOp::Edit, 0), SAVE],
+                ),
+                (
+                    "an edit in Holon and one outside",
+                    vec![
+                        Rest,
+                        OPEN,
+                        typed(TextOp::Edit, 0),
+                        SAVE,
+                        holon(HolonOp::Edit, 1),
+                    ],
+                ),
+                ("the page is deleted", vec![Rest, DeletePage]),
+            ] {
+                // The first write of a page saves two commits.
+                if start == Start::PageOnly && commits > 2 {
+                    continue;
+                }
+                cases.push((
+                    format!("the first record loses {commits} commits, {start:?}: {name}"),
+                    start,
+                    [steps, vec![lost.clone(), Rest]].concat(),
+                    Want::Nothing,
+                ));
+            }
         }
     }
     cases

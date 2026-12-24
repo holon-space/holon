@@ -10,6 +10,7 @@ use holon_api::BlockWriteField;
 use holon_api::RenderLoss;
 use holon_api::Value;
 
+use crate::file_port::DiskSeen;
 use crate::file_port::FileChange;
 use crate::file_port::SlotName;
 use crate::format::FormatVersion;
@@ -32,6 +33,9 @@ pub struct FileRecord {
     /// has a [`Refusal`] then.
     pub page: PageId,
     pub base: Base,
+    /// The path at which `base` was the text of the file, when it is another
+    /// one: a person renamed the file, and no take-in has seen the new name.
+    pub base_file: Option<FileKey>,
     /// The version of the store that this record was made with. `None`: not
     /// known, so no line counts as deleted in the store.
     pub store: Option<StoreVersion>,
@@ -56,6 +60,9 @@ pub struct FileRecord {
     /// and a text that it replaces is kept. Only a take-in or a write that
     /// ended well takes the mark away.
     pub being_taken_in: Option<TakenText>,
+    /// The title that this take-in takes from the page and that no file shows.
+    /// The user learns it when the store does not have it any more.
+    pub old_title: Option<String>,
     pub open_write: Option<OpenWrite>,
     /// Only the lines that are not plain.
     pub lines: BTreeMap<LineId, LineMark>,
@@ -301,6 +308,28 @@ impl Hidden {
 pub struct KeptRow {
     pub at: FileKey,
     pub lost: Vec<RenderLoss>,
+    pub saved: WallTime,
+}
+
+impl KeptRow {
+    /// The row of the copy after this one lands on `old`. The same text of a
+    /// page makes no second copy, so one copy can stand for values that went at
+    /// two times.
+    pub fn over(mut self, old: Option<&Self>) -> Self {
+        let old = old.map(|old| old.lost.clone()).unwrap_or_default();
+        let mut lost = planted_faults::fault!(
+            "holon-file-sync::a-second-copy-with-the-same-text-takes-the-earlier-values-away",
+            old,
+            Vec::new()
+        );
+        for loss in self.lost {
+            if !lost.contains(&loss) {
+                lost.push(loss);
+            }
+        }
+        self.lost = lost;
+        self
+    }
 }
 
 /// One entry for a line, over all files.
@@ -310,6 +339,9 @@ pub enum LineNote {
     PutBack { line: LineId, seen: TextHash },
     /// Holon's side stood over what the file said.
     Overruled { line: LineId, what: Overruled },
+    /// A new name of its file took the place of this title, which no name of
+    /// the file showed.
+    OldTitle { page: PageId, title: String },
     /// A saved text lacks these lines, and nothing says whether its user
     /// deleted them or never saw them: they stay. One entry for each text: of
     /// the page (`by` is `None`) and of each slot.
@@ -374,8 +406,6 @@ pub enum Cause {
     /// The file of a shared page has no base, and the store does not hold the
     /// page: the file can be the only copy.
     ShareNotHere,
-    /// The file of a shared page brings in a line of another page.
-    LineOfAnotherPage { line: LineId, page: PageId },
     /// The title of the page gives no path.
     NoPath(Reason),
     /// Another page has this path.
@@ -403,6 +433,16 @@ pub enum Row {
     OnDisk(FileKey),
     Page(PageId),
     Slot(SlotName),
+    /// The file waits until no other file has this path, the one of its page.
+    FreePath(FileKey),
+}
+
+/// Its row went with the last commits of the records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostSlot {
+    pub name: SlotName,
+    /// Read as [`crate::file_port::FilePort::read_slot`] does.
+    pub now: DiskSeen,
 }
 
 /// All that a start finds. A part that cannot be read says so in its own row
@@ -416,7 +456,7 @@ pub struct Loaded {
     pub kept: Vec<KeptRow>,
     pub notes: Vec<LineNote>,
     /// Files in a slot folder that no row names.
-    pub lost_slots: Vec<SlotName>,
+    pub lost_slots: Vec<LostSlot>,
     /// The saved notes were damaged and are moved aside.
     pub notes_lost: Option<Reason>,
     /// One for each saved row that cannot be read and that no record stands
@@ -426,13 +466,15 @@ pub struct Loaded {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordChange {
-    /// Sets only [`FileRecord::being_taken_in`] in the saved row. A file
+    /// Sets only [`FileRecord::being_taken_in`] in the saved row, and
+    /// [`FileRecord::old_title`] when it has one. A file
     /// without a record gets a row that a later load leaves out: without a base
     /// no line is deleted and each replaced text is kept, with the mark or
     /// without it. The sender has compared `text` with the mark that is saved.
     Mark {
         file: FileKey,
         text: TakenText,
+        old_title: Option<String>,
     },
     /// The whole record.
     Record(Arc<FileRecord>),
@@ -458,10 +500,15 @@ pub enum RecordChange {
         line: LineId,
         at: WallTime,
     },
-    /// In the same save as the mark of the take-in that makes the copy.
+    /// In the same save as the mark of the take-in that makes the copy. Goes in
+    /// [`KeptRow::over`] the row of the copy.
     Kept(KeptRow),
-    /// The copy is gone.
-    EndKept(FileKey),
+    /// The copy is gone. Ends only the row of this time, as
+    /// [`RecordChange::EndHidden`].
+    EndKept {
+        copy: FileKey,
+        saved: WallTime,
+    },
     Notes(Vec<LineNote>),
     /// The history entry of a page that a file brought in.
     History {

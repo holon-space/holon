@@ -118,7 +118,7 @@ fn notes_of(made: &BTreeSet<LineId>, notes: &[LineNote], facts: &Facts<'_>) -> V
                 false,
                 true
             ),
-            LineNote::MovedTo { .. } => false,
+            LineNote::OldTitle { .. } | LineNote::MovedTo { .. } => false,
         })
     };
     let without_values: BTreeSet<&LineId> = made
