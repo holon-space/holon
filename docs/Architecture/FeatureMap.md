@@ -395,6 +395,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `fts-query-block-watch-view-create-fails`
 - `half-born-node-never-settles`
 - `hand-authored-renamed-recipe-refusal-not-disclosed-load`
+- `holon-move-lost-at-a-rename`
 - `identity-transfer-in-place-edit-misbound-load`
 - `indent-writes-no-loro-op`
 - `integration-toggle-load`
@@ -497,7 +498,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `wb-d6-stall-resurrects-deleted-line`
 - `wb-d7-stall-splits-edited-line`
 - `wide-e2e-shrinker-list-app-item-missing`
-- `window-stop-in-rename-page-made-anew`
 - `windowed-banner-toast-paint-load-flake`
 - `windowed-breadcrumb-home-bar-keeps-view-root`
 - `windowed-chrome-one-row-timeout-load`
