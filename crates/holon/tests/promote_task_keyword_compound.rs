@@ -243,7 +243,7 @@ async fn an_empty_remainder_promotion_converges_to_an_empty_titled_task() {
         engine.can_undo().await,
         "an empty-titled promotion must be undoable"
     );
-    assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::NoChange);
+    assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::Applied);
     assert_eq!(
         undo_entry_values(&engine, "inverse_ops", "content")
             .await
