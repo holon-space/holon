@@ -13,7 +13,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fluxdi::Injector;
 use holon::navigation::NavigationProvider;
 use holon_api::EntityName;
 use holon_api::EntityUri;
@@ -240,10 +239,9 @@ pub struct IntegrationsOperationProvider {
     store: Arc<IntegrationConfigStore>,
     browser: Arc<dyn BrowserOpener>,
     spawner: Arc<dyn Spawner>,
-    /// Resolved lazily, never at construction: this provider is registered into
-    /// the same `dyn OperationProvider` set as the navigation provider it
-    /// dispatches to, so resolving it at wiring time would be a cycle.
-    injector: Injector,
+    /// `None` in a session without a vault, which binds no block reader.
+    reader: Option<Arc<dyn BlockReader>>,
+    navigation: Arc<NavigationProvider>,
 }
 
 impl IntegrationsOperationProvider {
@@ -252,14 +250,16 @@ impl IntegrationsOperationProvider {
         vm: Arc<IntegrationsSettingsVm>,
         browser: Arc<dyn BrowserOpener>,
         spawner: Arc<dyn Spawner>,
-        injector: Injector,
+        reader: Option<Arc<dyn BlockReader>>,
+        navigation: Arc<NavigationProvider>,
     ) -> Self {
         Self {
             vm,
             store,
             browser,
             spawner,
-            injector,
+            reader,
+            navigation,
         }
     }
 
@@ -293,18 +293,18 @@ impl IntegrationsOperationProvider {
         // Org files carry bare ids; the scheme is added at the boundary, and
         // navigation.focus refuses a target that has none.
         let target = EntityUri::block(&bare_id);
-        let present = self
-            .injector
-            .resolve_async::<dyn BlockReader>()
-            .await
-            .get_block_authoritative(&target)
-            .await
-            .map_err(|e| {
-                format!(
-                    "IntegrationsOperationProvider: looking up '{provider}'s default view \
+        let reader = self.reader.as_ref().ok_or_else(|| {
+            format!(
+                "IntegrationsOperationProvider: '{OPEN_DEFAULT_VIEW}' of '{provider}' needs a \
+                 block reader, and this session has none (it runs without a vault)"
+            )
+        })?;
+        let present = reader.get_block_authoritative(&target).await.map_err(|e| {
+            format!(
+                "IntegrationsOperationProvider: looking up '{provider}'s default view \
                      `{target}`: {e}"
-                )
-            })?;
+            )
+        })?;
         if present.is_none() {
             return Err(format!(
                 "IntegrationsOperationProvider: '{provider}' names `{bare_id}` as its \
@@ -325,9 +325,7 @@ impl IntegrationsOperationProvider {
         // `open_default_view` is the door, and it reaches the focus through the
         // navigation provider's own operation rather than by writing the
         // navigation tables itself.
-        self.injector
-            .resolve_async::<NavigationProvider>()
-            .await
+        self.navigation
             // ALLOW(navigation_execute_op): production op composition, not a test driver
             .execute_operation(&EntityName::new("navigation"), "focus", params)
             .await

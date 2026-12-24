@@ -1254,22 +1254,32 @@ impl Module for McpIntegrationsModule {
         let ops_store = store.clone();
         let ops_vm = settings_vm.clone();
         let ops_browser = self.browser.clone();
-        injector.provide_into_set::<dyn OperationProvider>(Provider::root(move |inj| {
-            Arc::new(
-                crate::integrations_operations::IntegrationsOperationProvider::new(
-                    ops_store.clone(),
-                    ops_vm.clone(),
-                    ops_browser.clone(),
-                    Arc::new(holon_api::spawner::TokioSpawner::new(
-                        tokio::runtime::Handle::try_current().expect(
-                            "[McpIntegrationsModule] the operation provider is resolved off a \
+        injector.provide_into_set::<dyn OperationProvider>(Provider::root_async(move |inj| {
+            let store = ops_store.clone();
+            let vm = ops_vm.clone();
+            let browser = ops_browser.clone();
+            async move {
+                Arc::new(
+                    crate::integrations_operations::IntegrationsOperationProvider::new(
+                        store,
+                        vm,
+                        browser,
+                        Arc::new(holon_api::spawner::TokioSpawner::new(
+                            tokio::runtime::Handle::try_current().expect(
+                                "[McpIntegrationsModule] the operation provider is resolved off a \
                              tokio runtime, so `integration.begin_oauth` would have nowhere to \
                              run its consent flow",
-                        ),
-                    )),
-                    inj.clone(),
-                ),
-            ) as Arc<dyn OperationProvider>
+                            ),
+                        )),
+                        holon_core::resolve_if_bound_async::<
+                            dyn holon_filesystem::sync_ports::BlockReader,
+                        >(&inj, "[McpIntegrationsModule] block reader")
+                        .await,
+                        inj.resolve_async::<holon::navigation::NavigationProvider>()
+                            .await,
+                    ),
+                ) as Arc<dyn OperationProvider>
+            }
         }));
 
         let configs = &loaded.configs;
