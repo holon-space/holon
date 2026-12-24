@@ -55,6 +55,7 @@ use crate::LoroDocumentStore;
 use crate::loro_backend::LoroBackend;
 use crate::loro_document_store::DocScope;
 use crate::shared_tree::SharedTreeStore;
+use crate::typed_splice::carry_marks;
 
 /// Generic operations on Loro blocks.
 ///
@@ -519,6 +520,22 @@ fn rich_content_restore_value(text: &str, marks: &[holon_api::MarkSpan]) -> Valu
     Value::Object(obj)
 }
 
+/// The text and marks of a [`rich_content_restore_value`] payload.
+fn rich_content(obj: &HashMap<String, Value>) -> Result<(String, Vec<holon_api::MarkSpan>)> {
+    let text = obj
+        .get("text")
+        .and_then(|v| v.as_string())
+        .ok_or("set_field('content', Object): missing 'text' string field")?;
+    let marks = obj
+        .get("marks")
+        // ALLOW(jsonb_as_string): payload field, not CDC row.
+        .and_then(|v| v.as_string())
+        .ok_or("set_field('content', Object): missing 'marks' JSON string field")?;
+    let marks = holon_api::marks_from_json(marks)
+        .map_err(|e| format!("set_field('content'): marks JSON parse error: {e}"))?;
+    Ok((text.to_string(), marks))
+}
+
 /// Parse an edge-field write value (`Value::Array` of strings, or `Value::Null`
 /// for the empty set) into owned strings. Fails loud on any non-string entry.
 fn edge_string_targets(value: &Value, field: &str) -> std::result::Result<Vec<String>, String> {
@@ -535,6 +552,79 @@ fn edge_string_targets(value: &Value, field: &str) -> std::result::Result<Vec<St
         other => Err(format!(
             "set_field('{field}'): expected Array of strings, got {other:?}"
         )),
+    }
+}
+
+impl LoroBlockOperations {
+    /// `set_field` of a text that a person typed over `before`. The value is
+    /// the typed text, the text and marks an undo restores, or the marks of
+    /// `before`.
+    async fn set_typed_text(
+        &self,
+        field: &str,
+        before: &Value,
+        params: &StorageEntity,
+    ) -> Result<OperationResult> {
+        let id = params
+            .get("id")
+            .and_then(|v| v.as_string())
+            .ok_or("set_field: missing 'id' parameter")?;
+        let before = before
+            .as_string()
+            .ok_or_else(|| format!("set_field('{field}'): the text before is {before:?}"))?;
+        let value = params
+            .get("value")
+            .ok_or("set_field: missing 'value' parameter")?;
+        let (typed, marks) = match (field, value) {
+            ("content", Value::String(text)) => (text.clone(), None),
+            ("content", Value::Object(obj)) => {
+                let (text, marks) = rich_content(obj)?;
+                (text, Some(marks))
+            }
+            ("marks", Value::Null) => (before.to_string(), Some(Vec::new())),
+            ("marks", Value::String(json)) => (
+                before.to_string(),
+                Some(
+                    holon_api::marks_from_json(json)
+                        .map_err(|e| format!("set_field('marks'): JSON parse error: {e}"))?,
+                ),
+            ),
+            _ => return Err(format!("set_field('{field}'): {value:?} is no typed text").into()),
+        };
+        let block_uri = parse_block_id(id)?;
+        let backend = self.find_doc_for_block(id).await?;
+        let spliced = match backend
+            .splice_block_text(id, before, &typed, marks.as_deref())
+            .await
+        {
+            Ok(spliced) => spliced,
+            Err(ApiError::BlockNotFound { .. }) => return not_held(block_uri),
+            Err(e) => return Err(format!("set_field('{field}'): {e}").into()),
+        };
+        let marks_before = carry_marks(&spliced.old.marks, &spliced.old.text, before)
+            .map_err(|e| format!("set_field('{field}'): the marks of {id}: {e:#}"))?;
+        let inverse = HashMap::from([
+            ("id".to_string(), Value::String(id.to_string())),
+            ("field".to_string(), Value::String("content".to_string())),
+            (
+                "value".to_string(),
+                rich_content_restore_value(before, &marks_before),
+            ),
+            (
+                holon_api::BEFORE_TEXT_PARAM.to_string(),
+                Value::String(typed),
+            ),
+        ]);
+        let changes = vec![FieldDelta::typed_text(
+            id,
+            "content",
+            Value::String(spliced.old.text),
+            Value::String(spliced.new_text),
+        )];
+        Ok(OperationResult::new(
+            changes,
+            block_op("set_field", inverse),
+        ))
     }
 }
 
@@ -718,30 +808,7 @@ impl CrudOperations<Block> for LoroBlockOperations {
                     // Object { text, marks } ⇒ rich update; applies marks via
                     // Peritext.
                     Value::Object(obj) => {
-                        let text = obj
-                            .get("text")
-                            .and_then(|v| v.as_string())
-                            .ok_or_else(|| {
-                                "set_field('content', Object): missing 'text' string field"
-                                    .to_string()
-                            })?
-                            .to_string();
-                        // `obj` is a Value::Object payload (set_field caller
-                        // serialized marks as a JSON string), not a CDC row
-                        // from the jsonb column.
-                        let marks_json = obj
-                            .get("marks")
-                            // ALLOW(jsonb_as_string): payload field, not CDC row.
-                            .and_then(|v| v.as_string())
-                            .ok_or_else(|| {
-                                "set_field('content', Object): missing 'marks' JSON string \
-                                     field"
-                                    .to_string()
-                            })?;
-                        let marks: Vec<holon_api::MarkSpan> =
-                            holon_api::marks_from_json(marks_json).map_err(|e| {
-                                format!("set_field('content'): marks JSON parse error: {e}")
-                            })?;
+                        let (text, marks) = rich_content(obj)?;
                         backend
                             .update_block_marked(id, &text, &marks)
                             .await
@@ -1842,6 +1909,9 @@ impl OperationProvider for LoroBlockOperations {
                 .ok_or("block set_field: missing 'field' parameter")?;
             holon_api::BlockWriteField::parse(field)
                 .map_err(|e| format!("intent boundary: {e}"))?;
+            if let Some(before) = params.get(holon_api::BEFORE_TEXT_PARAM) {
+                return self.set_typed_text(field, before, &params).await;
+            }
         }
 
         // Try CRUD operations

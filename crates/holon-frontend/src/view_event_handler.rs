@@ -108,6 +108,11 @@ impl ViewEventHandler {
         self.original_value = value;
     }
 
+    /// The text the next commit is measured against.
+    pub(crate) fn baseline(&self) -> &str {
+        &self.original_value
+    }
+
     /// Declare whether a per-keystroke Loro content writer is active for this
     /// editor (see [`Self::loro_content_writer`]). The GPUI/TUI frontends call
     /// this with `true` once `BuilderServices::editable_text` resolves a

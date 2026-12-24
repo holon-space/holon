@@ -153,6 +153,7 @@ async fn a_keystroke_does_not_wait_behind_a_held_write_on_another_block() {
     let keystroke = engine.commit_keystroke(SourceKeystroke {
         id: TYPED.into(),
         source: "typed while another block is written".into(),
+        before: TYPED.into(),
         write_seq: None,
     });
     assert_eq!(
@@ -234,6 +235,7 @@ async fn a_keystroke_of_a_uri_does_not_wait_behind_a_held_write_of_the_same_uri(
         let keystroke = engine.commit_keystroke(SourceKeystroke {
             id: TYPED.into(),
             source: text.into(),
+            before: TYPED.into(),
             write_seq: None,
         });
         assert_eq!(
@@ -273,6 +275,7 @@ async fn a_held_create_claims_its_row_and_parent_only() {
     let unrelated = engine.commit_keystroke(SourceKeystroke {
         id: TYPED.into(),
         source: "typed during a create elsewhere".into(),
+        before: TYPED.into(),
         write_seq: None,
     });
     assert_eq!(
@@ -288,6 +291,7 @@ async fn a_held_create_claims_its_row_and_parent_only() {
     let on_parent = tokio::spawn(engine.commit_keystroke(SourceKeystroke {
         id: HELD.into(),
         source: "typed into the parent".into(),
+        before: HELD.into(),
         write_seq: None,
     }));
     assert_eq!(
@@ -324,6 +328,7 @@ async fn a_keystroke_on_the_anchor_waits_behind_a_held_move() {
     let keystroke = tokio::spawn(engine.commit_keystroke(SourceKeystroke {
         id: TYPED.into(),
         source: "typed into the anchor".into(),
+        before: TYPED.into(),
         write_seq: None,
     }));
     assert_eq!(
@@ -357,6 +362,7 @@ async fn assert_a_keystroke_on_waits_behind(
     let keystroke = tokio::spawn(engine.commit_keystroke(SourceKeystroke {
         id: subject.into(),
         source: format!("typed into {subject}"),
+        before: subject.into(),
         write_seq: None,
     }));
     assert_eq!(
@@ -418,6 +424,7 @@ async fn a_keystroke_waits_behind_a_held_write_on_its_own_block() {
     let keystroke = tokio::spawn(engine.commit_keystroke(SourceKeystroke {
         id: HELD.into(),
         source: "typed after the held write".into(),
+        before: HELD.into(),
         write_seq: None,
     }));
     assert_eq!(
@@ -525,6 +532,7 @@ async fn an_unrelated_keystroke_during_a_held_40_row_patch_finishes() {
     let keystroke = engine.commit_keystroke(SourceKeystroke {
         id: TYPED.into(),
         source: "typed during the patch".into(),
+        before: TYPED.into(),
         write_seq: None,
     });
     assert_eq!(

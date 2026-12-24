@@ -117,6 +117,8 @@ impl OpOutcome {
 pub struct SourceKeystroke {
     pub id: String,
     pub source: String,
+    /// The source line the editor held before the key.
+    pub before: String,
     /// The editor's ordering token, forwarded to the content write so the
     /// editor recognises its own echo.
     pub write_seq: Option<i64>,

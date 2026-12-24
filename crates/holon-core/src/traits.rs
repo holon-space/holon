@@ -358,6 +358,9 @@ pub enum DeltaFingerprint {
     /// The change is an edge/junction write with no readable column: record it
     /// in history, but never put it in a staleness precondition.
     HistoryOnly,
+    /// A text a person typed: its inverse finds its place in whatever text is
+    /// stored then, so only the entity itself has to be there still.
+    EntityExists,
 }
 
 /// Represents a single field change with old and new values.
@@ -407,6 +410,21 @@ impl FieldDelta {
             old_value,
             new_value,
             fingerprint: DeltaFingerprint::HistoryOnly,
+        }
+    }
+}
+
+impl FieldDelta {
+    /// The change of a text by the letters a person typed.
+    pub fn typed_text(
+        entity_id: impl Into<String>,
+        field: impl Into<String>,
+        old_value: Value,
+        new_value: Value,
+    ) -> Self {
+        Self {
+            fingerprint: DeltaFingerprint::EntityExists,
+            ..Self::new(entity_id, field, old_value, new_value)
         }
     }
 }
