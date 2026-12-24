@@ -71,7 +71,7 @@ serde_yaml.workspace = true
 tempfile.workspace = true
 # `io-util`/`net`: the shopping tests drive the real `rest` transport against a
 # hand-rolled local mock HTTP server, so no HTTP-server dependency is pulled in.
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "test-util"] }
 toml.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

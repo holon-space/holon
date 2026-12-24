@@ -12,7 +12,8 @@
 //! @pbt kind harness
 //! @pbt covers move-guard-no-turso — the machinery-containment refusal, its
 //! class-matched confirmation, and the unseen-block Confirm all reach a
-//! verdict with no Turso service in the container
+//! verdict with no Turso service in the container; without a profile resolver
+//! the verdict is an error, not an endless wait
 //! @pbt overlaps move_guard_policy — same policy against a REAL Turso
 //! container; this file pins the storage-blind half
 
@@ -187,23 +188,27 @@ impl BlockOrdering for NoOrdering {
 /// A container with the backend-blind seams and NOTHING Turso. The guard holds
 /// the profiles weakly, so the caller keeps them.
 async fn guard() -> (MoveGuard, Arc<dyn ProfileResolving>) {
+    let resolver = resolver_from(&forest());
+    let profiles = LateService::new();
+    profiles.fill(&resolver);
+    (guard_over(Arc::new(profiles)).await, resolver)
+}
+
+async fn guard_over(profiles: Arc<LateService<dyn ProfileResolving>>) -> MoveGuard {
     let blocks = forest();
-    let resolver = resolver_from(&blocks);
     let reader: Arc<dyn BlockReader> = Arc::new(ForestReader { blocks });
     let injector = Injector::root();
     injector.provide::<dyn BlockReader>(Provider::root(move |_| reader.clone()));
     injector.provide::<dyn BlockOrdering>(Provider::root(|_| {
         Arc::new(NoOrdering) as Arc<dyn BlockOrdering>
     }));
-    let profiles = Arc::new(LateService::<dyn ProfileResolving>::new());
-    profiles.fill(&resolver);
     injector
         .provide::<LateService<dyn ProfileResolving>>(Provider::root(move |_| profiles.clone()));
     let registry = Arc::new(
         holon_capability::registry::shipped_profiles()
             .expect("the shipped capability profiles must parse"),
     );
-    (MoveGuard::new(&injector, registry).await, resolver)
+    MoveGuard::new(&injector, registry).await
 }
 
 async fn verdict(
@@ -212,6 +217,17 @@ async fn verdict(
     destination: &str,
     confirm_break: Option<&str>,
 ) -> NetVerdict {
+    check(guard, id, destination, confirm_break)
+        .await
+        .expect("the guard reaches a verdict without Turso")
+}
+
+async fn check(
+    guard: &MoveGuard,
+    id: &str,
+    destination: &str,
+    confirm_break: Option<&str>,
+) -> OrderingResult<NetVerdict> {
     let mut params: HashMap<Arc<str>, Value> = HashMap::new();
     params.insert(Arc::from("id"), Value::String(id.to_string()));
     params.insert(
@@ -233,7 +249,6 @@ async fn verdict(
             confirmation,
         })
         .await
-        .expect("the guard reaches a verdict without Turso")
 }
 
 fn assert_machinery_refusal(verdict: NetVerdict) {
@@ -292,4 +307,19 @@ async fn an_unseen_block_is_confirmed_without_turso() {
         NetVerdict::Confirm => {}
         NetVerdict::Refuse(r) => panic!("unseen block must confirm, got refusal: {}", r.reason),
     }
+}
+
+/// Not property-based: the one input is a place that nobody fills. The paused
+/// clock passes the limit at once.
+#[tokio::test(start_paused = true)]
+async fn a_guard_without_an_engine_names_the_service_it_waited_for() {
+    let guard = guard_over(Arc::new(LateService::new())).await;
+    let Err(error) = check(&guard, "block:trigger", "block:page-b", None).await else {
+        panic!("the guard reached a verdict without profiles");
+    };
+    let text = error.to_string();
+    assert!(
+        text.starts_with("move_block: nothing built") && text.contains("ProfileResolving"),
+        "{text}"
+    );
 }

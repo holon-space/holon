@@ -7,6 +7,11 @@ use anyhow::Context as _;
 use anyhow::Result;
 use tokio::sync::watch;
 
+/// The same bound as the wait of a DDL statement for its dependencies: it only
+/// tells a service that nobody builds from one that is slow to build.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const BUILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The place a container keeps for `T` until `T`'s factory ends. A part of `T`
 /// takes a [`LateRef`] from it, because the finished `T` cannot exist when the
 /// part is built.
@@ -45,14 +50,22 @@ impl<T: ?Sized> Clone for LateRef<T> {
 
 impl<T: ?Sized> LateRef<T> {
     /// The service, after a wait for its factory when that still runs. `user`
-    /// names the operation in the error of a service that is gone.
+    /// names the operation in the error of a service that is gone or that
+    /// nobody builds.
     pub async fn get(&self, user: &str) -> Result<Arc<T>> {
         let name = std::any::type_name::<T>();
-        let service = self
-            .0
-            .clone()
-            .wait_for(Option::is_some)
+        let mut place = self.0.clone();
+        let filled = place.wait_for(Option::is_some);
+        // The browser's main thread has no tokio timer.
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let filled = tokio::time::timeout(BUILD_LIMIT, filled)
             .await
+            .with_context(|| {
+                format!("{user}: nothing built {name} in this container within {BUILD_LIMIT:?}")
+            })?;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let filled = filled.await;
+        let service = filled
             .with_context(|| format!("{user}: the container ended before it built {name}"))?
             .clone()
             .expect("the wait ends on a filled place");
