@@ -17,6 +17,7 @@ use holon::core::sql_operation_provider::SqlOperationProvider;
 use holon::di::test_helpers::create_test_engine_with_providers;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon::storage::TursoSinkReader;
+use holon_api::BEFORE_TEXT_PARAM;
 use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::StorageEntity;
@@ -123,6 +124,7 @@ fn fixed_cases() -> Vec<Case> {
         other: None,
     };
     let with_other = |write, at: usize| Case {
+        base: "ab".to_string(),
         other: Some((write, at)),
         ..words.clone()
     };
@@ -193,10 +195,6 @@ impl Counts {
             ("pieces that start with a space", &self.starts_with_space),
             ("source blocks", &self.source_blocks),
             (
-                "writes of another writer that stop",
-                &self.other_write_stops,
-            ),
-            (
                 "writes of another writer that pass",
                 &self.other_write_passes,
             ),
@@ -206,6 +204,9 @@ impl Counts {
             println!("COUNT {mode:?} {name}: {n}");
             assert!(n > 0, "{mode:?}: no {name} was drawn");
         }
+        let stops = self.other_write_stops.load(Ordering::Relaxed);
+        println!("COUNT {mode:?} writes of another writer that stop: {stops}");
+        assert_eq!(stops > 0, mode == Mode::SqlOnly, "{mode:?}: {stops} stops");
     }
 }
 
@@ -308,12 +309,17 @@ impl Rig {
         }
     }
 
-    async fn type_text(&self, id: &str, text: &str) {
+    async fn type_text(&self, id: &str, before: &str, text: &str) {
         self.engine
             .execute_operation(
                 &block(),
                 "set_field",
-                params(&[("id", id), ("field", "content"), ("value", text)]),
+                params(&[
+                    ("id", id),
+                    ("field", "content"),
+                    ("value", text),
+                    (BEFORE_TEXT_PARAM, before),
+                ]),
                 OpOrigin::User,
             )
             .await
@@ -413,8 +419,9 @@ impl Rig {
         };
         let mut typed = case.base.clone();
         for piece in &case.pieces {
+            let before = typed.clone();
             typed.push_str(piece);
-            self.type_text(&id, &typed).await;
+            self.type_text(&id, &before, &typed).await;
             steps.wrote(&typed, authority_form(&typed));
             prop_assert_eq!(self.held(&id).await, authority_form(&typed), "typed, held");
             prop_assert_eq!(self.stored(&id).await, form(&typed), "typed, stored");
@@ -438,20 +445,30 @@ impl Rig {
             .chain((1..=n).map(|to| ("redo", to)));
         let other = case
             .other
-            .filter(|_| n > 0)
+            // Without a letter between them, the letters or spaces of two
+            // writers have no fixed order.
+            .filter(|_| n > 0 && (self.loro.is_none() || !case.base.trim().is_empty()))
             .map(|(write, at)| (write, at % (2 * n)));
         let mut text_now = steps.texts[n].clone();
+        // With Loro a press moves only the person's letters, and the other
+        // writer's stay around them.
+        let mut around = ("", "");
         for (press, (way, to)) in walk.enumerate() {
             if let Some((write, _)) = other.filter(|(_, at)| *at == press) {
                 let now = self.held(&id).await;
-                let beside = match write {
-                    OtherWrite::Letters => format!("z{now}"),
-                    OtherWrite::RemovedSpaces if case.source => format!("{now} "),
-                    OtherWrite::RemovedSpaces => format!(" {now} "),
+                let (front, back) = match write {
+                    OtherWrite::Letters => ("z", ""),
+                    // Behind the typed text a redo can land on either side.
+                    OtherWrite::RemovedSpaces if self.loro.is_some() => (" ", ""),
+                    OtherWrite::RemovedSpaces if case.source => ("", " "),
+                    OtherWrite::RemovedSpaces => (" ", " "),
                 };
+                let beside = format!("{front}{now}{back}");
                 self.write_beside(&id, &beside).await;
                 text_now = authority_form(&beside);
-                if write == OtherWrite::Letters {
+                if self.loro.is_some() {
+                    around = (front, back);
+                } else if write == OtherWrite::Letters {
                     let outcome = self.press(way).await;
                     prop_assert!(
                         matches!(outcome, UndoOutcome::StaleDropped { .. }),
@@ -464,7 +481,7 @@ impl Rig {
                 }
                 Counts::add(&counts.other_write_passes, 1);
             }
-            let want = &steps.texts[to];
+            let want = &format!("{}{}{}", around.0, steps.texts[to], around.1);
             // The other writer's spaces can be the very text of this step.
             let expected = if text_now == *want {
                 UndoOutcome::NoChange
