@@ -1401,7 +1401,7 @@ impl Module for OrgModeModule {
                     holon_capability::registry::shipped_profiles()
                         .expect("the shipped capability profiles must parse"),
                 );
-                Arc::new(crate::move_guard::MoveGuard::new(resolver, registry))
+                Arc::new(crate::move_guard::MoveGuard::new(&resolver, registry).await)
                     as Arc<dyn holon::api::net_guard::NetGuard>
             },
         ));

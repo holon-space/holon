@@ -24,6 +24,8 @@ use holon::api::net_guard::NetGuard;
 use holon::api::net_guard::NetGuardOp;
 use holon::api::net_guard::NetRefusal;
 use holon::api::net_guard::NetVerdict;
+use holon::di::LateRef;
+use holon::di::LateService;
 use holon_api::EntityUri;
 use holon_api::live_data::home_by::DurableFormat;
 use holon_api::live_data::home_by::HomeAuthority;
@@ -59,27 +61,35 @@ struct Subject {
 }
 
 pub struct MoveGuard {
-    /// Resolved lazily, never at construction: this guard is consulted from
-    /// inside the dispatcher, so resolving the dispatcher's own dependencies
-    /// at wiring time would be a cycle.
-    injector: Injector,
+    reader: Arc<dyn BlockReader>,
+    ordering: Arc<dyn BlockOrdering>,
+    /// Late: the resolver reads the catalog of the dispatcher this guard is a
+    /// part of.
+    profiles: LateRef<dyn ProfileResolving>,
+    /// `None` when the projection is the write authority.
+    write_authority: Option<Arc<dyn WriteAuthorityReads>>,
     registry: Arc<ProfileRegistry>,
 }
 
 impl MoveGuard {
-    pub fn new(injector: Injector, registry: Arc<ProfileRegistry>) -> Self {
-        Self { injector, registry }
+    pub async fn new(injector: &Injector, registry: Arc<ProfileRegistry>) -> Self {
+        Self {
+            reader: injector.resolve_async::<dyn BlockReader>().await,
+            ordering: injector.resolve_async::<dyn BlockOrdering>().await,
+            profiles: injector
+                .resolve::<LateService<dyn ProfileResolving>>()
+                .reference(),
+            write_authority: holon_core::resolve_if_bound_async::<dyn WriteAuthorityReads>(
+                injector,
+                "[MoveGuard] block write authority",
+            )
+            .await,
+            registry,
+        }
     }
 
-    async fn reader(&self) -> Arc<dyn BlockReader> {
-        self.injector.resolve_async::<dyn BlockReader>().await
-    }
-
-    async fn authority(&self) -> BlockHomeAuthority {
-        BlockHomeAuthority::new(
-            self.reader().await,
-            self.injector.resolve_async::<dyn BlockOrdering>().await,
-        )
+    fn authority(&self) -> BlockHomeAuthority {
+        BlockHomeAuthority::new(self.reader.clone(), self.ordering.clone())
     }
 
     /// The subject's block, or `None` when the store does not hold it yet.
@@ -94,8 +104,7 @@ impl MoveGuard {
     /// carries both storage arms (D10: no Turso required).
     async fn subject(&self, id: &EntityUri) -> Result<Option<Subject>> {
         let Some(block) = self
-            .reader()
-            .await
+            .reader
             .get_block_authoritative(id)
             .await
             .map_err(|e| format!("net guard: classifying `{id}`: {e}"))?
@@ -127,9 +136,9 @@ impl MoveGuard {
             },
         );
         let computed = self
-            .injector
-            .resolve_async::<dyn ProfileResolving>()
-            .await
+            .profiles
+            .get(MOVE_BLOCK_OP)
+            .await?
             .resolve_computed_only(
                 &row,
                 &holon_api::render_requirements::RenderRequirements::none(),
@@ -194,7 +203,6 @@ impl MoveGuard {
         let mut memo = HomeBurstMemo::default();
         Ok(self
             .authority()
-            .await
             .locate(id.as_str(), &mut memo)
             .await
             .map_err(|e| format!("net guard: locating destination `{id}`: {e}"))?)
@@ -204,24 +212,15 @@ impl MoveGuard {
     /// projection exists (Loro), a block the running compound just created is
     /// held there before the projection reflects it — wait for the projection.
     async fn await_projection_of(&self, id: &EntityUri) -> Result<()> {
-        let authority = match self
-            .injector
-            .try_resolve_async::<dyn WriteAuthorityReads>()
-            .await
-        {
-            Ok(authority) => authority,
+        let Some(authority) = &self.write_authority else {
             // The projection IS the write authority, so its miss is final.
-            Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => return Ok(()),
-            Err(e) => {
-                return Err(format!("net guard: resolving the block write authority: {e}").into());
-            }
+            return Ok(());
         };
         if !authority.block_exists(id).await? {
             return Ok(());
         }
         let caught_up = self
-            .reader()
-            .await
+            .reader
             .wait_for_blocks_in_feed(&[id.to_string()], PROJECTION_CATCH_UP_MS)
             .await;
         if !caught_up {

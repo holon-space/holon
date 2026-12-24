@@ -4,7 +4,7 @@
 //! (`block_profile.yaml`'s `is_program`), not a private SQL restatement.
 //!
 //! The container here is deliberately bare: no DbHandle, no QueryableCache,
-//! no matview manager. The guard gets the two backend-blind seams a Loro-only
+//! no matview manager. The guard gets the backend-blind seams a Loro-only
 //! session would wire — a `BlockReader` over an in-memory forest and a
 //! `ProfileResolving` whose `rule_sibling` lookup is fed by
 //! `LiveEntitySpec::live_data_from_blocks`, the production CDC-free arm.
@@ -28,10 +28,13 @@ use holon::api::net_guard::NetGuard;
 use holon::api::net_guard::NetGuardOp;
 use holon::api::net_guard::NetVerdict;
 use holon::api::net_guard::RefusalClass;
+use holon::di::LateService;
 use holon_api::EntityUri;
 use holon_api::Value;
 use holon_api::block::Block;
 use holon_app::move_guard::MoveGuard;
+use holon_core::Result as OrderingResult;
+use holon_core::block_ordering::BlockOrdering;
 use holon_filesystem::BlockReader;
 use holon_profiles::LiveEntitySpec;
 use holon_profiles::ProfileResolver;
@@ -145,19 +148,62 @@ fn resolver_from(blocks: &[Block]) -> Arc<dyn ProfileResolving> {
     ))
 }
 
-/// A container with the two backend-blind seams and NOTHING Turso.
-fn guard() -> MoveGuard {
+/// The guard is built with an ordering, and no case here reaches it.
+struct NoOrdering;
+
+#[async_trait]
+impl BlockOrdering for NoOrdering {
+    async fn place(
+        &self,
+        _: &EntityUri,
+        _: &EntityUri,
+        _: Option<&EntityUri>,
+    ) -> OrderingResult<()> {
+        unimplemented!("no verdict of this file locates a destination")
+    }
+    async fn prev_sibling(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        unimplemented!("no verdict of this file locates a destination")
+    }
+    async fn next_sibling(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        unimplemented!("no verdict of this file locates a destination")
+    }
+    async fn first_child(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        unimplemented!("no verdict of this file locates a destination")
+    }
+    async fn last_child(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        unimplemented!("no verdict of this file locates a destination")
+    }
+    async fn children(&self, _: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
+        unimplemented!("no verdict of this file locates a destination")
+    }
+    async fn update_in_tree(&self, _: holon_api::StorageEntity) -> OrderingResult<()> {
+        unimplemented!("no verdict of this file locates a destination")
+    }
+    async fn delete_in_tree(&self, _: holon_api::StorageEntity) -> OrderingResult<()> {
+        unimplemented!("no verdict of this file locates a destination")
+    }
+}
+
+/// A container with the backend-blind seams and NOTHING Turso. The guard holds
+/// the profiles weakly, so the caller keeps them.
+async fn guard() -> (MoveGuard, Arc<dyn ProfileResolving>) {
     let blocks = forest();
     let resolver = resolver_from(&blocks);
     let reader: Arc<dyn BlockReader> = Arc::new(ForestReader { blocks });
     let injector = Injector::root();
     injector.provide::<dyn BlockReader>(Provider::root(move |_| reader.clone()));
-    injector.provide::<dyn ProfileResolving>(Provider::root(move |_| resolver.clone()));
+    injector.provide::<dyn BlockOrdering>(Provider::root(|_| {
+        Arc::new(NoOrdering) as Arc<dyn BlockOrdering>
+    }));
+    let profiles = Arc::new(LateService::<dyn ProfileResolving>::new());
+    profiles.fill(&resolver);
+    injector
+        .provide::<LateService<dyn ProfileResolving>>(Provider::root(move |_| profiles.clone()));
     let registry = Arc::new(
         holon_capability::registry::shipped_profiles()
             .expect("the shipped capability profiles must parse"),
     );
-    MoveGuard::new(injector, registry)
+    (MoveGuard::new(&injector, registry).await, resolver)
 }
 
 async fn verdict(
@@ -201,13 +247,13 @@ fn assert_machinery_refusal(verdict: NetVerdict) {
 
 #[tokio::test]
 async fn a_triggers_move_out_of_its_rule_refuses_without_turso() {
-    let guard = guard();
+    let (guard, _profiles) = guard().await;
     assert_machinery_refusal(verdict(&guard, "block:trigger", "block:page-b", None).await);
 }
 
 #[tokio::test]
 async fn a_rule_heads_move_out_of_its_heading_refuses_without_turso() {
-    let guard = guard();
+    let (guard, _profiles) = guard().await;
     assert_machinery_refusal(verdict(&guard, "block:rule-head", "block:page-b", None).await);
 }
 
@@ -216,13 +262,13 @@ async fn a_rule_heads_move_out_of_its_heading_refuses_without_turso() {
 /// old SQL sibling-scan did.
 #[tokio::test]
 async fn top_level_machinery_under_the_root_sentinel_refuses_without_turso() {
-    let guard = guard();
+    let (guard, _profiles) = guard().await;
     assert_machinery_refusal(verdict(&guard, "block:top-trigger", "block:page-b", None).await);
 }
 
 #[tokio::test]
 async fn a_class_matched_confirmation_carries_the_move_without_turso() {
-    let guard = guard();
+    let (guard, _profiles) = guard().await;
     let v = verdict(
         &guard,
         "block:trigger",
@@ -240,7 +286,7 @@ async fn a_class_matched_confirmation_carries_the_move_without_turso() {
 /// refused on a guess. Same contract as the Turso arm's unseen-projection row.
 #[tokio::test]
 async fn an_unseen_block_is_confirmed_without_turso() {
-    let guard = guard();
+    let (guard, _profiles) = guard().await;
     let v = verdict(&guard, "block:ghost", "block:page-b", None).await;
     match v {
         NetVerdict::Confirm => {}

@@ -21,6 +21,7 @@ use tokio::sync::RwLock;
 use super::DatabasePathConfig;
 use super::DbHandleProvider;
 use super::DbHandleProviderImpl;
+use super::LateService;
 use super::TursoBackendProvider;
 use super::TursoBackendProviderImpl;
 use super::lifecycle::preload_startup_views;
@@ -737,17 +738,11 @@ pub fn register_core_services_with_backend(
 
     // The renderer's profile resolver as its own seam, so consumers that must
     // stay storage-blind (the net-guard policies classify through its computed
-    // fields) depend on the trait, not on the Turso-coupled engine. Resolved
-    // lazily at first use, never at wiring time: the guard is consulted from
-    // inside the dispatcher, and the engine's factory resolves the dispatcher.
-    // A no-Turso container provides its own resolver under this same trait.
-    injector.provide::<dyn crate::entity_profile::ProfileResolving>(Provider::root_async(
-        |inj| async move {
-            inj.resolve_async::<BackendEngine>()
-                .await
-                .profile_resolver()
-                .clone()
-        },
+    // fields) depend on the trait, not on the Turso-coupled engine. Late: it
+    // reads the dispatcher's catalog, and the dispatcher is built from the
+    // guard.
+    injector.provide::<LateService<dyn crate::entity_profile::ProfileResolving>>(Provider::root(
+        |_| Shared::new(LateService::new()),
     ));
 
     let backend_for_engine = backend.clone();
@@ -797,7 +792,7 @@ pub fn register_core_services_with_backend(
                 )
                 .await;
 
-                Shared::new(
+                let engine = Shared::new(
                     create_initialized_engine(
                         backend,
                         dispatcher,
@@ -827,7 +822,10 @@ pub fn register_core_services_with_backend(
                         "boot [component=turso stage=engine-resolve]: \
                          BackendEngine initialization failed",
                     ),
-                )
+                );
+                inj.resolve::<LateService<dyn crate::entity_profile::ProfileResolving>>()
+                    .fill(engine.profile_resolver());
+                engine
             }
         })
         .with_dependency::<DbReady<CoreTables>>()

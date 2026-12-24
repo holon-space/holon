@@ -277,7 +277,7 @@ fn destination_capability_clause_cost() {
         );
 
         // ---------------------------------------------------------- the cost
-        let guard = MoveGuard::new(injector.clone(), registry.clone());
+        let guard = MoveGuard::new(&injector, registry.clone()).await;
         let params = move_params(subject.as_str(), destination.as_str());
         let confirmation = Confirmation::parse(&params).expect("confirmation parses");
 

@@ -101,7 +101,7 @@ async fn engine(
                 move |resolver| {
                     let registry = registry.clone();
                     async move {
-                        Arc::new(holon_app::move_guard::MoveGuard::new(resolver, registry))
+                        Arc::new(holon_app::move_guard::MoveGuard::new(&resolver, registry).await)
                             as Arc<dyn holon::api::net_guard::NetGuard>
                     }
                 },
