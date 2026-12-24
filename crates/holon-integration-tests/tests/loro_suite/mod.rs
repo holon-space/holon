@@ -26,6 +26,7 @@ mod loro_sibling_tie_rule;
 mod loro_snapshot_durability;
 mod loro_sync_controller_pbt;
 mod loro_typed_writer_census;
+mod loro_typing_on_two_devices;
 mod loro_unseeded_vault_split;
 mod loro_writes_on_unheld_blocks;
 mod projection_harness;
