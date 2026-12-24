@@ -938,6 +938,7 @@ impl Page {
                 .unwrap();
         }
         if told != Told::First {
+            open_stall(v, &self.path).expect("no notice for a write that is refused");
             reads_nothing_again(v, fs).await;
         }
         let child = v.store.lock().unwrap()[&self.child()].clone();

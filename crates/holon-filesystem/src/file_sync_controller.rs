@@ -13530,26 +13530,6 @@ impl FileSyncController {
     /// Returns `Ok(())` to proceed with the write, `Err` (after quarantining)
     /// to refuse it. Real parse/IO defects propagate as `Err` WITHOUT
     /// quarantining (they are bugs to surface, not removals).
-    /// Would this render pass the removal guard? Same computation as
-    /// [`veto_ungrounded_removals`](Self::veto_ungrounded_removals) with no
-    /// side effects — no quarantine, no ERROR, no `Err`.
-    ///
-    /// This is how a veto-caused quarantine gets disproven. The entry says "one
-    /// render of this file was lossy"; only the guard can say that a later one
-    /// is not, and it cannot say so from behind an early-return that skips it.
-    async fn writeback_render_is_grounded(
-        &self,
-        path: &Path,
-        source: &str,
-        rendered: &str,
-        sanctioned_removals: &HashSet<String>,
-    ) -> Result<bool> {
-        let (verdict, unresolvable) = self
-            .writeback_drops(path, source, rendered, sanctioned_removals)
-            .await?;
-        Ok(verdict.dropped.is_empty() && unresolvable.is_empty())
-    }
-
     async fn veto_ungrounded_removals(
         &mut self,
         path: &Path,

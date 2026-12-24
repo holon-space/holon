@@ -72,6 +72,9 @@ pub const SLUG_INPUT_CHANGED: &str = "SlugInputChanged";
 pub const BEHIND: &str = "Behind";
 pub const TRIED: &str = "Tried";
 pub const SET_ASIDE: &str = "SetAside";
+/// The lines that Holon has told as deleted from the page, which a write may
+/// take out of its file.
+pub const GROUNDS: &str = "Grounds";
 
 pub const READ_DISK: &str = "ReadDisk";
 pub const CATCH_UP_INGEST: &str = "CatchUpIngest";
@@ -212,7 +215,10 @@ fn disk_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
 }
 
 fn store_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
-    write_due(r, s).filter(|c| !was_tried(r, s, CATCH_UP_WRITE, c))
+    let due = write_due(r, s)?;
+    // Read here, so the failure mark of a refused write holds for these only.
+    r.text(GROUNDS, s, "removed");
+    (!was_tried(r, s, CATCH_UP_WRITE, &due)).then_some(due)
 }
 
 fn set_aside(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
@@ -321,6 +327,7 @@ pub fn net_with_retry(backoff: Duration, attempts: u32) -> NetDef {
         .register(SLUG_REFUSED, Class::Process)
         .register(SLUG_INPUT_CHANGED, Class::Process)
         .register(TRIED, Class::Process)
+        .register(GROUNDS, Class::Process)
         .derived(BEHIND, Arc::new(behind))
         .derived(SET_ASIDE, Arc::new(set_aside))
         .transition(

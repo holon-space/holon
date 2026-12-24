@@ -404,6 +404,14 @@ impl FileSyncController {
                 home: canonical.clone(),
             },
         );
+        let removed = self.pending_removals.get(doc).into_iter().flatten();
+        let mut removed: Vec<&str> = removed.map(String::as_str).collect();
+        removed.sort_unstable();
+        self.net.write(
+            wn::GROUNDS,
+            doc.as_str(),
+            wn::content([("removed", &removed.join(" "))]),
+        );
         self.net
             .write(wn::AUTHORITY, doc.as_str(), wn::content([("hash", &hash)]));
         // No write follows for a refused file, and the watcher may have lost
@@ -869,25 +877,17 @@ impl FileSyncController {
                 self.note_quarantine_skip(&path);
                 return unchanged();
             }
-            Some(QuarantineCause::WritebackVeto) => {
-                match self
-                    .writeback_render_is_grounded(&path, &disk_text, &rendered, &sanctioned)
-                    .await
-                {
-                    Ok(true) => self.clear_writeback_quarantine(&canonical, &path),
-                    Ok(false) => {
-                        self.note_quarantine_skip(&path);
-                        return unchanged();
-                    }
-                    Err(e) => return EffectResult::Failed(Cause::definite(format!("{e:#}"))),
-                }
-            }
-            None => {
+            vetoed @ (Some(QuarantineCause::WritebackVeto) | None) => {
                 if let Err(e) = self
                     .veto_ungrounded_removals(&path, &disk_text, &rendered, &sanctioned)
                     .await
                 {
-                    return EffectResult::Failed(Cause::definite(format!("{e:#}")));
+                    let cause = format!("{e:#}");
+                    self.disclose_stall(doc, &path, &cause);
+                    return EffectResult::Failed(Cause::definite(cause));
+                }
+                if vetoed.is_some() {
+                    self.clear_writeback_quarantine(&canonical, &path);
                 }
             }
         }
