@@ -171,9 +171,9 @@ need:
 
 Two rules apply to EVERY sidecar, bundled or not: every call URL (and the MCP
 `transport.http.uri`) must be `https` or a loopback host, enforced again per
-redirect hop; and an auth value must be an optional literal prefix plus exactly
-one `${VAR}` reference, so a literal credential cannot be written into a
-sidecar at all.
+redirect hop; and a sidecar holds no literal credential: `auth.static_token`
+must be one bare `${VAR}` reference, and `holon.auth.value` an optional literal
+prefix plus exactly one.
 
 A file that names a connection but cannot be used — a stale `schema_version`, a
 parse failure, a foreign secret reference, two files claiming one name, a
@@ -183,17 +183,18 @@ loads the `IntegrationConfigStore` from the integrations directory (default
 `{config_dir}/integrations/`, overridable via `HOLON_MCP_INTEGRATIONS_DIR`) and
 registers an `IntegrationSupervisor`. The session factory calls
 `IntegrationSupervisor::start(engine)`, which awaits only local work: it
-discloses superseded, ignored and inert sidecars, populates the
-`integration_state` mirror, records every enabled provider as `Connecting`,
-and spawns one session-scoped task `integration-connect:<name>` per provider.
+discloses superseded, ignored, inert and type-refused sidecars, populates the
+`integration_state` mirror, records inert and type-refused providers as
+`Unavailable` and every other enabled provider as `Connecting`, and spawns one
+session-scoped task `integration-connect:<name>` per connecting provider.
 The factory does not wait for any connect, so no remote system is on the boot
 path. Each task:
 
-1. Expands `${VAR}` references, layered: environment variable first, then an
-   app-settings value whose key matches case-insensitively with `.`/`_` as the
-   same separator (`normalize_var_name`, so the `todoist.api_key` setting
-   resolves `${TODOIST_API_KEY}`); empty string counts as unset. A keychain
-   read that takes longer than 2 s sets the status `WaitingOnKeychain` and
+1. Expands `${VAR}` references, layered: environment variable first, then the
+   OS keychain, then an app-settings value whose key matches
+   case-insensitively with `.`/`_` as the same separator
+   (`normalize_var_name`, so the `todoist.api_key` setting resolves
+   `${TODOIST_API_KEY}`); empty string counts as unset. A keychain read that takes longer than 2 s sets the status `WaitingOnKeychain` and
    raises `IntegrationWaitingOnKeychain` until it returns. An unresolved
    `${VAR}` (the typed `UnresolvedVar` error, `integration_config.rs`) and an
    unusable config are disclosed and set the status `Unavailable`; the session
@@ -206,11 +207,11 @@ path. Each task:
    cancelled. A failed connect is disclosed (`IntegrationConnectFailed`) and
    sets `Unavailable`; an OAuth integration without a token sets `NeedsAuth`.
 3. On connect, installs the integration into the running engine in this order:
-   entity types, FDW tables, clock grains, the sync engine as an added
+   entity types, clock grains, FDW tables, the sync engine as an added
    `MatviewHook`, then its operations into the `OperationDispatcher`
    (`register_provider`), then the write authority of the types it owns and
-   its remote list. The operations come last because the catalog change is
-   what re-renders pages over the integration's tables.
+   its remote list. The operations follow the tables because the catalog change
+   is what re-renders pages over the integration's tables.
 4. Enqueues the initial sync and sets the status `Syncing` (or `Connected` when
    it syncs no entity); later sync batches set the status from the sync health.
    Individual entities re-sync when the MCP server sends resource-update
@@ -292,7 +293,7 @@ generically via `AuthMode::OAuth`).
 
 ### MCP Client Integration (holon-mcp-client)
 
-External systems that expose an MCP server can be integrated without writing Rust code per operation. `holon-mcp-client` connects to any MCP server over Streamable HTTP, reads its tool schemas at runtime, and converts them into `OperationDescriptor`s that plug into Holon's existing `OperationDispatcher`.
+External systems that expose an MCP server can be integrated without writing Rust code per operation. `holon-mcp-client` connects to any MCP server over Streamable HTTP or a child process's stdio, reads its tool schemas at runtime, and converts them into `OperationDescriptor`s that plug into Holon's existing `OperationDispatcher`.
 
 **Location**: `crates/holon-mcp-client/`
 
@@ -307,8 +308,8 @@ MCP Server (e.g. ai.todoist.net/mcp)
 │  McpOperationProvider       │◄────│  YAML Sidecar            │
 │  • descriptors (cached)     │     │  • entity mapping        │
 │  • tool_name_map            │     │  • affected_fields       │
-│  • peer (rmcp connection)   │     │                          │
-│  • _connection (keep-alive) │     │  • preconditions (Rhai)  │
+│  • surface (call seam)      │     │  • effect (write policy) │
+│                             │     │  • undo                  │
 └──────────┬──────────────────┘     │  • param_overrides       │
            │                        └──────────────────────────┘
            │  implements OperationProvider
@@ -320,16 +321,16 @@ MCP Server (e.g. ai.todoist.net/mcp)
 
 | Component                  | File (holon-mcp-client unless noted)  | Purpose                                                                                                                                                                |
 | -------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `McpOperationProvider`     | `mcp_provider.rs`                     | Connects to MCP server, caches `OperationDescriptor`s from tool schemas, executes tools via `call_tool`. Holds `McpRunningService` to keep the connection alive.       |
+| `McpOperationProvider`     | `mcp_provider.rs`                     | Connects to MCP server, caches `OperationDescriptor`s from tool schemas, executes tools via `call_tool`. `McpIntegration.service` holds the `McpRunningService` that keeps the connection alive. |
 | `McpSyncEngine`            | `mcp_sync_engine.rs`                  | Syncs MCP entities into Turso cache tables. Full-diff sync (insert/update/delete) or cursor-based incremental sync. Subscribes to MCP resource-update notifications.  |
 | `McpForeignDataWrapper`    | `mcp_vtable.rs`                       | Turso FDW that translates SQL WHERE constraints into MCP tool parameters for query-time fetch (no background sync required).                                           |
-| `IntegrationFileConfig`    | `integration_config.rs`               | Top-level YAML structure: `transport`, `auth`, `entities`, `tools`. `${VAR}` references expanded from env / app settings.                                             |
+| `IntegrationFileConfig`    | `integration_config.rs`               | Top-level YAML structure: `transport` and `auth` for an MCP server, `utcp` and `holon` for a plain HTTP API, plus the `McpSidecar` sections. `${VAR}` references expanded from env / keychain / app settings. |
 | `McpIntegrationsModule`    | `holon-app/mcp_integrations.rs`       | DI module: loads the enablement store and the YAML dir, registers the `IntegrationSupervisor`.                                                                         |
 | `IntegrationSupervisor`    | `holon-app/mcp_integrations.rs`       | Started by the session factory: connects each enabled integration in its own task and installs it into the running engine on connect; holds the connected `McpIntegration` handles (keeps services alive). |
-| `McpSidecar`               | `mcp_sidecar.rs`                      | Entity and tool annotations parsed from the YAML `entities`/`tools` maps: entity mapping, `affected_fields`, `precondition` (Rhai), `undo` config.   |
-| `RhaiPrecondition`         | `mcp_sidecar.rs`                      | Parse-don't-validate wrapper: Rhai expressions are validated at YAML deserialization time. Invalid syntax fails immediately, not at operation execution.               |
-| `mcp_schema_mapping`       | `mcp_schema_mapping.rs`               | Converts JSON Schema types to `TypeHint` (String, Bool, Number, Enum, EntityId via overrides). Walks `inputSchema.properties` to build `Vec<OperationParam>`.        |
-| `connect_mcp()`            | `mcp_provider.rs`                     | Establishes Streamable HTTP connection to an MCP server, returns `Peer<RoleClient>` + `McpRunningService`.                                                             |
+| `McpSidecar`               | `mcp_sidecar.rs`                      | Entity and tool annotations parsed from the YAML `entities`/`tools` maps: entity mapping, `effect` (write policy), `affected_fields`, `undo` config.   |
+| `RhaiPrecondition`         | `mcp_sidecar.rs`                      | Parse-don't-validate wrapper: Rhai expressions are validated at YAML deserialization time. Invalid syntax fails immediately. The expression is not evaluated: `precondition` is deprecated and guards are relational (ADR 0031). |
+| `mcp_schema_mapping`       | `mcp_schema_mapping.rs`               | Converts JSON Schema types to `TypeHint` (String, Bool, Number, Enum, Object, RowKey, EntityId via overrides). Walks `inputSchema.properties` to build `Vec<OperationParam>`.        |
+| `connect_mcp()`            | `mcp_provider.rs`                     | Establishes Streamable HTTP connection to an MCP server, returns `BudgetedPeer` + `McpRunningService`.                                                             |
 
 #### YAML Sidecar
 
@@ -339,10 +340,13 @@ of truth for the full schema is `IntegrationFileConfig` in
 `integration_config.rs` and `McpSidecar` in `mcp_sidecar.rs`):
 
 ```yaml
-# Transport — one of http or child_process
+schema_version: 2             # SIDECAR_SCHEMA_VERSION of the build
+
+# Transport — one of http or child_process. A plain HTTP API declares `utcp:`
+# and `holon:` instead (see assets/integrations/shopping.yaml).
 transport:
   http:
-    uri: https://ai.todoist.net/mcp      # ${VAR} expanded from env / settings
+    uri: https://ai.todoist.net/mcp      # ${VAR} expanded from env / keychain / settings
   # OR:
   # child_process:
   #   command: npx
@@ -375,38 +379,44 @@ entities:
       list_tool: find-tasks           # MCP tool to call for bulk fetch
       extract_path: tasks             # JSON key in tool response containing array
       list_params: { filter: "all" }  # static params passed to list tool
-      cursor:                         # optional cursor-based incremental sync
+      paginate:                       # follow the pages of one fetch; never stored
         request_param: cursor
         response_field: nextCursor
+      # OR `cursor:` with the same two keys: a sync token kept between syncs
     # OR resource-based sync (list_resource present selects ResourceSync):
     # sync:
     #   list_resource: "tasks://{project_id}"
     #   uri_params: { project_id: "inbox" }
-    # vtable:                         # alternative: foreign table (FDW) on the cache table
-    #   # tool-based mode — SQL WHERE constraints pushed down as tool params:
+    # vtable:                         # foreign table (FDW) beside the cache table
+    #   # tool-based mode — `filter_mapping` columns pushed down as tool params:
     #   search_tool: find-tasks
     #   extract_path: tasks
-    #   # OR resource-based mode — full fetch of a resource URI, NO pushdown:
+    #   # OR resource-based mode — reads a resource URI. A static param is baked
+    #   # into the URI; an empty one is required from the SQL WHERE, as an
+    #   # equality on the column of the same name:
     #   # list_resource: "tasks://{project_id}"
     #   # uri_params: { project_id: "inbox" }
 
-tools:
+# Writes stay off until the file says `writes: enabled` (default: disabled).
+tools:                                # every declared tool needs an `effect:`
   complete-tasks:
     entity: todoist_tasks
+    effect: idempotent                # read | idempotent | keyed (+ key_param) | once_only
     affected_fields: [completed]
-    precondition: "completed == false"  # Rhai expression, validated at parse time
     undo:
       reversible: false
   update-tasks:
     entity: todoist_tasks
+    effect: idempotent
     affected_fields: [content, description, priority, dueString, labels]
-    # param_overrides: { ... }        # per-parameter TypeHint / display overrides
+    # param_overrides: { ... }        # per-parameter `type_hint`
     undo:
       tool: update-tasks              # mirror undo: re-call same tool with old values
       capture: [content, description, priority, dueString, labels]
   add-tasks:
     entity: todoist_tasks
     display_name: Create Task
+    effect: once_only                 # waits for a confirmation by default
     undo:
       reversible: false
 ```
@@ -455,8 +465,9 @@ transitions:
 
 The top-level file is `IntegrationFileConfig`; the `entities` and `tools` maps
 are deserialized into `McpSidecar` (in `holon-mcp-client`).  Tools without sidecar
-entries still appear as operations, but with no gesture bindings (affected_fields,
-preconditions). A tool that declares `triggered_by` fails the load: the context
+entries still appear as operations, but with no `affected_fields` and no undo.
+A connection with a `utcp:` manual and no tool that writes offers no operations.
+A tool that declares `triggered_by` fails the load: the context
 fills a parameter by its role, never by name.
 
 #### Tool Name Normalization
@@ -806,12 +817,16 @@ See [[cc-session:0f3a1c88-…][refactor the matview lease]] for the trail.
 
 **Classification is three-state.** A link target whose text has URI scheme
 shape (RFC 3986: a letter followed by letters/digits/`+`/`-`/`.`, then a
-colon with no space after it) is always an entity link, never a page name:
+colon with no space after it) is never a page name. `http://`, `https://` and
+`mailto:` targets are external links; every other one is an entity link. The
+states:
 
 1. Scheme registered (a declared integration entity, or a built-in such as
    `block:`/`tag:`) → a resolved entity link.
-2. Scheme not registered → an *unknown-scheme* link, rendered muted with the
-   raw URI. It is never turned into a page.
+2. Scheme not registered → an *unknown-scheme* link, which GPUI renders muted
+   with a wavy underline. It is never turned into a page. A path with a
+   scheme-shaped segment (`Areas/cc-session:abc`) is in this class too, but is
+   painted like an ordinary link.
 3. Anything else — no colon, or a colon followed by a space (`[[Ketosis: How
    to lose weight]]`) — is a page link.
 
@@ -841,7 +856,9 @@ link cannot fan out MCP calls.
 view keys on the resolved target id, whatever its scheme, so focusing an
 entity lists every block that links to it. The entity's page is its single
 cache row rendered through the entity's profile, followed by that backlinks
-section — a parameterized query, not a page template.
+section — a parameterized query, not a page template. Today no such page can be
+opened: `navigation.focus` accepts only `block:` targets, and a click on a link
+to an integration entity places the caret.
 
 **Entities stay out of block storage.** A foreign entity never gets a row in
 the block tables: block rows imply an org-file home, CRDT replication, and
@@ -891,12 +908,12 @@ pub async fn watch_ui(engine: Arc<BackendEngine>, block_id: EntityUri)
 
 // crates/holon-frontend/src/lib.rs — frontend dispatches user actions:
 impl FrontendSession {
-    pub async fn execute_operation(
+    pub fn execute_operation(
         &self,
         entity_name: &EntityName,
         op_name: &str,
         params: HashMap<String, Value>,
-    ) -> Result<holon_api::OpOutcome>;
+    ) -> BoxFuture<'static, Result<holon_api::OpOutcome>>;
 }
 ```
 
@@ -911,9 +928,9 @@ an `OperationIntent`, `intent_to_wire()`
 The frontend subscribes to `ViewModel` snapshots produced by
 `ReactiveEngine::watch` (`crates/holon-frontend/src/reactive.rs`) inside the
 worker, and bridges the `WatchEnvelope` messages into a Dioxus signal
-(`frontends/dioxus-web/src/main.rs` `App()`). `WorkerBridge::on_snapshot`
-deserializes each envelope into a `Signal<Option<ViewModel>>`, and `BootState`
-flips to `Ready` only on the first envelope that actually carries a
+(`frontends/dioxus-web/src/main.rs`). The callback given to
+`WorkerBridge::on_snapshot` deserializes each envelope into a
+`Signal<Option<ViewModel>>`, and `BootState` flips to `Ready` only on the first envelope that actually carries a
 projection — a subscription that never delivers must not read as green.
 
 No explicit refresh calls — UI state derives from the change stream, and
