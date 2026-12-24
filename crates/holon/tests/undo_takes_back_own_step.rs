@@ -27,7 +27,7 @@ async fn close(engine: &BackendEngine) {
 fn run(runtime: &Runtime, steps: &[Step]) -> Result<(), TestCaseError> {
     runtime.block_on(async {
         let engine = block_engine().await;
-        create_block(&engine, BLOCK, "sentinel:no_parent", FIRST_TEXT).await;
+        create_blocks(&engine, "sentinel:no_parent").await;
         let result = undo_takes_back_own_steps(
             &engine,
             async || projected(&engine).await.expect("the row"),
