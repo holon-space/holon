@@ -84,10 +84,15 @@ where
             ui.insert(Rectangle::new().background(color(bg)));
         }
         let weight = if s.bold { 700 } else { 400 };
+        let wrap = if s.wrap {
+            TextWrap::Word
+        } else {
+            TextWrap::None
+        };
         ui.insert(
             Text::new(text)
                 .style(style(s.color).weight(weight))
-                .options(TextOptions::new().wrap(TextWrap::None)),
+                .options(TextOptions::new().wrap(wrap)),
         );
     }
 

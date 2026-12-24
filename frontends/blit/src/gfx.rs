@@ -32,6 +32,9 @@ pub struct Style {
     pub color: Rgb,
     pub background: Option<Rgb>,
     pub bold: bool,
+    /// Breaks the text between words at the width of its node, instead of
+    /// cutting it there.
+    pub wrap: bool,
 }
 
 impl Style {
@@ -40,11 +43,17 @@ impl Style {
             color,
             background: None,
             bold: false,
+            wrap: false,
         }
     }
 
     pub const fn bold(mut self) -> Self {
         self.bold = true;
+        self
+    }
+
+    pub const fn wrapped(mut self) -> Self {
+        self.wrap = true;
         self
     }
 
@@ -136,11 +145,16 @@ mod tui {
             } else {
                 TextAttributes::NONE
             };
+            let wrap = if style.wrap {
+                TextWrap::Word
+            } else {
+                TextWrap::None
+            };
             ui.insert(
                 Text::new(text)
                     .color(color(style.color))
                     .attributes(attributes)
-                    .options(TextOptions::new().wrap(TextWrap::None)),
+                    .options(TextOptions::new().wrap(wrap)),
             );
         }
 

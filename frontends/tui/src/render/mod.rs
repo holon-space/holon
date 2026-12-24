@@ -1370,6 +1370,31 @@ mod builder_tests {
         assert!(a < b, "columns must render in sorted-key order");
     }
 
+    proptest::proptest! {
+        /// Every word of an error is readable at every width that holds the
+        /// longest word.
+        #[test]
+        fn an_error_keeps_its_words_and_stays_in_its_width(
+            words in proptest::collection::vec("[a-zäß`_]{1,12}", 1..20),
+            width in 12usize..60,
+        ) {
+            let node = ReactiveViewModel::error("list", words.join(" "));
+            let message = format!("⚠ {}", node.prop_str("message").unwrap());
+            let mut ops = RenderOpIRVec::new();
+            let consumed = render_error(&node, &mut ops, 3, 2, width);
+            let lines: Vec<String> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    r3bl_tui::RenderOpIR::PaintTextWithAttributes(text, _) => Some(text.to_string()),
+                    _ => None,
+                })
+                .collect();
+            proptest::prop_assert_eq!(lines.len(), consumed);
+            proptest::prop_assert!(lines.iter().all(|line| display_width(line) <= width));
+            proptest::prop_assert_eq!(lines.join(" "), message);
+        }
+    }
+
     #[test]
     fn table_row_with_no_data_paints_nothing() {
         let node = ReactiveViewModel::element("table_row", data_row(&[]), vec![]);

@@ -377,7 +377,9 @@ pub fn render_view_model<C: Gfx>(
         .item(flex::item())
         .build(|ui: Ui<'_, C>| render_widget(ui, &notice, ctx));
     col.child()
-        .item(flex::item().grow())
+        // A share of the width, so that lines wider than the screen do not widen
+        // the notice too.
+        .item(flex::item().grow().width(Sizing::percent(1.0)))
         .build(|ui: Ui<'_, C>| render_widget(ui, node, ctx));
 }
 
@@ -432,7 +434,11 @@ fn render_widget<C: Gfx>(ui: Ui<'_, C>, node: &ReactiveViewModel, ctx: &mut Rend
         }
         "error" => {
             let message = node.prop_str("message").unwrap_or_default();
-            text(ui, &format!("⚠ {message}"), Style::new(ERROR).bold());
+            text(
+                ui,
+                &format!("⚠ {message}"),
+                Style::new(ERROR).bold().wrapped(),
+            );
         }
         "pref_field" => {
             let label = node.prop_str("label").unwrap_or_default();

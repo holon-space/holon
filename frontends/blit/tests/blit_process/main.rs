@@ -7,6 +7,7 @@
 //! terminal replies listed here. The typed keys are the one input space that
 //! is drawn.
 
+mod sort_notice;
 mod terminal;
 
 use std::time::Duration;
