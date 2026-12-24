@@ -4121,3 +4121,194 @@ fn a_teardown_reports_no_panic_of_another_share() {
     eprintln!("the ends of S: {out:#?}");
     assert!(out.iter().all(|o| o.contains("result Ok")), "{out:#?}");
 }
+
+/// What closes the endpoint after the first drop of a share, which still
+/// waits for an import.
+#[derive(Clone, Copy, Debug)]
+enum ClosedBy {
+    FirstDrop,
+    LastDrop,
+    Stop,
+}
+
+/// A share whose first drop still waits for an inbound or outbound import
+/// while the endpoint closes: every closer and direction.
+fn second_ends() -> impl Iterator<Item = (ClosedBy, bool)> {
+    [ClosedBy::FirstDrop, ClosedBy::LastDrop, ClosedBy::Stop]
+        .into_iter()
+        .flat_map(|by| [false, true].map(|inbound| (by, inbound)))
+}
+
+/// The second end of a share waits for the tasks of the first one, also when
+/// the endpoint closes between the two.
+#[test]
+#[serial]
+fn a_second_end_in_a_close_waits_for_the_first_drop() {
+    let mut out = Vec::new();
+    for (by, inbound) in second_ends() {
+        let out = &mut out;
+        on_a_rig(|mut rig| async move {
+            rig.start_owned(0).await.expect("start");
+            if !matches!(by, ClosedBy::FirstDrop) {
+                rig.start_owned(1).await.expect("start");
+            }
+            let k = rig.fresh_key("peer");
+            edit(&rig.peers[0].docs[0], &k);
+            let import = arm_import(&rig.shares[0].doc);
+            let mut held = if inbound {
+                tokio::spawn(rig.peer_dial(0, 0, Cap::Own))
+            } else {
+                tokio::spawn(rig.dev_dial(0, rig.peers[0].addr()))
+            };
+            import_reached(&import, &mut held).await;
+            let end = |s: usize| {
+                let (dev, id) = (rig.dev.clone(), rig.shares[s].id.clone());
+                tokio::spawn(async move { dev.end_share(&id).await })
+            };
+            let first = end(0);
+            settle().await;
+            let closing = match by {
+                ClosedBy::FirstDrop => None,
+                ClosedBy::LastDrop => Some(end(1)),
+                ClosedBy::Stop => {
+                    let dev = rig.dev.clone();
+                    Some(tokio::spawn(async move { dev.close_all().await }))
+                }
+            };
+            eventually("the close begins", || rig.dev.endpoint_addr().is_none()).await;
+            let mut second = end(0);
+            let early = returned_early(&mut second).await;
+            import.release();
+            for task in [Some(first), closing].into_iter().flatten() {
+                bounded("the ends", task)
+                    .await
+                    .expect("task")
+                    .expect("no task failed");
+            }
+            if !early {
+                bounded("the second end", second)
+                    .await
+                    .expect("task")
+                    .expect("no task failed");
+            }
+            let _ = held.await;
+            if early {
+                out.push((by, inbound));
+            }
+        });
+    }
+    assert!(
+        out.is_empty(),
+        "the second end of a share returned while the import of the first drop was held (closed by, inbound): {out:?}"
+    );
+}
+
+/// Two shares with an import in the same close, in both orders. The order of
+/// the close is random, so each order comes several times.
+fn imports_in_a_close() -> impl Iterator<Item = (usize, usize)> {
+    [(0, 1), (1, 0)].into_iter().cycle().take(6)
+}
+
+/// Shares S and T both have an import in the close of the endpoint: the end of
+/// S waits for its own import, not for the one of T.
+#[test]
+#[serial]
+fn the_end_of_a_share_waits_only_for_its_own_import_in_a_close() {
+    let mut late = Vec::new();
+    for (s, t) in imports_in_a_close() {
+        let late = &mut late;
+        on_a_rig(|mut rig| async move {
+            rig.start_owned(2).await.expect("start");
+            let mut holds = Vec::new();
+            for i in [s, t] {
+                let k = rig.fresh_key("peer");
+                edit(&rig.peers[i].docs[i], &k);
+                let import = arm_import(&rig.shares[i].doc);
+                let mut dial = tokio::spawn(rig.dev_dial(i, rig.peers[i].addr()));
+                import_reached(&import, &mut dial).await;
+                dial.abort();
+                holds.push(import);
+            }
+            settle().await;
+            let end = |i: usize| {
+                let (dev, id) = (rig.dev.clone(), rig.shares[i].id.clone());
+                tokio::spawn(async move { dev.end_share(&id).await })
+            };
+            let last = end(2);
+            eventually("the close begins", || rig.dev.endpoint_addr().is_none()).await;
+            let mut ending = end(s);
+            assert!(
+                !returned_early(&mut ending).await,
+                "its own import still runs"
+            );
+            holds[0].release();
+            if !returned_early(&mut ending).await {
+                late.push((s, t));
+            }
+            holds[1].release();
+            bounded("the last drop", last)
+                .await
+                .expect("task")
+                .expect("no task failed");
+        });
+    }
+    assert!(
+        late.is_empty(),
+        "the end of a share waited for the import of another share (share, other): {late:?}"
+    );
+}
+
+/// A close that met a panic: the last drop beside it, or the end of its dial.
+fn closes_after_a_panic() -> impl Iterator<Item = bool> {
+    [false, true].into_iter()
+}
+
+/// A task of S panicked and the endpoint has closed, at the end of that dial
+/// or at the last drop. The failure is in the log, so a later end of S is Ok.
+#[test]
+#[serial]
+fn an_end_after_the_close_repeats_no_panic() {
+    let mut out = Vec::new();
+    for beside_served in closes_after_a_panic() {
+        let out = &mut out;
+        on_a_rig(|mut rig| async move {
+            if beside_served {
+                rig.start_owned(2).await.expect("start");
+            }
+            let k = rig.fresh_key("peer");
+            edit(&rig.peers[0].docs[0], &k);
+            let import = arm_import(&rig.shares[0].doc);
+            let panics = Arc::new(AtomicBool::new(false));
+            let mut dial = tokio::spawn(rig.dev_dial_with(
+                0,
+                rig.peers[0].addr(),
+                DialAlive {
+                    _alive: Arc::new(()),
+                    panics: panics.clone(),
+                },
+            ));
+            import_reached(&import, &mut dial).await;
+            panics.store(true, Ordering::SeqCst);
+            import.release();
+            bounded("the dial", dial)
+                .await
+                .expect("dial task")
+                .expect_err("its task panicked");
+            if beside_served {
+                bounded("the last drop", rig.dev.drop_share(&rig.shares[2].id))
+                    .await
+                    .expect("the last drop fails only for its own share");
+            }
+            bounded("the close", rig.dev.closed())
+                .await
+                .expect_err("the close keeps the panic");
+            if let Err(e) = bounded("the end", rig.dev.end_share(&rig.shares[0].id)).await {
+                out.push(format!("beside a served share={beside_served}: {e:#}"));
+            }
+        });
+    }
+    assert!(
+        out.is_empty(),
+        "the end of a share after the close reports an old panic: {out:#?}"
+    );
+}
