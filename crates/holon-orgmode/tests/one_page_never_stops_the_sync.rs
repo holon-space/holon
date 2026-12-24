@@ -72,6 +72,9 @@ enum Step {
     /// The user saves a text that no watcher reports, and the file system does
     /// not `answer` for the file until one poll is over.
     SaveUnanswered(usize, Text, Answer),
+    /// The user copies a line from the file `Other` into the file of the page,
+    /// in this form of [`COPIES`], and then cuts it from `Other`.
+    TakeLine(usize, usize),
     /// Holon makes a page whose name is the one of the file `Other`.
     TakeName,
     /// The user saves the text of the line `of`, which has no file of its own,
@@ -87,6 +90,16 @@ enum Step {
     Poll,
     Restart,
 }
+
+/// How the user may write a line; Holon has a form of its own.
+const COPIES: [&str; 6] = [
+    "* a line\nDRAWER",
+    "* a line   \nDRAWER",
+    "* a line\nDRAWER\n\n\n",
+    "*   a line\nDRAWER",
+    "\n\n* a line\nDRAWER",
+    "* other words  \nDRAWER",
+];
 
 /// What fails for a file.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -505,6 +518,38 @@ impl Page {
         notice.contains(self.path.to_str().unwrap()) || notice.contains(self.id.id())
     }
 
+    /// Holon has nothing to write while both files hold the line. After the cut
+    /// the page takes the line, and its file gets Holon's own form of it.
+    async fn take_line(&mut self, v: &mut Vault, n: usize, copy: &str) {
+        let line = EntityUri::block(&format!("20261225T12{n:04}l"));
+        let drawer = format!(":PROPERTIES:\n:ID: {}\n:END:\n", line.id());
+        let other = write_other(v, "with a line");
+        let without = std::fs::read_to_string(&other).unwrap();
+        std::fs::write(&other, format!("{without}* a line\n{drawer}")).unwrap();
+        assert!(read(v, &other).await, "the line is refused");
+        let own = std::mem::take(&mut self.on_disk);
+        let copied = format!("{own}{}", copy.replace("DRAWER", &drawer));
+        std::fs::write(&self.path, &copied).unwrap();
+        assert!(read(v, &self.path).await, "the copy is refused");
+        let child = v.store.lock().unwrap()[&self.child()].clone();
+        let render = BlockDelta::Upsert {
+            block: child,
+            prev: None,
+        };
+        changed(v, &self.id, render).await;
+        std::fs::write(&other, without).unwrap();
+        assert!(read(v, &other).await, "the cut is refused");
+        let taken = v.store.lock().unwrap()[&line].clone();
+        assert_eq!(taken.parent_id, self.id, "the page did not take the line");
+        assert_eq!(open_stall(v, &self.path), None, "{copy:?}");
+        self.on_disk = std::fs::read_to_string(&self.path).unwrap();
+        assert_eq!(
+            self.on_disk,
+            format!("{own}* {}\n{drawer}", taken.content),
+            "{copy:?}"
+        );
+    }
+
     async fn make_line(&mut self, v: &mut Vault) {
         let notes = EntityUri::block(DOC_ID);
         self.undo = v.docs.by_id.lock().unwrap()[&self.id].clone();
@@ -738,6 +783,9 @@ async fn run(steps: &[Step]) {
                 Step::SaveUnanswered(p, text, fails) => {
                     pages[p].save_unanswered(&mut v, &fs, p, text, fails).await
                 }
+                Step::TakeLine(p, _)
+                    if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
+                Step::TakeLine(p, form) => pages[p].take_line(&mut v, n, COPIES[form]).await,
                 Step::TakeName if name_taken => {}
                 Step::TakeName => {
                     take_name(&mut v).await;
@@ -782,7 +830,7 @@ fn step() -> impl Strategy<Value = Step> {
         3 => (0..PAGES).prop_map(Step::Lose),
         3 => (0..PAGES, 0..PAGES, 0u8..3)
             .prop_map(|(into, of, words)| Step::SaveOther { into, of, words }),
-        1 => (0..PAGES, text, fails).prop_map(|(p, t, f)| Step::SaveUnanswered(p, t, f)),
+        2 => (0..PAGES, 0..COPIES.len()).prop_map(|(p, form)| Step::TakeLine(p, form)),
         1 => Just(Step::TakeName),
         1 => Just(Step::Poll),
         1 => Just(Step::Restart),
@@ -924,63 +972,11 @@ fn a_refused_page_whose_file_holds_the_text_of_a_line_stops_no_other_page() {
     page_1_gets_the_text_of_a_line(&refused, &[Step::Edit(1, 7)]);
 }
 
-/// The user cuts a line from the file of page 1, of which the file of page 0
-/// holds a copy: page 0 takes the line, and its file needs a write although the
-/// file and Holon's last text of the page are the ones the last write saw.
-async fn page_0_takes_a_line(copy: &str) -> Result<(), String> {
-    let mut v = vault();
-    let line = format!("{}l", page_id(1));
-    let drawer = format!(":PROPERTIES:\n:ID: {line}\n:END:\n");
-    let own = [0, 1].map(|n| text(n, Text::Line(0)));
-    let paths = [0, 1].map(|n| v.path.with_file_name(format!("Old{n}.org")));
-    for n in 0..PAGES {
-        v.put(page_row(n));
-    }
-    let with_line = format!("{}* a line\n{drawer}", own[1]);
-    let with_copy = format!("{}{}", own[0], copy.replace("DRAWER", &drawer));
-    for (path, text) in [
-        (&paths[1], &with_line),
-        (&paths[0], &own[0]),
-        (&paths[0], &with_copy),
-    ] {
-        std::fs::write(path, text).unwrap();
-        assert!(read(&mut v, path).await, "{text}");
-    }
-    let page = EntityUri::block(&page_id(0));
-    let child = v.store.lock().unwrap()[&EntityUri::block(&format!("{}c", page_id(0)))].clone();
-    let render = BlockDelta::Upsert {
-        block: child,
-        prev: None,
-    };
-    changed(&mut v, &page, render).await;
-    std::fs::write(&paths[1], &own[1]).unwrap();
-    assert!(read(&mut v, &paths[1]).await, "the cut is refused");
-    let taken = v.store.lock().unwrap()[&EntityUri::block(&line)].clone();
-    assert_eq!(taken.parent_id, page, "page 0 did not take the line");
-    let file = std::fs::read_to_string(&paths[0]).unwrap();
-    let normal = format!("{}* {}\n{drawer}", own[0], taken.content);
-    match open_stall(&v, &paths[0]) {
-        Some(notice) => Err(format!("{copy:?}: {notice}")),
-        None if file != normal => Err(format!("{copy:?}: the file has {file:?}")),
-        None => Ok(()),
-    }
-}
-
 #[test]
 fn a_page_that_takes_a_line_of_another_page_is_not_set_aside() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let reds: Vec<String> = [
-        "* a line\nDRAWER",
-        "* a line   \nDRAWER",
-        "* a line\nDRAWER\n\n\n",
-        "*   a line\nDRAWER",
-        "\n\n* a line\nDRAWER",
-        "* other words  \nDRAWER",
-    ]
-    .into_iter()
-    .filter_map(|copy| rt.block_on(page_0_takes_a_line(copy)).err())
-    .collect();
-    assert!(reds.is_empty(), "{reds:#?}");
+    for form in 0..COPIES.len() {
+        check(&[Step::TakeLine(0, form)]);
+    }
 }
 
 #[test]
