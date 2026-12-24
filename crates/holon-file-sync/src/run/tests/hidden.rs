@@ -628,6 +628,7 @@ fn a_line_that_holon_deleted_comes_back_with_one_note_beside_notes_of_other_line
             };
         }
         let row = Hidden {
+            moved_off: Vec::new(),
             line: l2.clone(),
             fields: Vec::new(),
             at: WallTime(1),

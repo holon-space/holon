@@ -318,6 +318,26 @@ pub(super) fn ended_record(job: &Job, facts: &Facts<'_>) -> Option<FileRecord> {
     Some(record_of_going(row, at))
 }
 
+/// The lines of the last sync that the page `store` lacks as it goes.
+pub(super) fn moved_off(
+    store: &[StoredBlock],
+    job: &Job,
+    facts: &Facts<'_>,
+) -> Vec<StoredBlock> {
+    let Some(record) = ended_record(job, facts) else {
+        return Vec::new();
+    };
+    let base = base_ids(&record.file, &record.page, Some(&record), Vec::new, None, facts.format);
+    // A base that is no page shows no line.
+    let mut lines = base.unwrap_or_default().blocks;
+    lines.retain(|old| store.iter().all(|b| b.block.id != old.block.id));
+    planted_faults::fault!(
+        "holon-file-sync::a-page-that-goes-forgets-the-lines-that-holon-moved-off",
+        lines.iter().map(|old| *crate::moves::in_mark(old)).collect(),
+        Vec::new()
+    )
+}
+
 fn row<'a>(facts: &Facts<'a>) -> &'a NoFile {
     facts
         .no_file

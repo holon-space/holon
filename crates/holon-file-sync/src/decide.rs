@@ -945,6 +945,7 @@ pub fn conclude(job: &Job, mut plan: Plan, end: ActEnd, facts: &Facts<'_>) -> Af
             RecordChange::Hidden(Hidden {
                 line,
                 fields: Vec::new(),
+                moved_off: Vec::new(),
                 at: facts.now,
             })
         });

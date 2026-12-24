@@ -129,6 +129,7 @@ fn a_page_whose_file_went_goes_only_when_a_file_had_each_of_its_texts() {
                 };
                 let by_holon = by_holon.iter().map(|line| {
                     RecordChange::Hidden(crate::record::Hidden {
+                        moved_off: Vec::new(),
                         line: EntityUri::block(line),
                         fields: Vec::new(),
                         at: WallTime(1),

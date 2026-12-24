@@ -133,6 +133,7 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
         }
         if case.has_row {
             let row = Hidden {
+                moved_off: Vec::new(),
                 line: m.clone(),
                 fields: vec![],
                 at: job.given.now.wall,

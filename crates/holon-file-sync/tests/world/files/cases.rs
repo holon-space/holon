@@ -2450,6 +2450,80 @@ fn files_a_file_that_is_back_ends_as_one_that_never_went() {
     }
 }
 
+/// BACKBESIDEMOVED1987: Holon moves a line to another page, and the file of its
+/// old page goes for a rest and comes back.
+#[test]
+fn files_a_file_comes_back_with_a_line_that_holon_moved_away() {
+    let mut cases = Vec::new();
+    for at in [0, 2] {
+        let moved = Move {
+            page: "p1",
+            at,
+            to: "p2",
+            to_at: 2,
+        };
+        for edit in [None, Some(Edit(A, Op::Add, 1)), Some(Edit(A, Op::Append, at))] {
+            let before = Vec::from_iter([moved].into_iter().chain(edit).chain([DeleteFile(A)]));
+            for between in [
+                vec![Rest],
+                vec![Rest, Crash(0), Rest],
+                vec![Rest, Holon("p2", Op::Append, 3), Rest],
+            ] {
+                for back in [vec![BringBack], vec![BringBack, Rename(A, D)]] {
+                    cases.push([&before[..], &between, &back].concat());
+                }
+            }
+        }
+    }
+    let mut stats = Stats::default();
+    for steps in cases {
+        for (org, merges) in [(false, true), (false, false), (true, true), (true, false)] {
+            stats.case(&Case {
+                org,
+                merges,
+                orders: ORDERS.map(<[usize]>::to_vec).to_vec(),
+                steps: steps.clone(),
+            });
+        }
+    }
+    stats.report();
+}
+
+/// The limit of BACKBESIDEMOVED1987: after a day the line that comes back is a
+/// copy of its own. Not drawn: no drawn step lets a day go by.
+#[test]
+fn files_a_line_that_holon_moved_away_is_a_copy_when_its_file_comes_back_after_two_days() {
+    const TWO_DAYS_MS: i64 = 2 * 24 * 60 * 60 * 1000;
+    for org in [false, true] {
+        for (later, wanted) in [(0, vec!["p2"]), (TWO_DAYS_MS, vec!["p1", "p2"])] {
+            let mut files = Files::new(org, &[0]);
+            files.start();
+            files.rest().expect("the two sides meet");
+            files.step(Move {
+                page: "p1",
+                at: 0,
+                to: "p2",
+                to_at: 2,
+            });
+            files.step(DeleteFile(A));
+            files.pass(REST);
+            assert!(!files.store_view().contains_key("p1"), "org {org}");
+            files.now.wall = WallTime(files.now.wall.0 + later);
+            files.pass(REST);
+            files.step(BringBack);
+            files.pass(REST);
+            files.pass(REST);
+            let trace = files.trace.join("\n");
+            for view in [files.store_view(), files.files_view()] {
+                let has = |lines: &Vec<Line>| lines.iter().any(|l| l.text == "w1");
+                let on = view.iter().filter(|(_, lines)| has(lines));
+                let on = Vec::from_iter(on.map(|(page, _)| page.as_str()));
+                assert_eq!(on, wanted, "org {org}, {later} ms later\n{trace}");
+            }
+        }
+    }
+}
+
 /// Two pages change their names while a copy of one of them stands below a
 /// third name.
 #[test]

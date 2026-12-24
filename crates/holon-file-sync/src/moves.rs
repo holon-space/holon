@@ -168,7 +168,7 @@ impl Fate<'_> {
 /// The line of the last sync: a line that waits is in no base any more, and
 /// the text of a copy is no base of its line.
 /// The parser reads the clock, and a record must be the same for the same text.
-fn in_mark(was: &StoredBlock) -> Box<StoredBlock> {
+pub(crate) fn in_mark(was: &StoredBlock) -> Box<StoredBlock> {
     let mut was = was.clone();
     (was.block.created_at, was.block.updated_at) = planted_faults::fault!(
         "holon-file-sync::a-mark-has-the-time-of-the-parser",

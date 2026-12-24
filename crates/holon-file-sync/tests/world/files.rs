@@ -2342,7 +2342,14 @@ impl Files {
         let known = known.map_or(Vec::new(), |known| {
             view_lines(&read_outline(known).unwrap().lines)
         });
+        let last = (self.known_of_page.get(&page)).or_else(|| self.known.get(name));
+        let last = last.map_or(Vec::new(), |last| {
+            view_lines(&read_outline(last).unwrap().lines)
+        });
+        let away = self.ledger.moved_off(&page, &after, &last);
         let stay_away = self.ledger.put_back(&page, &before, &after, &known);
+        *self.excused.entry("BACKBESIDEMOVED1987").or_default() += away.len() as u64;
+        self.ledger.stay_moved(&page, away);
         *self.excused.entry("OLDFILEBACK1987").or_default() += stay_away;
         if store.get(&page).is_some_and(|lines| *lines != after[&page]) {
             self.ledger.shows_an_old_text(&page);

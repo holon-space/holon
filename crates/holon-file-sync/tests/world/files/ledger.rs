@@ -1363,6 +1363,46 @@ impl Ledger {
         stay_away
     }
 
+    /// The lines of the text that comes back, with their words, that the last
+    /// sync of `page` had and that live on another page now, and where.
+    pub fn moved_off(
+        &self,
+        page: &str,
+        after: &View,
+        last: &[Line],
+    ) -> Vec<(String, BTreeSet<String>)> {
+        let lives = |id: &String| {
+            let token = self.tokens.get(id)?;
+            let away = !token.copied && token.pages() == 1 && !token.at.contains(page);
+            away.then(|| token.at.clone())
+        };
+        let mut out = Vec::new();
+        for line in &after[page] {
+            let known = last.iter().any(|l| l.id.is_some() && l.id == line.id);
+            let Some(at) = line.id.as_ref().filter(|_| known).and_then(lives) else {
+                continue;
+            };
+            let names = line.id.iter().cloned().chain(word_list(&line.text));
+            out.extend(names.map(|name| {
+                let stays_away = self.holon_deleted(&name);
+                (name, if stays_away { BTreeSet::new() } else { at.clone() })
+            }));
+        }
+        out
+    }
+
+    /// BACKBESIDEMOVED1987: each of these lives once, where Holon put it. A word
+    /// that Holon took away in the meantime stays away.
+    pub fn stay_moved(&mut self, page: &str, away: Vec<(String, BTreeSet<String>)>) {
+        if !away.is_empty() {
+            self.shows_an_old_text(page);
+        }
+        for (name, at) in away {
+            let token = self.tokens.get_mut(&name).expect("the text shows it");
+            token.at = at;
+        }
+    }
+
     /// Holon took the text `off` from the page and expected `before`. A line
     /// that `off` lacks is no deletion (contract, W3), so Holon keeps it when
     /// the store has it. A line that has its id in another file is moved.

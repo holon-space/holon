@@ -325,6 +325,10 @@ pub enum WhyNoFile {
 pub struct Hidden {
     pub line: LineId,
     pub fields: Vec<(BlockWriteField, Value)>,
+    /// Only for a page that went with its file: the lines of its last sync that
+    /// it lacked then. One that Holon had moved to another page is no paste when
+    /// the file comes back.
+    pub moved_off: Vec<StoredBlock>,
     pub at: WallTime,
 }
 

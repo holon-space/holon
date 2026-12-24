@@ -885,6 +885,7 @@ fn the_record_of_a_deleted_page_ends_only_when_no_other_file_can_have_it() {
                         page: p1(),
                     };
                     let deleted = RecordChange::Hidden(crate::record::Hidden {
+                        moved_off: Vec::new(),
                         line: EntityUri::block("l"),
                         fields: Vec::new(),
                         at: WallTime(1),

@@ -305,6 +305,12 @@ fn rows(
         Hidden {
             line: b.block.id.clone(),
             fields,
+            moved_off: match job {
+                Job::PageLost(_) if b.block.id == page.block.id => {
+                    super::homes::moved_off(store, job, facts)
+                }
+                _ => Vec::new(),
+            },
             at: facts.now,
         }
     };

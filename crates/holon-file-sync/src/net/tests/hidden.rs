@@ -65,6 +65,7 @@ fn fixed() -> [Case; 5] {
 
 fn row(name: String, at: i64) -> Hidden {
     Hidden {
+        moved_off: Vec::new(),
         line: EntityUri::block(&name),
         fields: Vec::new(),
         at: WallTime(at),
@@ -141,6 +142,7 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
     let again = old.iter().filter(|_| late).step_by(2);
     let again: Vec<Hidden> = again
         .map(|line| Hidden {
+            moved_off: Vec::new(),
             line: line.clone(),
             fields: Vec::new(),
             at: WallTime(wall),

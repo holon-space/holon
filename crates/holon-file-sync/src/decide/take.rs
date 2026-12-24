@@ -1081,7 +1081,23 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
                 {
                     set_title(&mut blocks, &here.blocks[0].block.title());
                 }
-                Some(blocks)
+                // The user deleted the page without a pasted line that waits:
+                // no take-in had it, so it is an edit of the file.
+                let waits = |id: &&LineId| {
+                    let marks = facts.record.filter(|_| !of_slot).map(|r| &r.lines);
+                    let mark = marks.and_then(|marks| marks.get(*id));
+                    planted_faults::fault!(
+                        "holon-file-sync::a-pasted-line-that-waits-is-never-decided-when-its-page-was-deleted",
+                        matches!(mark, Some(LineMark::Waits { was: None, .. })),
+                        false
+                    )
+                };
+                let undecided: BTreeSet<LineId> = (blocks.iter().map(|b| &b.block.id))
+                    .filter(waits)
+                    .cloned()
+                    .collect();
+                let undecided = undecided.iter().collect();
+                Some(moves::without(&lines::Side::new(&blocks), &undecided))
             };
             planted_faults::fault!(
                 "holon-file-sync::an-edited-page-that-holon-deleted-loses-the-edit",
@@ -1150,7 +1166,19 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         if done { &open } else { &compared },
         &compared
     );
-    let last_sync = moves::last_sync(last_sync, line_marks);
+    let mut last_sync = moves::last_sync(last_sync, line_marks);
+    let moved_off: Vec<StoredBlock> = (facts.hidden.get(&page).filter(|_| !of_slot))
+        .map_or(&[][..], |row| &row.moved_off)
+        .iter()
+        .filter(|b| {
+            let id = &b.block.id;
+            matches!(facts.view.lines.get(id), Some(LineNow::Elsewhere { .. }))
+                && last_sync.iter().all(|old| old.block.id != *id)
+        })
+        .cloned()
+        .collect();
+    last_sync.extend(moved_off.iter().cloned());
+    let away_base = (base_blocks.clone()).or(Some(moved_off).filter(|b| !b.is_empty()));
     let lines_here: BTreeSet<&LineId> = (store_blocks.iter())
         .flat_map(|blocks| blocks[1..].iter().map(|b| &b.block.id))
         .collect();
@@ -1214,7 +1242,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         &between,
         &fates,
         &moves::copied(&between),
-        base_blocks.as_deref().map(lines::Side::new).as_ref(),
+        away_base.as_deref().map(lines::Side::new).as_ref(),
         old_blocks.as_deref().map(lines::Side::new).as_ref(),
         &held,
     );
