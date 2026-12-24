@@ -6027,6 +6027,7 @@ struct Conditions {
 struct Heard {
     notice: &'static str,
     files: Vec<String>,
+    /// The blocks that it is about, never the page that owns one.
     blocks: Vec<String>,
     detail: String,
     /// The files that hold a copy of the block, as [`canonical`].
@@ -6310,7 +6311,7 @@ impl WritebackDisclosure for Conditions {
     fn block_in_two_files(
         &self,
         block_id: &EntityUri,
-        owner_doc: &EntityUri,
+        _: &EntityUri,
         owner_file: Option<&Path>,
         copy_files: &[&Path],
         conflict: bool,
@@ -6318,7 +6319,7 @@ impl WritebackDisclosure for Conditions {
         self.hear_copies(
             "block_in_two_files",
             &[owner_file.as_slice(), copy_files].concat(),
-            &[block_id, owner_doc],
+            &[block_id],
             &format!("{conflict:?}"),
             copy_files,
         );
@@ -6979,6 +6980,86 @@ fn told_of(
     told
 }
 
+/// The line that a notice of two files is about, and the page that owns it.
+fn line_and_owner() -> impl Strategy<Value = (&'static str, &'static str)> {
+    let block = || prop::sample::select(vec!["a", "b", "c", "d", "notes-page"]);
+    (block(), block()).prop_filter("a line does not own itself", |(line, owner)| line != owner)
+}
+
+/// A notice tells of the line that it is about, not of the page that owns it.
+#[test]
+fn a_notice_of_a_line_tells_of_no_lost_move_of_its_page() {
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        vault.settle().await;
+        let told = |(line, owner): (&str, &str)| {
+            let mut m = a_move(&EntityUri::block("e"), &EntityUri::block("f"));
+            m.at = Instant::now();
+            let moved = HashMap::from([(EntityUri::block("d"), m)]);
+            vault.conditions.heard.lock().unwrap().clear();
+            vault.conditions.block_in_two_files(
+                &EntityUri::block(line),
+                &EntityUri::block(owner),
+                None,
+                &[&vault.at("Notes.org")],
+                false,
+            );
+            let entry = r#"d moved from below e to below f, the store has Some("e")"#;
+            let heard = vault.conditions.heard.lock().unwrap();
+            let told = told_of(&mut vec![entry.to_string()], &moved, &heard);
+            prop_assert_eq!(
+                !told.is_empty(),
+                line == "d",
+                "line {} owner {}",
+                line,
+                owner
+            );
+            Ok(())
+        };
+        told(("c", "d")).unwrap();
+        proptest::test_runner::TestRunner::default()
+            .run(&line_and_owner(), told)
+            .unwrap();
+    });
+}
+
+/// Raises the notice that `line`, of the page `owner`, is in a second file.
+fn two_files(conditions: &Conditions, line: &str, owner: &str) {
+    let (line, owner) = (EntityUri::block(line), EntityUri::block(owner));
+    conditions.block_in_two_files(&line, &owner, None, &[Path::new("/Notes.org")], false);
+}
+
+/// Whether the notices of `raise` tell of a lost move of d.
+fn tells_of_d(raise: impl FnOnce(&Conditions)) -> bool {
+    let conditions = Conditions::default();
+    let m = a_move(&EntityUri::block("e"), &EntityUri::block("f"));
+    let moved = HashMap::from([(EntityUri::block("d"), m)]);
+    raise(&conditions);
+    let heard = conditions.heard.lock().unwrap();
+    let entry = r#"d moved from below e to below f, the store has Some("e")"#;
+    !told_of(&mut vec![entry.to_string()], &moved, &heard).is_empty()
+}
+
+proptest! {
+    /// A write that a crash left open is about each block that it names.
+    #[test]
+    fn a_notice_of_a_crashed_write_tells_of_each_of_its_blocks(
+        blocks in prop::sample::subsequence(vec!["a", "b", "c", "d", "e"], 1..=5).prop_shuffle()
+    ) {
+        let ids: Vec<_> = blocks.iter().map(|id| EntityUri::block(id)).collect();
+        let told = tells_of_d(|c| c.crash_write_ambiguous(Path::new("Notes.org"), &ids));
+        prop_assert_eq!(told, blocks.contains(&"d"));
+    }
+
+    /// Two pages that claim one folder are both what the notice is about.
+    #[test]
+    fn a_notice_of_two_pages_of_a_folder_tells_of_both((page, companion) in line_and_owner()) {
+        let ids = [page, companion].map(EntityUri::block);
+        let told = tells_of_d(|c| c.companion_page_id_overruled("Notes", &ids[0], &ids[1]));
+        prop_assert_eq!(told, [page, companion].contains(&"d"));
+    }
+}
+
 /// Every combination of the inputs, so not a PBT.
 #[test]
 fn a_lost_move_is_told_only_by_a_standing_notice_since_the_move_that_names_its_line() {
@@ -7006,17 +7087,20 @@ fn a_lost_move_is_told_only_by_a_standing_notice_since_the_move_that_names_its_l
         ];
         for (notices, tells) in cases {
             let entry = format!("a moved from below b to below d, the store has {now}");
-            let heard: Vec<Heard> = notices
-                .iter()
-                .map(|(notice, block, s)| Heard {
-                    notice,
-                    files: vec![],
-                    blocks: vec![block.to_string()],
-                    detail: String::new(),
-                    copies: vec![],
-                    at: at(*s),
-                })
-                .collect();
+            let conditions = Conditions::default();
+            for (notice, block, _) in notices {
+                let id = EntityUri::block(block);
+                match *notice {
+                    "block_in_two_files" => two_files(&conditions, block, "d"),
+                    "block_in_one_file_again" => conditions.block_in_one_file_again(&id),
+                    "undone_deletion_resolved" => conditions.undone_deletion_resolved(&id),
+                    other => panic!("no recorder for {other}"),
+                }
+            }
+            let mut heard = conditions.heard.into_inner().unwrap();
+            for (h, (_, _, s)) in heard.iter_mut().zip(notices) {
+                h.at = at(*s);
+            }
             let mut lost = vec![entry.clone()];
             let told = told_of(&mut lost, &moved, &heard);
             let is_told = now != "None" && tells;
@@ -9898,7 +9982,13 @@ fn a_lost_line_is_the_users_deletion_only_when_the_user_took_it_out() {
         vec![(line.clone(), Some("holon11".to_string()))],
         vec![(line.clone(), None)],
     ];
-    let notices = [None, Some(("a", 1)), Some(("a", 3)), Some(("b", 3))];
+    let notices = [
+        None,
+        Some(("a", "c", 1)),
+        Some(("a", "c", 3)),
+        Some(("b", "c", 3)),
+        Some(("b", "a", 3)),
+    ];
     for mask in 0..4 * edits.len() * notices.len() {
         let (gone, cut) = (mask & 1 != 0, mask & 2 != 0);
         let n = mask / 4 % edits.len();
@@ -9911,18 +10001,15 @@ fn a_lost_line_is_the_users_deletion_only_when_the_user_took_it_out() {
             at: at(2),
         };
         let cuts = HashMap::from_iter(cut.then(|| (line.clone(), user_cut)));
-        let heard = notice.map(|(block, s)| Heard {
-            notice: "overruled",
-            files: vec![],
-            blocks: vec![block.into()],
-            detail: String::new(),
-            copies: vec![],
-            at: at(s),
-        });
-        let (with_the_line, others) =
-            gone_by_the_user(vec![entry.clone()], &cuts, edited, heard.as_slice());
+        let conditions = Conditions::default();
+        if let Some((block, owner, s)) = notice {
+            two_files(&conditions, block, owner);
+            conditions.heard.lock().unwrap()[0].at = at(s);
+        }
+        let heard = conditions.heard.into_inner().unwrap();
+        let (with_the_line, others) = gone_by_the_user(vec![entry.clone()], &cuts, edited, &heard);
         let label = format!("gone {gone} cut {cut} edited {edited:?} notice {notice:?}");
-        let users = gone && cut && (n < 3 || notice == Some(("a", 3)));
+        let users = gone && cut && (n < 3 || notice == Some(("a", "c", 3)));
         assert_eq!(
             (with_the_line.len(), others.len()),
             (usize::from(users), usize::from(!users)),

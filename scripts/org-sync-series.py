@@ -10,9 +10,9 @@ DAMAGE: a line is nowhere and no notice names it, a move of Holon is lost, an ed
 file differ at rest, or the vault never comes to rest. A text without a class is damage, a class of its own, until CLASSES names it. REST: every
 other red. The classes of KNOWN_ENDS take a text out of damage only when the log of the same case holds their proof.
 Exit 1, a finding: the lane has more cases of a damage class than the base beyond chance (one-sided Fisher exact test, p
-below 0.05 for the class), or one case of a class of IN_NO_STORE, whatever the base has: a line is in no store and the
-user did not delete it. A damage class that only the lane has, within chance, is named and gives exit 0: it needs a
-forced or replayed case. Exit 2: a side did not run all its cases.
+below 0.05 for the class, or for the cases of all damage classes together), or one case of a class of IN_NO_STORE,
+whatever the base has: a line is in no store and the user did not delete it. A damage class that only the lane has,
+within chance, is named and gives exit 0: it needs a forced or replayed case. Exit 2: a side did not run all its cases.
 """
 import collections
 import math
@@ -189,6 +189,7 @@ BY_CHANCE = (
 QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 LISTS = re.compile(r"at rest: (?=\[)|the write-back reports (?=\[)")
 LEVEL = {name: level for name, level, *_ in CLASSES}
+ANY_DAMAGE = "any damage class"
 
 
 NAMES = re.compile(r"the save deleting (\S+) names (\S+) that the store holds as no page, and no conflict copy holds the "
@@ -300,6 +301,8 @@ def read(folder, cases):
                 red += 1
                 for name in classes_of(text.removeprefix("red: "), output):
                     classes[name].append(f"{log.stem}:{number}")
+    if damaged := {case for name, of in classes.items() if LEVEL.get(name, DAMAGE) == DAMAGE for case in of}:
+        classes[ANY_DAMAGE] = sorted(damaged)
     print(f"{folder}: {ran} of {cases} cases ran, {red} red")
     for step, n in sorted(drawn.items()):
         print(f"    drawn {n} times: {step}")
@@ -372,6 +375,17 @@ def self_check():
                 pathlib.Path(folder, side, "1.log").write_text(
                     "".join(f"random case {at}: {end}\n" for at, end in enumerate(ends)))
             assert main(["640", f"{folder}/lane", f"{folder}/base"]) == code, (name, here, there)
+    spread = [next(fit for of, _, _, fit, _ in CLASSES if of == name)
+              for name in ("never-at-rest", "text-differs", "text-nowhere", "typed-word-lost")]
+    apart, together = [[text] for text in spread for _ in range(4)], [spread] * 4
+    for reds, code in ((apart, 1), (together, None)):
+        with tempfile.TemporaryDirectory() as folder:
+            for side, texts in (("lane", reds), ("base", [])):
+                pathlib.Path(folder, side).mkdir()
+                ends = ["red: Case failed: " + " and also ".join(of) for of in texts] + ["green"] * (640 - len(texts))
+                pathlib.Path(folder, side, "1.log").write_text(
+                    "".join(f"random case {at}: {end}\n" for at, end in enumerate(ends)))
+            assert main(["640", f"{folder}/lane", f"{folder}/base"]) == code, reds
     print("org-sync-series: self-check ok")
 
 
@@ -439,7 +453,7 @@ def known_ends_check():
     second = back.replace("own it\"]", "own it\", \"b is back in /tmp/.tmpV8GMLD/Other.org that does not own it\"]")
     behind = f'Case failed: the write-back reports [] beside it, at rest: [] [] classes: [{back[13:]}]'
     put_back = 'notice: deleted_block_changed_in_holon files ["Other.org"] blocks ["e"] \n'
-    two_files = 'notice: block_in_two_files files ["Notes.org", "Other.org"] blocks ["e", "notes-page"] false\n'
+    two_files = 'notice: block_in_two_files files ["Notes.org", "Other.org"] blocks ["e"] false\n'
     one_file = 'notice: block_in_one_file_again files [] blocks ["e"] \n'
     damage = "line-back-in-a-file-of-another-page"
     checks = [
