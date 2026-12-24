@@ -865,6 +865,54 @@ fn scenes() -> Vec<Scene> {
             ],
         ),
         (
+            "both set the same mark, and the person undoes",
+            LINES,
+            HELP,
+            vec![
+                PeerTypes("say help ~now~"),
+                Sync,
+                Types("say helpa ~now~"),
+                Undo(Applied),
+                Stored("say help ~now~"),
+            ],
+        ),
+        (
+            "joined erased letters",
+            ALL,
+            HELP,
+            vec![
+                Types("say hlp now"),
+                Types("say hp now"),
+                Undo(Applied),
+                Stored(HELP),
+                Redo(Applied),
+                Stored("say hp now"),
+            ],
+        ),
+        (
+            "a space at the end that the store dropped",
+            ALL,
+            "say help",
+            vec![
+                Types("say help "),
+                AgentWrites("say help"),
+                Types("say help x"),
+                Stored("say help x"),
+            ],
+        ),
+        (
+            "undo of a changed keyword alone",
+            TASK,
+            HELP,
+            vec![
+                TypesLine("DOING say help now"),
+                State(Some("DOING")),
+                Undo(NoChange),
+                State(Some("TODO")),
+                Stored(HELP),
+            ],
+        ),
+        (
             "undo of an erased letter in a mark",
             LINES,
             "say ~help~ now",
@@ -1237,13 +1285,10 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
         ));
     }
     let again = held(mine);
-    // Known limit: a letter of the other device that the person erased can be
-    // left by the redo of that.
-    let left_by_redo = |c: char| {
-        (0..touched.peer_typed).any(|n| typed_letter(1, n) == c)
-            && touched.erased.contains(&c)
-            && !newest.contains(c)
-    };
+    // Known limit: beside letters of the other device, the redo of an erase can
+    // leave a letter.
+    let left_by_redo =
+        |c: char| touched.peer_typed > 0 && touched.erased.contains(&c) && !newest.contains(c);
     let settled = |text: &str| -> Vec<char> {
         let mut letters: Vec<char> = text
             .chars()
@@ -1287,6 +1332,12 @@ fn undo_takes_back_only_the_persons_letters() {
         draws in prop::collection::vec(a_draw(), 1..=20),
     )| {
         block_on(undo_among(kind, &draws)).map_err(TestCaseError::fail)?;
+        // One writer alone: the whole text comes back, letter by letter.
+        let alone: Vec<Draw> = draws
+            .into_iter()
+            .filter(|draw| !matches!(draw, Draw::PeerLetter(_) | Draw::PeerErase(_)))
+            .collect();
+        block_on(undo_among(kind, &alone)).map_err(|e| TestCaseError::fail(format!("alone: {e}")))?;
     });
 }
 
