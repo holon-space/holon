@@ -601,3 +601,84 @@ proptest::proptest! {
         }
     }
 }
+
+/// One case for each view that draws the lines of a page or of a pin, and each
+/// query language: a query block among those lines asks for two siblings.
+fn query_block_in_each_view() -> Vec<String> {
+    const DAY: &str = "block:368857d2-b6f5-4a8d-5c03-a6daedd2100f";
+    let indent = r#"{"Indent": {"block_id": "block:c1"}}, {"Indent": {"block_id": "block:c2"}}"#;
+    let day = format!(
+        r#"{{"JumpToSearchHit": {{"query": "2026-01-16", "hit": "{DAY}"}}}}, {{"CreateBlockUnderFocus": {{"content": "a line", "id": "block:zz-line"}}}}"#
+    );
+    let views = [
+        ("page", "block:structural-page", "block:structural-page", ""),
+        (
+            "pin",
+            "block:structural-page",
+            "block:parent",
+            r#", {"PinBlock": {"region": "right_sidebar", "block_id": "block:parent"}}"#,
+        ),
+        (
+            "inner-page",
+            "block:structural-page",
+            "block:parent",
+            r#", {"BlockToPage": {"origin_id": "block:parent"}}, {"ExpandToggle": {"block_id": "block:2e379599-025e-26b5-302d-7f7b109cad4c"}}"#,
+        ),
+        (
+            "feed-day",
+            DAY,
+            DAY,
+            r#", {"NavigateFocus": {"region": "main", "block_id": "block:journals"}}"#,
+        ),
+    ];
+    let queries = [
+        (
+            "holon_sql",
+            "SELECT * FROM block WHERE id = 'block:c1' OR id = 'block:c2'",
+        ),
+        (
+            "holon_prql",
+            "from block\\nfilter id == 'block:c1' || id == 'block:c2'",
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (view, doc, parent, open) in views {
+        for (language, query) in queries {
+            let first = if view == "feed-day" { &day } else { indent };
+            cases.push(format!(
+                r#"{{"name": "query-block-{view}-{language}", "description": "a query block among the lines of an open view", "locks": ["inv-drawn-sibling-order"], "transitions": [{first}, {{"BulkExternalAdd": {{"doc_uri": "{doc}", "blocks": [{{"id": "block:order-query", "parent_id": "{parent}", "content": "a query", "content_type": "text", "source_language": null, "source_name": null, "properties": {{}}, "created_at": 0, "updated_at": 0}}, {{"id": "block:order-query::src::0", "parent_id": "block:order-query", "content": "{query}", "content_type": "source", "source_language": "{language}", "source_name": null, "properties": {{}}, "created_at": 0, "updated_at": 0}}]}}}}{open}]}}"#
+            ));
+        }
+    }
+    cases
+}
+
+/// Assures that the order check accepts a query block in every view that the
+/// program draws it in.
+#[test]
+fn a_query_block_in_each_view_is_judged() {
+    let mut red = Vec::new();
+    for (i, line) in query_block_in_each_view().iter().enumerate() {
+        let ReplayCase {
+            case,
+            checkpoints,
+            locks,
+            boot,
+            ..
+        } = parse_replay_case(
+            std::path::Path::new("query_block_in_each_view"),
+            i + 1,
+            line,
+        );
+        let name = case.name.clone();
+        eprintln!("[query block] running {name}");
+        if std::panic::catch_unwind(AssertUnwindSafe(|| {
+            replay_case(case, &checkpoints, &locks, boot)
+        }))
+        .is_err()
+        {
+            red.push(name);
+        }
+    }
+    assert!(red.is_empty(), "red views: {red:?}");
+}

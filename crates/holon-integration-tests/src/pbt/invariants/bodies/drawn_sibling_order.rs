@@ -633,4 +633,133 @@ mod tests {
             Vec::<String>::new()
         );
     }
+
+    /// One state for each place that `unjudged` does not demand, and the text
+    /// that must not come.
+    fn places_that_are_not_demanded() -> Vec<(&'static str, ReferenceState, String)> {
+        let page = |state: &mut ReferenceState, name: &str| {
+            state
+                .domain
+                .block_state
+                .blocks
+                .get_mut(&id(name))
+                .expect("the block is there")
+                .set_page(true);
+        };
+        let source = |state: &mut ReferenceState, name: &str, parent: &str| {
+            add(
+                state,
+                Block::new_source(id(name), id(parent), "holon_sql", "SELECT 1"),
+            );
+        };
+        let result_of = |parent: &str| format!("for the query of {}", id(parent));
+        let below_pin = |parent: &str| {
+            format!(
+                "RightSidebar is open and not judged: no drawn collection shows the 2 lines of {}",
+                id(parent)
+            )
+        };
+
+        let mut second_source = all_views_open();
+        add(
+            &mut second_source,
+            Block::new_source(id("render"), id("query"), "render", "text(\"x\")"),
+        );
+
+        let mut inner_page = all_views_open();
+        page(&mut inner_page, "parent");
+        source(&mut inner_page, "inner-source", "parent");
+        inner_page.ui.tab.expanded_toggles.insert(id("parent"));
+
+        let mut pinned_query = all_views_open();
+        pinned_query.upsert_open_pin(Region::RightSidebar, &id("query"));
+
+        let mut page_below_pin = all_views_open();
+        page(&mut page_below_pin, "c1");
+        page_below_pin.nav_focus(Region::Main, &id("other"));
+        page_below_pin.ui.tab.expanded_toggles.insert(id("c1"));
+        let mut pin_below_pin = all_views_open();
+        for state in [&mut page_below_pin, &mut pin_below_pin] {
+            for line in ["d1", "d2"] {
+                add(state, Block::new_text(id(line), id("c1"), line));
+            }
+        }
+        pin_below_pin.upsert_open_pin(Region::RightSidebar, &id("c1"));
+        pin_below_pin
+            .domain
+            .block_state
+            .blocks
+            .get_mut(&id("parent"))
+            .expect("parent")
+            .collapsed = true;
+
+        let mut deep = all_views_open();
+        let mut above = "parent".to_string();
+        for level in 1..=PIN_MAX_DEPTH {
+            let name = format!("level-{level}");
+            add(&mut deep, Block::new_text(id(&name), id(&above), &name));
+            above = name;
+        }
+        for line in ["d1", "d2"] {
+            add(&mut deep, Block::new_text(id(line), id(&above), line));
+        }
+
+        let mut own_layout = all_views_open();
+        let mut index = Block::new_text(id("index-page"), EntityUri::no_parent(), "index");
+        index.set_page(true);
+        add(&mut own_layout, index);
+        add(
+            &mut own_layout,
+            Block::new_text(id("layout"), id("index-page"), "layout"),
+        );
+        source(&mut own_layout, "layout-source", "layout");
+        assert!(own_layout.has_user_index_org());
+
+        vec![
+            ("a second source block", second_source, result_of("query")),
+            (
+                "an embedded page with a query",
+                inner_page,
+                result_of("parent"),
+            ),
+            (
+                "a pin with a query",
+                pinned_query,
+                format!("RightSidebar draws no result {}", result_of("query")),
+            ),
+            (
+                "a page below a pin",
+                page_below_pin,
+                "PageInsidePage is open".to_string(),
+            ),
+            ("a pin below a folded pin", pin_below_pin, below_pin("c1")),
+            ("lines below level 20", deep, below_pin(&above)),
+            (
+                "a user's layout",
+                own_layout.clone(),
+                "LeftSidebar is open".to_string(),
+            ),
+            (
+                "a pin in a user's layout",
+                own_layout.clone(),
+                below_pin("parent"),
+            ),
+            ("a query in a user's layout", own_layout, result_of("query")),
+        ]
+    }
+
+    /// Assures that each place the check cannot demand stays quiet.
+    #[test]
+    fn a_place_that_is_not_demanded_is_quiet() {
+        let demanded: Vec<_> = places_that_are_not_demanded()
+            .into_iter()
+            .filter(|(_, state, text)| {
+                unjudged(state, &Judged::new(), &BTreeSet::new())
+                    .iter()
+                    .any(|t| t.contains(text.as_str()))
+            })
+            .map(|(name, _, _)| name)
+            .collect();
+        assert_eq!(demanded, Vec::<&str>::new());
+    }
 }
