@@ -1719,6 +1719,8 @@ impl HeadlessFrontendComponent {
              shut-down Turso actor. Every holder must release the old boot BEFORE this point.",
             dead.strong_count()
         );
+        #[cfg(test)]
+        super::restart_reads_file::between_sessions();
         let backlog_held = matches!(between, RebootGap::BacklogHeld);
         match between {
             RebootGap::Nothing | RebootGap::DatabaseReleased => {}
