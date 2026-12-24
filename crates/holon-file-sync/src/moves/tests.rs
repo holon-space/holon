@@ -1216,6 +1216,22 @@ const CASES: &[Case] = &[
         pages: ["x", "", "w .y"],
         also: &[],
     },
+    Case {
+        name: "a cut line that waited and that Holon moved out of the line above it, and that one goes to another file",
+        start: ["p .x q", "z", ""],
+        steps: &[
+            Save(A, "p q"),
+            Save(C, "x"),
+            Read(A),
+            Save(C, ""),
+            Holon(["x p q", "z", ""]),
+            Save(A, "q"),
+            Save(B, "z p"),
+        ],
+        orders: TWO,
+        pages: ["x q", "z p", ""],
+        also: &["note put back x"],
+    },
     // The marks of a take-in whose store change never began. Named limit, class
     // `CUT_AFTER_STOP` of `property.rs`: a line that the user deleted comes
     // back.
@@ -1225,6 +1241,41 @@ const CASES: &[Case] = &[
         steps: &[Save(A, ""), Save(B, "z x"), ReadMarked(B)],
         orders: TWO,
         pages: ["", "z x .c", ""],
+        also: &[],
+    },
+    Case {
+        name: "a line that Holon moved out of the line above it, and the user cuts both and pastes only that one into another file",
+        start: ["p .x q", "z", ""],
+        steps: &[
+            Holon(["x p q", "z", ""]),
+            Save(A, "q"),
+            Save(B, "z p"),
+        ],
+        orders: TWO,
+        pages: ["x q", "z p", ""],
+        also: &["note put back x"],
+    },
+    Case {
+        name: "a line and the one above it are cut, and only that one is pasted into another file",
+        start: ["p .x q", "z", ""],
+        steps: &[Save(A, "q"), Save(B, "z p")],
+        orders: TWO,
+        pages: ["q", "z p", ""],
+        also: &[],
+    },
+    Case {
+        name: "a cut line that waited, the line above it is deleted, and then its paste goes",
+        start: ["p .x q", "", "z"],
+        steps: &[
+            Save(A, "p q"),
+            Save(C, "z x"),
+            Read(A),
+            Save(A, "q"),
+            Read(A),
+            Save(C, "z"),
+        ],
+        orders: THREE,
+        pages: ["q", "", "z"],
         also: &[],
     },
     Case {
@@ -1763,6 +1814,7 @@ impl World {
             .collect();
         let slots: Vec<Side<'_>> = self.slots.iter().map(|s| Side::new(s)).collect();
         let b = Between {
+            moved_off: &[],
             is_layout: &|_| false,
             stays: &|_| false,
             file: &self.keys[f],
@@ -1975,9 +2027,13 @@ impl World {
                 _ => None,
             })
             .collect();
+        let raw = Side::new(&disk.base);
+        let held = split(&self.store[f]).0;
+        let held = Side::new(&held);
         let goes = |id: &LineId| {
             section(&after[f], id).iter().all(|b| {
-                gone.get(&b.block.id).is_some_and(|was| {
+                let off = holon_moved_it_off(&b.block.id, &raw, &in_store, &disk.marks, &held);
+                !off && gone.get(&b.block.id).is_some_and(|was| {
                     let was = in_store.by_id.get(&b.block.id).unwrap_or(was);
                     was.place.parent == b.place.parent && same(was, b)
                 })

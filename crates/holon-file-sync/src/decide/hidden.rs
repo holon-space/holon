@@ -1,5 +1,7 @@
-//! The values of a deleted line that its file did not show.
+//! The values of a deleted line that its file did not show, and the text of one
+//! that Holon wrote over an older text.
 
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -13,12 +15,14 @@ use super::Facts;
 use super::Job;
 use super::Plan;
 use super::StorePage;
+use super::moved;
 use super::path_of_page;
 use super::store_page;
 use super::take::known_text;
 use super::take::only_line;
 use super::take::shown_alone;
 use super::take::shown_blocks;
+use crate::file_port::KeptCopy;
 use crate::format::Format;
 use crate::lines;
 use crate::record::FileRecord;
@@ -51,7 +55,19 @@ pub(super) fn add(plan: &mut Plan, job: &Job, facts: &Facts<'_>) {
             plan.marks.hidden = rows(&gone, store, job, facts);
         }
         plan.marks.deleted = gone;
-        made = give_back(&mut change.writes, store, job, facts);
+        let back = give_back(&mut change.writes, store, job, facts);
+        made = back.made;
+        let stand: Vec<_> = (back.stand.into_iter())
+            .filter(|id| !told(id, &plan.notes))
+            .map(|line| LineNote::Overruled {
+                line,
+                what: Overruled::OldText,
+            })
+            .collect();
+        plan.notes.extend(stand);
+        if let Some(copy) = back.copy.filter(|copy| !plan.copies.contains(copy)) {
+            plan.copies.push(copy);
+        }
         // A page that is made again is a new file for the user.
         let page_lives = planted_faults::fault!(
             "holon-file-sync::a-page-that-is-made-again-tells-of-each-line",
@@ -290,12 +306,21 @@ fn rows(
         .map(|b| (b.block.id.clone(), lines::fields(&b.block)))
         .collect();
     let nothing = Fields::new();
+    let older = moved::old_lines(facts);
     let row = |b: &StoredBlock| {
         let raw = lines::fields(&b.block);
         let shown = shown.get(&b.block.id).unwrap_or(&nothing);
+        // A person can still paste the older text.
+        let replaced = planted_faults::fault!(
+            "holon-file-sync::a-line-that-is-cut-leaves-no-trace-of-the-word-that-holon-wrote",
+            (older.iter())
+                .filter(|old| old.block.id == b.block.id)
+                .any(|old| values(old, facts.format) != without_layout(shown, facts.format)),
+            false
+        );
         let fields: Vec<_> = groups(&raw, shown, facts.format)
             .into_iter()
-            .filter(|group| of(group, &raw) != of(group, shown))
+            .filter(|group| replaced || of(group, &raw) != of(group, shown))
             .flatten()
             .filter_map(|key| {
                 let value = raw.get(&key).filter(|v| !lines::says_nothing(Some(v)))?;
@@ -338,17 +363,52 @@ fn created(write: &BlockWrite) -> Option<&StoredBlock> {
     }
 }
 
-/// The lines that got their values.
+#[derive(Default)]
+struct Back {
+    /// The lines that got their values.
+    made: BTreeSet<LineId>,
+    /// Those whose text in the file is older than the one that went.
+    stand: BTreeSet<LineId>,
+    /// The text of the file, when it has news in one of them.
+    copy: Option<KeptCopy>,
+}
+
+fn without_layout(fields: &Fields, format: &dyn Format) -> Fields {
+    let mut fields = fields.clone();
+    fields.retain(|key, _| !format.is_layout(key));
+    fields
+}
+
+fn values(line: &StoredBlock, format: &dyn Format) -> Fields {
+    without_layout(&lines::fields(&line.block), format)
+}
+
+/// `file` was made from `old` and lacks what Holon changed after it.
+fn lacks_a_change(file: &Fields, holon: &Fields, old: &Fields) -> bool {
+    holon.iter().any(|(key, new)| {
+        let (file, old) = (file.get(key), old.get(key));
+        old != Some(new)
+            && (file == old
+                || match (key.as_str(), file, new) {
+                    ("content", Some(Value::String(file)), Value::String(new)) => {
+                        lines::lacks_added(file, new, old)
+                    }
+                    _ => false,
+                })
+    })
+}
+
 fn give_back(
     writes: &mut [BlockWrite],
     store: &[StoredBlock],
     job: &Job,
     facts: &Facts<'_>,
-) -> BTreeSet<LineId> {
-    let mut made = BTreeSet::new();
+) -> Back {
+    let mut out = Back::default();
     if facts.hidden.is_empty() {
-        return made;
+        return out;
     }
+    let older = LazyCell::new(|| moved::old_lines(facts));
     let page = store.first().or_else(|| writes.iter().find_map(created));
     let page = page.cloned();
     for write in writes {
@@ -363,7 +423,7 @@ fn give_back(
         let Some(row) = row else {
             continue;
         };
-        made.insert(row.line.clone());
+        out.made.insert(row.line.clone());
         let file = file_of(job, facts).expect("a take-in has its file");
         let page = page.as_ref().expect("a line is made on a page");
         let hidden: Fields = row
@@ -371,6 +431,39 @@ fn give_back(
             .iter()
             .map(|(field, value)| (field.as_str().to_string(), value.clone()))
             .collect();
+        let in_file = values(block, facts.format);
+        let holon = shown_with(&hidden, block, page, &file, facts.format)
+            .map(|shown| without_layout(&shown, facts.format));
+        let old: Vec<Fields> = (older.iter())
+            .filter(|old| old.block.id == block.block.id)
+            .map(|old| values(old, facts.format))
+            .collect();
+        let stands = holon.is_some_and(|holon| {
+            let mut old = old.iter();
+            old.any(|old| lacks_a_change(&in_file, &holon, old))
+        }) && planted_faults::fault!(
+            "holon-file-sync::a-late-edit-in-its-own-slot-counts-as-a-paste",
+            !moved::slot_had(&row.line, facts),
+            true
+        );
+        if stands {
+            if planted_faults::fault!(
+                "holon-file-sync::an-edit-of-an-older-text-goes-without-a-kept-copy",
+                !old.contains(&in_file),
+                false
+            ) {
+                let shown = super::shown(facts.disk).expect("the file has the line");
+                out.copy = Some(KeptCopy {
+                    beside: Some(file),
+                    page: page.block.id.clone(),
+                    text: shown.text.clone(),
+                    lost: Vec::new(),
+                });
+            }
+            out.stand.insert(row.line.clone());
+            block.block = with_values(&block.block, &hidden);
+            continue;
+        }
         let back = planted_faults::fault!(
             "holon-file-sync::a-line-comes-back-without-its-hidden-values",
             still_hidden(&hidden, block, page, &file, facts.format),
@@ -378,7 +471,27 @@ fn give_back(
         );
         block.block = with_values(&block.block, &back);
     }
-    made
+    out
+}
+
+/// The line as the file would show it with `values`.
+fn shown_with(
+    values: &Fields,
+    line: &StoredBlock,
+    page: &StoredBlock,
+    file: &FileKey,
+    format: &dyn Format,
+) -> Option<Fields> {
+    let mut with = line.clone();
+    with.block = with_values(&line.block, values);
+    let blocks = if line.block.id == page.block.id {
+        shown_blocks(format, file, &page.block.id, std::slice::from_ref(&with))
+    } else {
+        only_line(format, file, page, &with)
+    };
+    let shown = blocks.ok()?.into_iter();
+    let mut shown = shown.filter(|b| b.block.id == line.block.id);
+    Some(lines::fields(&shown.next()?.block))
 }
 
 /// The values of `hidden` that say nothing else than the file does now: with
@@ -391,18 +504,6 @@ fn still_hidden(
     format: &dyn Format,
 ) -> Fields {
     let in_file = lines::fields(&line.block);
-    let shown_with = |values: &Fields| -> Option<Fields> {
-        let mut with = line.clone();
-        with.block = with_values(&line.block, values);
-        let blocks = if line.block.id == page.block.id {
-            shown_blocks(format, file, &page.block.id, std::slice::from_ref(&with))
-        } else {
-            only_line(format, file, page, &with)
-        };
-        let shown = blocks.ok()?.into_iter();
-        let mut shown = shown.filter(|b| b.block.id == line.block.id);
-        Some(lines::fields(&shown.next()?.block))
-    };
     let mut back = Fields::new();
     for group in groups(hidden, &in_file, format) {
         let values: Fields = group
@@ -414,7 +515,7 @@ fn still_hidden(
         }
         let same = planted_faults::fault!(
             "holon-file-sync::a-hidden-value-goes-over-a-value-that-the-file-shows-now",
-            match shown_with(&values) {
+            match shown_with(&values, line, page, file, format) {
                 Some(shown) => of(&group, &shown) == of(&group, &in_file),
                 // The format cannot write this value, so only a file without
                 // one says the same.

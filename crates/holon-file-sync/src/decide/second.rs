@@ -133,6 +133,7 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
                 r.base.clone(),
                 Base::None
             ),
+            base_file: r.base_file.as_ref().unwrap_or(&r.file).clone(),
             lines: r.lines.clone(),
             store: r.store_without_file(),
             state: None,
@@ -261,11 +262,11 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
         (None, None) => None,
         (_, Some(row)) => Some(FileRecord {
             base: row.base.clone(),
-            // shortcut: a row that names no path gives no old title.
-            base_file: match &row.why {
-                WhyNoFile::Replaced { at, .. } | WhyNoFile::Going { at } => Some(at.clone()),
-                WhyNoFile::GoneWithNews => None,
-            },
+            base_file: planted_faults::fault!(
+                "holon-file-sync::a-page-that-holon-edited-gets-its-old-name-back",
+                Some(row.base_file.clone()),
+                None
+            ),
             lines: planted_faults::fault!(
                 "holon-file-sync::a-page-that-another-file-replaced-forgets-its-pasted-lines-that-wait",
                 row.lines.clone(),

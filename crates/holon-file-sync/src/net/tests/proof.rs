@@ -1080,6 +1080,7 @@ impl Vault {
                                 at: file.clone(),
                             },
                             base: r.base.clone(),
+                            base_file: r.file.clone(),
                             store: r.store_without_file(),
                             lines: r.lines.clone(),
                             state: None,
@@ -1154,6 +1155,7 @@ impl Vault {
             was: None,
             left,
             with_file: false,
+            original: None,
         };
         let marked = *page == page_of(1) && !same;
         marked.then_some((pasted, waits)).into_iter().collect()
@@ -2641,6 +2643,50 @@ fn a_page_still_has_to_go(meanwhile: &[Step]) -> Vault {
     vault
 }
 
+// All cases, not drawn ones: the two orders of the two jobs. A take-in that
+// fails gives the page its chance to go first.
+#[test]
+fn a_page_goes_after_the_take_in_of_a_file_that_shows_a_moved_line_again() {
+    for fails in [0, 5] {
+        let mut vault = before_the_proof();
+        for step in [Remove(0, true), Settle, Wait(2), RecordEnds] {
+            vault.step(step);
+        }
+        let line = LineId::parse("block:line-1").expect("an id");
+        let other = vault.saved.get_mut(&path_of(2)).expect("a page");
+        other.lines.insert(line, LineMark::Copy);
+        vault.step(Restart);
+        let take_in = Work::Job(Job::TakeIn(path_of(2)));
+        for _ in 0..fails {
+            vault.settle_but(Some(take_in.clone()));
+            if vault.first(|w| *w == take_in).is_some() {
+                let end = JobEnd {
+                    failed: Some(Reason("the disk is slow".into())),
+                    ..JobEnd::default()
+                };
+                vault.hand.end(TAKE_IN, End::Job(Box::new(end)));
+            }
+            vault.settle_but(Some(take_in.clone()));
+            let table = vault.hand.table();
+            assert_eq!(vault.hand.started(PAGE_LOST), 0, "{fails}\n{table}");
+            vault.wait(1);
+        }
+        let failed = vault.hand.started(TAKE_IN);
+        assert_eq!(failed > 0, fails > 0, "{}", vault.hand.table());
+        for _ in 0..60 {
+            vault.settle();
+            vault.wait(1);
+        }
+        vault.settle();
+        let table = vault.hand.table();
+        // The mark ends with one take-in, and nothing starts it again.
+        let last = vault.hand.started(TAKE_IN) - failed;
+        assert!(last <= 1 && failed + last > 0, "{fails}: {last}\n{table}");
+        assert_eq!(vault.hand.started(PAGE_LOST), 1, "{fails}\n{table}");
+        assert_eq!(vault.hand.sync.not_at_rest(), None, "{table}");
+    }
+}
+
 // All cases, not drawn ones: what the net waits for after a start.
 #[test]
 fn a_page_that_still_has_to_go_waits_for_a_listing_after_the_start() {
@@ -2689,7 +2735,7 @@ fn a_page_without_a_file_is_read_once_for_each_change_until_the_store_lost_it() 
         WhyNoFile::GoneWithNews,
         WhyNoFile::Replaced {
             by: page_of(1),
-            at: file,
+            at: file.clone(),
         },
     ] {
         let state = TextHash::of("seen");
@@ -2698,6 +2744,7 @@ fn a_page_without_a_file_is_read_once_for_each_change_until_the_store_lost_it() 
                 page: page(),
                 why: why.clone(),
                 base: Base::None,
+                base_file: file.clone(),
                 store: None,
                 lines: Default::default(),
                 state: Some(state),
@@ -2863,6 +2910,7 @@ fn a_page_that_stays_without_a_file_gets_none() {
                 page: page(),
                 why: crate::record::WhyNoFile::GoneWithNews,
                 base: Base::None,
+                base_file: file(),
                 store: None,
                 lines: Default::default(),
                 state: None,
@@ -3049,6 +3097,7 @@ fn each_wait_of_a_page_that_lost_its_file_is_told_with_its_cause() {
                 page: page(),
                 why: WhyNoFile::Going { at: file() },
                 base,
+                base_file: file(),
                 store: None,
                 lines: Default::default(),
                 state: None,
@@ -3240,6 +3289,7 @@ fn record_with(text: u64, marks: &BTreeMap<u8, (u8, u64)>) -> FileRecord {
             }),
             left: Some(Duration::from_secs(*left)),
             with_file: false,
+            original: None,
         },
     };
     FileRecord {

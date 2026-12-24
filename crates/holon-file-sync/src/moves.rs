@@ -69,6 +69,9 @@ pub(crate) struct Between<'a> {
     pub text: Side<'a>,
     /// [`last_sync`].
     pub base: Side<'a>,
+    /// These lines of `base` lived on another page when the page went with its
+    /// file. A file that comes back did not have them still.
+    pub moved_off: &'a [StoredBlock],
     /// The text of the open write of this file, when the file had it. Else
     /// empty.
     pub open: Side<'a>,
@@ -109,7 +112,11 @@ pub(crate) enum Fate<'a> {
     /// The user moved it here.
     MovedHere,
     /// Another file shows the original.
-    CopyWaits { left: Duration },
+    CopyWaits {
+        left: Duration,
+        /// The line in that file when it was pasted here, when that is known.
+        original: Option<&'a StoredBlock>,
+    },
     /// These files name the line and cannot be read.
     WaitsForUnread { on: BTreeSet<&'a FileKey> },
     /// It lives on another page. What this file changed in it is an edit there.
@@ -148,10 +155,20 @@ impl Fate<'_> {
                         went_with_file(old),
                         false
                     ),
+                original: None,
             })
         };
         match self {
-            Fate::CopyWaits { left } => waits(None, Some(*left)),
+            Fate::CopyWaits { left, original } => Some(LineMark::Waits {
+                was: None,
+                left: Some(*left),
+                with_file: false,
+                original: planted_faults::fault!(
+                    "holon-file-sync::a-waiting-copy-forgets-what-its-line-was-when-it-was-pasted",
+                    original.map(in_mark),
+                    None
+                ),
+            }),
             Fate::WaitsForUnread { .. } => waits(None, None),
             Fate::NotDeleted { was, .. } => waits(Some(was), None),
             Fate::OwnFile { .. }
@@ -295,6 +312,7 @@ pub(crate) fn gone_to_pastes(
                 was: Some(in_mark(was)),
                 left: None,
                 with_file: true,
+                original: None,
             };
             Some((line.block.id.clone(), mark))
         })
@@ -689,11 +707,18 @@ fn shown<'a>(
     ) {
         return Some(Fate::MovedHere);
     }
-    let left = match b.marks.get(id) {
+    let (left, as_pasted) = match b.marks.get(id) {
         Some(LineMark::Waits {
-            left: Some(left), ..
-        }) => left.saturating_sub(b.waited),
-        _ => COPY_WAITS,
+            left: Some(left),
+            original,
+            ..
+        }) => (left.saturating_sub(b.waited), original.as_deref()),
+        // The original can have changed since the paste.
+        Some(_) => (COPY_WAITS, None),
+        None => match &original.now {
+            HolderNow::Text(text) => (COPY_WAITS, text.by_id.get(id).copied()),
+            HolderNow::Unread(_) => (COPY_WAITS, None),
+        },
     };
     let taken_in = std::iter::once(original)
         .chain(originals)
@@ -714,8 +739,33 @@ fn shown<'a>(
     Some(if page.is_some() && (own || made) {
         Fate::OwnLine { id: own_id }
     } else {
-        Fate::CopyWaits { left }
+        Fate::CopyWaits {
+            left,
+            original: as_pasted,
+        }
     })
+}
+
+/// Holon moved the line off one that `compared` lacks because it went to another
+/// file. `compared` has the line further up, as if nobody had moved it. `base`:
+/// the text of the last sync with that line. `page`: the page of the store.
+pub(crate) fn holon_moved_it_off(
+    id: &LineId,
+    base: &Side<'_>,
+    compared: &Side<'_>,
+    marks: &Marks,
+    page: &Side<'_>,
+) -> bool {
+    let was = match marks.get(id) {
+        Some(LineMark::Waits { was: Some(was), .. }) => Some(&**was),
+        Some(_) => None,
+        // The core itself takes a line off one with a mark.
+        None => (base.by_id.get(id).copied()).filter(|b| !marks.contains_key(&b.place.parent)),
+    };
+    let Some(up) = was.map(|was| &was.place.parent) else {
+        return false;
+    };
+    !compared.has(up) && (page.by_id.get(id)).is_some_and(|held| held.place.parent != *up)
 }
 
 /// The file of `page`, where the line lives, had it and lacks it now.
@@ -972,8 +1022,9 @@ pub(crate) struct Copied<'a> {
     own: BTreeMap<&'a LineId, &'a StoredBlock>,
     /// The copies that waited, as they were at the last sync, when their line
     /// is on their page now or an old text of their own file has them: nobody
-    /// knows if the text is older than the one of the line.
-    waited: BTreeMap<&'a LineId, &'a StoredBlock>,
+    /// knows if the text is older than the one of the line, when the line has
+    /// changed since the paste. With the line at that time, if it is known.
+    waited: BTreeMap<&'a LineId, (&'a StoredBlock, Option<&'a StoredBlock>)>,
     others: Vec<BTreeMap<&'a LineId, &'a StoredBlock>>,
     /// The lines that the user cut from the file of their page while an older
     /// file shows them unchanged: that text must not go with an edit.
@@ -989,6 +1040,36 @@ fn values_of(block: &Block, is_layout: &dyn Fn(&str) -> bool) -> BTreeMap<String
     let mut values = fields(block);
     values.retain(|key, _| !is_layout(key));
     values
+}
+
+/// The user changed the line with the text of the store before them: it has
+/// each word of the store, and nothing that only an older text has.
+fn knows_the_store<'a>(
+    line: &StoredBlock,
+    store: &StoredBlock,
+    mut older: impl Iterator<Item = &'a StoredBlock> + Clone,
+    is_layout: &dyn Fn(&str) -> bool,
+) -> bool {
+    let others = |b: &StoredBlock| {
+        let mut values = values_of(&b.block, is_layout);
+        values.remove("content");
+        values
+    };
+    let (mine, held) = (others(line), others(store));
+    let olds: Vec<_> = older.clone().map(others).collect();
+    let values_are_new = (mine.keys().chain(held.keys())).all(|key| {
+        mine.get(key) == held.get(key) || olds.iter().all(|old| old.get(key) == held.get(key))
+    });
+    let count = |b: &StoredBlock, word: &str| crate::lines::count(&b.block.content, word);
+    let words = |b: &'a StoredBlock| b.block.content.split_whitespace();
+    values_are_new
+        && (store.block.content.split_whitespace())
+            .all(|word| count(line, word) >= count(store, word))
+        && older.all(|old| {
+            words(old).all(|word| {
+                count(old, word) <= count(store, word) || count(line, word) <= count(store, word)
+            })
+        })
 }
 
 /// The files that show a line now come last: theirs is the newest text.
@@ -1028,7 +1109,13 @@ pub(crate) fn copied<'a>(b: &Between<'a>) -> Copied<'a> {
                 && (places.get(id).is_some_and(|(page, _)| *page == b.page)
                     || (b.slots.iter()).any(|old| old.has(id) && own_copy(old, id)))
         })
-        .filter_map(|id| Some((id, *b.base.by_id.get(id)?)))
+        .filter_map(|id| {
+            let original = match b.marks.get(id) {
+                Some(LineMark::Waits { original, .. }) => original.as_deref(),
+                _ => None,
+            };
+            Some((id, (*b.base.by_id.get(id)?, original)))
+        })
         .collect();
     let unchanged = |h: &Holder<'_>, id: &LineId| match (&h.now, h.synced(id)) {
         (HolderNow::Text(text), Some(was)) => {
@@ -1074,7 +1161,8 @@ pub(crate) enum Pasted<'a> {
     /// It is an older text of the line: those of the store stand, with
     /// [`Overruled::OldText`].
     Old(&'a StoredBlock),
-    /// Only the user changed it, since this line: those of the file stand.
+    /// Only the user changed it, since this line, or with the change of Holon
+    /// before them: those of the file stand.
     Edited(&'a StoredBlock),
     /// Holon changed it too: those of the store stand with
     /// [`Overruled::OldText`], and those of the file go to a kept copy.
@@ -1092,7 +1180,7 @@ pub(crate) fn pasted<'a>(
 ) -> Pasted<'a> {
     let mut texts = std::iter::once(&copied.own)
         .chain(&copied.others)
-        .filter_map(|t| t.get(&line.block.id));
+        .filter_map(|t| t.get(&line.block.id).copied());
     let values = |b: &StoredBlock| fields(&b.block);
     let Some(newest) = texts.clone().next_back() else {
         return Pasted::NoBase;
@@ -1107,15 +1195,6 @@ pub(crate) fn pasted<'a>(
             Pasted::Same(old)
         );
     }
-    // The other text can be a later edit of the line in its old file.
-    let untouched = (copied.waited.get(&line.block.id)).is_some_and(|w| values(w) == values(line));
-    if planted_faults::fault!(
-        "holon-file-sync::a-copy-that-nobody-changed-goes-over-an-edit-of-its-line",
-        untouched,
-        false
-    ) {
-        return Pasted::BothChanged;
-    }
     // Holon writes the id into a line, and that changes its form.
     let as_store = |text: &StoredBlock| {
         let values = |b: &StoredBlock| {
@@ -1127,11 +1206,32 @@ pub(crate) fn pasted<'a>(
         };
         store.is_none_or(|s| values(s) == values(text))
     };
+    // The other text can be a later edit of the line in its old file.
+    let untouched = (copied.waited.get(&line.block.id)).is_some_and(|(copy, original)| {
+        values(copy) == values(line) && !original.is_some_and(as_store)
+    });
     if planted_faults::fault!(
-        "holon-file-sync::an-undo-in-holon-goes-with-a-changed-copy",
-        texts.all(|text| as_store(text)),
-        texts.any(|text| as_store(text))
+        "holon-file-sync::a-copy-that-nobody-changed-goes-over-an-edit-of-its-line",
+        untouched,
+        false
     ) {
+        return Pasted::BothChanged;
+    }
+    let seen = as_store(newest)
+        && store.is_some_and(|store| {
+            planted_faults::fault!(
+                "holon-file-sync::an-edited-paste-goes-over-a-word-of-holon-that-it-lacks",
+                knows_the_store(line, store, texts.clone(), copied.is_layout),
+                true
+            )
+        });
+    if seen
+        || planted_faults::fault!(
+            "holon-file-sync::an-undo-in-holon-goes-with-a-changed-copy",
+            texts.all(as_store),
+            texts.any(as_store)
+        )
+    {
         if planted_faults::fault!(
             "holon-file-sync::a-text-that-an-older-file-still-shows-goes-with-an-edited-paste",
             copied.still_shown.contains(&line.block.id),
@@ -1196,6 +1296,13 @@ fn gone_back(b: &Between<'_>, fates: &BTreeMap<LineId, Fate<'_>>) -> Vec<LineNot
     let places = places(b.view);
     let was_here = |id: &LineId| {
         let was = synced(&b.base, b.marks, id)?;
+        if planted_faults::fault!(
+            "holon-file-sync::a-line-that-comes-back-with-its-page-has-the-note-of-an-old-file",
+            b.moved_off.iter().any(|line| line.block.id == *id),
+            false
+        ) {
+            return None;
+        }
         let (page, held) = places.get(id)?;
         let back = fates.get(id) == Some(&Fate::MovedHere) && cut_there(b.holders, id, page);
         back.then_some((was, *held))
@@ -1831,6 +1938,7 @@ pub(crate) fn told_others<'a>(
                 was: Some(was),
                 left,
                 with_file,
+                ..
             } = mark
             else {
                 continue;
@@ -1859,6 +1967,36 @@ pub(crate) fn told_others<'a>(
                     was: Some(was),
                     left: *left,
                     with_file: *with_file,
+                    original: None,
+                };
+                (out.entry(h.file).or_default()).insert(id.clone(), mark);
+            }
+        }
+    }
+    // The next look at that file does not see any more that Holon moved it.
+    for h in holders {
+        if !matches!(&h.now, HolderNow::Text(text) if !text.order.is_empty()) {
+            continue;
+        }
+        for line in h.base.lines() {
+            let id = &line.block.id;
+            let holon_moved = !h.marks.contains_key(id)
+                && !h.shows(id)
+                && !arrived(id)
+                && arrived(&line.place.parent)
+                && (places.get(id)).is_some_and(|(page, held)| {
+                    *page == h.page && held.place.parent != line.place.parent
+                });
+            if planted_faults::fault!(
+                "holon-file-sync::nobody-says-that-holon-moved-a-line-off-one-that-went",
+                holon_moved,
+                false
+            ) {
+                let mark = LineMark::Waits {
+                    was: Some(in_mark(line)),
+                    left: None,
+                    with_file: false,
+                    original: None,
                 };
                 (out.entry(h.file).or_default()).insert(id.clone(), mark);
             }
@@ -1893,6 +2031,7 @@ pub(crate) fn told_others<'a>(
                 was: Some(in_mark(&at_copy(was, h.base.by_id[id]))),
                 left: *left,
                 with_file: false,
+                original: None,
             };
             out.entry(h.file).or_default().insert(id.clone(), mark);
         }

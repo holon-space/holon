@@ -14,6 +14,12 @@ enum Named {
     ByTheOldRecordOfThisFile,
     /// The other file is a second one of this page.
     ByASecondFile,
+    /// The line came into the file after the look, so the net did not give the
+    /// record of the other file.
+    ByAnotherFileAfterTheLook,
+    /// The look saw the line, so the net gave all records that name it: the job
+    /// does not search the whole vault.
+    ByAFileThatTheNetLeftOut,
     Nowhere,
 }
 
@@ -50,6 +56,8 @@ fn cases() -> Vec<Case> {
         Named::ByAnotherFile,
         Named::ByTheOldRecordOfThisFile,
         Named::ByASecondFile,
+        Named::ByAnotherFileAfterTheLook,
+        Named::ByAFileThatTheNetLeftOut,
         Named::Nowhere,
     ] {
         for stopped in both {
@@ -128,8 +136,18 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
             }
         }
         let mut job = world.job(Job::TakeIn(file()), Some(record));
-        if own.is_some() {
+        let late = matches!(
+            case.named,
+            Named::ByAnotherFileAfterTheLook | Named::ByAFileThatTheNetLeftOut
+        );
+        if late {
+            let mut homes = job.given.homes.lock().expect("no panic");
+            homes.insert(other.page.clone(), Arc::new(other));
+        } else if own.is_some() {
             job.given.records = Arc::new(BTreeMap::from([(other.file.clone(), Arc::new(other))]));
+        }
+        if !matches!(case.named, Named::ByAnotherFileAfterTheLook) {
+            job.given.holders = Arc::new(BTreeMap::from([(m.clone(), BTreeSet::new())]));
         }
         if case.has_row {
             let row = Hidden {
@@ -151,7 +169,9 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
 
         let asks = matches!(
             case.named,
-            Named::ByAnotherFile | Named::ByTheOldRecordOfThisFile
+            Named::ByAnotherFile
+                | Named::ByTheOldRecordOfThisFile
+                | Named::ByAnotherFileAfterTheLook
         ) && case.has_version
             && !case.stopped
             && !case.has_row
@@ -172,5 +192,5 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
         asked += usize::from(asks);
         proven += usize::from(proof);
     }
-    assert_eq!((asked, proven), (16, 4), "second views, proofs");
+    assert_eq!((asked, proven), (24, 6), "second views, proofs");
 }

@@ -186,11 +186,12 @@ impl Stats {
         }
         let red = |class: String, why: String| {
             let last = files.trace.len().saturating_sub(700);
-            Red {
-                class,
-                why,
-                trace: files.trace[last..].to_vec(),
+            let mut trace = files.trace[last..].to_vec();
+            for name in files.disk.names.keys() {
+                trace.push(format!("AT THE END {name}: {:?}", files.disk.text(name)));
             }
+            trace.push(format!("AT THE END the store: {:?}", files.store_view()));
+            Red { class, why, trace }
         };
         match end {
             Ok(Ok(seen)) => {

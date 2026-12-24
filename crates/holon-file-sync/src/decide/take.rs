@@ -22,6 +22,7 @@ use super::ids_now;
 use super::moved;
 use super::name::PathTitles;
 use super::name::outside_name_gives_way;
+use super::name::refused_name;
 use super::name::set_title;
 use super::newer_file_has;
 use super::nothing;
@@ -1028,6 +1029,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
                 text: &compared,
                 text_without_id: &compared_ids,
                 store: &now.blocks,
+                ..Default::default()
             };
             lines::with_ids(file, &page, &p, &first, false, None).blocks
         }
@@ -1178,7 +1180,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         .cloned()
         .collect();
     last_sync.extend(moved_off.iter().cloned());
-    let away_base = (base_blocks.clone()).or(Some(moved_off).filter(|b| !b.is_empty()));
+    let away_base = (base_blocks.clone()).or(Some(moved_off.clone()).filter(|b| !b.is_empty()));
     let lines_here: BTreeSet<&LineId> = (store_blocks.iter())
         .flat_map(|blocks| blocks[1..].iter().map(|b| &b.block.id))
         .collect();
@@ -1205,6 +1207,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         page: &page,
         text: lines::Side::new(&now.blocks),
         base: lines::Side::new(&last_sync),
+        moved_off: &moved_off,
         open: lines::Side::new(&open),
         marks: line_marks,
         holders: &holders,
@@ -1399,6 +1402,20 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         Job::TakeSlot(_) => BTreeSet::new(),
         _ => chosen_later(facts, shown),
     };
+    let synced = (lost_blocks.as_deref().or(base_blocks.as_deref())).map(lines::Side::new);
+    let holon_moved = |id: &LineId| {
+        let compared = lost_side.as_ref().or(base_side.as_ref());
+        planted_faults::fault!(
+            "holon-file-sync::a-line-that-holon-moved-goes-when-the-line-above-it-went-to-another-file",
+            match (&synced, compared, &*whole_page) {
+                (Some(base), Some(compared), Some(page)) if !of_slot => {
+                    moves::holon_moved_it_off(id, base, compared, line_marks, page)
+                }
+                _ => false,
+            },
+            false
+        )
+    };
     let rules = lines::Rules {
         // A text before the write that does not parse names no line.
         deletes: *rules_deletes && old.is_some() == old_side.is_some(),
@@ -1437,6 +1454,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         brought_back: matches!(job, Job::TakeIn(_)) && in_doubt(facts),
         // A page or a store that lacks the first try says nothing about
         // Holon, and a store of the version of the last sync lacks it.
+        by_text: &now.by_text,
         tried_before: matches!(job, Job::TakeIn(_))
             && store_blocks.is_some()
             && !facts.view.older_than_known
@@ -1447,7 +1465,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
             )
             && facts.record.and_then(|r| r.being_taken_in)
                 == Some(TakenText::Known(TextHash::of(&shown.text))),
-        stays: &stays,
+        stays: &|id| stays(id) || holon_moved(id),
         shown: &as_shown,
         shown_alone: &|id| as_shown(id).or_else(|| each_alone.get(id).cloned()),
         in_slots: &in_slots,
@@ -1798,13 +1816,26 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         r.base_file.is_none()
             && planted_faults::fault!(
                 "holon-file-sync::an-edit-ends-the-wait-of-a-file-for-its-name",
-                matches!(&r.refusal, Some(r) if matches!(r.cause, Cause::PathTaken { .. })),
+                refused_name(r).is_some_and(|refusal| {
+                    let title = |blocks: &[StoredBlock]| blocks[0].block.title();
+                    let same = |base| title(base) == title(&now.blocks);
+                    // A person can give the page another title in the text.
+                    !matches!(refusal.cause, Cause::DiskRefuses(_))
+                        || base_blocks.as_deref().is_some_and(same)
+                }),
                 false
             )
     });
     let (refusal, waits) = waits_for_name.map_or((None, Vec::new()), |r| {
         let path = r.waits.iter().filter(|w| matches!(w.row, Row::FreePath(_)));
-        (r.refusal.clone(), path.cloned().collect())
+        let refusal = r.refusal.clone().map(|refusal| Refusal {
+            page: match refusal.cause {
+                Cause::DiskRefuses(_) => Some(TextHash::of(&base_text)),
+                _ => refusal.page,
+            },
+            ..refusal
+        });
+        (refusal, path.cloned().collect())
     });
     Ok(Plan {
         copies,
@@ -2050,7 +2081,14 @@ fn merged_notes(
                         true
                     )
                 };
-                if line(note).is_none_or(|l| (stands || !touches(&l)) && !renewed.contains(&l)) {
+                // It tells of values that can be missing; no other note does.
+                let lives = planted_faults::fault!(
+                    "holon-file-sync::a-later-note-hides-that-a-deleted-line-lives",
+                    matches!(note, LineNote::Overruled { what, .. } if *what == Overruled::Life),
+                    false
+                );
+                let replaced = |l: &LineId| renewed.contains(l) && !lives;
+                if line(note).is_none_or(|l| (stands || !touches(&l)) && !replaced(&l)) {
                     notes.push(note.clone());
                 }
             }
@@ -2284,7 +2322,11 @@ pub(super) fn conclude_take(job: &Job, plan: Plan, end: ActEnd, facts: &Facts<'_
         refusal: plan
             .marks
             .refusal
-            .filter(|r| matches!(r.cause, Cause::PathTaken { .. }) && !plan.marks.waits.is_empty()),
+            .filter(|r| match r.cause {
+                Cause::PathTaken { .. } => !plan.marks.waits.is_empty(),
+                Cause::DiskRefuses(_) => true,
+                _ => false,
+            }),
         home_unread: false,
         waits: plan.marks.waits,
         owes: plan.marks.owes,
@@ -2349,6 +2391,16 @@ mod tests {
                         "{note:?}, touched {touched:?}"
                     );
                     assert_eq!(merged(before, before, &touched), before);
+                    let later = LineNote::PutBack {
+                        line: id(line),
+                        seen: TextHash::of("w"),
+                    };
+                    let both = (stands && what == Overruled::Life).then(|| note.clone());
+                    assert_eq!(
+                        merged(before, std::slice::from_ref(&later), &touched),
+                        Vec::from_iter(both.into_iter().chain([later])),
+                        "{note:?} and put back, touched {touched:?}"
+                    );
                 }
             }
         }

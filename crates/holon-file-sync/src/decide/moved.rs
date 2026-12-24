@@ -39,6 +39,7 @@ use crate::record::NewId;
 use crate::record::NoFile;
 use crate::record::Overruled;
 use crate::record::Row;
+use crate::record::SlotRow;
 use crate::record::Wait;
 use crate::store_port::BlockWrite;
 use crate::store_port::Expect;
@@ -375,14 +376,37 @@ pub(super) fn slot_texts(facts: &Facts<'_>) -> Vec<Vec<StoredBlock>> {
     let mut rows: Vec<_> = facts.holder_slots.iter().collect();
     rows.sort_by_key(|row| row.came_off);
     (rows.into_iter())
-        .filter_map(|row| {
-            let text = known_text(&row.old)?;
-            let parsed = facts.format.parse(&row.file, &text).ok()?;
-            let known = lines::Known {
-                given: &row.new_ids,
-                ..Default::default()
-            };
-            Some(lines::with_ids(&row.file, &row.page, &parsed, &known, false, None).blocks)
+        .filter_map(|row| slot_text(row, facts))
+        .collect()
+}
+
+fn slot_text(row: &SlotRow, facts: &Facts<'_>) -> Option<Vec<StoredBlock>> {
+    let text = known_text(&row.old)?;
+    let parsed = facts.format.parse(&row.file, &text).ok()?;
+    let known = lines::Known {
+        given: &row.new_ids,
+        ..Default::default()
+    };
+    Some(lines::with_ids(&row.file, &row.page, &parsed, &known, false, None).blocks)
+}
+
+/// The text that came off the page had the line, so the text in its slot is an
+/// edit of that program.
+pub(super) fn slot_had(line: &LineId, facts: &Facts<'_>) -> bool {
+    facts.slot.is_some_and(|row| {
+        let text = slot_text(row, facts).unwrap_or_default();
+        !row.pasted.contains(line) && text.iter().any(|b| b.block.id == *line)
+    })
+}
+
+/// Each line as the slots that the job knows have it, without the lines that
+/// somebody pasted there.
+pub(super) fn old_lines(facts: &Facts<'_>) -> Vec<StoredBlock> {
+    (facts.holder_slots.iter().chain(facts.slots))
+        .flat_map(|row| {
+            let mut text = slot_text(row, facts).unwrap_or_default();
+            text.retain(|line| !row.pasted.contains(&line.block.id));
+            text
         })
         .collect()
 }

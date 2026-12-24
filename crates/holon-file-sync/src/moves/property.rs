@@ -640,6 +640,7 @@ impl World {
                         was,
                         left,
                         with_file,
+                        ..
                     } => {
                         let went = if *with_file {
                             " went with its file"
@@ -1388,6 +1389,7 @@ impl World {
             })
             .collect();
         let between = Between {
+            moved_off: &[],
             is_layout: &|_| false,
             stays: &|_| false,
             file: &keys[f],
@@ -7033,6 +7035,7 @@ fn time_of_one_decision_for_a_long_page() {
                     marks: &marks,
                 }];
                 let between = Between {
+                    moved_off: &[],
                     is_layout: &|_| false,
                     file: &keys[f],
                     page: &pages[f].page,

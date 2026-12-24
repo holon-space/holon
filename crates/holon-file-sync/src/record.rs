@@ -202,6 +202,9 @@ pub enum LineMark {
         /// The file of the page went with the line, and Holon wrote the next
         /// one without it. So the user did not cut it there.
         with_file: bool,
+        /// For a pasted line: the line in its old file when it was pasted.
+        /// `None`: not known, as in a record without this value.
+        original: Option<Box<StoredBlock>>,
     },
     ReadOnly,
     /// Holon deleted it, and no write has shown yet that the file lacks it. A
@@ -297,6 +300,9 @@ pub struct NoFile {
     pub page: PageId,
     pub why: WhyNoFile,
     pub base: Base,
+    /// The path at which `base` was the text of the file: a person can rename a
+    /// file two times before a take-in sees it.
+    pub base_file: FileKey,
     /// Those of the record that ended: a line that waits is in no base.
     pub lines: BTreeMap<LineId, LineMark>,
     /// As [`FileRecord::store`]. `None` too when the store could hold a text
@@ -318,7 +324,8 @@ pub enum WhyNoFile {
     Going { at: FileKey },
 }
 
-/// The values of a deleted line that its file did not show; none when Holon
+/// The values of a deleted line that its file did not show, and all values when
+/// Holon wrote them over an older text a short time before; none when Holon
 /// deleted it, because its values went with it. The line can come
 /// back in another file, so no record of a file holds them.
 #[derive(Debug, Clone, PartialEq)]

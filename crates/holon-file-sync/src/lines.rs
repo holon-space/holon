@@ -55,6 +55,9 @@ pub(crate) struct WithIds {
     pub asked: Vec<LineId>,
     /// The ids of equal lines that lines without an id took.
     pub taken: BTreeSet<LineId>,
+    /// The lines that `exchange` gave another id: the id of each one, and the
+    /// one that it has by its text.
+    pub by_text: BTreeMap<LineId, LineId>,
 }
 
 /// What says which line a line without an id is.
@@ -70,6 +73,8 @@ pub(crate) struct Known<'a> {
     /// only below the same parent: an equal text at another place can be a
     /// stranger.
     pub store: &'a [StoredBlock],
+    /// The lines that another file shows now.
+    pub elsewhere: BTreeSet<LineId>,
 }
 
 #[derive(Clone, Copy)]
@@ -325,11 +330,14 @@ fn changed_lines(gaps: &[Gap<'_>]) -> Vec<(usize, LineId)> {
 /// changed or deleted the line that an unchanged line of the file is, and the
 /// file takes the word from each equal line, the word would stand nowhere: the
 /// line of the file is one of those. A changed line that was this one is a new
-/// line then. `found`: the lines that were found by their text.
+/// line then. `line_at`: the known line that a line of the file is, `None` when
+/// it stays that one. `can_be`: the text does not say that a line of the file
+/// is not this equal line.
 fn exchange<'a>(
     blocks: &[StoredBlock],
     known: &Known<'a>,
-    found: &BTreeSet<LineId>,
+    line_at: &dyn Fn(usize, &BTreeMap<usize, LineId>) -> Option<LineId>,
+    can_be: &dyn Fn(usize, &LineId) -> bool,
     own: &mut BTreeMap<usize, LineId>,
     used: &mut BTreeSet<LineId>,
 ) -> Vec<LineId> {
@@ -359,11 +367,15 @@ fn exchange<'a>(
         vec![false]
     );
     for key in steps {
-        let lines: Vec<(usize, LineId)> = (own.iter())
-            .filter(|(_, id)| found.contains(*id))
-            .map(|(at, id)| (*at, id.clone()))
+        let lines: Vec<(usize, LineId)> = (1..blocks.len())
+            .filter_map(|at| Some((at, line_at(at, own)?)))
+            .filter(|(_, id)| last.contains_key(id))
             .collect();
-        let line_of: BTreeMap<&LineId, usize> = lines.iter().map(|(at, id)| (id, *at)).collect();
+        // A line with its written id stays that line when the file changed it.
+        let line_of: BTreeMap<&LineId, usize> = (lines.iter())
+            .filter(|(at, _)| own.contains_key(at))
+            .map(|(at, id)| (id, *at))
+            .collect();
         // The equal lines that the file takes the word from, each with its
         // changed line: first the ones that are not in the file.
         let mut free: BTreeMap<String, VecDeque<(&LineId, Option<usize>)>> = BTreeMap::new();
@@ -382,7 +394,7 @@ fn exchange<'a>(
                     whole as KeyOfLine,
                     key
                 );
-                if goes && stands(b, unchanged) {
+                if goes && stands(b, unchanged) && !known.elsewhere.contains(id) {
                     free.entry(key(b)).or_default().push_back((id, line));
                 }
             }
@@ -393,7 +405,12 @@ fn exchange<'a>(
             if key(&blocks[*at]) != word || word == key(&empty) || stands(before, key) {
                 continue;
             }
-            if let Some((other, line)) = free.get_mut(&word).and_then(VecDeque::pop_front) {
+            let taken = free.get_mut(&word).and_then(|equal| {
+                let n = (equal.iter())
+                    .position(|(other, line)| line.is_some() || can_be(*at, other))?;
+                equal.remove(n)
+            });
+            if let Some((other, line)) = taken {
                 if let Some(line) = line {
                     own.remove(&line);
                 }
@@ -408,7 +425,7 @@ fn exchange<'a>(
 
 /// The id of a line that shows this written id after `n` other lines, and does
 /// not hold it.
-fn second_id(written: &LineId, n: usize) -> LineId {
+pub(crate) fn second_id(written: &LineId, n: usize) -> LineId {
     EntityUri::block(&format!(
         "second-{}",
         short_hash(&format!("{}\0{n}", written.as_str()))
@@ -730,6 +747,7 @@ pub(crate) fn with_ids(
     let mut asked: Vec<LineId> = own_ids.iter().map(|n| n.id.clone()).collect();
     let mut new_ids = own_ids;
     let mut taken = BTreeSet::new();
+    let mut exchanged: Vec<(usize, LineId)> = Vec::new();
     let is_second = |b: &StoredBlock| seconds.contains(&b.block.id);
     let has_id = |b: &StoredBlock| !parsed.without_id.contains(&b.block.id) && !is_second(b);
     let mut used: BTreeSet<EntityUri> = blocks
@@ -749,6 +767,7 @@ pub(crate) fn with_ids(
             own.insert(at, n.id.clone());
         }
     }
+    let given: BTreeSet<usize> = own.keys().copied().collect();
     let mut find_seconds =
         |by_number: bool, own: &mut BTreeMap<usize, EntityUri>, used: &mut BTreeSet<EntityUri>| {
             let mut seconds_of: BTreeMap<&LineId, Vec<(usize, &StoredBlock)>> = BTreeMap::new();
@@ -858,14 +877,45 @@ pub(crate) fn with_ids(
         let (file, text) = (all(&blocks), all(known.text));
         let mut ids = find(&file, &text, known.text, true, &mut own, &mut used);
         find_seconds(true, &mut own, &mut used);
-        let found = ids.iter().cloned().collect();
+        // Only a text that a person can have saved shows an old id: `make_new`.
+        let line_at = |at: usize, own: &BTreeMap<usize, LineId>| {
+            let line = &blocks[at];
+            let can = planted_faults::fault!(
+                "holon-file-sync::a-line-with-a-written-id-never-takes-an-equal-line",
+                make_new || !has_id(line),
+                parsed.without_id.contains(&line.block.id)
+            );
+            if !can || given.contains(&at) {
+                return None;
+            }
+            let written = || has_id(line).then_some(&line.block.id);
+            own.get(&at).or_else(written).cloned()
+        };
+        // A line that had no own id in the last text, or a text that shows one
+        // id on several lines.
+        let can_be = |at: usize, other: &LineId| {
+            planted_faults::fault!(
+                "holon-file-sync::an-equal-line-that-went-with-its-own-id-stands",
+                !has_id(&blocks[at])
+                    || known.text_without_id.iter().any(|n| n.id == *other)
+                    || (parsed.seconds.values()).any(|id| id == written(parsed, at)),
+                true
+            )
+        };
+        let before = own.clone();
         ids.extend(planted_faults::fault!(
             "holon-file-sync::a-line-without-an-id-is-the-first-of-its-equal-lines",
-            exchange(&blocks, known, &found, &mut own, &mut used),
+            exchange(&blocks, known, &line_at, &can_be, &mut own, &mut used),
             Vec::new()
         ));
         asked.extend(ids.iter().cloned());
         taken.extend(ids);
+        // A line without an entry in `before` had the id that it shows.
+        exchanged.extend((own.iter()).filter_map(|(&at, id)| {
+            let by_text = before.get(&at).unwrap_or(&blocks[at].block.id);
+            (by_text != id).then(|| (at, by_text.clone()))
+        }));
+        exchanged.extend(before.into_iter().filter(|(at, _)| !own.contains_key(at)));
     }
     let in_store = below(known.store);
     let mut in_file = if in_store.is_empty() {
@@ -894,7 +944,7 @@ pub(crate) fn with_ids(
             asked.extend(ids.iter().cloned());
             taken.extend(ids);
         }
-        if has_id(stored) {
+        if has_id(stored) && !own.contains_key(&at) {
             continue;
         }
         let text = TextHash::of(&stored.block.content);
@@ -940,19 +990,28 @@ pub(crate) fn with_ids(
             }
             None => place.clone(),
         };
+        // The id that the text shows, also at a line that had its own one.
+        let renamed = new_ids
+            .iter()
+            .position(|n| has_id(stored) && n.id == *place);
+        let shown = renamed.map_or_else(|| place.clone(), |n| new_ids.remove(n).place);
         new_ids.push(NewId {
-            place: place.clone(),
+            place: shown,
             id: id.clone(),
             text,
         });
         ids.insert(place.clone(), id);
     }
     rename(&mut blocks, &ids);
+    let by_text = (exchanged.into_iter())
+        .map(|(at, id)| (blocks[at].block.id.clone(), id))
+        .collect();
     WithIds {
         blocks,
         new_ids,
         asked,
         taken,
+        by_text,
     }
 }
 
@@ -1073,6 +1132,37 @@ impl<'a> Side<'a> {
             .map(|b| &b.block.id)
             .filter(|id| other.has(id) && (same_parent(id).is_none() || out.contains(id)))
             .collect()
+    }
+
+    /// As [`Side::moved`], and of two neighbours that changed places each one.
+    /// A line that only came out from below one that left the text did not move.
+    fn can_have_moved(&self, line: &LineId, other: &Side<'_>) -> bool {
+        let parent_that_stands = |id: &LineId| {
+            let mut above = other.parent(id)?;
+            while planted_faults::fault!(
+                "holon-file-sync::a-line-whose-parent-was-cut-counts-as-moved",
+                !self.has(above),
+                false
+            ) {
+                above = other.parent(above)?;
+            }
+            Some(above)
+        };
+        let same_parent = |id: &LineId| {
+            (self.parent(id)).filter(|parent| parent_that_stands(id) == Some(*parent))
+        };
+        if same_parent(line).is_none() {
+            return true;
+        }
+        let moves_without = |left_out: Option<&LineId>| {
+            let group = |id: &LineId| same_parent(id).filter(|_| Some(id) != left_out);
+            lines_that_move(&self.row(&group), &other.row(&group)).len()
+        };
+        planted_faults::fault!(
+            "holon-file-sync::a-deleted-line-goes-when-its-neighbour-can-be-the-one-that-moved",
+            moves_without(Some(line)) < moves_without(None),
+            self.moved(other).contains(line)
+        )
     }
 
     /// Parent and the nearest sibling before it that `common` holds, so that a
@@ -1292,6 +1382,8 @@ pub(crate) struct Rules<'a> {
     /// The store can hold a take-in of exactly this text: Holon can have
     /// deleted a line that only the file has.
     pub tried_before: bool,
+    /// See [`WithIds::by_text`].
+    pub by_text: &'a BTreeMap<LineId, LineId>,
     /// No deletion in the file reaches this line.
     pub stays: &'a dyn Fn(&LineId) -> bool,
     /// The line of the store as the file would show it now. `None`: the page
@@ -1834,6 +1926,32 @@ pub(crate) fn meaning(
         base.map(|_| store)
     );
     let moves = Moves::new(file, placed_before, old, store);
+    let texts = || [base, old].into_iter().flatten();
+    // The id that an equal line gets from Holon tells of no move in the file.
+    let mut by_text = Vec::from_iter(file.order.iter().copied().cloned());
+    if planted_faults::fault!(
+        "holon-file-sync::an-equal-line-that-stands-for-another-one-counts-as-moved",
+        true,
+        false
+    ) {
+        rename(&mut by_text, rules.by_text);
+    }
+    let file_by_text = Side::new(&by_text);
+    // A file that has the line where one of the two texts has it tells of no
+    // move. A line that Holon deleted with the one above it goes along.
+    let is_carried = |id: &LineId| {
+        let mut line = id;
+        loop {
+            let mut known = texts().filter(|text| text.has(line));
+            if known.all(|text| file_by_text.can_have_moved(line, text)) {
+                return true;
+            }
+            line = file_by_text.parent(line).expect("a line of the file");
+            if line == page || store.has(line) {
+                return false;
+            }
+        }
+    };
     let mut below_itself = BTreeSet::new();
     // The parent in the file if it lives, else its nearest ancestor that lives.
     let parent_for = |f: &StoredBlock, tree: &Tree<'_>| {
@@ -1864,7 +1982,7 @@ pub(crate) fn meaning(
             _ => {}
         }
         let Some(s) = store.by_id.get(id) else {
-            if absent_in_store(f, [b, o], lines, rules, &mut out) {
+            if absent_in_store(f, [b, o], &is_carried, lines, rules, &mut out) {
                 let parent = parent_for(f, &tree);
                 tree.parent.insert(id.clone(), parent);
                 tree.by_file.insert(id);
@@ -2224,10 +2342,12 @@ pub(crate) fn meaning_elsewhere(
 }
 
 /// `true`: the line comes to the page. `bases`: its value in the base and
-/// in the text before an open write.
+/// in the text before an open write. `is_carried`: a person moved it in the
+/// file.
 fn absent_in_store(
     f: &StoredBlock,
     bases: [Option<&StoredBlock>; 2],
+    is_carried: &dyn Fn(&LineId) -> bool,
     lines: &BTreeMap<LineId, LineNow>,
     rules: &Rules<'_>,
     out: &mut Meaning,
@@ -2270,6 +2390,11 @@ fn absent_in_store(
                     .into_iter()
                     .flatten()
                     .any(|b| fields(&b.block) == fields(&f.block))
+                && planted_faults::fault!(
+                    "holon-file-sync::a-line-that-the-file-moved-goes-with-its-deletion-in-holon",
+                    !is_carried(id),
+                    true
+                )
             {
                 out.file_loses |= rules.old_in_doubt && bases[0].is_none();
                 return false;
@@ -2409,12 +2534,12 @@ fn same_values(base: &holon_api::block::Block, now: &holon_api::block::Block) ->
             .all(|(k, v)| now.get(k) == Some(v))
 }
 
-fn count(text: &str, word: &str) -> usize {
+pub(crate) fn count(text: &str, word: &str) -> usize {
     text.split_whitespace().filter(|w| *w == word).count()
 }
 
 /// The file lacks a word that the new text added over the old one.
-fn lacks_added(file: &str, new: &str, old: Option<&Value>) -> bool {
+pub(crate) fn lacks_added(file: &str, new: &str, old: Option<&Value>) -> bool {
     let old = match old {
         Some(Value::String(t)) => t.as_str(),
         _ => "",
@@ -2574,7 +2699,13 @@ fn merged_text(
         return None;
     }
     match merge.merge(bt, ft, st) {
-        MergeEnd::Merged(text) => can_be_used(bt, ft, st, &text).then_some(text),
+        MergeEnd::Merged(text) => (can_be_used(bt, ft, st, &text)
+            && planted_faults::fault!(
+                "holon-file-sync::a-word-that-both-sides-typed-counts-as-two-edits",
+                true,
+                !(ft.split_whitespace()).any(|w| count(bt, w) == 0 && count(st, w) > 0)
+            ))
+        .then_some(text),
         MergeEnd::TooLarge => None,
     }
 }
@@ -3049,6 +3180,7 @@ pub(crate) mod tests {
                 store_stands: false,
                 brought_back: false,
                 tried_before: false,
+                by_text: &BTreeMap::new(),
                 shown: &|_| Some(store.clone()),
                 shown_alone: &|_| Some(store.clone()),
                 in_slots: &|_| {
@@ -3220,6 +3352,7 @@ pub(crate) mod tests {
                     store_stands: false,
                     brought_back: false,
                     tried_before: false,
+                    by_text: &BTreeMap::new(),
                     shown: &|_| Some(old.clone()),
                     shown_alone: &|_| Some(old.clone()),
                     in_slots: &|_| Vec::new(),
@@ -3307,6 +3440,7 @@ pub(crate) mod tests {
                         store_stands: false,
                         brought_back: false,
                         tried_before: false,
+                        by_text: &BTreeMap::new(),
                         shown: &|_| Some(line(store)),
                         shown_alone: &|_| Some(line(store)),
                         in_slots: &|_| Vec::new(),
@@ -4519,6 +4653,7 @@ pub(crate) mod tests {
             store_stands: false,
             brought_back: false,
             tried_before: false,
+            by_text: &BTreeMap::new(),
             shown: &|_| Some(shown.clone()),
             shown_alone: &|_| Some(shown.clone()),
             in_slots: &|_| Vec::new(),
@@ -5428,6 +5563,7 @@ pub(crate) mod tests {
             store_stands: slot,
             brought_back: false,
             tried_before: false,
+            by_text: &BTreeMap::new(),
             shown: &shown,
             shown_alone: &shown,
             in_slots: &|_| Vec::new(),
@@ -5899,6 +6035,156 @@ pub(crate) mod tests {
         counts
     }
 
+    /// The line, which Holon deleted, lives: it can be the one of its row that
+    /// moved, or a line above it that Holon deleted too can be.
+    fn lives_after_a_deletion(
+        file: &[StoredBlock],
+        last: &[StoredBlock],
+        old: Option<&[StoredBlock]>,
+        store: &[StoredBlock],
+        id: &LineId,
+    ) -> bool {
+        let texts = [Some(last), old].into_iter().flatten();
+        let mut known = texts.filter(|text| parent_in(text, id).is_some());
+        let own = known.all(|text| {
+            let mut gone = BTreeSet::from_iter(text[1..].iter().map(|b| &b.block.id));
+            gone.retain(|line| parent_in(file, line).is_none());
+            let text = crate::moves::without(&Side::new(text), &gone);
+            rows_without(file, &text, id).is_none_or(|(longest, without)| without == longest)
+        });
+        let above = parent_in(file, id).expect("a line of the file");
+        let ends = *above == file[0].block.id || parent_in(store, above).is_some();
+        own || !ends && lives_after_a_deletion(file, last, old, store, above)
+    }
+
+    #[test]
+    fn a_line_that_holon_deleted_lives_only_when_the_file_moved_it() {
+        type Text = &'static [(usize, &'static str)];
+        let row: Text = &[(0, "a"), (0, "b"), (0, "c"), (0, "d")];
+        let deep: Text = &[(0, "a"), (1, "b"), (0, "c"), (0, "d")];
+        let cases: [(&str, Text, Text, &[&str], &[&str]); 17] = [
+            (
+                "a is cut from above b, Holon deleted both",
+                deep,
+                &[(0, "b"), (0, "c"), (0, "d")],
+                &["a", "b"],
+                &[],
+            ),
+            (
+                "a is cut from above b, and b goes below c",
+                deep,
+                &[(0, "c"), (0, "b"), (0, "d")],
+                &["a", "b"],
+                &["b"],
+            ),
+            (
+                "b goes above a",
+                row,
+                &[(0, "b"), (0, "a"), (0, "c"), (0, "d")],
+                &["b"],
+                &["b"],
+            ),
+            (
+                "b goes below c",
+                row,
+                &[(0, "a"), (0, "c"), (0, "b"), (0, "d")],
+                &["b"],
+                &["b"],
+            ),
+            (
+                "b and c go below d",
+                row,
+                &[(0, "a"), (0, "d"), (0, "b"), (0, "c")],
+                &["b"],
+                &[],
+            ),
+            (
+                "b goes to the end",
+                row,
+                &[(0, "a"), (0, "c"), (0, "d"), (0, "b")],
+                &["b"],
+                &["b"],
+            ),
+            ("b goes below a", row, deep, &["b"], &["b"]),
+            ("b comes out from below a", deep, row, &["b"], &["b"]),
+            (
+                "d goes above b",
+                row,
+                &[(0, "d"), (0, "a"), (0, "b"), (0, "c")],
+                &["b"],
+                &[],
+            ),
+            (
+                "a goes below b",
+                row,
+                &[(0, "b"), (0, "c"), (0, "d"), (0, "a")],
+                &["b"],
+                &[],
+            ),
+            (
+                "the neighbours are deleted",
+                row,
+                &[(0, "b"), (0, "d")],
+                &["b"],
+                &[],
+            ),
+            (
+                "new neighbours",
+                row,
+                &[(0, "a"), (0, "x"), (0, "b"), (0, "y"), (0, "c"), (0, "d")],
+                &["b"],
+                &[],
+            ),
+            ("nothing", row, row, &["b"], &[]),
+            (
+                "b goes along with a, Holon deleted both",
+                deep,
+                &[(0, "c"), (0, "d"), (0, "a"), (1, "b")],
+                &["a", "b"],
+                &["a", "b"],
+            ),
+            (
+                "b goes along with a, Holon deleted only b",
+                deep,
+                &[(0, "c"), (0, "d"), (0, "a"), (1, "b")],
+                &["b"],
+                &[],
+            ),
+            (
+                "Holon deleted both, c goes to the end",
+                deep,
+                &[(0, "a"), (1, "b"), (0, "d"), (0, "c")],
+                &["a", "b"],
+                &[],
+            ),
+            (
+                "a line goes below b",
+                row,
+                &[(0, "a"), (0, "b"), (1, "d"), (0, "c")],
+                &["b"],
+                &[],
+            ),
+        ];
+        let page = EntityUri::block("page");
+        for (name, last, file, deleted, lives) in cases {
+            let lines = |text: Text| Vec::from_iter(text.iter().map(|(d, id)| (*d, Some(*id), "")));
+            let [last, file] = [last, file].map(lines);
+            let mut store = last.clone();
+            store.retain(|(_, id, _)| !deleted.contains(&id.unwrap()));
+            both_sides_stand(&last, &file, &store, None);
+            let [last, file, store] = [last, file, store].map(|l| parsed(&page, &l).blocks);
+            let out = meaning_of_places(&file, &last, &store);
+            let told = out.notes.iter().filter_map(|note| match note {
+                LineNote::Overruled {
+                    line,
+                    what: Overruled::Life,
+                } => Some(line.id()),
+                _ => None,
+            });
+            assert_eq!(Vec::from_iter(told), lives, "{name}");
+        }
+    }
+
     fn both_sides_stand(
         last: &[Line],
         file: &[Line],
@@ -5942,12 +6228,22 @@ pub(crate) mod tests {
             assert!(may_go || lines.contains(&id), "{id} is lost\n{case}");
         }
 
-        let noted = |id: &LineId| {
+        let has_note = |id: &LineId, what| {
             out.notes.contains(&LineNote::Overruled {
                 line: id.clone(),
-                what: Overruled::Place,
+                what,
             })
         };
+        let noted = |id: &LineId| has_note(id, Overruled::Place) || has_note(id, Overruled::Life);
+        for id in last[1..].iter().map(|b| &b.block.id) {
+            if parent_in(&file, id).is_none() || parent_in(&store, id).is_some() {
+                continue;
+            }
+            let lives = lines.contains(&id);
+            let wanted = lives_after_a_deletion(&file, &last, old.as_deref(), &store, id);
+            assert_eq!(wanted, lives, "{id}, deleted in Holon\n{case}");
+            assert_eq!(has_note(id, Overruled::Life), lives, "{id}\n{case}");
+        }
         for id in lines {
             let parents = [&last, &file, &store].map(|text| parent_in(text, id));
             let now = after.iter().find(|(_, beside)| beside.contains(id));
@@ -6552,6 +6848,7 @@ pub(crate) mod tests {
                         was,
                         left: None,
                         with_file: false,
+                        original: None,
                     },
                 );
             }
@@ -6583,6 +6880,7 @@ pub(crate) mod tests {
                 store_stands: false,
                 brought_back: false,
                 tried_before: false,
+                by_text: &BTreeMap::new(),
                 shown: &shown,
                 shown_alone: &shown,
                 in_slots: &|_| Vec::new(),
@@ -6958,6 +7256,7 @@ pub(crate) mod tests {
                     store_stands: false,
                     brought_back: false,
                     tried_before: false,
+                    by_text: &BTreeMap::new(),
                     shown: &shown,
                     shown_alone: &shown,
                     in_slots: &|_| Vec::new(),
@@ -7015,6 +7314,7 @@ pub(crate) mod tests {
                     store_stands: false,
                     brought_back: false,
                     tried_before: false,
+                    by_text: &BTreeMap::new(),
                     shown: &|_| None,
                     shown_alone: &|_| None,
                     in_slots: &|_| Vec::new(),

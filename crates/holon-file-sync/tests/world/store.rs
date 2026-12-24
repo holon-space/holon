@@ -55,6 +55,10 @@ pub fn read_field(block: &Block, field: &BlockWriteField) -> Option<Value> {
             .as_deref()
             .map(|m| Value::String(holon_api::marks_to_json(m))),
         BlockWriteField::TaskState => block.properties.get(STATE).cloned(),
+        BlockWriteField::Tags => {
+            let tags = block.tags.iter().cloned().map(Value::String);
+            Some(Value::Array(tags.collect()))
+        }
         BlockWriteField::SourceLanguage | BlockWriteField::SourceName => {
             let row = block.to_storage_row().into_iter();
             let mut row = row.filter(|(_, value)| !matches!(value, Value::Null));
@@ -74,6 +78,11 @@ fn set_field(block: &mut Block, field: &BlockWriteField, value: Option<Value>) {
     }
     match (field, value) {
         (BlockWriteField::Content, Some(Value::String(text))) => block.content = text,
+        (BlockWriteField::Tags, None) => block.tags = holon_api::Tags::default(),
+        (BlockWriteField::Tags, Some(Value::Array(tags))) => {
+            let tags = tags.iter().map(|t| t.as_string().expect("a tag").to_string());
+            block.tags = holon_api::Tags::from_tag_iter(tags);
+        }
         (BlockWriteField::Marks, None) => block.marks = None,
         (BlockWriteField::Marks, Some(Value::String(json) | Value::Json(json))) => {
             block.marks = Some(holon_api::marks_from_json(&json).expect("marks as JSON"));

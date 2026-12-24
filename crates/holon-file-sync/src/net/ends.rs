@@ -342,6 +342,14 @@ impl FileSync {
         rows
     }
 
+    /// The row of a look that differs from the last one only in its number.
+    fn says_nothing_new(&self, (place, file, new): &Row) -> bool {
+        *place == ON_DISK
+            && self.token(ON_DISK, file).is_some_and(|old| {
+                with(old, [("look", field(new, "look"))]) == *new
+            })
+    }
+
     /// No text of a kept copy or of a sync conflict file is taken in.
     fn holds_no_line(&self, file: &FileKey) -> bool {
         planted_faults::fault!(
@@ -369,7 +377,17 @@ impl FileSync {
         for run in self.running.values_mut() {
             run.looked.insert(key.clone());
         }
-        self.told.two_texts.remove(&key);
+        // The person deleted the file while a job read it: what the job says of
+        // it stays untold until the file is back.
+        let still_gone = matches!(disk, DiskSeen::Gone(_))
+            && self.told.two_texts.get(&key).is_some_and(|looked| looked == "gone");
+        if planted_faults::fault!(
+            "holon-file-sync::a-refusal-is-told-again-when-the-next-look-finds-the-file-gone",
+            !still_gone,
+            true
+        ) {
+            self.told.two_texts.remove(&key);
+        }
         if shown(disk).is_some() {
             self.last_stamps.remove(&key);
         } else if let Some(stamp) = self.text_of(ON_DISK, file, "stamp")
@@ -1516,6 +1534,13 @@ impl FileSync {
         .then(|| field(&row, name))
     }
 
+    fn row_known(&mut self, row: Hidden) {
+        let old = self.hidden.get(&row.line);
+        if old.is_none_or(|old| row.replaces(old)) {
+            Arc::make_mut(&mut self.hidden).insert(row.line.clone(), row);
+        }
+    }
+
     /// The memory takes what is on the disk now.
     pub(super) fn apply(
         &mut self,
@@ -1664,12 +1689,7 @@ impl FileSync {
                 RecordChange::EndNoFile(page) => {
                     rows.push(self.no_file_ends(&page));
                 }
-                RecordChange::Hidden(row) => {
-                    let old = self.hidden.get(&row.line);
-                    if old.is_none_or(|old| row.replaces(old)) {
-                        Arc::make_mut(&mut self.hidden).insert(row.line.clone(), row);
-                    }
-                }
+                RecordChange::Hidden(row) => self.row_known(row),
                 RecordChange::EndHidden { line, at } => {
                     let named = self.hidden.get(&line).is_some_and(|h| h.at == at);
                     if planted_faults::fault!(
@@ -2115,20 +2135,21 @@ impl FileSync {
         }
         match &end.seen {
             Some(disk) => {
-                let gone_before = self.text_of(ON_DISK, key, "seen").as_deref() == Some("gone");
+                let looked = self.text_of(ON_DISK, key, "seen");
+                let gone_before = looked.as_deref() == Some("gone");
                 // The file can have been there between two looks, and a person
                 // can have renamed it.
                 if opened && gone_before && matches!(disk, DiskSeen::Gone(_)) {
                     rows.extend(self.left_rows());
                 }
-                let other = self.text_of(ON_DISK, key, "seen") != Some(seen(disk));
+                let other = looked.filter(|looked| *looked != seen(disk));
                 rows.extend(self.job_saw(key, disk, &end.names));
                 // A look that ended during the job saw a text that may be
                 // newer.
                 if self.text_of(ON_DISK, key, "look") != run.look {
                     rows.push(hint(key));
-                    if other {
-                        self.told.two_texts.insert(file_key(key));
+                    if let Some(looked) = other {
+                        self.told.two_texts.insert(file_key(key), looked);
                     }
                 }
             }
@@ -3139,7 +3160,16 @@ impl FileSync {
                         // newer.
                         rows.push(hint(file.as_str()));
                     } else if !own || end.seen.is_none() {
-                        rows.extend(self.job_saw(file.as_str(), disk, &end.names));
+                        let mut saw = self.job_saw(file.as_str(), disk, &end.names);
+                        // Two files that are gone would start each other for ever.
+                        saw.retain(|row| {
+                            own || planted_faults::fault!(
+                                "holon-file-sync::a-job-that-saw-nothing-new-in-another-file-starts-its-take-in",
+                                !self.says_nothing_new(row),
+                                true
+                            )
+                        });
+                        rows.extend(saw);
                     }
                 }
                 if let Some((doc, no)) = &after.store {
@@ -3488,6 +3518,17 @@ impl FileSync {
                             self.notes_next.push(n);
                         }
                     }
+                }
+                // The next job can make the line again before this save ends.
+                RecordChange::Hidden(row) => {
+                    if planted_faults::fault!(
+                        "holon-file-sync::a-line-that-holon-deleted-is-known-only-after-the-save",
+                        true,
+                        false
+                    ) {
+                        self.row_known(row.clone());
+                    }
+                    rest.push(RecordChange::Hidden(row));
                 }
                 other => rest.push(other),
             }

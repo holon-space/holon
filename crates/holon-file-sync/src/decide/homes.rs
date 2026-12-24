@@ -206,12 +206,18 @@ fn file_gone(record: &FileRecord, here: &Here<'_>, facts: &Facts<'_>) -> Plan {
                 at: record.file.clone(),
             },
             base: record.base.clone(),
+            base_file: record.base_file.as_ref().unwrap_or(&record.file).clone(),
             lines: record.lines.clone(),
             store: record.store_without_file(),
             state: None,
         }
     } else {
-        gone_with_news(record, record.store_without_file(), here, facts)
+        gone_with_news(
+            record,
+            record.store_without_file(),
+            here,
+            facts,
+        )
     });
     plan
 }
@@ -471,6 +477,7 @@ fn gone_with_news(
     NoFile {
         page: record.page.clone(),
         why: WhyNoFile::GoneWithNews,
+        base_file: record.base_file.as_ref().unwrap_or(&record.file).clone(),
         base: record.base.clone(),
         lines: planted_faults::fault!(
             "holon-file-sync::the-marks-of-a-record-end-with-it",

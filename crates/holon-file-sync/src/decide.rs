@@ -35,6 +35,7 @@ pub(crate) use take::known_text;
 use take::last_text;
 use take::refused;
 pub(crate) use take::refused_slot;
+use take::shown_alone;
 use take::shown_blocks;
 pub(crate) use take::slot_lost_id;
 use take::take_plan;
@@ -191,7 +192,8 @@ pub struct Facts<'a> {
     pub format: &'a dyn Format,
     pub merge: &'a dyn Merge,
     /// Why the file cannot get the name of its page in this job.
-    pub name_refused: Option<&'a Cause>,
+    /// With the path that it waits for.
+    pub name_refused: Option<&'a (Cause, Option<FileKey>)>,
 }
 
 /// What the take-ins of a file did whose end no record tells. Only the memory
@@ -1168,6 +1170,32 @@ fn shown_page(facts: &Facts<'_>, file: &FileKey, page: &PageId) -> Vec<StoredBlo
     }
 }
 
+/// As [`shown_page`], but when no file can show the page, each line has the
+/// values that a file shows of it alone.
+fn shown_lines(facts: &Facts<'_>, file: &FileKey, page: &PageId) -> Vec<StoredBlock> {
+    let Some(PageView::Loaded { blocks, .. }) = facts.view.pages.first() else {
+        return Vec::new();
+    };
+    shown_blocks(facts.format, file, page, blocks).unwrap_or_else(|_| {
+        let alone: BTreeMap<LineId, StoredBlock> = shown_alone(facts.format, file, blocks)
+            .into_iter()
+            .map(|b| (b.block.id.clone(), b))
+            .collect();
+        let shown = |b: &StoredBlock| match alone.get(&b.block.id) {
+            Some(line) => {
+                let mut block = line.block.clone();
+                block.parent_id = b.block.parent_id.clone();
+                StoredBlock {
+                    block,
+                    place: b.place.clone(),
+                }
+            }
+            None => b.clone(),
+        };
+        blocks.iter().map(shown).collect()
+    })
+}
+
 /// The lines of another text of the file, with the ids that `known` has.
 fn old_blocks(
     file: &FileKey,
@@ -1194,19 +1222,33 @@ fn ids_now(
 ) -> (lines::WithIds, Vec<StoredBlock>, Vec<NewId>) {
     let page = page_for(file, facts.slot, facts.record, Some(parsed));
     let base = base_now(file, &page, facts).unwrap_or_default();
-    let store = LazyCell::new(|| shown_page(facts, file, &page));
+    let store = LazyCell::new(|| shown_lines(facts, file, &page));
+    let elsewhere: BTreeSet<LineId> = (facts.holders.iter())
+        .filter(|(_, rows)| {
+            rows.iter()
+                .any(|row| matches!(row, Row::OnDisk(other) if other != file))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
     let with_ids =
         |parsed: &Parsed, given: &[NewId], text: &[StoredBlock], text_without_id: &[NewId]| {
-            let store = if parsed.without_id.is_empty() {
-                &[][..]
-            } else {
+            let mut words = BTreeSet::new();
+            let mut equal_lines = || text.iter().skip(1).any(|b| !words.insert(&b.block.content));
+            let store = if planted_faults::fault!(
+                "holon-file-sync::only-a-text-without-an-id-is-compared-with-the-equal-lines",
+                !parsed.without_id.is_empty() || equal_lines(),
+                !parsed.without_id.is_empty()
+            ) {
                 &store
+            } else {
+                &[][..]
             };
             let known = lines::Known {
                 given,
                 text,
                 text_without_id,
                 store,
+                elsewhere: elsewhere.clone(),
             };
             lines::with_ids(file, &page, parsed, &known, true, Some(&facts.view.lines))
         };

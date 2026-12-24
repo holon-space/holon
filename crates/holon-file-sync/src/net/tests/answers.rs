@@ -35,6 +35,7 @@ fn row(version: u64) -> NoFile {
         page: page(),
         why: WhyNoFile::GoneWithNews,
         base: Base::None,
+        base_file: file(),
         store: None,
         lines: Default::default(),
         state: Some(state(version)),

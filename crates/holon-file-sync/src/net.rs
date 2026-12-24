@@ -363,8 +363,8 @@ struct Told {
     /// since.
     went: BTreeSet<FileKey>,
     /// A job read a text of the file that a look during this job did not find.
-    /// Only the next look says which one is newer.
-    two_texts: BTreeSet<FileKey>,
+    /// Only the next look says which one is newer. The value is what that look saw.
+    two_texts: BTreeMap<FileKey, String>,
     notes_lost: Option<Reason>,
     damaged: Vec<Reason>,
     /// The block with a value that nobody can read, by its page.
@@ -1111,7 +1111,14 @@ impl FileSync {
         let page = (self.text_of(ON_DISK, copy.file.as_str(), "page"))
             .filter(|page| !page.is_empty())
             .unwrap_or_else(|| copy.page.to_string());
-        let left = (self.text_of(ON_DISK, home, "seen")).is_none_or(|seen| seen == "gone")
+        // Of a look and a job nobody knows which one is newer.
+        let a_look_found_it_gone = planted_faults::fault!(
+            "holon-file-sync::a-copy-is-told-beside-a-file-that-went-while-a-job-read-it",
+            (self.told.two_texts.get(&file_key(home))).is_some_and(|looked| looked == "gone"),
+            false
+        );
+        let left = a_look_found_it_gone
+            || (self.text_of(ON_DISK, home, "seen")).is_none_or(|seen| seen == "gone")
             || (self.text_of(ON_DISK, home, "page"))
                 .is_some_and(|now| !now.is_empty() && now != page)
             || planted_faults::fault!(
@@ -1275,7 +1282,9 @@ impl FileSync {
         let slots: Vec<_> = slots
             .map(|(_, slot, c)| (slot.clone(), c.clone()))
             .collect();
+        let records = records_of(&rows);
         self.slots_not_known(requests, &slots, true);
+        self.moved_lines(requests, &records, true);
         let outputs = self.outputs(rows);
         let ended = self
             .exec
@@ -1283,6 +1292,7 @@ impl FileSync {
             .map(|q| q.requests);
         self.go_on(requests, ended, || format!("the end of {run:?}"));
         self.slots_not_known(requests, &slots, false);
+        self.moved_lines(requests, &records, false);
         if let Some(pool) = pool_of(&run.transition) {
             self.put(requests, pool, POOL_SUBJECT, Content::new());
         }
@@ -1300,13 +1310,38 @@ impl FileSync {
     fn put(&mut self, requests: &mut Vec<EffectRequest>, place: &str, subject: &str, c: Content) {
         self.row_written(place, subject, &c);
         let slot = (place == SLOT).then(|| (subject.to_string(), c.clone()));
+        let record = (place == RECORD).then(|| (subject.to_string(), has_moved(&c)));
         self.slots_not_known(requests, slot.as_slice(), true);
+        self.moved_lines(requests, record.as_slice(), true);
         let written = self
             .exec
             .write(place, subject, c, self.now.awake)
             .map(|q| q.requests);
         self.go_on(requests, written, || format!("{place}({subject})"));
         self.slots_not_known(requests, slot.as_slice(), false);
+        self.moved_lines(requests, record.as_slice(), false);
+    }
+
+    /// Before and after a write of the rows of these records, so that no page
+    /// goes between such a row and [`MOVED_LINES`].
+    fn moved_lines(
+        &mut self,
+        requests: &mut Vec<EffectRequest>,
+        records: &[(String, bool)],
+        before: bool,
+    ) {
+        for (file, moved) in records.iter().filter(|(_, moved)| *moved == before) {
+            let row = self.text_of(MOVED_LINES, VAULT, "files").unwrap_or_default();
+            let mut files: BTreeSet<&str> = row.lines().collect();
+            let changed = match moved {
+                true => files.insert(file),
+                false => files.remove(file.as_str()),
+            };
+            if changed {
+                let files = Vec::from_iter(files).join("\n");
+                self.put(requests, MOVED_LINES, VAULT, content([("files", files)]));
+            }
+        }
     }
 
     /// Before and after a write of these rows, so that no page goes between the
@@ -1853,6 +1888,13 @@ impl FileSync {
 
     fn record_content(record: &FileRecord, taken: &str, refused_page: &str) -> Content {
         let refusal = record.refusal.as_ref();
+        // Another take-in moved or deleted a line that the text of the last
+        // sync has, so a file with that text shows the line again.
+        let cut_carried_out = planted_faults::fault!(
+            "holon-file-sync::a-file-that-shows-a-moved-line-again-counts-as-unchanged",
+            (record.lines.values()).any(|mark| *mark == LineMark::Copy),
+            false
+        );
         content([
             ("page", record.page.as_str().to_string()),
             ("base", places::base(&record.base)),
@@ -1865,7 +1907,8 @@ impl FileSync {
                     .map(|open| open.slot.0.clone())
                     .unwrap_or_default(),
             ),
-            ("marked", flag(record.being_taken_in.is_some())),
+            ("marked", flag(record.being_taken_in.is_some() || cut_carried_out)),
+            ("moved", flag(cut_carried_out)),
             (
                 "refused_saw",
                 refusal
@@ -1890,6 +1933,10 @@ impl FileSync {
             (
                 "beside",
                 second_home(record).map_or_else(String::new, |home| home.as_str().to_string()),
+            ),
+            (
+                "refused_beside",
+                flag(refusal.is_some_and(|r| matches!(r.cause, Cause::SecondFile { .. }))),
             ),
             ("waits", places::wait_lines(&record.waits)),
             (
@@ -2196,8 +2243,15 @@ impl FileSync {
     /// No record in the memory names the store version of this change.
     fn names_a_new_version(&self, change: &RecordChange, save: &[RecordChange]) -> bool {
         let (file, page, version) = match change {
-            RecordChange::Record(r) => (&r.file, &r.page, &r.store),
-            RecordChange::Slot(s) => (&s.file, &s.page, &s.store),
+            RecordChange::Record(r) => (r.file.clone(), &r.page, &r.store),
+            RecordChange::Slot(s) => {
+                let file = planted_faults::fault!(
+                    "holon-file-sync::the-version-of-a-slot-is-looked-up-at-the-old-path-of-its-page",
+                    self.file_of_slot(s),
+                    s.file.clone()
+                );
+                (file, &s.page, &s.store)
+            }
             _ => return false,
         };
         // The record of a renamed file goes on under its new name, and the old
@@ -2206,7 +2260,7 @@ impl FileSync {
             RecordChange::End { file, .. } => Some(file),
             _ => None,
         });
-        let named = std::iter::once(file)
+        let named = std::iter::once(&file)
             .chain(ended)
             .any(|file| self.records.get(file).is_some_and(|r| r.store == *version))
             || self
@@ -4254,6 +4308,7 @@ mod tests {
                     page: page.clone(),
                     why: WhyNoFile::Going { at: file.clone() },
                     base,
+                    base_file: file.clone(),
                     store: None,
                     lines: Default::default(),
                     state: None,
@@ -6752,6 +6807,7 @@ mod tests {
             page: of_page.page.clone(),
             why: WhyNoFile::GoneWithNews,
             base: of_page.base.clone(),
+            base_file: of_page.file.clone(),
             lines: mark(&other),
             store: None,
             state: None,
@@ -9963,6 +10019,7 @@ mod tests {
                     why: WhyNoFile::Going { at: file() },
                     base: record(&shown("A", 1)).base,
                     lines: Default::default(),
+                    base_file: file(),
                     store: None,
                     state: None,
                 })),
@@ -11954,6 +12011,7 @@ mod tests {
             why: WhyNoFile::GoneWithNews,
             base: Base::None,
             lines: Default::default(),
+            base_file: FileKey::parse("b.md").expect("a path"),
             store: None,
             state,
         };

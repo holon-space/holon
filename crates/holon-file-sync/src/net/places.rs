@@ -40,10 +40,12 @@ pub const ON_DISK: &str = "OnDisk";
 /// `files`, one per line: the last look at them gave a text that names this
 /// page, and none of them went since.
 pub const SHOWN: &str = "Shown";
-/// `page`, `base` (as `seen`), `open`, `open_slot`, `marked`, `refused_saw`,
+/// `page`, `base` (as `seen`), `open`, `open_slot`, `marked`, `moved` 1|0 (see
+/// [`MOVED_LINES`]), `refused_saw`,
 /// `refused_page`, `taken` (the page number that the file was last written at,
 /// or found equal to), `owes` 1|0, `beside` (of a refused copy: the file that
-/// has the page; "": none), `waits` (see [`wait_lines`]), `again` 1|0 (its
+/// has the page; "": none), `refused_beside` 1|0 (its waits are for the file
+/// that has the page, not for its lines), `waits` (see [`wait_lines`]), `again` 1|0 (its
 /// waits are from before the first looks of this start), `waits_since` and
 /// `waits_until` (ms awake; "": no line waits for a time): written only after
 /// the save of the records. Only `ended`: the record ended, and the row goes at
@@ -95,6 +97,11 @@ pub const NOTES: &str = "\0notes";
 /// that nobody can read which can hold the file of any page but its own, see
 /// [`CanHold`]. Absent: none did since the start.
 pub const NOT_KNOWN: &str = "NotKnown";
+/// `files` (lines), of the vault: each file whose record has a line that
+/// another take-in moved ([`LineMark::Copy`]). Absent: none had since the start.
+///
+/// [`LineMark::Copy`]: crate::record::LineMark::Copy
+pub const MOVED_LINES: &str = "MovedLines";
 /// `no`, per document of the store.
 pub const STORE_NOW: &str = "StoreNow";
 /// `no`: the disk has the store up to this change; it goes down when an older
@@ -153,6 +160,19 @@ pub fn content<const N: usize>(fields: [(&str, String); N]) -> Content {
     fields
         .into_iter()
         .map(|(k, v)| (k.to_string(), Value::String(v)))
+        .collect()
+}
+
+/// For a row of a record: the file is one of [`MOVED_LINES`]. A record that
+/// ended has no such field.
+pub fn has_moved(record: &Content) -> bool {
+    matches!(record.get("moved"), Some(Value::String(s)) if s == "1")
+}
+
+/// The files of the records in these rows, each with [`has_moved`].
+pub fn records_of(rows: &[(&str, String, Content)]) -> Vec<(String, bool)> {
+    (rows.iter().filter(|(place, ..)| *place == RECORD))
+        .map(|(_, file, c)| (file.clone(), has_moved(c)))
         .collect()
 }
 
@@ -341,6 +361,8 @@ pub fn wait_lines(waits: &[Wait]) -> String {
 /// look at it. It is no hash.
 const FREE: &str = "free";
 const FREE_PATH: &str = "FreePath";
+/// The same while another file has the path.
+const TAKEN: &str = "taken";
 
 type RowOf<'a> = dyn FnMut(&str, &str, &str) -> Option<String> + 'a;
 
@@ -372,17 +394,11 @@ fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, Str
                 is_free(row, &subject),
                 false
             );
-            return (
-                held,
-                if free {
-                    format!(
-                        "{FREE}{}",
-                        row(ON_DISK, &subject, "look").unwrap_or_default()
-                    )
-                } else {
-                    String::new()
-                },
-            );
+            if !free {
+                return (TAKEN.into(), TAKEN.into());
+            }
+            let look = row(ON_DISK, &subject, "look").unwrap_or_default();
+            return (held, format!("{FREE}{look}"));
         }
         let now = match place.as_str() {
             ON_DISK => row(ON_DISK, &subject, "seen"),
@@ -406,9 +422,30 @@ fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, Str
     lines.map(now).collect()
 }
 
+/// The file shows a refused text and not the one of the last sync. No line of
+/// it is decided, so what its lines wait for starts nothing before another text.
+pub fn lines_are_refused(
+    row: &mut impl FnMut(&str, &str, &str) -> Option<String>,
+    file: &str,
+) -> bool {
+    let mut has = |place, name| row(place, file, name).unwrap_or_default();
+    let (base, seen) = (has(RECORD, "base"), has(ON_DISK, "seen"));
+    planted_faults::fault!(
+        "holon-file-sync::a-line-that-waits-beside-a-refused-text-starts-its-take-in-for-ever",
+        base != "none"
+            && has(RECORD, "refused_beside") != "1"
+            && !at_base(&seen, &base)
+            && shows_refused(&has(RECORD, "refused_saw"), &seen),
+        false
+    )
+}
+
 /// A row that the take-in of `file` waits for changed, or a start came. Without
 /// a text there is nothing to ask again; a file that comes back has a new look.
 pub fn wait_ended(mut row: impl FnMut(&str, &str, &str) -> Option<String>, file: &str) -> bool {
+    if lines_are_refused(&mut row, file) {
+        return false;
+    }
     let rows = waited_rows(&mut row, file, false);
     if rows.is_empty() || row(PHASE, VAULT, "phase").as_deref() == Some("start") {
         return false;
@@ -457,9 +494,17 @@ pub fn pages_synced(mut row: impl FnMut(&str, &str, &str) -> Option<String>, fil
     now.concat()
 }
 
-/// See [`pages_synced`]: the path that the file waits for is free.
-pub fn path_is_free(synced: &str) -> bool {
-    synced.split(';').any(|now| now.starts_with(FREE))
+/// See [`pages_synced`]: the write that a taken path refused can go again. The
+/// path is free, or the file of another page has the line that the write left.
+pub fn path_wait_ended(synced: &str) -> bool {
+    synced.split(';').any(|now| {
+        now.starts_with(FREE)
+            || planted_faults::fault!(
+                "holon-file-sync::a-write-beside-a-taken-path-does-not-wait-for-the-other-file",
+                now == TAKEN,
+                false
+            )
+    })
 }
 
 /// What a page without a file waits for at its path: the text there, the page

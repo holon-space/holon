@@ -364,8 +364,9 @@ fn take_in(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
         && text(r, RECORD, file, "refused_saw").is_some_and(|saw| !saw.is_empty());
     let alone = copy_alone(r, file);
     let ended = wait_ended(|place, s, name| text(r, place, s, name), file)
-        || text(r, RECORD, file, "waits_until")
-            .is_some_and(|until| !until.is_empty() && due(r, file, &until));
+        || !lines_are_refused(&mut |place, s, name| text(r, place, s, name), file)
+            && text(r, RECORD, file, "waits_until")
+                .is_some_and(|until| !until.is_empty() && due(r, file, &until));
     let page = if r.present(RECORD, file) {
         let base = text(r, RECORD, file, "base")?;
         let open = text(r, RECORD, file, "open")? == "1";
@@ -525,7 +526,7 @@ fn write_out(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
             if !due
                 || refused_page >= now
                     && refusal_counts(&refused_saw, &seen)
-                    && !path_is_free(&synced)
+                    && !path_wait_ended(&synced)
                 || pending(r, UNSAVED, &file)
                 || pending(r, HANGS, &file)
                 // Its first write, from before it had a file.
@@ -688,7 +689,30 @@ fn page_lost(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     if slot || waited(r, WAITED_LOST, page, "gone", &page_no) {
         return None;
     }
-    (no_other_file(r, page, &file) && !other_slot_can_hold(r, page)).then(|| lost(page, page_no))
+    let goes = no_other_file(r, page, &file)
+        && !other_slot_can_hold(r, page)
+        && planted_faults::fault!(
+            "holon-file-sync::a-page-goes-before-a-file-that-shows-a-moved-line-again-is-taken-in",
+            !shows_moved_line(r),
+            true
+        );
+    goes.then(|| lost(page, page_no))
+}
+
+/// A file shows its last sync again, with a line that another take-in moved
+/// out of it. Its take-in puts the line back, so no page takes the line along
+/// before (SHOWNLINESTAYS1987). A refusal and a call that hangs hold nothing back:
+/// a deletion never waits for ever.
+fn shows_moved_line(r: &mut Reader<'_>) -> bool {
+    let files = text(r, MOVED_LINES, VAULT, "files").unwrap_or_default();
+    files.lines().any(|file| {
+        let refused = text(r, RECORD, file, "refused_saw").is_some_and(|saw| !saw.is_empty());
+        let base = text(r, RECORD, file, "base").unwrap_or_default();
+        text(r, RECORD, file, "moved").as_deref() == Some("1")
+            && !refused
+            && !pending(r, HANGS, file)
+            && text(r, ON_DISK, file, "seen").is_some_and(|seen| at_base(&seen, &base))
+    })
 }
 
 /// The file of the page can have come off the path of another page, and a job
@@ -1694,6 +1718,7 @@ pub fn file_sync_net() -> NetDef {
         .register(SLOT, Class::Process)
         .register(SLOT_FREE, Class::Process)
         .register(NOT_KNOWN, Class::Process)
+        .register(MOVED_LINES, Class::Process)
         .register(PAGE_SLOTS, Class::Process)
         .register(LAST_WRITE, Class::Process)
         .register(LAST_TURN, Class::Process)

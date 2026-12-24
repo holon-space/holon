@@ -134,6 +134,13 @@ pub struct SimDisk {
     off: Option<(String, String)>,
 }
 
+/// No disk of a Mac or of Linux takes a longer name.
+const LONGEST_NAME: usize = 255;
+
+pub fn is_too_long(path: &str) -> bool {
+    path.split('/').any(|part| part.len() > LONGEST_NAME)
+}
+
 impl SimDisk {
     fn tick(&mut self) -> i128 {
         self.clock_ns += 1_000_000;
@@ -479,6 +486,14 @@ impl SimDisk {
             ))));
         }
         let path = change.path().as_str().to_string();
+        let new_name = match change {
+            FileChange::New { .. } => Some(path.as_str()),
+            FileChange::Move { to, .. } => Some(to.as_str()),
+            FileChange::Exchange { .. } | FileChange::Remove { .. } => None,
+        };
+        if new_name.is_some_and(is_too_long) {
+            return FileEnd::NotStarted(Failure::Never(Reason("the name is too long".into())));
+        }
         if self.is_closed(&path) {
             return FileEnd::NotStarted(Failure::Never(Reason("no permission".into())));
         }
@@ -559,8 +574,11 @@ impl SimDisk {
             .collect();
         for name in below {
             let inode = self.names.remove(&name).expect("just listed");
-            self.names
-                .insert(format!("{to}{}", &name[from.len()..]), inode);
+            let new = format!("{to}{}", &name[from.len()..]);
+            if self.placeholders.remove(&name) {
+                self.placeholders.insert(new.clone());
+            }
+            self.names.insert(new, inode);
         }
     }
 
@@ -622,6 +640,7 @@ impl SimDisk {
                 || fault != Fault::None
                 || self.folder_gone
                 || self.names.contains_key(&slot.0)
+                || is_too_long(path.as_str())
                 || (matches!(change, FileChange::Exchange { .. })
                     && !self.names.contains_key(path.as_str())) =>
             {

@@ -1171,6 +1171,7 @@ fn the_row_of_a_page_without_a_file_has_its_last_sync() {
         page,
         why: WhyNoFile::GoneWithNews,
         base: Base::None,
+        base_file: file.clone(),
         lines: Default::default(),
         store: None,
         state: None,

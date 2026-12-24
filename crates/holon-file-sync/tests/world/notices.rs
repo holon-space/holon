@@ -42,7 +42,7 @@ use super::property::format;
 /// A person deleted the file of the page, Holon has a change that no file had,
 /// and the user is asked.
 pub fn gone_with_news(n: &Notice) -> bool {
-    n.what == What::NoFile(WhyNoFile::GoneWithNews)
+    matches!(n.what, What::NoFile(WhyNoFile::GoneWithNews))
         && n.about == About::Page(page_id())
         && n.question.is_some()
 }

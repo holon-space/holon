@@ -41,6 +41,9 @@ use super::format::Outline;
 use super::format::OutlineFormat;
 use super::format::OutlineLine;
 use super::format::SECOND;
+use super::files::fields::Headline;
+use super::files::fields::is_planning;
+use super::files::fields::with_fields;
 use super::format::SHOWN;
 use super::format::SOURCE;
 use super::format::TOP;
@@ -329,6 +332,9 @@ pub fn read_org_file(text: &str) -> Result<OrgFile, String> {
             id: None,
             outside: BTreeMap::new(),
         };
+        if let Some((_, planning)) = lines.next_if(|(_, l)| is_planning(l)) {
+            line.text = format!("{}\n{planning}", line.text);
+        }
         if lines.next_if(|(_, l)| *l == ":PROPERTIES:").is_some() {
             loop {
                 let (n, raw) = lines.next().ok_or("a drawer without :END:")?;
@@ -343,6 +349,13 @@ pub fn read_org_file(text: &str) -> Result<OrgFile, String> {
                     return Err(format!("line {n}: {raw:?} stands two times"));
                 }
             }
+        }
+        // The words of the test below a headline are its second text.
+        while let Some((_, more)) = lines.next_if(|(_, l)| l.starts_with('w')) {
+            line.text = format!("{}\n{more}", line.text);
+        }
+        if line.text.contains('\n') || line.text.ends_with(':') {
+            line.text = Headline::read(&line.text).write();
         }
         if line.depth > deepest {
             return Err(format!("line {n}: {raw:?} is two levels below its parent"));
@@ -407,12 +420,18 @@ pub fn write_org_file(file: &OrgFile) -> String {
             .iter()
             .map(|(name, value)| format!("{TYPED_NAME}{name}={value}"))
             .collect();
+        let mut parts = line.text.split('\n').peekable();
+        let headline = parts.next().expect("a first line");
         out.push_str(&format!(
-            "{} {}{outside}{end}\n",
+            "{} {headline}{outside}{end}\n",
             "*".repeat(line.depth + 1),
-            line.text
         ));
+        if let Some(planning) = parts.next_if(|l| is_planning(l)) {
+            out.push_str(&format!("{planning}\n"));
+        }
+        let second: String = parts.map(|l| format!("{l}\n")).collect();
         if line.id.is_none() && line.shown.is_none() {
+            out.push_str(&second);
             continue;
         }
         out.push_str(":PROPERTIES:\n");
@@ -421,7 +440,7 @@ pub fn write_org_file(file: &OrgFile) -> String {
                 out.push_str(&format!(":{key}: {value}\n"));
             }
         }
-        out.push_str(":END:\n");
+        out.push_str(&format!(":END:\n{second}"));
     }
     out
 }
@@ -632,9 +651,6 @@ pub fn line_as_org(block: &Block) -> Result<String, String> {
         ContentType::Text => {}
     }
     let fail = |what: &str| Err(format!("{}: {what}: {block:?}", block.id));
-    if block.content.contains('\n') || !block.tags.is_empty() {
-        return fail("a second line or a tag");
-    }
     let content: Vec<char> = block.content.chars().collect();
     let mut marks: Vec<&MarkSpan> = block.marks.iter().flatten().collect();
     marks.sort_by_key(|m| m.start);
@@ -654,11 +670,18 @@ pub fn line_as_org(block: &Block) -> Result<String, String> {
         at = mark.end;
     }
     out.extend(&content[at..]);
-    match block.properties.get(org_props::TASK_STATE) {
-        None => Ok(out),
-        Some(Value::String(keyword)) if out.is_empty() => Ok(keyword.clone()),
-        Some(Value::String(keyword)) => Ok(format!("{keyword} {out}")),
-        Some(_) => fail("a keyword that is no text"),
+    let out = match block.properties.get(org_props::TASK_STATE) {
+        None => out,
+        Some(Value::String(keyword)) if out.is_empty() => keyword.clone(),
+        Some(Value::String(keyword)) => format!("{keyword} {out}"),
+        Some(_) => return fail("a keyword that is no text"),
+    };
+    let has_field = [org_props::PRIORITY, org_props::SCHEDULED, org_props::DEADLINE]
+        .iter()
+        .any(|key| block.properties.contains_key(*key));
+    match has_field || !block.tags.is_empty() {
+        true => with_fields(block, out),
+        false => Ok(out),
     }
 }
 

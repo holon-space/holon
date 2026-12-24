@@ -114,6 +114,7 @@ fn cut(id: &str, base: &str) -> LineMark {
         was: Some(Box::new(was.expect("a line of the last sync"))),
         left: None,
         with_file: false,
+        original: None,
     }
 }
 
@@ -122,6 +123,7 @@ fn waiting() -> LineMark {
         was: None,
         left: Some(Duration::from_secs(30)),
         with_file: false,
+        original: None,
     }
 }
 
@@ -351,6 +353,7 @@ fn a_write_keeps_to_the_marks_of_the_record() {
             was: Some(Box::new(was)),
             left: None,
             with_file: false,
+            original: None,
         }),
     ];
     let q_text = "page block:q\none {l}";
@@ -1525,6 +1528,7 @@ fn a_line_below_a_pasted_one_goes_when_a_new_file_of_its_page_lacks_it() {
                 page: q(),
                 why: WhyNoFile::GoneWithNews,
                 base: synced(OF_Q, None).base,
+                base_file: q_file(),
                 lines: BTreeMap::new(),
                 store: None,
                 state: None,

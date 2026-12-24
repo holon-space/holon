@@ -443,7 +443,7 @@ impl World<'_> {
                         self.counts.add("a notice came with its cause");
                         continue;
                     }
-                    if n.what == What::NoFile(WhyNoFile::GoneWithNews)
+                    if matches!(n.what, What::NoFile(WhyNoFile::GoneWithNews))
                         && self.has_news_without_file()
                     {
                         self.came.asked_with_news.push(n.clone());

@@ -21,13 +21,15 @@ use crate::record::Wait;
 use crate::store_port::StoreDoc;
 use crate::store_port::StoredBlock;
 use crate::types::FileKey;
+use crate::types::TextHash;
 
 pub(super) enum NameCase {
     Stays,
     /// This path is read first.
     Read(FileKey),
     Move(FileKey),
-    Refused(Cause, FileKey),
+    /// The file waits until this path is free. `None`: a free path helps nothing.
+    Refused(Cause, Option<FileKey>),
 }
 
 fn name(file: &FileKey) -> &str {
@@ -66,6 +68,20 @@ fn path_for(format: &dyn Format, file: &FileKey, title: &str) -> Option<FileKey>
     Some(FileKey::parse(&path).expect("a name in the folder of a file"))
 }
 
+/// The refusal of the name that the page of this file gives it. The disk refuses
+/// texts too: a refused text is not the one of the last sync.
+pub(super) fn refused_name(record: &FileRecord) -> Option<&Refusal> {
+    record.refusal.as_ref().filter(|r| match r.cause {
+        Cause::PathTaken { .. } => true,
+        Cause::DiskRefuses(_) => planted_faults::fault!(
+            "holon-file-sync::a-name-that-the-disk-refuses-is-forgotten-with-the-next-write",
+            r.page.is_some() && r.page == known_text(&record.base).map(|text| TextHash::of(&text)),
+            false
+        ),
+        _ => false,
+    })
+}
+
 /// What the title of the store asks of the path of the file, while the file
 /// shows the last sync.
 pub(super) fn name_case(facts: &Facts<'_>) -> NameCase {
@@ -84,7 +100,7 @@ pub(super) fn name_case(facts: &Facts<'_>) -> NameCase {
         return NameCase::Stays;
     };
     let title = blocks[0].block.title();
-    let waits = matches!(&record.refusal, Some(r) if matches!(r.cause, Cause::PathTaken { .. }));
+    let waits = refused_name(record).is_some();
     let Some(to) = path_for(facts.format, &record.file, &title) else {
         return NameCase::Stays;
     };
@@ -102,8 +118,8 @@ pub(super) fn name_case(facts: &Facts<'_>) -> NameCase {
     let Some(there) = facts.others.get(&to) else {
         return NameCase::Read(to);
     };
-    if let Some(cause) = facts.name_refused {
-        return NameCase::Refused(cause.clone(), to);
+    if let Some((cause, free)) = facts.name_refused {
+        return NameCase::Refused(cause.clone(), free.clone());
     }
     match &there.now {
         DiskSeen::Gone(_) => NameCase::Move(to),
@@ -113,7 +129,7 @@ pub(super) fn name_case(facts: &Facts<'_>) -> NameCase {
                 .and_then(|s| facts.format.parse(&to, &s.text).ok())
                 .and_then(|parsed| parsed.page);
             let by = named.unwrap_or_else(|| lines::page_of_file(&to));
-            NameCase::Refused(Cause::PathTaken { by }, to)
+            NameCase::Refused(Cause::PathTaken { by }, Some(to))
         }
     }
 }
@@ -125,13 +141,13 @@ pub(super) fn name_refusal(
     mut waits: Vec<Wait>,
 ) -> (Option<Refusal>, Vec<Wait>) {
     waits.retain(|wait| !matches!(wait.row, Row::FreePath(_)));
-    let NameCase::Refused(cause, to) = name_case(facts) else {
+    let NameCase::Refused(cause, free) = name_case(facts) else {
         return (None, waits);
     };
-    waits.push(Wait {
-        row: Row::FreePath(to),
+    waits.extend(free.map(|path| Wait {
+        row: Row::FreePath(path),
         held: Held::Nothing,
-    });
+    }));
     let refusal = Refusal {
         cause,
         saw: None,

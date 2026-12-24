@@ -18,6 +18,7 @@ use crate::decide::Asked;
 use crate::decide::Begun;
 use crate::decide::Decision;
 use crate::decide::Facts;
+use crate::decide::Home;
 use crate::decide::Job;
 use crate::decide::Marks;
 use crate::decide::Needs;
@@ -48,6 +49,7 @@ use crate::file_port::FileChange;
 use crate::file_port::FileEnd;
 use crate::file_port::FilePort;
 use crate::file_port::KeptCopy;
+use crate::file_port::SlotName;
 use crate::file_port::SlotSeen;
 use crate::format::Format;
 use crate::format::Merge;
@@ -174,7 +176,7 @@ struct JobRun<'p> {
     /// The other files that the decision asked for.
     others: BTreeMap<FileKey, Other>,
     /// See [`Facts::name_refused`].
-    name_refused: Option<Cause>,
+    name_refused: Option<(Cause, Option<FileKey>)>,
     /// The record that the net has of the file.
     own_record: Option<Arc<FileRecord>>,
     /// Without the store change that runs.
@@ -205,13 +207,54 @@ struct Read {
 
 /// The records that can prove something about a line of the job: also the one
 /// of its own file, which can be of the page that was there before.
-fn named_by(given: &Given) -> impl Iterator<Item = &FileRecord> {
+fn named_by(
+    given: &Given,
+    plan: &Plan,
+    disk: &DiskSeen,
+    format: &dyn Format,
+) -> Vec<Arc<FileRecord>> {
     let own = given.record.iter();
-    let records = given.records.values().chain(own);
-    records.map(|record| &**record).filter(|record| {
-        let unsure = given.unsure.lock().expect("no panic holds it");
-        !unsure.stopped.contains(&record.file)
-    })
+    let mut records: Vec<_> = given.records.values().chain(own).cloned().collect();
+    if planted_faults::fault!(
+        "holon-file-sync::a-deleted-line-that-no-look-saw-comes-back-without-a-note",
+        makes_a_line_that_no_look_saw(given, plan, disk, format),
+        false
+    ) {
+        let homes = given.homes.lock().expect("no panic holds it");
+        records.extend(homes.values().cloned());
+    }
+    let unsure = given.unsure.lock().expect("no panic holds it");
+    records.retain(|record| !unsure.stopped.contains(&record.file));
+    records
+}
+
+/// The text of the job names the line, but the look before the job did not, so
+/// the net gave no record for it.
+fn makes_a_line_that_no_look_saw(
+    given: &Given,
+    plan: &Plan,
+    disk: &DiskSeen,
+    format: &dyn Format,
+) -> bool {
+    let (DiskSeen::Text(shown), Act::Store(change)) = (disk, &plan.act) else {
+        return false;
+    };
+    // Without a page the net gives no holders at all.
+    if given.record.is_none() && given.look_named.is_none() {
+        return false;
+    }
+    let new: Vec<_> = (change.writes.iter())
+        .filter_map(|write| match write {
+            BlockWrite::Create { block, .. } => Some(&block.block.id),
+            _ => None,
+        })
+        .filter(|id| !given.holders.contains_key(*id))
+        .collect();
+    // A line that a person typed has no id in the text.
+    !new.is_empty() && {
+        let named = format.ids_in(&shown.text);
+        new.into_iter().any(|id| named.contains(id))
+    }
 }
 
 impl<'p> JobRun<'p> {
@@ -633,6 +676,10 @@ impl<'p> JobRun<'p> {
                 self.beside(&needs.store.pages[0], &disk);
             }
             self.hear_of_homes(&fresh);
+            if first {
+                self.find_unrecorded_home(&disk, &needs.store.pages[0], &fresh)
+                    .await;
+            }
             view = if first {
                 fresh
             } else {
@@ -659,7 +706,9 @@ impl<'p> JobRun<'p> {
     ) -> Result<bool, Reason> {
         let wants = {
             let facts = self.facts(disk, self.given.record.as_deref(), view);
-            proofs_wanted(plan, &facts, &needs.store.pages, named_by(&self.given))
+            let records = named_by(&self.given, plan, disk, self.ports.format);
+            let records = records.iter().map(|record| &**record);
+            proofs_wanted(plan, &facts, &needs.store.pages, records)
         };
         for (_, wants) in &wants {
             let seen = self.ports.store.view(wants).await.map_err(unknown)?;
@@ -798,6 +847,45 @@ impl<'p> JobRun<'p> {
         };
         // `decide` refuses the page with the reason of an error.
         Ok(path_of_page(self.ports.format, above, blocks).ok())
+    }
+
+    /// No record and no row knows the page that the text names: the file at the
+    /// path of the page is its file when it names the page too, so this one is
+    /// a copy. `view` is the one of the decision: a look of its own could show
+    /// a page that Holon deletes before the decision.
+    async fn find_unrecorded_home(&mut self, disk: &DiskSeen, page: &PageId, view: &StoreView) {
+        let (Job::TakeIn(file), Some(text)) = (&self.job, shown(disk)) else {
+            return;
+        };
+        let known = self.given.record.as_ref().is_some_and(|r| r.page == *page);
+        if known || self.given.home.is_some() || self.given.no_file.is_some() {
+            return;
+        }
+        let named = Names::Page(Some(page.clone()));
+        if names_of(self.ports.format, file, &text.text) != named {
+            return;
+        }
+        let Some(PageView::Loaded { above, blocks, .. }) = view.pages.first() else {
+            return;
+        };
+        // `decide` refuses the page with the reason of an error.
+        let path = path_of_page(self.ports.format, above, blocks).ok();
+        let Some(path) = path.filter(|path| path != file) else {
+            return;
+        };
+        let now = self.ports.files.read(&path).await;
+        let names_it = shown(&now)
+            .is_some_and(|other| names_of(self.ports.format, &path, &other.text) == named);
+        if planted_faults::fault!(
+            "holon-file-sync::a-copy-gets-the-page-whose-record-is-lost",
+            names_it,
+            false
+        ) {
+            self.given.home = Some(Home {
+                file: path,
+                record: None,
+            });
+        }
     }
 
     fn facts<'a>(
@@ -1186,7 +1274,9 @@ impl<'p> JobRun<'p> {
                     let (change, locked) = match decide(&job, &facts) {
                         Decision::More(more) => (None, Locked::More(more)),
                         Decision::Plan(plan) => {
-                            let asks = proofs_wanted(&plan, &facts, &pages, named_by(&given));
+                            let records = named_by(&given, &plan, &disk, format);
+                            let records = records.iter().map(|record| &**record);
+                            let asks = proofs_wanted(&plan, &facts, &pages, records);
                             let change = match &plan.act {
                                 Act::Store(change)
                                     if asks.is_empty()
@@ -1298,7 +1388,7 @@ impl<'p> JobRun<'p> {
             None
         );
         if let Some(by) = owner {
-            self.name_refused = Some(Cause::PathTaken { by });
+            self.name_refused = Some((Cause::PathTaken { by }, Some(to.clone())));
             return Ok(None);
         }
         self.go_on()?;
@@ -1308,7 +1398,7 @@ impl<'p> JobRun<'p> {
             Ok(slot) => slot,
             Err(Failure::Now(reason)) => return Err(reason),
             Err(Failure::Never(reason)) => {
-                self.name_refused = Some(Cause::DiskRefuses(reason));
+                self.name_refused = Some((Cause::DiskRefuses(reason), None));
                 return Ok(None);
             }
         };
@@ -1329,13 +1419,24 @@ impl<'p> JobRun<'p> {
         let ended = self.ports.files.change(change, &slot).await;
         match &ended {
             FileEnd::Changed { came_off, .. } => self.end.came_off = came_off.clone(),
-            FileEnd::NotNew => return Ok(None),
+            FileEnd::NotNew => {
+                self.no_move(&slot).await?;
+                return Ok(None);
+            }
             FileEnd::NotStarted(failure) => {
                 self.end.seen = read_before;
                 return match failure {
                     Failure::Now(reason) => Err(reason.clone()),
                     Failure::Never(reason) => {
-                        self.name_refused = Some(Cause::DiskRefuses(reason.clone()));
+                        self.no_move(&slot).await?;
+                        self.name_refused = Some((
+                            Cause::DiskRefuses(reason.clone()),
+                            planted_faults::fault!(
+                                "holon-file-sync::a-name-that-the-disk-refuses-waits-for-its-path",
+                                None,
+                                Some(to.clone())
+                            ),
+                        ));
                         planted_faults::fault!(
                             "holon-file-sync::a-file-that-gets-no-new-name-gets-no-text",
                             Ok(None),
@@ -1354,6 +1455,20 @@ impl<'p> JobRun<'p> {
                 .insert(file.clone(), Other { record: None, now });
         }
         Ok(Some(after))
+    }
+
+    /// The move did not start: its slot stays empty, and its row goes.
+    async fn no_move(&mut self, slot: &SlotName) -> Result<(), Reason> {
+        if planted_faults::fault!(
+            "holon-file-sync::a-refused-name-leaves-the-row-of-its-slot",
+            true,
+            false
+        ) {
+            let ends = [RecordChange::EndSlot(slot.clone())];
+            self.ports.records.save(&ends).await.map_err(|e| e.0)?;
+            self.end.opened_slot = None;
+        }
+        Ok(())
     }
 
     /// Store on the disk, slot, open write with its row, then the first step
@@ -1636,6 +1751,7 @@ mod tests {
     use crate::format::Parsed;
     use crate::job::Unsure;
     use crate::lines::page_of_file;
+    use crate::lines::second_id;
     use crate::lines::tests::NoMerge;
     use crate::net::EffectId;
     use crate::net::Event;
@@ -1726,6 +1842,10 @@ mod tests {
         let mut above = vec![(page.clone(), None)];
         for (id, line) in ('l'..).zip(text.lines()) {
             let id = EntityUri::block(&id.to_string());
+            // It has an id and is not there.
+            if line == "gone" {
+                continue;
+            }
             let text = line.trim_start_matches('>');
             above.truncate(line.len() - text.len() + 1);
             let (parent, last) = above.last_mut().expect("the page is above each line");
@@ -5681,6 +5801,197 @@ mod tests {
                 })
                 .collect();
             assert_eq!(came_back, back, "{name}: {plan:?}");
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum IdsOfEqual {
+        Own,
+        Same,
+        No,
+    }
+
+    /// The equal lines of a page, below another line or not.
+    #[derive(Debug)]
+    struct EqualLines {
+        below_another: bool,
+        /// The ids that the last sync shows, and the ones that the file shows.
+        ids: (IdsOfEqual, IdsOfEqual),
+        /// What Holon has of each line, and if the file has it.
+        lines: Vec<(&'static str, bool)>,
+        /// Each equal line has a value that the file shows in part, and Holon
+        /// has one more line, which no file can show.
+        unwritable: bool,
+    }
+
+    fn equal_lines_stand(case: &EqualLines) {
+        const HOLON: [&str; 4] = ["6", "7", "8", "9"];
+        let others = usize::from(case.below_another);
+        let ids: Vec<String> = ('l'..).take(4).map(String::from).collect();
+        let (in_part, whole) = match case.unwritable {
+            true => (" p=a", " p=a~b"),
+            false => ("", ""),
+        };
+        let shown = |ids_shown: IdsOfEqual, has: &dyn Fn(usize) -> bool| -> &'static str {
+            let mark = |n: usize| match ids_shown {
+                IdsOfEqual::Own => format!(" {{{}}}", ids[n]),
+                IdsOfEqual::Same => format!(" {{{}}}", ids[0]),
+                IdsOfEqual::No => String::new(),
+            };
+            let other = case.below_another.then(|| format!("0{}", mark(0)));
+            let equal = (0..case.lines.len())
+                .filter(|n| has(*n))
+                .map(|n| format!("1{in_part}{}", mark(n + others)));
+            let lines: Vec<String> = other.into_iter().chain(equal).collect();
+            format!("page block:p1\n{}", lines.join("\n")).leak()
+        };
+        let sync = shown(case.ids.0, &|_| true);
+        let in_file = shown(case.ids.1, &|n| case.lines[n].1);
+        let of_store = |n: usize| match case.lines[n].0 {
+            "changed" => format!("{}{whole}", HOLON[n]),
+            "gone" => "gone".into(),
+            same => format!("{same}{whole}"),
+        };
+        let store: Vec<String> = (case.below_another.then(|| "0".into()).into_iter())
+            .chain((0..case.lines.len()).map(of_store))
+            .chain(case.unwritable.then(|| "bad".into()))
+            .collect();
+        let store: &'static str = store.join("\n").leak();
+        let last = MarkedLines.parse(&file(), sync).expect("a text");
+        let new_ids = (last.blocks[1..].iter().zip(&ids).enumerate())
+            .filter(|(_, (b, id))| b.block.id.id() != id.as_str())
+            .map(|(n, (b, id))| NewId {
+                place: match case.ids.0 {
+                    IdsOfEqual::Same => second_id(&EntityUri::block(&ids[0]), n),
+                    _ => b.block.id.clone(),
+                },
+                id: EntityUri::block(id),
+                text: TextHash::of(&b.block.content),
+            });
+        let record = FileRecord {
+            new_ids: new_ids.collect(),
+            ..synced(sync, None)
+        };
+        let world = World {
+            format: &MarkedLines,
+            ..World::new(text(in_file), &[(p1(), store)])
+        };
+        let plan = now(world.job(Job::TakeIn(file()), Some(&record)).read())
+            .expect("a plan")
+            .plan;
+        let page = page_after(store, &plan);
+        let count = |word: &str| {
+            let words = |text: &str| text.split(" p=").next() == Some(word);
+            page.values().filter(|(_, text)| words(text)).count()
+        };
+        let kept = case.lines.iter().filter(|l| l.1).count();
+        let unchanged = case.lines.iter().filter(|l| l.0 == "1").count();
+        let stand = match case.ids {
+            // The ids tell which line went.
+            (IdsOfEqual::Own, IdsOfEqual::Own) => {
+                case.lines.iter().filter(|l| **l == ("1", true)).count()
+            }
+            // shortcut: this line is the first one, until the record remembers
+            // which ids no person saved.
+            (IdsOfEqual::Own, IdsOfEqual::Same) if (kept, others) == (1, 0) => {
+                usize::from(case.lines[0].0 == "1")
+            }
+            _ => kept.min(unchanged),
+        };
+        assert_eq!(plan.marks.refusal, None, "{case:?}: {plan:?}");
+        assert_eq!(count("1"), stand, "{case:?}: {page:?}, {plan:?}");
+        assert_eq!(count("0"), others, "{case:?}: {page:?}, {plan:?}");
+        for n in (0..case.lines.len()).filter(|n| case.lines[*n].0 == "changed") {
+            assert_eq!(count(HOLON[n]), 1, "{case:?}: {page:?}, {plan:?}");
+        }
+        assert_eq!(plan.copies, [], "{case:?}: {plan:?}");
+        let told = |n: &&LineNote| !matches!(n, LineNote::Lacking { .. });
+        for note in plan.notes.iter().filter(told) {
+            let LineNote::PutBack { line, .. } = note else {
+                panic!("{case:?}: {plan:?}")
+            };
+            let n = ids.iter().position(|id| id == line.id()).expect("a line") - others;
+            assert_eq!(case.lines[n].0, "changed", "{case:?}: {plan:?}");
+        }
+    }
+
+    /// All pages of up to so many equal lines.
+    fn pages_of_equal_lines(most: usize, unwritable: bool) -> Vec<EqualLines> {
+        use IdsOfEqual::*;
+        let states = ["1", "changed", "gone"].map(|holon| [(holon, true), (holon, false)]);
+        let mut pages = vec![Vec::new()];
+        let mut out = Vec::new();
+        for _ in 0..most {
+            pages = (pages.iter())
+                .flat_map(|page| {
+                    (states.iter().flatten()).map(move |line| [&page[..], &[*line]].concat())
+                })
+                .collect();
+            for lines in &pages {
+                for ids in [
+                    (Own, Own),
+                    (Own, No),
+                    (Own, Same),
+                    (Same, Same),
+                    (No, No),
+                ] {
+                    for below_another in [false, true] {
+                        // A file without a line is a question of its own.
+                        if below_another || lines.iter().any(|l| l.1) {
+                            out.push(EqualLines {
+                                below_another,
+                                ids,
+                                lines: lines.clone(),
+                                unwritable,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // First the fixed case, then all others, not drawn ones: there are only a
+    // few hundred.
+    #[test]
+    fn equal_lines_stand_on_a_page_that_no_file_can_show() {
+        equal_lines_stand(&EqualLines {
+            below_another: false,
+            ids: (IdsOfEqual::No, IdsOfEqual::No),
+            lines: vec![("changed", false), ("1", true)],
+            unwritable: true,
+        });
+        for case in pages_of_equal_lines(2, true) {
+            equal_lines_stand(&case);
+        }
+    }
+
+    // First two fixed cases, then all others, not drawn ones: there are only a
+    // few thousand.
+    #[test]
+    fn as_many_equal_lines_stand_as_the_file_has_when_holon_left_enough_of_them() {
+        use IdsOfEqual::*;
+        for holon in ["changed", "gone"] {
+            for ids in [(Same, Same), (Own, Same)] {
+                // Two copies of a line, typed over; the first one goes.
+                equal_lines_stand(&EqualLines {
+                    below_another: true,
+                    ids,
+                    lines: vec![(holon, false), ("1", true)],
+                    unwritable: false,
+                });
+                // A line and its copy; the upper one goes.
+                equal_lines_stand(&EqualLines {
+                    below_another: false,
+                    ids,
+                    lines: vec![(holon, false), ("1", true)],
+                    unwritable: false,
+                });
+            }
+        }
+        for case in pages_of_equal_lines(3, false) {
+            equal_lines_stand(&case);
         }
     }
 

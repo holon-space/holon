@@ -116,9 +116,7 @@ fn files_a_copied_source_block_has_a_new_word_below_another_headline() {
 #[test]
 fn files_a_headline_is_cut_and_its_source_block_goes_below_another_one() {
     pasted(&start(BlockKind::Source), false, &CUTS);
-    // Not `PasteFirst` with a take-in before the cut: the core cannot know then
-    // if the copy or the original has the newer text, and keeps both.
-    pasted(&start(BlockKind::Source), true, &CUTS[..3]);
+    pasted(&start(BlockKind::Source), true, &CUTS);
 }
 
 #[test]

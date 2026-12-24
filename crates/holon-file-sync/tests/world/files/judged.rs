@@ -22,6 +22,10 @@ use super::judge::news_in;
 use super::ledger::file_name;
 use super::*;
 
+fn gone_with_news() -> WhyNoFile {
+    WhyNoFile::GoneWithNews
+}
+
 fn line(id: &str) -> About {
     About::Line(EntityUri::block(id))
 }
@@ -150,6 +154,47 @@ fn a_pasted_block_that_went_is_seen_beside_its_first_one() {
         },
     ));
     assert!(!rules(&seen, &ledger).contains(&judge::BLOCK));
+}
+
+/// Assures that another text at the place of a pasted block is seen, and that it
+/// is excused only when it has a word that the paste lacks and a kept copy that
+/// a notice names has the pasted text.
+#[test]
+fn a_pasted_block_gives_way_only_to_a_word_that_it_lacks() {
+    for (stands, copy, told, good) in [
+        ("src w90 w92", "- src w90 w91\n", true, true),
+        ("src w90 w92", "- src w90 w91\n", false, false),
+        ("src w90 w92", "- src w90\n", true, false),
+        ("src w90", "- src w90 w91\n", true, false),
+    ] {
+        let (mut seen, mut ledger) = sound();
+        let block = |text: &str| Line {
+            id: Some("s1".into()),
+            depth: 1,
+            text: text.into(),
+        };
+        let mut there = seen.store.clone();
+        there.get_mut("p1").unwrap().push(block("src w90 w91"));
+        ledger.did(Side::Outside, &seen.store, &there);
+        let lines = seen.store.get_mut("p1").unwrap();
+        lines.push(block(stands));
+        let lines = lines.clone();
+        let file = seen.files.get_mut("a.outline").unwrap();
+        file.page.as_mut().unwrap().1 = lines;
+        let at = "a.kept-1.outline";
+        seen.kept.insert(at.into(), copy.into());
+        if told {
+            seen.notices.push(notice(
+                page("p1"),
+                What::KeptCopy {
+                    at: FileKey::parse(at).unwrap(),
+                    lost: Vec::new(),
+                },
+            ));
+        }
+        let red = rules(&seen, &ledger).contains(&judge::BLOCK);
+        assert_eq!(!red, good, "{stands} {copy} {told}");
+    }
 }
 
 /// Assures that only org, and only a block, can stand before a headline that is
@@ -321,6 +366,78 @@ fn rule_6_a_word_comes_back_only_beside_a_kept_copy_of_its_line() {
     }
 }
 
+/// All inputs of the rule: the record was lost, Holon changed the line, and a
+/// told copy has the text of Holon.
+#[test]
+fn a_changed_word_comes_back_untold_only_beside_the_copy_of_a_lost_record() {
+    for form in 0..16 {
+        let [lost, by_holon, told, other] = [1, 2, 4, 8].map(|bit| form & bit != 0);
+        let (mut seen, mut ledger) = sound();
+        let old = seen.store.clone();
+        let mut new = old.clone();
+        new.get_mut("p1").unwrap()[0].text = "w77".into();
+        let side = if by_holon { Side::Holon } else { Side::Outside };
+        ledger.did(side, &old, &new);
+        ledger.at_rest();
+        ledger.older_records = lost;
+        let at = path("a.kept-1.outline");
+        let word = if other { "w77" } else { "w1" };
+        let text = format!("#+ID: p1\n#+TITLE: a\n- {word} <<l1>>\n");
+        seen.kept.insert(at.as_str().into(), text);
+        let lost = Vec::new();
+        let kept = notice(About::File(at.clone()), What::KeptCopy { at, lost });
+        seen.notices = Vec::from_iter(told.then_some(kept));
+        assert_eq!(rules(&seen, &ledger).contains(&6), form != 15, "{form}");
+    }
+}
+
+/// Assures that a note about a line without an id in its file is right only when
+/// Holon deleted that line and a person moved it.
+#[test]
+fn a_line_without_an_id_lives_only_when_a_person_moved_it() {
+    for form in 0..8 {
+        let [deleted, moved, own_word] = [1, 2, 4].map(|bit| form & bit != 0);
+        let (seen, mut ledger) = known();
+        if deleted {
+            removed(&mut ledger, Side::Holon, "l3");
+        }
+        if moved {
+            let word = if own_word { "w3" } else { "w1" };
+            ledger.moved_without_id(&[word.into()]);
+        }
+        let life = notice(line("l3"), What::Overruled(Overruled::Life));
+        let right = judge::has_a_reason(&life, &seen, &ledger);
+        assert_eq!(right, form == 7, "{form}");
+    }
+}
+
+/// Assures that the copy that lost records made keeps its reason at the next
+/// rest, and that no other copy gets it.
+#[test]
+fn only_the_copy_of_a_rest_after_lost_records_is_right_at_the_next_rest() {
+    for form in 0..4 {
+        let [lost, same] = [1, 2].map(|bit| form & bit != 0);
+        let (mut seen, mut ledger) = known();
+        let mut old = seen.store.clone();
+        old.get_mut("p1").unwrap().pop();
+        ledger.did(Side::Outside, &old, &seen.store.clone());
+        ledger.older_records = lost;
+        let mut copy = |name: &str| {
+            let at = path(name);
+            seen.kept.insert(name.into(), "#+ID: p1\n- w1 <<l1>>\n".into());
+            let lost = Vec::new();
+            notice(About::File(at.clone()), What::KeptCopy { at, lost })
+        };
+        let [first, other] = ["a.kept-1.outline", "a.kept-2.outline"].map(&mut copy);
+        seen.notices = vec![first.clone()];
+        judge::keep_copies_of_older_records(&seen, &mut ledger);
+        ledger.accept(&seen.store);
+        let now = if same { &first } else { &other };
+        let excused = judge::is_copy_of_older_records(now, &seen, &ledger);
+        assert_eq!(excused, form == 3, "{form}");
+    }
+}
+
 /// Assures that two texts of one line can stand only when a person cut it and
 /// Holon typed into it, with another text at the place of the paste, and that
 /// one notice about it, LinesStay or PutBack, tells it (TYPEDMOVE1987).
@@ -388,6 +505,74 @@ fn two_texts_of_one_line_stand_only_after_a_cut_and_a_text_of_holon() {
     }
 }
 
+/// Assures that a line without a typed word stands two times only as the
+/// parent of a typed line that is back with it, with one equal line at the
+/// place of the paste and its own PutBack (TYPEDMOVE1987).
+#[test]
+fn the_parent_of_a_typed_line_stands_two_times_only_with_its_child_and_its_notice() {
+    let back = notice(line("l1"), What::PutBack);
+    let stays = notice(line("p1"), What::LinesStay([EntityUri::block("l1")].into()));
+    let told = [
+        (vec![back.clone()], true),
+        (vec![], false),
+        (vec![stays.clone()], false),
+        (vec![back.clone(), stays], false),
+    ];
+    let mut right_ones = 0;
+    for form in 0..16 {
+        let [typed, child_back, one_paste, same_text] = [1, 2, 4, 8].map(|bit| form & bit != 0);
+        for (notices, once) in &told {
+            let (mut seen, mut ledger) = sound();
+            let old = seen.store.clone();
+            if typed {
+                let mut new = old.clone();
+                new.get_mut("p1").unwrap()[1].text = "w2 w8".into();
+                ledger.did(Side::Holon, &old, &new);
+                both_sides(&mut seen, 1, "w2 w8");
+                seen.notices.push(notice(line("l2"), What::PutBack));
+            }
+            let mut file = old.clone();
+            let mut pasted: Vec<_> = file.get_mut("p1").unwrap().drain(..2).collect();
+            if !same_text {
+                pasted[0].text = "w1 w3".into();
+            }
+            file.get_mut("p2").unwrap().extend(pasted.clone());
+            ledger.did(Side::Outside, &old, &file);
+            ledger.at_rest();
+            for l in &mut pasted {
+                l.id = l.id.as_ref().map(|id| format!("copy-{id}"));
+            }
+            if !one_paste {
+                pasted.push(Line {
+                    id: Some("second".into()),
+                    ..pasted[0].clone()
+                });
+            }
+            seen.store.get_mut("p2").unwrap().extend(pasted);
+            if !child_back {
+                seen.store.get_mut("p1").unwrap().remove(1);
+            }
+            seen.notices.extend(notices.clone());
+            let what = format!("{typed} {child_back} {one_paste} {same_text} {notices:?}");
+            assert_eq!(
+                judge::can_come_for_a_time(&back, &ledger),
+                typed,
+                "{what}"
+            );
+            _ = ledger.two_texts_stay(&seen.store);
+            let count = ledger.parents_stay(&seen.store, |id, page| {
+                judge::told_once_that_it_stays(id, page, &seen) == Some(judge::BOTH_STAND[1])
+            });
+            let right = typed && child_back && one_paste && same_text && *once;
+            right_ones += count;
+            assert_eq!(count, u64::from(right), "{what}");
+            let rules = rules(&seen, &ledger);
+            assert_eq!(rules.contains(&4), !right, "{what}: {rules:?}");
+        }
+    }
+    assert_eq!(right_ones, 1);
+}
+
 /// Assures that the notice about an older text needs an older text.
 #[test]
 fn an_older_text_has_its_notice_only_when_a_person_pasted_one() {
@@ -403,6 +588,68 @@ fn an_older_text_has_its_notice_only_when_a_person_pasted_one() {
         ledger.did(Side::Outside, &cut, &pasted);
         seen.notices = vec![notice(line("l3"), What::Overruled(Overruled::OldText))];
         assert_eq!(has_a_reason(&seen.notices[0], &seen, &ledger), older);
+        ledger.at_rest();
+        ledger.accept(&seen.store);
+        assert_eq!(has_a_reason(&seen.notices[0], &seen, &ledger), older);
+    }
+}
+
+/// Assures that a cut line takes a word of Holon with it only when the person
+/// does not paste an older text of the line, or when a stop took the word out
+/// of the store and Holon did not read it again before the cut.
+#[test]
+fn an_older_text_that_a_person_pastes_removes_no_word() {
+    /// A stop before the cut: with the store that the next start finds.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Stop {
+        NoStop,
+        BeforeTheCut { kept: bool, read_again: bool },
+        AfterTheCut,
+    }
+    use Stop::*;
+    let before = |kept, read_again| BeforeTheCut { kept, read_again };
+    for (pasted, removed_again, stop, wanted) in [
+        (false, false, NoStop, false),
+        (true, false, NoStop, true),
+        (true, true, NoStop, false),
+        (true, false, AfterTheCut, false),
+        (true, false, before(false, false), false),
+        (true, false, before(false, true), true),
+        (true, false, before(true, false), true),
+    ] {
+        let (mut seen, mut ledger) = sound();
+        let mut old = seen.store.clone();
+        let new = old.clone();
+        old.get_mut("p1").unwrap()[2].text = "w3 w7".into();
+        ledger.did(Side::Holon, &new, &old);
+        if let BeforeTheCut { kept, read_again } = stop {
+            ledger.crash(&old, if kept { &old } else { &new }, &old);
+            ledger.store_has(|| if read_again { old.clone() } else { new.clone() });
+        }
+        let mut cut = old.clone();
+        let line = cut.get_mut("p1").unwrap().remove(2);
+        ledger.did(Side::Outside, &old, &cut);
+        if stop == AfterTheCut {
+            ledger.crash(&old, &new, &cut);
+        }
+        let mut there = cut.clone();
+        if pasted {
+            let back = Line {
+                text: "w3".into(),
+                ..line.clone()
+            };
+            there.get_mut("p2").unwrap().push(back);
+            ledger.did(Side::Outside, &cut, &there);
+            let stands = wanted || removed_again;
+            let lacks = [u64::from(stands), u64::from(!stands)];
+            assert_eq!(ledger.moved_with_old_texts(&[line], &there), lacks);
+        }
+        if removed_again {
+            ledger.did(Side::Outside, &there, &cut);
+        }
+        seen.store = if removed_again { cut } else { there };
+        let lost = rules(&seen, &ledger).contains(&1);
+        assert_eq!(lost, wanted, "{pasted} {removed_again} {stop:?}");
     }
 }
 
@@ -552,6 +799,7 @@ fn two_orders_may_differ_by_the_told_copy_of_a_deleted_page_beside_a_live_one() 
 #[test]
 fn rule_9_the_jobs_do_not_end() {
     let (mut seen, ledger) = sound();
+    seen.one_job_each = false;
     seen.jobs = judge::MOST_JOBS;
     assert_eq!(rules(&seen, &ledger), [0; 0]);
     seen.jobs += 1;
@@ -563,7 +811,7 @@ fn a_page_without_a_file_is_excused_only_while_its_notice_stands() {
     let (mut seen, mut ledger) = sound();
     seen.files.remove("a.outline");
     assert_eq!(rules(&seen, &ledger), [2]);
-    let told = |of| vec![notice(page(of), What::NoFile(WhyNoFile::GoneWithNews))];
+    let told = |of| vec![notice(page(of), What::NoFile(gone_with_news()))];
     seen.notices = told("p1");
     assert_eq!(
         rules(&seen, &ledger),
@@ -610,6 +858,70 @@ fn only_a_line_that_was_moved_and_deleted_can_stand_untold() {
         assert_eq!(excused, moves && deletes);
         assert!(!judge::moved_while_deleted(Some("l1"), &ledger));
         assert!(!judge::moved_while_deleted(None, &ledger));
+    }
+}
+
+/// The person cuts a line of a row of four and pastes it. Holon deleted `gone`.
+#[test]
+fn a_deleted_line_can_go_only_when_the_shortest_reading_did_not_move_it() {
+    for (order, gone, can_go) in [
+        ([1, 0, 2, 3], 0, false),
+        ([1, 0, 2, 3], 1, false),
+        ([2, 0, 1, 3], 0, true),
+        ([1, 0, 2, 3], 2, true),
+        ([1, 2, 3, 0], 0, false),
+        ([1, 2, 3, 0], 1, true),
+        ([3, 0, 1, 2], 3, false),
+    ] {
+        let line = |n: usize| Line {
+            id: Some(format!("m{n}")),
+            depth: 0,
+            text: format!("w{}", n + 20),
+        };
+        let page = |lines: Vec<Line>| View::from([("p1".to_string(), lines)]);
+        let start = page((0..4).map(line).collect());
+        let mut without = start.clone();
+        without.get_mut("p1").unwrap().remove(gone);
+        let mut deleted = Ledger::default();
+        deleted.did(Side::Holon, &start, &without);
+        let mut cut = start.clone();
+        cut.get_mut("p1").unwrap().remove(gone);
+        deleted.did(Side::Outside, &start, &cut);
+        deleted.did(Side::Outside, &cut, &page(order.map(line).to_vec()));
+        let id = format!("m{gone}");
+        assert_eq!(
+            deleted.only_neighbours_moved(&id),
+            can_go,
+            "{order:?}, {id}"
+        );
+        let word = format!("w{}", gone + 20);
+        assert_eq!(deleted.word_beside_a_move(&word), can_go, "{order:?}, {id}");
+        let mut alive = Ledger::default();
+        alive.did(Side::Outside, &start, &page(order.map(line).to_vec()));
+        assert!(!alive.only_neighbours_moved(&id), "Holon deleted nothing");
+    }
+}
+
+/// A line that goes along with the moved one above it can live with a notice,
+/// but not one that Holon deleted while no line moved.
+#[test]
+fn only_a_line_that_went_along_has_a_reason_to_live() {
+    for moves in [true, false] {
+        let line = |n: usize, depth| Line {
+            id: Some(format!("m{n}")),
+            depth,
+            text: format!("w{}", n + 20),
+        };
+        let page = |lines: &[Line]| View::from([("p1".to_string(), lines.to_vec())]);
+        let start = page(&[line(0, 0), line(1, 1), line(2, 0)]);
+        let mut ledger = Ledger::default();
+        ledger.did(Side::Holon, &start, &page(&[line(0, 0), line(2, 0)]));
+        if moves {
+            let moved = page(&[line(2, 0), line(0, 0), line(1, 1)]);
+            ledger.did(Side::Outside, &start, &moved);
+        }
+        ledger.at_rest();
+        assert_eq!(ledger.contested("m1"), moves);
     }
 }
 
@@ -702,6 +1014,94 @@ fn an_emptied_file_is_excused_only_while_holon_asks_the_person_who_did_it() {
             _ => vec![3, 7],
         };
         assert_eq!(rules(&seen, &ledger), end, "{by_a_person} {told} {asks}");
+    }
+}
+
+/// Holon deleted p1 too. The rule of the file of a page that went is met only
+/// while the question about the emptied file stands.
+#[test]
+fn the_emptied_file_of_a_deleted_page_stays_only_while_holon_asks() {
+    for (emptied, told, asks) in [
+        (true, true, true),
+        (true, true, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
+        let (mut seen, mut ledger) = known();
+        let old = seen.store.clone();
+        seen.store.remove("p1");
+        ledger.did(Side::Holon, &old, &seen.store);
+        if emptied {
+            let mut new = old.clone();
+            new.insert("p1".into(), Vec::new());
+            ledger.did(Side::Outside, &old, &new);
+            lines_of(&mut seen, "a.outline").clear();
+        }
+        let question = Question {
+            asked: Asked::File(path("a.outline")),
+            choices: vec![Choice::AcceptRemoval],
+            saw: Versions {
+                file: None,
+                page: None,
+            },
+        };
+        let refused = Notice {
+            question: asks.then_some(question),
+            ..notice(
+                About::File(path("a.outline")),
+                What::Refused(Cause::Emptied),
+            )
+        };
+        seen.notices = Vec::from_iter(told.then_some(refused));
+        let stays = emptied && told && asks;
+        let broken = rules(&seen, &ledger);
+        assert_eq!(broken.contains(&6), !stays, "{emptied} {told} {asks}: {broken:?}");
+    }
+}
+
+/// Holon deleted p1, and l6 of p2 went into the file of p1. Its id may go only
+/// with this page and only when one told copy has its words.
+#[test]
+fn the_id_of_a_line_goes_with_the_deleted_page_only_beside_a_told_copy_of_it() {
+    let good = (true, Side::Outside, Some("w6"), true);
+    for case in [
+        good,
+        (false, good.1, good.2, good.3),
+        (good.0, Side::Holon, good.2, good.3),
+        (good.0, good.1, None, good.3),
+        (good.0, good.1, Some("w5"), good.3),
+        (good.0, good.1, good.2, false),
+    ] {
+        let (deleted, by, copy, told) = case;
+        let (mut seen, mut ledger) = known();
+        let old = seen.store.clone();
+        let is_l6 = |line: &Line| line.id.as_deref() == Some("l6");
+        seen.store.get_mut("p2").unwrap().retain(|line| !is_l6(line));
+        lines_of(&mut seen, "b.outline").retain(|line| !is_l6(line));
+        if deleted {
+            let mut without = old.clone();
+            without.remove("p1");
+            ledger.did(Side::Holon, &old, &without);
+            seen.store.remove("p1");
+            seen.files.remove("a.outline");
+        }
+        let mut new = old.clone();
+        let at = old["p2"].iter().position(is_l6).unwrap();
+        let line = new.get_mut("p2").unwrap().remove(at);
+        new.get_mut("p1").unwrap().push(line);
+        ledger.did(by, &old, &new);
+        assert_eq!(Vec::from_iter(&ledger.tokens["l6"].at), ["p1"], "{case:?}");
+        let kept = "a.kept-1.outline";
+        if let Some(word) = copy {
+            seen.kept.insert(kept.into(), format!("#+ID: p1\n- {word}\n"));
+        }
+        let what = What::KeptCopy {
+            at: path(kept),
+            lost: Vec::new(),
+        };
+        seen.notices = Vec::from_iter(told.then(|| notice(About::File(path(kept)), what)));
+        let broken = rules(&seen, &ledger);
+        assert_eq!(broken.contains(&5), case != good, "{case:?}: {broken:?}");
     }
 }
 
@@ -1167,7 +1567,8 @@ fn an_unreadable_file_that_lacks_a_change_of_holon_has_one_notice() {
         }
     }
     // The notice of its closed folder is enough, also beside one of the file.
-    for (closed, file_too, silent) in [("f", false, false), ("f", true, false), ("g", false, true)] {
+    for (closed, file_too, silent) in [("f", false, false), ("f", true, false), ("g", false, true)]
+    {
         let (mut seen, mut ledger) = known();
         let file = seen.files.remove("b.outline").unwrap();
         seen.files.insert("f/b.outline".into(), file);
@@ -1175,7 +1576,8 @@ fn an_unreadable_file_that_lacks_a_change_of_holon_has_one_notice() {
         ledger.unreadable.insert("f/b.outline".into());
         seen.closed.insert(closed.into());
         seen.notices = vec![cannot_read(closed)];
-        seen.notices.extend(file_too.then(|| cannot_read("f/b.outline")));
+        seen.notices
+            .extend(file_too.then(|| cannot_read("f/b.outline")));
         let red = rules(&seen, &ledger).contains(&2);
         assert_eq!(red, silent, "{closed} {file_too}");
     }
@@ -1819,6 +2221,16 @@ fn rule_11_two_new_names_of_one_page() {
                 assert!(red.contains(&NAME), "{what} ends as {joined}: {red:?}");
             }
             if copy {
+                let mut newer = old.clone();
+                newer.named("p1", Side::Outside, name);
+                assert!(!newer.name_was_taken_in("p1", "a"), "{what}");
+                let mut at_once = newer.clone();
+                assert!(newer.name_was_taken_in("p1", name), "{what}");
+                newer.named("p1", Side::Holon, title);
+                at_once.named("p1", Side::Holon, title);
+                let gone = end(end_title, end_name, 0);
+                assert_eq!(rules(&gone, &newer), [0; 0], "{what}: the newer title");
+                assert_eq!(rules(&gone, &at_once), [NAME], "{what}: not taken in");
                 for copies in [0, 2] {
                     let red = rules(&end(end_title, end_name, copies), &ledger);
                     assert!(red.contains(&NAME), "{what} with {copies} copies: {red:?}");
@@ -2506,10 +2918,49 @@ fn a_page_may_go_beside_its_file_only_while_nobody_can_read_it() {
     }
 }
 
+/// The file of p1 went over the one of p2, whose name changed in Holon. Both
+/// pages stay without a red only while nobody can read that file, the notice
+/// says so, and Holon read p2 there.
+#[test]
+fn two_pages_wait_for_one_file_only_while_nobody_can_read_it() {
+    for (unread, told, read, changed, sound) in [
+        (true, true, true, true, true),
+        (false, false, true, true, false),
+        (true, false, true, true, false),
+        (true, true, false, true, false),
+        (true, true, true, false, false),
+    ] {
+        let (mut seen, mut ledger) = known();
+        if changed {
+            let before = seen.store.clone();
+            seen.store.get_mut("p1").unwrap()[0].text = "w1 w9".into();
+            ledger.did(Side::Holon, &before, &seen.store);
+        }
+        let file = seen.files.remove("a.outline").unwrap();
+        seen.files.insert("b.outline".into(), file);
+        seen.known.remove("a.outline");
+        seen.titles.insert("p2".into(), ["d".into(), "d".into()]);
+        if !read {
+            seen.known.remove("b.outline");
+        }
+        if unread {
+            ledger.unreadable.insert("b.outline".into());
+        }
+        let asks = notice(page("p1"), What::NoFile(gone_with_news()));
+        seen.notices = vec![asks.clone()];
+        if told {
+            seen.notices.push(cannot_read("b.outline"));
+        }
+        let form = format!("{unread} {told} {read} {changed}");
+        let excused = has_a_reason(&asks, &seen, &ledger) && !rules(&seen, &ledger).contains(&2);
+        assert_eq!(excused, sound, "{form}");
+    }
+}
+
 /// The question stands only until the look at the file that is back has ended.
 #[test]
 fn a_question_about_a_file_that_is_back_ends_with_the_look() {
-    let asks = notice(page("p1"), What::NoFile(WhyNoFile::GoneWithNews));
+    let asks = notice(page("p1"), What::NoFile(gone_with_news()));
     for (changed, looked, reds) in [(true, false, 0), (false, false, 1), (true, true, 1)] {
         let mut files = Files::new(false, &[0]);
         files.lose_file("a.outline");
@@ -2548,7 +2999,8 @@ fn a_new_file_is_the_file_of_the_page_that_holon_last_read_there() {
 }
 
 /// The file of p1 went and came back. Only when the person then moved it away,
-/// and the moved file is still there, is the new file at its old path a new page.
+/// and the moved file is still there, is the new file at its old path a new
+/// page.
 #[test]
 fn a_new_file_at_the_path_that_a_page_was_moved_from_is_a_new_page() {
     for (moved, deleted) in [(false, false), (true, false), (true, true)] {
@@ -3201,7 +3653,7 @@ fn a_moved_line_stays_in_its_file_only_while_its_new_page_waits_for_an_answer() 
             ledger.taken.insert("p1".into());
         }
         if told {
-            let why = holon_file_sync::record::WhyNoFile::GoneWithNews;
+            let why = gone_with_news();
             let about = About::Page(EntityUri::block("p1"));
             seen.notices.push(notice(about, What::NoFile(why)));
         }
@@ -3213,7 +3665,8 @@ fn a_moved_line_stays_in_its_file_only_while_its_new_page_waits_for_an_answer() 
 /// LOSTMOVE1987: Holon moves l3 from p1 to p2, and l3 is on p1 again.
 #[test]
 fn a_moved_line_goes_back_only_with_the_store_that_lost_the_move() {
-    use super::judge::{LOST_MOVE, LOST_NEW_MOVE};
+    use super::judge::LOST_MOVE;
+    use super::judge::LOST_NEW_MOVE;
     // `shows`: the file of p1 still has l3.
     for (lost, line_saved, by, shows) in [
         (true, true, Side::Holon, true),
@@ -3245,5 +3698,122 @@ fn a_moved_line_goes_back_only_with_the_store_that_lost_the_move() {
         let count = [LOST_MOVE, LOST_NEW_MOVE].map(|name| excused.get(name).copied());
         let one = |is: bool| (right && is).then_some(1);
         assert_eq!(count, [one(line_saved), one(!line_saved)], "{case}");
+    }
+}
+
+#[test]
+fn a_cut_line_comes_back_for_a_time_only_when_holon_changed_it_or_something_below_it() {
+    for (changed, comes) in [
+        (None, false),
+        (Some("l1"), true),
+        (Some("l2"), true),
+        (Some("l3"), false),
+    ] {
+        for cut in [true, false] {
+            let (seen, mut ledger) = known();
+            let mut new = seen.store.clone();
+            let lines = new.get_mut("p1").unwrap();
+            for line in lines.iter_mut() {
+                if line.id.as_deref() == changed {
+                    line.text.push_str(" w90");
+                }
+            }
+            ledger.did(Side::Holon, &seen.store, &new);
+            if cut {
+                let mut left = seen.store.clone();
+                let lines = left.get_mut("p1").unwrap();
+                lines.retain(|l| l.id.as_deref() == Some("l3"));
+                ledger.did(Side::Outside, &seen.store, &left);
+            }
+            let back = notice(line("l1"), What::PutBack);
+            let can = judge::can_come_for_a_time(&back, &ledger);
+            assert_eq!(can, comes && cut, "{changed:?}, cut {cut}");
+        }
+    }
+}
+
+#[test]
+fn many_jobs_are_no_circle_only_when_none_of_them_came_again() {
+    assert!(judge::one_job_each(&["a", "b", "c", "d", "e"]));
+    assert!(!judge::one_job_each(&["a", "b", "c", "d", "a"]));
+    let (mut seen, ledger) = known();
+    seen.jobs = judge::MOST_JOBS + 1;
+    for one_job_each in [true, false] {
+        seen.one_job_each = one_job_each;
+        assert_eq!(rules(&seen, &ledger).contains(&9), !one_job_each);
+    }
+}
+
+/// The known text of the copy names the page, and the home is gone.
+#[test]
+fn a_copy_is_told_beside_a_gone_file_only_while_that_one_is_a_placeholder() {
+    let (mut seen, ledger) = known();
+    let text = seen.known.remove("a.outline").unwrap();
+    seen.known.insert("c.outline".into(), text);
+    let home = path("a.outline");
+    let told = notice(
+        About::File(path("c.outline")),
+        What::Refused(Cause::SecondFile { home }),
+    );
+    assert!(!judge::read_both(&told, &seen, &ledger));
+    seen.placeholders.insert("a.outline".into());
+    assert!(judge::read_both(&told, &seen, &ledger));
+    seen.known_of_page.remove("p1");
+    assert!(!judge::read_both(&told, &seen, &ledger), "never read");
+}
+
+/// TWOFACTSTWONOTICES1987, all pairs of the two facts and one more.
+#[test]
+fn a_placeholder_has_a_second_notice_only_for_its_taken_path() {
+    let by = EntityUri::block("p2");
+    let whats = [
+        What::NotOnThisDisk,
+        What::Refused(Cause::PathTaken { by }),
+        What::SyncConflictFile,
+    ];
+    for form in 0..27 {
+        let picked = [form % 3, form / 3 % 3, form / 9];
+        for many in [2, 3] {
+            let (mut seen, ledger) = known();
+            seen.placeholders.insert("x".into());
+            let about = || About::File(path("x"));
+            seen.notices = (picked[..many].iter())
+                .map(|n| notice(about(), whats[*n].clone()))
+                .collect();
+            let fine = many == 2 && picked[..2].iter().sum::<usize>() == 1;
+            let twelve = rules(&seen, &ledger).contains(&12);
+            assert_eq!(twelve, !fine, "{:?}", &picked[..many]);
+        }
+    }
+}
+
+/// OLDCOPY1987 (b), all cases.
+#[test]
+fn a_word_comes_back_from_an_older_file_only_beside_a_told_copy_without_it() {
+    for form in 0..128 {
+        let [went, decided, told, same_line, without, left, of_another_page] =
+            [1, 2, 4, 8, 16, 32, 64].map(|bit| form & bit != 0);
+        let (mut seen, mut ledger) = known();
+        if went {
+            ledger.taken.insert("p1".into());
+        }
+        if decided {
+            ledger.decided.insert("c.outline".into(), Default::default());
+        }
+        if left {
+            let page = if of_another_page { "p2" } else { "p1" };
+            ledger.only_a_copy.insert(page.into());
+        }
+        let at = path("c.kept-1.outline");
+        let word = if without { "w9" } else { "w1" };
+        let id = if same_line { "l1" } else { "l9" };
+        let text = format!("#+ID: p1\n#+TITLE: a\n- {word} <<{id}>>\n");
+        seen.kept.insert(at.as_str().into(), text);
+        let what = What::KeptCopy { at: at.clone(), lost: Vec::new() };
+        seen.notices = Vec::from_iter(told.then(|| notice(About::File(at), what)));
+        let excused = judge::older_file_decides("w1", "l1", "p1", &seen, &ledger);
+        let older_file = went && decided || left && !of_another_page;
+        let expected = older_file && told && same_line && without;
+        assert_eq!(excused, expected, "{form:07b}");
     }
 }

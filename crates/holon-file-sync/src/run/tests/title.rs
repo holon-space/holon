@@ -221,6 +221,9 @@ fn a_file_without_a_record_keeps_its_name_and_tells_the_title() {
         let world = World {
             format: &NamedLines,
             lands: Some(0),
+            // A disk that takes A.org for a.org answers Gone for the name that it
+            // does not show.
+            other_files: Mutex::new(title.map(|_| (key("a.org"), gone())).into_iter().collect()),
             ..World::new(text(BASE), &[(p1(), "one\ntwo")])
         };
         let end = world.run(Job::TakeIn(key(file)), None);
@@ -370,6 +373,7 @@ fn a_page_without_a_file_takes_a_path_only_when_no_record_has_it() {
         page: p1(),
         why: WhyNoFile::GoneWithNews,
         base: Base::None,
+        base_file: file(),
         lines: Default::default(),
         store: None,
         state: None,

@@ -7,11 +7,15 @@
 mod blocks;
 mod cases;
 mod check;
+mod cut_later;
 mod draw;
+pub mod fields;
 mod judge;
 mod judged;
 mod ledger;
+mod names;
 mod slots;
+mod together;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -86,6 +90,7 @@ use super::editors::with_more;
 use super::format::IMAGE;
 use super::format::Outline;
 use super::format::OutlineLine;
+use super::format::SHOWN;
 use super::format::SOURCE;
 use super::format::WordMerge;
 use super::format::hidden;
@@ -93,6 +98,7 @@ use super::format::is_block_text;
 use super::format::is_org;
 use super::format::read_outline;
 use super::format::root;
+use super::format::shown_part;
 use super::format::shown_text;
 use super::format::shown_title;
 use super::format::shows_id;
@@ -100,6 +106,7 @@ use super::format::use_org;
 use super::format::write_outline;
 use super::oracle::word_list;
 use super::org::org_block;
+use super::org::split_keyword;
 use super::org::write_org_over;
 use super::property::format;
 use super::records::SimRecords;
@@ -108,6 +115,8 @@ use super::store::StoreState;
 use super::store::Told;
 
 const HIDDEN_LOST: &str = "only the lost store had the hidden value";
+/// COUNT: row 22 without an id in the file.
+pub const NO_ID_DELETED_AND_MOVED: &str = "a person moves a line without an id that Holon deleted";
 const HIDDEN_LOST_WITH_RECORDS: &str = "only the lost records had the hidden value";
 /// In an order: the last of the things that wait.
 const LAST: usize = 99;
@@ -116,6 +125,10 @@ const STEP_GUARD: usize = 3_000;
 const LEFT: &str = "a page left a deleted line";
 /// The slow listing comes each 300 s.
 const REST: Duration = Duration::from_secs(400);
+/// The cut took a word of Holon that the pasted text lacks.
+pub const OLDER_AFTER_A_STOP: &str =
+    "a stop lost the word, and an older text came before Holon read it again";
+pub const PASTED_OLDER: &str = "a carried line came in with an older text";
 /// A take-in that ran beside the removal saves the row of the slot again.
 const SLOT_AGAIN: &str = "the row of a removed slot is saved again";
 const LAST_PART: Duration = Duration::from_secs(180);
@@ -133,6 +146,8 @@ pub enum Op {
     AddBelow,
     /// The line with all below it.
     Delete,
+    /// A field of the line that is no word of its title.
+    Field(fields::Field),
 }
 
 /// In the name of each conflict file of a program that syncs folders.
@@ -201,8 +216,8 @@ pub enum Step {
     /// under this parent: in a file, or in Holon.
     ShiftIn(&'static str, Shift),
     ShiftHolon(&'static str, Shift),
-    /// A program that still has the file open that came off a page last saves it
-    /// without line `at`.
+    /// A program that still has the file open that came off a page last saves
+    /// it without line `at`.
     SaveLate(usize),
     /// Holon hears nothing of what was done to the files until now.
     Lose,
@@ -235,6 +250,19 @@ pub enum Step {
     Hidden(&'static str),
     /// Time passes until all is done, and the judge looks.
     Rest,
+    /// A person changes to the other branch of git: at one moment files come, go
+    /// and get other texts. The first other branch is the vault at the start.
+    Switch,
+    /// The folder of the vault is there, or it is not.
+    Vault(bool),
+    /// A new page of Holon with this title and no line.
+    EmptyPage(&'static str),
+    /// See [`Files::same_word`].
+    SameWord(&'static str, usize, bool),
+    /// The judge of values without a word: each stands in a line or a copy.
+    AllStand(&'static [&'static str]),
+    /// The judge: Holon made no kept copy.
+    NoCopy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +330,10 @@ pub enum Typed {
     BeforeTheSaves(usize),
     BetweenTheSaves(usize),
     AfterTheSaves(usize),
+    /// Before the saves, into the last carried line. With `stop` the process
+    /// ends between the saves, and the store on the disk is so many saves
+    /// older.
+    IntoTheLast { go: usize, stop: Option<usize> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,7 +387,7 @@ pub struct Files {
     /// The pages that a person made in Holon.
     pages: usize,
     /// When each job began.
-    jobs: Vec<Duration>,
+    jobs: Vec<(Duration, String)>,
     ledger: Ledger,
     /// The parent that a person of Holon gave a page, and all above it.
     under: BTreeMap<EntityUri, Vec<EntityUri>>,
@@ -375,6 +407,8 @@ pub struct Files {
     take_ins: BTreeMap<EffectId, FileKey>,
     /// The page files that a person took away, with their texts.
     lost: Vec<(String, String)>,
+    /// The files of the branch that [`Step::Switch`] brings.
+    other_branch: BTreeMap<String, String>,
     /// The paths of `lost` where a copy of a page file stood last.
     lost_copies: BTreeSet<String>,
     /// The last texts of the page files at the paths that they left: by a
@@ -403,6 +437,8 @@ pub struct Files {
     order: Vec<usize>,
     picks: usize,
     pub trace: Vec<String>,
+    /// Starts of each job over the same records, since the last news.
+    same_starts: BTreeMap<(String, String), usize>,
     /// The steps that did something.
     pub done: BTreeMap<String, u64>,
 }
@@ -429,7 +465,7 @@ fn page_in(text: &str) -> Option<String> {
 fn with_word(text: &str, word: &str) -> String {
     match text.strip_suffix(".png]]") {
         Some(name) => format!("{name}-{word}.png]]"),
-        None => with_more(text, word),
+        None => fields::with_title(text, |title| with_more(title, word)),
     }
 }
 
@@ -447,7 +483,7 @@ fn view_lines(lines: &[OutlineLine]) -> Vec<Line> {
     let line = |l: &OutlineLine| Line {
         id: l.id.clone(),
         depth: l.depth,
-        text: l.text.clone(),
+        text: fields::text_and_property(&l.text, l.shown.as_deref()),
     };
     lines.iter().map(line).collect()
 }
@@ -559,7 +595,12 @@ fn view_of(state: &StoreState) -> View {
                 Line {
                     id: shows_id(&b.block).then(|| b.block.id.id().to_string()),
                     depth,
-                    text: shown_text(&b.block),
+                    text: fields::text_and_property(
+                        &shown_text(&b.block),
+                        (b.block.properties.get(SHOWN))
+                            .and_then(shown_part)
+                            .as_deref(),
+                    ),
                 }
             })
             .collect()
@@ -618,6 +659,7 @@ impl Files {
             off_a_live_page: BTreeSet::new(),
             listed_conflicts: BTreeSet::new(),
             take_ins: BTreeMap::new(),
+            other_branch: BTreeMap::new(),
             lost: Vec::new(),
             lost_copies: BTreeSet::new(),
             left_paths: Vec::new(),
@@ -634,6 +676,7 @@ impl Files {
             order: order.to_vec(),
             picks: 0,
             trace: Vec::new(),
+            same_starts: BTreeMap::new(),
             done: BTreeMap::new(),
         };
         for title in ["a", "b"] {
@@ -647,6 +690,7 @@ impl Files {
         let store = files.store_view();
         files.ledger.accept(&store);
         files.ledger.may_double.clear();
+        files.other_branch = files.branch_now();
         files
     }
 
@@ -785,6 +829,7 @@ impl Files {
         self.told.clear();
         self.store.told.clear();
         self.jobs.clear();
+        self.same_starts.clear();
         self.now.awake = Duration::ZERO;
         self.stands.clear();
         self.ledger.no_notice_stands();
@@ -896,6 +941,10 @@ impl Files {
     }
 
     fn tell(&mut self, event: Event) {
+        // The core can order its next moment for now.
+        if !matches!(event, Event::Due) {
+            self.same_starts.clear();
+        }
         let mut line = format!("{:?} {event:?}", self.now.awake);
         line.truncate(line.floor_char_boundary(200));
         self.trace.push(line);
@@ -913,7 +962,14 @@ impl Files {
 
     fn notices_are(&mut self, now: Vec<Notice>) {
         self.ledger.notices_are(&now);
-        let came = now.iter().filter(|n| !self.stands.contains(n));
+        // A page that is back leaves the notice of the pages that went.
+        let shorter = |n: &Notice, old: &Notice| match (&n.what, &old.what) {
+            (What::GoneAtStart { copies }, What::GoneAtStart { copies: old }) => {
+                copies.iter().all(|at| old.contains(at))
+            }
+            _ => n == old,
+        };
+        let came = (now.iter()).filter(|n| !self.stands.iter().any(|old| shorter(n, old)));
         let came: Vec<Notice> = came.cloned().collect();
         if !came.is_empty() {
             self.adopt();
@@ -957,6 +1013,14 @@ impl Files {
                 if judge::beside_a_lost_id(&notice, &seen, &ledger) {
                     *(self.excused.entry(judge::BESIDE_A_LOST_ID)).or_default() += 1;
                 }
+                if judge::beside_a_placeholder(&notice, &seen) {
+                    *(self.excused.entry(judge::BESIDE_A_PLACEHOLDER)).or_default() += 1;
+                }
+                if let About::File(file) = &notice.about
+                    && judge::two_facts(file.as_str(), &seen)
+                {
+                    *(self.excused.entry(judge::TWO_FACTS)).or_default() += 1;
+                }
                 if judge::told_before_the_event(&notice, &seen, &ledger) {
                     *(self.excused.entry(judge::BEFORE_THE_EVENT)).or_default() += 1;
                 }
@@ -997,10 +1061,11 @@ impl Files {
     fn spawn(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             if let Work::Job(job) = &effect.work {
+                self.jobs.push((self.now.awake, format!("{job:?}")));
                 let mut line = format!("  -> {job:?}");
                 line.truncate(line.floor_char_boundary(120));
                 self.trace.push(line);
-                self.jobs.push(self.now.awake);
+                self.starts_with_news(job);
                 if let Job::TakeIn(file) = job {
                     self.looks.insert(effect.id, file.as_str().into());
                 }
@@ -1040,6 +1105,15 @@ impl Files {
             }
             self.spawn(effects);
         }
+    }
+
+    /// Without an event, a change or time, the same job over the same records
+    /// ends as before. A few starts can come from looks that ended.
+    fn starts_with_news(&mut self, job: &Job) {
+        let over = (format!("{job:?}"), format!("{:?}", self.records.disk));
+        let starts = self.same_starts.entry(over).or_default();
+        *starts += 1;
+        assert!(*starts < 10, "a job starts again without news: {job:?}");
     }
 
     /// A take-in of a file that is back has ended: no older question about its
@@ -1154,6 +1228,9 @@ impl Files {
         };
         let moves = matches!(&call, Call::Change(FileChange::Move { .. }, _));
         let kind = call.kind();
+        if matches!(kind, Kind::Apply | Kind::ApplyDecided) || matches!(call, Call::Change(..)) {
+            self.same_starts.clear();
+        }
         let saved = match &call {
             Call::SaveRecords(changes) => changes.iter().find_map(|change| match change {
                 RecordChange::Mark { file, .. } => Some(file.as_str().to_string()),
@@ -1476,6 +1553,7 @@ impl Files {
                 from_device: false,
             });
         }
+        self.ledger.store_has(|| view_of(&self.store.mem));
         true
     }
 
@@ -1485,6 +1563,9 @@ impl Files {
         let due = self.core.as_ref().unwrap().next_due();
         let to = due.map_or(limit, |due| due.clamp(self.now.awake, limit));
         let by = to - self.now.awake;
+        if !by.is_zero() {
+            self.same_starts.clear();
+        }
         self.now.awake = to;
         self.now.wall = WallTime(self.now.wall.0 + by.as_millis() as i64);
         let is_due = due.is_some_and(|due| due <= to);
@@ -1645,8 +1726,8 @@ impl Files {
         self.touched.push(path(name));
     }
 
-    /// A line that the text lacks is no deletion (contract, W3): it stays wanted,
-    /// and only the notice about it has a reason.
+    /// A line that the text lacks is no deletion (contract, W3): it stays
+    /// wanted, and only the notice about it has a reason.
     fn save_late(&mut self, at: usize) -> Option<()> {
         let slot = self.disk.slots().pop()?.0;
         let text = self.disk.text(&slot).unwrap();
@@ -1684,9 +1765,14 @@ impl Files {
             Op::Replace if is_block_text(&lines[at].text) => {
                 lines[at].text = with_word(&lines[at].text, &self.ledger.new_word());
             }
-            Op::Replace => lines[at].text = self.ledger.new_word(),
+            Op::Replace => {
+                let word = self.ledger.new_word();
+                lines[at].text = fields::with_title(&lines[at].text, |_| word);
+            }
             Op::CutWords if lines[at].text.is_empty() => return None,
-            Op::CutWords => lines[at].text.clear(),
+            Op::CutWords => {
+                lines[at].text = fields::with_title(&lines[at].text, |_| String::new());
+            }
             Op::Add | Op::AddBelow => {
                 let depth = lines.get(at).map_or(0, |l| l.depth);
                 let (to, depth) = match op {
@@ -1698,8 +1784,20 @@ impl Files {
                 lines.insert(to, plain_line(depth, self.ledger.new_word()));
             }
             Op::Delete => {
+                let same = |l: &&OutlineLine| l.text == lines[at].text;
+                let equal = lines.iter().filter(same).count();
+                if equal > 1 && !lines[at].text.is_empty() {
+                    let done = &mut self.done;
+                    *done.entry("Edit deletes one of equal lines".into()).or_default() += 1;
+                }
                 let end = below(lines, at).end;
                 lines.drain(at..end);
+            }
+            Op::Field(field) => {
+                let word = self.ledger.new_word();
+                fields::change_line(&mut lines[at], field, &word)?;
+                let of = fields::FIELDS.iter().position(|f| *f == field);
+                self.met([(fields::CHANGED[of.expect("a field")][0], true)]);
             }
         }
         self.save(name, &outline);
@@ -1778,12 +1876,17 @@ impl Files {
         }
     }
 
-    fn cut(&mut self, name: &str, carried: &[OutlineLine]) {
+    /// Returns the lines that the file loses, as it had them.
+    fn cut(&mut self, name: &str, carried: &[OutlineLine]) -> Vec<Line> {
         let Some(mut outline) = self.outline(name) else {
-            return;
+            return Vec::new();
         };
+        let before = view_lines(&outline.lines);
         take_out(&mut outline, carried);
+        let after = view_lines(&outline.lines);
         self.save(name, &outline);
+        let gone = |line: &Line| line.id.is_some() && after.iter().all(|l| l.id != line.id);
+        before.into_iter().filter(gone).collect()
     }
 
     fn paste(&mut self, name: &str, behind: Option<&OutlineLine>, carried: &[OutlineLine]) {
@@ -1835,9 +1938,20 @@ impl Files {
                 return None;
             }
         }
+        let deleted =
+            |word: &String| (self.ledger.tokens.get(word)).is_some_and(|token| token.at.is_empty());
+        let words = word_list(&carried[0].text);
+        if one_file && carried[0].id.is_none() && words.iter().any(deleted) {
+            *self.done.entry(NO_ID_DELETED_AND_MOVED.into()).or_default() += 1;
+            self.ledger.moved_without_id(&words);
+        }
         let behind = to.get(carry.to_at % to.len().max(1));
         if let Some(Typed::BeforeTheSaves(go)) = carry.typed {
             self.type_into(&carried[0]);
+            self.do_go(go);
+        }
+        if let Some(Typed::IntoTheLast { go, .. }) = carry.typed {
+            self.type_into(&carried[carried.len() - 1]);
             self.do_go(go);
         }
         let between = |files: &mut Self| {
@@ -1846,8 +1960,13 @@ impl Files {
                 files.type_into(&carried[0]);
             }
             files.do_go(carry.between);
+            if let Some(Typed::IntoTheLast { stop, .. }) = carry.typed {
+                stop.into_iter().for_each(|older| files.crash(older));
+            }
         };
         let cuts = carry.what != CarryWhat::Copy;
+        let has_field = carried.iter().any(fields::line_has_field);
+        self.met([(fields::FIELDS_CARRIED, !one_file && has_field)]);
         if !cuts {
             self.ledger.second_made(&view_lines(carried));
         }
@@ -1857,8 +1976,9 @@ impl Files {
             put_in(&mut outline, behind, carried);
             self.save(from_name, &outline);
         } else {
+            let mut off = Vec::new();
             if cuts && !carry.paste_first {
-                self.cut(from_name, carried);
+                off = self.cut(from_name, carried);
                 between(self);
             }
             // Holon can have taken the file away.
@@ -1866,7 +1986,13 @@ impl Files {
             self.paste(to_name, behind, carried);
             if cuts && carry.paste_first {
                 between(self);
-                self.cut(from_name, carried);
+                off = self.cut(from_name, carried);
+            }
+            let now = self.files_view();
+            if !one_file {
+                let [older, lost] = self.ledger.moved_with_old_texts(&off, &now);
+                *self.done.entry(PASTED_OLDER.into()).or_default() += u64::from(older > 0);
+                *self.excused.entry(OLDER_AFTER_A_STOP).or_default() += lost;
             }
         }
         if let Some(Typed::AfterTheSaves(go)) = carry.typed {
@@ -1874,6 +2000,12 @@ impl Files {
             self.type_into(&carried[0]);
         }
         Some(())
+    }
+
+    fn met<const N: usize>(&mut self, all: [(&str, bool); N]) {
+        for (what, _) in all.into_iter().filter(|(_, is)| *is) {
+            *self.done.entry(what.into()).or_default() += 1;
+        }
     }
 
     fn do_go(&mut self, times: usize) {
@@ -1989,7 +2121,8 @@ impl Files {
     fn new_file(&mut self, name: &str, page: Option<&str>) -> Option<()> {
         // A file with the id of a page of today is a copy.
         let known = |page: &str| self.ledger.tokens.contains_key(page);
-        if self.disk.text(name).is_some() || page.is_some_and(known) {
+        let taken = name.is_empty() || self.disk.text(name).is_some();
+        if taken || page.is_some_and(known) {
             return None;
         }
         let title = name.strip_suffix(".outline").unwrap();
@@ -2395,12 +2528,23 @@ impl Files {
         }
     }
 
+    /// The text of the last sync of the page whose file is at this path. The
+    /// file can have come from another path that Holon did not look at again.
+    fn synced(&self, name: &str, page: &str) -> Option<&String> {
+        let names_it = |text: &&String| read_outline(text).unwrap().page.as_deref() == Some(page);
+        let at_path = self.known.get(name).filter(names_it);
+        planted_faults::fault!(
+            "holon-file-sync::the-judge-knows-a-renamed-file-only-at-its-old-path",
+            at_path.or_else(|| self.known_of_page.get(page)),
+            at_path
+        )
+    }
+
     /// The page was deleted in Holon and its file goes: a copy with the text of
     /// the last sync goes, too, and another one brings the page back.
     fn copy_decides(&mut self, page: &str, home: &str) {
         let copy = self.copy_of(page).expect("a copy of the page");
-        let synced = (self.known.get(home)).or_else(|| self.known_of_page.get(page));
-        let goes = self.disk.text(&copy) == synced.map(String::as_str);
+        let goes = self.disk.text(&copy) == self.synced(home, page).map(String::as_str);
         self.ledger.the_copy_decides(page, &copy, goes);
     }
 
@@ -2418,7 +2562,7 @@ impl Files {
         };
         if self.copy_of(page).is_some()
             && let Some(home) = self.page_files().into_iter().find(is_home)
-            && self.disk.text(&home) == self.known.get(&home).map(String::as_str)
+            && self.disk.text(&home) == self.synced(&home, page).map(String::as_str)
         {
             self.copy_decides(page, &home);
         }
@@ -2551,6 +2695,12 @@ impl Files {
         if !self.store.mem.is_live(&page) {
             return None;
         }
+        if let Op::Field(field) = op {
+            self.holon_field(&page, field, at)?;
+            let of = fields::FIELDS.iter().position(|f| *f == field);
+            self.met([(fields::CHANGED[of.expect("a field")][1], true)]);
+            return Some(());
+        }
         let word = match op {
             Op::Delete | Op::CutWords => String::new(),
             _ => self.ledger.new_word(),
@@ -2579,6 +2729,7 @@ impl Files {
             Op::AddBelow => HolonOp::AddChild,
             Op::Delete => HolonOp::Delete,
             Op::CutWords => HolonOp::CutWords,
+            Op::Field(_) => unreachable!("done above"),
         };
         let writes = holon_writes(&self.store, &page, op, at, 0, &word)?;
         self.holon(&writes)
@@ -2591,7 +2742,8 @@ impl Files {
             false => Vec::new(),
         };
         let from = lines(&page);
-        let line = from.get(at % from.len().max(1))?.block.id.clone();
+        let first = from.get(at % from.len().max(1))?;
+        let line = first.block.id.clone();
         let moves = self.store.mem.subtree(&line);
         let mut targets = lines(&to);
         targets.retain(|t| moves.iter().all(|m| m.block.id != t.block.id));
@@ -2604,14 +2756,16 @@ impl Files {
                 after: Some(target.block.id.clone()),
             },
             None => Place {
-                parent: to,
+                parent: to.clone(),
                 after: None,
             },
         };
         if self.store.mem.place_of(&line) == place {
             return None;
         }
-        self.holon(&[BlockWrite::Move { block: line, place }])
+        self.holon(&[BlockWrite::Move { block: line, place }])?;
+        self.met([(fields::FIELDS_MOVED, page != to && fields::has_field(&first.block))]);
+        Some(())
     }
 
     /// A new source block or image with new words, as the test writes it.
@@ -2742,6 +2896,9 @@ impl Files {
     }
 
     fn step(&mut self, step: Step) {
+        if self.without_the_vault(&step) {
+            return;
+        }
         self.adopt();
         self.trace
             .push(format!("{:?} STEP {step:?}", self.now.awake));
@@ -2772,7 +2929,8 @@ impl Files {
             | Step::DeletePage(page)
             | Step::ShiftHolon(page, _)
             | Step::NewPageBelow(page, ..)
-            | Step::Name(page, _) => (page, ""),
+            | Step::Name(page, _)
+            | Step::SameWord(page, ..) => (page, ""),
             Step::Move { page, to, .. } | Step::Under(page, to) => (page, to),
             _ => ("", ""),
         };
@@ -2827,7 +2985,10 @@ impl Files {
                 let slots = !std::mem::take(&mut self.disk.unread_slots).is_empty();
                 self.ledger.unread_slots.clear();
                 (self.ledger.unreadable.remove(first) || slots).then(|| {
-                    self.touched.push(path(first));
+                    // The slots alone can be read again.
+                    if !first.is_empty() {
+                        self.touched.push(path(first));
+                    }
                 })
             }
             Step::Readable(_, false) => {
@@ -2911,6 +3072,12 @@ impl Files {
                         value: Some(Value::String(new.into())),
                     }])?;
                     self.names_lost.remove(&page);
+                    let taken_in = (self.records.disk.files.iter())
+                        .find(|r| r.page.id() == page && r.base_file.is_none())
+                        .map(|r| judge::stem(r.file.as_str()).to_string());
+                    if taken_in.is_some_and(|stem| self.ledger.name_was_taken_in(&page, &stem)) {
+                        *(self.excused.entry(judge::NEWER_TITLE)).or_default() += 1;
+                    }
                     self.ledger.named(&page, Side::Holon, new);
                     Some(())
                 })
@@ -2955,6 +3122,18 @@ impl Files {
                 Some(())
             }
             Step::Rest => unreachable!("run does the rests"),
+            Step::Switch => self.switch(),
+            Step::Vault(there) => self.vault(there),
+            Step::EmptyPage(title) => self.empty_page(title),
+            Step::SameWord(_, at, more) => self.same_word(&page, at, more),
+            Step::AllStand(texts) => {
+                self.all_stand(texts);
+                Some(())
+            }
+            Step::NoCopy => {
+                self.no_copy();
+                Some(())
+            }
         };
         self.stand_in();
         let name = format!("{step:?}");
@@ -3024,6 +3203,7 @@ impl Files {
         // Without an id it is one more new file.
         page.as_ref()?;
         if self.ledger.new_files.contains(from)
+            || to.is_empty()
             || self.disk.text(to).is_some()
             || self.ledger.copies.iter().any(has_one)
         {
@@ -3034,8 +3214,8 @@ impl Files {
         self.disk.create(to, &text);
         self.ledger.copies.insert(to.into());
         // A program that saves by a rename and a new file does the same, so the
-        // path decides. Nobody can tell the two apart when Holon read the page only
-        // at a third path.
+        // path decides. Nobody can tell the two apart when Holon read the page
+        // only at a third path.
         let read_at = |path: &str| {
             let text = self.known.get(path);
             text.is_some_and(|text| read_outline(text).unwrap().page == page)
@@ -3054,12 +3234,15 @@ impl Files {
         let (conflicts, never_listed) = (self.disk.vault_files().into_iter())
             .filter(|name| name.contains(CONFLICT))
             .partition(|name| self.listed_conflicts.contains(name) || !self.disk.is_closed(name));
+        let jobs: Vec<_> = (self.jobs.iter())
+            .filter(|(at, _)| self.now.awake.saturating_sub(LAST_PART) < *at)
+            .map(|(_, job)| job)
+            .collect();
         let mut seen = Seen {
             store: self.store_view(),
             notices: self.core.as_ref().map_or(Vec::new(), FileSync::notices),
-            jobs: (self.jobs.iter())
-                .filter(|at| self.now.awake.saturating_sub(LAST_PART) < **at)
-                .count(),
+            jobs: jobs.len(),
+            one_job_each: judge::one_job_each(&jobs),
             may_double: self.ledger.may_double.clone(),
             both_named: self.ledger.both_named(),
             known: self.known.clone(),
@@ -3122,6 +3305,7 @@ impl Files {
     }
 
     fn rest(&mut self) -> Result<Seen, Broken> {
+        self.vault_rests()?;
         self.trace.push(format!("{:?} REST", self.now.awake));
         self.pass(REST);
         if std::mem::take(&mut self.messages_lost) {
@@ -3164,6 +3348,12 @@ impl Files {
                 None => broken.push((7, format!("{}{id} on {page}", judge::TWO_TEXTS))),
             }
         }
+        let parents = (self.ledger).parents_stay(&seen.store, |id, page| {
+            judge::told_once_that_it_stays(id, page, &seen) == Some(judge::BOTH_STAND[1])
+        });
+        if parents > 0 {
+            *self.excused.entry(judge::PARENT_STANDS).or_default() += parents;
+        }
         for (page, above) in &self.under {
             let blocks = &self.store.mem.blocks;
             // A page that goes leaves the page below it at its own place.
@@ -3180,6 +3370,7 @@ impl Files {
             }
         }
         broken.extend(judge(&seen, &self.ledger, &mut self.excused));
+        broken.extend(self.empty_pages_rest(&seen));
         let there = self.disk.slots();
         let rows = self.records.disk.slots.iter().map(|row| &row.name);
         for slot in rows.filter(|name| !there.contains(name)) {
@@ -3203,6 +3394,7 @@ impl Files {
         if broken.is_empty() {
             let hangs = |file: &String| judge::told_hanging(file, &seen, &self.ledger);
             if !seen.files.keys().any(hangs) {
+                judge::keep_copies_of_older_records(&seen, &mut self.ledger);
                 self.ledger.accept(&seen.store);
             }
             self.ledger.names_now(&seen);

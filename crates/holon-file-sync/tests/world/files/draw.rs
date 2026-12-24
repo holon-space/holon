@@ -139,6 +139,9 @@ fn persons_step() -> impl Strategy<Value = Step> {
         2 => (title(), 0..8_usize).prop_map(|(t, at)| Step::NewPageBelow("@0", t, at)),
         2 => (free(), prop::option::weighted(0.4, Just("n1")))
             .prop_map(|(name, page)| Step::NewFile(name, page)),
+        2 => Just(Step::Switch),
+        1 => Just(Step::Vault(false)),
+        1 => title().prop_map(Step::EmptyPage),
     ]
 }
 
@@ -210,6 +213,17 @@ fn case() -> impl Strategy<Value = Case> {
                         Step::Checkout(_) => {
                             out = !out;
                             steps.push(Step::Checkout(out));
+                        }
+                        // Without a change before it both branches are the same.
+                        Step::Switch => {
+                            let first = Step::Edit("#0", Op::Append, later);
+                            let gap = [Step::Go(later), Step::Rest][usize::from(rest)];
+                            steps.extend([first, Step::Rest, step, gap, step]);
+                        }
+                        Step::Vault(_) => {
+                            let gap = [Step::Go(later), Step::Rest][usize::from(rest)];
+                            let typed = Step::Holon("@0", Op::Append, later);
+                            steps.extend([step, typed, gap, Step::Vault(true)]);
                         }
                         Step::BringBack => {
                             let gap = [Step::Go(later), Step::Rest][usize::from(rest)];
@@ -458,7 +472,7 @@ fn files_random_steps_keep_the_nine_rules() {
         begin.elapsed().as_secs_f64()
     );
     let never = |what: &&str| !stats.done.contains_key(*what);
-    let never: Vec<_> = MUST_COME.into_iter().filter(never).collect();
+    let never: Vec<_> = MUST_COME.into_iter().chain(super::together::TOGETHER).filter(never).collect();
     println!("never came: {never:?}");
     let idle = |(step, count): (&String, &u64)| {
         let step = step.strip_suffix(" did nothing")?;

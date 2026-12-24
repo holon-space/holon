@@ -221,6 +221,7 @@ fn a_slot_stays_until_the_page_of_its_text_has_a_file() {
                 why: WhyNoFile::GoneWithNews,
                 base: record(&shown("A", 1)).base,
                 lines: Default::default(),
+                base_file: file(),
                 store: None,
                 state: Some(TextHash::of("A")),
             });

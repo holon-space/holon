@@ -198,6 +198,11 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             &[NeedlessNotice],
         ),
         (
+            "a late old text in a slot shows a deleted line under another one",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
             "R2SAVED 1: a late word, a second one, then the page is saved with the first one again",
             Both,
             &[EarlierWord],

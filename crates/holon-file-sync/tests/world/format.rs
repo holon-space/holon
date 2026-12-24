@@ -78,7 +78,13 @@ pub fn has_id(text: &str, id: &str) -> bool {
 
 /// The format cannot write a line with this text.
 pub fn is_bad(content: &str) -> bool {
-    content.contains(if is_org() { "[#" } else { "<<" })
+    if !is_org() {
+        return content.contains("<<");
+    }
+    let good = ["[#A]", "[#B]", "[#C]"];
+    good.iter()
+        .fold(content.to_string(), |text, p| text.replace(p, ""))
+        .contains("[#")
 }
 
 /// A line text that the format cannot write.

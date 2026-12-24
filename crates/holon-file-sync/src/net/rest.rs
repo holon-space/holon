@@ -415,7 +415,7 @@ impl FileSync {
         let synced = pages_synced(|place, s, name| self.text_of(place, s, name), f);
         let page_refused = num(&r("refused_page")) >= page_no
             && refusal_counts(&refused, &seen)
-            && !path_is_free(&synced);
+            && !path_wait_ended(&synced);
         let written = num(&r("taken")) >= page_no && synced.is_empty()
             || page_refused
             || copy
@@ -784,7 +784,7 @@ impl FileSync {
             ) && planted_faults::fault!(
                 "holon-file-sync::a-page-with-news-that-lost-its-file-is-not-asked-about",
                 true,
-                row.why != crate::record::WhyNoFile::GoneWithNews
+                !matches!(row.why, crate::record::WhyNoFile::GoneWithNews)
             )
         }) {
             let about = About::Page(no_file.page.clone());
@@ -846,7 +846,7 @@ impl FileSync {
             }
             if planted_faults::fault!(
                 "holon-file-sync::a-refusal-is-told-for-an-older-text-than-the-last-look",
-                self.told.two_texts.contains(&record.file),
+                self.told.two_texts.contains_key(&record.file),
                 false
             ) {
                 continue;

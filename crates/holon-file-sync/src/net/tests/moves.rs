@@ -22,6 +22,7 @@ fn a_write_that_asks_for_a_take_in_first_sees_the_other_file_and_is_still_owed()
         was: Some(Box::new(was)),
         left: None,
         with_file: false,
+        original: None,
     };
     let record_b = FileRecord {
         file: b_file.clone(),
@@ -285,6 +286,7 @@ fn a_line_that_waits_keeps_its_time_when_the_record_is_saved_again() {
         was: None,
         left: Some(Duration::from_secs(LEFT)),
         with_file: false,
+        original: None,
     };
     let x = LineId::parse("block:x").expect("an id");
     let waiting = FileRecord {
@@ -330,6 +332,7 @@ fn a_job_of_a_page_without_a_file_gets_the_records_with_a_paste_of_its_lines() {
             was: None,
             left: None,
             with_file: false,
+            original: None,
         },
     )]);
     let record_b = FileRecord {
@@ -343,6 +346,7 @@ fn a_job_of_a_page_without_a_file_gets_the_records_with_a_paste_of_its_lines() {
             page: page(),
             why: WhyNoFile::GoneWithNews,
             base: record(&shown(text, 1)).base,
+            base_file: record(&shown(text, 1)).file,
             lines,
             store: None,
             state: None,
@@ -381,6 +385,7 @@ fn a_take_in_hears_of_the_new_file_of_a_page_without_one() {
             page: of_b.clone(),
             why: WhyNoFile::GoneWithNews,
             base: record(&shown("B block:y", 2)).base,
+            base_file: FileKey::parse("b.md").expect("a path"),
             lines: BTreeMap::new(),
             store: None,
             state: None,
@@ -395,4 +400,94 @@ fn a_take_in_hears_of_the_new_file_of_a_page_without_one() {
         let told = given.holders.get(&of_b).is_some_and(|f| f.contains(&new));
         assert_eq!(told, there, "{:?}", given.holders);
     }
+}
+
+/// The page a waits for the path of b.org, and its file still shows a line that
+/// Holon moved to the page b. Example, not a PBT: the order of the ends is the
+/// whole input.
+#[test]
+fn a_write_beside_a_taken_path_is_owed_again_when_the_other_file_has_the_line() {
+    let b_file = FileKey::parse("b.org").expect("a path");
+    let b_page = PageId::parse("block:b").expect("an id");
+    let (of_a, old_b, new_b) = (shown("A x", 1), shown("B", 2), shown("B x", 3));
+    let record_b = |of_b: &Shown| FileRecord {
+        file: b_file.clone(),
+        page: b_page.clone(),
+        ..record(of_b)
+    };
+    let record_a = |of_b: &Shown| FileRecord {
+        refusal: Some(crate::record::Refusal {
+            cause: crate::record::Cause::PathTaken { by: b_page.clone() },
+            saw: None,
+            names: BTreeSet::new(),
+            page: None,
+        }),
+        waits: vec![
+            crate::record::Wait {
+                row: Holder::Page(b_page.clone()),
+                held: record_b(of_b).synced().into(),
+            },
+            crate::record::Wait {
+                row: Holder::FreePath(b_file.clone()),
+                held: crate::record::Held::Nothing,
+            },
+        ],
+        ..record(&of_a)
+    };
+    let mut hand = Hand::start(Loaded {
+        files: vec![record(&of_a), record_b(&old_b)],
+        ..Loaded::default()
+    });
+    // Each effect ends, until nothing is open; the subjects of the writes.
+    let settle = |hand: &mut Hand, of_b: &Shown| {
+        let mut writes = Vec::new();
+        while !hand.open.is_empty() {
+            assert!(writes.len() < 9, "no rest\n{}", hand.table());
+            let effect = hand.open.remove(0);
+            let end = match &effect.work {
+                Work::Scan { .. } => {
+                    let End::Scan(Ok(none)) = listing(&[]) else {
+                        unreachable!("a listing")
+                    };
+                    let files = [(file(), &of_a), (b_file.clone(), of_b)];
+                    let files = files.map(|(file, s)| Listed {
+                        file,
+                        stamp: s.stamp,
+                        kind: ListedKind::Page,
+                    });
+                    End::Scan(Ok(Listing {
+                        files: files.into(),
+                        ..none
+                    }))
+                }
+                Work::Look(file) if *file == b_file => sees_page(DiskSeen::Text(of_b.clone())),
+                Work::Look(_) => sees_page(DiskSeen::Text(of_a.clone())),
+                Work::SaveRecords(_) => End::SaveRecords(Ok(())),
+                Work::SaveStore(_) => End::SaveStore(Ok(ChangeNo(1))),
+                Work::Job(Job::WriteOut(page)) => {
+                    writes.push(page.clone());
+                    if *page == b_page {
+                        saves(of_b, record_b(of_b))
+                    } else {
+                        let b = hand.sync.records[&b_file].clone();
+                        let known = b.synced() == record_b(&new_b).synced();
+                        saves(&of_a, record_a(if known { &new_b } else { &old_b }))
+                    }
+                }
+                other => panic!("not in this vault: {other:?}"),
+            };
+            hand.event(Event::Ended(effect.id, Ended(end)));
+        }
+        writes
+    };
+    settle(&mut hand, &old_b);
+    hand.event(Event::StoreChanged {
+        doc: StoreDoc::Global,
+        no: ChangeNo(1),
+        pages: vec![b_page.clone()],
+        from_device: false,
+    });
+    let writes = settle(&mut hand, &new_b);
+    assert_eq!(writes, [b_page.clone(), page()], "{}", hand.table());
+    assert!(hand.sync.at_rest(), "{:?}", hand.sync.not_at_rest());
 }

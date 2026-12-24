@@ -33,6 +33,7 @@ fn row(why: WhyNoFile) -> NoFile {
         page: p1(),
         why,
         base: synced(BASE, None).base,
+        base_file: file(),
         store: synced(BASE, None).store,
         lines: Default::default(),
         state: None,
@@ -804,6 +805,7 @@ fn a_new_file_of_a_page_lacks_a_line_that_a_paste_waits_for() {
                 was,
                 left: None,
                 with_file: false,
+                original: None,
             },
         )])
     };
