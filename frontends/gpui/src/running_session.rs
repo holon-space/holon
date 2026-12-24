@@ -270,8 +270,9 @@ pub fn boot_session(
     let (session, engine, debug, degraded_bus, share_backend, app) = match booted {
         Ok(booted) => booted,
         Err(e) => {
-            // A plain drop would wait for the failed boot's blocking tasks.
-            rt.shutdown_background();
+            // The next boot opens the same database, so this one's tasks must
+            // be gone; bounded, because a blocking task may never end.
+            rt.shutdown_timeout(holon::di::session_database::FREE_WITHIN);
             return Err(e);
         }
     };

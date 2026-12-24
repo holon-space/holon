@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt;
+use holon::storage::turso::TursoBackend;
 use holon_app::BootComponent;
 use holon_app::BootError;
 use holon_app::BootStage;
@@ -639,6 +640,74 @@ fn a_real_boot_after_a_boot_that_failed_holding_the_vault_lock() {
         p.config_dir.clone(),
     )
     .unwrap_or_else(|e| panic!("the boot after a failed one gets the vault: {e}"));
+}
+
+/// The real boot fails after it opened its database, once with an error and
+/// once with a panic. The failed boot must own the database no longer when its
+/// window hears of it, so that the next boot opens the file itself.
+fn a_failed_boot_frees_its_database(plant: impl FnOnce(&RealBootPaths) -> PathBuf, cause: &str) {
+    let p = real_boot_paths();
+    let slot = Box::leak(Box::new(SessionSlot::new()));
+    std::fs::write(p.config_dir.join("holon.toml"), NO_MCP).expect("write");
+    let in_the_way = plant(&p);
+    let boot = || {
+        real_boot(
+            slot,
+            p.db_path.clone(),
+            p.vault.clone(),
+            p.config_dir.clone(),
+        )
+    };
+    let failed = boot().err().expect("the planted path fails the boot");
+    let report = failed.structured_report();
+    assert!(report.contains(cause), "{report}");
+    assert!(
+        p.db_path.is_file(),
+        "the boot failed before it opened: {report}"
+    );
+
+    let next = TursoBackend::open_database(&p.db_path).expect("open the database");
+    assert_eq!(
+        Arc::strong_count(&next),
+        1,
+        "the failed boot still owns the database: {report}"
+    );
+    drop(next);
+
+    std::fs::remove_dir(&in_the_way).expect("repair");
+    boot().unwrap_or_else(|e| panic!("the boot after a failed one: {e}"));
+}
+
+#[test]
+fn a_boot_that_ends_with_an_error_frees_its_database() {
+    a_failed_boot_frees_its_database(
+        |p| {
+            let state = p
+                .db_path
+                .parent()
+                .expect("a database folder")
+                .join(".holon");
+            let marker = state.join("consolidator");
+            std::fs::create_dir_all(&marker).expect("a directory where the marker goes");
+            marker
+        },
+        "consolidator",
+    );
+}
+
+#[test]
+fn a_boot_that_panics_frees_its_database() {
+    a_failed_boot_frees_its_database(
+        |p| {
+            let sidecar = p
+                .vault
+                .join(".loro")
+                .join(holon_loro::loro_sync_controller::SIDECAR_FILENAME);
+            std::fs::create_dir_all(&sidecar).expect("a directory where the watermark goes");
+            sidecar
+        },
+        "reading the sync watermark sidecar",
+    );
 }
 
 impl Drop for RealBootPaths {
