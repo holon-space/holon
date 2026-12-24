@@ -203,9 +203,7 @@ impl<K, P: Clone, O> TypedWrites<K, P, O> {
         if next.is_some() || last_try {
             let unsaved = typed.unsaved();
             let mut steps = vec![Step::Answer(typed.keys), Step::GiveUp(unsaved.clone())];
-            if next.is_none() {
-                steps.extend(self.fail_ops_on(&unsaved));
-            }
+            steps.extend(self.fail_ops_on(&unsaved));
             return self.advance(steps);
         }
         let steps = if pressed {
@@ -313,13 +311,10 @@ impl<K, P: Clone, O> TypedWrites<K, P, O> {
                         || self.on_the_way.contains_key(&waiting.typed.block)
                         || self.turns.iter().any(|t| t.concerns(&waiting.typed.block))
                 }
+                // Text that waits has a write on the way or an operation before
+                // it.
                 Turn::Op(touches, _) => {
-                    op_waits
-                        || self.on_the_way.keys().any(|block| touches.covers(block))
-                        || self.turns.iter().any(|t| match t {
-                            Turn::Text(waiting) => touches.covers(&waiting.typed.block),
-                            Turn::Op(..) => false,
-                        })
+                    op_waits || self.on_the_way.keys().any(|block| touches.covers(block))
                 }
             };
             if waits {
@@ -362,6 +357,10 @@ impl<K, P, O> Turn<K, P, O> {
         }
     }
 }
+
+mod queue;
+pub use queue::TypedNotice;
+pub(crate) use queue::WriteQueue;
 
 #[cfg(test)]
 mod tests;
