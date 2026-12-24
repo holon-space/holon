@@ -6578,13 +6578,15 @@ async fn another_file_at_the_slot_stops_only_its_page(
     let calls = run.v.disclosures.calls().len();
     run.reopen(false).await?;
     let started = scan(&mut run.controller, &run.v).await;
-    // The boot's sweep cannot write the page file past the slot; a real start
-    // goes on after it.
-    let sweep = "the boot's sweep of pages without a file: ";
-    match (page_on_disk, started) {
-        (true, Ok(_)) => {}
-        (false, Err(e)) if e.starts_with(sweep) && e.contains("is in the way") => {}
-        (_, other) => return Err(format!("premise: the start gives {other:?}")),
+    started.map_err(|e| format!("premise: the start gives {e}"))?;
+    if !page_on_disk {
+        // The boot's sweep cannot write the page file past the slot.
+        let driven = run.controller.drive_writeback_net().await;
+        driven.map_err(|e| format!("drive: {e:#}"))?;
+        let shown = run.v.disclosures.calls().split_off(calls);
+        if !shown.iter().any(|c| c.contains("is in the way")) {
+            return Err(format!("no notice for a page that waits: {shown:?}"));
+        }
     }
     run.the_start_leaves_the_slot(&before.0[&slot], calls)?;
     let edit = format!(":PROPERTIES:\n:ID: {OTHER_PAGE}\n:END:\n#+TITLE: Other\n* other edit\n");
@@ -6976,7 +6978,8 @@ async fn three_versions_of_one_block(exit: Exit, stops_again: bool) -> Result<()
     run.reopen(false).await?;
     if stops_again {
         *run.fs.crash.lock().unwrap() = Some(CrashAt::InTheSwapBackOfTheBoot);
-        dies(scan(&mut run.controller, &run.v).await.map(|_| ()))?;
+        let started = scan(&mut run.controller, &run.v).await;
+        run.died(&started)?;
         run.reopen(false).await?;
     }
     let seen = scan(&mut run.controller, &run.v).await?;
@@ -7240,14 +7243,7 @@ fn a_move_that_fails_at_the_start_is_made_later() {
         mode(0o500)?;
         let started = boot_scan(&mut run.controller, &run.v).await;
         mode(0o755)?;
-        // The sweep's own write fails in the same folder; a real start goes on
-        // after it.
-        let sweep = "the boot's sweep of pages without a file: ";
-        match started {
-            Err(e)
-                if e.starts_with(sweep) && e.contains("/Other.org failed: Permission denied") => {}
-            other => return Err(format!("premise: {other:?}")),
-        }
+        started.map_err(|e| format!("premise: {e}"))?;
         if !run.v.path.exists() {
             return Err("premise: the first move went through".to_string());
         }

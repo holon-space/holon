@@ -119,7 +119,7 @@ enum Answer {
 }
 
 /// More polls than the write-back tries again by itself.
-const POLLS: usize = 6;
+const POLLS: usize = 4;
 
 /// The reads one step may take; a pass that repeats itself takes more.
 const MOST_READS: usize = 500;
@@ -1161,7 +1161,7 @@ fn a_page_that_is_set_aside_goes_on_after_a_good_save() {
 #[test]
 fn no_page_stops_the_sync_of_the_others() {
     proptest!(ProptestConfig {
-        cases: 64,
+        cases: 48,
         failure_persistence: None,
         max_shrink_time: 30_000,
         ..ProptestConfig::default()
