@@ -9,16 +9,22 @@ reads and writes these objects. Reconciled with code on 2026-09-03.*
 
 There is no `documents` table and no `doc:` / `holon-doc://` entity scheme.
 Everything is a block: pages are blocks tagged `Page`, tasks are blocks with
-a `block_type`, properties live in a nested JSON column. The only
+a `task_state` property, properties live in a nested JSON column. The only
 non-`block:` scheme that appears in `parent_id` is the root sentinel,
 `sentinel:no_parent` — root detection is `parent_id LIKE 'sentinel:%'`, full
 stop (the legacy `doc:%`-prefix branch was dropped from
 `blocks_with_paths.sql`; see the
 `crates/holon-turso/sql/schema/blocks_with_paths.sql` history).
 
-Turso is a **projection**, not an authority (Model §Five layers, row 3):
-exactly one writer, verbatim, never re-merged, ephemeral by contract. Base
-tables hold structural truth; materialized views (matviews) hydrate them for
+With Loro enabled, the block tables in Turso are a **projection**, not an
+authority (Model §Five layers, row 3): exactly one writer, verbatim, never
+re-merged, ephemeral by contract. Without Loro, the database is the durable
+store (`DatabaseRole` in `crates/holon/src/di/lifecycle.rs`). In both modes
+some tables hold state that nothing else restores, for example the navigation
+history and `sync_states`; `crates/holon-turso/src/table_classes.rs` gives the
+class of each table.
+
+Base tables hold structural truth; materialized views (matviews) hydrate them for
 readers. Turso's incremental view maintenance (IVM) fires CDC only on
 matviews, not on base tables — chained matviews (a matview selecting from
 another matview) are supported and used deliberately (`block_requirement_edges`
@@ -26,8 +32,11 @@ joins the `block` matview, not `block_raw`).
 
 ## Module registry
 
-Every table/view is owned by exactly one `SchemaModule` (trait in
-`crates/holon-turso/src/schema_module.rs`). `provides()`/`requires()`
+Every table/view in the table below is owned by exactly one `SchemaModule`
+(trait in `crates/holon-turso/src/schema_module.rs`). Some tables have no
+module and are created by the code that uses them, for example `undo_log`
+(`crates/holon/src/api/undo_persistence.rs`) and `local_ui_state`
+(`crates/holon/src/storage/local_state.rs`). `provides()`/`requires()`
 resources are FluxDI `DbReady<R>` markers; the concrete module impls live in
 `crates/holon-turso/src/schema_modules.rs` and are run via
 `run_schema_module` by the `DbReady<R>` providers in
@@ -46,13 +55,13 @@ by hand.
 
 | Module (`name()`) | Provides | Requires | Kind |
 |--------|----------|----------|------|
-| `CoreSchemaModule` (`core`) | `block_raw`, `file`, `clock` | (none) | base tables |
+| `CoreSchemaModule` (`core`) | `block_raw`, `file`, `clock`, `clock_reader`, `integration_cache`, `type_declaration` | (none) | base tables |
 | `BlockSchemaModule` (`block_junction`) | `block_requires`, `block_tags`, `advice_suppressed`, `block_contributes_to` | `block_raw` | junction tables |
 | `BlockMatviewSchemaModule` (`block_matview`) | `block`, plus one edge-aggregate view per `block_edge_fields()` entry | `block_raw`, plus each edge field's join table | matview (provides/requires computed from the edge-field descriptors) |
 | `BlockRequirementEdgesSchemaModule` (`block_requirement_edges`) | `block_requirement_edges` | `block`, `block_requires` | chained matview |
 | `TrustProposalsSchemaModule` (`trust_proposals`) | `trust_proposals` | `block_raw` | matview |
 | `BlockHierarchySchemaModule` (`block_hierarchy`) | `block_with_path` | `block` | matview (recursive CTE) |
-| `NavigationSchemaModule` (`navigation`) | `navigation_history`, `navigation_cursor`, `current_focus`, `focus_roots` | `block` | 2 tables + 2 matviews |
+| `NavigationSchemaModule` (`navigation`) | `navigation_history`, `navigation_cursor`, `current_focus`, `focus_roots`, `watch_context` | `block` | 3 tables + 2 matviews |
 | `SyncStateSchemaModule` (`sync_state`) | `sync_states` | (none) | base table |
 | `IntegrationStateSchemaModule` (`integration_state`) | `integration_state` | (none) | base table |
 | `OperationsSchemaModule` (`operations`) | `operation` | (none) | base table |
@@ -62,15 +71,19 @@ by hand.
 | `JournalDayPagesSchemaModule` (`journal_day_pages`) | `journal_day_pages` | `block`, `block_tags` | matview |
 | `JournalFeedSchemaModule` (`journal_feed`) | `journal_feed` | `journal_day_pages` | chained matview |
 | `LinkSchemaModule` (`links`) | `block_links`, `block_redirects`, `backlinks` | `block_raw` | 2 base tables + matview (`block_links` written by `SqlOperationProvider::block_link_statements` at the write boundary, not by a SQL view) |
-| `IdentitySchemaModule` (`identity`) | `canonical_entity`, `entity_alias`, `proposal_queue` | (none) | base tables (unpopulated seam) |
+| `IdentitySchemaModule` (`identity`) | `canonical_entity`, `entity_alias`, `proposal_queue` | (none) | base tables |
 
-**Runtime-defined types**: `DynamicSchemaModule`
+**Types from a `TypeDefinition`**: `DynamicSchemaModule`
 (`crates/holon-turso/src/dynamic_schema_module.rs`) builds a `SchemaModule`
-from a `TypeDefinition`, creating one extension table per user-defined type
-that foreign-keys to `block(id)`. Its live invocation is the MCP
-`create_entity_type` tool (`frontends/mcp/src/tools.rs`): at tool-call time
-— outside the startup provider graph — it constructs the module, runs
-`ensure_schema`, and calls `mark_available(provides())` so the resource
+from a `TypeDefinition` and creates one table with its indexes. The table's id
+references another table only when the type sets `id_references`. It has two
+callers. `TursoAdapter` (`crates/holon-turso/src/turso_adapter.rs`) creates a
+`<name>_raw` table and a `<name>` read matview for a free-standing type: at
+boot through `DbReady<FreeStandingTypeViews>`, and at runtime through the
+`declare_type` operation. The MCP `create_entity_type`
+tool (`frontends/mcp/src/tools.rs`) creates a plain `<name>` table at
+tool-call time, outside the startup provider graph: it constructs the module,
+runs `ensure_schema`, and calls `mark_available(provides())` so the resource
 marker still lands. There is also a lower seam,
 `StorageBackend::create_entity` (`crates/holon-turso/src/turso.rs`), which
 runs `to_create_table_sql` DDL directly with no module ownership and no
@@ -80,19 +93,23 @@ resource marker.
 
 `block_raw` is the structural base table. Writes always target it directly.
 Reads that need the edge-typed fields go through the `block` matview, which
-LEFT-JOINs the two junction tables and folds each into a JSON array with
-`json_group_array(...) FILTER (WHERE ... IS NOT NULL)`, defaulting to `'[]'`
-when a block has no tags/requires:
+LEFT-JOINs one aggregate matview per junction table (`<junction>_agg`, a
+`json_group_array(...)` grouped by the source id) and defaults to `'[]'` when
+a block has no row in that junction. The view leaves out the
+`sentinel:no_parent` row, which exists in `block_raw` only as the foreign-key
+target of root blocks:
 
 | Table/view | Columns | Role |
 |---|---|---|
 | `block_raw` | `id`, `parent_id`, `sort_key`, `content`, `content_type`, `source_language`, `source_name`, `properties`, `property_kinds`, `marks`, `collapsed`, `widget_only`, `block_type` (nullable; NULL = untyped), `created_at`, `updated_at`, `_change_origin`, `write_seq` | Base table. Owned by `CoreSchemaModule`; its columns derive from `holon_api::schema::BLOCK`. All structural writes land here. |
 | `block_tags` | `block_id`, `tag` (PK on both, FK `block_id → block_raw(id)` cascade) | Junction table for the `tags` edge field. Owned by `BlockSchemaModule`. |
-| `block_requires` | `block_id`, `required_id` (PK on both, FKs to `block_raw(id)` cascade) | Junction table for the `requires` edge field. Owned by `BlockSchemaModule`. |
-| `block` (matview) | all `block_raw` columns + `tags` (JSON array), `requires` (JSON array) | Hydrated read surface. Owned by `BlockMatviewSchemaModule`. Every downstream reader (GQL/PRQL, `block_with_path`, `block_requirement_edges`) reads from here, not `block_raw`. |
+| `block_requires` | `block_id`, `required_id` (PK on both, FK `block_id → block_raw(id)` cascade; `required_id` has no FK, because the target can be absent) | Junction table for the `requires` edge field. Owned by `BlockSchemaModule`. |
+| `advice_suppressed` | `anchor_id`, `lesson_id` (PK on both, FK `anchor_id → block_raw(id)` cascade) | Junction table for the `advice_suppressed` edge field. Owned by `BlockSchemaModule`. |
+| `block_contributes_to` | `block_id`, `target_id` (PK on both, FK `block_id → block_raw(id)` cascade) | Junction table for the `contributes_to` edge field. Owned by `BlockSchemaModule`. |
+| `block` (matview) | all `block_raw` columns + `tags`, `requires`, `advice_suppressed`, `contributes_to` (JSON arrays) | Hydrated read surface. Owned by `BlockMatviewSchemaModule`. GQL/PRQL queries, `block_with_path` and `block_requirement_edges` read from here. Readers that need no edge field can read `block_raw` directly, for example `backlinks` and `trust_proposals`. |
 | `block_requirement_edges` (matview) | `block_id`, `required_id`, `required_content` | `JOIN`s `block_requires` against the `block` matview (chained matview — the join target is itself a matview). Owned by `BlockRequirementEdgesSchemaModule`. |
 
-`block_tags`/`block_requires` are **edge fields**: multi-valued fields that
+The junction tables hold **edge fields**: multi-valued fields that
 project to a junction table instead of folding into the `properties` blob.
 `BlockSchemaModule::edge_fields()` returns one `EdgeFieldDescriptor` per
 field (`entity`, `field`, `join_table`, `source_col`, `target_col`) —
@@ -111,15 +128,16 @@ descriptors all reference `block_requires` now.
 
 ### Row → `Block` at the boundary
 
-SQL rows never flow into the app as untyped maps. `impl TryFrom<StorageEntity>
+Code that needs a block gets a typed `Block`, never a raw row. The rows of a
+live query are the exception: their columns are free, so they stay `DataRow`
+maps (`crates/holon-api/src/widget_spec.rs`). `impl TryFrom<StorageEntity>
 for Block` (`crates/holon-api/src/block.rs`) parses each column explicitly —
 an absent `parent_id` key is a reader bug (hard error naming the column and
 block id), a `NULL` `parent_id` is the legal root case
 (`EntityUri::no_parent()`), and a malformed `content_type`/`source_language`
 fails loud with the offending value in the message. The wire DTO,
 `BlockWire`, converts `Block ↔ BlockWire` at the process boundary (MCP,
-serialization) — internal code passes `Block`, never a raw row, past the
-`TryFrom` boundary.
+serialization).
 
 ## Hierarchy: `block_with_path`
 
@@ -144,21 +162,24 @@ or query `block_with_path` where `root_id == id`.
 
 ## Navigation
 
-Owned by `NavigationSchemaModule` (requires `block`, because the
-`focus_roots` matview JOINs the `block` matview; the DI provider accordingly
-depends on `DbReady<BlockMatviewView>` — `schema_providers.rs`).
-`navigation_history` is an append-only log
+Owned by `NavigationSchemaModule` (requires `block`; the DI provider
+accordingly depends on `DbReady<BlockMatviewView>` — `schema_providers.rs`).
+`navigation_history` is a log
 of navigation events per region; `closed_at IS NULL` marks the still-open
 entries (soft-close, not delete, so back/forward history survives closing a
-tab). `navigation_cursor` holds, per region, which history row is "current".
+tab). Back and forward open a closed row again. `focus` on another block (also
+through `go_home`) deletes the forward rows of its region and prunes its oldest
+closed rows; `open_tab`, `new_tab` and `focus_pin` delete no row.
+`navigation_cursor` holds, per region, which history row is "current".
 Two matviews derive read-optimized views from these tables:
 
 | Table/view | Columns | Role |
 |---|---|---|
-| `navigation_history` | `id`, `region`, `block_id`, `timestamp`, `closed_at` | Append-only history. `block_id IS NULL` rows record "navigated home". |
+| `navigation_history` | `id`, `region`, `block_id`, `timestamp`, `closed_at` | Navigation history. `block_id IS NULL` rows record "navigated home". |
 | `navigation_cursor` | `region` (PK), `history_id` (FK) | Current position per region. |
 | `current_focus` (matview) | `region`, `block_id`, `timestamp` | `navigation_cursor JOIN navigation_history`: the currently-focused block per region. |
 | `focus_roots` (matview) | `region`, `root_id`, `added_ts`, `history_id` | Open (`closed_at IS NULL`), non-home (`block_id IS NOT NULL`) history rows. Consumers `CHILD_OF*0..N` from `root_id` to render focus + descendants; `history_id` is the sidebar's close-button handle. |
+| `watch_context` | `watch_key` (PK), `context_id`, `kind`, `nonce` | Context of the live watches that share one view. Emptied at each boot. |
 
 The editor caret/cursor is **not** persisted here — that was removed
 (`editor_cursor` table + `current_editor_focus` matview deleted, ADR 0010) as
@@ -169,16 +190,17 @@ pure in-memory UI state.
 | Table | Columns | Role |
 |---|---|---|
 | `sync_states` | `provider_name` (PK), `sync_token`, `updated_at`, `_change_origin` | One row per external sync provider (Todoist, etc.); owned by `SyncStateSchemaModule`. |
-| `operation` | `id`, `operation`, `inverse`, `status`, `created_at`, `display_name`, `entity_name`, `op_name`, `_change_origin` | Undo/redo log; owned by `OperationsSchemaModule`. Schema must match `OperationLogEntry` in `holon-core/src/operation_log.rs`. Part of the command-sourcing seam kept warm for future offline (see Model.md "Offline (future)"). |
-| `block_links` | `source_block_id`, `target`, `kind`, `resolved_id` (PK `source_block_id, target, kind`) | Link junction derived from each block's Link marks, rewritten in the same transaction as the block row. `kind` classifies the target: `page` (wiki name), `block` (block-id URI), `tag`, or `entity` (registered integration scheme, e.g. `cc-session:`). `resolved_id` holds the resolved target id — filled at parse time for `block` and `entity` targets, `NULL` for a dangling page link. Soft targets by design: no foreign keys, because a link may name a page that does not exist yet. The `backlinks` matview keys on `resolved_id` regardless of scheme. |
+| `operation` | `id`, `operation`, `inverse`, `status`, `created_at`, `display_name`, `entity_name`, `op_name`, `_change_origin` | Log of executed operations with their inverses; owned by `OperationsSchemaModule`. Undo itself runs from the undo stack, not from this table. Schema must match `OperationLogEntry` in `holon-core/src/operation_log.rs`. Part of the command-sourcing seam kept warm for future offline (see Model.md "Offline (future)"). |
+| `block_links` | `source_block_id`, `target`, `kind`, `resolved_id` (PK `source_block_id, target, kind`) | Link junction derived from each block's Link marks, rewritten in the same transaction as the block row. `kind` classifies the target: `page` (wiki name), `block` (block-id URI), `tag`, or `entity` (registered integration scheme, e.g. `cc-session:`). `resolved_id` holds the resolved target id — filled at parse time for `block`, `tag` and `entity` targets, looked up by page name for `page` targets, `NULL` for a dangling page link. Soft targets by design: no foreign keys, because a link may name a page that does not exist yet. The `backlinks` matview keys on `resolved_id` regardless of scheme. |
 | `canonical_entity` | `id` (PK), `kind`, `primary_label`, `created_at` | Cross-system entity identity. |
 | `entity_alias` | `canonical_id` (FK), `system`, `foreign_id`, `confidence` (PK `system, foreign_id`) | Foreign-system aliases for a canonical entity. |
 | `proposal_queue` | `id` (PK), `kind`, `evidence_json`, `status`, `created_at` | Pending merge/identity proposals. |
 
 `canonical_entity`/`entity_alias`/`proposal_queue` are owned by
-`IdentitySchemaModule` and are empty by default — the tables exist so future
-merge / propose-merge / accept-proposal operations have a schema seam to
-plug into rather than growing ad-hoc identity columns elsewhere.
+`IdentitySchemaModule` and are empty by default. `IdentityProvider`
+(`crates/holon/src/identity/provider.rs`) writes them through its merge,
+propose-merge and accept/reject-proposal operations. The tables are the one
+schema seam for identity, so that no ad-hoc identity columns grow elsewhere.
 
 ## Generic graph: `graph_eav` (removed)
 
@@ -207,12 +229,13 @@ behaviour.
 
 `file` (owned by `CoreSchemaModule` alongside `block_raw` and `clock`,
 `crates/holon-turso/sql/schema/files.sql`) tracks the on-disk vault layout
-independent of block content. Directories are blocks, not their own table:
-`parent_id` points at the directory entity in `block_raw`.
+independent of block content. Directories have no table and no entity:
+`parent_id` is the relative path of the containing folder from the vault root,
+a plain string and not an entity id.
 
 | Table | Columns |
 |---|---|
-| `file` | `id` (PK), `name`, `parent_id`, `content_hash`, `document_id`, `properties`, `property_kinds`, `_change_origin` |
+| `file` | `id` (PK), `name`, `parent_id`, `content_hash`, `document_id`, `read_only_blocks`, `base_hash`, `ingest_refusal`, `exchange_inode`, `properties`, `property_kinds`, `_change_origin` |
 
 ## Key files
 
@@ -223,7 +246,7 @@ independent of block content. Directories are blocks, not their own table:
 | `crates/holon-turso/src/schema_modules.rs` | Concrete built-in module implementations (imported as `holon_turso::schema_modules` directly — not re-exported via `crates/holon/src/storage/mod.rs`) |
 | `crates/holon/src/storage/resource.rs` | Re-export of `Resource` (now in `holon-core`) |
 | `crates/holon/src/di/schema_providers.rs` | FluxDI `DbReady<R>` wiring, dependency ordering |
-| `crates/holon-turso/sql/schema/*.sql` | DDL for every table/matview above |
+| `crates/holon-turso/sql/schema/*.sql` | DDL for the tables/matviews in the module table, except `block_derived`, the `block` matview with its aggregates, and `backlinks`, whose SQL is in `schema_modules.rs` |
 | `crates/holon/sql/prql_stdlib.prql` | `children`/`siblings`/`descendants`/context-aware PRQL helpers over `block`/`block_with_path` |
 | `crates/holon-api/src/block.rs` | `Block`, `BlockWire`, `TryFrom<StorageEntity> for Block` |
 

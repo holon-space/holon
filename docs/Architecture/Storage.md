@@ -6,48 +6,34 @@
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│                     Application                          │
+│                     Application                         │
 └─────────────────────────────────────────────────────────┘
-                           │
-                           ▼
-                ┌─────────────────────────┐
-                │   Cell Registry         │
-                │   (Block)               │
-                │   Cell<T> per field     │
-                └─────────────────────────┘
-                           │
-                           ▼
-                ┌─────────────────────────┐
-                │   QueryableCache<Block> │
-                │   + matview reads       │
-                └─────────────────────────┘
-                           │
-                           ▼
-                ┌─────────────────────────┐
-                │     TursoBackend        │
-                │     (SQLite             │
-                │      projection)        │
-                └─────────────────────────┘
-                           ▲
-                           │
-                    projects from
-                           │
-                ┌─────────────────────────┐
-                │   Loro CRDT             │
-                │   (authority for blocks)│
-                └─────────────────────────┘
-                           ▲
-                           │
-                 ┌─────────┴────────────┐
-                 │  FileSyncController   │
-                 │  (file watcher,      │
-                 │   feeds Loro)        │
-                 └──────────────────────┘
+        │ entity fields                      ▲ query rows
+        ▼                                    │
+┌─────────────────────────┐     ┌─────────────────────────┐
+│   Cell Registry (Block) │     │   QueryableCache        │
+│   Cell<T> per field     │     │   + matview reads       │
+└─────────────────────────┘     └─────────────────────────┘
+        │ Full mode                          ▲
+        ▼                                    │
+┌─────────────────────────┐     ┌─────────────────────────┐
+│   Loro CRDT             │────▶│   TursoBackend          │
+│   (authority for blocks)│     │   (SQLite projection)   │
+└─────────────────────────┘     └─────────────────────────┘
+        ▲               projects into
+        │
+┌─────────────────────────┐
+│   FileSyncController    │
+│   (file watcher,        │
+│    feeds Loro)          │
+└─────────────────────────┘
 ```
 
-Block is currently the only entity type with a cell registry and cache (`BlockCellRegistry` in `crates/holon-loro/src/block_cell_registry.rs`; `QueryableCache<Block>` wired in `crates/holon-loro-wiring/src/event_infra_module.rs`). A second entity type (e.g. a future Todoist integration — planned as an MCP server, see [Integrations](Integrations.md)) would add a sibling column with its own registry, cache, and authority.
+The diagram shows Full mode. In SqlOnly mode there is no Loro document: the cells, the file sync and the block operations work on Turso.
 
-The **Cell Registry** layer (added in 2026-05) gives the UI and chord ops a unified reactive read primitive over storage. Cells project from authorities through the event log + matview projection; writes through cells flow back to the authority via typed `CrudOperations` methods.
+Block is the only entity type with a cell registry: `BlockCellRegistry` in Full mode (`crates/holon-loro/src/block_cell_registry.rs`), `SqlOnlyCellRegistry` in SqlOnly mode (`crates/holon-core/src/sql_cell_registry.rs`). A `QueryableCache` has more users: `Block` (`crates/holon-loro-wiring/src/event_infra_module.rs`), `File` (`crates/holon-app/src/turso_seams.rs`), the sync tokens (`crates/holon/src/storage/sync_token_store.rs`) and the entities of MCP integrations (`DbHandleCacheFactory` in `crates/holon/src/di/runtime.rs`). A second entity type with cells would add a sibling registry.
+
+The **Cell Registry** layer gives the editor and chord ops one reactive read primitive over storage. In Full mode a cell reads and writes the Loro document directly, not the SQL projection. In SqlOnly mode a cell reads the `LiveData<Block>` entity cache and writes through `SqlOperationProvider`'s `set_field`.
 
 ### Cell Registry — reactive read primitive
 
@@ -55,7 +41,7 @@ A `Cell<T>` is a reactive container for one entity field, keyed by `(EntityUri, 
 
 - `current() -> T` — synchronous read of the latest authority-confirmed value
 - `signal() -> BoxStream<'static, T>` — reactive stream of updates (first item is the current value)
-- `set(T)` — write that dispatches via the entity's typed `CrudOperations` methods (NOT through `OperationDispatcher` — see [Operations](Operations.md))
+- `set(T)` — write to the cell's backing (NOT through `OperationDispatcher` — see [Operations](Operations.md))
 
 **Location**: `crates/holon-core/src/cell.rs`, `crates/holon-core/src/cell_registry.rs`
 
@@ -79,21 +65,23 @@ pub trait TextCellBacking: CellBacking<String> {
 }
 ```
 
-**Per-entity registries**: each entity-type DI module wires its own `EntityCellRegistry` impl as a sibling to its `OperationProvider`. `BlockCellRegistry` maps each block field's name to a backing constructor (e.g. `content` → `LoroTextCellBacking`, `completed` → `LoroMetaCellBacking<bool>`, etc. in Full mode; LWW backings for SqlOnly). The top-level `CellRegistryDispatcher` (lands when a second entity type registers cells; YAGNI for one) routes by `EntityUri` scheme.
+**Per-entity registries**: each entity-type DI module wires its own `EntityCellRegistry` impl as a sibling to its `OperationProvider`. The registry picks the backing from the field name and the requested type: `content` is text, every other field is a scalar. The top-level `CellRegistryDispatcher` (lands when a second entity type registers cells; YAGNI for one) routes by `EntityUri` scheme.
 
 **Cell backings (one per protocol)**:
 
-In Full (Loro) mode `block.content` (rich text) and every scalar field are now cell-ified; only the tree-position fields (`parent_id`, `sort_key`) still go through `BlockCellRegistry::write_field`'s non-cell dispatch (Cells plan Phase 2.3, sequenced behind spec 0007's intent-vocabulary flip). SqlOnly cells are now wired too (Cells plan Phase 2.2): `BlockCellRegistry::sql_only_wired` injects the convergent `LiveData<Block>` entity cache (sync `read()` for `current()`, `signal_map()` for the CDC signal) plus a `set_field` write path, so `content` resolves an `LwwTextCellBacking` and scalars an `LwwScalarBacking<T>` — the same cell surface Full mode presents via `LoroTextCellBacking`/`LoroMetaCellBacking<T>`. Construction paths without that seam (`sql_only`, non-DI/synthetic tests) keep erroring loudly rather than faking a no-op backing.
+`BlockCellRegistry::write_field` writes `content` and plain scalar fields through their cells. It writes `parent_id`, `source_language`, `task_state`, `marks` and the edge fields through `LoroBackend` methods, and it refuses `sort_key`: placement owns the order. It leaves `id`, `depth`, `content_type` and `source_name` to the caller's SQL path.
+
+`SqlOnlyCellRegistry::wired` takes the `LiveData<Block>` entity cache (`read()` for `current()`, `signal_map()` for the CDC signal) and a `set_field` write path. `content` resolves an `LwwTextCellBacking` and scalars an `LwwScalarBacking<T>`. `SqlOnlyCellRegistry::new` has no such seam (tests, non-DI construction): each `live_field` call on it is an error, not a cell with a no-op backing.
 
 | Backing | Status | Authority for | Read | Write |
 |---------|--------|---------------|------|-------|
 | `LoroTextCellBacking` (`crates/holon-loro/src/loro_text_cell_backing.rs`) | Implemented | block.content (rich text) | `LoroText::to_string()` | `LoroText::insert/delete/update` + commit |
-| `LwwTextCellBacking` (`crates/holon-core/src/cell.rs`) | Implemented + registry-wired (Phase 2.2) | tests / SqlOnly `block.content` (LWW, no rich-text ops) | entity cache (`LiveData<Block>`) | `CrudOperations::set_field` |
+| `LwwTextCellBacking` (`crates/holon-core/src/cell.rs`) | Implemented + registry-wired (Phase 2.2) | tests / SqlOnly `block.content` (LWW, no rich-text ops) | entity cache (`LiveData<Block>`) | `SqlOperationProvider`'s `set_field` |
 | `LoroMetaCellBacking<T>` (`crates/holon-loro/src/loro_meta_cell_backing.rs`) | Implemented (Phase 2.1) | block scalar fields (completed, collapsed, block_type, …); T ∈ {bool, i64, String, Value} | typed decode of `meta` per-property map (H3) | per-key `update_block_fields` (only the changed key + `updated_at`) + commit |
-| `LwwScalarBacking<T>` (`crates/holon-core/src/cell.rs`) | Implemented + registry-wired (Phase 2.2) | tests / SqlOnly scalar fields | entity cache (`LiveData<Block>`) | `CrudOperations::set_field` (immediate, no debounce) |
-| `LoroTreeParent/PositionCellBacking` | Planned (Cells plan Phase 2.3) | block.parent_id, block.sort_key | tree-node parent / position | `tree.move_to` / `tree.move_after` |
+| `LwwScalarBacking<T>` (`crates/holon-core/src/cell.rs`) | Implemented + registry-wired (Phase 2.2) | tests / SqlOnly scalar fields | entity cache (`LiveData<Block>`) | `SqlOperationProvider`'s `set_field` (immediate, no debounce) |
+| `LoroTreeParent/PositionCellBacking` | Planned (Cells plan Phase 2.3, sequenced behind spec 0007's intent-vocabulary flip) | block.parent_id, block.sort_key | tree-node parent / position | `tree.move_to` / `tree.move_after` |
 
-**Cell lifetime**: cells are `Weak`-keyed in the registry. They live while at least one consumer holds an `Arc<Cell<T>>`; when the last `Arc` drops, the registry's `Weak` upgrade fails on next lookup and a fresh cell is constructed. Chord-op `delete` paths invoke `EntityCellRegistry::on_entity_deleted(uri)` proactively so a same-id re-create can't observe a stale cell wrapping an orphaned Loro container.
+**Cell lifetime**: cells are `Weak`-keyed in the registry. They live while at least one consumer holds a `Cell<T>`, which owns the `Arc` of the backing; when the last `Arc` drops, the registry's `Weak` upgrade fails on next lookup and a fresh cell is constructed. Chord-op `delete` paths invoke `EntityCellRegistry::on_entity_deleted(uri)` proactively so a same-id re-create can't observe a stale cell wrapping an orphaned Loro container.
 
 **`Cell<T>` vs raw `Mutable<T>`**: cells are for entity field state (has identity, has authority, could be persisted/queried/synced). Per-VM `Mutable<T>` (FU-1 pattern) for per-instance widget state stays — same-id rows in different render slots need independent state. Genuinely-ephemeral state (cursor blink, hover, drag offset) also stays raw `Mutable<T>`. See [UI](UI.md).
 
@@ -118,7 +106,7 @@ where
     _phantom: PhantomData<T>,
 }
 
-// Implements: DataSource<T>, Queryable<T>, EntityCache<T>, ChangeNotifications<StorageEntity>
+// Implements: DataSource<T>, EntityCache<T>, ChangeNotifications<StorageEntity>
 ```
 
 #### Change Ingestion
@@ -160,7 +148,7 @@ Sync engine                     QueryableCache                    UI
      │                               ▼                             │
      │                    RowChangeStream                          │
      │                               │                             │
-     │                    watch_changes_since()                    │
+     │                    query_and_watch()                        │
      │                               ├────────────────────────────>│
      │                               │     Stream<Change<T>>       │
      │                               │                             │
@@ -183,8 +171,8 @@ The storage layer uses Turso Database (a Rust rewrite of SQLite with async suppo
 pub struct TursoBackend {
     db: Arc<Database>,
     cdc_broadcast: broadcast::Sender<BatchWithMetadata<RowChange>>,
-    tx: mpsc::Sender<DbCommand>,
-    cdc_seq: Arc<AtomicU64>,
+    tx: ActorSender,
+    // + watch, cdc_seq, matview_stats, schema_catalog
 }
 ```
 
@@ -193,7 +181,7 @@ pub struct TursoBackend {
 | Component | Purpose |
 |-----------|---------|
 | `DbCommand` | Enum of database operations (Query, Execute, ExecuteDdl, Transaction, etc.) sent via channel |
-| `DbHandle` | Lightweight clone-able handle wrapping `mpsc::Sender<DbCommand>` — the primary API for all DB access |
+| `DbHandle` | Lightweight clone-able handle on the actor's command channel — the primary API for all DB access |
 | `StorageBackend` trait | CRUD operations: `create_entity`, `get`, `query`, `insert`, `update`, `delete` |
 
 #### Database Access via DbHandle
@@ -202,12 +190,13 @@ All database access goes through `DbHandle`, which sends `DbCommand` messages to
 
 ```rust
 pub struct DbHandle {
-    tx: mpsc::Sender<DbCommand>,
+    tx: ActorSender,
     // + cdc_broadcast, cdc_seq (so CDC subscription works from a handle)
+    // + watch, matview_stats, schema_catalog
 }
 
 // Usage: callers send commands via DbHandle
-let rows = db_handle.query("SELECT * FROM blocks WHERE id = $id", params).await?;
+let rows = db_handle.query("SELECT * FROM block WHERE id = $id", params).await?;
 let _ = db_handle.execute_ddl("CREATE TABLE IF NOT EXISTS ...").await?;
 ```
 
@@ -234,8 +223,9 @@ A guard thread that stops (for example a failed stderr write) no longer counts a
 
 **Platform Support:**
 - **Unix-like systems** (macOS, Linux, BSD, iOS, Android): Full file-based storage via `UnixIO`
-- **WASM**: In-memory storage via `MemoryIO` (no OPFS yet)
-- **Windows**: unsupported — `open_database` returns an error (even for `:memory:`; no `UnixIO` equivalent in turso-core)
+- **WASM**: a database file needs the IO that the host registers with `turso::wasm_io::register` (the browser worker registers an OPFS shim); without it, `open_database` returns an error
+- **Windows**: file-based storage is unsupported — `open_database` returns an error for a file path
+- **Every platform**: a `:memory:` path uses `MemoryIO`
 
 #### SQL Execution
 
@@ -306,6 +296,7 @@ This is critical for materialized views where updates often appear as DELETE+INS
 pub struct RowChange {
     pub relation_name: String,
     pub change: ChangeData,  // Created | Updated | Deleted
+    pub watch_key: Option<String>,  // the watch a row of a shared view belongs to
 }
 
 pub type ChangeData = Change<StorageEntity>;
