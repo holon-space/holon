@@ -1,7 +1,7 @@
 //! A writer outside the session (an agent tool, a rule) writes a block's whole
 //! text while the first typed key is on its way to the store. The outside text
 //! stays, and each letter that the person types after the first key. Without
-//! Loro that is a known red (#2378): each write brings its whole text, so only
+//! Loro that is a known red: each write brings its whole text, so only
 //! one of the two texts stays.
 //!
 //! Every order of a few keys around the one outside write is checked, for both

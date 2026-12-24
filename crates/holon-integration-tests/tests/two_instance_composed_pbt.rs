@@ -590,6 +590,7 @@ use holon_pbt_core::capabilities::SutEditorMirrorRead;
 use holon_pbt_core::capabilities::SutEditorMirrorWrite;
 use holon_pbt_core::capabilities::SutFocusWrite;
 use holon_pbt_core::capabilities::SutMutate;
+use holon_pbt_core::capabilities::SutOrgRead;
 use holon_pbt_core::composition::CapMap;
 use holon_pbt_core::types::CycleTarget;
 use proptest::prelude::*;
@@ -639,7 +640,17 @@ enum PairStep {
         carets: (usize, usize),
         /// Keys of the owner and of the receiver in each round.
         rounds: Vec<(usize, usize)>,
+        ending: Ending,
     },
+}
+
+/// What the owner does after the rounds, when the receiver's letters are in the
+/// store and the owner's open editor still shows the text from before them.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    TypeOn,
+    Leave,
+    OpenAgain,
 }
 
 const MAX_ROUNDS: usize = 5;
@@ -677,6 +688,7 @@ fn pair_step() -> impl Strategy<Value = PairStep> {
                 task,
                 carets,
                 rounds,
+                ending: Ending::OpenAgain,
             }),
     ]
 }
@@ -833,6 +845,7 @@ async fn type_together(
         task,
         carets,
         rounds,
+        ending,
     } = step
     else {
         unreachable!("not a step of two typing peers: {step:?}")
@@ -902,20 +915,35 @@ async fn type_together(
     }
 
     drive_to_sync_fixpoint(two, handle).await;
-    for (side, on_owner) in [("owner", true), ("receiver", false)] {
-        let state = handle.loro_tree_state(on_owner, exclude).await;
-        let after = &state[target.as_str()].block.content;
-        let wrong: String = typed
-            .chars()
-            .filter(|c| after.matches(*c).count() != before.matches(*c).count() + 1)
-            .collect();
-        assert!(
-            wrong.is_empty(),
-            "{side}: letters lost or doubled: {wrong:?}, text {before:?} became {after:?} in              {step:?}"
-        );
+    let peers = [("owner", owner, true), ("receiver", receiver, false)];
+    judge_typed(handle, peers, exclude, &target, &before, &typed, step).await;
+
+    match ending {
+        Ending::TypeOn => {
+            let next = &owner_letters[..1];
+            owner
+                .expect::<dyn SutEditorMirrorWrite>()
+                .apply_type_chars(next)
+                .await;
+            typed.push_str(next);
+        }
+        Ending::Leave => {
+            let page = page_root(&state, &target);
+            let other = targets
+                .iter()
+                .find(|id| **id != target && page_root(&state, id) == page)
+                .expect("the page has a second block to click");
+            owner
+                .expect::<dyn SutFocusWrite>()
+                .apply_focus_editable_text(other)
+                .await;
+        }
+        Ending::OpenAgain => open_editor(owner, &state, &target).await,
     }
-    // The window's editor takes the other peer's letters from its Loro text
-    // cell. The headless editor has no cell and keeps its old text, so it is
+    drive_to_sync_fixpoint(two, handle).await;
+    judge_typed(handle, peers, exclude, &target, &before, &typed, step).await;
+
+    // An open editor does not show the other peer's letters, so it is
     // opened again before the next step acts on the text that a person sees.
     for (caps, on_owner) in [(owner, true), (receiver, false)] {
         let state = handle.loro_tree_state(on_owner, exclude).await;
@@ -930,6 +958,53 @@ async fn type_together(
         );
     }
     true
+}
+
+/// Each typed letter is in the block one time more than before, in the store
+/// and in the org file of both peers.
+async fn judge_typed(
+    handle: &holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+    peers: [(&str, &CapMap, bool); 2],
+    exclude: &BTreeSet<holon_api::EntityUri>,
+    target: &holon_api::EntityUri,
+    before: &str,
+    typed: &str,
+    step: &PairStep,
+) {
+    let mut wrong = Vec::new();
+    for (side, caps, on_owner) in peers {
+        let shown = caps
+            .expect::<dyn SutEditorMirrorRead>()
+            .editor_live_text(target);
+        let stored = handle.loro_tree_state(on_owner, exclude).await[target.as_str()]
+            .block
+            .content
+            .clone();
+        let on_disk = caps
+            .expect::<dyn SutOrgRead>()
+            .org_block_snapshot(&Default::default(), &Default::default())
+            .await
+            .into_iter()
+            .find(|b| b.id == *target)
+            .unwrap_or_else(|| panic!("{side}: {target} is in no org file"))
+            .content;
+        eprintln!(
+            "TYPED {side}: typed {typed:?}, editor {shown:?}, store {stored:?}, file {on_disk:?}"
+        );
+        for (place, text) in [("store", stored), ("file", on_disk)] {
+            let letters: String = typed
+                .chars()
+                .filter(|c| text.matches(*c).count() != before.matches(*c).count() + 1)
+                .collect();
+            if !letters.is_empty() {
+                wrong.push(format!("{side} {place}: {letters:?} in {text:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "letters lost or doubled, text before {before:?}, typed {typed:?}: {wrong:#?} in {step:?}"
+    );
 }
 
 const PAIR_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -1236,6 +1311,7 @@ fn letters_typed_on_both_peers_stay(task: bool) {
         task,
         carets: (0, 0),
         rounds: vec![(1, 1), (2, 1), (1, 2)],
+        ending: Ending::OpenAgain,
     }];
     let rt = rt();
     let ref_state = wide_e2e_ref();
@@ -1254,6 +1330,53 @@ fn letters_typed_on_both_peers_in_a_task_are_kept() {
     letters_typed_on_both_peers_stay(true);
 }
 
+/// The owner's open editor does not show the letters that the receiver typed.
+/// `pick` 30 has a second block on its page.
+fn letters_beside_an_open_editor_stay(ending: Ending, task: bool) {
+    let script = [PairStep::TypeTogether {
+        pick: 30,
+        task,
+        carets: (0, 0),
+        rounds: vec![(1, 2)],
+        ending,
+    }];
+    let rt = rt();
+    let ref_state = wide_e2e_ref();
+    let (owner, receiver, writes, lag, vvs) = rt.block_on(run_pair_script(&ref_state, &script));
+    assert_eq!(writes, script.len(), "the step finds a block to type in");
+    assert_converged(&owner, &receiver, writes, &lag, &vvs, "an open editor");
+}
+
+#[test]
+fn typing_on_in_an_open_editor_keeps_the_other_peers_letters() {
+    letters_beside_an_open_editor_stay(Ending::TypeOn, false);
+}
+
+#[test]
+fn typing_on_in_an_open_task_keeps_the_other_peers_letters() {
+    letters_beside_an_open_editor_stay(Ending::TypeOn, true);
+}
+
+#[test]
+fn leaving_an_open_editor_keeps_the_other_peers_letters() {
+    letters_beside_an_open_editor_stay(Ending::Leave, false);
+}
+
+#[test]
+fn leaving_an_open_task_keeps_the_other_peers_letters() {
+    letters_beside_an_open_editor_stay(Ending::Leave, true);
+}
+
+#[test]
+fn opening_the_editor_again_keeps_the_other_peers_letters() {
+    letters_beside_an_open_editor_stay(Ending::OpenAgain, false);
+}
+
+#[test]
+fn opening_the_task_again_keeps_the_other_peers_letters() {
+    letters_beside_an_open_editor_stay(Ending::OpenAgain, true);
+}
+
 /// The owner joins the next block to the one that both peers typed in.
 #[test]
 fn a_join_after_both_peers_typed_converges() {
@@ -1263,6 +1386,7 @@ fn a_join_after_both_peers_typed_converges() {
             task: false,
             carets: (0, 0),
             rounds: vec![(1, 2)],
+            ending: Ending::OpenAgain,
         },
         PairStep::Write {
             on_owner: true,
