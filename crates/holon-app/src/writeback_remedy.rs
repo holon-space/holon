@@ -5,6 +5,7 @@
 //! <occurrence>}`; the outcome follows when the net settles that occurrence.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use fluxdi::Injector;
 use holon_api::EntityName;
@@ -19,6 +20,7 @@ use holon_core::Result;
 use holon_core::storage::types::StorageEntity;
 use holon_filesystem::writeback_net;
 use holon_net::exec::OccurrenceId;
+use holon_orgmode::OrgSyncIdleSignal;
 
 const OPS: [(OpId, &str, &str, &str); 5] = [
     (
@@ -89,17 +91,20 @@ fn descriptor(op: OpId, display_name: &str, description: &str) -> OperationDescr
     }
 }
 
-/// Serves the [`OPS`]. Resolves the org idle signal lazily: it is a member of
-/// the provider set the dispatcher is built from.
+/// Serves the [`OPS`].
 pub struct WritebackRemedyProvider {
-    injector: Injector,
+    /// `None` in a session without org write-back.
+    idle: Option<Arc<OrgSyncIdleSignal>>,
     issued: std::sync::atomic::AtomicU64,
 }
 
 impl WritebackRemedyProvider {
-    pub fn new(injector: Injector) -> Self {
+    pub fn new(injector: &Injector) -> Self {
         Self {
-            injector,
+            idle: holon_core::resolve_if_bound::<OrgSyncIdleSignal>(
+                injector,
+                "[WritebackRemedyProvider] org idle signal",
+            ),
             issued: Default::default(),
         }
     }
@@ -131,9 +136,9 @@ impl OperationProvider for WritebackRemedyProvider {
             .ok_or_else(|| format!("{}: missing required parameter 'doc'", op.op()))?
             .to_string();
         let idle = self
-            .injector
-            .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-            .map_err(|e| format!("{}: this session has no org write-back: {e}", op.op()))?;
+            .idle
+            .as_ref()
+            .ok_or_else(|| format!("{}: this session has no org write-back", op.op()))?;
         let n = self
             .issued
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

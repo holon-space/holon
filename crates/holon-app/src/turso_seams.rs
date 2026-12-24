@@ -1367,7 +1367,7 @@ impl Module for OrgModeModule {
         injector.provide_into_set::<dyn OperationProvider>(Provider::root_async(
             |resolver| async move {
                 Arc::new(crate::writeback_remedy::WritebackRemedyProvider::new(
-                    resolver,
+                    &resolver,
                 )) as Arc<dyn OperationProvider>
             },
         ));
