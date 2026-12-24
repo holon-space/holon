@@ -245,6 +245,8 @@ def main():
                 report(f"{recipe}, `{behaviour}` between two green checks, limit 3", problems(scratch, recipe, checks, 3))
             report(f"{recipe}, two checks that need each other, limit 2",
                    problems(scratch, recipe, [("ash", "meets birch", 0), ("birch", "meets ash", 0)], 2))
+            report(f"{recipe}, a row of two checks beside a third one, limit 3",
+                   problems(scratch, recipe, [(name, "green", 0.3) for name in NAMES[:3]], 3, NAMES[:2]))
             for form in LOST:
                 report(f"{recipe}, `{form.format('check ...')}`", lost_problems(scratch, recipe, form))
         for recipe, how, limit in STOPS:
