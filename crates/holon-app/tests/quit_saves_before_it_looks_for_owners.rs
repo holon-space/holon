@@ -36,9 +36,9 @@ use crate::session_shutdown::harness::ErrorLog;
 
 const PAGE: &str = "* Quit page\n:PROPERTIES:\n:ID: quit-page\n:END:\n";
 const EDITS: usize = 20;
-/// Longer than the wait for owners, so a quit that counted its saving into
-/// that wait would cut it.
-const SLOW_STOP: Duration = Duration::from_millis(1500);
+/// Longer than two waits for owners, so a quit that cuts its saving at that
+/// limit ends before this task, even when it then waits for an owner.
+const SLOW_STOP: Duration = Duration::from_millis(2500);
 const QUIT_HANGS_AFTER: Duration = Duration::from_secs(60);
 
 struct App {
