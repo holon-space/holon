@@ -473,7 +473,7 @@ impl RankCase {
         }
 
         let mut refusals = Vec::new();
-        let expr = self.net.objective_expr().source.as_str();
+        let expr = self.net.objective_def.expr.as_str();
         if self
             .objective_reads
             .iter()

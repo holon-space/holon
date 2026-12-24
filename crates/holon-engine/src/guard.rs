@@ -12,10 +12,6 @@ use crate::arc::PostcondExpr;
 use crate::arc::PrecondSpec;
 use crate::value::Value;
 
-/// One candidate binding: the matched token's id and the placeholders its
-/// precondition captured.
-pub type TokenMatch = (String, BTreeMap<String, Value>);
-
 pub struct RhaiEvaluator {
     engine: Engine,
 }
@@ -162,27 +158,6 @@ impl RhaiEvaluator {
             }
         }
         Ok(Some(new_placeholders))
-    }
-
-    /// Find all matching tokens in a place for an input arc.
-    /// Returns (token_id, captured_placeholders) per candidate.
-    pub fn matching_tokens<M: Marking>(
-        &self,
-        marking: &M,
-        arc: &InputArc,
-        already_bound: &[String],
-        existing_placeholders: &BTreeMap<String, Value>,
-    ) -> Result<Vec<TokenMatch>, String> {
-        let mut matches = Vec::new();
-        for token in marking.tokens_of_type(&arc.token_type) {
-            if already_bound.iter().any(|i| i == token.id()) {
-                continue;
-            }
-            if let Some(placeholders) = self.check_precond(token, arc, existing_placeholders)? {
-                matches.push((token.id().to_string(), placeholders));
-            }
-        }
-        Ok(matches)
     }
 
     /// Evaluate a postcondition expression in the context of bound tokens.

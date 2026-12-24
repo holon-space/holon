@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::NetDef;
+use crate::ObjectiveTerm;
 use crate::TransitionDef;
 use crate::arc::CreateArc;
 use crate::arc::InputArc;
@@ -56,14 +57,14 @@ fn default_objective() -> ObjectiveDef {
 pub struct YamlNet {
     pub transitions: Vec<YamlTransition>,
     pub objective_def: ObjectiveDef,
-    pub compiled_objective: CompiledExpr,
+    pub objective_terms: Vec<ObjectiveTerm>,
     pub compiled_constraints: Vec<CompiledExpr>,
 }
 
 impl YamlNet {
     pub fn new(transitions: Vec<YamlTransition>, objective: ObjectiveDef) -> Result<Self, String> {
         let engine = rhai::Engine::new();
-        let compiled_objective = CompiledExpr::compile(&engine, &objective.expr)?;
+        let formula = CompiledExpr::compile(&engine, &objective.expr)?;
         let compiled_constraints = objective
             .constraints
             .iter()
@@ -72,7 +73,7 @@ impl YamlNet {
         Ok(YamlNet {
             transitions,
             objective_def: objective,
-            compiled_objective,
+            objective_terms: vec![ObjectiveTerm::Formula(formula)],
             compiled_constraints,
         })
     }
@@ -153,8 +154,8 @@ impl NetDef for YamlNet {
         self.transitions.iter().find(|t| t.name == id)
     }
 
-    fn objective_expr(&self) -> &CompiledExpr {
-        &self.compiled_objective
+    fn objective_terms(&self) -> &[ObjectiveTerm] {
+        &self.objective_terms
     }
 
     fn constraints(&self) -> &[CompiledExpr] {

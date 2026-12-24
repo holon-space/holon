@@ -109,13 +109,6 @@ impl Marking for YamlMarking {
         self.clock = t;
     }
 
-    fn tokens_of_type(&self, token_type: &str) -> Vec<&YamlToken> {
-        self.tokens
-            .iter()
-            .filter(|t| t.token_type == token_type)
-            .collect()
-    }
-
     fn tokens(&self) -> Box<dyn Iterator<Item = &YamlToken> + '_> {
         Box::new(self.tokens.iter())
     }

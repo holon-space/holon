@@ -30,9 +30,11 @@ use holon::petri::Executor;
 use holon::petri::OpenTarget;
 use holon::petri::PrototypeValue;
 use holon::petri::RankResult;
+use holon::petri::RefusedTask;
 use holon::petri::SelfDescriptor;
 use holon::petri::TaskMarking;
 use holon::petri::TaskNet;
+use holon::petri::TaskToken;
 use holon::petri::WaitGraph;
 use holon::petri::WaitNode;
 use holon::petri::WaitReason;
@@ -52,6 +54,7 @@ use holon_engine::CompiledExpr;
 use holon_engine::InputArc;
 use holon_engine::Marking;
 use holon_engine::NetDef;
+use holon_engine::ObjectiveTerm;
 use holon_engine::TokenState;
 use holon_engine::TransitionDef;
 use holon_engine::engine::Binding;
@@ -1985,19 +1988,24 @@ fn check_ranking_reflects_priority(
     }
 }
 
-/// Verify the objective expression references every active task.
+/// The objective has one term for each active task, and no other.
 fn check_objective_references_all_tasks(ref_state: &PetriRefState, net: &TaskNet) {
-    let obj = net.objective_expr();
-    for id in ref_state.active_block_ids() {
-        let completion_ref = format!("completed_{}", rhai_ident_fragment(&sut_id(&id)));
-        assert!(
-            obj.source.contains(&completion_ref),
-            "Objective expr must reference '{}' for active task {}. Got: {}",
-            completion_ref,
-            id,
-            obj.source
-        );
-    }
+    let mut tokens: Vec<&str> = net
+        .objective_terms
+        .iter()
+        .map(|term| match term {
+            ObjectiveTerm::Token { token, .. } => token.as_str(),
+            ObjectiveTerm::Formula(formula) => panic!("a formula: {}", formula.source),
+        })
+        .collect();
+    tokens.sort_unstable();
+    let mut demanded: Vec<String> = ref_state
+        .active_block_ids()
+        .iter()
+        .map(|id| format!("completed_{}", rhai_ident_fragment(&sut_id(id))))
+        .collect();
+    demanded.sort_unstable();
+    assert_eq!(tokens, demanded, "tokens that the objective reads");
 }
 
 fn check_rank_tasks_e2e(ref_state: &PetriRefState, result: &RankResult) {
@@ -2884,7 +2892,7 @@ fn ranking_by_definition(net: &TaskNet, marking: &TaskMarking) -> Vec<(String, u
         let Some((arc, rest)) = arcs.split_first() else {
             return true;
         };
-        for token in marking.tokens_of_type(&arc.token_type) {
+        for token in marking.tokens() {
             let is_bound = binding.token_bindings.values().any(|id| id == token.id());
             let matches = evaluator.check_precond(token, arc, &binding.placeholders);
             if is_bound || matches.unwrap().is_none() {
@@ -3041,6 +3049,165 @@ fn check_bad_formula(mut state: PetriRefState, formula: &str) {
         .collect();
     demanded.retain(|(id, ..)| !refused.contains(id));
     assert_same_ranking(&ranking_of(&result), &demanded);
+    assert_eq!(ids_of_refused(&result.refused), refused, "refused tasks");
+}
+
+/// A task that is refused twice is an error.
+fn ids_of_refused(refused: &[RefusedTask]) -> BTreeSet<String> {
+    let ids: BTreeSet<String> = refused.iter().map(|task| task.block_id.clone()).collect();
+    assert_eq!(ids.len(), refused.len(), "a task is refused twice");
+    ids
+}
+
+/// The terms calculated for each step: one for a task that gets done, none for
+/// a delegation. So a step costs the same in a vault of any size.
+#[test]
+fn a_step_calculates_its_own_term_only() {
+    for open in [1, 100, 10_000] {
+        println!("case: {open} open tasks");
+        let (net, marking) = materialize_state(&mixed_vault(open));
+        let engine = Engine::new();
+        let enabled = engine.enabled(&net, &marking).unwrap();
+        let steps = engine.rank(&net, &marking, &enabled).unwrap();
+        assert!(!steps.is_empty());
+        for step in steps {
+            let id = &step.binding.transition_id;
+            let demanded = usize::from(!id.ends_with("_delegate"));
+            assert_eq!(step.calculated_terms, demanded, "{id}");
+        }
+    }
+}
+
+thread_local! {
+    static TYPES_READ: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A token that counts how often its type is read: the search reads it one
+/// time to sort the tokens and one time for each try.
+#[derive(Clone)]
+struct CountedToken(TaskToken);
+
+impl TokenState for CountedToken {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn token_type(&self) -> &str {
+        TYPES_READ.set(TYPES_READ.get() + 1);
+        self.0.token_type()
+    }
+    fn get(&self, attr: &str) -> Option<&NetValue> {
+        self.0.get(attr)
+    }
+    fn attrs(&self) -> &BTreeMap<String, NetValue> {
+        self.0.attrs()
+    }
+}
+
+/// Only for the search, which changes nothing.
+#[derive(Clone)]
+struct CountedMarking(Vec<CountedToken>);
+
+impl Marking for CountedMarking {
+    type Token = CountedToken;
+
+    fn clock(&self) -> DateTime<Utc> {
+        now()
+    }
+    fn set_clock(&mut self, _: DateTime<Utc>) {
+        unreachable!()
+    }
+    fn tokens(&self) -> Box<dyn Iterator<Item = &CountedToken> + '_> {
+        Box::new(self.0.iter())
+    }
+    fn token(&self, id: &str) -> Option<&CountedToken> {
+        self.0.iter().find(|t| t.id() == id)
+    }
+    fn set_attr(&mut self, _: &str, _: &str, _: NetValue) {
+        unreachable!()
+    }
+    fn create_token(
+        &mut self,
+        _: String,
+        _: String,
+        _: BTreeMap<String, NetValue>,
+    ) -> Result<(), String> {
+        unreachable!()
+    }
+    fn remove_token(&mut self, _: &str) {
+        unreachable!()
+    }
+}
+
+/// Each step of the vault tries each of its arcs with one token, and none
+/// after an arc without a token. The bindings are those of the search by
+/// definition, which tries the arcs in their order with each token.
+fn check_tried_tokens(state: &PetriRefState) {
+    let (net, marking) = materialize_state(state);
+    let counted = CountedMarking(marking.tokens.iter().cloned().map(CountedToken).collect());
+    let engine = Engine::new();
+    let bindings: BTreeMap<String, BTreeMap<String, String>> = engine
+        .enabled(&net, &marking)
+        .unwrap()
+        .into_iter()
+        .map(|b| (b.transition_id, b.token_bindings))
+        .collect();
+    for transition in &net.transitions {
+        let one = TaskNet {
+            transitions: vec![transition.clone()],
+            objective_terms: vec![],
+            refused: vec![],
+        };
+        TYPES_READ.set(0);
+        let enabled = engine.enabled(&one, &counted).unwrap();
+        let tried = TYPES_READ.get() - counted.0.len();
+        let is_ready = !enabled.is_empty();
+        assert_eq!(is_ready, bindings.contains_key(&transition.id));
+        let arcs = transition.inputs.len();
+        assert!(
+            tried <= arcs && (is_ready || tried < arcs),
+            "{}: {tried} tokens tried for {arcs} arcs, ready: {is_ready}",
+            transition.id
+        );
+        let links = transition.inputs.iter().filter(|a| a.precond.is_empty());
+        let exact = arcs - links.count();
+        assert!(
+            is_ready || tried < exact,
+            "{}: {tried} tokens tried, but one of the {exact} exact arcs has none",
+            transition.id
+        );
+    }
+}
+
+/// One task that waits, with links to `links` pages, beside open tasks that
+/// link to `pages` other ones.
+fn blocked_among_pages(links: usize, pages: usize) -> PetriRefState {
+    let mut tasks: Vec<RefBlock> = (0..pages)
+        .map(|i| own_task(&format!("open{i:05}"), &[link(&format!("Page {i}"))]))
+        .collect();
+    let own_links: Vec<Link> = (0..links).map(|n| link(&format!("Own page {n}"))).collect();
+    tasks.push(after(&["open00000"], own_task("waits", &own_links)));
+    without_canaries(&tasks)
+}
+
+#[test]
+fn a_task_that_waits_tries_no_token_for_its_links() {
+    println!("case: 50 pages, 5 links");
+    check_tried_tokens(&blocked_among_pages(5, 50));
+    println!("case: tasks of each kind");
+    check_tried_tokens(&mixed_vault(60));
+    let config = ProptestConfig {
+        cases: 24,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(links in 0..=8usize, pages in 10..=1_000usize)| {
+        check_tried_tokens(&blocked_among_pages(links, pages));
+    });
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(state in arb_vault(0..=60))| check_tried_tokens(&state));
 }
 
 #[test]
@@ -3249,18 +3416,20 @@ fn a_formula_without_a_check_needs_a_deadline_on_each_task() {
             prototype.set_property("urgency_weight", HValue::String(formula.to_string()));
             let mut blocks = PetriSUT::rebuild_blocks(&state);
             blocks.push(prototype);
-            let refusal = rank_tasks(&blocks).err().map(|e| e.to_string());
-            println!("refusal: {refusal:?}");
-            let as_demanded = match &refusal {
-                None => checked || with_deadline.len() == 2,
-                Some(text) => {
-                    let cause = text.split("expr:").next().unwrap();
-                    !checked && with_deadline.len() < 2 && cause.contains("days_to_deadline")
-                }
-            };
-            if !as_demanded {
+            let refused = rank_tasks(&blocks).unwrap().refused;
+            println!("refused: {refused:?}");
+            let demanded: BTreeSet<String> = ["canary_aaa", "canary_zzz"]
+                .into_iter()
+                .filter(|id| !checked && !with_deadline.contains(id))
+                .map(sut_id)
+                .collect();
+            let names_the_cause = refused.iter().all(|task| {
+                let cause = task.error.split("expr:").next().unwrap();
+                cause.contains("days_to_deadline")
+            });
+            if ids_of_refused(&refused) != demanded || !names_the_cause {
                 failed.push(format!(
-                    "{formula}, deadline on {with_deadline:?}: {refusal:?}"
+                    "{formula}, deadline on {with_deadline:?}: {refused:?}"
                 ));
             }
         }
@@ -3536,10 +3705,25 @@ fn check_stored_duration(name: &str, stored: &HValue, minutes: f64) {
             assert_eq!(step(true).duration_minutes, DELEGATE_MINUTES, "{name}");
         }
     } else {
-        let Err(err) = outcome else {
-            panic!("{name} = {stored:?} was accepted")
+        let err = if computed {
+            let result = outcome.expect("a formula fails for its tasks only");
+            let tasks: &[&str] = match name {
+                "delegate_duration_minutes" => &["canary_aaa"],
+                _ => &["canary_aaa", "canary_zzz"],
+            };
+            let demanded = tasks.iter().map(|id| sut_id(id)).collect();
+            assert_eq!(ids_of_refused(&result.refused), demanded, "{name}");
+            let mut refused = result.refused.into_iter();
+            refused
+                .find(|task| task.block_id == named_id)
+                .unwrap()
+                .error
+        } else {
+            let Err(err) = outcome else {
+                panic!("{name} = {stored:?} was accepted")
+            };
+            err.to_string()
         };
-        let err = err.to_string();
         println!("refused: {err}");
         assert!(err.contains(name), "names no property: {err}");
         assert!(err.contains(&named_id), "does not name {named_id}: {err}");

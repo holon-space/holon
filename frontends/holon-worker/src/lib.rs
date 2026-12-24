@@ -1285,9 +1285,21 @@ mod backend {
                         })
                     })
                     .collect();
+                let refused: Vec<serde_json::Value> = result
+                    .refused
+                    .iter()
+                    .map(|task| {
+                        serde_json::json!({
+                            "block_id": task.block_id,
+                            "label": task.label,
+                            "error": task.error,
+                        })
+                    })
+                    .collect();
                 Ok(serde_json::json!({
                     "tasks": tasks,
                     "waiting": waiting,
+                    "refused": refused,
                     "mental_slots": {
                         "occupied": result.mental_slots.occupied,
                         "capacity": result.mental_slots.capacity,

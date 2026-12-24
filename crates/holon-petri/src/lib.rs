@@ -42,6 +42,7 @@ use holon_api::types::Priority;
 use holon_api::types::Timestamp;
 use holon_engine::Marking;
 use holon_engine::NetDef;
+use holon_engine::ObjectiveTerm;
 use holon_engine::PrecondSpec;
 use holon_engine::TokenState;
 use holon_engine::TransitionDef;
@@ -51,6 +52,7 @@ use holon_engine::arc::InputArc;
 use holon_engine::arc::OutputArc;
 pub use holon_engine::engine::Engine;
 pub use holon_engine::engine::RankedTransition;
+use holon_engine::engine::transitions_by_id;
 use holon_engine::value::DurationMinutes;
 use holon_engine::value::MAX_DURATION_MINUTES;
 use holon_engine::value::Value;
@@ -136,8 +138,8 @@ pub enum PetriError {
     ComputedNonNumeric { name: String, detail: String },
     #[error("block ids {a:?} and {b:?} both sanitize to Rhai identifier fragment {frag:?}")]
     FragmentCollision { a: String, b: String, frag: String },
-    #[error("failed to compile objective expression: {detail}")]
-    ObjectiveCompile { detail: String },
+    #[error("the formulas of {tasks} tasks do not end, the last of them: {last}")]
+    FormulasWithoutEnd { tasks: usize, last: Box<PetriError> },
     #[error(
         "stored duration {value} minutes on block {block_id} is out of range (expected 1..={max} \
          — ~10 years)"
@@ -217,16 +219,13 @@ impl TransitionDef for TaskTransition {
 // Net
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TaskNet {
     pub transitions: Vec<TaskTransition>,
-    pub objective_expr: CompiledExpr,
-}
-
-impl PartialEq for TaskNet {
-    fn eq(&self, other: &Self) -> bool {
-        self.transitions == other.transitions && self.objective_expr == other.objective_expr
-    }
+    /// The weight of each task, for its completion token.
+    pub objective_terms: Vec<ObjectiveTerm>,
+    /// Open tasks without a transition.
+    pub refused: Vec<RefusedTask>,
 }
 
 impl NetDef for TaskNet {
@@ -240,12 +239,12 @@ impl NetDef for TaskNet {
         self.transitions.iter().find(|t| t.id == id)
     }
 
-    fn objective_expr(&self) -> &CompiledExpr {
-        &self.objective_expr
+    fn objective_terms(&self) -> &[ObjectiveTerm] {
+        &self.objective_terms
     }
 
     // The task adapter has no economic constraints and does not discount:
-    // the generated objective never references `discount`, so a discount rate
+    // no term of its objective references `discount`, so a discount rate
     // would be inert. Both dimensions stay available on the generic `NetDef`
     // trait for YAML nets that do use them.
     fn constraints(&self) -> &[CompiledExpr] {
@@ -276,13 +275,6 @@ impl Marking for TaskMarking {
 
     fn set_clock(&mut self, t: DateTime<Utc>) {
         self.clock = t;
-    }
-
-    fn tokens_of_type(&self, token_type: &str) -> Vec<&TaskToken> {
-        self.tokens
-            .iter()
-            .filter(|t| t.token_type == token_type)
-            .collect()
     }
 
     fn tokens(&self) -> Box<dyn Iterator<Item = &TaskToken> + '_> {
@@ -967,6 +959,10 @@ impl TaskInfo {
         }))
     }
 
+    fn label(&self) -> String {
+        self.content.lines().next().unwrap_or_default().to_string()
+    }
+
     /// The different link targets, in the order of the text.
     fn wiki_links(&self) -> Vec<String> {
         distinct(extract_wiki_links(&self.content))
@@ -986,9 +982,20 @@ pub struct MentalSlotsInfo {
 #[derive(Debug)]
 pub struct RankResult {
     pub ranked: Vec<RankedTask>,
-    /// Each open task that is not in `ranked`.
+    /// Each open task that a target keeps waiting.
     pub waiting: Vec<WaitingTask>,
+    /// Each open task whose formula failed; it can be in `waiting` too.
+    pub refused: Vec<RefusedTask>,
     pub mental_slots: MentalSlotsInfo,
+}
+
+/// An open task without a rank, because a formula of the prototype fails for
+/// it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefusedTask {
+    pub block_id: String,
+    pub label: String,
+    pub error: String,
 }
 
 #[derive(Debug)]
@@ -1030,8 +1037,6 @@ pub fn materialize_at(
     prototype_props: &BTreeMap<String, PrototypeValue>,
     now: DateTime<Utc>,
 ) -> Result<(TaskNet, TaskMarking), PetriError> {
-    let rhai_engine = holon_expr::bounded_engine();
-
     let graph = wait_graph(blocks)?;
     let mut tasks: Vec<TaskInfo> = Vec::new();
     for b in blocks {
@@ -1065,7 +1070,9 @@ pub fn materialize_at(
     let max_position = active.len();
 
     let mut open_in_list: HashMap<&str, usize> = HashMap::new();
-    let mut task_weights: Vec<f64> = Vec::with_capacity(active.len());
+    let mut objective_terms = Vec::with_capacity(active.len());
+    let mut refused = Vec::new();
+    let mut without_end = 0;
     let mut transitions: Vec<TaskTransition> = Vec::new();
     for task in &active {
         let next_position = open_in_list.entry(&task.parent_id).or_default();
@@ -1073,22 +1080,59 @@ pub fn materialize_at(
         *next_position += 1;
         let instance_props = task_to_instance_props_from_info(task);
         let context = build_context_props(task, position, now, max_position);
-        let resolved = resolve_prototype(prototype_props, &instance_props, &context)?;
-        task_weights.push(prototype_value(&resolved, "task_weight"));
-        transitions.extend(build_task_transitions(task, &resolved)?);
+        let steps = resolve_prototype(prototype_props, &instance_props, &context)
+            .and_then(|resolved| Ok((build_task_transitions(task, &resolved)?, resolved)));
+        match steps {
+            Ok((steps, resolved)) => {
+                transitions.extend(steps);
+                objective_terms.push(ObjectiveTerm::Token {
+                    token: completion_token_id(&task.block_id),
+                    weight: objective_weight(prototype_value(&resolved, "task_weight")),
+                });
+            }
+            Err(error) => {
+                if is_operation_limit(&error) {
+                    without_end += 1;
+                    if without_end == MAX_FORMULAS_WITHOUT_END {
+                        return Err(PetriError::FormulasWithoutEnd {
+                            tasks: without_end,
+                            last: Box::new(error),
+                        });
+                    }
+                }
+                refused.push(RefusedTask {
+                    block_id: task.block_id.clone(),
+                    label: task.label(),
+                    error: error.to_string(),
+                });
+            }
+        }
     }
-
-    let objective_expr_src = build_objective_expr(&active, &task_weights);
-    let objective_expr = CompiledExpr::compile(&rhai_engine, &objective_expr_src)
-        .map_err(|detail| PetriError::ObjectiveCompile { detail })?;
 
     let net = TaskNet {
         transitions,
-        objective_expr,
+        objective_terms,
+        refused,
     };
     let marking = TaskMarking { clock: now, tokens };
 
     Ok((net, marking))
+}
+
+/// Each such formula costs all operations of the limit, so a vault of any size
+/// must stop early.
+const MAX_FORMULAS_WITHOUT_END: usize = 10;
+
+fn is_operation_limit(error: &PetriError) -> bool {
+    let limit = rhai::EvalAltResult::ErrorTooManyOperations(rhai::Position::NONE).to_string();
+    matches!(error, PetriError::ComputedEval { detail, .. } if detail.contains(&limit))
+}
+
+/// Weights are worth six decimals: smaller differences do not order tasks.
+fn objective_weight(weight: f64) -> f64 {
+    format!("{weight:.6}")
+        .parse()
+        .expect("a formatted f64 is a number")
 }
 
 /// A value that the built-in prototype defines, so each task has it.
@@ -1139,43 +1183,24 @@ fn build_self_token(_self_desc: &SelfDescriptor) -> TaskToken {
 
 /// Deterministically map a block id to a valid Rhai identifier fragment.
 ///
-/// Real block ids are EntityUris like `block:9f8e-…` whose `:` and `-` are not
-/// valid in Rhai identifiers; token ids built from them become Rhai scope
-/// variables referenced by the objective expression, so they must be
-/// identifier-safe. `materialize_at` asserts the mapping stays injective.
+/// Real block ids are EntityUris like `block:9f8e-…`; the ids of the tokens
+/// that a step creates are Rhai source, so nothing in them may need an escape.
+/// `materialize_at` asserts the mapping stays injective.
 pub fn rhai_ident_fragment(id: &str) -> String {
     id.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
 }
 
-/// Encode an arbitrary string as a Rhai string literal (surrounding quotes plus
-/// escaping), so user-derived text embedded in a generated Rhai expression can
-/// never break out of the literal or inject code. Used where a value must be
-/// referenced inside a compiled expression (e.g. the objective) rather than
-/// carried as a typed token attribute.
-fn rhai_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+fn completion_token_id(block_id: &str) -> String {
+    format!("completed_{}", rhai_ident_fragment(block_id))
 }
 
 fn build_completion_tokens(completed: &[&TaskInfo]) -> Vec<TaskToken> {
     completed
         .iter()
         .map(|t| TaskToken {
-            id: format!("completed_{}", rhai_ident_fragment(&t.block_id)),
+            id: completion_token_id(&t.block_id),
             token_type: "completion".to_string(),
             attributes: {
                 let mut a = BTreeMap::new();
@@ -1264,10 +1289,10 @@ fn build_task_transitions(
     let default_minutes =
         |name: &str| prototype_minutes(name, prototype_value(resolved, name), &task.block_id);
     let mut transitions = Vec::new();
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
     let mut creates = Vec::new();
-    let (dependency_inputs, dependency_outputs) = dependency_arcs(task);
+    // Arcs with an exact condition come first: when one of them has no token,
+    // the search ends before it tries tokens for the arcs that take any.
+    let (mut inputs, mut outputs) = dependency_arcs(task);
 
     match &task.executor {
         // `@agent:` async firing is not yet wired; until then an agent-executed
@@ -1287,18 +1312,18 @@ fn build_task_transitions(
             });
         }
         Executor::Delegated { person } => {
-            let mut delegate_inputs = vec![InputArc {
+            let mut delegate_inputs = inputs.clone();
+            delegate_inputs.push(InputArc {
                 bind: "self".to_string(),
                 token_type: "person".to_string(),
                 precond: BTreeMap::new(),
                 consume: false,
-            }];
-            delegate_inputs.extend(dependency_inputs.iter().cloned());
-            let mut delegate_outputs = vec![OutputArc {
+            });
+            let mut delegate_outputs = outputs.clone();
+            delegate_outputs.push(OutputArc {
                 from: "self".to_string(),
                 postcond: BTreeMap::new(),
-            }];
-            delegate_outputs.extend(dependency_outputs.iter().cloned());
+            });
             transitions.push(TaskTransition {
                 id: format!("{}_delegate", task.block_id),
                 source_block_id: task.block_id.clone(),
@@ -1374,11 +1399,8 @@ fn build_task_transitions(
         });
     }
 
-    inputs.extend(dependency_inputs);
-    outputs.extend(dependency_outputs);
-
     creates.push(CreateArc {
-        id_expr: format!("\"completed_{}\"", rhai_ident_fragment(&task.block_id))
+        id_expr: format!("\"{}\"", completion_token_id(&task.block_id))
             .parse()
             .expect("completed id_expr is a Rhai string literal and must compile"),
         token_type: "completion".to_string(),
@@ -1425,7 +1447,7 @@ fn build_task_transitions(
     transitions.push(TaskTransition {
         id: task.block_id.clone(),
         source_block_id: task.block_id.clone(),
-        label: task.content.lines().next().unwrap_or("").to_string(),
+        label: task.label(),
         inputs,
         outputs,
         creates,
@@ -1433,27 +1455,6 @@ fn build_task_transitions(
     });
 
     Ok(transitions)
-}
-
-fn build_objective_expr(tasks: &[&TaskInfo], task_weights: &[f64]) -> String {
-    if tasks.is_empty() {
-        return "0.0".to_string();
-    }
-
-    let parts: Vec<String> = tasks
-        .iter()
-        .zip(task_weights)
-        .map(|(task, weight)| {
-            format!(
-                "(if is_def_var(\"completed_{frag}\") && completed_{frag}.source_task == {bid} {{ \
-                 {weight:.6} }} else {{ 0.0 }})",
-                frag = rhai_ident_fragment(&task.block_id),
-                bid = rhai_string_literal(&task.block_id)
-            )
-        })
-        .collect();
-
-    parts.join(" + ")
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,10 +1494,11 @@ pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, PetriError> {
         .rank(&net, &marking, &enabled)
         .map_err(PetriError::Engine)?;
 
+    let transitions = transitions_by_id(&net);
     let ranked_tasks = ranked
         .into_iter()
         .map(|rt| {
-            let transition = net.transition(&rt.binding.transition_id).unwrap();
+            let transition = transitions[rt.binding.transition_id.as_str()];
             RankedTask {
                 block_id: transition.source_block_id.clone(),
                 label: transition.label.clone(),
@@ -1530,6 +1532,7 @@ pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, PetriError> {
     Ok(RankResult {
         ranked: ranked_tasks,
         waiting,
+        refused: net.refused,
         mental_slots: MentalSlotsInfo {
             occupied,
             capacity: self_desc.mental_slots_capacity as usize,
@@ -1839,11 +1842,10 @@ mod tests {
         );
     }
 
-    /// The bounded Rhai engine aborts a non-terminating computed property.
+    /// A formula without end is an error of its task, and an error of the
+    /// whole ranking when it takes the time of many tasks.
     #[test]
-    fn rank_tasks_errors_on_infinite_loop_task_weight() {
-        let t = EntityUri::block_random();
-        let b = task_block(&t, "Normal task", "TODO");
+    fn a_formula_without_end_is_stopped() {
         let mut proto = Block::new_text(
             EntityUri::block_random(),
             EntityUri::block("p"),
@@ -1857,11 +1859,25 @@ mod tests {
             "task_weight",
             holon_api::Value::String("= while true {}".to_string()),
         );
-        let err =
-            rank_tasks(&[b, proto]).expect_err("unbounded Rhai loop must abort with Err, not hang");
+        let vault = |tasks: usize| {
+            let mut blocks = vec![proto.clone()];
+            blocks.extend(
+                (0..tasks).map(|_| task_block(&EntityUri::block_random(), "Normal task", "TODO")),
+            );
+            blocks
+        };
+
+        let result = rank_tasks(&vault(MAX_FORMULAS_WITHOUT_END - 1)).unwrap();
+        assert!(result.ranked.is_empty());
+        assert_eq!(result.refused.len(), MAX_FORMULAS_WITHOUT_END - 1);
+        for task in &result.refused {
+            assert!(task.error.contains("operations"), "{}", task.error);
+        }
+
+        let err = rank_tasks(&vault(MAX_FORMULAS_WITHOUT_END)).unwrap_err();
         assert!(
-            err.to_string().to_lowercase().contains("operations"),
-            "error must name the operations limit, got: {err}"
+            matches!(err, PetriError::FormulasWithoutEnd { .. }),
+            "{err}"
         );
     }
 

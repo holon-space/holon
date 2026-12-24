@@ -3325,7 +3325,8 @@ impl HolonMcpServer {
                        ordered by value-per-minute: highest priority and shortest duration tasks \
                        rank first. Uses a Petri Net model where the tasks that a task names in \
                        `:REQUIRES:` block it until they are done. Each open task that is not \
-                       ranked is in `waiting`, with the targets that keep it there and the reason \
+                       ranked is in `refused`, with the `error` of the formula that failed for \
+                       it, or in `waiting`, with the targets that keep it there and the reason \
                        for each: `open_task`, or a problem that no work on a task solves: \
                        `target_missing`, `target_without_state` or `circle` (`circle` names the \
                        tasks that wait for each other)."
@@ -3373,9 +3374,20 @@ impl HolonMcpServer {
             })
             .collect();
 
+        let refused = rank_result
+            .refused
+            .into_iter()
+            .map(|task| RefusedTaskJson {
+                block_id: task.block_id,
+                label: task.label,
+                error: task.error,
+            })
+            .collect();
+
         let result = RankTasksResult {
             tasks,
             waiting,
+            refused,
             mental_slots: MentalSlotsJson {
                 occupied: rank_result.mental_slots.occupied,
                 capacity: rank_result.mental_slots.capacity,

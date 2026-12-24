@@ -26,6 +26,7 @@ pub use arc::PrecondSpec;
 use chrono::DateTime;
 use chrono::Utc;
 pub use guard::CompiledExpr;
+pub use objective::ObjectiveTerm;
 use value::DurationMinutes;
 use value::Value;
 
@@ -48,7 +49,8 @@ pub trait NetDef {
     type Transition: TransitionDef;
     fn transitions(&self) -> Box<dyn Iterator<Item = &Self::Transition> + '_>;
     fn transition(&self, id: &str) -> Option<&Self::Transition>;
-    fn objective_expr(&self) -> &CompiledExpr;
+    /// The objective is the sum of these terms.
+    fn objective_terms(&self) -> &[ObjectiveTerm];
     fn constraints(&self) -> &[CompiledExpr];
     fn discount_rate(&self) -> f64;
 }
@@ -57,7 +59,6 @@ pub trait Marking: Clone {
     type Token: TokenState;
     fn clock(&self) -> DateTime<Utc>;
     fn set_clock(&mut self, t: DateTime<Utc>);
-    fn tokens_of_type(&self, token_type: &str) -> Vec<&Self::Token>;
     fn tokens(&self) -> Box<dyn Iterator<Item = &Self::Token> + '_>;
     fn token(&self, id: &str) -> Option<&Self::Token>;
     fn set_attr(&mut self, token_id: &str, attr: &str, value: Value);

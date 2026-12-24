@@ -63,11 +63,11 @@ traits (`crates/holon-engine/src/lib.rs`):
 - `TokenState` — an identified token with typed attributes (`Value`).
 - `TransitionDef` — inputs (`InputArc`), outputs (`OutputArc`), creates
   (`CreateArc`), and a `duration_minutes()`.
-- `NetDef` — the set of transitions, the objective expression, constraints, and
-  a discount rate.
+- `NetDef` — the set of transitions, the terms of the objective, constraints,
+  and a discount rate.
 - `Marking: Clone` — the token population plus a clock; cloneable because
-  ranking simulates each candidate firing on a throwaway copy
-  (`Engine::rank`).
+  ranking simulates the candidate firings of a net with an objective formula on
+  a throwaway copy (`Engine::rank`).
 
 `Value` (`crates/holon-engine/src/value.rs`) is a small closed enum
 (`Bool/Int/Float/String/Null`) — attributes are typed data, deliberately **not**
@@ -82,10 +82,12 @@ The engine's responsibilities:
   token (`bind_arcs`).
 - **Firing** (`Engine::fire`): apply postconditions, create/consume
   tokens, advance the clock by the transition's duration.
-- **Ranking** (`Engine::rank`): for each enabled binding, clone the
-  marking, fire on the clone, evaluate the objective before/after, and sort by
-  `Δobj / duration` (`DurationMinutes`, one minute or more), tie-broken by lexicographic transition id for
-  determinism.
+- **Ranking** (`Engine::rank`): the gain of an enabled binding is the sum
+  of the objective terms whose tokens the step creates or removes, so its cost
+  does not grow with the net. A net with a formula as a term, or with
+  constraints, fires on a clone of the marking and evaluates the objective
+  before/after. Sorted by `Δobj / duration` (`DurationMinutes`, one minute or
+  more), tie-broken by lexicographic transition id for determinism.
 
 ### 2. Arcs carry *specs*, guards are *compiled Rhai* (`arc.rs` + `holon-expr`)
 
@@ -96,7 +98,7 @@ operators are a closed `CmpOp` enum and the spec is **parsed once at net load**
 (`PrecondSpec::from_str`) — malformed operators fail loudly
 there (`arc.rs` tests `malformed_operators_fail_loudly`), never at fire time.
 
-The objective, constraints, and any `=`-prefixed user expression are
+Objective formulas, constraints, and any `=`-prefixed user expression are
 `CompiledExpr` (`crates/holon-expr/src/lib.rs`). This is the load-bearing
 **parse-don't-validate boundary**:
 
@@ -139,9 +141,10 @@ and returns `RankResult`. The mapping is:
   for both transitions of a delegated task
   (`dependency_arcs`), so a blocked task is simply *not enabled* until its
   blocker's completion token exists.
-- **The objective** is generated Rhai summing per-task weights over completion
-  tokens (`build_objective_expr`), compiled through
-  `CompiledExpr`.
+- **The objective** is a list of terms, one `ObjectiveTerm::Token` for each open
+  task: its weight, for its completion token. A task whose weight or duration
+  formula fails is in `RankResult::refused` with the error; the others keep
+  their rank.
 - **Prototypal scoring**: a `prototype_for` block supplies defaults and
   `=`-computed weight fields (`priority_weight`, `position_weight`,
   `task_weight`, …). `PrototypeValue` is `Literal(f64)` or
@@ -181,17 +184,16 @@ use `Literal` for any user-derived text.* `holon-petri` now carries delegate
 names and source-task ids as `AttrInit::Literal(Value::String(...))`
 (`build_task_transitions`). This is parse-don't-validate applied to code
 generation: user text becomes typed token *data* and can never re-enter the Rhai
-parser, so it cannot break out of a literal or inject an expression. Where a
-value genuinely must live inside a compiled expression (the objective), it goes
-through `rhai_string_literal` which quotes and escapes; and
-token ids derived from `EntityUri`s are pushed through `rhai_ident_fragment`, with `materialize_at` asserting the mapping stays injective.
+parser, so it cannot break out of a literal or inject an expression. Token
+ids derived from `EntityUri`s are pushed through `rhai_ident_fragment`, with
+`materialize_at` asserting the mapping stays injective.
 
 ## Consequences
 
 - **Ranking is explainable and counterfactual.** Every number is
   `objective(after firing) − objective(before)`, so "why is this first?" is
-  answerable by inspecting the simulated marking — not by trusting an opaque
-  weight blend. Dependencies and delegation are *structural*, not fudge factors.
+  answerable from the weight and the duration of the task — not by trusting an
+  opaque weight blend. Dependencies and delegation are *structural*, not fudge factors.
 - **One engine, two front doors.** The same `holon-engine` powers the live
   `rank_tasks` MCP tool *and* the standalone `/petri` YAML simulator. The domain
   knowledge is quarantined in `holon-petri`; the engine stays task-agnostic.
@@ -206,8 +208,7 @@ token ids derived from `EntityUri`s are pushed through `rhai_ident_fragment`, wi
 - **Cost: Rhai is a real dependency and a real footgun.** The scoring language
   is dynamically typed; `int` vs `float` literal mismatches and undefined-var
   access are live hazards (documented, `wiki/concepts/petri-net-wsjf.md`).
-  Generated Rhai must force float formatting and guard `is_def_var`. Compiling
-  per expression also costs; `CompiledExpr` keeps the AST to avoid recompiling
+  Compiling per expression also costs; `CompiledExpr` keeps the AST to avoid recompiling
   on every evaluation.
 - **`materialize` is a wide, sequential pipeline** (`materialize_at`). It is the natural seam for future bugs — token-id collision
   (`FragmentCollision`), prototype resolution order, sequential-dep grouping —
