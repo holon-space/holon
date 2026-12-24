@@ -1763,17 +1763,40 @@ fn file_change_reaches_the_store(change: FileChange) -> Result<(), TestCaseError
 
 #[test]
 fn test_sync_file_change_to_blocks() {
-    // Only the tags of a task change: the other fields stay.
-    let static_examples = [FileChange {
-        variant: 1,
-        mutation: TextMutation::AddTag {
+    // One change of each kind. Line 0 has no state, line 1 a state, and line 2
+    // a state, a priority and a tag.
+    let static_examples = [
+        TextMutation::ReplaceTitle {
+            headline_idx: 1,
+            new_title: "Another title".to_string(),
+        },
+        TextMutation::AddTodoKeyword {
+            headline_idx: 0,
+            keyword: "DOING".to_string(),
+        },
+        TextMutation::RemoveTodoKeyword { headline_idx: 2 },
+        TextMutation::AddTag {
             headline_idx: 1,
             tag: "a".to_string(),
         },
+        TextMutation::SetPriority {
+            headline_idx: 1,
+            letter: 'B',
+        },
+        TextMutation::RemovePriority { headline_idx: 2 },
+        TextMutation::AddNewHeadline {
+            id: "00000000-0000-4000-8000-000000000001".to_string(),
+            title: "One more".to_string(),
+        },
+        TextMutation::DeleteHeadline { headline_idx: 1 },
+    ]
+    .map(|mutation| FileChange {
+        variant: 1,
+        mutation,
         path_segments: vec!["aA".to_string()],
         inject_id_directive: true,
         pre_seed_doc: false,
-    }];
+    });
     for example in static_examples {
         file_change_reaches_the_store(example.clone())
             .unwrap_or_else(|e| panic!("static example {example:?}: {e}"));
@@ -4951,16 +4974,21 @@ mod duplicate_block_slug_tests {
         }
     }
 
-    /// Fixed cases first: the authority-unknown refusal, the claimant
-    /// admission, and a leftover copy (the authority moved the slug to a third
-    /// file while the edited file still held Holon's put-back of it).
+    /// Fixed cases first: every target, with the copy as a leftover (the
+    /// authority moved the slug while the edited file still held Holon's
+    /// put-back of it) and without.
     #[test]
     fn a_colliding_slug_is_refused_only_when_contested() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         for (target, stale) in [
             (AuthorityTarget::Unknown, false),
+            (AuthorityTarget::Unknown, true),
             (AuthorityTarget::Claimant, false),
+            (AuthorityTarget::Claimant, true),
+            (AuthorityTarget::Third, false),
             (AuthorityTarget::Third, true),
+            (AuthorityTarget::ThirdMissing, false),
+            (AuthorityTarget::ThirdMissing, true),
         ] {
             rt.block_on(check_a_colliding_slug(target, stale));
         }

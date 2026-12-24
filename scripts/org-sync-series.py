@@ -93,8 +93,19 @@ CLASSES = [
      "a refusal at rest agrees with the slug check at rest"),
     ("order-nobody-made", REST, r"\b[1-9]\d* orders that nobody made|\.org held \[",
      '1 orders that nobody made: ["Other.org held [e f d]"]', "0 orders that nobody made: []"),
-    (INGEST_FAILED, DAMAGE, r"ingest FAILED partway|doc walk \(`get_blocks`\)",
+    (INGEST_FAILED, DAMAGE,
+     r"ingest FAILED partway|doc walk \(`get_blocks`\)|ordering\.place_all failed: place: block \S+ not found",
      "[on_file_changed] doc walk (`get_blocks`) returned 3 of 4 expected blocks", "[on_file_changed] ingest done"),
+    ("typed-word-lost", DAMAGE, r"a typed word is in no file and in no line of the store: \[",
+     'a typed word is in no file and in no line of the store: ["user1 in a"]',
+     'a typed word is in no line of the store: ["user1 in a"]'),
+    ("typed-word-gone-with-its-line", DAMAGE, r"a word of the user that Holon had not read went with its line, and no "
+     r"notice names it: \[",
+     'a word of the user that Holon had not read went with its line, and no notice names it: ["user1 in a"]',
+     'a word of the user went with its line, and a notice names it: ["user1 in a"]'),
+    ("text-differs", DAMAGE, r"the store and the file hold other texts of one line: \[",
+     'the store and the file hold other texts of one line: ["a: \\"a user1\\" in Notes.org, \\"a\\" in the store"]',
+     "the store and the file hold one text of a line"),
     ("removal-without-a-reason-refused", REST,
      "UNGROUNDED WRITE-BACK REMOVAL|write-back would remove on-disk blocks that no op sanctioned",
      "UNGROUNDED WRITE-BACK REMOVAL: 2 of 131 on-disk block(s) would be DELETED", "WRITE-BACK REMOVAL: 2 of 131"),
@@ -109,6 +120,11 @@ CLASSES = [
      'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None"]',
      'Holon moves whose block the store lost or put elsewhere: '
      r'["a moved from below f to below b, the store has Some(\"c\")"]'),
+    ("move-gone-with-a-line-the-user-deleted", REST, "Holon moves of lines a user save took out, gone with the line: ",
+     'Holon moves of lines a user save took out, gone with the line: ["a moved from below f to below b, the store has '
+     'None, a save of Notes.org by the user took it out"]',
+     'Holon moves whose block the store lost or put elsewhere: ["a moved from below f to below b, the store has None, a '
+     'save of Notes.org by the user took it out, and no notice names it though Holon had changed the line too"]'),
     ("move-put-elsewhere", REST, MOVES + "Some",
      'Holon moves whose block the store lost or put elsewhere: '
      r'["a moved from below f to below b, the store has Some(\"c\")"]',
@@ -126,7 +142,6 @@ BY_CHANCE = (
     "a class that both sides have in 2 of 640 cases is missing on the base in about 1 of 8 series, so a class that the "
     "base lacks needs a forced or replayed case"
 )
-HIDDEN = "a red `move-put-elsewhere` ends its case before the loss classes are judged, so it can hide a loss"
 QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 LISTS = re.compile(r"at rest: (?=\[)|the write-back reports (?=\[)")
 LEVEL = {name: level for name, level, *_ in CLASSES}
@@ -297,12 +312,25 @@ def verdicts_check():
               '"ingest FAILED partway"] ')
     moves = "Holon moves whose block the store lost or put elsewhere: "
     lost = "b moved from below a to below d, the store has None"
+    by_the_user = "a save of Notes.org by the user took it out"
     put = 'c moved from below a to below d, the store has Some("e")'
+    placed = ('the write-back reports ["ordering.place_all failed: place: block block:b not found", '
+              '"[OrgMode] File change error Notes.org: ordering.place_all failed: place: block block:b not found"] ')
     for text, code in [
+        (placed + WHOLE_AT_REST, None),
+        (placed + "beside it, at rest: [] [] classes: []", 1),
+        (placed.replace(" not found", " not placed") + WHOLE_AT_REST, 1),
+        ('a typed word is in no file and in no line of the store: ["user1 in a"]', 1),
+        ('a word of the user that Holon had not read went with its line, and no notice names it: ["user1 in a"]', 1),
+        ('the store and the file hold other texts of one line: ["a: \\"a\\" in Notes.org, \\"b\\" in the store"]', 1),
         (f'{moves}["{lost}"]', 1),
         (f'{moves}["{quote(put)}", "{lost}"]', 1),
         (f'{moves}["{lost}", "{quote(put)}"]', 1),
         (f'{moves}["{quote(put)}"]', None),
+        (f'Holon moves of lines a user save took out, gone with the line: ["{lost}, {by_the_user}"]', None),
+        (f'{moves}["{lost}, {by_the_user}, and no notice names it though Holon had changed the line too"]', 1),
+        (f'{moves}["{lost}, and no save of the user took it out"]', 1),
+        (f'{moves}["{quote(put)}"] and also a put-back line lost to a user save that landed inside: []', 1),
         ('0 orders that nobody made: [] at rest: ["/tmp/.tmpA/Notes.org is refused after its correction"] reported: []', 1),
         ('a refusal at rest disagrees with the slug check at rest: ["/tmp/.tmpA/Notes.org refused for block:d but the check '
          'at rest admits it: no other file declares it"]', 1),
@@ -390,7 +418,6 @@ def main(argv):
         print("org-sync-series: NO VERDICT, not all cases ran: read the end of each log")
         return 2
     findings = compare(lane, base, cases)
-    print(f"\nLimit: {HIDDEN}")
     if findings:
         print(f"\norg-sync-series: FINDING, more damage than the base: {', '.join(findings)}")
         print(f"By chance: {BY_CHANCE}")
