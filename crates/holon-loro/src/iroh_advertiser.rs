@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 use tracing::warn;
 
+use crate::iroh_sync_adapter::clear_waiting_notice;
 use crate::iroh_sync_adapter::connection_remote_addr;
 use crate::iroh_sync_adapter::create_endpoint;
 use crate::iroh_sync_adapter::create_endpoint_with_key;
@@ -487,9 +488,13 @@ async fn accept_loop(
             if let Some(ref cb) = cb {
                 cb(&access, remote);
             }
-            if let Err(e) =
-                sync_doc_handle_connection(conn, &doc, &access, versions.as_deref()).await
-            {
+            let synced = sync_doc_handle_connection(conn, &doc, &access, versions.as_deref())
+                .await
+                .and_then(|()| match bus.as_deref() {
+                    Some(bus) => clear_waiting_notice(bus, &id, &doc),
+                    None => Ok(()),
+                });
+            if let Err(e) = synced {
                 match bus.as_deref() {
                     Some(bus) if disclose_sync_refusal(bus, &id, &e) => {}
                     _ => warn!("[advertiser:{id}] sync connection failed: {e:#}"),

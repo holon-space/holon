@@ -57,6 +57,7 @@ use crate::iroh_advertiser::OnPeerConnected;
 use crate::iroh_advertiser::ShareAdmission;
 use crate::iroh_advertiser::SharedRoster;
 use crate::iroh_sync_adapter::SharedTreeSyncManager;
+use crate::iroh_sync_adapter::clear_waiting_notice;
 use crate::iroh_sync_adapter::create_endpoint;
 use crate::iroh_sync_adapter::disclose_sync_refusal;
 use crate::iroh_sync_adapter::make_alpn;
@@ -64,6 +65,7 @@ use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
 use crate::loro_document_store::DocScope;
 use crate::loro_document_store::LoroDocumentStore;
 use crate::owner_identity::OwnerIdentityKey;
+use crate::peer_import::PeerEditsWait;
 use crate::peer_import::PeerReadAccess;
 use crate::roster_sidecar::RosterSidecar;
 use crate::roster_sidecar::RosterSidecarBody;
@@ -1943,6 +1945,8 @@ impl LoroShareBackend {
                     // delta and acknowledged it. Dropping the
                     // `Connection` here is safe.
                     drop(conn);
+                    clear_waiting_notice(&self.degraded_bus, shared_tree_id, &doc)
+                        .map_err(|e| err(format!("waiting edits of {shared_tree_id}: {e:#}")))?;
                     synced += 1;
                 }
                 Ok(Err(e)) => {
@@ -2778,13 +2782,21 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
             Capabilities::read_write(),
             None,
         );
-        let conn = timeout(CONNECT_TIMEOUT, initiate)
+        let author = match timeout(CONNECT_TIMEOUT, initiate)
             .await
             .map_err(|_| err("initial sync timed out"))?
-            .map_err(|e| {
+        {
+            Ok(conn) => peer_fingerprint(&conn),
+            Err(e) => {
                 disclose_sync_refusal(&self.degraded_bus, &shared_tree_id, &e);
-                err(format!("initial sync failed: {e:#}"))
-            })?;
+                match e.downcast_ref::<PeerEditsWait>() {
+                    // An author whose missing history is lost for ever must
+                    // not make the share impossible to accept.
+                    Some(left) => left.peer,
+                    None => return Err(err(format!("initial sync failed: {e:#}"))),
+                }
+            }
+        };
 
         // Pin the author we just dialed. QUIC authenticated it as the node key
         // the ticket named and it accepted our capability proof, so its later
@@ -2806,11 +2818,10 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
         {
             let mut guard = live_roster.lock().await;
             guard
-                .pin_dialed(peer_fingerprint(&conn))
+                .pin_dialed(author)
                 .map_err(|e| err(format!("pin the share author into our roster: {e}")))?;
         }
         self.persist_roster(&identity, &shared_tree_id).await?;
-        let _conn = conn;
 
         // Persist the shared snapshot BEFORE creating a mount node in
         // the global tree. If save fails, no mount node has been
