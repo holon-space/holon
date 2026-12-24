@@ -15144,7 +15144,7 @@ fn made_anew(vault: &Vault, session: &str) -> Vec<String> {
 
 /// The lines first, so that no page made anew hides a lost change.
 fn judge_the_stops(red: &[String], anew: &[String]) {
-    assert!(red.is_empty(), "a stop in the rename lost: {red:#?}");
+    assert!(red.is_empty(), "a stop in the rename lost: {red:?}");
     assert!(
         anew.is_empty(),
         "no line is lost, and the file sync deletes a page and makes it anew: {anew:?}"
