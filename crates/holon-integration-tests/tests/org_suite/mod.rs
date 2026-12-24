@@ -1,5 +1,6 @@
 //! Org parse / render / write-back and vault-ingest tests.
 
+mod a_copied_block_below_another_heading;
 mod bidirectional_sync;
 mod conflict_copy_on_adoption;
 mod convert_block_to_page_inherits_the_source_ring;
