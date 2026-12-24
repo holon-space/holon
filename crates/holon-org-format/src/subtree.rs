@@ -631,7 +631,7 @@ mod tests {
                 'b' => Kind::Picture,
                 'h' | 'i' => Kind::BareHeading,
                 's' | 't' => Kind::Source,
-                'u' => Kind::NamedSource,
+                'u' | 'w' => Kind::NamedSource,
                 'v' => Kind::BareSource,
                 other => panic!("no kind for {other}"),
             }
@@ -654,6 +654,7 @@ mod tests {
         let edit = if edited { " edited" } else { "" };
         let stars = "*".repeat(level);
         let drawer = format!(":PROPERTIES:\n:ID: {name}\n:END:\n");
+        let key = if name == 'w' { "#+name:" } else { "#+NAME:" };
         let source = |head: &str| format!("{head}\necho {name}{edit}\necho end\n#+END_SRC\n");
         match line.kind() {
             Kind::Heading => format!("{stars} {name}{edit}\n{drawer}body of {name}\n"),
@@ -663,7 +664,7 @@ mod tests {
             Kind::BareHeading => format!("{stars} {name}{edit}\nbody of {name}\n"),
             Kind::Source => source(&format!("#+BEGIN_SRC sh :id {name}")),
             Kind::NamedSource => format!(
-                "#+NAME: of {name}\n#+begin_src sh :id {name}\necho {name}{edit}\necho end\n#+end_src\n"
+                "{key} of {name}\n#+begin_src sh :id {name}\necho {name}{edit}\necho end\n#+end_src\n"
             ),
             Kind::BareSource => source("#+BEGIN_SRC sh"),
         }
@@ -862,7 +863,7 @@ mod tests {
                     line
                 })
         };
-        ("abcdefghistuv".chars())
+        ("abcdefghistuvw".chars())
             .map(line)
             .collect::<Vec<_>>()
             .prop_flat_map(|lines| {
@@ -936,6 +937,7 @@ mod tests {
                 held(&["u"]),
             ),
             (of(&[('s', 1), ('e', 1)]), of(&[('e', 1)]), held(&["s"])),
+            (of(&[('w', 1), ('e', 1)]), of(&[('e', 1)]), held(&["w"])),
             (of(&[('s', 1)]), of(&[]), held(&["s"])),
             (
                 of(&[('e', 1), ('b', 2), ('v', 1)]),
