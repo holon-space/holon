@@ -317,7 +317,7 @@ pub enum UftError {
     #[error("already answered")]
     AlreadyAnswered,
     /// An earlier answer of the same question is accepted and not finished;
-    /// this one changed nothing.
+    /// this one is not accepted.
     #[error("an earlier answer of '{}' for '{}' is still running", transition.0, subject.0)]
     AnswerInFlight {
         transition: TransitionName,

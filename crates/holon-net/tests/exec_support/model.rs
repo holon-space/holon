@@ -213,6 +213,9 @@ struct Occ {
     stale_rows: BTreeSet<Key>,
     /// The outputs of a reader whose commit waits on an open take.
     held: Option<Vec<Output>>,
+    /// The rows it read that changed while it was held, each with the token
+    /// that was written or put back.
+    changed: BTreeMap<Key, u64>,
 }
 
 /// An attempt in flight.
@@ -553,6 +556,17 @@ impl Model {
         slot.version += 1;
         slot.writer = by.map(Arc::from);
         self.next_token += 1;
+        self.note_change(place, subject, id);
+    }
+
+    /// Tells every held reader of the row which token changed it.
+    fn note_change(&mut self, place: &str, subject: &str, token: u64) {
+        let row = key(place, subject);
+        for o in self.occs.values_mut() {
+            if o.held.is_some() && o.trace.rows.contains_key(&row) {
+                o.changed.insert(row.clone(), token);
+            }
+        }
     }
 
     /// Who committed the current version: see [`Slot::writer`].
@@ -709,13 +723,24 @@ impl Model {
         let Some((work, _)) = self.answers.get(id.as_ref()) else {
             return Ok(own);
         };
+        let answer = &self.occs[occurrence];
+        let changed = &answer.changed;
         if own != Some(Settled::Done) {
+            let waits = own.is_none() && answer.held.is_some() && changed.is_empty();
+            let stale = matches!(&own, Some(Settled::Failed(c)) if changed.keys().any(|(p, s)| {
+                c.text == format!("stale inputs: {p} of {s} changed since '{}' read it", answer.transition)
+            }));
             assert!(
-                own.is_none() && self.occs[occurrence].held.is_some(),
-                "an Answer firing is pure: it settles Done or waits on an open take, got {own:?}"
+                waits || stale,
+                "an Answer firing is pure: it settles Done, waits on an open take, or fails for a \
+                 row that changed while it waited; changed rows and tokens {changed:?}, got {own:?}"
             );
             return Ok(own);
         }
+        assert!(
+            changed.is_empty(),
+            "{occurrence} settled Done over changed rows and tokens {changed:?}"
+        );
         if let Some(o) = self.occs.get(&work_occurrence(work, id)) {
             return Ok(o.settled.clone());
         }
@@ -990,12 +1015,13 @@ impl Model {
 
     fn remove(&mut self, place: &str, subject: &str, by: Option<&str>) {
         let slot = self.slot_mut(place, subject);
-        assert!(
-            slot.content.pop_front().is_some(),
-            "a removal of the empty {place} of {subject}"
-        );
+        let removed = slot
+            .content
+            .pop_front()
+            .unwrap_or_else(|| panic!("a removal of the empty {place} of {subject}"));
         slot.version += 1;
         slot.writer = by.map(Arc::from);
+        self.note_change(place, subject, removed.id);
     }
 
     // --- enabledness ---
@@ -1428,6 +1454,7 @@ impl Model {
                 attempts,
                 waits_on,
                 stale_rows: BTreeSet::new(),
+                changed: BTreeMap::new(),
                 held: None,
             },
         );
@@ -1938,6 +1965,7 @@ impl Model {
         for (p, c) in taken {
             let fifo = self.is_fifo(&p);
             let back = !self.superseded(&p, &s, occ);
+            let token = c.id;
             let slot = self.slot_mut(&p, &s);
             if fifo {
                 let at = slot.content.partition_point(|t| t.id < c.id);
@@ -1949,6 +1977,9 @@ impl Model {
             for o in self.occs.values_mut() {
                 if o.waits_on.remove(&edge) && back {
                     o.stale_rows.insert(edge.0.clone());
+                    if o.held.is_some() {
+                        o.changed.insert(edge.0.clone(), token);
+                    }
                 }
             }
         }

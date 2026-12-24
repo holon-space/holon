@@ -355,8 +355,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `adoption-missing-owner-disclosure-load`
 - `advice-dismiss-prod-session-row-missing`
 - `advice-gate-weave-row-missing`
-- `answer-w1-not-enabled-inflight`
-- `answer-w1-not-enabled-inflight-timeout`
 - `bad-render-quick-open`
 - `blur-rung-vacuous-no-cell-leg`
 - `boot-status-test-reaches-platform-store`

@@ -41,6 +41,7 @@ use holon_net::exec::Place;
 use holon_net::exec::Receiver;
 use holon_net::exec::Resolution;
 use holon_net::exec::ReversalOutcome;
+use holon_net::exec::Settled;
 use holon_net::exec::Subject;
 use holon_net::exec::Trigger;
 use holon_net::exec::answer_transition;
@@ -847,8 +848,9 @@ fn work_waits_on_a_parked_front_until(label: &str, resolution: Resolution) {
     );
 }
 
-/// `answer_spec` whose `Answer.Accept` also looks at `Stock`, which the auto
-/// effect `Grab` takes: an answer given while `Grab` runs waits for it.
+/// `answer_spec` whose `Answer.Accept` also looks at `Accepted`, which an undo
+/// of an earlier answer removes, and at `Stock`, which the auto effect `Grab`
+/// takes: an answer given while `Grab` runs waits for it.
 fn answer_waits_for_grab() -> Spec {
     let mut spec = answer_spec().place("Stock", Class::Process).transition(
         Transition::new(
@@ -864,6 +866,7 @@ fn answer_waits_for_grab() -> Spec {
         .find(|t| t.name == "Answer.Accept")
         .expect("answer_spec has Answer.Accept")
         .bind = bind!(|r, s| {
+        r.present("Accepted", s);
         r.present("Stock", s);
         r.present("Asks.Accept", s).then(Content::new)
     });
@@ -875,8 +878,10 @@ enum WaitOp {
     WriteItem(i64),
     WriteStock,
     Answer(&'static str),
-    /// Completes the oldest pending effect.
+    /// Completes the oldest pending effect; a `Done` of the work puts
+    /// `Accepted`.
     Complete(EffectResult),
+    Undo(&'static str),
 }
 
 fn wait_op() -> impl Strategy<Value = WaitOp> {
@@ -890,12 +895,13 @@ fn wait_op() -> impl Strategy<Value = WaitOp> {
             EffectResult::Unknown(Cause::definite("lost")),
         ])
         .prop_map(WaitOp::Complete),
+        1 => prop::sample::select(&IDS[..]).prop_map(WaitOp::Undo),
     ]
 }
 
 /// Runs `ops`, each compared with the model by the driver, and returns how
 /// many answers were refused because an earlier one still ran.
-fn run_wait_ops(ops: &[WaitOp]) -> usize {
+fn run_wait_ops(ops: &[WaitOp]) -> (Driver, usize) {
     let mut d = Driver::new(answer_waits_for_grab());
     let mut refused = 0;
     for op in ops {
@@ -907,8 +913,23 @@ fn run_wait_ops(ops: &[WaitOp]) -> usize {
                 .write("Stock", "x", Content::new())
                 .expect("the net quiesces"),
             WaitOp::Complete(result) => d
-                .complete_oldest(|_| result.clone())
+                .complete_oldest(|req| match result {
+                    EffectResult::Done(_) if &*req.transition == "Accept" => EffectResult::Done(
+                        vec![Output::new("Accepted", &req.subject, Content::new())],
+                    ),
+                    other => other.clone(),
+                })
                 .expect("the net quiesces"),
+            WaitOp::Undo(id) => {
+                let answer = OccurrenceId::caller(id);
+                // The executor accepts the undo of an answer that still waits
+                // and fires its work all the same.
+                if d.exec().settled(&answer) != Ok(None) {
+                    let known = d.exec().answer_progress(id).is_some();
+                    let undone = d.undo(&answer);
+                    assert!(known || undone.is_err(), "undo of the unknown {id}");
+                }
+            }
             WaitOp::Answer(id) => {
                 let running = d
                     .exec()
@@ -940,7 +961,7 @@ fn run_wait_ops(ops: &[WaitOp]) -> usize {
             }
         }
     }
-    refused
+    (d, refused)
 }
 
 /// An answer given while an earlier one of the same question still runs is a
@@ -960,11 +981,53 @@ fn an_answer_while_an_earlier_one_runs_is_refused_by_name() {
         WaitOp::WriteItem(2),
         WaitOp::Answer("a1"),
     ];
-    assert_eq!(run_wait_ops(&fixed), 1, "a1 is refused once, then accepted");
+    assert_eq!(
+        run_wait_ops(&fixed).1,
+        1,
+        "a1 is refused once, then accepted"
+    );
+    let stale = |place: &str| {
+        Some(Settled::Failed(Cause::definite(format!(
+            "stale inputs: {place} of x changed since 'Answer.Accept' read it"
+        ))))
+    };
+    let ends = [
+        ("nothing changes", vec![done(), done()], Some(Settled::Done)),
+        ("Item is written", vec![WaitOp::WriteItem(1)], stale("Item")),
+        (
+            "Grab puts Stock back",
+            vec![WaitOp::Complete(EffectResult::Failed(Cause::definite(
+                "boom",
+            )))],
+            stale("Stock"),
+        ),
+        (
+            "an undo removes Accepted",
+            vec![WaitOp::Undo("a1")],
+            stale("Accepted"),
+        ),
+    ];
+    for (while_a0_waits, then, want) in ends {
+        let mut ops = vec![
+            WaitOp::WriteItem(1),
+            WaitOp::Answer("a1"),
+            done(),
+            WaitOp::WriteItem(0),
+            WaitOp::WriteStock,
+            WaitOp::Answer("a0"),
+        ];
+        ops.extend(then);
+        let (d, _) = run_wait_ops(&ops);
+        assert_eq!(
+            d.exec().settled(&OccurrenceId::caller("a0")),
+            Ok(want),
+            "{while_a0_waits} while a0 waits"
+        );
+    }
 
     let refused = AtomicUsize::new(0);
     proptest!(|(ops in prop::collection::vec(wait_op(), 1..24))| {
-        refused.fetch_add(run_wait_ops(&ops), Ordering::Relaxed);
+        refused.fetch_add(run_wait_ops(&ops).1, Ordering::Relaxed);
     });
     let refused = refused.into_inner();
     println!("drawn answers refused while an earlier one ran: {refused}");
