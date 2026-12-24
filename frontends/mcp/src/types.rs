@@ -213,7 +213,24 @@ pub struct PollChangesParams {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct RankTasksResult {
     pub tasks: Vec<RankedTaskJson>,
+    /// Each open task that is not in `tasks`.
+    pub waiting: Vec<WaitingTaskJson>,
     pub mental_slots: MentalSlotsJson,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct WaitingTaskJson {
+    pub block_id: String,
+    pub label: String,
+    pub open_targets: Vec<OpenTargetJson>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct OpenTargetJson {
+    pub block_id: String,
+    pub reason: String,
+    /// The tasks that wait for each other; empty when `reason` is no circle.
+    pub circle: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

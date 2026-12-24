@@ -1267,8 +1267,27 @@ mod backend {
                         })
                     })
                     .collect();
+                let waiting: Vec<serde_json::Value> = result
+                    .waiting
+                    .iter()
+                    .map(|task| {
+                        let targets = task.open_targets.iter().map(|target| {
+                            serde_json::json!({
+                                "block_id": target.block_id,
+                                "reason": target.reason.as_str(),
+                                "circle": target.reason.circle_members(),
+                            })
+                        });
+                        serde_json::json!({
+                            "block_id": task.block_id,
+                            "label": task.label,
+                            "open_targets": targets.collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
                 Ok(serde_json::json!({
                     "tasks": tasks,
+                    "waiting": waiting,
                     "mental_slots": {
                         "occupied": result.mental_slots.occupied,
                         "capacity": result.mental_slots.capacity,

@@ -491,7 +491,7 @@ impl HolonMcpServer {
             .engine
             .is_some();
         let tool_router = if has_engine {
-            Self::tool_router_ui() + Self::tool_router_backend()
+            Self::tool_router_ui() + crate::tools::backend_tools()
         } else {
             Self::tool_router_ui()
         };

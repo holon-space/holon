@@ -17,9 +17,12 @@ use holon_api::POSITION_AFTER_BLOCK_ID_PARAM;
 use holon_api::QueryLanguage;
 use holon_api::Value;
 use holon_api::clock::ClockExt as _;
+use holon_api::requires_sql::REQUIRES_DONE_JOINS_SQL;
+use holon_api::requires_sql::requires_done_having_sql;
 use holon_core::storage::types::StorageEntity;
 use holon_loro::DocScope;
 use holon_loro::LoroBackend;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
 use rmcp::tool;
@@ -2598,6 +2601,32 @@ fn format_display_tree_with_geometry(
 /// binds NO params, so it cannot carry the agent scope.
 pub const NOW_QUERY_SOURCE_BLOCK: &str = "block:now-for-agent::src::0";
 
+/// The smallest [`NOW_QUERY_SOURCE_BLOCK`] that `now_for_agent` accepts.
+fn minimal_now_query_sql() -> String {
+    format!(
+        "SELECT b.* FROM block b {REQUIRES_DONE_JOINS_SQL} WHERE json_extract(b.properties, \
+         '$.task_state') IN ($state_todo, $state_doing) AND json_extract(b.properties, '$.gate') \
+         = 'G1' AND (json_extract(b.properties, '$.assigned-to') IS NULL OR \
+         json_extract(b.properties, '$.assigned-to') = $agent_id) AND (EXISTS (SELECT 1 FROM \
+         block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'agent') OR NOT EXISTS (SELECT 1 \
+         FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'human-only')) {} ORDER BY CASE \
+         WHEN json_extract(b.properties, '$.assigned-to') = $agent_id THEN 0 ELSE 1 END, \
+         json_extract(b.properties, '$.priority') NULLS LAST, COALESCE(json_extract(b.properties, \
+         '$.Effort'), json_extract(b.properties, '$.effort')), b.id LIMIT $limit",
+        requires_done_having_sql()
+    )
+}
+
+/// `#[tool]` takes only a literal, so the SQL joins the description of
+/// `now_for_agent` here.
+pub(crate) fn backend_tools() -> ToolRouter<HolonMcpServer> {
+    let mut router = HolonMcpServer::tool_router_backend();
+    let tool = router.map.get_mut("now_for_agent").expect("a backend tool");
+    let text = tool.attr.description.take().expect("its #[tool] text");
+    tool.attr.description = Some(format!("{text} {}", minimal_now_query_sql()).into());
+    router
+}
+
 /// The params `now_for_agent` binds; the block must reference every one. A
 /// param a block ignores is not an error the engine reports, and the
 /// one that would go missing here is the agent scope — the tool would
@@ -3295,7 +3324,11 @@ impl HolonMcpServer {
         description = "Rank active tasks using WSJF (Weighted Shortest Job First). Returns tasks \
                        ordered by value-per-minute: highest priority and shortest duration tasks \
                        rank first. Uses a Petri Net model where the tasks that a task names in \
-                       `:REQUIRES:` block it until they are done."
+                       `:REQUIRES:` block it until they are done. Each open task that is not \
+                       ranked is in `waiting`, with the targets that keep it there and the reason \
+                       for each: `open_task`, or a problem that no work on a task solves: \
+                       `target_missing`, `target_without_state` or `circle` (`circle` names the \
+                       tasks that wait for each other)."
     )]
     async fn rank_tasks(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let rank_result = self.service().rank_tasks().await.map_err(|e| {
@@ -3322,8 +3355,27 @@ impl HolonMcpServer {
             })
             .collect();
 
+        let waiting = rank_result
+            .waiting
+            .into_iter()
+            .map(|task| WaitingTaskJson {
+                block_id: task.block_id,
+                label: task.label,
+                open_targets: task
+                    .open_targets
+                    .into_iter()
+                    .map(|target| OpenTargetJson {
+                        reason: target.reason.as_str().to_string(),
+                        circle: target.reason.circle_members().to_vec(),
+                        block_id: target.block_id,
+                    })
+                    .collect(),
+            })
+            .collect();
+
         let result = RankTasksResult {
             tasks,
+            waiting,
             mental_slots: MentalSlotsJson {
                 occupied: rank_result.mental_slots.occupied,
                 capacity: rank_result.mental_slots.capacity,
@@ -3642,22 +3694,8 @@ impl HolonMcpServer {
                        block owns the gate, the tag filter, the `:REQUIRES:` eligibility rule, the \
                        ordering and the projection. agent_id falls back to env HOLON_AGENT_ID. \
                        Minimal valid block SQL — copy verbatim; `count(br.required_id)` counts \
-                       EVERY requirement row, so a target with no `block` row leaves the DONE \
-                       count short and that task is withheld: SELECT b.* FROM block b LEFT JOIN \
-                       block_requires br ON br.block_id = b.id LEFT JOIN block bl ON bl.id = \
-                       br.required_id WHERE json_extract(b.properties, '$.task_state') IN \
-                       ($state_todo, $state_doing) AND json_extract(b.properties, '$.gate') = \
-                       'G1' AND (json_extract(b.properties, '$.assigned-to') IS NULL OR \
-                       json_extract(b.properties, '$.assigned-to') = $agent_id) AND (EXISTS \
-                       (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = \
-                       'agent') OR NOT EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = \
-                       b.id AND bt.tag = 'human-only')) GROUP BY b.id HAVING \
-                       count(br.required_id) = sum(iif(COALESCE(json_extract(bl.properties, \
-                       '$.task_state'), '') = 'DONE', 1, 0)) ORDER BY CASE WHEN \
-                       json_extract(b.properties, '$.assigned-to') = $agent_id THEN 0 ELSE 1 \
-                       END, json_extract(b.properties, '$.priority') NULLS LAST, \
-                       COALESCE(json_extract(b.properties, '$.Effort'), \
-                       json_extract(b.properties, '$.effort')), b.id LIMIT $limit"
+                       EVERY requirement row, so a target with no `block` row leaves the done \
+                       count short and that task is withheld:"
     )]
     async fn now_for_agent(
         &self,
@@ -8000,24 +8038,16 @@ mod now_for_agent_tests {
     use super::engine_harness::await_projected;
     use super::engine_harness::fresh_engine;
     use super::engine_harness::server;
+    use super::minimal_now_query_sql;
     use crate::server::HolonMcpServer;
     use crate::types::NowForAgentParams;
 
-    /// A now-query that references every param the tool binds, selects `gate =
-    /// 'G7'`, and carries the per-block `:REQUIRES:` aggregate. NO hard-coded
-    /// tool SQL would ever choose G7 — that is how these tests show the BLOCK
-    /// is what executes.
-    const NOW_QUERY_SQL: &str = "SELECT b.* FROM block b
-LEFT JOIN block_requires br ON br.block_id = b.id
-LEFT JOIN block bl ON bl.id = br.required_id
-WHERE json_extract(b.properties, '$.task_state') IN ($state_todo, $state_doing)
-  AND json_extract(b.properties, '$.gate') = 'G7'
-  AND ( json_extract(b.properties, '$.assigned-to') IS NULL OR json_extract(b.properties, '$.assigned-to') = $agent_id )
-  AND ( EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'agent') OR NOT EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'human-only') )
-GROUP BY b.id
-HAVING count(br.required_id) = sum(iif(COALESCE(json_extract(bl.properties, '$.task_state'), '') = 'DONE', 1, 0))
-ORDER BY CASE WHEN json_extract(b.properties, '$.assigned-to') = $agent_id THEN 0 ELSE 1 END, json_extract(b.properties, '$.priority'), json_extract(b.properties, '$.effort'), b.id
-LIMIT $limit";
+    /// The SQL that the tool tells its callers to copy, with `gate = 'G7'`. NO
+    /// hard-coded tool SQL would ever choose G7: that is how these tests show
+    /// the BLOCK is what executes.
+    fn now_query_sql() -> String {
+        minimal_now_query_sql().replace("'G1'", "'G7'")
+    }
 
     /// A block tagged `agent`, so the requirement check is the only thing that
     /// can keep it out of the result.
@@ -8093,17 +8123,75 @@ LIMIT $limit";
             .await
     }
 
+    /// An example per reason, because the reasons are a closed list; the
+    /// property of the ranking draws the vaults.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rank_tasks_answers_with_the_reason_of_each_waiting_task() {
+        let engine = fresh_engine().await;
+        seed_now_query(&engine, "SELECT 1").await;
+        let tasks = [
+            "block:a", "block:b", "block:c", "block:d", "block:e", "block:f",
+        ];
+        for task in tasks {
+            seed_block(&engine, task, "TODO", "G7").await;
+        }
+        for (task, required) in [
+            ("block:b", "block:a"),
+            ("block:c", "block:never-ingested"),
+            ("block:d", NOW_QUERY_SOURCE_BLOCK),
+            ("block:e", "block:f"),
+            ("block:f", "block:e"),
+        ] {
+            require(&engine, task, required).await;
+        }
+        await_projected(&engine, &tasks).await;
+
+        let result = server(engine).rank_tasks().await.expect("an answer");
+        let answer = json_of(&result);
+        let waits = |task: &str, target: &str, reason: &str, circle: &[&str]| {
+            serde_json::json!({
+                "block_id": task,
+                "label": task,
+                "open_targets": [{"block_id": target, "reason": reason, "circle": circle}],
+            })
+        };
+        let circle = ["block:e", "block:f"];
+        let mut waiting = answer["waiting"].as_array().expect("waiting").clone();
+        waiting.sort_by_key(|task| task["block_id"].to_string());
+        assert_eq!(
+            waiting,
+            [
+                waits("block:b", "block:a", "open_task", &[]),
+                waits("block:c", "block:never-ingested", "target_missing", &[]),
+                waits(
+                    "block:d",
+                    NOW_QUERY_SOURCE_BLOCK,
+                    "target_without_state",
+                    &[]
+                ),
+                waits("block:e", "block:f", "circle", &circle),
+                waits("block:f", "block:e", "circle", &circle),
+            ]
+        );
+        let ranked = answer["tasks"].as_array().expect("tasks");
+        assert_eq!(ranked.len(), 1, "{ranked:?}");
+        assert_eq!(ranked[0]["block_id"], "block:a");
+    }
+
+    fn json_of(result: &rmcp::model::CallToolResult) -> serde_json::Value {
+        let text = match &result.content[0].raw {
+            rmcp::model::RawContent::Text(t) => &t.text,
+            other => panic!("expected a text result, got {other:?}"),
+        };
+        serde_json::from_str(text).expect("tool output is JSON")
+    }
+
     /// The ids the tool returned, as the agent would see them.
     async fn served_ids(server: &HolonMcpServer, agent_id: &str) -> Vec<String> {
         let result = call_now_for_agent(server, agent_id)
             .await
             .expect("now_for_agent must answer");
-        let text = match &result.content[0].raw {
-            rmcp::model::RawContent::Text(t) => t.text.clone(),
-            other => panic!("expected a text result, got {other:?}"),
-        };
-        let parsed: serde_json::Value = serde_json::from_str(&text).expect("tool output is JSON");
-        parsed["rows"]
+        json_of(&result)["rows"]
             .as_array()
             .expect("rows array")
             .iter()
@@ -8164,7 +8252,7 @@ LIMIT $limit";
     #[tokio::test(flavor = "multi_thread")]
     async fn executes_the_vault_block_and_withholds_a_dangling_requires_target() {
         let engine = fresh_engine().await;
-        seed_now_query(&engine, NOW_QUERY_SQL).await;
+        seed_now_query(&engine, &now_query_sql()).await;
         for dep in ["block:done-dep", "block:done-dep-2"] {
             seed_block(&engine, dep, "DONE", "G7").await;
         }

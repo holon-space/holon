@@ -263,7 +263,7 @@ impl ServerHandler for BrowserRelayServer {
         _: Option<PaginatedRequestParam>,
         _: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
-        let router = HolonMcpServer::tool_router_ui() + HolonMcpServer::tool_router_backend();
+        let router = HolonMcpServer::tool_router_ui() + crate::tools::backend_tools();
         #[cfg(debug_assertions)]
         let router = router + HolonMcpServer::tool_router_reset();
         let tools = router.list_all();
