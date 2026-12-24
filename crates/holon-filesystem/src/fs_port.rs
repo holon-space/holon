@@ -478,20 +478,23 @@ impl FileSystem for RealFileSystem {
     }
 }
 
-/// Whether the file systems of this host accept `name` by its length: APFS and
-/// NTFS count UTF-16 units, Linux file systems count bytes.
-pub(crate) fn fits_in_a_name(name: &std::ffi::OsStr) -> bool {
+/// Whether the file system at the folder of `path` takes a name as long as that
+/// of `path`. Linux file systems count 255 bytes, APFS 255 UTF-16 units, and a
+/// disk of the one kind can be mounted on the other host, so between the two
+/// counts the folder itself is asked.
+fn takes_name_of(path: &Path) -> bool {
     const LIMIT: usize = 255;
-    let units = match cfg!(any(target_vendor = "apple", windows)) {
-        true => name.to_string_lossy().encode_utf16().count(),
-        false => name.len(),
-    };
-    units <= LIMIT
+    let name = path.file_name().expect("a temp path has a file name");
+    name.len() <= LIMIT
+        || name.to_string_lossy().encode_utf16().count() <= LIMIT
+            && path.parent().is_some_and(Path::is_dir)
+            && !std::fs::symlink_metadata(path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidFilename)
 }
 
 /// Marks a name as the temp half of an in-flight atomic replacement. The ONE
 /// place the convention is written down: [`atomic_temp_path`] builds with it,
-/// [`atomic_temp_target`] reads it back.
+/// [`carried_name`] reads it back.
 const ATOMIC_TEMP_INFIX: &str = ".holon-tmp-";
 
 /// Sibling temp path for an atomic replacement of `path`.
@@ -507,22 +510,10 @@ pub fn atomic_temp_path(path: &Path) -> std::io::Result<PathBuf> {
     use std::hash::BuildHasher;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
-    let name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("atomic write target has no file name: {}", path.display()),
-        )
-    })?;
     let unique = KEY
         .get_or_init(std::hash::RandomState::new)
         .hash_one(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let mut temp = std::ffi::OsString::from(".");
-    temp.push(name);
-    temp.push(format!(
-        "{ATOMIC_TEMP_INFIX}{}-{unique}",
-        std::process::id()
-    ));
-    Ok(path.with_file_name(temp))
+    temp_path(path, &format!("{}-{unique}", std::process::id()))
 }
 
 /// The temp path of the exchange that writes `path`. One per file, so the boot
@@ -530,35 +521,99 @@ pub fn atomic_temp_path(path: &Path) -> std::io::Result<PathBuf> {
 /// time. Its pid field is 0, which no user process has. Anyone may put a file
 /// there, so it is read only with [`FileSystem::read_exchange_slot`].
 pub fn swap_temp_path(path: &Path) -> std::io::Result<PathBuf> {
+    temp_path(path, "0-0")
+}
+
+/// The temp path beside `path` that carries its name, or [`hashed_name`] when
+/// the whole would be too long for a file name. [`name_key`] decides that, so
+/// all spellings of one file agree.
+fn temp_path(path: &Path, unique: &str) -> std::io::Result<PathBuf> {
     let name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("exchange target has no file name: {}", path.display()),
+            format!("write target has no file name: {}", path.display()),
         )
     })?;
-    let mut temp = std::ffi::OsString::from(".");
-    temp.push(name);
-    temp.push(format!("{ATOMIC_TEMP_INFIX}0-0"));
-    Ok(path.with_file_name(temp))
+    let carrying = |carried: &std::ffi::OsStr| {
+        let mut temp = std::ffi::OsString::from(".");
+        temp.push(carried);
+        temp.push(format!("{ATOMIC_TEMP_INFIX}{unique}"));
+        path.with_file_name(temp)
+    };
+    let shared = carrying(&name_key(name));
+    if !takes_name_of(&shared) {
+        return Ok(carrying(hashed_name(name).as_ref()));
+    }
+    let full = carrying(name);
+    // A few rare letters (U+2F804) are longer than their key.
+    Ok(if takes_name_of(&full) { full } else { shared })
 }
 
-/// The target `temp` is on its way to, or `None` when `temp` is not the temp
-/// half of one of our atomic replacements.
-///
-/// The filesystem watcher needs this: our replacement reaches it as a rename,
-/// and without recognizing the source half it reads the write as a document
-/// being re-homed (see `RenamePairing`).
-pub fn atomic_temp_target(temp: &Path) -> Option<PathBuf> {
+/// Whether the file systems of this host name one file by all spellings of a
+/// name that differ in letter case and Unicode normalization.
+const ONE_FILE_BY_ALL_SPELLINGS: bool = cfg!(any(target_vendor = "apple", windows));
+
+/// Stands for a file name that is too long to be carried. No page file has
+/// such a name, as it has no extension.
+fn hashed_name(name: &std::ffi::OsStr) -> String {
+    use sha2::Digest;
+    format!(
+        "~{}",
+        hex::encode(sha2::Sha256::digest(name_key(name).as_encoded_bytes()))
+    )
+}
+
+/// What the names that reach one file share: the start may read a page's name
+/// in another spelling than the write used.
+fn name_key(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    match ONE_FILE_BY_ALL_SPELLINGS {
+        true => holon_api::caseless_fold(&name.to_string_lossy()).into(),
+        false => name.to_owned(),
+    }
+}
+
+/// The part of the name of `temp` that stands for its target, or `None` when
+/// `temp` is not the temp half of one of our atomic replacements.
+fn carried_name(temp: &Path) -> Option<&str> {
     let name = temp.file_name()?.to_str()?;
     let stem = name.strip_prefix('.')?;
-    let (target, unique) = stem.rsplit_once(ATOMIC_TEMP_INFIX)?;
+    let (carried, unique) = stem.rsplit_once(ATOMIC_TEMP_INFIX)?;
     let (pid, counter) = unique.split_once('-')?;
-    let minted = !target.is_empty()
+    let minted = !carried.is_empty()
         && !pid.is_empty()
         && !counter.is_empty()
         && pid.bytes().all(|b| b.is_ascii_digit())
         && counter.bytes().all(|b| b.is_ascii_digit());
-    minted.then(|| temp.with_file_name(target))
+    minted.then_some(carried)
+}
+
+/// Whether `temp` is the temp half of one of our atomic replacements.
+///
+/// The filesystem watcher needs this: our replacement reaches it as a rename,
+/// and without recognizing the source half it reads the write as a document
+/// being re-homed (see `RenamePairing`).
+pub fn is_atomic_temp(temp: &Path) -> bool {
+    carried_name(temp).is_some()
+}
+
+/// Whether `temp` is the temp half of an atomic replacement of `target`.
+pub fn is_atomic_temp_of(temp: &Path, target: &Path) -> bool {
+    let (Some(carried), Some(name)) = (carried_name(temp), target.file_name()) else {
+        return false;
+    };
+    temp.parent() == target.parent()
+        && (name_key(carried.as_ref()) == name_key(name) || carried == hashed_name(name))
+}
+
+/// The target whose name `temp` carries in full, or `None` when `temp` is no
+/// temp half of ours or its target's name was too long to carry; ask
+/// [`is_atomic_temp_of`] about a known target.
+pub fn atomic_temp_target(temp: &Path) -> Option<PathBuf> {
+    let carried = carried_name(temp)?;
+    let is_hash = carried
+        .strip_prefix('~')
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    (!is_hash).then(|| temp.with_file_name(carried))
 }
 
 /// A file-replacement step that bears on durability, as seen by

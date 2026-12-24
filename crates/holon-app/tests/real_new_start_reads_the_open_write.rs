@@ -9,7 +9,9 @@
 //! and the Intent of a page that waits, read back from the database file
 //!
 //! Example-based: the input space is the two ways to end times the two ways to
-//! start, and the test runs all of them.
+//! start, and the test runs all of them. The length and the spelling of the
+//! title are drawn in holon-filesystem (`a_long_title_is_written`); here are
+//! the two that change the name of the slot.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -42,7 +44,7 @@ use holon_loro::owner_identity::OwnerCustody;
 use holon_loro::share_credentials::ShareCredentials;
 use holon_secrets::KeychainStore;
 
-const SHARED: &str = "#+TITLE: Shared\n#+ID: rs-shared\n* First\n:PROPERTIES:\n:ID: \
+const SHARED: &str = "#+ID: rs-shared\n* First\n:PROPERTIES:\n:ID: \
                       rs-first\n:END:\n* Second\n:PROPERTIES:\n:ID: rs-second\n:END:\n";
 const WAITING: &str = "#+TITLE: Waiting\n#+ID: rs-waiting\n* Third\n:PROPERTIES:\n:ID: \
                        rs-third\n:END:\n";
@@ -81,7 +83,7 @@ impl KeychainStore for FolderKeychain {
 }
 
 #[derive(Clone)]
-struct Place(PathBuf);
+struct Place(PathBuf, String);
 
 impl Place {
     fn vault(&self) -> PathBuf {
@@ -91,7 +93,10 @@ impl Place {
         self.0.join("state")
     }
     fn page(&self) -> PathBuf {
-        self.vault().join("Shared.org")
+        self.vault().join(format!("{}.org", self.1))
+    }
+    fn page_row(&self) -> String {
+        holon_api::EntityUri::file(&format!("{}.org", self.1)).to_string()
     }
     fn waiting(&self) -> PathBuf {
         self.vault().join("waiting").join("Waiting.org")
@@ -204,8 +209,11 @@ async fn stored(place: &Place) -> String {
     let rows = query(
         place,
         &[
-            "SELECT id, document_id, content_hash = '', base_hash, exchange_inode FROM file \
-             WHERE id LIKE '%Shared.org' OR id LIKE '%Waiting.org' ORDER BY id",
+            &format!(
+                "SELECT id, document_id, content_hash = '', base_hash, exchange_inode FROM file \
+                 WHERE id = '{}' OR id LIKE '%Waiting.org' ORDER BY id",
+                place.page_row()
+            ),
             "SELECT id, content FROM block_raw WHERE id LIKE 'block:rs-%' ORDER BY id",
         ],
     );
@@ -235,7 +243,7 @@ fn query(place: &Place, sql: &[&str]) -> Vec<String> {
 /// of the file and no exchange, and no Intent file is left.
 fn assert_nothing_open(place: &Place) {
     for (row, path) in [
-        ("file:Shared.org", place.page()),
+        (place.page_row().as_str(), place.page()),
         ("file:waiting/Waiting.org", place.waiting()),
     ] {
         let page = text(&path);
@@ -467,7 +475,7 @@ fn session_process() {
         return;
     };
     let role = std::env::var("RS_ROLE").unwrap();
-    let place = Place(PathBuf::from(dir));
+    let place = Place(PathBuf::from(dir), std::env::var("RS_TITLE").unwrap());
     runtime().block_on(async {
         match role.as_str() {
             "stop" => {
@@ -509,6 +517,7 @@ fn process(place: &Place, role: &str) -> Child {
         ])
         .arg("--nocapture")
         .env("RS_DIR", &place.0)
+        .env("RS_TITLE", &place.1)
         .env("RS_ROLE", role)
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -532,19 +541,19 @@ fn ends_well(place: &Place, role: &str) {
     assert!(status.success(), "{role}: {}", log_of(place, role));
 }
 
-fn new_place() -> (tempfile::TempDir, Place) {
+fn new_place(title: &str) -> (tempfile::TempDir, Place) {
     let dir = tempfile::tempdir().unwrap();
-    let place = Place(std::fs::canonicalize(dir.path()).unwrap());
+    let place = Place(std::fs::canonicalize(dir.path()).unwrap(), title.into());
     std::fs::create_dir_all(place.waiting().parent().unwrap()).unwrap();
     std::fs::create_dir_all(place.state()).unwrap();
-    std::fs::write(place.page(), SHARED).unwrap();
+    std::fs::write(place.page(), format!("#+TITLE: {title}\n{SHARED}")).unwrap();
     std::fs::write(place.waiting(), WAITING).unwrap();
     (dir, place)
 }
 
-fn new_process_ends_the_write_as_a_restart_inside_does(end: &str) {
+fn new_process_ends_the_write_as_a_restart_inside_does(end: &str, title: &str) {
     let rt = runtime();
-    let (_dir, place) = new_place();
+    let (_dir, place) = new_place(title);
     if end == "crash" {
         let mut first = process(&place, "crash");
         let began = Instant::now();
@@ -586,7 +595,7 @@ fn new_process_ends_the_write_as_a_restart_inside_does(end: &str) {
     assert_eq!(rt.block_on(outcome(&place)), new);
     assert_nothing_open(&place);
 
-    let (_dir, place) = new_place();
+    let (_dir, place) = new_place(title);
     let inside = format!("{end}-inside");
     ends_well(&place, &inside);
     println!("RS {inside} log:\n{}", log_of(&place, &inside));
@@ -606,10 +615,30 @@ fn new_process_ends_the_write_as_a_restart_inside_does(end: &str) {
 
 #[test]
 fn after_a_stop() {
-    new_process_ends_the_write_as_a_restart_inside_does("stop");
+    new_process_ends_the_write_as_a_restart_inside_does("stop", "Shared");
 }
 
 #[test]
 fn after_a_kill() {
-    new_process_ends_the_write_as_a_restart_inside_does("crash");
+    new_process_ends_the_write_as_a_restart_inside_does("crash", "Shared");
+}
+
+/// The name of the page fits the file system, that of its exchange slot does
+/// not when it holds the whole title.
+#[test]
+fn after_a_kill_with_a_long_title() {
+    new_process_ends_the_write_as_a_restart_inside_does("crash", &"a".repeat(245));
+}
+
+/// A Mac names one file by the composed and the decomposed letters, and only
+/// the composed title leaves room for the full name of the slot there.
+#[test]
+fn after_a_kill_with_a_long_title_in_two_spellings() {
+    let title = format!(
+        "{}{}{}",
+        "a".repeat(230),
+        "\u{e4}".repeat(2),
+        "a\u{308}".repeat(3)
+    );
+    new_process_ends_the_write_as_a_restart_inside_does("crash", &title);
 }

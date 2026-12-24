@@ -233,12 +233,12 @@ fn notify_event_to_signals(
 /// irrelevant while the target `To` claims whatever `From` happens to be
 /// pending — turning the most frequent signal in the system into a re-home of
 /// an unrelated document. So a temp `From` ARMS a self-replacement instead
-/// ([`fs_port::atomic_temp_target`]), and the matching `To` is emitted as the
+/// ([`fs_port::is_atomic_temp`]), and the matching `To` is emitted as the
 /// plain write it is, leaving the pending `From` untouched.
 #[derive(Debug, Default)]
 pub struct RenamePairing {
     pending_from: Option<(PathBuf, Instant)>,
-    /// Targets of in-flight atomic replacements, armed by their temp `From`
+    /// Temp paths of in-flight atomic replacements, armed by their `From`
     /// half. Several can be in flight at once (one per file being written).
     self_replacements: Vec<(PathBuf, Instant)>,
 }
@@ -298,7 +298,7 @@ impl RenamePairing {
         self_replacements.retain(|(_, at)| now.duration_since(*at) < RENAME_PAIR_WINDOW);
         match signal {
             RawFsSignal::RenameBoth { from, to } => {
-                if crate::fs_port::atomic_temp_target(from).as_deref() == Some(to.as_path()) {
+                if crate::fs_port::is_atomic_temp_of(from, to) {
                     // Our own replacement, delivered pre-paired (inotify).
                     out.push((to.clone(), FileChangeKind::Create));
                 } else {
@@ -309,12 +309,12 @@ impl RenamePairing {
                 }
             }
             RawFsSignal::RenameFrom(p) => {
-                if let Some(target) = crate::fs_port::atomic_temp_target(p) {
+                if crate::fs_port::is_atomic_temp(p) {
                     // OUR write-back's source half. It must not become a
                     // pending rename source, and — the whole point — it must
                     // not leave an unrelated pending `From` exposed to its `To`
                     // half below.
-                    self_replacements.push((target, now));
+                    self_replacements.push((p.clone(), now));
                 } else if is_relevant(p) {
                     // A new source side. Supersede any existing pending,
                     // flushing it as a Remove (a distinct file that moved and
@@ -333,7 +333,10 @@ impl RenamePairing {
             RawFsSignal::RenameTo(p) => {
                 if !is_relevant(p) {
                     // Irrelevant target side: ignore, do NOT touch pending.
-                } else if self_replacements.iter().any(|(t, _)| t == p) {
+                } else if self_replacements
+                    .iter()
+                    .any(|(temp, _)| crate::fs_port::is_atomic_temp_of(temp, p))
+                {
                     // A write of `p`, not a rename onto it: emit what an
                     // in-place write emitted and leave the pending `From` for
                     // its own `To`. The slot stays armed so the duplicate `To`

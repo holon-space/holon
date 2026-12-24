@@ -158,8 +158,8 @@ fn file_name(path: &Path) -> &str {
 
 #[test]
 fn a_temp_name_is_accepted_where_its_target_is() {
-    let dir = tempfile::tempdir().unwrap();
     for_each_name(|name| {
+        let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join(name);
         std::fs::write(&target, "* page\n")
             .map_err(|e| TestCaseError::fail(format!("no valid case: {e}")))?;
@@ -178,10 +178,11 @@ fn a_temp_name_is_accepted_where_its_target_is() {
                 .open(temp);
             prop_assert!(made.is_ok(), "{temp:?}: {:?}", made.err());
         }
-        prop_assert_eq!(walk_directory(dir.path()).files, [target.clone()]);
-        for path in [&target, &slot, &staged[0]] {
-            std::fs::remove_file(path).unwrap();
-        }
+        let pages: &[PathBuf] = match name.starts_with('.') {
+            true => &[],
+            false => std::slice::from_ref(&target),
+        };
+        prop_assert_eq!(walk_directory(dir.path()).files, pages);
         Ok(())
     });
 }
@@ -197,8 +198,9 @@ fn fits(name: &str, end: &str) -> bool {
 /// the name that version gave it.
 #[test]
 fn a_temp_name_that_fits_carries_its_target_in_full() {
+    let dir = tempfile::tempdir().unwrap();
     for_each_name(|name| {
-        let target = Path::new("/vault").join(name);
+        let target = dir.path().join(name);
         let full = format!(".{name}.holon-tmp-0-0");
         let slot = swap_temp_path(&target).unwrap();
         prop_assert_eq!(file_name(&slot) == full, fits(name, ".holon-tmp-0-0"));
@@ -342,7 +344,7 @@ fn a_page_with_a_long_title_is_written() {
                 assert_eq!(fs.read_to_string(&page).await?, "* replaced\n", "{which}");
                 assert_eq!(
                     fs.list_dir(dir.path())?,
-                    [page.clone()],
+                    std::slice::from_ref(&page),
                     "{which}: files left"
                 );
                 fs.remove(&page).await
@@ -453,8 +455,8 @@ fn a_replacement_of_a_long_page_takes_no_rename_of_another() {
         if !name.ends_with(".org") || name.starts_with('.') {
             return Ok(());
         }
-        // The user's page starts as the written one does.
-        let to = format!("{}~.org", name.chars().take(100).collect::<String>());
+        // The user's page has the same start; no drawn name has a z.
+        let to = format!("{}z.org", name.chars().take(100).collect::<String>());
         for how in kinds.iter().flat_map(|a| kinds.map(|b| [*a, b])) {
             for order in &orders {
                 let long = told(["a.org", &to], name, how, order);

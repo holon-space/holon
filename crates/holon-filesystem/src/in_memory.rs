@@ -149,8 +149,13 @@ impl State {
 
 /// The refusal of a real folder of this host, by the same error kind.
 fn refuse_too_long(path: &Path) -> std::io::Result<()> {
-    let name = path.file_name().unwrap_or_default();
-    match crate::fs_port::fits_in_a_name(name) {
+    const LIMIT: usize = 255;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let units = match cfg!(target_vendor = "apple") {
+        true => name.encode_utf16().count(),
+        false => name.len(),
+    };
+    match units <= LIMIT {
         true => Ok(()),
         false => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidFilename,
