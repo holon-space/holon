@@ -6579,6 +6579,7 @@ async fn another_file_at_the_slot_stops_only_its_page(
     run.reopen(false).await?;
     let started = scan(&mut run.controller, &run.v).await;
     started.map_err(|e| format!("premise: the start gives {e}"))?;
+    run.the_start_leaves_the_slot(&before.0[&slot], calls)?;
     if !page_on_disk {
         // The boot's sweep cannot write the page file past the slot.
         let driven = run.controller.drive_writeback_net().await;
@@ -6588,7 +6589,6 @@ async fn another_file_at_the_slot_stops_only_its_page(
             return Err(format!("no notice for a page that waits: {shown:?}"));
         }
     }
-    run.the_start_leaves_the_slot(&before.0[&slot], calls)?;
     let edit = format!(":PROPERTIES:\n:ID: {OTHER_PAGE}\n:END:\n#+TITLE: Other\n* other edit\n");
     std::fs::write(run.other_page_path(), edit).map_err(|e| format!("write Other.org: {e}"))?;
     run.see_other_page().await?;
@@ -6618,11 +6618,14 @@ async fn another_file_at_the_slot_stops_only_its_page(
     }
     match page_on_disk {
         true => run.watch().await?,
-        false => run
-            .controller
-            .drive_writeback_net()
-            .await
-            .map_err(|e| format!("drive the net: {e:#}"))?,
+        false => {
+            tokio::time::sleep(holon_filesystem::writeback_net::CATCH_UP_BACKOFF).await;
+            let driven = run.controller.drive_writeback_net().await;
+            driven.map_err(|e| format!("drive the net: {e:#}"))?;
+            if !run.v.path.exists() {
+                return Err("the page has no file after the slot is free".to_string());
+            }
+        }
     }
     let page = run.v.path.display().to_string();
     let after = &run.v.disclosures.calls()[calls..];
