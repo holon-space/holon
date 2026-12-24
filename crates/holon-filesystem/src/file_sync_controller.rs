@@ -1514,6 +1514,15 @@ impl FileSyncController {
         }
     }
 
+    /// Before the first file: a step the disk does not take ends after
+    /// `attempts` tries.
+    #[cfg(feature = "crash-injection")]
+    pub fn try_at_most(&mut self, attempts: u32) {
+        use crate::writeback_net as wn;
+        self.net = holon_net_shell::Shell::new(wn::net_with_retry(wn::CATCH_UP_BACKOFF, attempts))
+            .expect("the write-back net loads");
+    }
+
     /// Enter initial-scan mode: the per-file feed barriers (sites A and C in
     /// `on_file_changed`) buffer their expected ids instead of waiting, so the
     /// cold-boot vault ingests without N×(≤2s) feed round-trips. Must be paired

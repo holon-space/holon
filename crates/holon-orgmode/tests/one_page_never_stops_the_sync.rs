@@ -1155,6 +1155,7 @@ async fn run(steps: &[Step]) {
                 Step::MakePageUnanswered(p, fails) => {
                     pages[p].make_page_unanswered(&mut v, &fs, fails).await
                 }
+                Step::MakePageBesideSave(p, _) if !pages[p].is_line => {}
                 Step::MakePageBesideSave(p, line) => {
                     pages[p].make_page_beside_save(&mut v, n, line).await
                 }
@@ -1227,6 +1228,7 @@ fn step() -> impl Strategy<Value = Step> {
         3 => (0..PAGES).prop_map(Step::MakeLine),
         2 => (0..PAGES).prop_map(Step::MakePage),
         1 => (0..PAGES, fails.clone()).prop_map(|(p, f)| Step::MakePageUnanswered(p, f)),
+        1 => (0..PAGES).prop_map(|p| Step::MakePageBesideSave(p, UserLine::New)),
         3 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::Edit(p, w)),
         3 => (0..PAGES).prop_map(Step::Lose),
         3 => (0..PAGES, 0..PAGES, 0u8..3)
@@ -1446,6 +1448,12 @@ fn a_new_page_whose_path_gives_no_answer_stops_no_other_page() {
 fn a_file_that_gives_no_answer_at_the_start_stops_no_other_page() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         check(&[Step::SavedWhileClosed(0, Text::Line(1), fails)]);
+        // The start after a crash finds an edit of Holon whose file has no
+        // recorded hash.
+        for edited in 0..PAGES {
+            let start = Step::SavedWhileClosed(0, Text::Line(1), fails);
+            check(&[Step::Edit(edited, 7), start, Step::Restart]);
+        }
         for text in [Text::Line(0), Text::Line(1), Text::Unreadable] {
             check(&[Step::MakeLine(0), Step::SavedWhileClosed(0, text, fails)]);
         }
@@ -1459,6 +1467,48 @@ fn a_new_name_whose_path_gives_no_answer_stops_no_other_page() {
             check(&[Step::NewNames(fails, again)]);
         }
     }
+}
+
+/// The user knows of the save that Holon has not read, also when Holon makes no
+/// more tries, and the next save is read.
+#[tokio::test]
+async fn a_file_that_gave_no_answer_to_the_last_try_keeps_its_notice() {
+    let mut v = vault();
+    let fs = Arc::new(CountedReads::default());
+    v.controller = v.restart_over(fs.clone());
+    v.controller.try_at_most(3);
+    let path = v.path.clone();
+    read(&mut v, &path).await;
+    let other = write_other(&v, "at the start");
+    read(&mut v, &other).await;
+
+    write_other(&v, "not read");
+    fs.fails
+        .lock()
+        .unwrap()
+        .insert(other.clone(), Answer::NoRead);
+    for _ in 0..10 {
+        poll(&mut v).await;
+    }
+    let reads = fs.count();
+    poll(&mut v).await;
+    poll(&mut v).await;
+    assert_eq!(fs.count(), reads, "Holon makes more tries than its last");
+    let notice = open_stall(&v, &other).expect("no notice at rest");
+    assert!(notice.contains("Cannot read"), "{notice}");
+    assert_eq!(other_in_holon(&v), "at the start");
+
+    fs.fails.lock().unwrap().clear();
+    for _ in 0..3 {
+        poll(&mut v).await;
+    }
+    let taken = other_in_holon(&v) == "not read";
+    assert_eq!(taken, open_stall(&v, &other).is_none());
+
+    write_other(&v, "saved again");
+    poll(&mut v).await;
+    assert_eq!(other_in_holon(&v), "saved again");
+    assert_eq!(open_stall(&v, &other), None);
 }
 
 /// The write of the page that held the line needs no text of the refused file.

@@ -306,6 +306,11 @@ pub fn net() -> NetDef {
 /// [`net`] with `backoff` between the tries of a catch-up the disk does not
 /// take, so a test can hold a retry pending for as long as it runs.
 pub fn net_with_backoff(backoff: Duration) -> NetDef {
+    net_with_retry(backoff, CATCH_UP_ATTEMPTS)
+}
+
+/// [`net_with_backoff`] with `attempts` tries, so a test can see the last one.
+pub fn net_with_retry(backoff: Duration, attempts: u32) -> NetDef {
     holon_net::exec::new_net()
         .register(DISK_CHANGED, Class::Process)
         .register(ON_DISK, Class::Process)
@@ -330,10 +335,10 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
             .fact(ON_DISK)
             .fact(SLUG_INPUT_CHANGED)
             .fact(TRIED)
-            .retry(backoff, CATCH_UP_ATTEMPTS),
+            .retry(backoff, attempts),
         )
-        .transition(catch_up(CATCH_UP_INGEST, disk_moved, backoff))
-        .transition(catch_up(CATCH_UP_WRITE, store_moved, backoff))
+        .transition(catch_up(CATCH_UP_INGEST, disk_moved, backoff, attempts))
+        .transition(catch_up(CATCH_UP_WRITE, store_moved, backoff, attempts))
         .transition(
             TransitionDef::new(
                 RECHECK_SLUG,
@@ -356,7 +361,7 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
             .fact(HELD)
             .fact(DISK_CHANGED)
             .fact(SLUG_REFUSED)
-            .retry(backoff, CATCH_UP_ATTEMPTS),
+            .retry(backoff, attempts),
         )
         .transition(
             TransitionDef::new(RESUME, Trigger::Auto, Arc::new(resume), Body::pure(resumed))
@@ -384,6 +389,7 @@ fn catch_up(
     name: &str,
     guard: fn(&mut Reader<'_>, &Subject) -> Option<Content>,
     backoff: Duration,
+    attempts: u32,
 ) -> TransitionDef {
     TransitionDef::new(
         name,
@@ -407,7 +413,7 @@ fn catch_up(
     .fact(DISK_CHANGED)
     .fact(SLUG_REFUSED)
     .fact(TRIED)
-    .retry(backoff, CATCH_UP_ATTEMPTS)
+    .retry(backoff, attempts)
 }
 
 /// A remedy the user fires on a refusal. It reads `Base` and `OnDisk` as well
