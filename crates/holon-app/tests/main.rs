@@ -89,6 +89,7 @@ mod undo_precondition_id_scheme;
 mod vault_file_delete_after_ingest;
 mod vault_home_type_profile;
 mod vault_lock;
+mod waiting_notices_pbt;
 
 #[path = "../../holon-turso/tests/actor_end.rs"]
 mod actor_end;
