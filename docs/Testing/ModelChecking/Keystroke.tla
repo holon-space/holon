@@ -148,7 +148,7 @@ Joined(old, new) ==
 \* TypedWrites::op, before their call of advance.
 Enqueue(turns, t) ==
     LET on == {i \in DOMAIN turns : t.w.b \in Touches(turns[i].w)}
-        at == CHOOSE i \in on : \A j \in on : j <= i
+        at == IF on = {} THEN 0 ELSE CHOOSE i \in on : \A j \in on : j <= i
     IN IF IsText(t.w) /\ on # {} /\ IsText(turns[at].w) /\ turns[at].w.c = t.bf
        THEN [turns EXCEPT ![at] = Joined(@, t)]
        ELSE Append(turns, t)
