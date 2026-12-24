@@ -28,10 +28,9 @@
 # Copy it verbatim from the failing case's `[pbt-telemetry] {... "wiring": {...} ...}` line
 # or its `[wide-e2e wiring] drawn:` line. Omit the field to replay over the fixed
 # `wide_e2e_ref()` (the `full_headless` wiring) exactly as before.
-# `wide_e2e_ref_for` also reads env: HOLON_FOLDER_COMPANION_SEED seeds extra blocks and
-# PBT_MUTABLE_TEXT changes editor semantics. Record them in the optional `environment` field
-# ({"env_flags": {...}}) if you author under either; the driver compares it against the live env
-# and PANICS on a mismatch. Omit it under the default (both unset) — the common case.
+# `wide_e2e_ref_for` also reads env: HOLON_FOLDER_COMPANION_SEED seeds extra blocks. Record it in
+# the optional `environment` field ({"env_flags": {...}}) if you author under it; the driver
+# compares it against the live env and PANICS on a mismatch. Omit it when unset — the common case.
 # `locks` (REQUIRED) names the catalog invariant(s) the case's bug breaks. The replay checks only
 # those plus the fixed floor (`LOCK_FLOOR`, docs/Testing/HandAuthoredRegressions.md), and fails
 # when a locked invariant is `Skipped` at every checkpoint.

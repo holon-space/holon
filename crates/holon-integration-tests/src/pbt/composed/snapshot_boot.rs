@@ -64,11 +64,7 @@ pub struct BootKey {
 }
 
 /// The environment variables the first boot reads.
-const BOOT_ENV: [&str; 3] = [
-    "HOLON_FOLDER_COMPANION_SEED",
-    "PBT_MUTABLE_TEXT",
-    "HOLON_SOAK_SEED_BLOCKS",
-];
+const BOOT_ENV: [&str; 2] = ["HOLON_FOLDER_COMPANION_SEED", "HOLON_SOAK_SEED_BLOCKS"];
 
 impl BootKey {
     pub fn of(ref_state: &ReferenceState) -> Self {

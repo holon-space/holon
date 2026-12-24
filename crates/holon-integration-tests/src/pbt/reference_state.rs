@@ -1567,13 +1567,6 @@ impl ReferenceState {
                 >()]))
     }
 
-    pub fn mutable_text_enabled() -> bool {
-        std::env::var("PBT_MUTABLE_TEXT")
-            .ok()
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false)
-    }
-
     /// Close the active editor. It commits NOTHING: every keystroke transition
     /// already committed, and a buffer that still diverges from the stored
     /// surface is prod's own trailing-whitespace echo, which prod deliberately

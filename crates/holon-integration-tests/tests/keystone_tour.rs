@@ -117,7 +117,6 @@ const NOT_TOURED: &[(&str, &str)] = &[
         "DeliverBlockContent",
         "only meaningful in a windowed frontend",
     ),
-    ("PeerCharEdit", "not migrated to the composed harness"),
     (
         "StructuralKeyBurst",
         "hand-authored cases only; its precondition refuses every other context",

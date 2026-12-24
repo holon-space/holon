@@ -104,6 +104,7 @@ pub enum Reason {
     NoPeersAvailable,
     PeerIndexOutOfBounds,
     PeerBlockMissing,
+    PeerTextPositionOutOfBounds,
     PeerEditSourceBlockViolation,
 
     // ---------- navigation ----------
@@ -258,6 +259,7 @@ impl Reason {
             | Reason::NoPeersAvailable
             | Reason::PeerIndexOutOfBounds
             | Reason::PeerBlockMissing
+            | Reason::PeerTextPositionOutOfBounds
             | Reason::PeerEditSourceBlockViolation
             | Reason::NoHomeSettingBlock
             | Reason::NoUndoHistory

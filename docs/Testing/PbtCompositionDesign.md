@@ -489,8 +489,8 @@ capability, = `wiring.has_actor(UI)`). Consequently:
 - `PBT_REAL_EDITOR` / `ReferenceState::real_editor_enabled()` had one live effect —
   commit-on-blur in `blur_active_editor` — and that effect is **gone**: every
   keystroke transition commits, so blur commits nothing (ADR 0012 §5.2) and the
-  `HarnessEnv.real_editor` knob that gated it is removed with it. `fixture::CAPTURE_ENV_FLAGS` shrinks to
-  `["PBT_MUTABLE_TEXT"]` — plus `"HOLON_FOLDER_COMPANION_SEED"` (2026-07-26),
+  `HarnessEnv.real_editor` knob that gated it is removed with it. `fixture::CAPTURE_ENV_FLAGS` holds only
+  `"HOLON_FOLDER_COMPANION_SEED"`,
   which `wide_e2e_ref_for` consults to seed extra blocks into the reference
   state, so a capture and a replay disagreeing on it start from different states.
 

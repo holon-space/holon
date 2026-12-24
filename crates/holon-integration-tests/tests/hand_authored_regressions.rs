@@ -37,9 +37,7 @@
 //!
 //! `wide_e2e_ref_for` is NOT a pure function of that manifest, though. It also
 //! reads process env: `HOLON_FOLDER_COMPANION_SEED` (via
-//! `wide_e2e::folder_companion_enabled`) makes it seed extra blocks, and
-//! `PBT_MUTABLE_TEXT` (via `ReferenceState::mutable_text_enabled`) changes the
-//! reference's editor semantics. Both are in
+//! `wide_e2e::folder_companion_enabled`) makes it seed extra blocks. It is in
 //! `holon_pbt_core::fixture::CAPTURE_ENV_FLAGS`, and the `Fixture::environment`
 //! field records them; the driver compares the recording against the live env
 //! and panics on any difference, so a case captured under one flag set can
@@ -167,10 +165,9 @@ fn replay_case(case: HandAuthoredCase, checkpoints: &Checkpoints, locks: &Locks,
     let provenance = format!("hand-authored regression case {:?}", case.name);
     let initial_state = case_reference_state(&case);
     // `wide_e2e_ref_for` is NOT pure: `HOLON_FOLDER_COMPANION_SEED` makes it
-    // seed extra blocks and `PBT_MUTABLE_TEXT` changes the reference's
-    // editor semantics, so a byte-identical `initial_state` still yields
-    // different starting states under different flags. `environment` is
-    // where a capture records them; compare, never assume.
+    // seed extra blocks, so a byte-identical `initial_state` still yields
+    // another starting state with the flag set. `environment` is where a
+    // capture records it; compare, never assume.
     if let Some(report) = case
         .environment
         .mismatch_report(Some(&initial_state.harness.wiring))
