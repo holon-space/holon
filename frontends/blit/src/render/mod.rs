@@ -314,6 +314,7 @@ pub const TUI_SUPPORTED_WIDGETS: &[&str] = &[
     "board_lane",
     "checkbox",
     "badge",
+    "row_notice",
     "icon",
     "spacer",
     "block_ref",
@@ -398,13 +399,16 @@ fn render_widget<C: Gfx>(ui: Ui<'_, C>, node: &ReactiveViewModel, ctx: &mut Rend
             text(ui, glyph, Style::new(color));
         }
         "badge" => {
-            let content = node.prop_str("content").unwrap_or_default();
-            let label = if content.is_empty() {
-                node.prop_str("label").unwrap_or_default()
-            } else {
-                content
-            };
-            text(ui, &format!(" [{label}] "), Style::new(BADGE).bold());
+            if let Some(words) = node.badge_words() {
+                let mut col = ui.layout(flex::column());
+                for line in words.split('\n') {
+                    text(
+                        col.child().item(flex::item()),
+                        &format!(" [{line}] "),
+                        Style::new(BADGE).bold(),
+                    );
+                }
+            }
         }
         "icon" => {
             let symbol = node.prop_str("symbol").unwrap_or_else(|| "●".to_string());

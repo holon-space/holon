@@ -153,6 +153,7 @@ pub const TUI_SUPPORTED_WIDGETS: &[&str] = &[
     "board_lane",
     "checkbox",
     "badge",
+    "row_notice",
     "icon",
     "spacer",
     "block_ref",
@@ -696,19 +697,26 @@ fn render_badge(
     start_row: usize,
     start_col: usize,
 ) -> usize {
-    let content = node.prop_str("content").unwrap_or_default();
-    let label = node.prop_str("label").unwrap_or_default();
-    let display_inner = if !content.is_empty() { content } else { label };
-    let display = format!(" [{}] ", display_inner);
-    *ops += RenderOpCommon::MoveCursorPositionAbs(Pos::from((col(start_col), row(start_row))));
-    let texts = tui_styled_texts! {
-        tui_styled_text! {
-            @style: new_style!(color_fg: {tui_color!(hex "#FFFF00")} bold),
-            @text: &display
-        },
+    let Some(words) = node.badge_words() else {
+        return 0;
     };
-    render_tui_styled_texts_into(&texts, ops);
-    1
+    let mut rows = 0;
+    for line in words.split('\n') {
+        let display = format!(" [{line}] ");
+        *ops += RenderOpCommon::MoveCursorPositionAbs(Pos::from((
+            col(start_col),
+            row(start_row + rows),
+        )));
+        let texts = tui_styled_texts! {
+            tui_styled_text! {
+                @style: new_style!(color_fg: {tui_color!(hex "#FFFF00")} bold),
+                @text: &display
+            },
+        };
+        render_tui_styled_texts_into(&texts, ops);
+        rows += 1;
+    }
+    rows
 }
 
 fn render_icon(
@@ -1248,13 +1256,9 @@ fn estimate_width(node: &ReactiveViewModel) -> usize {
             .map(|s| display_width(&s) + 1)
             .unwrap_or(0),
         "checkbox" => 4,
-        "badge" => {
-            let inner = node
-                .prop_str("content")
-                .or_else(|| node.prop_str("label"))
-                .unwrap_or_default();
-            display_width(&inner) + 4
-        }
+        "badge" => node.badge_words().map_or(0, |words| {
+            words.split('\n').map(display_width).max().unwrap_or(0) + 4
+        }),
         "icon" => node
             .prop_str("symbol")
             .map(|s| display_width(&s) + 1)
@@ -1402,6 +1406,61 @@ mod builder_tests {
         let consumed = render_table_row(&node, &mut ops, 0, 0, 80);
         assert_eq!(consumed, 1);
         assert!(!format!("{ops:?}").contains("MoveCursorPositionAbs"));
+    }
+
+    /// One node over its whole life, as a frame of the ticker sees it. Not
+    /// drawn: `row_notices_follow_the_bus` draws the words, this adds the
+    /// paint.
+    #[test]
+    fn a_kept_notice_paints_its_words_only_while_the_bus_has_them() {
+        use futures::FutureExt;
+        use holon_conditions::Condition;
+        use holon_conditions::ConditionBus;
+        use holon_conditions::ConditionKind;
+        use holon_frontend::row_notices::RowNotices;
+
+        let bus = Arc::new(ConditionBus::new());
+        let notices = Arc::new(RowNotices::default());
+        let mut follow = std::pin::pin!(Arc::clone(&notices).follow(Arc::clone(&bus)));
+        let node = ReactiveViewModel {
+            notice: Some(notices.listen("block:waiter")),
+            ..ReactiveViewModel::from_widget("badge", HashMap::new())
+        };
+        let paint = || {
+            let mut ops = RenderOpIRVec::new();
+            let rows = render_badge(&node, &mut ops, 0, 0);
+            (rows, format!("{ops:?}"))
+        };
+        let nothing = (0, format!("{:?}", RenderOpIRVec::new()));
+        assert_eq!(paint(), nothing);
+
+        let targets = vec!["block:other".to_string()];
+        let conditions = [
+            ConditionKind::RequiredTargetMissing {
+                targets: targets.clone(),
+            },
+            ConditionKind::RequirementCircle { members: targets },
+        ]
+        .map(|reason| Condition {
+            subject: "block:waiter".to_string(),
+            reason,
+        });
+        for condition in &conditions {
+            bus.emit(condition.clone());
+        }
+        assert!(follow.as_mut().now_or_never().is_none());
+        let (rows, painted) = paint();
+        assert_eq!(rows, conditions.len());
+        for condition in &conditions {
+            let words = condition.reason.profile().label();
+            assert!(painted.contains(words), "{words:?} is not in {painted}");
+        }
+
+        for condition in &conditions {
+            bus.clear(&condition.condition_key());
+        }
+        assert!(follow.as_mut().now_or_never().is_none());
+        assert_eq!(paint(), nothing);
     }
 
     #[test]

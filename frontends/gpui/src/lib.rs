@@ -3923,6 +3923,8 @@ pub fn render_supported_widgets() -> std::collections::HashSet<String> {
         "list",
         "outline",
         "columns",
+        // Drawn by the badge builder.
+        "row_notice",
     ] {
         widgets.insert(name.to_string());
     }
