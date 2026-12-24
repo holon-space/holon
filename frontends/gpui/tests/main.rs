@@ -89,6 +89,7 @@ mod popup_row_click_windowed;
 mod quick_open_returns_focus_windowed;
 mod quick_open_selected_row_contrast_windowed;
 mod refusal_toasts_reach_the_user_windowed;
+mod reload_keeps_focus_windowed_pbt;
 mod render_spec_row_id_windowed;
 mod row_id_boundary_windowed;
 mod running_session_slot_pbt;
