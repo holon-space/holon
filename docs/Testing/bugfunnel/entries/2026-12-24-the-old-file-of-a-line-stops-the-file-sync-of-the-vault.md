@@ -25,6 +25,9 @@ From then on no edit in Holon reaches a file and no save reaches Holon, for
 every page. Main 21dd88bf does this in 40 of 40 runs, with and without Loro.
 Main d815cfc1 did it in 0 of 40. A restart ends it.
 
+When the user puts the old text back instead of a changed line, main does not
+stand still, but it writes over the old file and drops its page id and title.
+
 ## Root cause
 
 - `ingest_file` (`crates/holon-filesystem/src/file_sync_controller.rs`) keeps
@@ -58,11 +61,14 @@ readable text that Holon does not take, and `WaitingEditWritten` stays green.
 ## Remedy
 
 - Done: `catch_up_ingest` asks for no write when the block is no page. The
-  Base stays the text Holon took last, also after a restart.
+  Base stays the text Holon took last, also after a restart. Its mark says
+  that Holon has rendered nothing since, so an edit that waited for the refused
+  file is written when the line is a page again.
 - Done: `crates/holon-orgmode/tests/one_page_never_stops_the_sync.rs` draws
-  readable and unreadable saves, pages that become lines and back, and
-  restarts. After each step the other pages sync in the usual time, and at the
-  end an unchanged file is not read again.
+  readable and unreadable saves, edits in Holon, pages that become lines and
+  back, and restarts. After each step the other pages sync in the usual time,
+  and a page and its file have one text or a notice names the file. At the end
+  an unchanged file is not read again.
 - Open in holon-work#2245: the variable "the page is a line now" in
   `RefusedFile.tla` with a replay that is red on the design before the repair,
   and a sync in which one page never holds back another.

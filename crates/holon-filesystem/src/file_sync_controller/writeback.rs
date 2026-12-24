@@ -475,12 +475,19 @@ impl FileSyncController {
                 match row.and_then(|row| Ok((row, unbased?))) {
                     Err(e) => EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
                     // The old file of a page that is a line now takes no write.
-                    // Its Base stays the text Holon took last, so the file is
-                    // read again when the line is a page again.
-                    Ok((Some(row), _)) if !row.is_page() => EffectResult::Done(vec![
-                        base(subject, &hash, field(input, "authority")),
-                        on_disk(subject, &hash),
-                    ]),
+                    // An edit of the page may not be in the file, so the first
+                    // render of a page again is a new one.
+                    Ok((Some(row), _)) if !row.is_page() => {
+                        self.net.write(
+                            wn::AUTHORITY,
+                            doc.as_str(),
+                            wn::content([("hash", wn::SEED)]),
+                        );
+                        EffectResult::Done(vec![
+                            base(subject, &hash, wn::SEED),
+                            on_disk(subject, &hash),
+                        ])
+                    }
                     // An ABSENT Base reads as a deleted file; a file that is
                     // there would never be written again.
                     Ok((_, true)) => {
