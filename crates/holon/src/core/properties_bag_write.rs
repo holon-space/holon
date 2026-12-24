@@ -25,21 +25,23 @@ pub(crate) struct BagEntry<'a> {
 impl<'a> BagEntry<'a> {
     /// Store `value`, spelled as `value_sql`, recording whatever kind it needs.
     ///
-    /// Two kinds need `json(…)` around the literal, because `json_set` reads a
-    /// bare SQL literal as a SQL scalar and the full-blob legs — which
+    /// Three kinds need `json(…)` around the literal, because `json_set` reads
+    /// a bare SQL literal as a SQL scalar and the full-blob legs — which
     /// serialize into the bag directly — never had the question:
     ///
     /// * a DOCUMENT (`Json`/`Object`/`Array`) is spelled as TEXT by
     ///   `value_to_sql_literal`, so `{"a":1}` would be stored as the string of
     ///   its JSON rather than as the object;
     /// * a `Boolean` is spelled `1`/`0` — SQLite has no boolean type — so it
-    ///   would be stored as a NUMBER and read back `Integer(1)`.
+    ///   would be stored as a NUMBER and read back `Integer(1)`;
+    /// * a whole `Float` is spelled `2`, so it would read back `Integer(2)`.
     ///
-    /// Both spellings are chosen to MATCH what the create leg stores, so the
+    /// The spellings are chosen to MATCH what the create leg stores, so the
     /// two routes cannot disagree about a declared type.
     pub fn set(key: &'a str, value_sql: String, value: &Value) -> Self {
         let value_sql = match value {
             Value::Boolean(b) => format!("json('{b}')"),
+            Value::Float(f) => format!("json('{f:?}')"),
             Value::Json(_) | Value::Object(_) | Value::Array(_) => format!("json({value_sql})"),
             _ => value_sql,
         };

@@ -27,10 +27,7 @@ async fn stored(app: &TestEnvironment) -> Doc {
         .get_block(BLOCK)
         .await
         .expect("the block stands in the Loro document");
-    Doc {
-        state: block.get_property_str("task_state"),
-        content: Some(block.content),
-    }
+    Doc::new(block.content.clone(), &block.properties)
 }
 
 fn run(steps: &[Step]) -> Result<(), TestCaseError> {
