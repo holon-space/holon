@@ -570,6 +570,15 @@ impl FileSyncController {
         // An owed render goes to the path it was rendered for; an ingest's
         // normalization goes back to the file it read.
         let normalizes = field(input, "base_authority") == wn::INGESTED;
+        // The old file of a block that is no page takes no write, and its
+        // ingest keeps the Base: a new read here would come back for ever.
+        if normalizes {
+            match self.block_reader.get_block_authoritative(doc).await {
+                Ok(Some(block)) if !block.is_page() => return unchanged(),
+                Ok(_) => {}
+                Err(e) => return EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
+            }
+        }
         let known_home = match self.owed.get(doc) {
             Some(owed) => Some(owed.home.clone()),
             None => self.doc_home.get(doc).filter(|_| normalizes).cloned(),
