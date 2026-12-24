@@ -20,8 +20,8 @@
 (*                                                                         *)
 (* One pass runs the nets of all pages, and it takes the next change of    *)
 (* another page (`other`) and the next report of the file watcher only     *)
-(* when it is quiet. Aside: a read or a write that was done once for a     *)
-(* text of the file and a text of the store is not done again for the two. *)
+(* when it is quiet. Aside: a read, or a write that only asked for another *)
+(* read, is not done again for the same text of the file and of the store. *)
 (* Kept is what a page that is set aside keeps: the "page", so that the    *)
 (* next read takes the present text, or the "text" of that moment.         *)
 (* Again: a line that is a page again "asks" for one write of the store's  *)
@@ -58,7 +58,8 @@ VARIABLES
     seen,       \* OnDisk: the text the last read of the file gave
     unread,     \* DiskChanged: "no", or who asked for the read
     unreported, \* the watcher has a change that the pass did not take
-    tried,      \* the last pair of texts of a finished read and write
+    tried,      \* the last pair of texts of a finished read, and of a write
+                \* that asked for another read
     other,      \* a change of another page waits for the pass
     saves,      \* the number of saves of the file
     took,       \* the save that Holon read in last
@@ -212,7 +213,7 @@ ReplayKept ==
 \* crates/holon-filesystem/src/file_sync_controller/writeback.rs:catch_up_write
 Write ==
     /\ WriteOut /\ ~WriteOutAside
-    /\ tried' = [tried EXCEPT !.write = {Pair}]
+    /\ tried' = IF disk # seen THEN [tried EXCEPT !.write = {Pair}] ELSE tried
     /\ CASE disk # seen ->
               /\ unread' = "own"
               /\ UNCHANGED <<disk, base, mark, good, refused, seen>>

@@ -23,11 +23,12 @@
 //!   render of a store that moved over a file at its base. Each keeps its own
 //!   retry, so a write the disk does not take never holds back an ingest.
 //! - `Tried{..}`: the hashes of the file and of the store that the last
-//!   finished catch-up of each kind worked on. A register. A read that a change
-//!   from outside asked for forgets them; a read Holon asked for does not.
+//!   finished ingest worked on, and those of the last write that only asked for
+//!   another read. A register. A read that a change from outside asked for
+//!   forgets them; a read Holon asked for does not.
 //! - `SetAside` (derived): the next catch-up would work on the hashes it has
-//!   already tried, so it does not fire. Without a change from outside each
-//!   pair gets one ingest and one write, so the net comes to rest.
+//!   already tried, so it does not fire. A write that finished is not kept: its
+//!   `Base` holds the store's hash, and a new mark there is new work.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -169,7 +170,7 @@ pub fn nothing_tried(doc: &Subject) -> Output {
     Output::new(TRIED, doc, content.collect())
 }
 
-/// `Tried` after `transition` finished its work on `input`.
+/// `Tried` after `transition` worked on `input`.
 pub fn tried(exec: &Executor, transition: &str, doc: &Subject, input: &Content) -> Output {
     let mut tried = nothing_tried(doc);
     if let Some(held) = exec.tokens().token(TRIED, doc.as_str()) {

@@ -95,6 +95,11 @@ fn stops_the_page(outputs: &[Output]) -> bool {
     })
 }
 
+/// The write did not settle its page: it found another text in the file.
+fn asks_for_a_read(outputs: &[Output]) -> bool {
+    outputs.iter().any(|o| &*o.place == wn::DISK_CHANGED)
+}
+
 impl FileSyncController {
     /// The `DiskChanged` content that asks for a read of `doc`'s file. An
     /// unread change from outside stays one.
@@ -463,7 +468,9 @@ impl FileSyncController {
             let subject = &request.subject;
             if wn::USER_ANSWERS.contains(&transition) {
                 outputs.push(wn::nothing_tried(subject));
-            } else if wn::CATCH_UP.contains(&transition) && !stops_the_page(outputs) {
+            } else if transition == wn::CATCH_UP_INGEST && !stops_the_page(outputs)
+                || transition == wn::CATCH_UP_WRITE && asks_for_a_read(outputs)
+            {
                 let tried = self
                     .net
                     .read(|exec| wn::tried(exec, transition, subject, &request.input));
