@@ -7,9 +7,12 @@ use std::collections::BTreeSet;
 use holon_file_sync::format::Merge;
 use holon_file_sync::format::MergeEnd;
 use holon_file_sync::notice::About;
+use holon_file_sync::notice::Notice;
 use holon_file_sync::notice::What;
 
+use super::super::format::NoMerge;
 use super::super::format::WordMerge;
+use super::super::format::is_block_text;
 use super::super::format::is_org;
 use super::super::oracle::word_list;
 use super::judge;
@@ -48,6 +51,24 @@ pub fn new_key(path: &str) -> String {
 
 fn is_page(key: &str) -> bool {
     !key.starts_with(COPY) && !key.starts_with(NEW)
+}
+
+/// A source block or an image: the text of the headline above it, and its own.
+pub type PlacedBlock = (String, String);
+
+/// In the order of their texts.
+pub fn blocks_of(lines: &[Line]) -> Vec<PlacedBlock> {
+    let blocks = lines.iter().enumerate();
+    let blocks = blocks.filter(|(_, l)| is_block_text(&l.text));
+    let mut blocks: Vec<PlacedBlock> = blocks
+        .map(|(n, block)| {
+            let above = lines[..n].iter().rfind(|l| l.depth < block.depth);
+            let above = above.map_or(String::new(), |l| l.text.clone());
+            (above, block.text.clone())
+        })
+        .collect();
+    blocks.sort();
+    blocks
 }
 
 /// The id of a line and the place where it stands.
@@ -165,6 +186,8 @@ pub struct Token {
     pub at: BTreeSet<String>,
     /// A person made a second one.
     pub copied: bool,
+    /// How many more a person pasted into a file that shows the word.
+    more: usize,
     /// One of the two was removed.
     pub one_went: bool,
     gone_by: Option<Side>,
@@ -183,11 +206,26 @@ impl Token {
     pub fn pages(&self) -> usize {
         self.at.iter().filter(|key| is_page(key)).count()
     }
+
+    /// How often it can stand in the store.
+    pub fn times(&self) -> usize {
+        self.pages().max(1) + self.more
+    }
+}
+
+/// The new text of a line on each side, and the text that both had seen.
+#[derive(Debug, Clone, Default)]
+pub struct Texts {
+    pub base: String,
+    pub sides: [Option<String>; 2],
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Ledger {
     pub tokens: BTreeMap<String, Token>,
+    /// The source blocks and the images that a person wants on each page. An
+    /// edit of one block on both sides is not known here.
+    pub blocks: BTreeMap<String, Vec<PlacedBlock>>,
     /// The value that no file shows, of each line and page that has one.
     pub hidden: BTreeMap<String, String>,
     /// The vault files that a person made as a copy of a page file.
@@ -195,8 +233,14 @@ pub struct Ledger {
     /// The copies that nobody can tell from the file of the page: both had one
     /// text and other names before Holon read them. Either may be the file.
     pub twins: BTreeSet<String>,
+    /// The lines that a person pasted into the file of a page that stands below
+    /// them.
+    pub pasted_below_itself: BTreeSet<String>,
     /// The files that a person made and that have no page in Holon yet.
     pub new_files: BTreeSet<String>,
+    /// The pages without a file whose name gives the path of a new file that
+    /// names no page, since the last rest: the two can become one.
+    pub same_path: BTreeMap<String, BTreeSet<String>>,
     /// The page of each file that Holon took in without an id of a page.
     pub adopted: BTreeMap<String, String>,
     /// The pages whose file a person deleted or wrote over.
@@ -208,8 +252,6 @@ pub struct Ledger {
     pub started_again: bool,
     /// The last commits of the records were lost since the last rest.
     pub older_records: bool,
-    /// The deleted lines and pages whose saved rows these commits took.
-    pub lost_rows: BTreeSet<String>,
     /// The pages whose file a person deleted before a start that came after
     /// the last rest.
     pub off_at_start: View,
@@ -227,6 +269,11 @@ pub struct Ledger {
     pub emptied: BTreeSet<String>,
     /// Each word that a person took out of a file, with the key of the file.
     pub cut: BTreeSet<(String, String)>,
+    /// What a person took out since the last rest: a line, or the whole file of
+    /// a page, with the page. With the notice that told it, while that stands.
+    news: BTreeMap<News, Option<About>>,
+    /// Each word that a person typed in Holon.
+    typed_in_holon: BTreeSet<String>,
     /// The calls of this process that never end, with the file of those that
     /// have one.
     pub hung: Vec<Option<String>>,
@@ -236,6 +283,9 @@ pub struct Ledger {
     /// The files of which a read never ends: the job that waits for it holds
     /// the file, also when another job can read it.
     pub hung_reads: BTreeSet<String>,
+    /// The pages whose slot nobody can look at: that call hangs.
+    pub hung_slots: BTreeSet<String>,
+    pub hung_listing: bool,
     /// The pages whose file a person put back, with its path, until a take-in
     /// that began after that has ended.
     pub back: BTreeMap<String, String>,
@@ -243,9 +293,33 @@ pub struct Ledger {
     /// (ORDERFREE1987): Holon changed the line or one beside it, or a person
     /// copied it.
     pub may_double: BTreeSet<String>,
-    /// A page file went while another file could not be read.
+    /// A page file went while another file could not be read, or the page file
+    /// itself can not be read.
     pub gone_beside_unreadable: BTreeSet<String>,
+    /// The store merges no two texts, see [`super::NoMerge`].
+    pub no_merge: bool,
+    /// The files that nobody could read at the last rest, and since.
+    pub unreadable_at_rest: BTreeSet<String>,
+    /// The pages whose file a person deleted beside such files, how often, and
+    /// these files.
+    pub went_beside: BTreeMap<String, (usize, BTreeSet<String>)>,
+    /// Each slot with a text that nobody can read, and the page whose path it
+    /// came off.
+    pub unread_slots: BTreeMap<String, String>,
+    /// The lines that a person cut from the file of a page while Holon wrote
+    /// it, each with this page: only the slot has the file without them.
+    cut_in_a_slot: Vec<(String, Line)>,
+    /// Each line that left the file of a page since the last rest, with this
+    /// page and as it stood there.
+    left_file: Vec<(String, Line)>,
+    /// The lines that a person pasted with another text than the last one of
+    /// their file.
+    pub old_texts: BTreeSet<String>,
+    /// The lines that stay beside a pasted one with an older text.
+    pub stay_beside: BTreeSet<String>,
     touched: BTreeMap<String, [Touch; 2]>,
+    /// The texts of the lines that a side changed since the last rest.
+    pub texts: BTreeMap<String, Texts>,
     /// The pages that each side changed since the last rest, as it left them.
     left: [View; 2],
     contested: BTreeSet<String>,
@@ -256,6 +330,10 @@ pub struct Ledger {
     /// The notices of titles that the judge accepted. They stay until the user
     /// read them.
     pub titles_gone: BTreeSet<(String, String)>,
+    /// The name that a person gave the file of this page, at a path from which
+    /// Holon took it off. `true`: when its next file has another name, one
+    /// notice tells this one; `false`: the file changed its name since.
+    pub put_at: BTreeMap<String, (String, bool)>,
     /// The lines and pages that the user deleted in Holon, and that a person
     /// put back with a file that shows them, since the last rest.
     pub came_back: BTreeSet<String>,
@@ -266,16 +344,19 @@ pub struct Ledger {
     /// The pages with a file that Holon took off with a text that it had not
     /// read, since the last rest.
     pub came_off: BTreeSet<String>,
+    /// The lines that Holon moved in a change that only the lost store had,
+    /// each with the page that has it again.
+    pub lost_moves: BTreeMap<String, String>,
+    /// The same for a line of a file that only the lost store had taken in: the
+    /// file of this page still shows it.
+    pub lost_new_moves: BTreeMap<String, BTreeSet<String>>,
     /// The whole text of each file that a person put at the path of another
     /// page just before Holon changed that one. The slot does not say which
-    /// words of it are new.
-    pub off_with_another_page: BTreeSet<String>,
+    /// words of it are new. With the path and the page of the text.
+    pub off_with_another_page: BTreeMap<String, (String, String)>,
     /// Since the last rest: the page of each such path, and the text that came
     /// off.
     pub written_over: BTreeMap<String, String>,
-    /// The path that a person gave to the file of a page, and the whole text of
-    /// the new file that Holon took off its old path.
-    pub off_the_old_path: BTreeMap<String, String>,
 }
 
 /// The names of a page and of its file.
@@ -322,6 +403,9 @@ pub fn file_name(title: &str) -> &str {
     stem.split_once(' ').map_or(stem, |(first, _)| first)
 }
 
+/// The id of a line, or of the page itself when its file went, and the page.
+pub type News = (String, String);
+
 pub fn is_word(token: &str) -> bool {
     word_list(token) == [token]
 }
@@ -348,6 +432,9 @@ impl Ledger {
     /// A person changed what one side shows from `old` to `new`.
     pub fn did(&mut self, side: Side, old: &View, new: &View) {
         self.touch(side, old, new);
+        if side == Side::Outside {
+            self.lines_left(old, new);
+        }
         if side == Side::Holon {
             self.may_double.extend(words_near_a_change(old, new));
         }
@@ -360,6 +447,22 @@ impl Ledger {
         }
         if side == Side::Holon {
             self.off_at_start.retain(|page, _| new.contains_key(page));
+        }
+        for page in old.keys().chain(new.keys()).filter(|key| is_page(key)) {
+            let [old, new] = [old, new].map(|v| v.get(page).map_or(vec![], |l| blocks_of(l)));
+            if old == new {
+                continue;
+            }
+            let wanted = self.blocks.entry(page.clone()).or_default();
+            for block in old {
+                wanted.retain(|b| *b != block);
+            }
+            wanted.extend(
+                new.into_iter()
+                    .filter(|b| !wanted.contains(b))
+                    .collect::<Vec<_>>(),
+            );
+            wanted.sort();
         }
         if side == Side::Outside {
             for (page, lines) in new
@@ -383,12 +486,18 @@ impl Ledger {
             for key in keys.difference(&left) {
                 if side == Side::Outside {
                     self.cut.insert((token.clone(), key.clone()));
+                    if !is_word(token) && token != key {
+                        self.news.entry((token.clone(), key.clone())).or_default();
+                    }
                 }
                 self.remove(token, key, side);
             }
         }
         for (token, keys) in &new {
             let had = old.get(token).cloned().unwrap_or_default();
+            if side == Side::Holon && is_word(token) && !self.tokens.contains_key(token) {
+                self.typed_in_holon.insert(token.clone());
+            }
             let entry = self.tokens.entry(token.clone()).or_default();
             let gone = entry.at.is_empty() && entry.gone_by == Some(Side::Holon);
             if gone && side == Side::Outside && !is_word(token) {
@@ -414,6 +523,18 @@ impl Ledger {
 
     fn touch(&mut self, side: Side, old: &View, new: &View) {
         let (was, is) = (places(old), places(new));
+        for (id, place) in &was {
+            let Some(now) = is.get(id).filter(|now| now.text != place.text) else {
+                continue;
+            };
+            let texts = self.texts.entry(id.clone()).or_default();
+            // This side has seen the text of the other one.
+            let seen = texts.sides[1 - side as usize].take_if(|text| *text == place.text);
+            if seen.is_some() || texts.sides == [None, None] {
+                texts.base = place.text.clone();
+            }
+            texts.sides[side as usize] = Some(now.text.clone());
+        }
         let mut mark = |id: &str, set: &dyn Fn(&mut Touch)| {
             set(&mut self.touched.entry(id.into()).or_default()[side as usize])
         };
@@ -464,6 +585,16 @@ impl Ledger {
         }
     }
 
+    /// A person pastes these lines into a file that shows `there`.
+    pub fn also_pasted(&mut self, there: &[Line], lines: &[Line]) {
+        let there = BTreeSet::from_iter(there.iter().flat_map(|l| word_list(&l.text)));
+        for word in lines.iter().flat_map(|l| word_list(&l.text)) {
+            if there.contains(&word) {
+                self.tokens.get_mut(&word).expect("a word of a file").more += 1;
+            }
+        }
+    }
+
     /// The person pasted these lines and did not cut them.
     pub fn second_made(&mut self, lines: &[Line]) {
         let view = View::from([(String::new(), lines.to_vec())]);
@@ -471,6 +602,47 @@ impl Ledger {
             self.tokens.entry(name.clone()).or_default().copied = true;
             self.may_double.insert(name.clone());
         }
+    }
+
+    /// Holon wrote the file of `page` from the text `expected`, and took `off`.
+    pub fn cut_while_written(&mut self, page: &str, expected: &[Line], off: &[Line]) {
+        let is_cut = |l: &&Line| l.id.is_some() && off.iter().all(|o| o.id != l.id);
+        for line in expected.iter().filter(is_cut) {
+            self.cut_in_a_slot.push((page.into(), line.clone()));
+        }
+    }
+
+    /// CUTINSLOT1987: such a line stays in its page, and the one that the
+    /// person pasted into another file is a line of its own. Returns how many.
+    pub fn stays_double(&mut self, store: &View) -> u64 {
+        let mut count = 0;
+        for (page, line) in std::mem::take(&mut self.cut_in_a_slot) {
+            let id = line.id.as_ref().expect("a line that Holon knows");
+            let words = word_list(&line.text);
+            let stays = (store.get(&page).into_iter().flatten())
+                .any(|l| l.id.as_ref() == Some(id) && l.text == line.text);
+            let pasted = !words.is_empty()
+                && words.iter().chain([id]).all(|name| {
+                    let mut at = self.tokens[name].at.iter();
+                    at.any(|key| is_page(key) && *key != page)
+                });
+            let other = (store.iter().filter(|(key, _)| **key != page))
+                .any(|(_, lines)| lines.iter().any(|l| l.text == line.text));
+            if !(stays && pasted && other) {
+                continue;
+            }
+            count += 1;
+            for name in words.iter().chain([id]) {
+                let token = self.tokens.get_mut(name).unwrap();
+                token.at.insert(page.clone());
+                token.copied = true;
+            }
+            self.may_double.extend(words);
+            for left in &mut self.left {
+                left.remove(&page);
+            }
+        }
+        count
     }
 
     /// Holon took the twin `copy` as the file of the page, and `home` is the
@@ -517,10 +689,6 @@ impl Ledger {
             let old = std::mem::take(files);
             *files = old.iter().map(|f| new(f).unwrap_or(f).clone()).collect();
         }
-        self.off_the_old_path = std::mem::take(&mut self.off_the_old_path)
-            .into_iter()
-            .map(|(path, off)| (new(&path).cloned().unwrap_or(path), off))
-            .collect();
         self.emptied = std::mem::take(&mut self.emptied)
             .into_iter()
             .map(|key| {
@@ -531,6 +699,10 @@ impl Ledger {
         self.adopted = std::mem::take(&mut self.adopted)
             .into_iter()
             .map(|(path, page)| (new(&path).cloned().unwrap_or(path), page))
+            .collect();
+        self.same_path = std::mem::take(&mut self.same_path)
+            .into_iter()
+            .map(|(path, pages)| (new(&path).cloned().unwrap_or(path), pages))
             .collect();
         self.other_keys(|key| {
             let as_copy = key.strip_prefix(COPY).and_then(new);
@@ -552,6 +724,11 @@ impl Ledger {
 
     /// In org a file with a new name gives its page a new title.
     pub fn named(&mut self, page: &str, side: Side, name: &str) {
+        if side == Side::Outside
+            && let Some((_, must)) = self.put_at.get_mut(page)
+        {
+            *must = false;
+        }
         let names = self.names.entry(page.into()).or_default();
         names.given[side as usize] = Some(name.into());
         names.apart |= names.heard;
@@ -564,6 +741,10 @@ impl Ledger {
         for names in self.names.values_mut() {
             names.heard |= names.given.iter().any(Option::is_some);
         }
+    }
+
+    pub fn merge_of_store(&self) -> &'static dyn Merge {
+        if self.no_merge { &NoMerge } else { &WordMerge }
     }
 
     /// `None`: not both sides gave the page a new name, or a crash or a second
@@ -582,7 +763,7 @@ impl Ledger {
         } else {
             title
         };
-        let merged = || match WordMerge.merge(base, outside, holon) {
+        let merged = || match self.merge_of_store().merge(base, outside, holon) {
             MergeEnd::Merged(text) => {
                 let typed = |w: &str| {
                     [outside, holon]
@@ -591,7 +772,7 @@ impl Ledger {
                 };
                 text.split(' ').all(typed).then_some(text)
             }
-            MergeEnd::TooLarge => unreachable!("the merge by words has no limit"),
+            MergeEnd::TooLarge => None,
         };
         let end = |title: &str, file: &str, gone: bool| TwoNames {
             title: title.into(),
@@ -646,7 +827,9 @@ impl Ledger {
                 && (had && of_file && outside.is_some()
                     || !names.also.is_empty() && (had || names.also.contains(title)))
         });
-        now || self.title_of_older_records(page, title)
+        let put_at = self.put_at.get(page).is_some_and(|(name, _)| name == title);
+        now || put_at
+            || self.title_of_older_records(page, title)
             || self.titles_gone.contains(&(page.into(), title.clone()))
     }
 
@@ -734,6 +917,8 @@ impl Ledger {
             return;
         }
         self.titles_gone = old_titles(seen).collect();
+        self.put_at
+            .retain(|page, _| seen.store.contains_key(page) && judge::home(page, seen).is_none());
         self.names.retain(|page, _| seen.store.contains_key(page));
         for (page, [title, _]) in &seen.titles {
             let names = self.names.entry(page.clone()).or_default();
@@ -762,10 +947,10 @@ impl Ledger {
         store: &View,
     ) -> Option<String> {
         let named = |page: &String| names.values().flatten().filter(|p| *p == page).count();
+        let free = |page: &String| !self.tokens.contains_key(page) || self.has_path(path, page);
         let own_name = names[path].as_ref();
         if let Some(page) = own_name.filter(|page| named(page) == 1) {
-            return (store.contains_key(page) && !self.tokens.contains_key(page))
-                .then(|| page.clone());
+            return (store.contains_key(page) && free(page)).then(|| page.clone());
         }
         let key = new_key(path);
         let own = |word: &String| {
@@ -782,8 +967,20 @@ impl Ledger {
                 Some(own) => own == *page,
                 None => named(page) == 0,
             })
-            .find(|(page, lines)| !self.tokens.contains_key(*page) && of(lines))
+            .find(|(page, lines)| free(page) && of(lines))
             .map(|(page, _)| page.clone())
+    }
+
+    /// See [`Ledger::same_path`].
+    pub fn has_path(&self, path: &str, page: &str) -> bool {
+        (self.same_path.get(path)).is_some_and(|pages| pages.contains(page))
+    }
+
+    /// The new file and this page of Holon are one now: both sides made its
+    /// lines.
+    pub fn both_made(&mut self, page: &str) {
+        let sides = self.touched.entry(page.into()).or_default();
+        sides[Side::Outside as usize].below = true;
     }
 
     /// Holon made this page of the new file. The other new files that name the
@@ -818,10 +1015,15 @@ impl Ledger {
         token.at.insert(page.into());
     }
 
-    /// Holon wrote `page` over the file `name` of another page. Returns whether
-    /// this file was only a copy.
-    pub fn stands_again(&mut self, page: &str, name: &str) -> bool {
-        self.stands_again.insert(page.into());
+    /// Holon wrote `page` over the file `name` of another page. Returns whether this
+    /// file was only a copy. `renamed`: the file of `page` has another name now,
+    /// so nobody replaced it, and the page can keep both names.
+    pub fn stands_again(&mut self, page: &str, name: &str, renamed: bool) -> bool {
+        if renamed {
+            self.can_be_called(page, [judge::stem(name).to_string()]);
+        } else {
+            self.stands_again.insert(page.into());
+        }
         self.taken.remove(page);
         self.copies.remove(name)
     }
@@ -842,6 +1044,20 @@ impl Ledger {
                 self.contested.insert(name.clone());
             }
         }
+    }
+
+    /// The file of the page is back before Holon saw that it went. `lines`: of
+    /// the copy; `others`: of the page without it.
+    pub fn is_still_a_copy(&mut self, page: &str, copy: &str, lines: Vec<Line>, others: Vec<Line>) {
+        let others = tokens(&View::from([(page.to_string(), others)]));
+        for (name, at) in tokens(&View::from([(copy_key(copy), lines)])) {
+            let token = self.tokens.get_mut(&name).expect("a word of the copy");
+            if !others.contains_key(&name) {
+                token.at.remove(page);
+            }
+            token.at.extend(at);
+        }
+        self.copies.insert(copy.into());
     }
 
     /// The page was deleted in Holon, and this copy is the last file that names
@@ -902,6 +1118,35 @@ impl Ledger {
         let pages = saved;
         let files_have: BTreeSet<_> = files.keys().cloned().collect();
         let [mem, saved, files] = [mem, saved, files].map(tokens);
+        for (id, page) in mem.keys().filter(|t| !is_word(t)).filter_map(|id| {
+            let [mem, saved, files] = [&mem, &saved, &files].map(|t| t.get(id));
+            (saved.is_some() && files == saved && mem != saved)
+                .then(|| (id, saved.unwrap().first().unwrap()))
+        }) {
+            self.lost_moves.insert(id.clone(), page.clone());
+        }
+        for (id, there) in mem
+            .iter()
+            .filter(|(t, _)| !is_word(t) && !saved.contains_key(*t))
+        {
+            // An id that Holon gave since the last rest: no person moved it.
+            let Some(Token { at: wanted, .. }) = self.tokens.get(id) else {
+                continue;
+            };
+            let shown = files.get(id).into_iter().flatten();
+            let old = |page: &&String| {
+                is_page(page) && ![there, wanted].iter().any(|at| at.contains(*page))
+            };
+            for page in shown.filter(old) {
+                let pages = self.lost_new_moves.entry(id.clone()).or_default();
+                pages.insert(page.clone());
+                if let Some(lines) = self.left[Side::Holon as usize].get(page).cloned() {
+                    self.left[Side::Outside as usize]
+                        .entry(page.clone())
+                        .or_insert(lines);
+                }
+            }
+        }
         let mut excused = [0; 3];
         for (name, token) in &mut self.tokens {
             let [in_mem, in_saved, in_files] = [&mem, &saved, &files].map(|t| t.contains_key(name));
@@ -952,7 +1197,95 @@ impl Ledger {
     }
 
     /// Before the judge looks: what both sides changed since the last rest.
+    fn lines_left(&mut self, old: &View, new: &View) {
+        let all = |view: &View| -> Vec<(String, Line)> {
+            let pages = view.iter().filter(|(key, _)| is_page(key));
+            let with = |(page, lines): (&String, &Vec<Line>)| {
+                let of = |l: &Line| (page.clone(), l.clone());
+                lines.iter().map(of).collect::<Vec<_>>()
+            };
+            pages.flat_map(with).collect()
+        };
+        let (old, new) = (all(old), all(new));
+        let is_in = |all: &[(String, Line)], (page, line): &(String, Line)| {
+            all.iter().any(|(p, l)| p == page && l.id == line.id)
+        };
+        let left = old.iter().filter(|l| l.1.id.is_some() && !is_in(&new, l));
+        self.left_file.extend(left.cloned());
+        for (_, line) in new.iter().filter(|l| l.1.id.is_some() && !is_in(&old, l)) {
+            let mut before = old.iter().chain(&self.left_file);
+            if before.any(|(_, was)| was.id == line.id && was.text != line.text) {
+                self.old_texts.insert(line.id.clone().unwrap());
+            }
+        }
+    }
+
+    /// Since the last rest, a person cut the line from a file, and Holon gave
+    /// it a text.
+    pub fn cut_and_typed(&self, id: &str) -> bool {
+        let typed = |[_, holon]: &[Touch; 2]| holon.text;
+        self.left_file
+            .iter()
+            .any(|(_, line)| line.id.as_deref() == Some(id))
+            && self.touched.get(id).is_some_and(typed)
+    }
+
+    /// A person carried the line to another place while Holon typed into it,
+    /// and [`Ledger::two_texts_stay`] found no second text of it.
+    pub fn one_text_stands(&self, id: &str) -> bool {
+        let pasted = |[file, _]: &[Touch; 2]| file.place && !file.gone;
+        self.cut_and_typed(id)
+            && self.touched.get(id).is_some_and(pasted)
+            && !self.stay_beside.contains(id)
+    }
+
+    /// EARLYTEXTMOVE1987: a line that a person cut and Holon typed into stays
+    /// on its page with the text of Holon, and the pasted one with the text of
+    /// the person is a line of its own. Returns the pages and ids of those that
+    /// stay.
+    pub fn two_texts_stay(&mut self, store: &View) -> Vec<(String, String)> {
+        let mut stay = Vec::new();
+        for (page, cut) in self.left_file.clone() {
+            let id = cut.id.expect("only lines with an id are in this list");
+            let at_home =
+                (store.get(&page).into_iter().flatten()).find(|l| l.id.as_ref() == Some(&id));
+            let Some(line) = at_home.filter(|_| self.cut_and_typed(&id)) else {
+                continue;
+            };
+            let words = word_list(&line.text);
+            let is_pasted = |key: &String, l: &Line| {
+                let pasted = word_list(&l.text);
+                let of_the_person =
+                    |w: &String| (self.tokens.get(w)).is_some_and(|t| t.at.contains(key));
+                l.text != line.text
+                    && pasted.iter().any(|w| words.contains(w))
+                    && pasted.iter().all(of_the_person)
+            };
+            let mut others = store.iter().filter(|(key, _)| **key != page);
+            if !others.any(|(key, lines)| lines.iter().any(|l| is_pasted(key, l))) {
+                continue;
+            }
+            for name in words.iter().chain([&id]) {
+                let token = self
+                    .tokens
+                    .get_mut(name)
+                    .expect("a name of a line of a person");
+                token.at.insert(page.clone());
+                token.copied = true;
+            }
+            self.may_double.extend(words);
+            self.contested.insert(id.clone());
+            for left in &mut self.left {
+                left.remove(&page);
+            }
+            self.stay_beside.insert(id.clone());
+            stay.push((page, id));
+        }
+        stay
+    }
+
     pub fn at_rest(&mut self) {
+        self.unreadable_at_rest.clone_from(&self.unreadable);
         let gave_way = Vec::from_iter(self.names.keys().filter(|p| self.name_gave_way(p)).cloned());
         self.contested.extend(gave_way);
         for (id, [a, b]) in self.touched.clone() {
@@ -1088,6 +1421,11 @@ impl Ledger {
             .is_some_and(|names| names.given_way.is_some())
     }
 
+    pub fn line_was_cut(&mut self, id: String, page: &str) {
+        self.cut.insert((id.clone(), page.into()));
+        self.news.entry((id, page.into())).or_default();
+    }
+
     /// A person took this text out of a file of the page.
     pub fn was_cut(&self, text: &str, page: &str) -> bool {
         let new = (self.adopted.iter()).filter(|(_, of)| *of == page);
@@ -1098,6 +1436,65 @@ impl Ledger {
         !words.is_empty()
             && (words.iter())
                 .all(|w| (keys.iter()).any(|key| self.cut.contains(&(w.clone(), key.clone()))))
+    }
+
+    /// A person took this line out of the file of the page, which did not show
+    /// yet what a person typed into the line in Holon (LINESSTAYTYPED).
+    pub fn was_cut_without_new_words(&self, id: &str, text: &str, about: &About) -> bool {
+        let About::Line(page) = about else {
+            return false;
+        };
+        let all_typed = || {
+            let words = word_list(text);
+            !words.is_empty() && words.iter().all(|w| self.typed_in_holon.contains(w))
+        };
+        let replaced = self.cut.contains(&(id.into(), page.id().into())) && all_typed();
+        self.is_news(id, page.id(), about)
+            && (replaced || self.cut_beside_typed_words(text, page.id()))
+    }
+
+    /// Some words of the line went from the file, and the others were typed in
+    /// Holon.
+    pub fn cut_beside_typed_words(&self, text: &str, page: &str) -> bool {
+        let cut = |word: &String| self.cut.contains(&(word.clone(), page.to_string()));
+        let (gone, stay): (Vec<_>, Vec<_>) = word_list(text).into_iter().partition(cut);
+        !gone.is_empty() && !stay.is_empty() && stay.iter().all(|w| self.typed_in_holon.contains(w))
+    }
+
+    pub fn file_went(&mut self, page: &str) {
+        self.taken.insert(page.into());
+        self.news.entry((page.into(), page.into())).or_default();
+    }
+
+    /// No other notice told it yet.
+    pub fn is_news(&self, what: &str, page: &str, about: &About) -> bool {
+        let told = self.news.get(&(what.to_string(), page.to_string()));
+        told.is_some_and(|by| by.as_ref().is_none_or(|by| by == about))
+    }
+
+    pub fn told(&mut self, news: &[News], about: &About) {
+        for one in news {
+            if let Some(by) = self.news.get_mut(one) {
+                by.get_or_insert_with(|| about.clone());
+            }
+        }
+    }
+
+    /// What a notice told is no news any more when the notice goes.
+    pub fn notices_are(&mut self, now: &[Notice]) {
+        self.news.retain(|(id, _), by| {
+            let tells = |n: &Notice| match &n.what {
+                What::LinesStay(lines) => lines.iter().any(|line| line.id() == id),
+                _ => true,
+            };
+            by.as_ref()
+                .is_none_or(|by| now.iter().any(|n| n.about == *by && tells(n)))
+        });
+    }
+
+    /// A start tells again each notice that stood at the crash.
+    pub fn no_notice_stands(&mut self) {
+        self.news.values_mut().for_each(|by| *by = None);
     }
 
     /// Since the last rest.
@@ -1116,6 +1513,14 @@ impl Ledger {
     pub fn contested_now(&self, id: &str) -> bool {
         let meets = |[a, b]: &[Touch; 2]| a.meets(*b);
         self.touched.get(id).is_some_and(meets)
+    }
+
+    /// The user deleted a line in Holon that a person had copied.
+    pub fn original_went_in_holon(&self, id: &str) -> bool {
+        let token = self.tokens.get(id);
+        let touched = self.touched.get(id);
+        token.is_some_and(|t| t.copied && t.one_went)
+            && touched.is_some_and(|by| by[Side::Holon as usize].gone)
     }
 
     /// For a notice that comes now: what it tells about can be over.
@@ -1154,20 +1559,32 @@ impl Ledger {
             return;
         }
         self.touched.clear();
+        self.news.retain(|_, by| by.is_some());
+        self.texts.clear();
+        self.left_file.clear();
+        self.old_texts.clear();
         self.were_copies.clear();
         self.decided.clear();
         self.twins.clear();
         self.were_unreadable.clear();
         self.gone_paths.clear();
+        self.same_path.clear();
         self.came_back_before.append(&mut self.came_back);
         self.older_records = false;
-        self.lost_rows.clear();
         self.off_at_start.clear();
         self.back.clear();
         self.came_off.clear();
+        self.lost_moves.clear();
+        self.lost_new_moves.clear();
         self.written_over.clear();
-        self.stands_again.clear();
+        // The notice of such a page comes when its slot can be read.
+        let unread = &self.unread_slots;
+        (self.stands_again).retain(|page| unread.values().any(|of| of == page));
         self.left = Default::default();
+        let mut stands: BTreeMap<String, usize> = BTreeMap::new();
+        for word in store.values().flatten().flat_map(|l| word_list(&l.text)) {
+            *stands.entry(word).or_default() += 1;
+        }
         let store = tokens(store);
         for (name, keys) in &store {
             self.tokens
@@ -1186,7 +1603,9 @@ impl Ledger {
                 token.at.retain(|key| !is_page(key));
             }
         }
-        for token in self.tokens.values_mut() {
+        for (name, token) in &mut self.tokens {
+            let stands = stands.get(name).copied().unwrap_or_default();
+            token.more = stands.saturating_sub(token.pages().max(1));
             token.copied = token.pages() > 1;
             token.may_go = token.pages() == 1 && token.at.is_subset(&self.emptied);
             token.one_went = false;

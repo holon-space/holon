@@ -69,6 +69,10 @@ pub struct FileRecord {
     /// Ids that were given to lines and are not in the file yet.
     pub new_ids: Vec<NewId>,
     pub refusal: Option<Refusal>,
+    /// Refused as a second file while the other one could not be read, and never
+    /// beside a text of it: the file can be the renamed one, so its text is no
+    /// old copy.
+    pub home_unread: bool,
     pub waits: Vec<Wait>,
     pub owes: BTreeSet<Owed>,
 }
@@ -249,20 +253,39 @@ pub struct SlotRow {
     /// proves nothing for them: an edit in this slot is a conflict. A line goes
     /// when a take-in of this slot changes its text of `old`.
     pub back: BTreeSet<LineId>,
+    /// The lines that somebody pasted into this slot while they lived on
+    /// another page. `old` does not prove that this page had them.
+    pub pasted: BTreeSet<LineId>,
     /// The version of the store that has the text that was taken in last, as
     /// for [`FileRecord::store`]. `None` before the first take-in.
     pub store: Option<StoreVersion>,
     /// For how long this file was the page.
     pub was_page_for: Duration,
+    /// The page of the text in the slot.
+    pub holds: Holds,
+}
+
+/// A person can put the file of another page at the path just before Holon
+/// writes there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holds {
+    /// The page of the row, or a text that names no page.
+    Own,
+    Other(PageId),
+    /// The text was cut or cannot be parsed, so it can be of any page.
+    NotKnown,
 }
 
 /// Why a page of the store has no file, though it had one. Nothing else shows
 /// this at a start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NoFile {
     pub page: PageId,
     pub why: WhyNoFile,
     pub base: Base,
+    /// As [`FileRecord::lines`]: without them a pasted line of `base` that
+    /// waits counts as one that both sides had.
+    pub lines: BTreeMap<LineId, LineMark>,
     /// As [`FileRecord::store`]. `None` too when the store could hold a text
     /// newer than `base` as the record ended.
     pub store: Option<StoreVersion>,
@@ -339,8 +362,8 @@ pub enum LineNote {
     PutBack { line: LineId, seen: TextHash },
     /// Holon's side stood over what the file said.
     Overruled { line: LineId, what: Overruled },
-    /// A new name of its file took the place of this title, which no name of
-    /// the file showed.
+    /// The page lost this name: a new name of its file took the place of the
+    /// title, or the file could not stay at the path where a person put it.
     OldTitle { page: PageId, title: String },
     /// A saved text lacks these lines, and nothing says whether its user
     /// deleted them or never saw them: they stay. One entry for each text: of
@@ -423,8 +446,35 @@ pub enum Cause {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wait {
     pub row: Row,
-    /// `None`: the row was not there.
-    pub held: Option<TextHash>,
+    pub held: Held,
+}
+
+/// What a row held when a decision was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Text(TextHash),
+    /// A file is there, or its folder, and it cannot be read.
+    Unreadable,
+    /// The row or its file was not there.
+    Nothing,
+}
+
+impl Held {
+    pub fn on_disk(seen: &DiskSeen) -> Self {
+        match seen {
+            DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown) => {
+                Self::Text(TextHash::of(&shown.text))
+            }
+            DiskSeen::Unreadable(_) | DiskSeen::FolderNotPresent => Self::Unreadable,
+            DiskSeen::Gone(_) => Self::Nothing,
+        }
+    }
+}
+
+impl From<Option<TextHash>> for Held {
+    fn from(hash: Option<TextHash>) -> Self {
+        hash.map_or(Self::Nothing, Self::Text)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

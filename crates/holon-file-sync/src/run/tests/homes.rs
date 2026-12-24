@@ -32,6 +32,7 @@ fn row(why: WhyNoFile) -> NoFile {
         why,
         base: synced(BASE, None).base,
         store: synced(BASE, None).store,
+        lines: Default::default(),
         state: None,
     }
 }
@@ -114,9 +115,24 @@ fn a_page_whose_file_went_goes_only_when_a_file_had_each_of_its_texts() {
                     assert_eq!(changes(&end), [], "{case}");
                     continue;
                 }
-                let [end_of_record, RecordChange::NoFile(row)] = changes(&end) else {
+                let [end_of_record, RecordChange::NoFile(row), deleted @ ..] = changes(&end) else {
                     panic!("{case}: {end:?}")
                 };
+                // The old file can come back, and then a note names them.
+                let by_holon: &[_] = match page {
+                    _ if older => &[],
+                    "" => &["l", "m"],
+                    "one" => &["m"],
+                    _ => &[],
+                };
+                let by_holon = by_holon.iter().map(|line| {
+                    RecordChange::Hidden(crate::record::Hidden {
+                        line: EntityUri::block(line),
+                        fields: Vec::new(),
+                        at: WallTime(1),
+                    })
+                });
+                assert_eq!(deleted, Vec::from_iter(by_holon), "{case}");
                 assert_eq!(*end_of_record, ends(), "{case}");
                 assert_eq!(row.base, synced(BASE, None).base, "{case}");
                 let stays = news || older;
@@ -129,7 +145,7 @@ fn a_page_whose_file_went_goes_only_when_a_file_had_each_of_its_texts() {
 
 #[test]
 fn the_copy_of_a_page_that_goes_at_a_start_names_the_value_that_no_file_showed() {
-    for (page, value) in [("one\ntwo", None), ("one\ntwo p=~9", Some("p = ~9"))] {
+    for (page, value) in [("one\ntwo", None), ("one\ntwo p=~9", Some("~9"))] {
         for first_look in [false, true] {
             let case = format!("{page:?} {first_look}");
             let world = World {
@@ -140,9 +156,11 @@ fn the_copy_of_a_page_that_goes_at_a_start_names_the_value_that_no_file_showed()
             job.given.first_look = first_look;
             let end = now(job.finish());
             assert_eq!(store_changes(&world), 1, "{case}: {end:?}");
-            let named = value.map(|detail| RenderLoss {
+            let named = value.map(|value| RenderLoss {
                 block: EntityUri::block("m"),
-                detail: detail.into(),
+                field: "p".into(),
+                value: value.into(),
+                kind: holon_api::LossKind::NoPlace,
             });
             let copies = Vec::from_iter(first_look.then(|| Vec::from_iter(named)));
             let kept = Vec::from_iter(end.kept.iter().map(|row| row.lost.clone()));
@@ -152,6 +170,256 @@ fn the_copy_of_a_page_that_goes_at_a_start_names_the_value_that_no_file_showed()
             let is_saved = |row: &KeptRow| saved.contains(&RecordChange::Kept(row.clone()));
             assert!(rows.into_iter().all(is_saved), "{case}: {saved:?}");
         }
+    }
+}
+
+/// KEPTLOST1987, all cases: each page, and the format refuses each choice of
+/// its lines for their layout alone.
+#[test]
+fn a_page_that_the_format_refuses_for_its_layout_goes_with_a_copy_that_names_the_reason() {
+    let mut went = 0;
+    // No file showed this value, and a page that no file can show hides none.
+    for (page, news) in PAGES.into_iter().chain([("one p=~9\ntwo", true)]) {
+        let lines = Vec::from_iter(page.lines());
+        // A line of this world has one property.
+        let free = Vec::from_iter((0..lines.len()).filter(|n| !lines[*n].contains('=')));
+        for choice in 1..1 << free.len() {
+            let is_bad =
+                |n| (free.iter().position(|f| *f == n)).is_some_and(|k| choice >> k & 1 == 1);
+            let refused =
+                Vec::from_iter(lines.iter().enumerate().map(|(n, line)| match is_bad(n) {
+                    true => format!("{line} _form=bad"),
+                    false => line.to_string(),
+                }));
+            let refused: &'static str = refused.join("\n").leak();
+            for first_look in [false, true] {
+                let case = format!("{refused:?} {first_look}");
+                let world = World {
+                    format: &FormedLines,
+                    no_file: Some(going()),
+                    ..world(gone(), refused)
+                };
+                let mut job = world.job(lost(), None);
+                job.given.first_look = first_look;
+                let end = now(job.finish());
+                assert_eq!(store_changes(&world), usize::from(!news), "{case}: {end:?}");
+                if news {
+                    let row = row_of(changes(&end)).expect(&case);
+                    assert_eq!(row.why, WhyNoFile::GoneWithNews, "{case}");
+                    assert!(end.kept.is_empty(), "{case}: {end:?}");
+                    continue;
+                }
+                went += 1;
+                let named = RenderLoss {
+                    block: p1(),
+                    field: "content".into(),
+                    value: "a".into(),
+                    kind: holon_api::LossKind::Refused("a bad form".into()),
+                };
+                let copies = Vec::from_iter(first_look.then(|| vec![named]));
+                let kept = Vec::from_iter(end.kept.iter().map(|row| row.lost.clone()));
+                assert_eq!(kept, copies, "{case}");
+                let texts = world.copies.lock().expect("no panic");
+                let texts = Vec::from_iter(texts.iter().map(|text| &**text));
+                assert_eq!(texts, Vec::from_iter(first_look.then_some(BASE)), "{case}");
+                let saved = world.saved.lock().expect("no panic");
+                let is_saved = |row: &KeptRow| saved.contains(&RecordChange::Kept(row.clone()));
+                assert!(end.kept.iter().all(is_saved), "{case}: {saved:?}");
+            }
+        }
+    }
+    assert!(went > 0);
+}
+
+/// OPENOVER1987, all cases: the slot holds this page or another one, its file
+/// or a copy, and came off before or after the last sync; the record of the
+/// file is there or ended.
+#[test]
+fn a_page_whose_file_holon_took_off_another_path_gets_a_file_again() {
+    let other = || Holds::Other(EntityUri::block("p2"));
+    let edited = "page block:p1\nother {l}\ntwo {m}";
+    for (holds, in_slot, inode, synced_ns, stays) in [
+        (Holds::Other(p1()), BASE, 1, 0, true),
+        (Holds::Other(p1()), edited, 1, 0, true),
+        (Holds::Other(p1()), edited, 2, 0, true),
+        (Holds::Other(p1()), BASE, 2, 0, false),
+        (other(), BASE, 1, 0, false),
+        (Holds::Own, BASE, 1, 0, false),
+        (Holds::Other(p1()), BASE, 1, 5_000_000, false),
+    ] {
+        for (has_record, replaced) in [(true, false), (false, false), (false, true)] {
+            let case = format!("{holds:?} {in_slot:?} {inode} {synced_ns} {has_record} {replaced}");
+            let base = Base::Known {
+                text: BASE.into(),
+                stamp: Some(Stamp {
+                    modified_ns: synced_ns,
+                    size: 1,
+                    inode,
+                }),
+            };
+            let slot = SlotRow {
+                page: EntityUri::block("p3"),
+                holds: holds.clone(),
+                ..slot_row(in_slot)
+            };
+            let world = World {
+                slot: Some((slot, in_slot)),
+                no_file: (!has_record).then(|| NoFile {
+                    base: base.clone(),
+                    why: match replaced {
+                        true => WhyNoFile::Replaced {
+                            by: EntityUri::block("p3"),
+                            at: file(),
+                        },
+                        false => going().why,
+                    },
+                    ..going()
+                }),
+                ..world(gone(), "one\ntwo")
+            };
+            let record = FileRecord {
+                base,
+                ..synced(BASE, None)
+            };
+            let end = world.run(lost(), has_record.then_some(&record));
+            let end_of_row = RecordChange::EndNoFile(p1());
+            match (stays, has_record) {
+                (true, true) => assert_eq!(changes(&end), [ends()], "{case}"),
+                (true, false) => assert_eq!(changes(&end), [end_of_row], "{case}"),
+                (false, true) => {
+                    let row = row_of(changes(&end)).expect(&case);
+                    assert_eq!(row.why, going().why, "{case}");
+                }
+                (false, false) => {}
+            }
+            if !stays && replaced {
+                assert_eq!(changes(&end), [], "{case}");
+            }
+            let goes = !stays && !has_record && !replaced;
+            assert_eq!(store_changes(&world), usize::from(goes), "{case}");
+        }
+    }
+}
+
+/// OPENOVER1987, all cases: what stands now at the path where a person put the
+/// file, the name there, and whether the record of the file is there.
+#[test]
+fn a_page_stays_at_its_new_path_or_a_note_tells_the_name() {
+    let other = || text("page block:p2\nother {n}");
+    for (now, path, has_record) in [
+        (gone(), "c.org", true),
+        (gone(), "c.org", false),
+        (other(), "c.org", true),
+        (other(), "c.org", false),
+        (other(), "f/a.org", true),
+        (other(), "f/a.org", false),
+    ] {
+        let case = format!("{now:?} {path} {has_record}");
+        let put = FileKey::parse(path).expect("a path");
+        let free = matches!(now, DiskSeen::Gone(_));
+        let base = Base::Known {
+            text: BASE.into(),
+            stamp: Some(Stamp {
+                modified_ns: 0,
+                size: 1,
+                inode: 1,
+            }),
+        };
+        let slot = SlotRow {
+            page: EntityUri::block("p2"),
+            file: put.clone(),
+            holds: Holds::Other(p1()),
+            ..slot_row(BASE)
+        };
+        let world = World {
+            slot: Some((slot, BASE)),
+            other_files: Mutex::new(BTreeMap::from([(put.clone(), now)])),
+            no_file: (!has_record).then(|| NoFile {
+                base: base.clone(),
+                ..going()
+            }),
+            ..world(gone(), "one\ntwo")
+        };
+        let record = FileRecord {
+            base,
+            ..synced(BASE, None)
+        };
+        let end = world.run(lost(), has_record.then_some(&record));
+        let next = changes(&end).iter().find_map(|c| match c {
+            RecordChange::Record(r) => Some(&r.file),
+            _ => None,
+        });
+        let stays = free && has_record;
+        assert_eq!(next, stays.then_some(&put), "{case}");
+        let note = LineNote::OldTitle {
+            page: p1(),
+            title: "c".into(),
+        };
+        // The page is called `a` in the store too.
+        let told = !stays && path == "c.org";
+        let notes = RecordChange::Notes(vec![note.clone()]);
+        assert_eq!(changes(&end).contains(&notes), told, "{case}");
+        let after = end.after.as_ref().expect("no failure");
+        assert_eq!(after.name_goes, stays.then_some(note), "{case}");
+    }
+}
+
+/// SLOTUNREAD1987, all cases: a text that nobody can read can be the file of
+/// the page or not, and the last sync is all that the page has or not.
+#[test]
+fn a_page_beside_an_unread_slot_goes_with_a_copy() {
+    for in_unread_slot in [true, false] {
+        for news in [true, false] {
+            let case = format!("unread {in_unread_slot}, news {news}");
+            let world = World {
+                in_unread_slot,
+                no_file: Some(going()),
+                ..world(gone(), if news { "one\ntwo more" } else { "one\ntwo" })
+            };
+            let end = world.run(lost(), None);
+            assert_eq!(store_changes(&world), usize::from(!news), "{case}");
+            let kept = Vec::from_iter((in_unread_slot && !news).then(|| BASE.into()));
+            assert_eq!(*world.copies.lock().expect("no panic"), kept, "{case}");
+            assert_eq!(end.kept.len(), kept.len(), "{case}");
+        }
+    }
+}
+
+/// All cases: what the slot held before, and the text that a take-in of the slot
+/// reads now.
+#[test]
+fn a_slot_knows_the_page_of_its_text() {
+    let p2 = || Holds::Other(EntityUri::block("p2"));
+    let cut = |t: &str| match text(t) {
+        DiskSeen::Text(shown) => DiskSeen::CutInLetter(shown),
+        other => panic!("{other:?}"),
+    };
+    let of_p2 = "page block:p2\none {l}";
+    for (before, seen, now) in [
+        (Holds::Own, text(of_p2), p2()),
+        (Holds::Own, text(BASE), Holds::Own),
+        (Holds::Own, text("page\none {l}"), Holds::Own),
+        (Holds::Own, cut(of_p2), Holds::NotKnown),
+        (Holds::NotKnown, text(of_p2), p2()),
+        (Holds::NotKnown, text(BASE), Holds::Own),
+        (p2(), text("page\none {l}"), p2()),
+        (p2(), cut(of_p2), p2()),
+        (
+            p2(),
+            text("page block:p4\none {l}"),
+            Holds::Other(EntityUri::block("p4")),
+        ),
+    ] {
+        let row = SlotRow {
+            holds: before,
+            ..slot_row(BASE)
+        };
+        let case = format!("{row:?} {seen:?}");
+        assert_eq!(
+            crate::decide::slot_holds(&row, &seen, &PlainLines),
+            now,
+            "{case}"
+        );
     }
 }
 

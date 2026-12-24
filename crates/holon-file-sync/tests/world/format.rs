@@ -16,8 +16,10 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use holon_api::ContentType;
 use holon_api::EntityUri;
 use holon_api::InlineMark;
+use holon_api::LossKind;
 use holon_api::MarkSpan;
 use holon_api::RenderLoss;
 use holon_api::Rendered;
@@ -86,6 +88,24 @@ pub fn bad_line_text(word: &str) -> String {
     } else {
         format!("{word} <<x")
     }
+}
+
+/// How the test writes a source block and an image: `src w7\nw8` in org, where
+/// it has two lines, `src w7 w8` in the outline; `[[file:w7.png]]` in both.
+pub const SOURCE: &str = "src ";
+pub const IMAGE: &str = "[[file:";
+
+pub fn is_block_text(text: &str) -> bool {
+    text.starts_with(SOURCE) || text.starts_with(IMAGE)
+}
+
+/// Whether the file shows the id of this line of the store. An image has none
+/// there, and neither has a source block that has the id of its place.
+pub fn shows_id(block: &Block) -> bool {
+    let of_its_place = format!("{}::src::", block.parent_id.id());
+    block.content_type != ContentType::Image
+        && !block.content.starts_with(IMAGE)
+        && !block.id.id().starts_with(&of_its_place)
 }
 
 /// The text of a line of the store, as the file shows it.
@@ -167,9 +187,14 @@ pub fn shown_in_part(value: &Value) -> bool {
     shown_part(value).map(Value::String).as_ref() != Some(value)
 }
 
-/// The detail of the loss of a field: its name and its value.
-pub fn left_out(key: &str, value: &Value) -> String {
-    format!("{key} = {value:?}")
+/// The loss of a property that a text has no place for.
+pub fn left_out(block: &EntityUri, key: &str, value: &Value) -> RenderLoss {
+    RenderLoss {
+        block: block.clone(),
+        field: key.into(),
+        value: value.to_display_string(),
+        kind: LossKind::NoPlace,
+    }
 }
 
 pub const STATE: &str = "task_state";
@@ -534,10 +559,7 @@ impl Format for OutlineFormat {
             if key == SHOWN && !shown_in_part(value) {
                 continue;
             }
-            losses.push(RenderLoss {
-                block: page.block.id.clone(),
-                detail: left_out(key, value),
-            });
+            losses.push(left_out(&page.block.id, key, value));
         }
         for stored in lines {
             let block = &stored.block;
@@ -557,7 +579,9 @@ impl Format for OutlineFormat {
             if block.marks != marks_of(&block.content) {
                 losses.push(RenderLoss {
                     block: block.id.clone(),
-                    detail: format!("marks = {:?}", block.marks),
+                    field: "marks".into(),
+                    value: format!("{:?}", block.marks),
+                    kind: LossKind::NoPlace,
                 });
             }
             let task = task_of(block.properties.get(SHOWN));
@@ -577,17 +601,14 @@ impl Format for OutlineFormat {
                     shown = shown_part(value);
                 }
                 if key != SHOWN || shown_in_part(value) {
-                    losses.push(RenderLoss {
-                        block: block.id.clone(),
-                        detail: left_out(key, value),
-                    });
+                    losses.push(left_out(&block.id, key, value));
                 }
             }
             outline.lines.push(OutlineLine {
                 depth,
                 text: block.content.clone(),
                 shown,
-                id: Some(block.id.id().to_string()),
+                id: shows_id(block).then(|| block.id.id().to_string()),
                 outside,
             });
             depth_of.push((block.id.clone(), depth + 1));
@@ -641,41 +662,17 @@ impl Format for OutlineFormat {
     }
 }
 
-/// Three-way merge by characters, with the result of the real one: at one
-/// place the insert of the store stands before the one of the file.
-pub struct CharMerge;
+#[path = "char_merge.rs"]
+mod char_merge;
+pub use char_merge::CharMerge;
+use char_merge::Edit;
 
-/// The real one stops at a limit of work. This one is low, so that a line
-/// with some words more reaches it.
-const LONGEST: usize = 24;
+/// Never joins two texts: the store takes one whole text of a line.
+pub struct NoMerge;
 
-impl Merge for CharMerge {
-    fn merge(&self, base: &str, file: &str, store: &str) -> MergeEnd {
-        assert!(
-            base != file && base != store && file != store,
-            "a merge without two edits: {base:?}, {file:?}, {store:?}"
-        );
-        let base: Vec<char> = base.chars().collect();
-        let (file, store): (Vec<char>, Vec<char>) =
-            (file.chars().collect(), store.chars().collect());
-        if file.len().max(store.len()) > LONGEST {
-            return MergeEnd::TooLarge;
-        }
-        let of_store = Edit::between(&base, &store);
-        let of_file = planted_faults::fault!(
-            "holon-file-sync::world-merge-gives-one-side",
-            Edit::between(&base, &file),
-            Edit::between(&base, &base)
-        );
-        let mut out = String::new();
-        for gap in 0..=base.len() {
-            out.extend(&of_store.inserts[gap]);
-            out.extend(&of_file.inserts[gap]);
-            if gap < base.len() && of_store.keeps[gap] && of_file.keeps[gap] {
-                out.push(base[gap]);
-            }
-        }
-        MergeEnd::Merged(out)
+impl Merge for NoMerge {
+    fn merge(&self, _: &str, _: &str, _: &str) -> MergeEnd {
+        MergeEnd::TooLarge
     }
 }
 
@@ -733,39 +730,6 @@ fn merges_two_words_only_when_no_word_was_changed_by_both() {
             MergeEnd::Merged(merged.into()),
             "{base:?} {file:?} {store:?}"
         );
-    }
-}
-
-/// What one side did to the base.
-struct Edit<T> {
-    /// The new text before each part of the base, and at its end.
-    inserts: Vec<Vec<T>>,
-    keeps: Vec<bool>,
-}
-
-impl<T: Copy + Eq + std::hash::Hash + Ord> Edit<T> {
-    fn between(base: &[T], side: &[T]) -> Self {
-        let mut edit = Self {
-            inserts: vec![Vec::new(); base.len() + 1],
-            keeps: vec![true; base.len()],
-        };
-        let mut hook = similar::algorithms::Capture::new();
-        similar::algorithms::myers::diff(&mut hook, base, 0..base.len(), side, 0..side.len())
-            .expect("the hook has no errors");
-        // Changes without a kept character between them are one change: all its
-        // new text stands before all that it deletes.
-        let mut start = None;
-        for op in hook.into_ops() {
-            let (tag, old, new) = op.as_tag_tuple();
-            if tag == similar::DiffTag::Equal {
-                start = None;
-                continue;
-            }
-            let start = *start.get_or_insert(old.start);
-            edit.inserts[start].extend(&side[new]);
-            edit.keeps[old].fill(false);
-        }
-        edit
     }
 }
 

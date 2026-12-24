@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::FileSync;
 use super::Running;
 use super::def::PROVE_SCAN;
+use super::def::TAKE_IN;
 use super::going;
 use super::hang::hang_reason;
 use super::note_told;
@@ -474,6 +475,25 @@ impl FileSync {
         }
     }
 
+    /// A take-in can hang at the file that a line went to, after its own file
+    /// went: then only the page still waits.
+    fn about_hung(&self, run: &Running) -> About {
+        let file = super::file_key(&run.key);
+        match self.records.get(&file) {
+            Some(record)
+                if *run.transition == *TAKE_IN
+                    && planted_faults::fault!(
+                        "holon-file-sync::a-take-in-that-hangs-is-told-at-the-path-of-a-file-that-went",
+                        self.told.went.contains(&file),
+                        false
+                    ) =>
+            {
+                About::Page(record.page.clone())
+            }
+            _ => super::about_of(run),
+        }
+    }
+
     fn file_went(&self, file: &FileKey) -> bool {
         !self.records.contains_key(file) && self.told.went.contains(file)
     }
@@ -628,7 +648,7 @@ impl FileSync {
                     tell(self.about_slot(slot), What::CannotRead(reason))
                 }
                 Work::Look(_) | Work::Job(_) | Work::RemoveSlot(_) | Work::Follow(..) => {
-                    tell(super::about_of(run), What::WriteWaits(reason))
+                    tell(self.about_hung(run), What::WriteWaits(reason))
                 }
                 // The next good call of the same kind ends the fault.
                 Work::Scan { .. }
@@ -761,6 +781,10 @@ impl FileSync {
                 "holon-file-sync::a-replaced-page-is-told-before-its-new-file-can-be-known",
                 !self.told.replaced_unproven.contains(&row.page),
                 true
+            ) && planted_faults::fault!(
+                "holon-file-sync::a-page-with-news-that-lost-its-file-is-not-asked-about",
+                true,
+                row.why != crate::record::WhyNoFile::GoneWithNews
             )
         }) {
             let about = About::Page(no_file.page.clone());
@@ -810,6 +834,23 @@ impl FileSync {
             let Some(refusal) = &record.refusal else {
                 continue;
             };
+            // The next take-in of this copy gives it the page.
+            let home_went =
+                matches!(&refusal.cause, Cause::SecondFile { home } if self.file_went(home));
+            if planted_faults::fault!(
+                "holon-file-sync::a-copy-is-told-as-refused-for-a-file-that-went",
+                home_went,
+                false
+            ) {
+                continue;
+            }
+            if planted_faults::fault!(
+                "holon-file-sync::a-refusal-is-told-for-an-older-text-than-the-last-look",
+                self.told.two_texts.contains(&record.file),
+                false
+            ) {
+                continue;
+            }
             let file = record.file.as_str();
             let saw = self.field_of(RECORD, file, "refused_saw");
             // Its take-in ends the refusal when the file is gone for good.
@@ -823,6 +864,15 @@ impl FileSync {
             if self
                 .text_of(ON_DISK, file, "seen")
                 .is_some_and(|seen| !refusal_counts(&saw, &seen) && !away(&seen))
+            {
+                continue;
+            }
+            if let Cause::SecondFile { home } = &refusal.cause
+                && planted_faults::fault!(
+                    "holon-file-sync::a-copy-is-told-beside-a-file-that-went",
+                    self.can_be_the_only_file(record, home),
+                    false
+                )
             {
                 continue;
             }

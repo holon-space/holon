@@ -37,6 +37,9 @@ use crate::types::Shown;
 use crate::types::Stamp;
 use crate::types::TextHash;
 
+/// The net writes it, and a job reads it when its view names a page.
+pub(crate) type Homes = Arc<Mutex<BTreeMap<PageId, Arc<FileRecord>>>>;
+
 /// The memory of the net at the start of a job.
 #[derive(Debug, Clone)]
 pub(crate) struct Given {
@@ -78,11 +81,22 @@ pub(crate) struct Given {
     /// The rows whose text names a line, never a [`Row::Page`]. A line that is
     /// no key was not named by the look.
     pub holders: Arc<BTreeMap<LineId, BTreeSet<Row>>>,
-    /// The records of the files in `holders`, and of the file of each page that
-    /// a wait of the own record names.
+    /// The records of the files in `holders`, of the file of each page that a
+    /// wait of the own record names, and of each file whose take-in runs or was
+    /// stopped: the store can have its new lines, and no record names them yet.
     pub records: Arc<BTreeMap<FileKey, Arc<FileRecord>>>,
-    /// The slots in `holders`. They can be slots of other pages.
+    pub unsure: Arc<Mutex<Unsure>>,
+    /// The record of the file that has each page, at the moment of the look.
+    pub homes: Homes,
+    /// The slots in `holders`. They can be slots of other pages. For
+    /// [`Job::PageLost`]: the slots of other pages that hold its text.
     pub holder_slots: Arc<[SlotRow]>,
+    /// [`Job::TakeSlot`]: the files whose last look named the page of the slot,
+    /// without the path that the text came off.
+    pub other_files: Arc<[FileKey]>,
+    /// [`Job::PageLost`]: a file that nobody can read, or a text that came
+    /// off the path of another page, can be the file of this one.
+    pub in_unread_slot: bool,
     /// The page that has the path which the last try of this page found.
     /// `None` also when no try found one yet.
     pub path_owner: Option<PageId>,
@@ -121,6 +135,43 @@ pub(crate) struct Given {
     pub applying: Arc<Mutex<Option<TakenText>>>,
     /// Gets [`JobEnd::opened`] when it is saved, for a write that hangs.
     pub opened: Arc<Mutex<Option<FileRecord>>>,
+}
+
+/// The deletions by a file that its record can lack.
+#[derive(Debug, Default)]
+pub struct Unsure {
+    /// A take-in of these files was stopped, so nobody knows what it deleted.
+    pub stopped: BTreeSet<FileKey>,
+    /// What jobs deleted whose saves waited as this job started.
+    pub deleted: BTreeSet<LineId>,
+    /// [`Given::begun`] of each job that runs or ran beside this one.
+    pub beside: Vec<Arc<Mutex<Begun>>>,
+}
+
+impl Unsure {
+    /// A job deleted the line because of a file. A job tells it before its
+    /// store change begins.
+    pub fn by_a_file(&self, line: &LineId) -> bool {
+        let saved_later = planted_faults::fault!(
+            "holon-file-sync::a-deletion-by-a-file-counts-as-one-by-holon-while-its-save-waits",
+            self.deleted.contains(line),
+            false
+        );
+        let beside = self.beside.iter().any(|begun| {
+            let begun = begun.lock().expect("no panic holds it");
+            planted_faults::fault!(
+                "holon-file-sync::a-job-beside-hides-that-holon-deleted-a-line",
+                begun.deleted.contains(line),
+                true
+            )
+        });
+        saved_later
+            || planted_faults::fault!(
+                "holon-file-sync::a-deletion-by-a-file-counts-as-one-by-holon-while-its-job-runs",
+                beside,
+                false
+            )
+    }
 }
 
 /// The page of a text, as far as the text says it.
@@ -180,6 +231,9 @@ pub(crate) struct JobEnd {
     /// commit before the first step on the disk. Without the open write when
     /// the job stopped before that step.
     pub opened: Option<FileRecord>,
+    /// The records of other files that were saved before the store change.
+    /// Those of `after` are newer.
+    pub forgot: Vec<FileRecord>,
     pub opened_slot: Option<SlotRow>,
     /// What the file held at the exchange; it is in the slot now.
     pub came_off: Option<Shown>,
@@ -189,6 +243,9 @@ pub(crate) struct JobEnd {
     /// A take-in of a slot read this text, which lost the page id, and took
     /// nothing in: another file can have the id.
     pub slot_lost_id: Option<(Stamp, TextHash)>,
+    /// The last read of the slot by its take-in failed. `seen` is only about a
+    /// path.
+    pub slot_unread: Option<Reason>,
     /// The last look of the job at its own file. After an exchange only the
     /// read-back counts: `None` when a program can still write into the page,
     /// so the net looks again one second later.

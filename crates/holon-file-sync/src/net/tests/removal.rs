@@ -681,6 +681,7 @@ impl World {
                 why: WhyNoFile::GoneWithNews,
                 base: r.base.clone(),
                 store: r.store_without_file(),
+                lines: r.lines.clone(),
                 state: None,
             };
             let file = r.file.clone();
@@ -710,6 +711,7 @@ impl World {
                 },
                 base: r.base.clone(),
                 store: r.store_without_file(),
+                lines: r.lines.clone(),
                 state: None,
             })
         })

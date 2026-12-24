@@ -1,6 +1,7 @@
 //! A file names a page that another file had: a rename, a second copy, or a
 //! page in the place of another one.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::Facts;
@@ -19,6 +20,7 @@ use crate::lines;
 use crate::record::Base;
 use crate::record::Cause;
 use crate::record::FileRecord;
+use crate::record::Held;
 use crate::record::NoFile;
 use crate::record::OpenWrite;
 use crate::record::Row;
@@ -82,15 +84,37 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
                 return Err(home.file.clone());
             };
             let record = home.record.as_deref();
+            // Beside a copy that was refused, the file that lost the id keeps
+            // the page, also when the copy changed.
+            let is_copy = before.is_some_and(|r| {
+                r.only_refused()
+                    && r.page == page
+                    && matches!(&r.refusal, Some(refusal)
+                        if matches!(&refusal.cause, Cause::SecondFile { home: of } if *of == home.file))
+            });
+            let gives_id = is_named
+                && planted_faults::fault!(
+                    "holon-file-sync::an-edited-copy-takes-the-page-of-a-file-that-lost-the-id",
+                    !is_copy || facts.alone,
+                    true
+                );
             Some((
                 &home.file,
-                home_now(&home.file, record, &other.now, &page, is_named, facts),
+                home_now(&home.file, record, &other.now, &page, gives_id, facts),
             ))
         }
     };
+    let beside = before
+        .filter(|r| r.only_refused() && r.page == page)
+        .and_then(|r| match &r.refusal.as_ref()?.cause {
+            Cause::SecondFile { home } => Some((home, r.home_unread)),
+            _ => None,
+        });
+    let is_copy = matches!(beside, Some((_, false)));
     let own = match before {
         Some(r) if r.only_refused() => FileRecord {
             page: page.clone(),
+            home_unread: false,
             ..r.clone()
         },
         _ => new_record(file, page.clone()),
@@ -110,6 +134,7 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
                 Base::None
             ),
             store: r.store_without_file(),
+            lines: r.lines.clone(),
             state: None,
         }),
         refused: None,
@@ -120,34 +145,47 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
     };
     let on_disk = |home: &FileKey| Wait {
         row: Row::OnDisk(home.clone()),
-        held: (facts.others.get(home))
-            .and_then(|other| shown(&other.now))
-            .map(|s| TextHash::of(&s.text)),
+        held: (facts.others.get(home)).map_or(Held::Nothing, |other| Held::on_disk(&other.now)),
     };
     let its_record = |home: &FileKey| Wait {
         row: Row::Record(home.clone()),
-        held: (facts.home.filter(|h| h.file == *home)).and_then(|h| h.record.as_ref()?.synced()),
+        held: (facts.home.filter(|h| h.file == *home))
+            .and_then(|h| h.record.as_ref()?.synced())
+            .into(),
     };
     let left = match home {
         Some((home, Home::Here)) => {
             return Ok(Some(refused(home, vec![on_disk(home), its_record(home)])));
         }
-        Some((home, Home::NotReadable)) => return Ok(Some(refused(home, vec![on_disk(home)]))),
+        Some((home, Home::NotReadable)) => {
+            return Ok(Some(Place {
+                record: Some(FileRecord {
+                    home_unread: planted_faults::fault!(
+                        "holon-file-sync::a-file-refused-beside-an-unreadable-one-is-an-old-copy",
+                        !is_copy,
+                        false
+                    ) || planted_faults::fault!(
+                        "holon-file-sync::an-old-copy-is-the-renamed-file-when-its-home-cannot-be-read",
+                        false,
+                        true
+                    ),
+                    ..own.clone()
+                }),
+                ..refused(home, vec![on_disk(home)])
+            }));
+        }
         Some((home, Home::Left(record))) => record
             .filter(|r| r.page == page)
             .map(|record| (home, record)),
         None => None,
     };
-    let second = before.and_then(|r| match &r.refusal {
-        Some(refusal) if r.only_refused() && r.page == page => match &refusal.cause {
-            Cause::SecondFile { home } => planted_faults::fault!(
-                "holon-file-sync::an-edited-old-copy-deletes-the-lines-that-it-lacks",
-                Some(home),
-                (refusal.saw == text.map(|s| TextHash::of(&s.text))).then_some(home)
-            ),
-            _ => None,
-        },
-        _ => None,
+    let second = beside.filter(|_| is_copy).and_then(|(home, _)| {
+        let saw = before.and_then(|r| r.refusal.as_ref()?.saw);
+        planted_faults::fault!(
+            "holon-file-sync::an-edited-old-copy-deletes-the-lines-that-it-lacks",
+            Some(home),
+            (saw == text.map(|s| TextHash::of(&s.text))).then_some(home)
+        )
     });
     if let Some(home) = second {
         let alone = planted_faults::fault!(
@@ -228,7 +266,14 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
                 WhyNoFile::Replaced { at, .. } | WhyNoFile::Going { at } => Some(at.clone()),
                 WhyNoFile::GoneWithNews => None,
             },
+            lines: planted_faults::fault!(
+                "holon-file-sync::a-page-that-another-file-replaced-forgets-its-pasted-lines-that-wait",
+                row.lines.clone(),
+                BTreeMap::new()
+            ),
             store: row.store.clone(),
+            refusal: None,
+            waits: Vec::new(),
             ..own
         }),
         (Some(_), None) => Some(own),
@@ -240,7 +285,7 @@ fn home_now<'a>(
     record: Option<&'a FileRecord>,
     now: &DiskSeen,
     page: &PageId,
-    is_named: bool,
+    gives_id: bool,
     facts: &Facts<'_>,
 ) -> Home<'a> {
     let text = match now {
@@ -255,7 +300,7 @@ fn home_now<'a>(
     // The id went from the file that had it to this one.
     let id_left = planted_faults::fault!(
         "holon-file-sync::a-file-whose-text-lost-the-id-stays-the-file-of-the-page",
-        is_named
+        gives_id
             && named == Some(None)
             && record
                 .and_then(|r| known_text(&r.base))

@@ -550,6 +550,26 @@ fn decided_row(world: &World) -> Option<SlotRow> {
     }
 }
 
+// All cases, not drawn ones: whose text the job reads in the slot.
+#[test]
+fn a_take_in_of_a_slot_saves_the_page_of_its_text() {
+    let other = EntityUri::block("p2");
+    for (in_slot, holds) in [
+        (page_text("one more"), crate::record::Holds::Own),
+        (
+            "page block:p2\none more".to_string(),
+            crate::record::Holds::Other(other),
+        ),
+    ] {
+        let world = World {
+            slot: Some((slot_row(&page_text("one")), in_slot.leak())),
+            ..without_page(gone(), Store::Deleted)
+        };
+        let row = decided_row(&world).expect("the job decided the text");
+        assert_eq!(row.holds, holds);
+    }
+}
+
 // All cases, not drawn ones: each edit of a page with up to three lines, for
 // each reason why the store shows no page.
 #[test]

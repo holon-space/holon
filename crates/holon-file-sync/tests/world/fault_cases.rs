@@ -37,7 +37,6 @@ use super::editors::TextOp;
 use super::editors::page_lines;
 use super::format::SHOWN;
 use super::format::is_org;
-use super::format::left_out;
 use super::format::root;
 use super::format::shown_in_part;
 use super::notices::gone_with_news;
@@ -1125,14 +1124,14 @@ impl Case<'_> {
             }
             Extra::FileAway => {
                 let page = page_id();
-                let mut words = store_words(&self.world.store, &page);
+                let words = store_words(&self.world.store, &page);
                 let hidden = hidden_values(&self.world.store, &page);
-                words.extend(
-                    hidden
-                        .values()
-                        .flat_map(|v| words_in(v.as_string().expect("a text"))),
-                );
-                self.ledger.excuse(words, Why::Removed);
+                let hidden: Vec<_> = (hidden.values())
+                    .map(|v| v.as_string().expect("a text"))
+                    .collect();
+                let gone =
+                    super::excused::goes_with_file(words, &self.file_text(), &hidden.join(" "));
+                self.ledger.excuse(gone, Why::Removed);
                 self.file_went = Some(self.file_text());
                 self.typed_file = true;
                 self.sides.not_judged = Some(FILE_WENT);
@@ -1470,6 +1469,53 @@ pub fn both(name: &'static str, steps: Vec<Action>) -> Example {
 /// the start, and the core is at rest.
 fn slot_open() -> Vec<Action> {
     vec![open(0), holon(HolonOp::Edit, 0), Action::Rest]
+}
+
+/// Two programs hold one slot; the kept copy of the first text ends with
+/// `fault`, then the second one saves its older text over it.
+fn keep_then_saved(fault: Fault) -> Vec<Action> {
+    vec![
+        open(1),
+        open(0),
+        holon(HolonOp::Edit, 0),
+        Action::Rest,
+        typed(0, TextOp::Garble, 0),
+        late(0),
+        Action::Advance { ms: 600_100 },
+        Action::RunUntil(Kind::Keep),
+        Action::ReleaseKind {
+            kind: Kind::Keep,
+            fault,
+        },
+        late(1),
+        Action::Rest,
+    ]
+}
+
+/// `times` writes that end in the middle of a letter, over a word at the end of
+/// a text that is no outline; then Holon writes its page again.
+fn cut_writes(times: usize) -> Vec<Action> {
+    let mut steps = vec![
+        Action::Extra(Extra::OnlyOutline),
+        open(0),
+        typed(0, TextOp::Garble, 0),
+        save(0),
+        Action::Settle,
+    ];
+    for _ in 0..times {
+        steps.extend([Action::CutSlots, open(1), save(1)]);
+    }
+    steps.extend([
+        Action::Settle,
+        Action::Answer {
+            at: 0,
+            pick: 0,
+            agent: false,
+            old: false,
+        },
+        Action::Rest,
+    ]);
+    steps
 }
 
 pub fn after(mut first: Vec<Action>, then: Vec<Action>) -> Vec<Action> {
@@ -3718,6 +3764,172 @@ fn damaged_page_rests() -> Vec<Example> {
                 typed(0, TextOp::Edit, 0),
                 holon(HolonOp::EditBold, 0),
                 save(0),
+                Action::Rest,
+            ],
+        ),
+        both(
+            "a person deletes the file, then an old window saves its old text",
+            vec![
+                open(0),
+                open(1),
+                typed(1, TextOp::Edit, 1),
+                save(1),
+                Action::Settle,
+                holon(HolonOp::Edit, 0),
+                Action::RunUntil(Kind::Change),
+                Action::DeleteFile,
+                typed(0, TextOp::Edit, 0),
+                save(0),
+                Action::Rest,
+            ],
+        ),
+        both(
+            "a program takes its word out again, then the page and the file go",
+            vec![
+                open(0),
+                typed(0, TextOp::Edit, 1),
+                save(0),
+                Action::RunUntil(Kind::View),
+                typed(0, TextOp::Edit, 1),
+                save(0),
+                Action::DeletePage,
+                Action::DeleteFile,
+                Action::Rest,
+            ],
+        ),
+        both(
+            "an old window brings a deleted line back, then the page and the file go",
+            vec![
+                open(1),
+                open(0),
+                typed(0, TextOp::Delete, 1),
+                save(0),
+                Action::Rest,
+                save(1),
+                Action::RunUntil(Kind::View),
+                Action::DeletePage,
+                Action::DeleteFile,
+                Action::Rest,
+            ],
+        ),
+        both(
+            "a follow fails, then the page and the file go",
+            vec![
+                holon(HolonOp::SetShown, 0),
+                Action::Rest,
+                open(0),
+                typed(0, TextOp::Edit, 1),
+                save(0),
+                Action::ReleaseKind {
+                    kind: Kind::Follow,
+                    fault: Fault::Before,
+                },
+                Action::DeletePage,
+                Action::DeleteFile,
+                Action::Rest,
+            ],
+        ),
+        both(
+            "a line that the format cannot write, on a page whose file a person deleted",
+            vec![
+                Action::Rest,
+                holon(HolonOp::Edit, 1),
+                Action::RunUntil(Kind::Change),
+                Action::DeleteFile,
+                holon(HolonOp::EditBad, 1),
+                Action::Rest,
+            ],
+        ),
+        both(
+            "an answered text is saved again, then the page and the file go",
+            vec![
+                Action::Rest,
+                open(0),
+                typed(0, TextOp::Garble, 0),
+                save(0),
+                Action::Settle,
+                Action::Answer {
+                    at: 0,
+                    pick: 0,
+                    agent: false,
+                    old: false,
+                },
+                save(0),
+                Action::DeletePage,
+                Action::DeleteFile,
+                Action::Rest,
+            ],
+        ),
+        both(
+            "a kept copy fails, and another program saves over the slot",
+            keep_then_saved(Fault::Before),
+        ),
+        both(
+            "a kept copy ends well, and another program saves over the slot",
+            keep_then_saved(Fault::None),
+        ),
+        both(
+            "two cut writes of programs take the end of a word",
+            cut_writes(2),
+        ),
+        both(
+            "a cut write of a program leaves the word whole",
+            cut_writes(1),
+        ),
+        both(
+            "a program takes its text without an outline out again, then the page and the file go",
+            vec![
+                Action::DeletePage,
+                open(0),
+                typed(0, TextOp::Garble, 2),
+                save(0),
+                Action::Settle,
+                Action::Undo { buffer: 0 },
+                typed(0, TextOp::Edit, 2),
+                save(0),
+                Action::DeleteFile,
+                Action::Rest,
+            ],
+        ),
+        both(
+            "a person deletes the file, then a window that read the word of Holon saves",
+            vec![
+                Action::Settle,
+                holon(HolonOp::Edit, 0),
+                Action::Rest,
+                open(0),
+                holon(HolonOp::Edit, 1),
+                Action::RunUntil(Kind::Change),
+                Action::DeleteFile,
+                typed(0, TextOp::Edit, 2),
+                save(0),
+                Action::Rest,
+                Action::Extra(Extra::WordKept("w4")),
+            ],
+        ),
+        both(
+            "an old window saves without the synced keyword of Holon",
+            vec![
+                open(0),
+                holon(HolonOp::SetTask, 0),
+                Action::Settle,
+                typed(0, TextOp::Edit, 1),
+                Action::Save {
+                    buffer: 0,
+                    how: SaveHow::EmptyThenWrite,
+                },
+                Action::Finish { buffer: 0 },
+                Action::Rest,
+            ],
+        ),
+        both(
+            "a program saves a new line, Holon deletes the page and a person the file",
+            vec![
+                open(0),
+                typed(0, TextOp::Add, 0),
+                save(0),
+                Action::DeletePage,
+                Action::DeleteFile,
                 Action::Rest,
             ],
         ),
@@ -10234,6 +10446,7 @@ pub fn fault_cases() -> Vec<Example> {
     cases.extend(rows_of_a_refused_take_in());
     cases.extend(deleted_beside_an_open_write());
     cases.extend(pasted_lines_and_open_writes());
+    cases.extend(old_windows_and_older_stores());
     cases.extend(an_earlier_slot_without_the_id_and_a_repaired_page());
     cases.extend(a_garbled_save_between_two_late_halves());
     cases.extend(a_new_line_and_a_crash());
@@ -10336,8 +10549,8 @@ fn values_that_holon_sets_two_times() -> Vec<Example> {
     ));
     // The value stands in no text at the end, so only the list has it.
     let named = Want::Stays("KeptCopy that names the value", |n| {
-        let seven = left_out(SHOWN, &Value::Integer(7));
-        matches!(&n.what, What::KeptCopy { lost, .. } if lost.iter().any(|l| l.detail == seven))
+        matches!(&n.what, What::KeptCopy { lost, .. }
+            if lost.iter().any(|l| l.field == SHOWN && l.value == "7"))
     });
     for (name, page_goes, stops) in [
         ("a kept copy names the value that it lacks", false, false),
@@ -10733,6 +10946,86 @@ fn a_new_line_and_a_crash() -> Vec<Example> {
 /// A program pastes a line with its id, and its take-in fails. Or it adds a
 /// line, and an older text of another program lands while the write of the new
 /// id is open.
+fn old_windows_and_older_stores() -> Vec<Example> {
+    let is_copy = |n: &Notice| matches!(n.what, What::KeptCopy { .. });
+    // The old text of the slot lacks l2, the last sync of the page has it, and
+    // the slot is read before Holon can write its deletion into the page.
+    let deleted_line = |window: Vec<Action>| {
+        let pass = || Action::Extra(Extra::Pass { ms: 5_000 });
+        let first = vec![
+            Action::Rest,
+            open(0),
+            open(1),
+            typed(1, TextOp::Delete, 1),
+            save(1),
+            Action::Rest,
+            holon(HolonOp::Edit, 0),
+            pass(),
+            holon(HolonOp::BringBack, 0),
+            pass(),
+            holon(HolonOp::Delete, 1),
+            Action::ReleaseKind {
+                kind: Kind::Change,
+                fault: Fault::Before,
+            },
+        ];
+        after(first, after(window, vec![late(0), Action::Rest]))
+    };
+    let older_with = |op, at| {
+        vec![
+            Action::Rest,
+            holon(op, at),
+            Action::Rest,
+            open(0),
+            typed(0, TextOp::Edit, 0),
+            save(0),
+            Action::Crash { back: 1 },
+            Action::Rest,
+        ]
+    };
+    let mut cases = Vec::new();
+    for (name, window) in [
+        (
+            "an old window types over a line that Holon deletes, and saves into a slot",
+            vec![typed(0, TextOp::Edit, 1)],
+        ),
+        (
+            "an old window saves a line that Holon deletes into a slot",
+            vec![],
+        ),
+    ] {
+        cases.push((
+            name,
+            Start::Both,
+            deleted_line(window),
+            Want::Has("Life about the line", |n| {
+                n.what == What::Overruled(Overruled::Life)
+                    && n.about == About::Line(EntityUri::block("l2"))
+            }),
+        ));
+    }
+    for (name, op, at) in [
+        (
+            "a person types over a line, then a start on the store from before a new line",
+            HolonOp::AddAfter,
+            2,
+        ),
+        (
+            "a person types over a line, then a start on the store from before a deletion",
+            HolonOp::Delete,
+            2,
+        ),
+    ] {
+        cases.push((
+            name,
+            Start::Both,
+            older_with(op, at),
+            Want::Lacks("KeptCopy", is_copy),
+        ));
+    }
+    cases
+}
+
 fn pasted_lines_and_open_writes() -> Vec<Example> {
     let paste = |buffer, at, other| Action::Type {
         buffer,

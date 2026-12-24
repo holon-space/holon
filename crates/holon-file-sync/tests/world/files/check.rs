@@ -37,6 +37,8 @@ const KNOWN_ORDER: &str = "KNOWN: ORDER (BLOCKORDER1987)";
 #[derive(Debug, Clone)]
 pub struct Case {
     pub org: bool,
+    /// The store merges the texts of a line.
+    pub merges: bool,
     pub orders: Vec<Vec<usize>>,
     pub steps: Vec<Step>,
 }
@@ -46,7 +48,7 @@ pub struct Red {
     /// Reds of one class have one reason, as far as a program can tell.
     pub class: String,
     pub why: String,
-    trace: Vec<String>,
+    pub trace: Vec<String>,
 }
 
 /// A new page whose path holds a file that nobody can read is tried again and
@@ -81,7 +83,7 @@ pub struct Compared {
     words: u64,
     not: u64,
     /// The differences that ORDERFREE1987 permits.
-    but: BTreeMap<String, u64>,
+    pub but: BTreeMap<String, u64>,
 }
 
 impl Compared {
@@ -100,7 +102,7 @@ pub struct Stats {
     pub at_once: (u64, u64),
     /// What the steps did, and what stands at the ends.
     pub done: BTreeMap<String, u64>,
-    excused: BTreeMap<String, u64>,
+    pub excused: BTreeMap<String, u64>,
     /// Of each class the count and the case with the fewest steps.
     pub reds: BTreeMap<String, (u64, Case, Red)>,
 }
@@ -163,6 +165,7 @@ impl Stats {
     pub fn run(&mut self, case: &Case, order: &[usize]) -> Result<Seen, Red> {
         quiet_panics();
         let mut files = Files::new(case.org, order);
+        files.merges(case.merges);
         IN_A_CASE.set(true);
         let end = catch_unwind(AssertUnwindSafe(|| files.run(&case.steps)));
         IN_A_CASE.set(false);
@@ -182,7 +185,7 @@ impl Stats {
             self.red(1, case.clone(), red);
         }
         let red = |class: String, why: String| {
-            let last = files.trace.len().saturating_sub(200);
+            let last = files.trace.len().saturating_sub(700);
             Red {
                 class,
                 why,
@@ -222,7 +225,11 @@ impl Stats {
         let no_two_alike = |step: &Step| {
             matches!(
                 step,
-                Step::Lose | Step::Hang | Step::Crash(_) | Step::CrashOldRecords(_)
+                Step::Lose
+                    | Step::Hang
+                    | Step::HangEnds(_)
+                    | Step::Crash(_)
+                    | Step::CrashOldRecords(_)
             )
         };
         let full = self.compared.full;
@@ -271,14 +278,18 @@ impl Stats {
 
     pub fn case(&mut self, case: &Case) {
         if let Err(red) = self.try_case(case) {
-            if red.class.starts_with("RULES {1") {
+            println!("REDCASE {}: {case:?} WHY {:?}", red.class, red.why);
+            if ["RULES {1}", "RULES {1,"]
+                .iter()
+                .any(|one| red.class.starts_with(one))
+            {
                 println!("A WORD IS LOST: {case:?}{}", red.why);
             }
             self.red(1, case.clone(), red);
         }
     }
 
-    fn red(&mut self, count: u64, case: Case, red: Red) {
+    pub fn red(&mut self, count: u64, case: Case, red: Red) {
         let class = red.class.clone();
         let entry = self
             .reds
@@ -306,11 +317,11 @@ impl Stats {
         }
     }
 
+    /// Prints the counts. Red when a case is.
     pub fn times_excused(&self, what: &str) -> u64 {
         self.excused.get(what).copied().unwrap_or(0)
     }
 
-    /// Prints the counts. Red when a case is.
     pub fn report(&self) {
         println!(
             "{} runs, {} green, compared: {:?}, at once: {:?}",

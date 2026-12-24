@@ -17,6 +17,7 @@ use holon_file_sync::record::Base;
 use holon_file_sync::record::Cause;
 use holon_file_sync::record::WhyNoFile;
 use holon_file_sync::types::FileKey;
+use holon_file_sync::types::LineId;
 use holon_file_sync::types::PageId;
 use holon_file_sync::types::Reason;
 use holon_file_sync::types::TextHash;
@@ -35,8 +36,8 @@ use super::editors::page_lines;
 use super::format::Outline;
 use super::format::read_outline;
 use super::oracle::check_agree;
-use super::oracle::store_words;
 use super::oracle::words_in;
+use super::property::format;
 
 /// A person deleted the file of the page, Holon has a change that no file had,
 /// and the user is asked.
@@ -52,11 +53,14 @@ pub const OLDER_LINE_BESIDE_WHOLE: &str =
 
 /// Known limit.
 pub const CUT_OFF_GIVEN_UP: &str =
-    "an answer gives up a word that the disk cut off a save, and no read of a whole page had it";
+    "an answer gives up a word that the disk cut off a save, and no read had it";
 
-/// The words of a cut save that are not on the disk and that no read of a whole
-/// page gave to the core: only the program still has them.
-fn cut_off(whole: &str, page: &str, reads: &BTreeSet<String>) -> BTreeSet<String> {
+pub const STORE_GIVEN_UP: &str =
+    "an answer gives up the text of the store that its question showed";
+
+/// The words of a cut save that are not on the disk and that no read
+/// gave to the core: only the program still has them.
+pub fn cut_off(whole: &str, page: &str, reads: &BTreeSet<String>) -> BTreeSet<String> {
     let mut words = words_in(whole);
     words.retain(|w| !words_in(page).contains(w) && !reads.contains(w));
     words
@@ -288,6 +292,85 @@ fn asked_text<'a>(
     texts.find(|text| Some(TextHash::of(text)) == saw)
 }
 
+/// The words of the text that an answer gives up, when the question showed
+/// exactly this text. A kept copy excuses its words by itself. `page`: the page
+/// of the store as a file; `None` when no file can show it.
+pub fn words_given_up(
+    choice: Choice,
+    saw: Versions,
+    file: &str,
+    page: Option<&str>,
+) -> BTreeSet<String> {
+    match choice {
+        Choice::AcceptRemoval => page
+            .filter(|page| saw.page == Some(TextHash::of(page)))
+            .map(words_in)
+            .unwrap_or_default(),
+        Choice::RewriteFromStore | Choice::DiscardFileEdit | Choice::KeepFileCopy
+            if saw.file == Some(TextHash::of(file)) =>
+        {
+            words_in(file)
+        }
+        _ => BTreeSet::new(),
+    }
+}
+
+/// w1 is only in the file, w2 only in the store.
+#[test]
+fn an_answer_gives_up_only_the_other_text_as_the_question_showed_it() {
+    use Choice::*;
+    let file = "- w1\n";
+    let page = "- w2\n";
+    let shown = Some(TextHash::of(file));
+    let stored = Some(TextHash::of(page));
+    let changed = Some(TextHash::of("- w3\n"));
+    for (choice, of_file, of_page, gone) in [
+        (AcceptRemoval, shown, stored, "w2"),
+        (AcceptRemoval, shown, changed, ""),
+        (AcceptRemoval, shown, None, ""),
+        (RewriteFromStore, shown, stored, "w1"),
+        (RewriteFromStore, changed, stored, ""),
+        (RewriteFromStore, None, stored, ""),
+        (DiscardFileEdit, shown, None, "w1"),
+        (DiscardFileEdit, changed, None, ""),
+        (KeepFileCopy, shown, None, "w1"),
+        (KeepFileCopy, changed, None, ""),
+        (PublishHere, shown, stored, ""),
+    ] {
+        let saw = Versions {
+            file: of_file,
+            page: of_page,
+        };
+        let got = words_given_up(choice, saw, file, Some(page));
+        assert_eq!(got, words_in(gone), "{choice:?} {saw:?}");
+    }
+}
+
+/// N17: each notice that a failed read may show, and one about something else.
+#[test]
+fn a_failed_read_is_told_only_about_the_file_its_page_and_its_lines() {
+    let line = |id: &str| holon_api::EntityUri::block(id);
+    let file = |at: &str| About::File(FileKey::parse(at).unwrap());
+    for (about, allowed) in [
+        (file(FILE), true),
+        (file("other.outline"), false),
+        (About::Page(page_id()), true),
+        (About::Page(line("p2")), false),
+        (About::Line(line("l1")), true),
+        (About::Line(line("l9")), false),
+        (About::Vault, false),
+    ] {
+        let n = Notice {
+            about,
+            what: What::CannotRead(Reason("x".into())),
+            question: None,
+        };
+        let key = FileKey::parse(FILE).unwrap();
+        let why = fault_allows(Kind::Read, &n, &key, &page_id(), |id| *id == line("l1"));
+        assert_eq!(why.is_some(), allowed, "{n:?}");
+    }
+}
+
 /// The first half of a save `how` left the page without a text: deleted, or
 /// emptied.
 fn half_left_no_text(how: SaveHow, file: Option<&str>) -> bool {
@@ -387,9 +470,19 @@ impl Case<'_> {
                 self.world.answers_ended,
                 self.given_up.clone(),
             ));
-            self.given_up
-                .extend(store_words(&self.world.store, &page_id()));
-            self.given_up.extend(words_in(&self.file_text()));
+            let store = &self.world.store.mem;
+            let page = store.is_live(&page_id()).then(|| store.subtree(&page_id()));
+            let page = page.and_then(|p| format().render(&self.world.file, &p).ok());
+            let page = page.as_ref().map(|p| p.text.as_ref());
+            let other = words_given_up(choice, question.saw, &self.file_text(), page);
+            if choice == Choice::AcceptRemoval && !other.is_empty() {
+                self.world.counts.add(STORE_GIVEN_UP);
+            }
+            self.given_up.extend(other);
+            if choice == Choice::AcceptRemoval {
+                // It is the last act of the person: the page may go.
+                self.back_seen = None;
+            }
             self.copy_allowed = Some("an answer replaces a text");
             let aside = matches!(
                 choice,
@@ -404,7 +497,7 @@ impl Case<'_> {
             if aside {
                 // Also of a cut save that later saves of the cut text hide.
                 let lost = Vec::from_iter(disk.cut_lost.iter().cloned()).join("\n");
-                let cut_off = cut_off(&lost, &self.file_text(), &self.world.page_reads);
+                let cut_off = cut_off(&lost, &self.file_text(), &self.world.all_reads);
                 if !cut_off.is_empty() {
                     self.world.counts.add(CUT_OFF_GIVEN_UP);
                 }
@@ -757,7 +850,7 @@ impl Case<'_> {
         };
         let ends = matches!(
             closed.what,
-            What::PutBack | What::Overruled(_) | What::OldTitle(_)
+            What::PutBack | What::Overruled(_) | What::OldTitle(_) | What::LinesStay(_)
         );
         self.world.counts.add(if ends {
             "close a line notice"
@@ -787,11 +880,17 @@ pub fn lines_stay(n: &Notice) -> Option<&BTreeSet<holon_file_sync::types::LineId
 
 /// The notice that a failed call of this kind may show (O4), with its reason
 /// from the cards. It ends at the next rest without a fault (O6).
-pub fn fault_allows(kind: Kind, n: &Notice, file: &FileKey, page: &PageId) -> Option<&'static str> {
+pub fn fault_allows(
+    kind: Kind,
+    n: &Notice,
+    file: &FileKey,
+    page: &PageId,
+    of_page: impl Fn(&LineId) -> bool,
+) -> Option<&'static str> {
     let ours = match &n.about {
         About::File(f) => f == file || matches!(&n.what, What::KeptCopy { at, .. } if at == f),
         About::Page(p) => p == page,
-        About::Line(_) => true,
+        About::Line(line) => of_page(line),
         About::Vault => matches!(n.what, What::RecordNotSaved(_)),
     };
     if !ours {

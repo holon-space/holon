@@ -7,11 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use holon_api::BlockWriteField;
+use holon_api::ContentType;
 use holon_api::EntityRef;
 use holon_api::EntityUri;
 use holon_api::InlineMark;
 use holon_api::MarkSpan;
-use holon_api::RenderLoss;
 use holon_api::Rendered;
 use holon_api::Value;
 use holon_api::block::Block;
@@ -36,25 +36,26 @@ use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
+use super::format::IMAGE;
 use super::format::Outline;
 use super::format::OutlineFormat;
 use super::format::OutlineLine;
 use super::format::SECOND;
 use super::format::SHOWN;
+use super::format::SOURCE;
 use super::format::TOP;
 use super::format::TYPED_NAME;
 use super::format::has_title_line;
-use super::format::left_out;
+use super::format::is_block_text;
 use super::format::read_outline;
 use super::format::root;
+use super::format::shows_id;
 use super::format::use_org;
 use super::format::write_outline;
 
 const VAULT: &str = "/vault";
 
 /// The real org parser and renderer behind the port of the core.
-// shortcut: headlines only, a source block or an image is refused; map their
-// minted ids when a test needs them.
 pub struct OrgFormat;
 
 fn disk_path(file: &FileKey) -> std::path::PathBuf {
@@ -125,9 +126,6 @@ impl Format for OrgFormat {
         }];
         for (n, line) in read.lines.into_iter().enumerate() {
             let mut block = line.block;
-            if !block.content_type.is_heading() {
-                return Err(Reason(format!("{} is no headline", block.id)));
-            }
             if !line.has_id || !written.insert(block.id.clone()) {
                 let id = EntityUri::block(&format!("f{tag}-{n}-{}", blake_tag(&block.content)));
                 let in_text = std::mem::replace(&mut block.id, id.clone());
@@ -140,6 +138,11 @@ impl Format for OrgFormat {
             parents.truncate(line.depth);
             let parent = parents[line.depth - 1].clone();
             parents.push(block.id.clone());
+            // It names the id of the parent, which each parse makes anew. The
+            // renderer writes these lines only below that id.
+            if without_id.contains(&block.id) && without_id.contains(&parent) && parent != page_id {
+                block.properties.remove(org_props::SOURCE_LINES);
+            }
             block.parent_id = parent.clone();
             let after = last_child.insert(parent.clone(), block.id.clone());
             blocks.push(StoredBlock {
@@ -160,36 +163,14 @@ impl Format for OrgFormat {
             .split_first()
             .ok_or_else(|| Reason("render without a page".into()))?;
         let lines: Vec<Block> = lines.iter().map(|l| l.block.clone()).collect();
-        let mut rendered =
-            OrgRenderer::render_document(&page.block, &lines, &disk_path(file), &page.block.id)
-                .map_err(reason)?;
-        // The renderer leaves out some properties without a word.
-        let read = self.parse(file, &rendered.text)?;
-        let shown: BTreeMap<_, _> = read
-            .blocks
-            .iter()
-            .map(|b| (&b.block.id, &b.block))
-            .collect();
-        for stored in blocks {
-            let id = &stored.block.id;
-            for (key, value) in &stored.block.properties {
-                let same = shown
-                    .get(id)
-                    .is_some_and(|b| b.properties.get(key) == Some(value));
-                if !same && !org_props::PARSER_CARRIERS.contains(&key.as_str()) {
-                    rendered.losses.push(RenderLoss {
-                        block: id.clone(),
-                        detail: left_out(key, value),
-                    });
-                }
-            }
-        }
-        Ok(rendered)
+        OrgRenderer::render_document(&page.block, &lines, &disk_path(file), &page.block.id)
+            .map_err(reason)
     }
 
     fn ids_in(&self, text: &str) -> BTreeSet<LineId> {
+        let keys = [ID_LINE, ":ID: ", SOURCE_ID];
         text.lines()
-            .filter_map(|l| l.strip_prefix("#+ID: ").or_else(|| l.strip_prefix(":ID: ")))
+            .filter_map(|l| keys.iter().find_map(|key| l.strip_prefix(*key)))
             .filter(|id| !id.is_empty())
             .map(EntityUri::block)
             .collect()
@@ -243,6 +224,10 @@ const TODO_LINE: &str = "#+TODO: ";
 /// A header line that means nothing to Holon, and a text among the header
 /// lines.
 const HEAD_LINES: [&str; 2] = ["#+DESCRIPTION: d", "between the header lines"];
+/// The first line of a source block, and the same with an id.
+const SOURCE_LINE: &str = "#+BEGIN_SRC python";
+const SOURCE_ID: &str = "#+BEGIN_SRC python :id ";
+const SOURCE_END: &str = "#+END_SRC";
 /// This keyword is one only before a text; alone it is the text.
 const LONE_TEXT: &str = "?";
 
@@ -299,7 +284,37 @@ pub fn read_org_file(text: &str) -> Result<OrgFile, String> {
         }
     }
     keywords(file.todo.as_deref())?;
+    // The depth of what stands below the last headline.
+    let mut deepest = 0;
     while let Some((n, raw)) = lines.next() {
+        let id = raw.strip_prefix(SOURCE_ID).map(str::to_string);
+        let text = if id.is_some() || raw == SOURCE_LINE {
+            let mut body = Vec::new();
+            loop {
+                match lines.next().ok_or("a source block without an end")? {
+                    (_, SOURCE_END) => break,
+                    (_, more) => body.push(more),
+                }
+            }
+            Some(format!("{SOURCE}{}", body.join("\n")))
+        } else {
+            (raw.starts_with(IMAGE) && raw.ends_with("]]")).then(|| raw.to_string())
+        };
+        if let Some(text) = text {
+            // shortcut: a block before the first headline is refused; read it
+            // at depth 0 when a test needs one there.
+            if deepest == 0 {
+                return Err(format!("line {n}: {raw:?} stands below no headline"));
+            }
+            file.outline.lines.push(OutlineLine {
+                depth: deepest,
+                text,
+                shown: None,
+                id,
+                outside: BTreeMap::new(),
+            });
+            continue;
+        }
         let text = raw.trim_start_matches('*');
         let stars = raw.len() - text.len();
         let text = text
@@ -329,10 +344,10 @@ pub fn read_org_file(text: &str) -> Result<OrgFile, String> {
                 }
             }
         }
-        let deepest = file.outline.lines.last().map_or(0, |l| l.depth + 1);
         if line.depth > deepest {
             return Err(format!("line {n}: {raw:?} is two levels below its parent"));
         }
+        deepest = line.depth + 1;
         file.outline.lines.push(line);
     }
     Ok(file)
@@ -359,7 +374,28 @@ pub fn write_org_file(file: &OrgFile) -> String {
         out.push_str(&format!("{line}\n"));
     }
     let known = keywords(file.todo.as_deref()).expect("a todo line of the test");
+    let mut deepest = 0;
     for line in &file.outline.lines {
+        if is_block_text(&line.text) {
+            assert_eq!(
+                line.depth, deepest,
+                "org has {line:?} below the last headline"
+            );
+            assert!(line.shown.is_none() && line.outside.is_empty(), "{line:?}");
+            match line.text.strip_prefix(SOURCE) {
+                Some(body) => {
+                    let id = line.id.iter().map(|id| format!(" :id {id}"));
+                    let id: String = id.collect();
+                    out.push_str(&format!("{SOURCE_LINE}{id}\n{body}\n{SOURCE_END}\n"));
+                }
+                None => {
+                    assert!(line.id.is_none(), "an image has no id: {line:?}");
+                    out.push_str(&format!("{}\n", line.text));
+                }
+            }
+            continue;
+        }
+        deepest = line.depth + 1;
         // The renderer writes a blank after a keyword without a text.
         let end = if line.text != LONE_TEXT && known.iter().any(|(k, _)| *k == line.text) {
             " "
@@ -558,10 +594,43 @@ fn write_rich(rich: &Rich) -> String {
         .join(" ")
 }
 
+/// The source block or the image with this text, as Holon has it when it was
+/// read below `parent` without an id: with the id of its place.
+pub fn org_block(parent: &EntityUri, text: &str) -> Block {
+    let line = |depth, text: &str, id| OutlineLine {
+        depth,
+        text: text.to_string(),
+        shown: None,
+        id,
+        outside: BTreeMap::new(),
+    };
+    let text = write_org(&Outline {
+        lines: vec![
+            line(0, "w", Some(parent.id().to_string())),
+            line(1, text, None),
+        ],
+        ..Outline::default()
+    });
+    let read = parse_org_lines(
+        &disk_path(&FileKey::parse("page.org").unwrap()),
+        &text,
+        &root(),
+        Path::new(VAULT),
+        &LinkTargetClassifier::default(),
+    )
+    .expect("a block of the test");
+    without_position(read.lines.into_iter().nth(1).expect("the block").block)
+}
+
 /// The headline text of a store line, as org writes it, with no code of the
 /// renderer of Holon. A mark that the test does not know is an error, and also
 /// marks that lie over each other or past the end of the text.
 pub fn line_as_org(block: &Block) -> Result<String, String> {
+    match block.content_type {
+        ContentType::Source => return Ok(format!("{SOURCE}{}", block.content)),
+        ContentType::Image => return Ok(format!("{IMAGE}{}]]", block.content)),
+        ContentType::Text => {}
+    }
     let fail = |what: &str| Err(format!("{}: {what}: {block:?}", block.id));
     if block.content.contains('\n') || !block.tags.is_empty() {
         return fail("a second line or a tag");
@@ -655,6 +724,8 @@ pub enum LineOp {
     /// Another last word; a bold word or a link counts as one.
     LastWord,
     CutLast,
+    /// All words go, the keyword stays.
+    CutWords,
     /// A new word between the others.
     Middle,
     /// A new text, all of it bold.
@@ -717,6 +788,13 @@ fn edit_rich(
             } else if new.pieces.is_empty() {
                 return None;
             }
+        }
+        LineOp::CutWords => {
+            // A lone `?` would be a word.
+            if new.pieces.is_empty() || new.keyword.as_deref() == Some(LONE_TEXT) {
+                return None;
+            }
+            new.pieces.clear();
         }
         LineOp::Middle => {
             let i = rich.pieces.len() / 2;
@@ -1322,6 +1400,89 @@ fn org_lines_with_one_id_stand_where_the_outline_has_them() {
             org.seconds.values().any(|id| *id == page),
         );
         same("places", &numbered(&org), &numbered(&outline))
+    });
+    seen.check();
+}
+
+/// Assures that a source block and an image are lines with a place in both
+/// formats, and that Holon writes them back byte by byte, each with its id
+/// where the file can show one.
+#[test]
+fn blocks_that_are_no_headlines_are_read_and_written_in_both_formats() {
+    let kinds = [
+        "a source block with an id",
+        "a source block without an id",
+        "a source block that has the id of its place",
+        "an image",
+    ];
+    let seen = Seen::of(kinds.map(String::from));
+    // Below each headline: a source block of one of three kinds, and an image.
+    let below = prop::collection::vec((prop::option::of(0..3usize), prop::bool::ANY), 7);
+    for_all((org_file(), below), |(file, below)| {
+        let mut lines = Vec::new();
+        let mut of_its_place = BTreeSet::new();
+        for (n, (line, (source, image))) in file.outline.lines.iter().zip(below).enumerate() {
+            let new = |depth, text: String, id: Option<String>| OutlineLine {
+                depth,
+                text,
+                shown: None,
+                id,
+                outside: BTreeMap::new(),
+            };
+            lines.push(new(line.depth, format!("w{n}"), Some(format!("l{n}"))));
+            if let Some(kind) = source {
+                seen.count(kinds[kind], true);
+                if kind == 2 {
+                    of_its_place.insert(lines.len());
+                }
+                let id = (kind == 0).then(|| format!("s{n}"));
+                lines.push(new(line.depth + 1, format!("{SOURCE}w1{n}\nw2{n}"), id));
+            }
+            if image {
+                seen.count(kinds[3], true);
+                lines.push(new(line.depth + 1, format!("{IMAGE}w3{n}.png]]"), None));
+            }
+        }
+        let org = Outline {
+            page: Some("p1".into()),
+            title: Some("page".into()),
+            lines,
+            ..Outline::default()
+        };
+        same("the small reader", &read_org(&write_org(&org))?, &org)?;
+        let mut no_ids = org.clone();
+        for line in &mut no_ids.lines {
+            line.id = None;
+        }
+        let no_ids = write_org(&no_ids);
+        let read = || OrgFormat.parse(&page_file(), &no_ids).map_err(|e| e.0);
+        same("two reads of one text", &read()?.blocks, &read()?.blocks)?;
+        let mut outline = org.clone();
+        for line in &mut outline.lines {
+            line.text = line.text.replace('\n', " ");
+        }
+        let mut places = Vec::new();
+        let formats: [(&dyn Format, Outline, fn(&Outline) -> String); 2] = [
+            (&OrgFormat, org, write_org),
+            (&OutlineFormat, outline, write_outline),
+        ];
+        for (format, mut shown, write) in formats {
+            let parsed = format
+                .parse(&page_file(), &write(&shown))
+                .map_err(|e| e.0)?;
+            places.push(numbered(&parsed));
+            let mut blocks = parsed.blocks;
+            for (n, line) in shown.lines.iter_mut().enumerate() {
+                let block = &mut blocks[n + 1].block;
+                if of_its_place.contains(&n) {
+                    block.id = EntityUri::block(&format!("{}::src::0", block.parent_id.id()));
+                }
+                line.id = shows_id(block).then(|| block.id.id().to_string());
+            }
+            let written = format.render(&page_file(), &blocks).map_err(|e| e.0)?;
+            same("the text", &written.text, &write(&shown))?;
+        }
+        same("places", &places[0], &places[1])
     });
     seen.check();
 }

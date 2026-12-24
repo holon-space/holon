@@ -50,6 +50,8 @@ const FIELDS: [Field; 5] = [
 /// The two sides changed the two fields, and both changes stand.
 pub const KEYWORD_AND_TEXT: &str =
     "org: one side changed the keyword and the other one the text of a line";
+pub const OLD_KEYWORD: &str =
+    "org: an old window takes back a synced keyword of Holon that it never read (#2082)";
 pub const KEYWORD_ALONE: &str = "org: a keyword that one side alone changed";
 pub const KEYWORD_OF_BOTH: &str = "org: both sides set another keyword on one line";
 
@@ -439,6 +441,9 @@ pub struct Sides {
     /// Such values of a slot whose program then saved the page with the
     /// value of the last sync on that line, with that value.
     synced_over_slot: BTreeMap<(EntityUri, Field), (Option<String>, Option<String>)>,
+    /// The synced keyword of each line whose last page save has another one
+    /// that its program only read.
+    old_keywords: BTreeMap<EntityUri, Option<String>>,
     pub places: Places,
 }
 
@@ -554,6 +559,26 @@ impl Sides {
                 {
                     shown.insert((id.clone(), field), new);
                 }
+            }
+        }
+    }
+
+    /// A program that read `read` saved `new` over the page.
+    pub fn old_window(&mut self, read: &str, new: &str, synced: Option<&str>, page: &PageId) {
+        let rows = |text| Rows::of_old_text(text, page);
+        let (Some(read), Some(new), Some(synced)) = (rows(read), rows(new), synced.and_then(rows))
+        else {
+            return;
+        };
+        for id in new.rows.keys() {
+            let [now, seen, last] = [&new, &read, &synced]
+                .map(|text| text.rows.get(id).map(|row| row.get(Field::Keyword)));
+            self.old_keywords.remove(id);
+            if now == seen
+                && now != last
+                && let Some(last) = last
+            {
+                self.old_keywords.insert(id.clone(), last);
             }
         }
     }
@@ -838,6 +863,11 @@ impl Sides {
             let good = (stands == *last
                 && (saw_first || no_news(first_side, first) || kept(first)))
                 || (stands == *first && !saw_first && (no_news(last_side, last) || kept(last)));
+            let old_window = !holon_last && self.old_keywords.get(id) == Some(first);
+            if !good && old_window && stands == *last {
+                counted.push(OLD_KEYWORD);
+                continue;
+            }
             if !good {
                 return Err(format!(
                     "both sides set the keyword of {id}, first {first:?}, then {last:?} (its author saw the first one: {saw_first}); at rest it is {stands:?}, and no kept copy with its notice has the other one"

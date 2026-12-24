@@ -31,6 +31,8 @@ use super::calls::Kind;
 use super::case::Case;
 use super::case::Expect;
 use super::case::FILE;
+use super::case::NO_BASE;
+use super::case::OLDER_STORE;
 use super::case::page_id;
 use super::disk::Fault;
 use super::driver::MarkedNew;
@@ -39,6 +41,7 @@ use super::editors::page_lines;
 use super::format::SHOWN;
 use super::format::read_outline;
 use super::oracle::Side;
+use super::oracle::block_words;
 use super::oracle::copied_words;
 use super::oracle::hidden_values;
 use super::oracle::store_full;
@@ -50,6 +53,8 @@ use super::page_deleted::lacks_known;
 use super::places::Layout;
 use super::sides::Rows;
 use super::store::StoreState;
+
+pub const BACK_NOT_SAVED: &str = "a word that Holon brought back is in no saved store";
 
 const STOP_BESIDE_UNREAD: &str = "a stop beside a page text that nobody took in";
 
@@ -325,7 +330,11 @@ impl Case<'_> {
         // Before the first listing nobody knows if the page has a file: the
         // stop makes none, and the next start does.
         let no_first_file = !self.world.listed && self.world.disk.text(FILE).is_none();
+        let deleted_for =
+            (self.person_deleted.as_ref()).map(|_| self.world.now.awake - self.world.file_went_at);
         let rested = self.world.stop();
+        let notices = self.world.core.as_ref().unwrap().notices();
+        let asked = notices.iter().any(super::notices::gone_with_news);
         self.world.counts.add(match (rested, open) {
             (true, true) => "stop with an open write",
             (true, false) => "stop comes to rest",
@@ -381,6 +390,12 @@ impl Case<'_> {
                 && (self.world.removal).leaves_file_at_stop(self.world.page_is_deleted())
             {
                 self.world.counts.add(super::page_deleted::STOP_NEVER_READ);
+            } else if self.no_base_yet == Some(NO_BASE)
+                && !self.world.first_taken
+                && self.world.page_is_deleted()
+            {
+                // Nothing tells if the file has news: the page lives on.
+                self.world.counts.add(super::page_deleted::STOP_NO_BASE);
             } else if super::no_file::may_be_missing_at_stop(
                 self.world.file_deleted,
                 self.world.disk.text(FILE),
@@ -389,9 +404,23 @@ impl Case<'_> {
                     .counts
                     .add(super::page_deleted::STOP_WITHOUT_FILE);
                 expect = Some(Expect::Holon(page));
+            } else if file.as_ref() != Ok(&store)
+                && super::no_file::may_miss_an_edit_at_stop(
+                    deleted_for,
+                    asked,
+                    self.world.disk.text(FILE),
+                )
+            {
+                // The question comes now or at the next start; without it the
+                // next rest is red.
+                self.world.counts.add(match asked {
+                    true => super::drawn::STOP_ASKED,
+                    false => super::drawn::STOP_NOT_ASKED_YET,
+                });
+                expect = Some(Expect::Holon(page));
             } else if file.as_ref() != Ok(&store) {
                 self.world.violations.push(format!(
-                    "an edit in Holon from before the stop is not in the file at its rest\nstore {store:?}\nfile  {file:?}"
+                    "an edit in Holon from before the stop is not in the file at its rest, a person deleted the file {deleted_for:?} before, asked {asked}\nstore {store:?}\nfile  {file:?}"
                 ));
             }
         }
@@ -584,29 +613,24 @@ impl Case<'_> {
             true => self.world.unchanged_words(),
             false => BTreeSet::new(),
         };
-        let back = |w: &String| {
+        let deleted = self.world.store.saved.deleted.values();
+        let deleted = deleted.flat_map(|line| block_words(&line.block)).collect();
+        let [on_no_disk, deletion_saved] =
             self.ledger
-                .words
-                .get(w)
-                .is_some_and(|w| w.back && w.excused.is_none())
-                && !saved.contains(w)
-        };
-        if !saved_all && unchanged.iter().any(back) {
+                .crash(&saved, &self.world.disk, saved_all, &unchanged, &deleted);
+        if on_no_disk > 0 {
+            self.world.counts.add(BACK_NOT_SAVED);
+        }
+        if deletion_saved > 0 {
             self.world
                 .counts
                 .add("a line that Holon brought back goes again: only its deletion was saved");
         }
-        if self
-            .ledger
-            .crash(&saved, &self.world.disk, saved_all, &unchanged)
-        {
-            self.world
-                .counts
-                .add("a word that Holon brought back is in no saved store");
-        }
-        // The base of an older record is not the text of the last sync.
+        // The base of an older record is not the text of the last sync, and
+        // the core cannot tell if the older app had read the file.
         let base = self.saved_text();
         self.world.saved_since_removal = saved_before
+            || self.old_mark
             || self.world.has_unread_slot()
             || (self.world.disk.text(FILE)).is_some_and(|t| t != base);
         self.world.start();
@@ -628,11 +652,15 @@ impl Case<'_> {
             && (std::mem::take(&mut self.world.deletion_seen) || self.back_seen == Some(true))
         {
             self.world.counts.add(super::page_deleted::SEEN_NOT_SAVED);
+            self.world.sight_lost = true;
         }
         let back = self.page_deleted.is_some() && !self.world.page_is_deleted();
         if super::no_file::sight_is_forgotten(removes, back, self.back_seen) {
             self.back_seen = Some(false);
         }
+        // The return went with the crash.
+        let live = self.world.store.mem.is_live(&page_id());
+        self.back_seen = self.back_seen.filter(|seen| live || !*seen);
         // The deletion went with the crash: the page is live, or not yet made.
         if !self.world.page_is_deleted() && !lived {
             self.page_deleted = None;
@@ -690,7 +718,9 @@ impl Case<'_> {
             self.edit_without_base();
         }
         if self.world.read_first {
-            self.no_old_text = Some("an older store");
+            self.no_old_text = Some(OLDER_STORE);
+            let store = Rows::of_store(&self.world.store, &page_id());
+            self.older_differs = Rows::of_text(&text, &page_id()).is_none_or(|file| file != store);
         }
         // The text of an open write that the file does not show.
         let file = words_in(&self.file_text());

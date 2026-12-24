@@ -198,6 +198,42 @@ fn each_job_gets_the_saved_values_of_less_than_a_day_and_the_others_end() {
         .unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// Each saved line: its age, and if a slot has it as pasted.
+fn check_pasted(saved: &[(i64, bool)]) -> Result<(), TestCaseError> {
+    let one = shown("A", 1);
+    let rows: Vec<Hidden> = (saved.iter().enumerate())
+        .map(|(n, (age, _))| row(format!("saved-{n}"), -age))
+        .collect();
+    let pasted = rows.iter().zip(saved).filter(|(_, (_, pasted))| *pasted);
+    let pasted: Lines = pasted.map(|(h, _)| h.line.clone()).collect();
+    let mut hand = Hand::start(Loaded {
+        files: vec![record(&one)],
+        hidden: rows.clone(),
+        slots: vec![SlotRow {
+            pasted: pasted.clone(),
+            ..slot_row("s1", 0)
+        }],
+        ..Loaded::default()
+    });
+    let wall = at(hand.clock).wall.0;
+    hand.end(SCAN, listing(&[&one]));
+    let old = (rows.iter()).filter(|h| wall - h.at.0 > SLOT_OLD_WALL_MS);
+    let old: Lines = old.map(|h| h.line.clone()).collect();
+    prop_assert_eq!(ends(&hand), &old - &pasted);
+    Ok(())
+}
+
+#[test]
+fn the_values_of_a_line_that_a_slot_has_as_pasted_stay_for_more_than_a_day() {
+    let old = SLOT_OLD_WALL_MS + 1;
+    let fixed = [(old, true), (old, false), (0, true), (0, false)];
+    check_pasted(&fixed).unwrap_or_else(|e| panic!("{fixed:?}: {e}"));
+    let saved = prop::collection::vec((0..=2 * SLOT_OLD_WALL_MS, any::<bool>()), 0..20);
+    TestRunner::default()
+        .run(&saved, |saved| check_pasted(&saved))
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// Holon deleted `late` lines of one file. Before the save that says so ends,
 /// a take-in of another file deletes each one of `newer` again, with a value
 /// or without one.

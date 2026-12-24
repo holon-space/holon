@@ -14,7 +14,12 @@ use super::StorePage;
 use super::TookOff;
 use super::absent_page;
 use super::at_first_look;
+use super::base_and_text;
 use super::base_ids;
+use super::file_of_page;
+use super::moved::OtherFile;
+use super::moved::other_files;
+use super::moved::waits_on;
 use super::name::NameCase;
 use super::name::moved;
 use super::name::name_case;
@@ -33,6 +38,7 @@ use super::take::chosen_later;
 use super::take::known_text;
 use super::take::last_text;
 use super::take::new_text;
+use super::take::read_back;
 use super::take::saved_at;
 use super::take::saved_by_person;
 use crate::file_port::DiskSeen;
@@ -41,16 +47,23 @@ use crate::file_port::FileChange;
 use crate::file_port::FileEnd;
 use crate::file_port::KeptCopy;
 use crate::file_port::SlotName;
+use crate::format::Format;
 use crate::lines;
+use crate::moves;
 use crate::notice::Answer;
 use crate::record::Base;
 use crate::record::Cause;
 use crate::record::FileRecord;
+use crate::record::Holds;
+use crate::record::LineMark;
+use crate::record::NewId;
 use crate::record::OpenWrite;
 use crate::record::RecordChange;
 use crate::record::Refusal;
+use crate::record::Row;
 use crate::record::SlotRow;
 use crate::record::TakenText;
+use crate::record::Wait;
 use crate::store_port::LineNow;
 use crate::store_port::StoredBlock;
 use crate::types::FileKey;
@@ -73,8 +86,14 @@ pub(super) enum WriteCase<'a> {
     /// The file is taken in before the next write: the store is older than the
     /// record, or it lacks a line of the base without a proof.
     TakeFirst,
+    /// The user cut a line, which Holon had moved away from here, from its new
+    /// file: the take-in of this text, the last one with the line, brings it
+    /// back.
+    TakeBack(TextHash),
     /// The file already shows the store.
-    Settle(&'a Shown),
+    Settle(&'a Shown, Rest),
+    /// The file of an absent page has lines that no other file has yet.
+    Stays(Vec<Wait>),
     /// The page and its file are both gone.
     Ended,
     /// As `Ended`, but another file can have the page. When the page comes
@@ -84,7 +103,205 @@ pub(super) enum WriteCase<'a> {
         change: FileChange,
         lines: BTreeSet<LineId>,
         copies: Vec<KeptCopy>,
+        rest: Rest,
     },
+}
+
+/// What the new record says about the lines that are not plain.
+#[derive(Default)]
+pub(super) struct Rest {
+    marks: BTreeMap<LineId, LineMark>,
+    /// The ids that the written text does not show.
+    new_ids: Vec<NewId>,
+    waits: Vec<Wait>,
+    /// See [`WriteCase::TakeBack`]: the text that is written has such a line.
+    take_back: bool,
+}
+
+/// The lines of the last sync that live on other pages.
+struct Away<'a> {
+    facts: Facts<'a>,
+    /// For each of these pages the lines that its file shows and had at its
+    /// last sync, without those that wait there.
+    arrived: BTreeMap<&'a PageId, BTreeSet<LineId>>,
+    waits: BTreeMap<&'a PageId, Wait>,
+}
+
+impl<'a> Away<'a> {
+    fn new(facts: &Facts<'a>) -> Self {
+        Self {
+            facts: *facts,
+            arrived: BTreeMap::new(),
+            waits: BTreeMap::new(),
+        }
+    }
+
+    /// The line can leave this file. Else the file waits for the one of `page`.
+    fn leaves(&mut self, line: &LineId, page: &'a PageId) -> bool {
+        let facts = &self.facts;
+        let arrived = (self.arrived.entry(page)).or_insert_with(|| lines_in_file(page, facts));
+        let leaves = planted_faults::fault!(
+            "holon-file-sync::a-line-leaves-its-file-before-the-other-file-has-it",
+            arrived.contains(line),
+            true
+        ) && planted_faults::fault!(
+            "holon-file-sync::a-pasted-line-that-waits-leaves-its-file",
+            !waits_here(facts, line),
+            true
+        );
+        if !leaves {
+            self.waits.entry(page).or_insert_with(|| Wait {
+                row: Row::Page(page.clone()),
+                held: (file_of_page(page, facts).and_then(FileRecord::synced)).into(),
+            });
+        }
+        leaves
+    }
+
+    /// The other waits of the record are those of its marks.
+    fn waits(self, third: Vec<Wait>) -> Vec<Wait> {
+        let before = self.facts.record.map_or(&[][..], |r| &r.waits);
+        (before.iter())
+            .filter(|w| {
+                planted_faults::fault!(
+                    "holon-file-sync::a-file-waits-for-another-file-when-none-of-its-lines-does",
+                    !matches!(w.row, Row::Page(_)),
+                    true
+                )
+            })
+            .filter(|w| third.iter().all(|t| t.row != w.row))
+            .cloned()
+            .chain(self.waits.into_values())
+            .chain(third.iter().cloned())
+            .collect()
+    }
+}
+
+fn waits_here(facts: &Facts<'_>, line: &LineId) -> bool {
+    let mark = facts.record.and_then(|r| r.lines.get(line));
+    matches!(mark, Some(LineMark::Copy | LineMark::Waits { .. }))
+}
+
+fn lines_in_file(page: &PageId, facts: &Facts<'_>) -> BTreeSet<LineId> {
+    let Some(record) = file_of_page(page, facts) else {
+        return BTreeSet::new();
+    };
+    let other = facts.others.get(&record.file);
+    let DiskSeen::Text(shown) = &other.expect("decide asked for this file").now else {
+        return BTreeSet::new();
+    };
+    // A text that is no page has no line for sure.
+    let Some((base, text)) = base_and_text(record, &shown.text, facts) else {
+        return BTreeSet::new();
+    };
+    let shows: BTreeSet<&LineId> = text.iter().map(|b| &b.block.id).collect();
+    (base.iter().map(|b| &b.block.id))
+        .filter(|id| shows.contains(id))
+        .filter(|id| {
+            !matches!(
+                record.lines.get(id),
+                Some(LineMark::Copy | LineMark::Waits { .. })
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+/// The files that a write must see before a line leaves this one.
+pub(super) fn files_of_lines(facts: &Facts<'_>) -> BTreeSet<FileKey> {
+    (homes_of_lines(facts).into_iter())
+        .chain(files_beside(facts))
+        .filter(|file| !facts.others.contains_key(file))
+        .collect()
+}
+
+/// The files of the pages that have a line of the job.
+pub(super) fn homes_of_lines(facts: &Facts<'_>) -> BTreeSet<FileKey> {
+    (facts.view.lines.values())
+        .filter_map(|line| match line {
+            LineNow::Elsewhere { page, .. } => file_of_page(page, facts),
+            _ => None,
+        })
+        .map(|r| r.file.clone())
+        .collect()
+}
+
+/// The lines that wait in the file of their page for a file that shows them.
+fn cut_there<'a>(facts: &Facts<'a>) -> Vec<(&'a LineId, &'a PageId)> {
+    (facts.view.lines.iter())
+        .filter_map(|(id, line)| match line {
+            LineNow::Elsewhere { page, .. } => Some((id, page)),
+            _ => None,
+        })
+        .filter(|(id, page)| {
+            let mark = file_of_page(page, facts).and_then(|r| r.lines.get(*id));
+            matches!(mark, Some(LineMark::Waits { was: Some(_), .. }))
+        })
+        .collect()
+}
+
+/// The other files that name one of these lines.
+fn files_beside<'a>(facts: &Facts<'a>) -> impl Iterator<Item = FileKey> + 'a {
+    let own = facts.record.map(|r| &r.file);
+    let holders = facts.holders;
+    (cut_there(facts).into_iter())
+        .filter_map(|(id, _)| holders.get(id))
+        .flatten()
+        .filter_map(|row| match row {
+            Row::OnDisk(file) | Row::Record(file) => Some(file),
+            Row::Page(_) | Row::Slot(_) | Row::FreePath(_) => None,
+        })
+        .filter(move |file| Some(*file) != own)
+        .cloned()
+}
+
+/// `None`: a line waits in its new file for this one alone. Else the waits for
+/// the third files that have such a line too.
+fn waits_for_third_files(shown: &str, facts: &Facts<'_>) -> Option<Vec<Wait>> {
+    let cut = cut_there(facts);
+    if cut.is_empty() {
+        return Some(Vec::new());
+    }
+    let others = other_files(facts.record.map(|r| &r.page), facts);
+    let holders: Vec<_> = others.iter().map(OtherFile::holder).collect();
+    let named = facts.format.ids_in(shown);
+    let mut files = BTreeSet::new();
+    for (id, page) in cut.into_iter().filter(|(id, _)| named.contains(*id)) {
+        let Some(third) = moves::cut_line_is_also_in(&holders, id, page) else {
+            continue;
+        };
+        let alone = planted_faults::fault!(
+            "holon-file-sync::a-write-asks-for-a-take-in-beside-a-third-file-with-the-line",
+            third.is_empty(),
+            true
+        ) && planted_faults::fault!(
+            "holon-file-sync::the-old-and-the-new-file-of-a-moved-line-wait-for-each-other",
+            true,
+            false
+        );
+        if alone {
+            return None;
+        }
+        files.extend(third);
+    }
+    Some(
+        (files.into_iter())
+            .flat_map(|f| waits_on(f, facts))
+            .collect(),
+    )
+}
+
+/// The file shows a pasted line, or one that waits for another file, and no
+/// take-in has decided yet whether it is a line of this page.
+fn undecided(base: &[StoredBlock], facts: &Facts<'_>) -> bool {
+    planted_faults::fault!(
+        "holon-file-sync::a-write-takes-a-pasted-line-away-that-no-take-in-decided",
+        (base.iter().skip(1).map(|b| &b.block.id)).any(|id| {
+            waits_here(facts, id)
+                && !matches!(facts.view.lines.get(id), Some(LineNow::Elsewhere { .. }))
+        }),
+        false
+    )
 }
 
 pub(super) fn write_case<'a>(facts: &Facts<'a>) -> WriteCase<'a> {
@@ -205,6 +422,7 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
                 },
                 lines: BTreeSet::new(),
                 copies: Vec::new(),
+                rest: Rest::default(),
             };
         }
     }
@@ -213,9 +431,29 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
     let Some(base_blocks) = lines_of_base(facts, &file, page, store, rewrite) else {
         return WriteCase::TakeFirst;
     };
+    if !rewrite && !matches!(facts.disk, DiskSeen::Gone(_)) && undecided(&base_blocks, facts) {
+        return WriteCase::Wait;
+    }
+    let third = match facts.disk {
+        DiskSeen::Text(shown) if !rewrite && shows_base(facts, shown) => {
+            let Some(waits) = waits_for_third_files(&shown.text, facts) else {
+                return WriteCase::TakeBack(TextHash::of(&shown.text));
+            };
+            waits
+        }
+        _ => Vec::new(),
+    };
     // A line of the base leaves the file only with a proof.
     let on_page: BTreeSet<&LineId> = blocks.iter().map(|b| &b.block.id).collect();
-    let mut kept = Vec::new();
+    let mut kept: Vec<StoredBlock> = Vec::new();
+    let mut away = Away::new(facts);
+    let base_side = lines::Side::new(&base_blocks);
+    let marks = facts.record.map(|r| r.lines.clone()).unwrap_or_default();
+    let written = planted_faults::fault!(
+        "holon-file-sync::a-line-that-waits-for-another-file-is-written-again",
+        moves::without_waiting(blocks, &base_side, &marks),
+        blocks.to_vec()
+    );
     let mut lacks = facts.view.older_than_known;
     for b in base_blocks
         .iter()
@@ -232,22 +470,53 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
             LineNow::NotReachable(_) | LineNow::NotLoaded => kept.push(b.clone()),
             LineNow::NotHeld if comes_back || rewrite || lacking_is_deleted => lacks = true,
             LineNow::NotHeld => return WriteCase::TakeFirst,
-            LineNow::Elsewhere { .. } => todo!("r2: a line of this file lives on another page"),
+            LineNow::Elsewhere { page, .. } => {
+                if away.leaves(&b.block.id, page) {
+                    continue;
+                }
+                let mut line = b.clone();
+                while planted_faults::fault!(
+                    "holon-file-sync::a-line-that-stays-names-a-parent-that-left-the-file",
+                    !on_page.contains(&line.place.parent)
+                        && !kept.iter().any(|k| k.block.id == line.place.parent),
+                    false
+                ) {
+                    line.place.parent = base_side.by_id[&line.place.parent].place.parent.clone();
+                }
+                let stays_beside = |id: &LineId| {
+                    (written.iter().chain(&kept))
+                        .any(|n| n.block.id == *id && n.place.parent == line.place.parent)
+                };
+                let before = (base_blocks.iter().skip(1))
+                    .take_while(|o| o.block.id != b.block.id)
+                    .filter(|o| stays_beside(&o.block.id))
+                    .last();
+                line.place.after = planted_faults::fault!(
+                    "holon-file-sync::a-line-that-stays-goes-above-the-lines-before-it",
+                    before.map(|o| o.block.id.clone()),
+                    b.place.after.clone()
+                );
+                kept.push(line);
+            }
             LineNow::Here(_) => panic!(
                 "the store view says {} is on the page, and the page does not hold it",
                 b.block.id
             ),
         }
     }
-    let page_blocks = lines::with_kept(blocks, &kept);
+    let page_blocks = lines::with_kept(&written, &kept);
     let refuse =
         |reason| WriteCase::Refuse(cannot_write(facts.format, &file, &page_blocks, reason));
     let text = match render(facts.format, &file, &page_blocks) {
         Ok(text) => text,
         Err(reason) => return refuse(reason),
     };
-    let new_blocks = match facts.format.parse(&file, &text) {
-        Ok(p) => lines::with_ids(&file, page, &p, &lines::Known::default(), false, None).blocks,
+    let lines::WithIds {
+        blocks: new_blocks,
+        new_ids,
+        ..
+    } = match facts.format.parse(&file, &text) {
+        Ok(p) => read_back(&file, page, &p, &page_blocks),
         Err(reason) => return refuse(reason),
     };
     let shown_ids: BTreeSet<&LineId> = new_blocks.iter().map(|b| &b.block.id).collect();
@@ -258,6 +527,34 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
     {
         return WriteCase::Refuse(Cause::WouldLose { line: lost.clone() });
     }
+    // The refused text is no text to take in, but the new one is.
+    let (third, take_back) = if rewrite {
+        waits_for_third_files(&text, facts).map_or((Vec::new(), true), |waits| (waits, false))
+    } else {
+        (third, false)
+    };
+    let rest = Rest {
+        marks: (marks.into_iter())
+            .filter(|(id, mark)| {
+                planted_faults::fault!(
+                    "holon-file-sync::a-line-that-was-moved-away-once-stays-marked",
+                    *mark != LineMark::Copy,
+                    true
+                ) && (shown_ids.contains(id) || on_page.contains(id))
+            })
+            .collect(),
+        new_ids: planted_faults::fault!(
+            "holon-file-sync::a-write-forgets-the-ids-that-its-text-does-not-show",
+            new_ids,
+            Vec::new()
+        ),
+        waits: away.waits(third),
+        take_back: planted_faults::fault!(
+            "holon-file-sync::a-line-that-a-rewrite-keeps-is-not-taken-back",
+            take_back,
+            false
+        ),
+    };
     let base_fields: BTreeMap<&LineId, BTreeMap<String, holon_api::Value>> = base_blocks
         .iter()
         .map(|b| (&b.block.id, lines::fields(&b.block)))
@@ -265,6 +562,7 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
     let changed: BTreeSet<LineId> = blocks
         .iter()
         .skip(1)
+        .filter(|b| shown_ids.contains(&b.block.id))
         .filter(|b| base_fields.get(&b.block.id) != Some(&lines::fields(&b.block)))
         .map(|b| b.block.id.clone())
         .collect();
@@ -316,7 +614,7 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
         DiskSeen::CutInLetter(shown) if !rewrite && !shows_base(facts, shown) => WriteCase::Wait,
         DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown) => {
             if !cut && *shown.text == *text {
-                return WriteCase::Settle(shown);
+                return WriteCase::Settle(shown, rest);
             }
             let shows_base = shows_base(facts, shown);
             if !rewrite && !shows_base {
@@ -374,6 +672,7 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
                 },
                 lines: changed,
                 copies,
+                rest,
             }
         }
         DiskSeen::Gone(_)
@@ -397,6 +696,7 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
                     text,
                 },
                 lines: changed,
+                rest,
             }
         }
         _ => WriteCase::Wait,
@@ -470,7 +770,14 @@ pub(super) fn page_gone<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
                 false,
                 true
             ) => {}
-        LineNow::NotHeld => {
+        // An older store says where the line was once.
+        LineNow::Elsewhere { .. }
+            if planted_faults::fault!(
+                "holon-file-sync::a-file-goes-when-an-older-store-says-its-page-is-a-line",
+                !facts.view.older_than_known,
+                true
+            ) => {}
+        LineNow::NotHeld | LineNow::Elsewhere { .. } => {
             return match facts.disk {
                 DiskSeen::Text(_) if known_text(&record.base).is_some() => WriteCase::TakeFirst,
                 DiskSeen::Gone(_)
@@ -505,6 +812,12 @@ pub(super) fn page_gone<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
                         },
                         lines: open.map_or_else(BTreeSet::new, |w| w.lines.clone()),
                         copies: Vec::new(),
+                        rest: Rest {
+                            marks: record.lines.clone(),
+                            new_ids: Vec::new(),
+                            waits: record.waits.clone(),
+                            take_back: false,
+                        },
                     })
                 }
                 _ => WriteCase::Wait,
@@ -517,7 +830,6 @@ pub(super) fn page_gone<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
                 true
             ) => {}
         LineNow::NotReachable(_) | LineNow::NotLoaded => return WriteCase::Wait,
-        LineNow::Elsewhere { .. } => todo!("r2: the page of this file is a line of another page"),
         LineNow::Here(_) => unreachable!("absent_page refuses it"),
     }
     let shown = match facts.disk {
@@ -557,6 +869,20 @@ pub(super) fn page_gone<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
     let Some(base) = lines_of_base(facts, &record.file, &record.page, Vec::new, rewrite) else {
         return WriteCase::TakeFirst;
     };
+    if !rewrite && undecided(&base, facts) {
+        return WriteCase::Wait;
+    }
+    let mut away = Away::new(facts);
+    let mut stays = matches!(page, LineNow::Elsewhere { page, .. }
+        if !away.leaves(&record.page, page));
+    let both_delete = planted_faults::fault!(
+        "holon-file-sync::the-file-of-a-deleted-page-and-a-cut-line-wait-for-each-other",
+        matches!(page, LineNow::Deleted),
+        false
+    );
+    let others = other_files(Some(&record.page), facts);
+    let holders: Vec<_> = others.iter().map(OtherFile::holder).collect();
+    let mut third = BTreeSet::new();
     for b in base.iter().skip(1) {
         let line = facts.view.lines.get(&b.block.id);
         match line.expect("decide asked for each line of the base") {
@@ -571,12 +897,35 @@ pub(super) fn page_gone<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
                 return WriteCase::Wait;
             }
             LineNow::NotHeld | LineNow::NotReachable(_) | LineNow::NotLoaded => {}
-            LineNow::Elsewhere { .. } => todo!("r2: a line of this file lives on another page"),
+            LineNow::Elsewhere { page, .. } => {
+                let id = &b.block.id;
+                match moves::cut_line_is_also_in(&holders, id, page).filter(|_| both_delete) {
+                    Some(files) => {
+                        stays |= !files.is_empty();
+                        third.extend(files);
+                    }
+                    None => stays |= !away.leaves(id, page),
+                }
+            }
             LineNow::Here(_) => panic!(
                 "the store view says {} is on the page, and the page is absent",
                 b.block.id
             ),
         }
+    }
+    if stays {
+        // An answer without an effect is told to the user.
+        let told = planted_faults::fault!(
+            "holon-file-sync::an-answer-about-a-file-that-must-stay-ends-without-a-word",
+            rewrite,
+            false
+        );
+        return if told {
+            WriteCase::Wait
+        } else {
+            let third = third.into_iter().flat_map(|f| waits_on(f, facts));
+            WriteCase::Stays(away.waits(third.collect()))
+        };
     }
     if !facts.format.writes(&record.file) {
         return planted_faults::fault!(
@@ -610,6 +959,7 @@ pub(super) fn page_gone<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
         } else {
             at_first_look(facts, copy)
         }),
+        rest: Rest::default(),
     }
 }
 
@@ -650,17 +1000,29 @@ pub(super) fn owe_removal(slot: SlotName, facts: &Facts<'_>) -> After {
     }
 }
 
-/// Each case but `Wait` and `TakeFirst` leaves its own mark in the plan, so
-/// [`conclude_write`] can see that it decides the same case.
+/// Each case but `Wait`, `TakeFirst` and `TakeBack` leaves its own mark in the
+/// plan, so [`conclude_write`] can see that it decides the same case.
 pub(super) fn write_plan(case: &WriteCase<'_>, facts: &Facts<'_>) -> Plan {
     let mut plan = nothing(facts);
     match case {
-        WriteCase::Write { change, copies, .. } => {
+        WriteCase::Write {
+            change,
+            copies,
+            rest,
+            ..
+        } => {
             plan.copies = copies.clone();
+            plan.marks.lines = rest.marks.clone();
+            plan.marks.new_ids = rest.new_ids.clone();
+            plan.marks.waits = rest.waits.clone();
             plan.marks.ends = matches!(change, FileChange::Remove { .. });
             plan.act = Act::File(change.clone());
         }
-        WriteCase::Settle(shown) => {
+        WriteCase::Stays(waits) => plan.marks.waits = waits.clone(),
+        WriteCase::Settle(shown, rest) => {
+            plan.marks.lines = rest.marks.clone();
+            plan.marks.new_ids = rest.new_ids.clone();
+            plan.marks.waits = rest.waits.clone();
             plan.marks.base = Some(Base::Known {
                 text: shown.text.clone(),
                 stamp: Some(shown.stamp),
@@ -684,7 +1046,7 @@ pub(super) fn write_plan(case: &WriteCase<'_>, facts: &Facts<'_>) -> Plan {
                 page: page_hash(facts, file),
             });
         }
-        WriteCase::Wait | WriteCase::TakeFirst => {}
+        WriteCase::Wait | WriteCase::TakeFirst | WriteCase::TakeBack(_) => {}
     }
     plan
 }
@@ -758,6 +1120,7 @@ pub(super) fn new_record(file: &FileKey, page: PageId) -> FileRecord {
         lines: BTreeMap::new(),
         new_ids: Vec::new(),
         refusal: None,
+        home_unread: false,
         waits: Vec::new(),
         owes: BTreeSet::new(),
     }
@@ -814,6 +1177,7 @@ pub(crate) fn slot_row(
     opened: &FileRecord,
     came_off: WallTime,
     was_page_for: Duration,
+    format: &dyn Format,
 ) -> Option<SlotRow> {
     let open = opened.open_write.as_ref()?;
     let expect = match &open.change {
@@ -827,6 +1191,7 @@ pub(crate) fn slot_row(
         expect,
         came_off,
         was_page_for,
+        format,
     ))
 }
 
@@ -837,8 +1202,14 @@ pub(crate) fn row_of_slot(
     shown: &Shown,
     came_off: WallTime,
     was_page_for: Duration,
+    format: &dyn Format,
 ) -> SlotRow {
     let is_base = known_text(&record.base).as_ref() == Some(&shown.text);
+    let holds = if is_base {
+        Holds::Own
+    } else {
+        page_in_slot(&record.page, &record.file, &shown.text, format)
+    };
     SlotRow {
         name,
         page: record.page.clone(),
@@ -856,8 +1227,36 @@ pub(crate) fn row_of_slot(
         came_off,
         changed: None,
         back: BTreeSet::new(),
+        pasted: BTreeSet::new(),
         store: None,
         was_page_for,
+        holds,
+    }
+}
+
+/// The page of a whole text that came off `file`, the file of `page`.
+fn page_in_slot(page: &PageId, file: &FileKey, text: &str, format: &dyn Format) -> Holds {
+    match format.parse(file, text).map(|parsed| parsed.page) {
+        Ok(Some(other)) if other != *page => Holds::Other(other),
+        Ok(_) => Holds::Own,
+        Err(_) => Holds::NotKnown,
+    }
+}
+
+/// The page of the text that is in the slot now. A program that still has the
+/// file open can cut it or take the page id away.
+pub(crate) fn slot_holds(slot: &SlotRow, seen: &DiskSeen, format: &dyn Format) -> Holds {
+    let now = match seen {
+        DiskSeen::Text(shown) => page_in_slot(&slot.page, &slot.file, &shown.text, format),
+        _ => Holds::NotKnown,
+    };
+    match (&slot.holds, now) {
+        (Holds::Other(page), Holds::Own | Holds::NotKnown) => planted_faults::fault!(
+            "holon-file-sync::a-slot-forgets-its-page-when-a-program-takes-the-id-out-of-its-text",
+            Holds::Other(page.clone()),
+            Holds::Own
+        ),
+        (_, now) => now,
     }
 }
 
@@ -886,12 +1285,16 @@ pub(super) fn conclude_write(
     };
     match (case, end) {
         (WriteCase::Wait, _) => After::default(),
-        (WriteCase::TakeFirst, _) => {
+        (WriteCase::TakeFirst | WriteCase::TakeBack(_), _) => {
             let r = facts
                 .record
                 .expect("only a file with a record is taken in first");
             record(FileRecord {
-                being_taken_in: Some(TakenText::NotKnown),
+                being_taken_in: Some(match case {
+                    // The store has this text already, so nothing is in doubt.
+                    WriteCase::TakeBack(text) => TakenText::Known(*text),
+                    _ => TakenText::NotKnown,
+                }),
                 // The refused state of the page would hold back the take-in.
                 refusal: None,
                 ..r.clone()
@@ -912,20 +1315,32 @@ pub(super) fn conclude_write(
             format: None,
             ..record_of_write(file, facts)
         }),
-        (WriteCase::Settle(_), _) => {
+        (WriteCase::Stays(_), _) => {
+            let r = facts.record.expect("only a file with a record has lines");
+            if r.waits == plan.marks.waits {
+                return After::default();
+            }
+            record(FileRecord {
+                waits: plan.marks.waits,
+                ..r.clone()
+            })
+        }
+        (WriteCase::Settle(shown, rest), _) => {
             let r = facts.record.expect("only a file with a record is settled");
-            let (refusal, waits) = name_refusal(facts);
+            let (refusal, waits) = name_refusal(facts, plan.marks.waits);
             record(FileRecord {
                 base: plan.marks.base.expect("a settled plan has its base"),
                 base_file: None,
                 store: Some(facts.view.version.clone()),
                 format: Some(facts.format.version()),
-                being_taken_in: None,
+                being_taken_in: (rest.take_back)
+                    .then(|| TakenText::Known(TextHash::of(&shown.text))),
                 old_title: None,
-                new_ids: Vec::new(),
+                new_ids: plan.marks.new_ids,
                 refusal,
+                lines: plan.marks.lines,
                 waits,
-                saved: shown(facts.disk).and_then(|s| saved_by_person(Some(r), s)),
+                saved: saved_by_person(Some(r), shown),
                 over: BTreeMap::new(),
                 ..r.clone()
             })
@@ -957,7 +1372,7 @@ pub(super) fn conclude_write(
                 ..After::default()
             }
         }
-        (WriteCase::Write { .. }, ActEnd::File(end)) => {
+        (WriteCase::Write { rest, .. }, ActEnd::File(end)) => {
             let r = facts.record.expect("the open write is in the record");
             assert!(r.open_write.is_some(), "the record holds the open write");
             let Act::File(change) = &plan.act else {
@@ -999,15 +1414,16 @@ pub(super) fn conclude_write(
                     match done.map(|s| s.stamp) {
                         stamp if stamp.is_some() || unseen => {
                             // The write saw the file at its last base.
-                            let (refusal, waits) = name_refusal(facts);
+                            let (refusal, waits) = name_refusal(facts, plan.marks.waits.clone());
                             let done = FileRecord {
                                 base: Base::Known {
                                     text: new.clone(),
                                     stamp,
                                 },
                                 base_file: None,
-                                new_ids: Vec::new(),
+                                new_ids: plan.marks.new_ids.clone(),
                                 refusal,
+                                lines: plan.marks.lines.clone(),
                                 waits,
                                 over: BTreeMap::new(),
                                 ..closed()
@@ -1022,7 +1438,8 @@ pub(super) fn conclude_write(
                                 FileRecord {
                                     store: Some(facts.view.version.clone()),
                                     format: Some(facts.format.version()),
-                                    being_taken_in: None,
+                                    being_taken_in: (rest.take_back)
+                                        .then(|| TakenText::Known(TextHash::of(new))),
                                     old_title: None,
                                     ..done
                                 }

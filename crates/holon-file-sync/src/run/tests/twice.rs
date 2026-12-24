@@ -1,7 +1,7 @@
 //! The same facts give the same plan. Each job of a library test decides and
 //! concludes through this module: a second call gets the facts in memory of
-//! their own, with each list turned round whose order has no meaning, and
-//! nothing else of the job.
+//! their own, with each list turned round whose order has no meaning, a parser
+//! whose clock went on, and nothing else of the job.
 //!
 //! Two kinds of lists keep their order: the blocks and pages of the view have
 //! the one of the document, and `holder_slots` has the oldest slot first.
@@ -10,6 +10,7 @@ use std::fmt::Debug;
 
 use super::*;
 use crate::decide::Marks;
+use crate::record::LineMark;
 
 pub(in crate::run) fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
     let first = crate::decide::decide(job, facts);
@@ -24,6 +25,14 @@ pub(in crate::run) fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
         as_read(&second),
         "the same facts give another plan: {job:?}"
     );
+    if let Decision::Plan(plan) = &first {
+        for (id, mark) in &plan.marks.lines {
+            if let LineMark::Waits { was: Some(was), .. } = mark {
+                let times = (was.block.created_at, was.block.updated_at);
+                assert_eq!(times, (0, 0), "the mark of {id} has a time: {job:?}");
+            }
+        }
+    }
     if let Decision::Plan(plan) = &first
         && let Act::Store(change) = &plan.act
     {
@@ -57,7 +66,8 @@ pub(in crate::run) fn conclude(job: &Job, plan: Plan, end: ActEnd, facts: &Facts
 }
 
 /// The facts in memory of their own.
-struct Again {
+struct Again<'f> {
+    format: LaterClock<'f>,
     disk: DiskSeen,
     slot: Option<SlotRow>,
     slots: Vec<SlotRow>,
@@ -66,16 +76,16 @@ struct Again {
     notes: Vec<LineNote>,
 }
 
-impl Again {
-    fn of(facts: &Facts<'_>) -> Self {
+impl<'f> Again<'f> {
+    fn of(facts: &Facts<'f>) -> Self {
         let mut view = facts.view.clone();
-        assert!(view.pages.len() <= 1, "a job asks for one page: {view:?}");
         view.holds.reverse();
         let mut slot = facts.slot.cloned();
         if let Some(slot) = &mut slot {
             slot.new_ids.reverse();
         }
         Self {
+            format: LaterClock(facts.format),
             disk: facts.disk.clone(),
             slot,
             slots: turned(facts.slots),
@@ -93,8 +103,59 @@ impl Again {
             record: self.record.as_ref(),
             view: &self.view,
             notes: &self.notes,
+            format: &self.format,
             ..*first
         }
+    }
+}
+
+/// The format of the job, read a second later.
+struct LaterClock<'f>(&'f dyn Format);
+
+impl Format for LaterClock<'_> {
+    fn version(&self) -> FormatVersion {
+        self.0.version()
+    }
+
+    fn writes(&self, file: &FileKey) -> bool {
+        self.0.writes(file)
+    }
+
+    fn parse(&self, file: &FileKey, text: &str) -> Result<Parsed, Reason> {
+        let mut parsed = self.0.parse(file, text)?;
+        for line in &mut parsed.blocks {
+            line.block.created_at += 1000;
+            line.block.updated_at += 1000;
+        }
+        Ok(parsed)
+    }
+
+    fn render(&self, file: &FileKey, blocks: &[StoredBlock]) -> Result<Rendered, Reason> {
+        self.0.render(file, blocks)
+    }
+
+    fn ids_in(&self, text: &str) -> BTreeSet<LineId> {
+        self.0.ids_in(text)
+    }
+
+    fn follows(&self, file: &FileKey, text: &str) -> Follows {
+        self.0.follows(file, text)
+    }
+
+    fn is_layout(&self, property: &str) -> bool {
+        self.0.is_layout(property)
+    }
+
+    fn page_file(&self, titles: &[&str]) -> Result<FileKey, Reason> {
+        self.0.page_file(titles)
+    }
+
+    fn collision_key(&self, file: &FileKey) -> String {
+        self.0.collision_key(file)
+    }
+
+    fn shipped(&self, page: &PageId) -> Option<Arc<str>> {
+        self.0.shipped(page)
     }
 }
 

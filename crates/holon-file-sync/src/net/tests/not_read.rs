@@ -1,5 +1,6 @@
 //! What a listing shows and Holon does not read in: a conflict file of a
-//! program that syncs folders, a placeholder, a folder that nobody can list.
+//! program that syncs folders, a placeholder, a folder that nobody can list, a
+//! file that nobody can read.
 
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -15,6 +16,7 @@ enum Odd {
     Conflict,
     Placeholder,
     Folder,
+    Closed,
 }
 
 impl Odd {
@@ -23,6 +25,7 @@ impl Odd {
             Self::Conflict => "a.sync-conflict-1.org",
             Self::Placeholder => "c.org",
             Self::Folder => FOLDER,
+            Self::Closed => "d.org",
         };
         FileKey::parse(path).expect("a path")
     }
@@ -31,7 +34,7 @@ impl Odd {
         match self {
             Self::Conflict => What::SyncConflictFile,
             Self::Placeholder => What::NotOnThisDisk,
-            Self::Folder => What::CannotRead(no()),
+            Self::Folder | Self::Closed => What::CannotRead(no()),
         }
     }
 }
@@ -92,6 +95,7 @@ fn turns(world: World, at_start: &BTreeSet<Odd>, turns: &[Turn]) {
             Work::Look(at) => {
                 let odd = there.iter().find(|odd| odd.path() == *at);
                 return match odd {
+                    Some(Odd::Closed) => look(DiskSeen::Unreadable(no()), None),
                     Some(_) if world.unreadable => look(DiskSeen::Unreadable(no()), None),
                     Some(Odd::Conflict) => look(DiskSeen::Text(shown("C", 3)), of_page()),
                     _ => look(gone(), None),
@@ -112,6 +116,7 @@ fn turns(world: World, at_start: &BTreeSet<Odd>, turns: &[Turn]) {
                 files.extend(there.iter().filter_map(|odd| match odd {
                     Odd::Conflict => Some(listed(odd.path(), ListedKind::SyncConflict)),
                     Odd::Placeholder => Some(listed(odd.path(), ListedKind::Placeholder)),
+                    Odd::Closed => Some(listed(odd.path(), ListedKind::Page)),
                     Odd::Folder => None,
                 }));
                 let closed = there.contains(&Odd::Folder);
@@ -182,16 +187,26 @@ fn turns(world: World, at_start: &BTreeSet<Odd>, turns: &[Turn]) {
             there.borrow(),
             hand.table()
         );
+        let goes = (hand.open.iter()).find(|e| matches!(e.work, Work::Job(Job::PageLost(_))));
+        if let Some(goes) = goes {
+            assert_eq!(
+                goes.given.as_ref().expect("a job").in_unread_slot,
+                there.borrow().contains(&Odd::Closed),
+                "the page goes with a copy, {world:?} beside {:?}\n{}",
+                there.borrow(),
+                hand.table()
+            );
+        }
     }
 }
 
-/// Assures that each of the three is told with its own word, one time and only
+/// Assures that each of the four is told with its own word, one time and only
 /// while it stands, beside a refusal that stays, and that a page whose file
-/// went stays beside a placeholder or a closed folder and not beside a
-/// conflict file.
+/// went stays beside a placeholder or a closed folder, goes beside a conflict
+/// file, and goes with a copy beside a file that nobody can read.
 #[test]
 fn what_is_not_read_in_is_told_once_while_it_stands() {
-    let all = [Odd::Conflict, Odd::Placeholder, Odd::Folder];
+    let all = [Odd::Conflict, Odd::Placeholder, Odd::Folder, Odd::Closed];
     let bools = [false, true];
     for (odd, heard) in all
         .into_iter()
@@ -222,7 +237,7 @@ fn what_is_not_read_in_is_told_once_while_it_stands() {
         .run(
             &(
                 world,
-                prop::collection::btree_set(odd(), 0..=3),
+                prop::collection::btree_set(odd(), 0..=4),
                 prop::collection::vec(turn, 0..8),
             ),
             |(world, at_start, drawn)| {

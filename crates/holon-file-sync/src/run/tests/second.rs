@@ -4,6 +4,7 @@
 //! place of drawn ones.
 
 use super::*;
+use crate::record::Held;
 use crate::record::Refusal;
 use crate::record::Row;
 use crate::record::Wait;
@@ -66,7 +67,11 @@ enum Own {
     New,
     HasPage,
     HadOther,
-    Second { edited: bool },
+    Second {
+        edited: bool,
+    },
+    /// Refused while its home could not be read.
+    Unread,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -111,6 +116,7 @@ fn each_file_that_names_a_page_of_another_one_gets_one_decision_and_no_line_goes
         Own::HadOther,
         Own::Second { edited: false },
         Own::Second { edited: true },
+        Own::Unread,
     ];
     let olds = [
         Old::NotKnown,
@@ -178,6 +184,14 @@ fn check(
         Own::Second { edited } => {
             Some(second_with(if edited { "an older text" } else { text_now }))
         }
+        Own::Unread => Some(FileRecord {
+            home_unread: true,
+            waits: vec![Wait {
+                row: Row::OnDisk(home()),
+                held: Held::Unreadable,
+            }],
+            ..second_with(text_now)
+        }),
     };
     let old_record = FileRecord {
         open_write: (old == Old::GoneWithOpenWrite).then(|| open_at(home())),
@@ -193,9 +207,12 @@ fn check(
     };
     let row = why.map(|why| NoFile {
         page: p1(),
+        store: matches!(why, WhyNoFile::Replaced { .. })
+            .then(|| synced(BASE, None).store)
+            .flatten(),
         why,
         base: synced(BASE, None).base,
-        store: None,
+        lines: Default::default(),
         state: None,
     });
     let world = || World {
@@ -243,6 +260,7 @@ fn check(
             },
             base: synced(OTHER_PAGE, None).base,
             store: synced(OTHER_PAGE, None).store,
+            lines: Default::default(),
             state: None,
         }));
     }
@@ -266,14 +284,15 @@ fn check(
         let on_disk = Wait {
             row: Row::OnDisk(home()),
             held: match old {
-                Old::HasPage => Some(TextHash::of(BASE)),
-                Old::NamesOther => Some(TextHash::of(OTHER_PAGE)),
-                _ => None,
+                Old::HasPage => Held::Text(TextHash::of(BASE)),
+                Old::NamesOther => Held::Text(TextHash::of(OTHER_PAGE)),
+                Old::NotReadable => Held::Unreadable,
+                _ => Held::Nothing,
             },
         };
         let its_record = Wait {
             row: Row::Record(home()),
-            held: old_record.synced(),
+            held: old_record.synced().into(),
         };
         let waits = if matches!(old, Old::NotReadable | Old::NotKnown) {
             vec![on_disk]
@@ -281,9 +300,12 @@ fn check(
             vec![on_disk, its_record]
         };
         assert_eq!(new.waits, waits, "{case}");
+        let unread = old == Old::NotReadable && !was_second;
+        assert_eq!(new.home_unread, unread, "{case}");
         return;
     }
     assert_eq!((&new.refusal, &new.open_write), (&None, &None), "{case}");
+    assert!(!new.home_unread, "{case}");
     assert!(
         matches!(&new.base, Base::Known { text, .. } if **text == *text_now),
         "{case}: {new:?}"
@@ -327,7 +349,9 @@ fn check(
         return;
     }
     let kept = |id: &str, text: &str| copies.iter().any(|c| c.get(id).is_some_and(|t| t == text));
-    let has_base = renamed || own == Own::HasPage;
+    let moved = !was_second
+        && (row.as_ref()).is_some_and(|row| matches!(row.why, WhyNoFile::Replaced { .. }));
+    let has_base = renamed || moved || own == Own::HasPage;
     for (id, value) in &before {
         let last = lines_of(BASE).get(id).cloned();
         let put_back = LineNote::PutBack {
@@ -400,6 +424,7 @@ fn a_file_brings_a_deleted_page_back_only_with_a_text_of_its_own_and_a_note() {
                 },
                 base: synced(BASE, None).base,
                 store: synced(BASE, None).store,
+                lines: Default::default(),
                 state: None,
             }),
             other_files: Mutex::new([(home(), gone())].into()),
@@ -616,10 +641,10 @@ fn a_refused_copy_waits_on_the_home_of_now_and_on_what_its_job_saw() {
                 .collect();
             let known = [&old, &its].map(Option::as_ref);
             let held = |row: &Row| match row {
-                Row::OnDisk(file) => shown_text(&disk[file]).map(|s| TextHash::of(&s.text)),
-                Row::Record(file) => {
-                    (known.iter().flatten().find(|r| r.file == *file)).and_then(|r| r.synced())
-                }
+                Row::OnDisk(file) => Held::on_disk(&disk[file]),
+                Row::Record(file) => (known.iter().flatten().find(|r| r.file == *file))
+                    .and_then(|r| r.synced())
+                    .into(),
                 other => panic!("{case}: {other:?}"),
             };
             let mut copy = second_with(LESS);
@@ -848,6 +873,7 @@ fn a_file_that_comes_back_for_a_page_that_went_brings_all_its_lines() {
                 why: why.clone(),
                 base: synced(BASE, None).base,
                 store: None,
+                lines: Default::default(),
                 state: None,
             }),
             ..World::new(text(BASE), &[])
@@ -933,7 +959,7 @@ fn a_renamed_file_that_lost_all_its_lines_is_asked_about_at_its_new_path() {
 fn a_second_file_that_cannot_be_read_still_waits_for_both_rows_of_the_home() {
     let waits = [Row::OnDisk(home()), Row::Record(home())].map(|row| Wait {
         row,
-        held: Some(TextHash::of(BASE)),
+        held: Held::Text(TextHash::of(BASE)),
     });
     let record = FileRecord {
         waits: waits.to_vec(),
@@ -953,7 +979,7 @@ fn a_second_file_that_cannot_be_read_still_waits_for_both_rows_of_the_home() {
 #[test]
 fn a_text_that_names_another_page_than_the_look_decides_nothing() {
     const NO_ID: &str = "one {l}\ntwo {m}";
-    let page = |text: &str| names_of(&MarkedLines, &file(), text).pages().pop_first();
+    let page = |text: &str| MarkedLines.parse(&file(), text).ok()?.page;
     let mut decided = [0; 2];
     for (look, now_text) in [NO_ID, BASE, OTHER_PAGE]
         .iter()

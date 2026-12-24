@@ -13,6 +13,7 @@ use crate::lines;
 use crate::record::Base;
 use crate::record::Cause;
 use crate::record::FileRecord;
+use crate::record::Held;
 use crate::record::NewId;
 use crate::record::Refusal;
 use crate::record::Row;
@@ -32,6 +33,12 @@ pub(super) enum NameCase {
 fn name(file: &FileKey) -> &str {
     let path = file.as_str();
     path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// The name of the file without its folder and its ending.
+pub(super) fn stem(file: &FileKey) -> &str {
+    let name = name(file);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
 /// The key of the name that a file of this title gets. `None`: it gives none.
@@ -112,16 +119,18 @@ pub(super) fn name_case(facts: &Facts<'_>) -> NameCase {
 }
 
 /// The refusal beside a text that was written or stands in the file, and the
-/// waits of its record.
-pub(super) fn name_refusal(facts: &Facts<'_>) -> (Option<Refusal>, Vec<Wait>) {
-    let mut waits = facts.record.map_or(Vec::new(), |r| r.waits.clone());
+/// `waits` of its record with the one for its name.
+pub(super) fn name_refusal(
+    facts: &Facts<'_>,
+    mut waits: Vec<Wait>,
+) -> (Option<Refusal>, Vec<Wait>) {
     waits.retain(|wait| !matches!(wait.row, Row::FreePath(_)));
     let NameCase::Refused(cause, to) = name_case(facts) else {
         return (None, waits);
     };
     waits.push(Wait {
         row: Row::FreePath(to),
-        held: None,
+        held: Held::Nothing,
     });
     let refusal = Refusal {
         cause,

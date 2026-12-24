@@ -15,11 +15,13 @@ use super::Plan;
 use super::StorePage;
 use super::path_of_page;
 use super::store_page;
+use super::take::known_text;
 use super::take::only_line;
 use super::take::shown_alone;
 use super::take::shown_blocks;
 use crate::format::Format;
 use crate::lines;
+use crate::record::FileRecord;
 use crate::record::Hidden;
 use crate::record::LineNote;
 use crate::record::Overruled;
@@ -27,8 +29,11 @@ use crate::record::WhyNoFile;
 use crate::store_port::BlockWrite;
 use crate::store_port::LineNow;
 use crate::store_port::StoredBlock;
+use crate::store_port::WantedLine;
+use crate::store_port::Wants;
 use crate::types::FileKey;
 use crate::types::LineId;
+use crate::types::PageId;
 
 type Fields = BTreeMap<String, Value>;
 
@@ -45,6 +50,7 @@ pub(super) fn add(plan: &mut Plan, job: &Job, facts: &Facts<'_>) {
         if !gone.is_empty() {
             plan.marks.hidden = rows(&gone, store, job, facts);
         }
+        plan.marks.deleted = gone;
         made = give_back(&mut change.writes, store, job, facts);
         // A page that is made again is a new file for the user.
         let page_lives = planted_faults::fault!(
@@ -55,10 +61,43 @@ pub(super) fn add(plan: &mut Plan, job: &Job, facts: &Facts<'_>) {
         if page_lives {
             let notes = notes_of(&made, &plan.notes, facts);
             plan.notes.extend(notes);
+        } else if let Some(page) = change.writes.iter().find_map(created) {
+            let page = &page.block.id;
+            // When the page went with its file, only its own row is not about a
+            // deletion in Holon.
+            let with_file = facts.hidden.contains_key(page);
+            let record = facts.record.filter(|r| r.page == *page);
+            let last = record.and_then(|r| known_text(&r.base));
+            let last = last.map(|text| facts.format.ids_in(&text));
+            // The lines of the last sync went with the page, and its own note
+            // tells of them.
+            let went_before = |id: &LineId| {
+                planted_faults::fault!(
+                    "holon-file-sync::a-line-of-another-page-comes-back-with-a-deleted-page-without-a-note",
+                    planted_faults::fault!(
+                        "holon-file-sync::a-line-that-went-with-its-page-comes-back-with-a-note-of-its-own",
+                        last.as_ref().is_some_and(|ids| !ids.contains(id)),
+                        record.is_some()
+                    ),
+                    false
+                )
+            };
+            let mut lines = made.clone();
+            lines.retain(|id| id != page && (with_file || went_before(id)));
+            let notes = notes_of(&lines, &plan.notes, facts);
+            plan.notes.extend(notes);
         }
+        // Also in a new file: the text of another page had the line.
+        let made = (change.writes.iter().filter_map(created)).map(|b| &b.block.id);
+        let proven = made.filter(|id| facts.proven.get(*id) == Some(&true));
+        let notes: Vec<_> = proven
+            .filter(|id| !told(id, &plan.notes))
+            .map(lives)
+            .collect();
+        plan.notes.extend(notes);
     }
     plan.marks.gone_in_holon = gone_in_holon(job, facts);
-    let lives = |id: &LineId| {
+    let is_live = |id: &LineId| {
         store.iter().any(|b| b.block.id == *id)
             || matches!(
                 facts.view.lines.get(id),
@@ -74,7 +113,7 @@ pub(super) fn add(plan: &mut Plan, job: &Job, facts: &Facts<'_>) {
         made.contains(*id)
             || planted_faults::fault!(
                 "holon-file-sync::the-hidden-values-of-a-line-that-lives-again-stay",
-                lives(id) && !saved(id),
+                is_live(id) && !saved(id),
                 false
             )
     });
@@ -92,10 +131,23 @@ fn gone_in_holon(job: &Job, facts: &Facts<'_>) -> Vec<LineId> {
     let of_page = matches!(
         job,
         Job::WriteOut(_) | Job::TakeIn(_) | Job::Answer(Asked::File(_), _)
+    ) || planted_faults::fault!(
+        "holon-file-sync::a-line-that-holon-deleted-before-its-file-went-comes-back-without-a-note",
+        matches!(job, Job::PageLost(_)),
+        false
     );
     // After a stopped take-in the file can be the side that deleted them.
-    let sure = facts.record.filter(|r| r.being_taken_in.is_none());
-    let Some(record) = sure.filter(|_| of_page) else {
+    let ended = super::homes::ended_record(job, facts);
+    let record = facts.record.or(ended.as_ref());
+    let sure = record.filter(|r| r.being_taken_in.is_none());
+    // A page that is gone can have gone with its file, before a stop.
+    let by_us = matches!(job, Job::PageLost(_))
+        && planted_faults::fault!(
+            "holon-file-sync::the-lines-of-a-page-that-went-before-a-stop-count-as-deleted-by-holon",
+            !matches!(store_page(facts.view), StorePage::Here { .. }),
+            false
+        );
+    let Some(record) = sure.filter(|_| of_page && !by_us) else {
         return Vec::new();
     };
     let lines = facts.view.lines.iter();
@@ -110,31 +162,81 @@ fn gone_in_holon(job: &Job, facts: &Facts<'_>) -> Vec<LineId> {
 /// For the lines of `made` whose values nobody saved, because Holon deleted
 /// them.
 fn notes_of(made: &BTreeSet<LineId>, notes: &[LineNote], facts: &Facts<'_>) -> Vec<LineNote> {
-    let told = |id: &LineId| {
-        notes.iter().any(|n| match n {
-            LineNote::PutBack { line, .. } | LineNote::Overruled { line, .. } => line == id,
-            LineNote::Lacking { .. } => planted_faults::fault!(
-                "holon-file-sync::a-note-about-lines-that-stay-hides-that-another-line-came-back",
-                false,
-                true
-            ),
-            LineNote::OldTitle { .. } | LineNote::MovedTo { .. } => false,
-        })
-    };
     let without_values: BTreeSet<&LineId> = made
         .iter()
         .filter(|id| facts.hidden[*id].fields.is_empty())
-        .filter(|id| !told(id))
+        .filter(|id| !told(id, notes))
         .collect();
     planted_faults::fault!(
         "holon-file-sync::a-line-that-holon-deleted-comes-back-without-a-note",
-        without_values
-            .into_iter()
-            .map(|id| LineNote::Overruled {
-                line: id.clone(),
-                what: Overruled::Life,
+        without_values.into_iter().map(lives).collect(),
+        Vec::new()
+    )
+}
+
+fn lives(line: &LineId) -> LineNote {
+    LineNote::Overruled {
+        line: line.clone(),
+        what: Overruled::Life,
+    }
+}
+
+fn told(id: &LineId, notes: &[LineNote]) -> bool {
+    notes.iter().any(|n| match n {
+        LineNote::PutBack { line, .. } | LineNote::Overruled { line, .. } => line == id,
+        LineNote::Lacking { .. } => planted_faults::fault!(
+            "holon-file-sync::a-note-about-lines-that-stay-hides-that-another-line-came-back",
+            false,
+            true
+        ),
+        LineNote::OldTitle { .. } | LineNote::MovedTo { .. } => false,
+    })
+}
+
+/// `plan` makes a line that a record of another page than `pages` names: only
+/// the version of that record can prove that Holon deleted the line. One
+/// question for each such record.
+pub fn proofs_wanted<'r>(
+    plan: &Plan,
+    facts: &Facts<'_>,
+    pages: &[PageId],
+    records: impl Iterator<Item = &'r FileRecord>,
+) -> Vec<(FileKey, Wants)> {
+    let Act::Store(change) = &plan.act else {
+        return Vec::new();
+    };
+    let open = |id: &&LineId| {
+        facts.view.lines.get(*id) == Some(&LineNow::NotHeld)
+            && !facts.hidden.contains_key(*id)
+            && !facts.proven.contains_key(*id)
+    };
+    let made = (change.writes.iter().filter_map(created)).map(|b| &b.block.id);
+    let made: BTreeSet<&LineId> = made.filter(open).collect();
+    if made.is_empty() {
+        return Vec::new();
+    }
+    // After a stopped take-in the file can be the side that deleted the line.
+    let sure = records.filter(|r| r.being_taken_in.is_none() && !pages.contains(&r.page));
+    let wants = sure.filter_map(|r| {
+        let known = r.store.clone()?;
+        let named = facts.format.ids_in(&known_text(&r.base)?);
+        let lines = made.iter().filter(|id| named.contains(**id));
+        let lines: Vec<_> = lines
+            .map(|id| WantedLine {
+                line: (*id).clone(),
+                in_base: true,
             })
-            .collect(),
+            .collect();
+        let wants = Wants {
+            pages: vec![r.page.clone()],
+            lines,
+            known: Some(known),
+        };
+        (!wants.lines.is_empty()).then(|| (r.file.clone(), wants))
+    });
+    planted_faults::fault!(
+        "holon-file-sync::a-line-of-another-page-that-holon-deleted-comes-in-without-a-proof",
+        wants.collect(),
         Vec::new()
     )
 }

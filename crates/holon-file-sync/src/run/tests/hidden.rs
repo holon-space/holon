@@ -10,21 +10,45 @@ use crate::lines;
 use crate::record::Hidden;
 use crate::record::LineNote;
 use crate::record::Overruled;
+use crate::record::Row;
 use crate::store_port::BlockWrite;
 use crate::store_port::Expect;
 
-/// The store and the record store of one page, which hold what they were told.
+/// The store and the record store of three pages, which hold what they were
+/// told.
 struct Kept {
     files: World,
     store: Mutex<Vec<StoredBlock>>,
     version: Mutex<u64>,
-    record: Mutex<Option<FileRecord>>,
+    disks: Mutex<BTreeMap<FileKey, String>>,
+    records: Mutex<BTreeMap<FileKey, FileRecord>>,
     rows: Mutex<BTreeMap<LineId, Hidden>>,
     notes: Mutex<Vec<LineNote>>,
     /// The app stops after so many changes; the next ones never end.
     left: Mutex<usize>,
     /// The next store changes find that the store moved.
     stale: Mutex<usize>,
+}
+
+fn key(name: &str) -> FileKey {
+    FileKey::parse(name).expect("a path")
+}
+
+/// The two other files, with one line each.
+fn others() -> [(FileKey, &'static str); 2] {
+    [
+        (key("q.org"), "page block:q\nfoot {m}"),
+        (key("r.org"), "page block:r\nfoot {n}"),
+    ]
+}
+
+fn is_page(b: &StoredBlock) -> bool {
+    b.place.parent == EntityUri::block("root")
+}
+
+/// The pages of the store, one after the other in it.
+fn pages(store: &[StoredBlock]) -> Vec<&[StoredBlock]> {
+    store.chunk_by(|_, b| !is_page(b)).collect()
 }
 
 fn list(items: &[&str]) -> Value {
@@ -109,19 +133,26 @@ impl Kept {
             }
         }
         let text = MarkedLines.render(&file(), &store).expect("a text").text;
-        let record = FileRecord {
-            store: Some(StoreVersion("1".into())),
-            base: Base::Known {
-                text: text.as_str().into(),
-                stamp: None,
-            },
-            ..synced("page block:p1", None)
-        };
+        let mut disks = BTreeMap::from([(file(), text)]);
+        for (file, text) in others() {
+            store.extend(MarkedLines.parse(&file, text).expect("a page").blocks);
+            disks.insert(file, text.to_string());
+        }
+        let records = (disks.iter().zip(pages(&store))).map(|((file, text), page)| {
+            let record = FileRecord {
+                file: file.clone(),
+                page: page[0].block.id.clone(),
+                store: Some(StoreVersion("1".into())),
+                ..synced(text, None)
+            };
+            (file.clone(), record)
+        });
         Self {
             files: World::new(gone(), &[]),
+            records: Mutex::new(records.collect()),
+            disks: Mutex::new(disks),
             store: Mutex::new(store),
             version: Mutex::new(1),
-            record: Mutex::new(Some(record)),
             rows: Mutex::default(),
             notes: Mutex::default(),
             left: Mutex::new(usize::MAX),
@@ -131,13 +162,14 @@ impl Kept {
 
     fn text(&self) -> String {
         let store = self.store.lock().expect("no panic");
-        MarkedLines.render(&file(), &store).expect("a text").text
+        let page = pages(&store)[0];
+        MarkedLines.render(&file(), page).expect("a text").text
     }
 
     fn fields(&self) -> BTreeMap<LineId, BTreeMap<String, Value>> {
         let store = self.store.lock().expect("no panic");
         let of = |b: &StoredBlock| (b.block.id.clone(), lines::fields(&b.block));
-        store[1..].iter().map(of).collect()
+        store.iter().filter(|b| !is_page(b)).map(of).collect()
     }
 
     /// `true`: the app runs still.
@@ -150,12 +182,47 @@ impl Kept {
 
     /// Take-ins of `text` until its record stands; the first one stops after
     /// `stop` changes.
-    fn take_in(&self, text: &str, stop: usize) -> Result<(), TestCaseError> {
+    fn take_in(&self, file: &FileKey, text: &str, stop: usize) -> Result<(), TestCaseError> {
+        let mut others = self.disks.lock().expect("no panic");
+        others.insert(file.clone(), text.to_string());
+        let mut others = others.clone();
+        others.remove(file);
         *self.files.disk.lock().expect("no panic") = DiskSeen::Text(shown(text));
+        *self.files.other_files.lock().expect("no panic") = (others
+            .iter()
+            .map(|(file, text)| (file.clone(), DiskSeen::Text(shown(text)))))
+        .collect();
         *self.left.lock().expect("no panic") = stop;
         for _ in 0..4 {
-            let record = self.record.lock().expect("no panic").clone();
-            let mut run = self.files.job(Job::TakeIn(file()), record.as_ref());
+            let mut records = self.records.lock().expect("no panic").clone();
+            let homes = records
+                .values()
+                .map(|r| (r.page.clone(), Arc::new(r.clone())));
+            let homes = homes.collect();
+            let record = records.remove(file);
+            let mut run = self.files.job(Job::TakeIn(file.clone()), record.as_ref());
+            let mut holders: BTreeMap<LineId, BTreeSet<Row>> = BTreeMap::new();
+            for (file, record) in &records {
+                let Base::Known { text: base, .. } = &record.base else {
+                    unreachable!("each file had a sync");
+                };
+                let rows = [
+                    (&**base, Row::Record(file.clone())),
+                    (&others[file], Row::OnDisk(file.clone())),
+                ];
+                for (text, row) in rows {
+                    for id in MarkedLines.ids_in(text) {
+                        holders.entry(id).or_default().insert(row.clone());
+                    }
+                }
+            }
+            run.given.homes = Arc::new(Mutex::new(homes));
+            run.given.holders = Arc::new(holders);
+            run.given.records = Arc::new(
+                (records.into_iter())
+                    .map(|(file, r)| (file, Arc::new(r)))
+                    .collect(),
+            );
             run.given.hidden = Arc::new(self.rows.lock().expect("no panic").clone());
             run.given.notes = self.notes.lock().expect("no panic").clone().into();
             run.ports = Ports {
@@ -173,18 +240,15 @@ impl Kept {
             };
             let end = std::pin::pin!(job).poll(&mut Context::from_waker(Waker::noop()));
             *self.left.lock().expect("no panic") = usize::MAX;
-            let record = self.record.lock().expect("no panic");
+            let records = self.records.lock().expect("no panic");
             if end.is_ready()
-                && let Some(FileRecord {
-                    base: Base::Known { text: base, .. },
-                    ..
-                }) = &*record
+                && let Base::Known { text: base, .. } = &records[file].base
                 && **base == *text
             {
                 return Ok(());
             }
         }
-        let record = self.record.lock().expect("no panic");
+        let record = &self.records.lock().expect("no panic")[file];
         Err(TestCaseError::fail(format!(
             "no record of {text:?}: {record:?}"
         )))
@@ -203,7 +267,7 @@ impl RecordPort for Kept {
         }
         for change in changes {
             let mut rows = self.rows.lock().expect("no panic");
-            let mut record = self.record.lock().expect("no panic");
+            let mut records = self.records.lock().expect("no panic");
             match change {
                 RecordChange::Hidden(row) => {
                     if rows.get(&row.line).is_none_or(|old| row.replaces(old)) {
@@ -213,9 +277,11 @@ impl RecordPort for Kept {
                 RecordChange::EndHidden { line, at } => {
                     rows.retain(|id, row| id != line || row.at != *at);
                 }
-                RecordChange::Record(new) => *record = Some((**new).clone()),
-                RecordChange::Mark { text, .. } => {
-                    let record = record.as_mut().expect("the file has its record");
+                RecordChange::Record(new) => {
+                    records.insert(new.file.clone(), (**new).clone());
+                }
+                RecordChange::Mark { file, text, .. } => {
+                    let record = records.get_mut(file).expect("the file has its record");
                     record.being_taken_in = Some(*text);
                 }
                 RecordChange::Notes(notes) => {
@@ -235,23 +301,36 @@ impl StorePort for Kept {
     async fn view(&self, wants: &Wants) -> Result<StoreView, EndNotKnown> {
         let store = self.store.lock().expect("no panic").clone();
         let version = *self.version.lock().expect("no panic");
-        let now = |id: &LineId, in_base| match store.iter().find(|b| b.block.id == *id) {
-            Some(b) => LineNow::Here(Box::new(b.clone())),
+        let pages = pages(&store);
+        let on = |id: &LineId| {
+            let mut all = (pages.iter()).flat_map(|p| p.iter().map(|b| (&p[0].block.id, b)));
+            all.find(|(_, b)| b.block.id == *id)
+        };
+        let now = |id: &LineId, in_base| match on(id) {
+            Some((page, b)) if wants.pages.contains(page) => LineNow::Here(Box::new(b.clone())),
+            Some((page, b)) => LineNow::Elsewhere {
+                page: page.clone(),
+                block: Box::new(b.clone()),
+            },
             None if in_base => LineNow::Deleted,
             None => LineNow::NotHeld,
+        };
+        let page = |id: &PageId| {
+            let page = pages.iter().find(|p| p[0].block.id == *id);
+            PageView::Loaded {
+                doc: StoreDoc::Global,
+                mount: None,
+                above: Vec::new(),
+                blocks: page.expect("no page goes").to_vec(),
+                below: Vec::new(),
+            }
         };
         let lines = wants.lines.iter();
         Ok(StoreView {
             lines: lines
                 .map(|l| (l.line.clone(), now(&l.line, l.in_base)))
                 .collect(),
-            pages: vec![PageView::Loaded {
-                doc: StoreDoc::Global,
-                mount: None,
-                above: Vec::new(),
-                blocks: store.clone(),
-                below: Vec::new(),
-            }],
+            pages: wants.pages.iter().map(page).collect(),
             version: StoreVersion(version.to_string()),
             holds: vec![(StoreDoc::Global, ChangeNo(version))],
             older_than_known: false,
@@ -459,7 +538,7 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
         })
         .collect();
     *kept.stale.lock().expect("no panic") = case.stale;
-    kept.take_in(&rest.join("\n"), case.stops[0])?;
+    kept.take_in(&file(), &rest.join("\n"), case.stops[0])?;
     let ids = ["l1", "l2", "l3"].map(EntityUri::block);
     for (n, id) in ids.iter().enumerate() {
         let hides = is_cut(&(n + 1)) && !case.lines[n].is_empty();
@@ -490,7 +569,7 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
         }
     };
     *kept.stale.lock().expect("no panic") = case.stale;
-    kept.take_in(&again.join("\n"), case.stops[1])?;
+    kept.take_in(&file(), &again.join("\n"), case.stops[1])?;
     let mut want = before;
     if let Back::NewValue = case.back {
         for n in &case.cut {
@@ -541,8 +620,8 @@ fn a_line_that_holon_deleted_comes_back_with_one_note_beside_notes_of_other_line
         cut(&mut kept.store.lock().expect("no panic"), &l2);
         let without = kept.text();
         {
-            let mut record = kept.record.lock().expect("no panic");
-            let record = record.as_mut().expect("the file has its record");
+            let mut records = kept.records.lock().expect("no panic");
+            let record = records.get_mut(&file()).expect("the file has its record");
             record.base = Base::Known {
                 text: without.as_str().into(),
                 stamp: None,
@@ -555,10 +634,114 @@ fn a_line_that_holon_deleted_comes_back_with_one_note_beside_notes_of_other_line
         };
         (kept.rows.lock().expect("no panic")).insert(l2.clone(), row);
         *kept.notes.lock().expect("no panic") = before.clone();
-        kept.take_in(&with_line, usize::MAX)
+        kept.take_in(&file(), &with_line, usize::MAX)
             .unwrap_or_else(|e| panic!("{before:?}: {e}"));
         let notes = kept.notes.lock().expect("no panic");
         let told = notes.iter().filter(|n| **n == life(&l2)).count();
         assert_eq!(told, 1, "before {before:?}, after {notes:?}");
     }
+}
+
+/// Lines are cut from their file and pasted into the one of another page, but
+/// not all of them; then the missing ones are pasted too.
+#[derive(Debug, Clone)]
+struct Carried {
+    lines: Vec<Vec<(&'static str, Value)>>,
+    /// The first line is always one of them; the second one stands below it.
+    pasted: Vec<usize>,
+    /// The file that gets the missing lines.
+    last: usize,
+    stops: [usize; 3],
+    stale: usize,
+}
+
+fn carried() -> impl Strategy<Value = Carried> {
+    let all = values();
+    let line = subsequence(all.clone(), 0..=all.len());
+    let stop = || prop_oneof![1 => Just(usize::MAX), 1 => 0..4usize];
+    (
+        proptest::collection::vec(line, 3),
+        subsequence(vec![2, 3], 0..=2),
+        0..3usize,
+        [stop(), stop(), stop()],
+        0..5usize,
+    )
+        .prop_map(|(lines, more, last, stops, stale)| Carried {
+            lines,
+            pasted: [vec![1], more].concat(),
+            last,
+            stops,
+            stale,
+        })
+}
+
+fn fixed_carried() -> Vec<Carried> {
+    let mut out = Vec::new();
+    for lines in [vec![values(); 3], vec![Vec::new(); 3]] {
+        for pasted in [vec![1], vec![1, 2], vec![1, 3]] {
+            for last in 0..3 {
+                for stop in [0, 1, 2, 3, usize::MAX] {
+                    out.push(Carried {
+                        lines: lines.clone(),
+                        pasted: pasted.clone(),
+                        last,
+                        stops: [stop; 3],
+                        stale: 0,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn check_carried(case: &Carried) -> Result<(), TestCaseError> {
+    let kept = Kept::new(&case.lines);
+    let before = kept.fields();
+    let first = kept.text();
+    let lines: Vec<&str> = first.lines().collect();
+    let flat = |n: &usize| lines[*n].trim_start_matches('>').to_string();
+    let with = |file: &FileKey, more: Vec<String>| {
+        let text = kept.disks.lock().expect("no panic")[file].clone();
+        [vec![text], more].concat().join("\n")
+    };
+    let [b, c] = others().map(|(file, _)| file);
+    *kept.stale.lock().expect("no panic") = case.stale;
+    let left = [lines[0], lines[4]].join("\n");
+    (kept.disks.lock().expect("no panic")).insert(file(), left.clone());
+    let pasted = with(&b, case.pasted.iter().map(flat).collect());
+    kept.take_in(&b, &pasted, case.stops[0])?;
+    kept.take_in(&file(), &left, case.stops[1])?;
+
+    let ids = ["l1", "l2", "l3"].map(EntityUri::block);
+    let now = kept.fields();
+    let missing: Vec<usize> = (1..4).filter(|n| !now.contains_key(&ids[n - 1])).collect();
+    for n in &missing {
+        prop_assert!(!case.pasted.contains(n), "{} was pasted", ids[n - 1]);
+        // A row without values only says that the line is not in the store.
+        let rows = kept.rows.lock().expect("no panic");
+        let has = rows
+            .get(&ids[n - 1])
+            .is_some_and(|row| !row.fields.is_empty());
+        prop_assert_eq!(has, !case.lines[n - 1].is_empty(), "row of {}", ids[n - 1]);
+    }
+    if !missing.is_empty() {
+        let last = [file(), b, c][case.last].clone();
+        let text = with(&last, missing.iter().map(flat).collect());
+        kept.take_in(&last, &text, case.stops[2])?;
+    }
+    prop_assert_eq!(kept.fields(), before);
+    let rows = kept.rows.lock().expect("no panic");
+    prop_assert!(rows.is_empty(), "rows of live lines: {:?}", rows);
+    Ok(())
+}
+
+#[test]
+fn a_line_whose_parent_goes_to_another_file_keeps_each_value_that_no_file_showed() {
+    for case in fixed_carried() {
+        check_carried(&case).unwrap_or_else(|e| panic!("{case:?}: {e}"));
+    }
+    TestRunner::default()
+        .run(&carried(), |case| check_carried(&case))
+        .unwrap_or_else(|e| panic!("{e}"));
 }

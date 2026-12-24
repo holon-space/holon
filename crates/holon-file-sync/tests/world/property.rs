@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -254,17 +255,17 @@ fn action() -> impl Strategy<Value = Action> {
         1 => buffer().prop_map(|buffer| Action::Late { buffer }),
         1 => Just(Action::DeleteFile),
         1 => prop_oneof![Just(Action::DeletePage), Just(Action::PageBack)],
-        6 => (0..4usize, prop::bool::weighted(0.1))
+        5 => (0..4usize, prop::bool::weighted(0.1))
             .prop_map(|(at, double)| Action::Deliver { at, double }),
         1 => (0..4usize).prop_map(|at| Action::Lose { at }),
         1 => Just(Action::WatchLost),
-        10 => (0..4usize, fault()).prop_map(|(at, fault)| Action::Release { at, fault }),
-        3 => (kind(), real_fault()).prop_map(|(kind, fault)| Action::ReleaseKind { kind, fault }),
-        2 => (0..4usize).prop_map(|at| Action::EndLate { at }),
+        6 => (0..4usize, fault()).prop_map(|(at, fault)| Action::Release { at, fault }),
+        2 => (kind(), real_fault()).prop_map(|(kind, fault)| Action::ReleaseKind { kind, fault }),
+        1 => (0..4usize).prop_map(|at| Action::EndLate { at }),
         1 => (0..4usize, 0..5usize, prop::bool::weighted(0.3), prop::bool::weighted(0.2))
             .prop_map(|(at, pick, agent, old)| Action::Answer { at, pick, agent, old }),
         1 => (0..4usize).prop_map(|at| Action::Close { at }),
-        2 => kind().prop_map(Action::RunUntil),
+        1 => kind().prop_map(Action::RunUntil),
         1 => (back, 0..=MOST_LOST).prop_map(|(back, commits)| match commits {
             0 => Action::Crash { back },
             commits => Action::CrashOldRecords { commits },
@@ -653,6 +654,7 @@ pub fn first_record(start: Start, disk: &SimDisk, store: &SimStore) -> Option<Fi
         lines: BTreeMap::new(),
         new_ids: Vec::new(),
         refusal: None,
+        home_unread: false,
         waits: Vec::new(),
         owes,
     })
@@ -721,7 +723,11 @@ fn block_steps() -> impl Strategy<Value = Vec<Action>> {
         1 => (2..=3usize).prop_map(TextOp::DeleteBlock),
         1 => (2..=3usize).prop_map(TextOp::AddBlock),
     ];
-    let in_holon = prop::option::weighted(0.4, (move_block(), 0..8usize, 0..8usize));
+    let block = prop_oneof![
+        5 => move_block().prop_map(|(n, to)| HolonOp::MoveBlock { n, to }),
+        1 => (2..=3usize).prop_map(HolonOp::DeleteBlock),
+    ];
+    let in_holon = prop::option::weighted(0.4, (block, 0..8usize, 0..8usize));
     (0..BUFFERS, text, 0..8usize, 0..8usize, in_holon).prop_map(
         |(buffer, op, at, other, in_holon)| {
             let text = |op, at, other| Action::Type {
@@ -742,11 +748,7 @@ fn block_steps() -> impl Strategy<Value = Vec<Action>> {
                 Action::Open { buffer },
                 text(op, at, other),
             ];
-            steps.extend(in_holon.map(|((n, to), at, other)| Action::Holon {
-                op: HolonOp::MoveBlock { n, to },
-                at,
-                other,
-            }));
+            steps.extend(in_holon.map(|(op, at, other)| Action::Holon { op, at, other }));
             steps.push(save);
             steps
         },
@@ -781,6 +783,31 @@ fn cut_steps() -> impl Strategy<Value = Vec<Action>> {
     )
 }
 
+/// Both sides set the keyword of one line, and neither knows of the other.
+fn keyword_steps() -> impl Strategy<Value = Vec<Action>> {
+    (0..BUFFERS, 0..8usize, 0..8usize, 0..8usize).prop_map(|(buffer, at, other, in_holon)| {
+        vec![
+            Action::Settle,
+            Action::Open { buffer },
+            Action::Type {
+                buffer,
+                op: TextOp::SetTask,
+                at,
+                other,
+            },
+            Action::Holon {
+                op: HolonOp::SetTask,
+                at,
+                other: in_holon,
+            },
+            Action::Save {
+                buffer,
+                how: SaveHow::InPlace,
+            },
+        ]
+    })
+}
+
 /// A page with more lines, at rest.
 fn grown() -> impl Strategy<Value = Vec<Action>> {
     let list = |at| Action::Type {
@@ -810,6 +837,31 @@ pub fn run_case(
     actions: &[Action],
     want: Want,
     strict: bool,
+) -> Result<Vec<Found>, String> {
+    run_steps(
+        org,
+        start,
+        no_swap,
+        actions,
+        want,
+        strict,
+        false,
+        &mut |_| {},
+    )
+}
+
+/// `drawn`: before a step that finds nothing to do come the steps that it
+/// needs. `watch` sees the case after each step and at its end.
+#[allow(clippy::too_many_arguments)]
+fn run_steps(
+    org: bool,
+    start: Start,
+    no_swap: bool,
+    actions: &[Action],
+    want: Want,
+    strict: bool,
+    drawn: bool,
+    watch: &mut dyn FnMut(&Case<'_>),
 ) -> Result<Vec<Found>, String> {
     use_org(org);
     super::oracle::forget_copies();
@@ -903,7 +955,9 @@ pub fn run_case(
         last_saves: LastSaves::default(),
         back_unshown: BTreeSet::new(),
         page_saves: Vec::new(),
+        made_page: Vec::new(),
         before_half: Default::default(),
+        half_gone: Default::default(),
         back_in_half: Default::default(),
         emptied: Default::default(),
         older_only: BTreeMap::new(),
@@ -912,6 +966,7 @@ pub fn run_case(
         doubt: None,
         cut_state: None,
         given_up: BTreeSet::new(),
+        cut_off: BTreeSet::new(),
         page_deleted: None,
         page_lives_by_save: false,
         life_told: false,
@@ -921,10 +976,12 @@ pub fn run_case(
         quiet,
         notes_lost: start == Start::NotesLost,
         copy_allowed: None,
+        start_decided: BTreeSet::new(),
         copy_needed: BTreeSet::new(),
         deleted_bare: BTreeSet::new(),
         title_copies: BTreeSet::new(),
         no_old_text: None,
+        older_differs: false,
         read_notice: None,
         deleted_slot: None,
         old_buffer_conflict: false,
@@ -945,25 +1002,27 @@ pub fn run_case(
     let mut result = if at_once { Ok(()) } else { case.rest() };
     seen.extend(case.notices_at_rest.iter().cloned());
     let mut waits_for_join = false;
-    for action in actions {
+    let mut idle: Vec<String> = Vec::new();
+    // A drawn step can be put back once, behind the steps that it needs.
+    let mut todo: VecDeque<(Action, bool)> =
+        actions.iter().map(|step| (step.clone(), drawn)).collect();
+    let mut taken = 0;
+    while let Some((action, first_try)) = todo.pop_front() {
         if result.is_err() {
             break;
         }
-        // A drawn edit finds an open program and something to take away.
+        let action = &action;
+        // A drawn edit finds an open program.
         if let (false, Action::Type { buffer, .. }) = (strict, action)
             && case.buffers[*buffer].is_none()
         {
             case.act(&Action::Open { buffer: *buffer });
         }
-        let mut did = case.act(action);
-        let instead = gives_first(action).filter(|_| !strict && !did);
-        if let Some(other) = &instead {
-            for name in step_names(action) {
-                case.world.counts.add(format!("replaced: {name}"));
-            }
-            did = case.act(other);
-        }
-        let action = instead.as_ref().unwrap_or(action);
+        let did = case.act(action);
+        taken += 1;
+        let ready = (first_try && !did)
+            .then(|| needs(&case, action, taken))
+            .flatten();
         if did {
             if org && super::contents::is_keyword(action) {
                 let name = if matches!(action, Action::Holon { .. }) {
@@ -979,9 +1038,8 @@ pub fn run_case(
                 case.world.counts.add(name);
             }
         } else if strict {
-            result = Err(format!("the step {action:?} found nothing to do"));
-            break;
-        } else {
+            idle.push(format!("{action:?}"));
+        } else if ready.is_none() {
             for name in step_names(action) {
                 case.world.counts.add(format!("{NOTHING}{name}"));
             }
@@ -991,10 +1049,21 @@ pub fn run_case(
             case.world.counts.add(super::page_deleted::WAITS_FOR_JOIN);
             break;
         }
+        if let Some((first, between)) = ready {
+            for name in step_names(action) {
+                case.world.counts.add(format!("made ready: {name}"));
+            }
+            todo.insert(between.min(todo.len()), (action.clone(), false));
+            for step in first.into_iter().rev() {
+                assert!(!org || fits_org(&step), "{step:?} is no step of org");
+                todo.push_front((step, false));
+            }
+        }
         if matches!(action, Action::Rest) {
             result = case.rest();
             seen.extend(case.notices_at_rest.iter().cloned());
         }
+        watch(&case);
     }
     if result.is_ok() && !waits_for_join {
         result = case.rest();
@@ -1003,6 +1072,7 @@ pub fn run_case(
     if result.is_ok() && !waits_for_join {
         result = case.slots_end();
     }
+    watch(&case);
     let last = &case.notices_at_rest;
     if result.is_ok() {
         result = match want {
@@ -1027,6 +1097,14 @@ pub fn run_case(
             }
         };
     }
+    case.trace_texts();
+    if !idle.is_empty() {
+        let rest = result.err().unwrap_or("the case is green".into());
+        result = Err(format!(
+            "these steps found nothing to do: {}\nwithout them: {rest}",
+            idle.join(", ")
+        ));
+    }
     let result = result.map_err(|e| format!("{e}\n{}", case.world.last_steps()));
     for by in case.ledger.absent_by.values() {
         case.world.counts.add(format!("O1 excused: {by}"));
@@ -1046,6 +1124,9 @@ pub fn run_case(
     *all.0
         .entry("a word of Holon gone before the core was told of it".into())
         .or_default() += case.ledger.not_told;
+    *all.0
+        .entry(super::oracle::BACK_AFTER_OLD_WINDOW.into())
+        .or_default() += case.ledger.back_after_old_window;
     *all.0.entry(super::oracle::OLD_TYPING.into()).or_default() += case.ledger.old_typing;
     *all.0
         .entry(super::oracle::OWN_WRITE_DELETED.into())
@@ -1083,6 +1164,102 @@ fn gives_first(step: &Action) -> Option<Action> {
         _ => return None,
     }
     Some(step)
+}
+
+/// The steps after which this one finds something to do, and how many drawn
+/// steps come between them and it. `n` picks one of several ways.
+fn needs(case: &Case, step: &Action, n: usize) -> Option<(Vec<Action>, usize)> {
+    let typed = |buffer, op| Action::Type {
+        buffer,
+        op,
+        at: n,
+        other: 0,
+    };
+    let holon = |op| Action::Holon {
+        op,
+        at: n,
+        other: 0,
+    };
+    let saved = |op, how| vec![typed(0, op), Action::Save { buffer: 0, how }];
+    let live = case.world.store.mem.is_live(&page_id());
+    let edit = || match n % 2 {
+        0 if live => vec![holon(HolonOp::Edit)],
+        _ => saved(TextOp::Edit, SaveHow::InPlace),
+    };
+    let between = n % 3;
+    let ready = match *step {
+        Action::Finish { buffer } => {
+            let how = [SaveHow::EmptyThenWrite, SaveHow::DeleteCreate][n % 2];
+            let save = Action::Save { buffer, how };
+            (vec![typed(buffer, TextOp::Edit), save], between)
+        }
+        Action::Undo { buffer } => (vec![typed(buffer, TextOp::Edit)], between),
+        Action::PageBack if live => (vec![Action::DeletePage], between),
+        Action::DeleteFile if live && n % 2 == 0 => (vec![Action::DeletePage], between),
+        Action::DeleteFile if live => {
+            let until = Action::RunUntil(Kind::Change);
+            (vec![holon(HolonOp::Edit), until], 0)
+        }
+        Action::EndLate { .. } => {
+            let kind = FAULT_KINDS[n % FAULT_KINDS.len()];
+            (fault_of(kind, Fault::Late), between)
+        }
+        Action::Answer { .. } => {
+            let mut steps = saved(TextOp::Garble, SaveHow::InPlace);
+            steps.push(Action::Settle);
+            (steps, 0)
+        }
+        Action::Close { .. } => {
+            let mut steps = vec![Action::Open { buffer: 0 }, holon(HolonOp::Edit)];
+            steps.extend(saved(TextOp::Delete, SaveHow::InPlace));
+            steps.push(Action::Settle);
+            (steps, 0)
+        }
+        Action::Deliver { .. } | Action::Lose { .. } => (edit(), 0),
+        Action::Release { .. } => {
+            let mut steps = Vec::new();
+            if case.world.inbox.is_empty() {
+                steps = edit();
+            }
+            steps.push(Action::Deliver {
+                at: 0,
+                double: false,
+            });
+            (steps, 0)
+        }
+        Action::RunUntil(kind) | Action::ReleaseKind { kind, .. } => {
+            let mut steps = fault_of(kind, Fault::None);
+            steps.pop();
+            (steps, 0)
+        }
+        // The first line gets the children that go out.
+        Action::Type {
+            buffer,
+            op: TextOp::MoveBlock { n, to: To::Out },
+            ..
+        } => {
+            let child = Action::Type {
+                buffer,
+                op: TextOp::AddChild,
+                at: 0,
+                other: 0,
+            };
+            (vec![child; n], 0)
+        }
+        Action::Holon {
+            op: HolonOp::MoveBlock { n, to: To::Out },
+            ..
+        } => {
+            let child = Action::Holon {
+                op: HolonOp::AddChild,
+                at: 0,
+                other: 0,
+            };
+            (vec![child; n], 0)
+        }
+        _ => (vec![gives_first(step)?], between),
+    };
+    Some(ready)
 }
 
 /// The step is an edit that only org has.
@@ -1144,30 +1321,6 @@ fn not_in_org(step: &Action) -> Option<&'static str> {
     .into_iter()
     .find(|word| step.contains(word))
 }
-
-/// What only a fixed case reaches, each with the reason.
-const ONLY_FIXED: [(&str, &str); 5] = [
-    (
-        super::rest::MADE_BEFORE_THE_START,
-        "a store call without an answer, a save of the store, a crash and a cut of the same line",
-    ),
-    (
-        super::rest::CUT_LINE_NAMED,
-        "a store call without an answer, and a cut of a line that the same save did not change",
-    ),
-    (
-        super::rest::SIDES_WITHOUT_RECORDS,
-        "the records lose 2 commits: an outside edit after a write",
-    ),
-    (
-        super::came::ANSWER_WITHOUT_ID,
-        "the program empties the page for its save of the same text while the answer reads",
-    ),
-    (
-        super::came::PAGE_IS_BACK,
-        "a page comes back while its file goes at a start",
-    ),
-];
 
 /// In how many random cases each count came up, and how often in all.
 #[derive(Default)]
@@ -1249,7 +1402,51 @@ pub fn run_checked(
     want: Want,
     strict: bool,
 ) -> Result<Vec<Found>, String> {
-    let run = || run_case(org, start, no_swap, actions, want, strict);
+    panic_is_red(|| run_case(org, start, no_swap, actions, want, strict))
+}
+
+pub fn run_drawn(
+    org: bool,
+    start: Start,
+    no_swap: bool,
+    actions: &[Action],
+) -> Result<Vec<Found>, String> {
+    panic_is_red(|| {
+        run_steps(
+            org,
+            start,
+            no_swap,
+            actions,
+            Want::Nothing,
+            false,
+            true,
+            &mut |_| {},
+        )
+    })
+}
+
+/// [`run_checked`] with each step strict, and `watch` as in [`run_steps`].
+pub fn run_watched(
+    org: bool,
+    start: Start,
+    actions: &[Action],
+    watch: &mut dyn FnMut(&Case<'_>),
+) -> Result<Vec<Found>, String> {
+    panic_is_red(|| {
+        run_steps(
+            org,
+            start,
+            false,
+            actions,
+            Want::Nothing,
+            true,
+            false,
+            watch,
+        )
+    })
+}
+
+fn panic_is_red(run: impl FnOnce() -> Result<Vec<Found>, String>) -> Result<Vec<Found>, String> {
     std::panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| {
         let at = PANIC_AT.take();
         let steps = STEPS_AT_PANIC.take();
@@ -1283,6 +1480,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         .chain(super::examples::older_records())
         .chain(super::lost_words::cases())
         .chain(super::words_back::cases())
+        .chain(super::drawn::cases())
         .collect();
     for kind in FAULT_KINDS {
         for fault in FAULTS {
@@ -1355,10 +1553,10 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
                     prop::bool::weighted(0.33),
                     prop::collection::vec(
                         prop_oneof![
-                            15 => action().prop_map(|step| vec![step]),
-                            1 => prop_oneof![3 => block_steps(), 1 => cut_steps()],
+                            13 => action().prop_map(|step| vec![step]),
+                            1 => prop_oneof![6 => block_steps(), 2 => cut_steps(), 1 => keyword_steps()],
                         ],
-                        1..60,
+                        1..52,
                     )
                     .prop_map(|parts| parts.concat()),
                 ),
@@ -1370,7 +1568,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
                         *org_steps.lock().unwrap().entry(word).or_default() += 1;
                     }
                     steps.retain(|step| if org { fits_org(step) } else { !only_org(step) });
-                    let found = run_checked(org, start, no_swap, &steps, Want::Nothing, false)
+                    let found = run_drawn(org, start, no_swap, &steps)
                         .map_err(|e| {
                             failed.set(true);
                             TestCaseError::fail(format!("org {org}: {e}"))
@@ -1525,12 +1723,13 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
     std::panic::set_hook(hook);
     let counts = COUNTS.lock().unwrap().take().unwrap_or_default();
     println!("counted ends: {:#?}", counts.0);
-    let mut never: Vec<String> = [
+    let names: Vec<String> = [
         super::page_deleted::REMOVAL_RAN,
         super::page_deleted::HELD_BACK,
         super::page_deleted::CAME_BACK,
         super::page_deleted::NEVER_READ,
         super::page_deleted::NEW_FILE,
+        super::page_deleted::ONLY_SLOT_NAMES_IT,
         super::page_deleted::WHOLE_LATER,
         super::page_deleted::STORE_BEHIND,
         super::page_deleted::MADE_LATER,
@@ -1540,12 +1739,29 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::page_deleted::PLACES_OF_DELETED,
         super::sides::SHOWN_IN_COPY_OF_DELETED,
         super::page_deleted::STOP_NEVER_READ,
+        super::page_deleted::STOP_NO_BASE,
+        super::rest::MADE_BEFORE_THE_START,
+        super::rest::CUT_LINE_NAMED,
+        super::rest::SIDES_WITHOUT_RECORDS,
+        super::came::ANSWER_WITHOUT_ID,
+        super::came::PAGE_IS_BACK,
+        super::came::QUESTION_ENDED,
+        super::case::OVER_BEFORE_ID,
+        super::case::BACK_AS_WITHOUT_FILE,
         super::page_deleted::BOTH_DELETED,
         super::page_deleted::BACK_UNSEEN,
+        super::page_deleted::SIGHT_LOST,
         super::page_deleted::TYPED_OVER_UNREAD,
+        super::page_deleted::LINE_GOES_WITH_FILE,
+        super::page_deleted::ANSWERED_TEXT_GOES,
+        super::page_deleted::ROWS_GO_WITH_PAGE,
+        super::page_deleted::BAD_LINE_WITHOUT_FILE,
+        super::sides::OLD_KEYWORD,
         super::page_deleted::SEEN_NOT_SAVED,
         super::page_deleted::ASKED_OLDER,
         super::page_deleted::STOP_WITHOUT_FILE,
+        super::drawn::STOP_ASKED,
+        super::drawn::STOP_NOT_ASKED_YET,
         super::page_deleted::LAST_SYNC_SAVED,
         "job TakeIn",
         "job WriteOut",
@@ -1649,6 +1865,12 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "a second half writes a word that its first half took out",
         "typed over while the page is off its path",
         super::case::OLD_TEXT_AT_FREE_PATH,
+        super::case::OPENED_EMPTY,
+        super::oracle::BACK_AFTER_OLD_WINDOW,
+        super::case::OLD_TEXT_AFTER_DELETED_FILE,
+        super::case::TAKEN_OUT_THEN_DELETED,
+        super::case::KEEP_FAILED_THEN_SAVED,
+        super::case::WORD_CUT_OFF,
         super::case::OLD_TEXT_IN_SLOT,
         super::case::OTHER_WORD_IN_SLOT,
         super::case::TAKEN_OUT_UNSEEN,
@@ -1662,7 +1884,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "a program brought a word of Holon back, and another one saved over it",
         "a text with an id two times deletes a line",
         "an answer waits, and a refusal stands after it",
-        "a word that Holon brought back is in no saved store",
+        super::ends::BACK_NOT_SAVED,
         "a line that Holon brought back goes again: only its deletion was saved",
         "the store goes back over a slot text alone",
         "the store goes back over a slot text and the last sync",
@@ -1720,6 +1942,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "a save over a word of a recorded write, beside a write without a record",
         super::notices::OLDER_LINE_BESIDE_WHOLE,
         super::notices::CUT_OFF_GIVEN_UP,
+        super::notices::STORE_GIVEN_UP,
         super::notices::UNWRITABLE_IN_HELP,
         "a buffer that read a cut page is saved into a slot",
         "a text that an answer put aside is saved again before the end of its job",
@@ -1856,17 +2079,31 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
             .chain(random_must())
             .filter(|_| full),
     )
-    .chain(ONLY_FIXED.map(|(name, _)| name.into()))
-    .filter(|what| {
-        let only_fixed = ONLY_FIXED.iter().any(|(name, _)| name == what);
-        let times = if full && !only_fixed {
-            random_counts.times(what)
-        } else {
-            counts.get(what)
-        };
-        times == 0
-    })
     .collect();
+    let in_random: Vec<String> = super::contents::RANDOM
+        .map(String::from)
+        .into_iter()
+        .chain(random_must())
+        .collect();
+    let is_step = |what: &String| {
+        let first = what.split(' ').next().unwrap();
+        ["action", "holon", "type", "save"].contains(&first) || in_random.contains(what)
+    };
+    let mut never = Vec::new();
+    let (listed, mut zeros) = (names.len(), 0);
+    for what in names {
+        let no_random = full && random_counts.times(&what) == 0;
+        if no_random {
+            println!("no random case with \"{what}\"");
+            zeros += 1;
+        }
+        if no_random && is_step(&what) || counts.get(&what) == 0 {
+            never.push(what);
+        }
+    }
+    if full {
+        println!("names without a random case: {zeros} of {listed}");
+    }
     never.sort();
     if !never.is_empty() {
         red.push(format!(

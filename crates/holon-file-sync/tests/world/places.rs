@@ -348,6 +348,9 @@ pub struct Places {
     /// Holon deleted the page: the number of edits before that, and the texts
     /// of all files then.
     deleted: Option<(usize, Vec<String>)>,
+    /// Lines that a person typed over without their ids in a page whose record
+    /// ended with its file: the typed text can stand in a new line.
+    pub typed_over: BTreeSet<EntityUri>,
     /// Why nobody can say where the lines belong.
     pub not_judged: Option<&'static str>,
 }
@@ -500,7 +503,9 @@ impl Places {
             .into_iter()
             .flat_map(|(who, hand)| hand.parents.keys().map(move |id| (id, who)));
         let lost = had.chain(new).find(|(id, _)| {
-            let gone = holon.gone.contains(*id) || file.gone.contains(*id);
+            let gone = holon.gone.contains(*id)
+                || file.gone.contains(*id)
+                || self.typed_over.contains(*id);
             known(id) && !gone && !rest.has(id)
         });
         if let Some((id, who)) = lost {
@@ -802,6 +807,12 @@ fn a_line_without_an_id_is_known_by_its_text() {
     places.file_did(&page_of("a b c"), &bare("b a c"), &page);
     assert!(places.check(&rows("b a c"), &page).is_ok());
     assert!(places.check(&rows("a b c"), &page).is_err());
+    // Only the line that was typed over may go.
+    let mut places = Places::at_rest(&rows("a b c"));
+    assert!(places.check(&rows("a c"), &page).is_err());
+    places.typed_over = rows("b").ids().cloned().collect();
+    assert!(places.check(&rows("a c"), &page).is_ok());
+    assert!(places.check(&rows("a b"), &page).is_err());
     let mut places = Places::at_rest(&rows("a b c"));
     places.file_did(&page_of("a b c"), &bare("b a c a"), &page);
     let counts = places.check(&rows("a b c"), &page).unwrap();

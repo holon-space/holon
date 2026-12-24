@@ -96,6 +96,8 @@ pub enum TextOp {
     EditLast,
     /// The last word of several goes.
     CutLast,
+    /// All words of the line go, the line stays.
+    CutWords,
     /// The same text again, without an id, right after the line.
     Retype,
     /// A line that is no outline.
@@ -122,6 +124,14 @@ pub enum TextOp {
 pub fn long_text(word: &str) -> String {
     let some = |n: usize| "several words of a long line ".repeat(n);
     format!("{}{word} {}", some(9), some(9).trim_end())
+}
+
+/// The text with one more word; an empty line gets the word alone.
+pub fn with_more(text: &str, word: &str) -> String {
+    match text.is_empty() {
+        true => word.to_string(),
+        false => format!("{text} {word}"),
+    }
 }
 
 fn in_the_middle(text: &str, word: &str) -> String {
@@ -191,6 +201,9 @@ pub fn edit_text(text: &str, op: TextOp, at: usize, other: usize, word: &str) ->
     if op == TextOp::Middle && is_org() {
         return edit_org_line(text, LineOp::Middle, at, other, word);
     }
+    if op == TextOp::CutWords && is_org() {
+        return edit_org_line(text, LineOp::CutWords, at, other, word);
+    }
     if op == TextOp::EditBold && is_org() {
         return mark_ops(other)
             .into_iter()
@@ -252,7 +265,7 @@ pub fn edit_text(text: &str, op: TextOp, at: usize, other: usize, word: &str) ->
         }
         TextOp::Append => {
             let line = &mut lines[at % n];
-            line.text = format!("{} {word}", line.text);
+            line.text = with_more(&line.text, word);
         }
         TextOp::EditLast => {
             retype(&mut lines[at % n], &|text| Some(with_last(text, word)))?;
@@ -261,6 +274,13 @@ pub fn edit_text(text: &str, op: TextOp, at: usize, other: usize, word: &str) ->
             retype(&mut lines[at % n], &|text| {
                 before_last(text).map(str::to_string)
             })?;
+        }
+        TextOp::CutWords => {
+            let text = &mut lines[at % n].text;
+            if text.is_empty() {
+                return None;
+            }
+            text.clear();
         }
         TextOp::Retype => {
             let i = at % n;
@@ -618,6 +638,8 @@ pub enum HolonOp {
     EditLast,
     /// The last word of several goes.
     CutLast,
+    /// All words of the line go, the line stays.
+    CutWords,
     AddAfter,
     AddChild,
     Delete,
@@ -798,6 +820,22 @@ pub fn holon_writes(
         (HolonOp::BoldWord, Some(t)) if !is_bad(&t.block.content) => {
             holon_edits_line(&t.block, None, LineOp::Bold, other, word).unwrap()?
         }
+        (HolonOp::CutWords, Some(t)) if is_org() => {
+            if is_bad(&t.block.content) {
+                return None;
+            }
+            holon_edits_line(&t.block, None, LineOp::CutWords, other, word).unwrap()?
+        }
+        (HolonOp::CutWords, Some(t)) => {
+            if t.block.content.is_empty() {
+                return None;
+            }
+            vec![BlockWrite::SetField {
+                block: t.block.id.clone(),
+                field: BlockWriteField::Content,
+                value: Some(Value::String(String::new())),
+            }]
+        }
         // An edit at one end leaves the marks of the rest.
         (HolonOp::Prepend | HolonOp::Append | HolonOp::EditLast | HolonOp::CutLast, Some(t))
             if is_org() && t.block.marks.is_some() && !is_bad(&t.block.content) =>
@@ -858,7 +896,7 @@ pub fn holon_writes(
                 field: BlockWriteField::Content,
                 value: Some(Value::String(match op {
                     HolonOp::Prepend => format!("{word} {}", t.block.content),
-                    HolonOp::Append => format!("{} {word}", t.block.content),
+                    HolonOp::Append => with_more(&t.block.content, word),
                     HolonOp::EditLast => with_last(&t.block.content, word),
                     _ => t.block.content.rsplit_once(' ')?.0.to_string(),
                 })),

@@ -5,8 +5,11 @@ use holon_net::exec::Content;
 
 use crate::file_port::DiskSeen;
 use crate::record::Base;
+use crate::record::Held;
+use crate::record::Holds;
 use crate::record::Row;
 use crate::record::Wait;
+use crate::types::FileKey;
 use crate::types::Shown;
 use crate::types::Stamp;
 use crate::types::TextHash;
@@ -31,7 +34,8 @@ pub const LOOK_AGAIN: &str = "LookAgain";
 pub const SETTLES: &str = "Settles";
 /// `seen` (see [`seen`]), `stamp`, `look`: the number of this look,
 /// `backlog` 1|0: only the first look of the start saw the file. `page`: the
-/// page that the text names; "": none, or no text.
+/// page that the text names; "": none, or no text. `went` 1|0: a look found no
+/// file here, and no text since then names a page.
 pub const ON_DISK: &str = "OnDisk";
 /// `files`, one per line: the last look at them gave a text that names this
 /// page, and none of them went since.
@@ -53,8 +57,8 @@ pub const LAST_LEFT: &str = "LastLeft";
 pub const PROOF_OWED: &str = "ProofOwed";
 /// Of the vault. `at` (ms awake): the start of the last listing that proves a
 /// file gone when it does not name it. `unread` 1|0: a listing found a file
-/// whose text no look gave since. `read_comes` 1|0: a look can still give the
-/// text of one of them.
+/// that had no look since. One that nobody can read is in [`NOT_KNOWN`].
+/// `read_comes` 1|0: a look can still give the text of one of them.
 pub const PROOF: &str = "Proof";
 /// `pending` 1|0, per page: it stays without a file. `at`: the file that took
 /// the page with it, while the page still has to leave the store; "": the page
@@ -82,11 +86,15 @@ pub const WAITED_PAGE: &str = "WaitedPage";
 /// Per page, of the job that decides about a page that lost its file.
 pub const WAITED_LOST: &str = "WaitedLost";
 /// `pending` 1|0, `doc`, `no`, `at`: changes of records that wait for their
-/// save, and before it for a save of `doc` that holds `no`, and for those of
-/// `also` ("doc no", one per line). Subject: each file and page that the save
-/// is about, or [`NOTES`]; `key`: the one of them that starts it.
+/// save, and before it for a save of `doc` that holds `no`. Subject: each file
+/// and page that the save is about, or [`NOTES`]; `key`: the one of them that
+/// starts it.
 pub const UNSAVED: &str = "Unsaved";
 pub const NOTES: &str = "\0notes";
+/// `holders` (lines), of the vault: each slot, each hung write and each file
+/// that nobody can read which can hold the file of any page but its own, see
+/// [`CanHold`]. Absent: none did since the start.
+pub const NOT_KNOWN: &str = "NotKnown";
 /// `no`, per document of the store.
 pub const STORE_NOW: &str = "StoreNow";
 /// `no`: the disk has the store up to this change; it goes down when an older
@@ -101,7 +109,7 @@ pub const STORE_SAVED: &str = "StoreSaved";
 /// no job compared it with the store since), `old` 1|0 (came off more than a
 /// day before the row was made), `news_before` 1|0 (an unreadable slot held
 /// news at its last readable look), `lost_id` 1|0 (a job read a text without
-/// the page id that the text before it had).
+/// the page id that the text before it had), `holds`: see [`holds`].
 pub const SLOT: &str = "Slot";
 /// Present: no look, take-in or removal of this slot runs, also none that
 /// hangs. A look in the middle of a removal would see an empty slot.
@@ -124,6 +132,7 @@ pub const ANSWER: &str = "Answer";
 pub const FOLLOW_OWED: &str = "FollowOwed";
 /// `pending` 1|0: an effect of this file passed its time limit and did not
 /// end yet; only this file waits for it.
+/// `write` 1|0: it is the write of a page.
 pub const HANGS: &str = "Hangs";
 /// `pending` 1|0, per document of the store, [`SAVES`] and [`VAULT`]: a save or
 /// a listing hangs and its retry hangs too, so no third one starts.
@@ -161,6 +170,63 @@ pub const SECOND_NAME: &str = "second";
 /// `seen` of a slot that says nothing about its text.
 pub fn no_text(seen: &str) -> bool {
     matches!(seen, "unreadable" | "empty" | "unlooked" | SECOND_NAME)
+}
+
+/// The other page of the text in a slot. "": none.
+pub fn holds(slot: &Holds) -> String {
+    match slot {
+        Holds::Own => String::new(),
+        Holds::Other(page) => page.as_str().to_string(),
+        Holds::NotKnown => NOT_KNOWN.to_string(),
+    }
+}
+
+/// A line of [`NOT_KNOWN`]. An id can have a blank, but no tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanHold {
+    /// Since when (ms awake). The least value for a file: it can have its name
+    /// from before the listing that proves another one gone.
+    pub since: i64,
+    /// "" for a file without a record.
+    pub page: String,
+    /// The slot, or a name that no slot has for a hung write or a file.
+    pub name: String,
+}
+
+impl CanHold {
+    pub fn line(&self) -> String {
+        format!("{}\t{}\t{}", self.since, self.page, self.name)
+    }
+
+    /// Those that can hold the file of `page`. What came off after `proof`, the
+    /// start of the listing that proves the file gone, is a file that the
+    /// listing named.
+    pub fn of_page(holders: &str, page: &str, proof: i64) -> Vec<CanHold> {
+        let parse = |line: &str| {
+            let mut fields = line.splitn(3, '\t').map(str::to_string);
+            let mut next = || fields.next().expect("a holder has three fields");
+            CanHold {
+                since: next().parse().expect("a time"),
+                page: next(),
+                name: next(),
+            }
+        };
+        let mut holders = Vec::from_iter(holders.lines().map(parse));
+        holders.retain(|h| h.page != page && h.since <= proof);
+        holders
+    }
+}
+
+/// The slot can hold the file of any page: no job read its text of now.
+pub fn can_hold_any(slot: &Content) -> bool {
+    let [seen, decided] = ["seen", "decided"].map(|name| field(slot, name));
+    let read = seen == "empty" || seen == decided && field(slot, "holds") != NOT_KNOWN;
+    field(slot, "removed") == "0" && !read
+}
+
+/// See [`NOT_KNOWN`]. No slot has such a name.
+pub fn unread_file(file: &FileKey) -> String {
+    format!("file {}", file.as_str())
 }
 
 /// Of a slot whose `seen` is a text.
@@ -247,8 +313,11 @@ pub fn refusal_counts(refused_saw: &str, seen: &str) -> bool {
     refused_saw.is_empty() || shows_refused(refused_saw, seen)
 }
 
-/// One line for each wait: the place of the row, the hash that it held ("":
-/// none), and its subject.
+/// The [`Held::Unreadable`] of a wait in its line.
+const UNREADABLE: &str = "unreadable";
+
+/// One line for each wait: the place of the row, the hash that it held
+/// ([`UNREADABLE`], "": none), and its subject.
 pub fn wait_lines(waits: &[Wait]) -> String {
     let line = |wait: &Wait| {
         let (place, subject) = match &wait.row {
@@ -258,7 +327,11 @@ pub fn wait_lines(waits: &[Wait]) -> String {
             Row::Page(page) => (HOME, page.as_str()),
             Row::FreePath(file) => (FREE_PATH, file.as_str()),
         };
-        let held = wait.held.as_ref().map(hex).unwrap_or_default();
+        let held = match &wait.held {
+            Held::Text(hash) => hex(hash),
+            Held::Unreadable => UNREADABLE.into(),
+            Held::Nothing => String::new(),
+        };
         format!("{place} {held} {subject}")
     };
     waits.iter().map(line).collect::<Vec<_>>().join("\n")
@@ -321,6 +394,9 @@ fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, Str
             other => panic!("no wait is for {other}"),
         };
         let hash = now.as_deref().and_then(|now| {
+            if place == ON_DISK && matches!(now, "unreadable" | "nofolder") {
+                return Some(UNREADABLE);
+            }
             now.strip_prefix("t:")
                 .or_else(|| now.strip_prefix("cut:"))
                 .or_else(|| Some(now.split_once('|')?.1))
@@ -354,7 +430,14 @@ pub fn wait_ended(mut row: impl FnMut(&str, &str, &str) -> Option<String>, file:
     again
         || planted_faults::fault!(
             "holon-file-sync::a-wait-does-not-end-when-its-row-changes",
-            rows.iter().any(|(held, now)| held != now),
+            rows.iter().any(|(held, now)| {
+                held != now
+                    && planted_faults::fault!(
+                        "holon-file-sync::a-file-waits-for-an-unreadable-home-that-went",
+                        true,
+                        held != UNREADABLE || !now.is_empty()
+                    )
+            }),
             false
         )
 }
@@ -380,11 +463,20 @@ pub fn path_is_free(synced: &str) -> bool {
 }
 
 /// What a page without a file waits for at its path: the text there, the page
-/// of the record, and if a save of it is still owed.
+/// of the record, and if a save of it is still owed. A file that went can be an
+/// unread one, so then also if there is such a file.
 pub fn path_shows(mut row: impl FnMut(&str, &str, &str) -> Option<String>, path: &str) -> String {
-    [(ON_DISK, "seen"), (RECORD, "page"), (UNSAVED, "pending")]
-        .map(|(place, name)| row(place, path, name).unwrap_or_default())
-        .join(";")
+    let [seen, page, pending] = [(ON_DISK, "seen"), (RECORD, "page"), (UNSAVED, "pending")]
+        .map(|(place, name)| row(place, path, name).unwrap_or_default());
+    let unread = planted_faults::fault!(
+        "holon-file-sync::a-page-behind-a-file-that-goes-unread-later-waits-without-a-notice",
+        seen == "gone",
+        false
+    )
+    .then(|| row(PROOF, VAULT, "unread"))
+    .flatten()
+    .unwrap_or_default();
+    [seen, page, pending, unread].join(";")
 }
 
 pub fn flag(b: bool) -> String {

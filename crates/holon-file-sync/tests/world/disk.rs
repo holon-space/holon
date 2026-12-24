@@ -111,6 +111,8 @@ pub struct SimDisk {
     pub page_unreadable: bool,
     /// These files are not on this disk; a placeholder stands for each.
     pub placeholders: BTreeSet<String>,
+    /// The slots with a file that nobody can read. A look still shows its time.
+    pub unread_slots: BTreeSet<String>,
     /// Nobody can list these folders or read a file in them.
     pub closed: BTreeSet<String>,
     /// No listing shows this file. `false`: a look does not show it either,
@@ -377,7 +379,7 @@ impl SimDisk {
         if self.folder_gone {
             return DiskSeen::FolderNotPresent;
         }
-        if self.is_closed(name) {
+        if self.is_closed(name) || self.unread_slots.contains(name) {
             return DiskSeen::Unreadable(Reason("no permission".into()));
         }
         if self.placeholders.contains(name) {

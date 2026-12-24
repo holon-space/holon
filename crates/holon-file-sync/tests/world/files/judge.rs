@@ -11,16 +11,26 @@ use holon_file_sync::record::Cause;
 use holon_file_sync::record::Overruled;
 use holon_file_sync::record::WhyNoFile;
 use holon_file_sync::types::FileKey;
+use holon_file_sync::types::LineId;
 use holon_file_sync::types::Reason;
 
+use super::super::cut_words;
+use super::super::cut_words::texts_of;
+use super::super::cut_words::whole_or_kept;
 use super::super::format::hidden;
+use super::super::format::is_block_text;
 use super::super::format::is_org;
 use super::super::format::read_outline;
 use super::super::oracle::word_list;
 use super::super::oracle::words_in;
 use super::ledger::Ledger;
 use super::ledger::Line;
+use super::ledger::News;
+use super::ledger::PlacedBlock;
+use super::ledger::Texts;
+use super::ledger::Token;
 use super::ledger::View;
+use super::ledger::blocks_of;
 use super::ledger::file_name;
 use super::ledger::is_word;
 use super::ledger::old_titles;
@@ -68,17 +78,40 @@ pub struct Seen {
     pub never_listed: BTreeSet<String>,
     pub placeholders: BTreeSet<String>,
     pub closed: BTreeSet<String>,
-    /// The files and pages that the steps met: the names of the draw count
-    /// what is there.
-    pub met: Vec<String>,
+    /// The pages that stood below a line as it was deleted.
+    pub left_a_line: BTreeSet<String>,
+    /// The pages that a job of Holon took out of the store, also when they
+    /// live again.
+    pub let_go: BTreeSet<String>,
     /// The pages whose saved row says that a person took their file away and
     /// that they still have to leave the store.
     pub going: BTreeSet<String>,
-    /// The pages that went with their file and came again with it.
-    pub back_as_new: BTreeSet<String>,
     /// The texts that Holon took off the path of a live page into a kept copy,
     /// each the last text of a page that the user deleted in Holon.
     pub unwanted: BTreeSet<String>,
+    /// The texts that stand in the slots.
+    pub slots: BTreeSet<String>,
+    /// The lines of the store that a person took out of the file.
+    pub cut: BTreeSet<String>,
+    /// The same with a word that was typed in Holon, for which the line stays.
+    pub cut_beside_typed_words: BTreeSet<String>,
+    /// The files that changed, and no event told Holon yet.
+    pub untold: BTreeSet<String>,
+}
+
+impl Seen {
+    pub fn find_cuts(&mut self, ledger: &Ledger) {
+        for (page, lines) in &self.store {
+            for line in lines {
+                let Some(id) = &line.id else { continue };
+                if ledger.was_cut(&line.text, page) {
+                    self.cut.insert(id.clone());
+                } else if ledger.cut_beside_typed_words(&line.text, page) {
+                    self.cut_beside_typed_words.insert(id.clone());
+                }
+            }
+        }
+    }
 }
 
 /// What the end of a case is compared by, over the orders of the looks.
@@ -97,14 +130,33 @@ pub struct End {
 /// the only side that changed them left them.
 pub const ORDER: &str = "not in the order of the person: ";
 
+/// WHOLEWORD1987: without a merge both texts are kept.
+pub const WORDS_KEPT: &str = "a word that one side took stands in the text of the other side, and a kept copy tells the two texts";
+
+/// TYPEDMOVE1987 wants one notice beside the two texts of one line.
+pub const TWO_TEXTS: &str = "two texts of one line without its one notice: ";
+
+pub const BOTH_STAND: [&str; 2] = [
+    "two texts of a carried line stand, and LinesStay tells it",
+    "two texts of a carried line stand, and PutBack tells it",
+];
+
+/// EARLYPAGEMOVE1987: a page does not stand where a person of Holon put it.
+pub const PAGE_PLACE: &str = "not the place that a person gave the page: ";
+
 /// Rule 7 for a notice at the time when it comes.
 pub const CAME: u8 = 10;
 
 /// The file and its page have the last name that a person gave to one of them,
 /// or one of the two names when both sides gave one.
 pub const NAME: u8 = 11;
+/// A person makes a file without the id of a page at the path of a page that
+/// Holon made and that has no file yet: the two can become one page.
+pub const ONE_PATH: &str = "a new file is the file of the new page of its path";
 /// See [`not_told_once`].
 pub const TOLD_ONCE: u8 = 12;
+/// A source block or an image is not where a person put it.
+pub const BLOCK: u8 = 13;
 
 /// The row of a slot goes when its file went.
 pub const SLOT_ROW: u8 = 12;
@@ -116,6 +168,10 @@ pub const GONE_AT_START: u8 = 12;
 /// How a red begins about a page that has no file because the path of its name
 /// is the one of another page, and nobody is told (PATHTAKEN1987).
 pub const PATH_TAKEN: &str = "its path is taken: ";
+
+/// The count of the pages whose name from a person went, with its notice.
+pub const NAME_CANNOT_STAY: &str =
+    "the name that a person gave a file cannot stay, and one notice tells it";
 
 /// The path that the name of the page gives, when the file of another page
 /// stands there.
@@ -144,11 +200,24 @@ fn waits_behind_an_unread_file(page: &str, by: &str, seen: &Seen, ledger: &Ledge
         && home(by, seen).is_some_and(|home| told_unreadable(&home, seen, ledger))
 }
 
+/// Holon knows the file at the path of this page as the one of the page, and
+/// nobody can read which file stands there now.
+fn cannot_know_its_file(page: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    taken_path(page, seen).is_some_and(|path| {
+        let known = seen.known.get(&path).and_then(|t| read_outline(t).ok());
+        known.is_some_and(|k| k.page.as_deref() == Some(page))
+            && told_unreadable(&path, seen, ledger)
+    })
+}
+
 /// The page stands in Holon alone, and one notice at the page tells it.
 fn told_path_taken(notice: &Notice, page: &str) -> bool {
     matches!((&notice.about, &notice.what),
         (About::Page(p), What::Refused(Cause::PathTaken { .. } | Cause::NoPath(_))) if p.id() == page)
 }
+
+pub const PATH_NOT_READ: &str =
+    "nobody can read the file at the path of a page, and one notice tells it";
 
 pub const CANNOT_GO: &str = "a page cannot leave the store, and a notice tells it";
 
@@ -159,7 +228,7 @@ pub type Excused = BTreeMap<&'static str, u64>;
 pub fn tells_a_hidden_value(notice: &Notice, seen: &Seen) -> bool {
     matches!(&notice.what, What::NotInFormat(lost) if lost
         .iter()
-        .all(|l| l.detail.starts_with(&format!("{} = ", hidden())) && seen.hidden.contains_key(l.block.id())))
+        .all(|l| l.field == hidden() && seen.hidden.contains_key(l.block.id())))
 }
 
 /// The person took the file of the page away, and Holon asks what to do with
@@ -171,26 +240,19 @@ pub fn page_waits_for_an_answer(page: &str, seen: &Seen, ledger: &Ledger) -> boo
         )
 }
 
-/// The file of the page went while nobody could read another one, or the read
-/// of it hung: that one can be its file with a new name (UNREADABLE).
+/// The file of the page went while another one can be read later: a
+/// placeholder, a file in a closed folder, or a read that hangs. A file that
+/// nobody can read holds no page back (UNREADABLE).
 pub fn page_waits_for_an_unread_file(page: &str, seen: &Seen, ledger: &Ledger) -> bool {
     ledger.gone_beside_unreadable.contains(page)
-        && ((ledger.unreadable.iter()).any(|path| told_unreadable(path, seen, ledger))
+        && ((ledger.unreadable.iter())
+            .any(|path| is_read_later(path, seen) && told_unreadable(path, seen, ledger))
             || (ledger.hung_reads.iter()).any(|path| told_hanging(path, seen, ledger)))
 }
 
 /// The page of the copy lives again, or a later start tells of the copy itself.
 pub fn named_at_a_start(notice: &Notice, ledger: &Ledger) -> bool {
     matches!(&notice.what, What::KeptCopy { at, .. } if ledger.gone_copies.contains(at.as_str()))
-}
-
-/// A file shows the page again, and the lost commits took the saved row that
-/// the page went with its file: no record can tell this from a deletion by the
-/// user.
-pub fn is_page_of_lost_records(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
-    matches!((&notice.about, &notice.what), (About::Line(page), What::Overruled(Overruled::Life))
-        if ledger.lost_rows.contains(page.id())
-            && (seen.files.values()).any(|f| f.page.as_ref().is_some_and(|(id, _)| id.as_deref() == Some(page.id()))))
 }
 
 pub fn is_copy_of_older_records(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
@@ -207,9 +269,40 @@ pub fn is_slot_of_lost_records(notice: &Notice, seen: &Seen) -> bool {
     }))
 }
 
+fn is_read_later(path: &str, seen: &Seen) -> bool {
+    let closed = |folder: &String| {
+        (path.strip_prefix(folder.as_str())).is_some_and(|rest| rest.starts_with('/'))
+    };
+    seen.placeholders.contains(path) || seen.closed.iter().any(closed)
+}
+
+/// The told kept copies with the id of the page.
+fn copies_of_page(page: &str, seen: &Seen) -> usize {
+    told_copies(seen).filter(|text| text.contains(page)).count()
+}
+
+/// Nobody can read the file of the page, so Holon took the page for a deleted
+/// one: a kept copy has its text until the file can be read.
+fn went_with_a_copy(path: &str, page: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    !seen.store.contains_key(page)
+        && told_unreadable(path, seen, ledger)
+        && copies_of_page(page, seen) > 0
+}
+
+/// The id of a page or a line in such a file.
+fn went_with_the_copy_of_its_page(id: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    seen.files.iter().any(|(path, file)| {
+        matches!(&file.page, Some((Some(page), lines))
+            if (page == id || lines.iter().any(|l| l.id.as_deref() == Some(id)))
+                && went_with_a_copy(path, page, seen, ledger))
+    })
+}
+
 /// These tell what Holon does now; at rest nobody sees them.
 pub fn can_come_for_a_time(notice: &Notice, ledger: &Ledger) -> bool {
     match (&notice.about, &notice.what) {
+        // Holon can have read the cut before the paste.
+        (About::Line(line), What::PutBack) => ledger.cut_and_typed(line.id()),
         // The file can have had another name since Holon read it.
         (About::Page(page), What::NoFile(WhyNoFile::Going { at })) => {
             ledger.gone_paths.contains(at.as_str()) || ledger.taken.contains(page.id())
@@ -270,34 +363,145 @@ pub fn written_over(page: &str, seen: &Seen, ledger: &Ledger) -> bool {
     off.is_some_and(|off| told_copies(seen).any(|text| text == off))
 }
 
-/// A new file came to the old path of this renamed one just before Holon wrote
-/// there: the page stays at the old path, and a notice names the copy of the
-/// new file.
-pub fn renamed_beside_a_new_file(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
-    let (About::File(file), What::Refused(Cause::SecondFile { .. })) =
-        (&notice.about, &notice.what)
-    else {
-        return false;
-    };
-    let off = ledger.off_the_old_path.get(file.as_str());
-    seen.files.contains_key(file.as_str())
-        && off.is_some_and(|off| told_copies(seen).any(|text| text == off))
-}
-
-/// The renamed file of this page is refused for the one at its old path
+/// The renamed file of this page is refused for the one at its old path, where
+/// Holon wrote over a new file, and a notice names the copy of that file
 /// (NEWATOLDWRITE1987).
 fn keeps_its_old_path(page: &str, home: &str, seen: &Seen, ledger: &Ledger) -> bool {
-    seen.notices.iter().any(|n| {
-        let About::File(file) = &n.about else {
-            return false;
-        };
-        let of_page = (seen.files.get(file.as_str()))
-            .is_some_and(|f| matches!(&f.page, Some((Some(p), _)) if p == page));
-        of_page
-            && matches!(&n.what, What::Refused(Cause::SecondFile { home: at }) if at.as_str() == home)
-            && renamed_beside_a_new_file(n, seen, ledger)
+    let of_page = |file: &FileKey| {
+        (seen.files.get(file.as_str()))
+            .is_some_and(|f| matches!(&f.page, Some((Some(p), _)) if p == page))
+    };
+    (told_copies(seen).filter_map(|text| ledger.off_with_another_page.get(text)))
+        .any(|(path, of)| path == home && of == page)
+        && seen.notices.iter().any(|n| {
+            matches!((&n.about, &n.what), (About::File(file), What::Refused(Cause::SecondFile { home: at }))
+                if at.as_str() == home && of_page(file))
+        })
+}
+
+/// Two files changed their names just before Holon wrote into one of them: its
+/// page stands in both now, and the other page has no file. Only beside the
+/// told copy of exactly the text that came off.
+pub fn told_beside_a_file_that_came_off(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
+    let off = told_copies(seen).filter_map(|text| ledger.off_with_another_page.get(text));
+    is_about_a_file_that_came_off(notice, seen, off)
+}
+
+pub const WAITS_FOR_THE_CALL: &str =
+    "a page whose file Holon wrote over has no file while that write hangs, and a notice tells it";
+
+/// Holon's own write took the only file of this page off, and the write or the
+/// first look at its slot hangs and is told (EXCHANGEINWRITE1987). The text
+/// stands in the slot.
+pub fn waits_for_a_hanging_write(page: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    let look_hangs = |path: &String| {
+        let home = seen.files.get(path).and_then(|file| file.page.as_ref());
+        home.and_then(|(page, _)| page.as_ref())
+            .is_some_and(|home| {
+                seen.notices
+                    .iter()
+                    .any(|n| look_at_slot_hangs(n, home, ledger))
+            })
+    };
+    let write_hangs = |path: &String| {
+        ledger.hung.contains(&Some(path.clone())) && told_that_a_call_hangs(path, seen, ledger)
+    };
+    (ledger.off_with_another_page.iter()).any(|(text, (path, of))| {
+        of == page && seen.slots.contains(text) && (write_hangs(path) || look_hangs(path))
     })
 }
+
+pub const FIRST_WRITE_HANGS: &str =
+    "a page without a file waits for its first write, which hangs, and a notice tells it";
+
+/// The page never got a file: a call of its first write did not come back.
+pub fn first_write_hangs(page: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    let of_page = |n: &Notice| matches!(&n.about, About::Page(p) if p.id() == page);
+    (seen.notices.iter()).any(|n| of_page(n) && a_call_hangs(n, ledger))
+}
+
+pub const UNDECIDED: &str =
+    "a second file is not decided while the write of its page's file hangs, and a notice tells it";
+
+/// Two files of one page: the one of a write that hangs, and the one that the
+/// person gave another name meanwhile.
+pub fn undecided_beside_a_hanging_write(files: &[String], seen: &Seen, ledger: &Ledger) -> bool {
+    files.len() == 2
+        && (ledger.off_with_another_page.values())
+            .any(|(path, of)| files.contains(path) && waits_for_a_hanging_write(of, seen, ledger))
+}
+
+/// The look at the slot of this page never ends, and this notice tells it.
+fn look_at_slot_hangs(notice: &Notice, page: &str, ledger: &Ledger) -> bool {
+    matches!((&notice.about, &notice.what), (About::Page(of), What::CannotRead(why))
+        if of.id() == page && why.0.ends_with(" hangs") && ledger.hung_slots.contains(page))
+}
+
+/// `off`: the path and the page of each text that came off.
+fn is_about_a_file_that_came_off<'l>(
+    notice: &Notice,
+    seen: &Seen,
+    mut off: impl Iterator<Item = &'l (String, String)>,
+) -> bool {
+    match (&notice.about, &notice.what) {
+        (
+            About::File(_),
+            What::Refused(Cause::SecondFile { home }) | What::SecondFile { home, .. },
+        ) => off.any(|(path, _)| path == home.as_str()),
+        (About::Page(page), What::NoFile(WhyNoFile::Replaced { .. })) => {
+            !homes(seen).contains_key(page.id()) && off.any(|(_, of)| of == page.id())
+        }
+        _ => false,
+    }
+}
+
+/// A person deleted the file of the page, and an older file of the same page is
+/// its file now: the text that it replaced is kept (OLDCOPY1987). Right only
+/// while a word of it stands on no page and in no file.
+pub fn kept_beside_an_older_file(text: &str, about: &About, seen: &Seen, ledger: &Ledger) -> bool {
+    let Some(page) = read_outline(text).ok().and_then(|outline| outline.page) else {
+        return false;
+    };
+    let of_page = |file: &VaultFile| matches!(&file.page, Some((Some(p), _)) if *p == page);
+    let on_a_page = (seen.store.values().flatten()).flat_map(|l| word_list(&l.text));
+    let in_a_file = seen.files.values().flat_map(|f| words_in(&f.text));
+    let stands: BTreeSet<String> = on_a_page.chain(in_a_file).collect();
+    ledger.taken.contains(&page)
+        && ledger.is_news(&page, &page, about)
+        && seen.store.contains_key(&page)
+        && seen.files.values().any(of_page)
+        && !words_in(text).is_subset(&stands)
+}
+
+/// The note tells about a line with a word that its file never showed.
+pub fn a_line_stays_with_a_new_word(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
+    let (About::Line(page), What::LinesStay(lines)) = (&notice.about, &notice.what) else {
+        return false;
+    };
+    let here = seen.store.get(page.id()).into_iter().flatten();
+    here.filter_map(|l| Some((l.id.as_deref()?, &l.text)))
+        .filter(|(id, _)| lines.iter().any(|line| line.id() == *id))
+        .any(|(id, text)| ledger.was_cut_without_new_words(id, text, &notice.about))
+}
+
+/// What this notice tells of the things that a person took out.
+pub fn news_in(notice: &Notice, seen: &Seen, ledger: &Ledger) -> Vec<News> {
+    match (&notice.about, &notice.what) {
+        (About::Line(page), What::LinesStay(lines)) => {
+            let news = |line: &LineId| (line.id().to_string(), page.id().to_string());
+            lines.iter().map(news).collect()
+        }
+        (about, What::KeptCopy { at, .. }) => (seen.kept.get(at.as_str()))
+            .filter(|text| kept_beside_an_older_file(text, about, seen, ledger))
+            .and_then(|text| read_outline(text).unwrap().page)
+            .map(|page| (page.clone(), page))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub const VALUE_WENT_WITH_THE_ORIGINAL: &str = "the user deleted a line in Holon with its hidden value, and a notice names its copy that lives on";
 
 /// One of a line and its copy was deleted: the other one can have a new id,
 /// but it has its words.
@@ -384,6 +588,39 @@ fn kept_with_name(name: &str, seen: &Seen) -> usize {
     seen.notices.iter().filter(named).count()
 }
 
+/// Each source block and each image stands on exactly the pages and below the
+/// headlines where a person put it, or a kept copy that a notice names has it.
+fn blocks_elsewhere(seen: &Seen, ledger: &Ledger, excuse: &mut dyn FnMut(&'static str)) -> Broken {
+    let mut broken = Broken::new();
+    let homes = homes(seen);
+    for (page, wanted) in &ledger.blocks {
+        let store = seen.store.get(page).map(|lines| ("Holon", lines));
+        let files = homes.get(page).into_iter().flatten();
+        let files = files.map(|home| (home.as_str(), &seen.files[home].page.as_ref().unwrap().1));
+        let places = store.into_iter().chain(files);
+        let mut stands: Vec<_> = places.map(|(at, l)| (at, blocks_of(l))).collect();
+        if stands.is_empty() {
+            stands.push(("no place", Vec::new()));
+        }
+        for (at, is) in stands.iter().filter(|(_, is)| is != wanted) {
+            let told = |(_, text): &PlacedBlock| {
+                let words = word_list(text);
+                told_copies(seen).any(|copy| words.iter().all(|w| words_in(copy).contains(w)))
+            };
+            let mut gone = wanted.iter().filter(|b| !is.contains(b));
+            if is.iter().all(|b| wanted.contains(b)) && is.len() < wanted.len() && gone.all(told) {
+                excuse("a block that is no headline is only in a kept copy");
+            } else {
+                broken.push((
+                    BLOCK,
+                    format!("{at} has for {page} the blocks {is:?}, wanted {wanted:?}"),
+                ));
+            }
+        }
+    }
+    broken
+}
+
 /// Every place where a person finds a typed word.
 fn words_to_find(seen: &Seen) -> BTreeSet<String> {
     let store = seen
@@ -425,10 +662,12 @@ pub enum Same {
 const PLACE: Same = Same::But("(a) the place of a line in its page");
 const HOLDER: Same = Same::But("(b) which page has the old id");
 const COPY: Same = Same::But("(c) one more copy");
-const OTHER_STEPS: Same = Same::But("the steps met other files or pages");
-const BACK_AS_NEW: Same = Same::But("in one order Holon let a page go before its file was back");
 pub const DELETED_COPY: &str = "a told copy with the last text of a page that the user deleted";
+pub const BELOW_A_TYPED_WORD: &str =
+    "a deleted line stays below one with a typed word, and is told";
 const NAMES: Same = Same::But("which name of two sides the file has");
+const LEFT_A_LINE: Same =
+    Same::But("in one order a page left a line before Holon knew of its paste");
 
 /// The texts of the lines of each page, sorted.
 fn texts(end: &End) -> Vec<(&str, &str)> {
@@ -445,6 +684,41 @@ fn one_more<'e>(more: &[(&'e str, &'e str)], less: &[(&str, &str)]) -> Option<&'
     (more[at + 1..] == less[at..]).then_some(more[at].1)
 }
 
+/// A person deleted a line with the one above it, which stays in both orders
+/// for a word typed in Holon. The line below may go, or stay with a notice
+/// (CHILDSTAYS1987).
+fn stays_below_a_typed_word(word: &str, seen: &Seen, other: &Seen) -> bool {
+    let told = |id: &String, page: &str| {
+        seen.notices.iter().any(|n| match (&n.about, &n.what) {
+            (About::Line(of), What::LinesStay(lines)) => {
+                of.id() == page && lines.iter().any(|line| line.id() == id)
+            }
+            _ => false,
+        })
+    };
+    let typed = |line: &Line| {
+        let id = line.id.as_ref();
+        id.is_some_and(|id| {
+            [seen, other]
+                .iter()
+                .all(|s| s.cut_beside_typed_words.contains(id))
+        })
+    };
+    seen.store.iter().any(|(page, lines)| {
+        lines.iter().enumerate().any(|(at, line)| {
+            let mut depth = line.depth;
+            let mut above = lines[..at].iter().rev().filter(|l| {
+                let is = l.depth < depth;
+                depth = depth.min(l.depth);
+                is
+            });
+            word_list(&line.text).iter().any(|w| w == word)
+                && (line.id.as_ref()).is_some_and(|id| seen.cut.contains(id) && told(id, page))
+                && above.any(typed)
+        })
+    })
+}
+
 /// Rule 8 for two orders of one case.
 pub fn same_end(a: &Seen, b: &Seen) -> Result<Same, String> {
     let told = [a, b].iter().any(|seen| {
@@ -452,41 +726,54 @@ pub fn same_end(a: &Seen, b: &Seen) -> Result<Same, String> {
         seen.notices.iter().any(|n| other(&n))
     });
     let (x, y) = (end_of(a), end_of(b));
-    let differ = || match (a.met == b.met, a.back_as_new == b.back_as_new) {
-        (false, _) => Ok(OTHER_STEPS),
-        (_, false) => Ok(BACK_AS_NEW),
-        _ => Err(format!("8: two orders of the looks end in {x:?} and {y:?}")),
-    };
+    let differ = || Err(format!("8: two orders of the looks end in {x:?} and {y:?}"));
     if x.words != y.words {
-        let unwanted = |seen: &Seen, word: &String| {
+        let more = [(a, b, &x, &y), (b, a, &y, &x)];
+        let each = |may: &dyn Fn(&str, &Seen, &Seen) -> bool| {
+            more.iter().all(|(seen, other, more, less)| {
+                (more.words.difference(&less.words)).all(|word| may(word, seen, other))
+            })
+        };
+        let unwanted = |word: &str, seen: &Seen, _: &Seen| {
             told_copies(seen).any(|t| seen.unwanted.contains(t) && words_in(t).contains(word))
         };
-        let other = |of: &Seen, more: &End, less: &End| {
-            (more.words.difference(&less.words)).all(|word| unwanted(of, word))
-        };
-        return match other(a, &x, &y) && other(b, &y, &x) {
-            true => Ok(Same::But(DELETED_COPY)),
-            false => differ(),
+        return if each(&unwanted) {
+            Ok(Same::But(DELETED_COPY))
+        } else if each(&stays_below_a_typed_word) {
+            Ok(Same::But(BELOW_A_TYPED_WORD))
+        } else {
+            differ()
         };
     }
     if told {
         return Ok(Same::Words);
     }
     if x.homes != y.homes {
-        let other = |page: &String| x.homes.get(page) != y.homes.get(page);
-        let all = x.homes.keys().chain(y.homes.keys());
-        return match all
-            .filter(|page| other(page))
-            .all(|page| a.both_named.contains(page))
-        {
-            true => Ok(NAMES),
-            false => differ(),
-        };
+        let other = |page: &&String| x.homes.get(*page) != y.homes.get(*page);
+        let mut all = x.homes.keys().chain(y.homes.keys()).filter(other);
+        if all.all(|page| a.both_named.contains(page)) {
+            return Ok(NAMES);
+        }
+    }
+    // The folder of a page follows the line above it. Each page keeps as many
+    // files as in the other order.
+    let left: BTreeSet<_> = &a.left_a_line ^ &b.left_a_line;
+    let files = |end: &End| -> Vec<_> {
+        (end.homes.iter())
+            .map(|(page, at)| {
+                let paths = (!left.contains(page)).then(|| at.clone());
+                (page.clone(), at.len(), paths)
+            })
+            .collect()
+    };
+    if files(&x) != files(&y) {
+        return differ();
     }
     let (s, t) = (texts(&x), texts(&y));
     if s == t {
         return Ok(match (x.places == y.places, x.ids == y.ids) {
             (_, false) => HOLDER,
+            _ if x.homes != y.homes => LEFT_A_LINE,
             (false, true) => PLACE,
             (true, true) => Same::All,
         });
@@ -519,16 +806,42 @@ pub fn an_emptied_file_asks(path: &str, seen: &Seen, ledger: &Ledger) -> bool {
 
 /// Nobody can read the file now, and the user is told so.
 fn told_unreadable(path: &str, seen: &Seen, ledger: &Ledger) -> bool {
-    let closed = |folder: &str| {
+    ledger.unreadable.contains(path) && told_as_unreadable(path, seen).next().is_some()
+}
+
+/// How many notices name the file. That of its closed folder counts only when
+/// none does.
+fn told_of_the_page(path: &str, seen: &Seen) -> usize {
+    let of_file = |n: &&Notice| matches!(&n.about, About::File(f) if f.as_str() == path);
+    match told_as_unreadable(path, seen).filter(of_file).count() {
+        0 => told_as_unreadable(path, seen).count(),
+        told => told,
+    }
+}
+
+/// The notices that nobody can read the file, or list its folder.
+fn told_as_unreadable<'s>(path: &'s str, seen: &'s Seen) -> impl Iterator<Item = &'s Notice> {
+    let closed = move |folder: &str| {
         seen.closed.contains(folder)
             && (path.strip_prefix(folder)).is_some_and(|rest| rest.starts_with('/'))
     };
-    ledger.unreadable.contains(path)
-        && seen.notices.iter().any(|n| match (&n.about, &n.what) {
-            (About::File(f), What::CannotRead(_)) => f.as_str() == path || closed(f.as_str()),
-            (About::File(f), What::NotOnThisDisk) => f.as_str() == path,
-            _ => false,
-        })
+    (seen.notices.iter()).filter(move |n| match (&n.about, &n.what) {
+        (About::File(f), What::CannotRead(_)) => f.as_str() == path || closed(f.as_str()),
+        (About::File(f), What::NotOnThisDisk) => f.as_str() == path,
+        _ => false,
+    })
+}
+
+/// Nobody can read a text that Holon took off the path of this page.
+fn is_about_an_unread_slot(notice: &Notice, ledger: &Ledger) -> bool {
+    matches!((&notice.about, &notice.what), (About::Page(page), What::CannotRead(_))
+        if ledger.unread_slots.values().any(|of| of == page.id()))
+}
+
+/// Holon does not know what it took off the path of this page, and says so.
+fn told_of_an_unread_slot(page: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    let at_page = |n: &Notice| matches!(&n.about, About::Page(p) if p.id() == page);
+    (seen.notices.iter()).any(|n| at_page(n) && is_about_an_unread_slot(n, ledger))
 }
 
 /// Nobody can list the folder of this file now, and the user is told so.
@@ -565,10 +878,13 @@ fn not_told_once(seen: &Seen, ledger: &Ledger) -> Vec<String> {
 
 /// A read of the file never ends, and the user is told so.
 pub fn told_hanging(path: &str, seen: &Seen, ledger: &Ledger) -> bool {
-    let told = |n: &Notice| {
+    ledger.hung_reads.contains(path) && told_that_a_call_hangs(path, seen, ledger)
+}
+
+fn told_that_a_call_hangs(path: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    seen.notices.iter().any(|n| {
         matches!(&n.about, About::File(f) if f.as_str() == path) && a_call_hangs(n, ledger)
-    };
-    ledger.hung_reads.contains(path) && seen.notices.iter().any(told)
+    })
 }
 
 /// The page or the line stands in a file whose read hangs. A line that Holon
@@ -626,11 +942,20 @@ pub fn a_call_hangs(notice: &Notice, ledger: &Ledger) -> bool {
 /// A call ended with this failure, and Holon has not rested since: at a rest it
 /// has tried again.
 pub fn a_call_failed(notice: &Notice, ledger: &Ledger) -> bool {
-    let (About::File(file), What::WriteWaits(why)) = (&notice.about, &notice.what) else {
-        return false;
+    let (file, why) = match (&notice.about, &notice.what) {
+        (About::File(file), What::WriteWaits(why)) => (Some(file.as_str()), why),
+        (About::Vault, What::RecordNotSaved(why)) => (None, why),
+        _ => return false,
     };
-    let of = |path: &Option<String>| path.as_ref().is_none_or(|path| path == file.as_str());
+    let of = |path: &Option<String>| file.is_none() || path.is_none() || path.as_deref() == file;
     (ledger.failed.iter()).any(|(path, reason)| of(path) && why.0.contains(reason.as_str()))
+}
+
+/// Holon cannot look at such a file, so it cannot tell that the page has two.
+fn told_that_it_hangs(path: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    seen.notices.iter().any(|n| {
+        matches!(&n.about, About::File(f) if f.as_str() == path) && a_call_hangs(n, ledger)
+    })
 }
 
 /// The user deleted the page or the line in Holon, and a file that does not
@@ -641,6 +966,12 @@ pub fn back_without_its_value(id: &str, page: &str, seen: &Seen, ledger: &Ledger
     !seen.hidden.contains_key(id) && (against || ledger.came_back.contains(id))
 }
 
+/// The value went with the original of a copied line. The note of the page of
+/// the copy does not tell that.
+pub fn value_went_with_the_original(id: &str, seen: &Seen, ledger: &Ledger) -> bool {
+    !seen.hidden.contains_key(id) && ledger.original_went_in_holon(id) && life_told(id, id, seen)
+}
+
 /// The note of a page that came back tells about its lines too.
 pub fn life_told(id: &str, page: &str, seen: &Seen) -> bool {
     seen.notices.iter().any(|n| {
@@ -649,9 +980,65 @@ pub fn life_told(id: &str, page: &str, seen: &Seen) -> bool {
     })
 }
 
+pub const BESIDE_A_LOST_ID: &str =
+    "a copy stays refused beside the file of its page that lost its id";
+
 /// A notice about two files is right only when the last texts that Holon knows
-/// of both name one page.
-pub fn read_both(notice: &Notice, seen: &Seen) -> bool {
+/// of both name one page. A text without an id names the page whose file it is.
+pub fn read_both(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
+    named_by_both(notice, seen) || beside_a_lost_id(notice, seen, ledger)
+}
+
+/// Holon read the text without an id, and the copy names the page of that file.
+pub fn beside_a_lost_id(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
+    let (About::File(file), What::Refused(Cause::SecondFile { home })) =
+        (&notice.about, &notice.what)
+    else {
+        return false;
+    };
+    let read = |path: &FileKey| read_outline(seen.known.get(path.as_str())?).ok();
+    let page = read(file).and_then(|copy| copy.page);
+    read(home).is_some_and(|text| text.page.is_none())
+        && page.is_some()
+        && page.as_ref() == ledger.adopted.get(home.as_str())
+}
+
+pub const BEFORE_THE_EVENT: &str =
+    "a copy is told as one before an event says that its file has another text";
+
+/// Both files named one page when Holon read them. Then the copy changed, and
+/// neither an event nor a read could tell Holon.
+pub fn told_before_the_event(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
+    let (About::File(file), What::Refused(Cause::SecondFile { home })) =
+        (&notice.about, &notice.what)
+    else {
+        return false;
+    };
+    let now = seen.files.get(file.as_str()).map(|f| &f.text);
+    seen.untold.contains(file.as_str())
+        && now != seen.known.get(file.as_str())
+        && !ledger.copies.contains(home.as_str())
+        && named_by_both(notice, seen)
+}
+
+pub const BESIDE_THE_WRITTEN_FILE: &str =
+    "a copy is told beside the file that Holon wrote over the one of another page";
+
+/// Holon wrote the page over the file that a person put at its path, so two
+/// files of the page are there again.
+pub fn beside_the_written_file(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
+    let (About::File(file), What::Refused(Cause::SecondFile { home })) =
+        (&notice.about, &notice.what)
+    else {
+        return false;
+    };
+    let page = |path: &FileKey| seen.files.get(path.as_str())?.page.as_ref()?.0.as_ref();
+    page(file).is_some()
+        && page(file) == page(home)
+        && (ledger.off_with_another_page.values()).any(|(path, _)| path == home.as_str())
+}
+
+fn named_by_both(notice: &Notice, seen: &Seen) -> bool {
     let page = |path: &FileKey| read_outline(seen.known.get(path.as_str())?).ok()?.page;
     match (&notice.about, &notice.what) {
         (
@@ -675,7 +1062,9 @@ pub fn has_a_reason(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
     };
     match (&notice.about, &notice.what) {
         _ if tells_a_hidden_value(notice, seen) => true,
-        _ if renamed_beside_a_new_file(notice, seen, ledger) => true,
+        _ if told_beside_a_file_that_came_off(notice, seen, ledger) => true,
+        _ if told_before_the_event(notice, seen, ledger) => true,
+        _ if beside_the_written_file(notice, seen, ledger) => true,
         (About::Line(line), What::Overruled(Overruled::Life))
             if [&ledger.came_back, &ledger.came_back_before]
                 .iter()
@@ -684,13 +1073,29 @@ pub fn has_a_reason(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
             true
         }
         (About::Line(page), What::OldTitle(title)) => ledger.title_can_go(page.id(), title),
+        (About::Line(line), What::Overruled(Overruled::Place))
+            if ledger.pasted_below_itself.contains(line.id()) =>
+        {
+            true
+        }
+        (About::Line(line), What::Overruled(Overruled::OldText))
+            if ledger.old_texts.contains(line.id()) =>
+        {
+            true
+        }
         (About::Line(line), What::PutBack | What::Overruled(_)) => ledger.contested(line.id()),
         // The file still shows them, so only the text in the slot lacks them.
         (About::Line(page), What::LinesStay(lines)) => {
             let here = seen.store.get(page.id()).map_or(&[][..], Vec::as_slice);
             lines.iter().all(|id| {
-                (here.iter().find(|l| l.id.as_deref() == Some(id.id())))
-                    .is_some_and(|l| ledger.was_cut(&l.text, page.id()))
+                (here.iter().find(|l| l.id.as_deref() == Some(id.id()))).is_some_and(|l| {
+                    let page = page.id();
+                    ledger.was_cut(&l.text, page)
+                        || ledger.was_cut_without_new_words(id.id(), &l.text, &notice.about)
+                        || ledger.is_news(id.id(), page, &notice.about)
+                            && (ledger.cut_and_typed(id.id())
+                                || ledger.stay_beside.contains(id.id()))
+                })
             })
         }
         (
@@ -705,7 +1110,8 @@ pub fn has_a_reason(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
         }
         (_, What::KeptCopy { at, .. }) => seen.kept.get(at.as_str()).is_some_and(|text| {
             contested(text)
-                || ledger.off_with_another_page.contains(text)
+                || ledger.off_with_another_page.contains_key(text)
+                || kept_beside_an_older_file(text, &notice.about, seen, ledger)
                 || ledger
                     .gone_beside_unreadable
                     .iter()
@@ -733,6 +1139,13 @@ pub fn has_a_reason(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
                 || seen.closed.contains(file.as_str())
                 || seen.never_listed.contains(file.as_str())
         }
+        (About::Page(page), What::CannotRead(_)) => {
+            is_about_an_unread_slot(notice, ledger) || look_at_slot_hangs(notice, page.id(), ledger)
+        }
+        (About::Page(page), What::TextWaitsInSlot(slot)) => ledger
+            .unread_slots
+            .get(&slot.0)
+            .is_some_and(|of| of == page.id()),
         (About::File(file), What::NotOnThisDisk) => seen.placeholders.contains(file.as_str()),
         (About::File(file), What::SyncConflictFile) => seen.conflicts.contains(file.as_str()),
         (About::File(file), What::Refused(Cause::Emptied)) => {
@@ -742,7 +1155,8 @@ pub fn has_a_reason(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
             cannot_go(page.id(), seen, ledger)
         }
         (_, What::WriteWaits(_)) => a_call_hangs(notice, ledger) || a_call_failed(notice, ledger),
-        (About::Vault, What::CannotRead(_)) => a_call_hangs(notice, ledger),
+        (About::Vault, What::RecordNotSaved(_)) => a_call_failed(notice, ledger),
+        (About::Vault, What::CannotRead(why)) => why.0.ends_with(" hangs") && ledger.hung_listing,
         // Each text is of a page that is gone, and a start came before.
         (_, What::GoneAtStart { copies }) => {
             ledger.started_again
@@ -752,6 +1166,33 @@ pub fn has_a_reason(notice: &Notice, seen: &Seen, ledger: &Ledger) -> bool {
                     })
                 })
         }
+        _ => false,
+    }
+}
+
+/// ONENOTICE1987, TYPEDMOVE1987: the only notice about this line tells that it
+/// stays or that it was put back. Returns which one, of [`BOTH_STAND`].
+pub fn told_once_that_it_stays(id: &str, page: &str, seen: &Seen) -> Option<&'static str> {
+    let names = |n: &&Notice| match (&n.about, &n.what) {
+        _ if tells_a_hidden_value(n, seen) => false,
+        (_, What::LinesStay(lines)) => lines.iter().any(|l| l.id() == id),
+        (About::Line(line), _) => line.id() == id,
+        _ => false,
+    };
+    let told: Vec<_> = seen.notices.iter().filter(names).collect();
+    let on_page = |about: &About| matches!(about, About::Line(at) if at.id() == page);
+    match told[..] {
+        [n] if matches!(n.what, What::LinesStay(_)) && on_page(&n.about) => Some(BOTH_STAND[0]),
+        [n] if n.what == What::PutBack => Some(BOTH_STAND[1]),
+        _ => None,
+    }
+}
+
+/// The notice tells that a carried line stays, but no second text of it stands.
+fn tells_of_one_text(notice: &Notice, ledger: &Ledger) -> bool {
+    match (&notice.about, &notice.what) {
+        (About::Line(line), What::PutBack) => ledger.one_text_stands(line.id()),
+        (_, What::LinesStay(lines)) => lines.iter().any(|l| ledger.one_text_stands(l.id())),
         _ => false,
     }
 }
@@ -773,14 +1214,52 @@ fn told_at(page: &str, seen: &Seen) -> bool {
     })
 }
 
-/// New lines have no id in `left`, and the copy of a line gets another one.
+/// Holon has a block behind a headline of the same parent.
+pub const BLOCKS_FIRST: &str = "org has each block before the headlines of its parent";
+
+/// The lines in the order that org can write: behind a headline a block would
+/// be one of that headline.
+fn blocks_first(lines: &[Line]) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    for line in lines {
+        let parent = out.iter().rposition(|l| l.depth < line.depth);
+        let mut at = out.len();
+        if is_block_text(&line.text) {
+            at = parent.map_or(0, |n| n + 1);
+            at += (out[at..].iter())
+                .take_while(|l| is_block_text(&l.text))
+                .count();
+        }
+        out.insert(at, line.clone());
+    }
+    out
+}
+
+/// New lines have no id in `left`, and a line that stands on another page too
+/// gets another one here.
 fn not_as_left(left: &[Line], is: &[Line], ledger: &Ledger) -> Option<&'static str> {
     let same = |(a, b): (&Line, &Line)| {
-        let new = |id: &String| ledger.tokens[id].copied || a.id == b.id;
+        let new = |id: &String| {
+            let token = &ledger.tokens[id];
+            token.copied || token.pages() > 1 || a.id == b.id
+        };
         a.depth == b.depth && a.text == b.text && a.id.as_ref().is_none_or(new)
     };
     if left.len() == is.len() && left.iter().zip(is).all(same) {
         return None;
+    }
+    // Such a line stays where Holon has it, and the lines below it with it: the
+    // others stand in the order that the person gave them.
+    let stays =
+        |l: &&Line| (l.id.as_ref()).is_some_and(|id| ledger.pasted_below_itself.contains(id));
+    if left.iter().chain(is).any(|l| stays(&l)) {
+        let others = |lines: &[Line]| -> Vec<String> {
+            let others = lines.iter().filter(|l| !stays(l));
+            others.map(|l| l.text.clone()).collect()
+        };
+        if others(left) == others(is) {
+            return None;
+        }
     }
     let sorted = |lines: &[Line]| {
         let mut all: Vec<_> = lines.iter().map(|l| (l.depth, l.text.clone())).collect();
@@ -793,6 +1272,36 @@ fn not_as_left(left: &[Line], is: &[Line], ledger: &Ledger) -> Option<&'static s
         "not as the person left it: "
     })
 }
+
+/// The texts of the kept copies that a notice names.
+fn kept_and_told(seen: &Seen) -> Vec<&str> {
+    let copy = |n: &Notice| match &n.what {
+        What::KeptCopy { at, .. } => seen.kept.get(at.as_str()).map(String::as_str),
+        _ => None,
+    };
+    seen.notices.iter().filter_map(copy).collect()
+}
+
+/// Else no file would show the line until the answer.
+pub const WAITS_FOR_AN_ANSWER: &str =
+    "a file still shows a line that Holon moved to a page that waits for an answer";
+
+fn without_lines_that_wait(lines: &[Line], seen: &Seen, ledger: &Ledger) -> Vec<Line> {
+    let there: BTreeSet<&String> = (seen.store.iter())
+        .filter(|(page, _)| page_waits_for_an_answer(page, seen, ledger))
+        .flat_map(|(_, lines)| lines.iter().filter_map(|l| l.id.as_ref()))
+        .collect();
+    let stays = |l: &&Line| l.id.as_ref().is_none_or(|id| !there.contains(id));
+    lines.iter().filter(stays).cloned().collect()
+}
+
+/// LOSTMOVE1987: the lost store alone had the move, and no text is lost.
+pub const LOST_MOVE: &str = "a move of Holon that only the lost store had is undone";
+/// The same when the lost store alone had the line too.
+pub const LOST_NEW_MOVE: &str =
+    "a line that only the lost store had taken in and moved comes back from its file";
+
+pub const HANGS_BESIDE_ITS_FILE: &str = "a second file of a page hangs, and a notice names it";
 
 /// The rules that do not hold, each with its number.
 pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
@@ -827,7 +1336,7 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
         } else if !wanted.at.is_empty() && !found.contains(token) {
             broken.push((1, format!("{token} is lost, wanted at {:?}", wanted.at)));
         }
-        if stands > wanted.pages().max(1) {
+        if stands > wanted.times() {
             broken.push((4, format!("{token} stands {stands} times in the store")));
         }
     }
@@ -835,13 +1344,66 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
         broken.push((4, format!("nobody typed {word}")));
     }
 
+    let copies = kept_and_told(seen);
+    let mut both_kept: BTreeSet<&str> = BTreeSet::new();
+    for line in seen.store.values().flatten() {
+        let Some(id) = &line.id else { continue };
+        if let Some(Texts {
+            base,
+            sides: [Some(file), Some(holon)],
+        }) = ledger.texts.get(id)
+            && file.is_empty() != holon.is_empty()
+        {
+            let kept = texts_of(id, &copies);
+            match whole_or_kept(
+                ledger.merge_of_store(),
+                base,
+                file,
+                holon,
+                &line.text,
+                &kept,
+            ) {
+                Ok(end) => {
+                    excuse(end);
+                    if end == cut_words::KEPT {
+                        both_kept.insert(id);
+                    }
+                }
+                Err(why) => broken.push((1, format!("{id}: {why}"))),
+            }
+        }
+    }
+
+    broken.extend(blocks_elsewhere(seen, ledger, &mut excuse));
+    // At rest a file of each live page shows what Holon shows, or one notice
+    // names the page or its file and says why.
     for page in seen.store.keys() {
-        match homes.get(page).map(Vec::as_slice) {
+        let mut files = homes.get(page).cloned();
+        if let Some(files) = files.as_mut().filter(|files| files.len() > 1) {
+            let mut others = files.clone();
+            others.retain(|file| !told_that_it_hangs(file, seen, ledger));
+            // The other file can be the old one of the page that Holon writes.
+            if others.len() == 1 && !undecided_beside_a_hanging_write(files, seen, ledger) {
+                excuse(HANGS_BESIDE_ITS_FILE);
+                *files = others;
+            }
+        }
+        match files.as_deref() {
             Some([home]) if ledger.copies.contains(home) => {
                 broken.push((2, format!("the copy {home} took {page} from its file")));
             }
             Some([home]) if ledger.unreadable.contains(home) => {
-                excuse("the file of a page cannot be read");
+                let file = &seen.files[home];
+                let (_, lines) = file.page.as_ref().unwrap();
+                let shows =
+                    *lines == seen.store[page] && file.title.as_ref() == Some(&seen.titles[page][1]);
+                match told_of_the_page(home, seen) {
+                    told if told != 1 && !shows => broken.push((
+                        2,
+                        format!("{home} does not show {page} and cannot be read, {told} notices"),
+                    )),
+                    _ => excuse("the file of a page cannot be read"),
+                }
             }
             Some([home]) if an_emptied_file_asks(home, seen, ledger) => {
                 excuse("a file without lines asks");
@@ -850,6 +1412,15 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                 let (_, lines) = seen.files[home].page.as_ref().unwrap();
                 if *lines != seen.store[page] && told_hanging(home, seen, ledger) {
                     excuse("the read of a changed file hangs");
+                } else if *lines != seen.store[page]
+                    && without_lines_that_wait(lines, seen, ledger) == seen.store[page]
+                {
+                    excuse(WAITS_FOR_AN_ANSWER);
+                } else if *lines != seen.store[page]
+                    && is_org()
+                    && *lines == blocks_first(&seen.store[page])
+                {
+                    excuse(BLOCKS_FIRST);
                 } else if *lines != seen.store[page] {
                     let store = &seen.store[page];
                     broken.push((3, format!("{home} has {lines:?}, {page} has {store:?}")));
@@ -861,8 +1432,7 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                 let [title, shown] = &seen.titles[page];
                 let waits = waits_for_its_name(home, seen);
                 let [mut file_can, mut title_can] = ledger.can_have(page, stem(home), title);
-                // An edited copy, the only file with the page that Holon
-                // deleted.
+                // An edited copy, the only file with the page that Holon deleted.
                 if ledger.is_edited_copy(home, page) && !(file_can && title_can) {
                     file_can = true;
                     title_can |= is_org() && file_name(title) == stem(home);
@@ -870,8 +1440,7 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                         "an edited copy is the only file of a page that Holon deleted, and its name stands",
                     );
                 }
-                // The new name is that of a refused file, and a notice tells
-                // it.
+                // The new name is that of a refused file, and a notice tells it.
                 if !(file_can && title_can)
                     && ledger.was_called(page, stem(home))
                     && ledger.was_titled(page, title)
@@ -914,6 +1483,22 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                         false => {
                             "a title of long ago that the file cannot show gives way to its new name, and one notice tells it"
                         }
+                    });
+                }
+                if let Some((name, true)) = ledger.put_at.get(page) {
+                    let of_it = |(of, old): &(String, String)| of == page && old == name;
+                    let told = old_titles(seen).filter(of_it).count();
+                    let before = ledger.titles_gone.contains(&(page.clone(), name.clone()));
+                    let goes = stem(home) != name;
+                    if told != usize::from(goes || before) {
+                        let why = format!(
+                            "{told} notices tell that {page} at {home} lost the name {name}"
+                        );
+                        broken.push((NAME, why));
+                    }
+                    excuse(match goes {
+                        true => NAME_CANNOT_STAY,
+                        false => "a page gets its file at the path where a person put it",
                     });
                 }
                 let at_once = two.as_ref().is_some_and(|two| two.at_once);
@@ -963,9 +1548,12 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
             None if refused_beside_an_unread_file(page, seen, ledger) => {
                 excuse("a file is refused beside a file that nobody can read");
             }
+            None if waits_for_a_hanging_write(page, seen, ledger) => excuse(WAITS_FOR_THE_CALL),
+            None if first_write_hangs(page, seen, ledger) => excuse(FIRST_WRITE_HANGS),
             None if let Some(path) = taken_path(page, seen) => {
                 match seen.notices.iter().filter(|n| told_path_taken(n, page)).count() {
                     1 => excuse("the path of a page is taken, and one notice tells it"),
+                    0 if cannot_know_its_file(page, seen, ledger) => excuse(PATH_NOT_READ),
                     told => broken.push((
                         2,
                         format!("{PATH_TAKEN}{page} has no file, {path} is no file of it, {told} notices"),
@@ -987,6 +1575,9 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                 excuse(
                     "a page waits for the path of a file that nobody can read, and one notice tells it",
                 );
+            }
+            Some(files) if undecided_beside_a_hanging_write(files, seen, ledger) => {
+                excuse(UNDECIDED);
             }
             files => broken.push((2, format!("the files of {page} are {files:?}"))),
         }
@@ -1019,6 +1610,9 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
             {
                 excuse("a file that nobody can read shows a page that went");
             }
+            (Some(page), None) if went_with_a_copy(path, page, seen, ledger) => {
+                excuse("a page whose file nobody can read went, and a kept copy has its text");
+            }
             (Some(page), None)
                 if !seen.store.contains_key(page) && told_hanging(path, seen, ledger) =>
             {
@@ -1035,6 +1629,9 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                 ));
             }
             (Some(_), None) => {}
+            (None, _) if told_unreadable(path, seen, ledger) => {
+                excuse("a new file that nobody can read has no page");
+            }
             (None, _) => broken.push((2, format!("{path} is no page: {:?}", file.text))),
         }
     }
@@ -1053,6 +1650,8 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                 excuse("a line of an emptied file went after the question");
             } else if stands_in_an_unreadable_file(id, seen, ledger) {
                 excuse("a line stands only in a file that nobody can read");
+            } else if went_with_the_copy_of_its_page(id, seen, ledger) {
+                excuse("the id of a page or a line whose file nobody can read went with its page");
             } else if stands_in_a_hanging_file(id, seen, ledger) {
                 excuse("a page or a line stands only in a file whose read hangs");
             } else {
@@ -1060,6 +1659,14 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
             }
         }
         let Some(page) = page_of(id) else { continue };
+        if ledger.lost_moves.get(id).is_some_and(|of| of == page) && !wanted.at.contains(page) {
+            excuse(LOST_MOVE);
+        }
+        if (ledger.lost_new_moves.get(id)).is_some_and(|of| of.contains(page))
+            && !wanted.at.contains(page)
+        {
+            excuse(LOST_NEW_MOVE);
+        }
         if ledger.hidden.get(id) != seen.hidden.get(id) {
             if back_without_its_value(id, page, seen, ledger) && life_told(id, page, seen) {
                 excuse(
@@ -1071,6 +1678,10 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                 excuse(
                     "a file makes a page again that the user deleted in Holon, without its hidden values",
                 );
+                continue;
+            }
+            if value_went_with_the_original(id, seen, ledger) {
+                excuse(VALUE_WENT_WITH_THE_ORIGINAL);
                 continue;
             }
             let [was, is] = [ledger.hidden.get(id), seen.hidden.get(id)];
@@ -1099,10 +1710,16 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
                 excuse("the lost records alone knew that the deleted file was written");
             } else if token.gone_in_a_file() && written_over(page, seen, ledger) {
                 excuse("a page stays that Holon wrote over the file that replaced it, with a copy");
+            } else if is_word(name) && line.is_some_and(|id| both_kept.contains(id)) {
+                excuse(WORDS_KEPT);
             } else if moved_while_deleted(line, ledger) {
                 excuse("a line that one side deleted and the other one moved");
             } else if page_waits_for_an_unread_file(page, seen, ledger) {
                 excuse("a page without a file waits for a file that nobody can read");
+            } else if refused_beside_an_unread_file(page, seen, ledger) {
+                excuse("a deletion waits in a file that is refused beside an unreadable one");
+            } else if cannot_know_its_file(page, seen, ledger) {
+                excuse("a page stays while nobody can read the file at its path");
             } else if !told_at(page, seen) {
                 broken.push((6, format!("{name} came back on {page} without a notice")));
             }
@@ -1143,20 +1760,22 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
             excuse("a page goes beside its file that is back and that nobody can read");
             continue;
         }
-        let beside = renamed_beside_a_new_file(notice, seen, ledger);
-        if !beside && has_a_reason(notice, seen, ledger) {
+        if tells_of_one_text(notice, ledger) {
+            broken.push((
+                7,
+                format!("{notice:?}, but one text stands: {:?}", seen.store),
+            ));
             continue;
         }
-        if beside {
-            excuse("a renamed file is refused beside the told copy of a new one at its old path");
-        } else if named_at_a_start(notice, ledger) {
+        if has_a_reason(notice, seen, ledger) {
+            continue;
+        }
+        if named_at_a_start(notice, ledger) {
             excuse("an earlier start named the copy of the page");
         } else if is_copy_of_older_records(notice, seen, ledger) {
             excuse("a needless copy after the last records were lost");
         } else if is_slot_of_lost_records(notice, seen) {
             excuse("a text waits in a slot whose row is lost");
-        } else if is_page_of_lost_records(notice, seen, ledger) {
-            excuse("only the lost records knew that the page went with its file");
         } else {
             broken.push((7, format!("a needless notice {notice:?}")));
         }
@@ -1177,7 +1796,33 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
         };
         match seen.notices.iter().filter(of_page).count() {
             1 => excuse("Holon wrote a page over the file of another one, and one notice tells it"),
+            0 if told_of_an_unread_slot(page, seen, ledger) => excuse(
+                "Holon wrote a page over a file that nobody can read, and one notice tells it",
+            ),
             told => broken.push((6, format!("{told} notices tell that {page} stands again"))),
+        }
+    }
+    for (page, (times, beside)) in &ledger.went_beside {
+        let deleted = ledger.tokens.get(page).is_some_and(Token::gone_in_a_file);
+        let in_slot = (beside.iter()).find_map(|b| ledger.unread_slots.get(b));
+        if beside.is_disjoint(&ledger.unreadable) && in_slot.is_none()
+            || seen.store.contains_key(page)
+            || !deleted
+            || ledger.holon_changed(page)
+        {
+            continue;
+        }
+        if in_slot.is_some_and(|of| !told_of_an_unread_slot(of, seen, ledger)) {
+            broken.push((TOLD_ONCE, format!("nobody is told of the unread slot {beside:?}")));
+        }
+        match copies_of_page(page, seen) {
+            n if (1..=*times).contains(&n) => {
+                excuse("a page went beside a file that nobody can read, and a kept copy tells it");
+            }
+            n => broken.push((
+                1,
+                format!("{page} went beside {beside:?}, which nobody can read, with {n} copies"),
+            )),
         }
     }
     for path in &seen.never_listed {

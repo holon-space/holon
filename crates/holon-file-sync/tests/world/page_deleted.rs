@@ -17,6 +17,7 @@ use holon_file_sync::notice::What;
 use holon_file_sync::record::Base;
 use holon_file_sync::record::Cause;
 use holon_file_sync::record::FileRecord;
+use holon_file_sync::record::Holds;
 use holon_file_sync::record::Loaded;
 use holon_file_sync::record::Overruled;
 use holon_file_sync::record::RecordChange;
@@ -74,6 +75,9 @@ pub const BACK_AFTER_START: &str = "the page came back after a start that found 
 pub const CAME_BACK: &str = "Holon brings its deleted page back";
 pub const NEVER_READ: &str = "a deleted page is live, and its file was never read before";
 pub const NEW_FILE: &str = "a deleted page is live, and its file is new after the removal";
+/// The person deleted the file and Holon the page.
+pub const ONLY_SLOT_NAMES_IT: &str =
+    "a deleted page is live by a new file, and only the row of a slot still names the page";
 pub const STORE_BEHIND: &str = "a deleted page is live, and a crash took its store back";
 pub const WHOLE_LATER: &str =
     "a deleted page is live by the whole text of a cut save, and its file is new after the removal";
@@ -87,6 +91,8 @@ pub const MADE_LATER: &str =
     "a deleted page is live, and its file was made after a start that found nothing of the page";
 pub const STOP_NEVER_READ: &str =
     "a stop leaves the file of a deleted page, and the file was never read before";
+pub const STOP_NO_BASE: &str =
+    "a stop leaves the file of a deleted page, and no base tells if the file has news";
 pub const LAST_SYNC_SAVED: &str =
     "a program saves the last sync, or it without some ids, over the record of a deleted page";
 pub const BOTH_DELETED: &str = "a page and the file of a save on it are both deleted";
@@ -100,10 +106,19 @@ pub const ASKED_AND_WRITTEN: &str =
 /// The core cannot tell this page from one that nobody touched.
 pub const BACK_UNSEEN: &str =
     "a page that was deleted and back before a view goes with its deleted file";
+pub const SIGHT_LOST: &str =
+    "a page goes with its deleted file after a crash took the view of its deletion";
 
 /// The core knows the text of the last sync only, and the file went with the
 /// text over it.
 pub const TYPED_OVER_UNREAD: &str = "a person deletes the file with a save that Holon did not read";
+pub const LINE_GOES_WITH_FILE: &str =
+    "a person deletes the file with a line that the store does not have";
+pub const ANSWERED_TEXT_GOES: &str =
+    "a person deletes the file with a text that an answer put aside";
+pub const ROWS_GO_WITH_PAGE: &str = "a page goes before the rows of its take-in were taken";
+pub const BAD_LINE_WITHOUT_FILE: &str =
+    "a line that the format cannot write, on a page that is asked about without its file";
 pub const SEEN_NOT_SAVED: &str =
     "a crash takes the deletion of a page that a job saw, before a record had it";
 pub const ASKED_OLDER: &str = "a page of an older store is asked about without its file";
@@ -150,8 +165,11 @@ fn names_file(changes: &[RecordChange], file: &FileKey) -> bool {
 
 /// A record of the file or a row of a slot of the page is saved.
 fn stands(saved: &Loaded, file: &FileKey) -> bool {
+    has_record(saved, file) || saved.slots.iter().any(|row| row.page == page_id())
+}
+
+fn has_record(saved: &Loaded, file: &FileKey) -> bool {
     saved.files.iter().any(|r| r.file == *file)
-        || saved.slots.iter().any(|row| row.page == page_id())
 }
 
 /// A slot of the page has a text that Holon had not decided on.
@@ -174,12 +192,17 @@ fn without_unread_refusal(saved: &Loaded, file: &FileKey) -> Loaded {
     saved
 }
 
-/// [`stands`] at a save. After a save that nobody can read, the refusal of its
-/// text is not counted.
-fn stands_at_save(unread_before: bool, saved: &Loaded, file: &FileKey) -> bool {
+/// What `names` finds at a save. After a save that nobody can read, the refusal
+/// of its text is not counted.
+fn stands_at_save(
+    names: fn(&Loaded, &FileKey) -> bool,
+    unread_before: bool,
+    saved: &Loaded,
+    file: &FileKey,
+) -> bool {
     match unread_before {
-        true => stands(&without_unread_refusal(saved, file), file),
-        false => stands(saved, file),
+        true => names(&without_unread_refusal(saved, file), file),
+        false => names(saved, file),
     }
 }
 
@@ -211,6 +234,10 @@ pub fn lacks_known(known: Option<&StoreVersion>, saved: &StoreState) -> bool {
 #[derive(Debug, Clone)]
 struct Taken {
     slot: SlotName,
+    /// A person deleted the file, so only its record can still name the page.
+    by_person: bool,
+    /// At the first save after the end the row of a slot named the page.
+    slot_named_it: bool,
     record_ended: bool,
     /// The commit that ended the row of the slot came at its time.
     row_ended: bool,
@@ -226,6 +253,8 @@ impl Taken {
     fn new(slot: SlotName) -> Self {
         Self {
             slot,
+            by_person: false,
+            slot_named_it: false,
             record_ended: false,
             row_ended: false,
             saved_after_end: None,
@@ -233,7 +262,8 @@ impl Taken {
         }
     }
 
-    /// `stands`: a record of the file or a row of a slot of the page is saved.
+    /// `stands`: a record of the file is saved, or, after a removal of Holon,
+    /// a row of a slot of the page.
     fn at_end(&self, stands: bool) -> bool {
         self.record_ended && self.row_ended && !stands
     }
@@ -271,6 +301,13 @@ impl RemovalSeen {
         self.taken = None;
         self.at_deletion = AtDeletion::default();
         self.note_closed = false;
+    }
+
+    /// The last commits are gone, and `saved` is what is left: the core knows
+    /// only the file that it names.
+    pub fn records_lost(&mut self, saved: &Loaded, file: &FileKey) {
+        let names = |r: &FileRecord| r.file == *file && r.base != Base::None;
+        self.file_named = saved.files.iter().any(names);
     }
 
     pub fn note_closed(&mut self, closed: &Notice) {
@@ -314,6 +351,7 @@ impl RemovalSeen {
             // off.
             if matches!(change, RecordChange::End { file: ended, .. } if ended == file) {
                 self.taken.get_or_insert_with(|| Taken {
+                    by_person: true,
                     row_ended: true,
                     ..Taken::new(SlotName(String::new()))
                 });
@@ -346,8 +384,14 @@ impl RemovalSeen {
             }
             return;
         }
-        let at_end = taken.at_end(stands_at_save(taken.unread_before.is_some(), saved, file));
-        taken.saved_after_end.get_or_insert(at_end);
+        if taken.saved_after_end.is_some() {
+            return;
+        }
+        let unread_before = taken.unread_before.is_some();
+        let names = if taken.by_person { has_record } else { stands };
+        let at_end = taken.at_end(stands_at_save(names, unread_before, saved, file));
+        taken.slot_named_it = at_end && stands_at_save(stands, unread_before, saved, file);
+        taken.saved_after_end = Some(at_end);
     }
 
     fn permits(&self) -> Permits {
@@ -565,6 +609,22 @@ fn a_page_is_never_named_only_without_a_commit_of_its_file_before_the_deletion()
     );
     seen.page_deleted();
     assert!(!seen.permits().no_note);
+    let RecordChange::Record(named) = record() else {
+        unreachable!("it is a record")
+    };
+    let named = (*named).clone();
+    let mut unread = named.clone();
+    unread.base = Base::None;
+    for (left, no_note) in [(vec![named], false), (vec![unread], true), (vec![], true)] {
+        seen.file_named = true;
+        let saved = Loaded {
+            files: left,
+            ..Loaded::default()
+        };
+        seen.records_lost(&saved, &file);
+        seen.page_deleted();
+        assert_eq!(seen.permits().no_note, no_note, "{saved:?}");
+    }
 }
 
 fn refusal(cause: Cause) -> Refusal {
@@ -630,8 +690,10 @@ fn slot_row(name: &str, page: EntityUri) -> SlotRow {
         came_off: WallTime(0),
         changed: None,
         back: BTreeSet::new(),
+        pasted: BTreeSet::new(),
         store: None,
         was_page_for: Duration::ZERO,
+        holds: Holds::Own,
     }
 }
 
@@ -750,7 +812,7 @@ fn a_removal_is_at_its_end_only_by_the_commits_of_its_own_file_and_slot() {
         // Without a cut save a refusal at the path counts as before.
         let refused = files(refused);
         assert!(!new(whole(), &refused));
-        assert_eq!(stands_at_save(sees_cut, &refused, &file), !sees_cut);
+        assert_eq!(stands_at_save(stands, sees_cut, &refused, &file), !sees_cut);
     }
     let mut cut_later = after(whole(), &nothing);
     cut_later.page_saved(&nothing, &file, Some(WHOLE_LATER));
@@ -809,8 +871,25 @@ fn a_file_is_new_without_a_removal_only_after_the_end_of_its_own_record() {
             page: page_id(),
         });
         seen.records_saved(ends.as_slice(), &file, WallTime(0));
-        seen.page_saved(&Loaded::default(), &file, None);
-        assert_eq!(seen.permits().no_note, ended == Some(FILE), "{ended:?}");
+        for form in 0..4 {
+            let [recorded, in_slot] = [1, 2].map(|bit| form & bit != 0);
+            let RecordChange::Record(of_page) = record() else {
+                unreachable!("it is a record")
+            };
+            let saved = Loaded {
+                files: recorded.then(|| (*of_page).clone()).into_iter().collect(),
+                slots: (in_slot.then(|| slot_row("s1", page_id())))
+                    .into_iter()
+                    .collect(),
+                ..Loaded::default()
+            };
+            let mut seen = seen.clone();
+            seen.page_saved(&saved, &file, None);
+            let new = ended == Some(FILE) && !recorded;
+            assert_eq!(seen.permits().no_note, new, "{ended:?} {form}");
+            let named = seen.taken.is_some_and(|taken| taken.slot_named_it);
+            assert_eq!(named, new && in_slot, "{ended:?} {form}");
+        }
     }
 }
 
@@ -1115,14 +1194,16 @@ impl Case<'_> {
             return Ok(0);
         }
         if !self.world.store.mem.is_live(&page_id()) {
-            if self.back_seen.take_if(|seen| !*seen).is_some() {
+            if let Some(seen) = self.back_seen {
+                let why = super::excused::goes_after_its_return(seen, self.world.sight_lost)?;
+                self.back_seen = None;
                 let hidden = self.ledger.words.iter().filter(|(_, w)| w.hidden);
                 let mut gone = Vec::from_iter(hidden.map(|(word, _)| word.clone()));
                 gone.extend(self.person_deleted.iter().flatten().cloned());
                 self.ledger.excuse(gone, Why::Removed);
                 self.expect = None;
                 self.sides.not_judged = Some("a page went with its file");
-                self.world.counts.add(BACK_UNSEEN);
+                self.world.counts.add(why);
             }
             return Ok(0);
         }
@@ -1181,9 +1262,11 @@ impl Case<'_> {
             let removal = &self.world.removal;
             let new_file = removal.taken.as_ref().is_some_and(Taken::is_new_file);
             let unread = removal.taken.as_ref().and_then(|t| t.unread_before);
+            let slot_named_it = removal.taken.as_ref().is_some_and(|t| t.slot_named_it);
             let used = [
                 (NEVER_READ, removal.never_named && !told),
                 (unread.unwrap_or(NEW_FILE), new_file && !told),
+                (ONLY_SLOT_NAMES_IT, slot_named_it && !told),
                 (MADE_LATER, removal.nothing_at_start && !told),
                 (STORE_BEHIND, removal.unknown && !(saved && told)),
             ];
@@ -2197,6 +2280,19 @@ fn live_again() -> Vec<Example> {
             Want::Has("that the page lives on", page_lives_on),
         ),
         (
+            "Holon deletes a page of the older app before it read the file, and stops",
+            Start::Upgraded,
+            vec![
+                Action::AtOnce,
+                remember(),
+                DeletePage,
+                Action::Stop,
+                Rest,
+                stand(),
+            ],
+            Want::Has("that the page lives on", page_lives_on),
+        ),
+        (
             "the saved base is damaged, and Holon deletes the page before it read the file",
             Start::BaseNotKnown,
             vec![Action::AtOnce, remember(), DeletePage, Rest, stand()],
@@ -2207,6 +2303,25 @@ fn live_again() -> Vec<Example> {
             Start::BaseNoPage,
             vec![Action::AtOnce, remember(), DeletePage, Rest, stand()],
             Want::Has("that the page lives on", page_lives_on),
+        ),
+        (
+            "the saved base is damaged, and Holon deletes the page before it read the file, and stops",
+            Start::BaseNotKnown,
+            vec![
+                Action::AtOnce,
+                remember(),
+                DeletePage,
+                Action::Stop,
+                Rest,
+                stand(),
+            ],
+            Want::Has("that the page lives on", page_lives_on),
+        ),
+        (
+            "the saved base is damaged, and Holon deletes the page after it read the file, and stops",
+            Start::BaseNotKnown,
+            vec![DeletePage, Action::Stop, Rest, gone()],
+            quiet,
         ),
         (
             "Holon deletes the page after it read the file, and stops",

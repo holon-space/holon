@@ -522,8 +522,7 @@ pub struct World<'a> {
     /// The text of a take-in whose end nobody knows, until the next one that
     /// ends well.
     pub in_doubt: Option<Doubt>,
-    /// The lines that a take-in made, each with the number of the start it ran
-    /// in.
+    /// The lines that a take-in made, each with the number of the start it ran in.
     pub made: BTreeMap<EntityUri, u64>,
     /// What the mark in the saved record names. A stop brings the doubt back.
     marked: Option<Doubt>,
@@ -623,10 +622,14 @@ pub struct World<'a> {
     /// A person deleted the file of the page that Holon deleted, and nothing is
     /// at its path since then.
     pub file_deleted: bool,
+    /// When a person deleted the file last, not before this start.
+    pub file_went_at: Duration,
     /// What the jobs did about that file: each does one thing once.
     pub gone_file_jobs: BTreeSet<&'static str>,
     /// A view showed the core that Holon deleted the page.
     pub deletion_seen: bool,
+    /// The process ended after such a view and before a record had the removal.
+    pub sight_lost: bool,
     /// A removal took the file off since Holon deleted the page.
     pub removal_ran: bool,
     pub removal: RemovalSeen,
@@ -637,13 +640,18 @@ pub struct World<'a> {
     file_texts: super::bases::Bases,
     pub came: super::came::Came,
     slot_work: BTreeMap<EffectId, BTreeSet<u64>>,
-    /// The words of each text of the page that a read gave to the core. A page
-    /// cut in a letter gives none: the core refuses it as a whole.
-    pub page_reads: BTreeSet<String>,
+    /// The words of each text that a read gave to the core, also of a slot and
+    /// of a page cut in a letter.
+    pub all_reads: BTreeSet<String>,
+    /// The texts that the core read since a start that found the page deleted,
+    /// while it stayed deleted.
+    pub start_read: Option<BTreeSet<TextHash>>,
     /// The text of each read of the page that the core got, in order.
     pub page_read_texts: Vec<TextHash>,
     /// The words of each slot text that a read gave to the core.
     pub slot_reads: BTreeSet<String>,
+    /// The texts whose kept copy the disk did not write.
+    pub keep_failed: BTreeSet<String>,
     /// How often the core got the text of the page, from a read or a write.
     pub page_looks: u64,
     /// Lines that Holon brought back as the last sync has them, with their
@@ -780,8 +788,10 @@ impl<'a> World<'a> {
             saved_since_removal: false,
             free_by_holon: false,
             file_deleted: false,
+            file_went_at: Duration::ZERO,
             gone_file_jobs: BTreeSet::new(),
             deletion_seen: false,
+            sight_lost: false,
             removal_ran: false,
             removal: RemovalSeen::default(),
             traced: Vec::new(),
@@ -790,9 +800,11 @@ impl<'a> World<'a> {
             file_texts: Default::default(),
             came: Default::default(),
             slot_work: BTreeMap::new(),
-            page_reads: BTreeSet::new(),
+            all_reads: BTreeSet::new(),
+            start_read: None,
             page_read_texts: Vec::new(),
             slot_reads: BTreeSet::new(),
+            keep_failed: BTreeSet::new(),
             page_looks: 0,
             as_synced: BTreeMap::new(),
             synced_ended: BTreeSet::new(),
@@ -852,6 +864,7 @@ impl<'a> World<'a> {
             saved: &self.records.disk,
         };
         self.removal.started(&left, &self.file);
+        self.start_read = left.deleted.then(BTreeSet::new);
         // Without the folder the load is an error, and the shell tries again.
         (self.disk.folder_gone, self.back_unlisted) = (false, false);
         let loaded = self
@@ -914,6 +927,7 @@ impl<'a> World<'a> {
         self.core = None;
         self.inbox.clear();
         self.now.awake = Duration::ZERO;
+        self.file_went_at = Duration::ZERO;
     }
 
     fn spawn(&mut self, effects: Vec<Effect>) {
@@ -1213,6 +1227,11 @@ impl<'a> World<'a> {
         self.records.lost_slot_rows.contains(slot)
             || self.records.rows_gone.contains(slot)
                 && !words(&slot.0).is_subset(&words(super::case::FILE))
+    }
+
+    fn shows_deletion(&self, reply: &Reply) -> bool {
+        self.page_is_deleted()
+            && matches!(reply, Reply::View(Ok(view)) if view.pages.iter().any(|p| matches!(p, PageView::Absent)))
     }
 
     pub fn page_is_deleted(&self) -> bool {
@@ -1747,9 +1766,10 @@ impl<'a> World<'a> {
         }
         if let Call::ReadSlot(slot) = &call
             && fault == Fault::None
-            && let Some(text) = self.disk.text(&slot.0)
+            && let Some(text) = self.disk.text(&slot.0).map(str::to_string)
         {
-            self.slot_reads.extend(words_in(text));
+            self.slot_reads.extend(words_in(&text));
+            self.core_read(&text);
         }
         let looks = match &call {
             Call::Read(file) => *file == self.file && matches!(fault, Fault::None | Fault::Hang),
@@ -1936,7 +1956,13 @@ impl<'a> World<'a> {
                     && fault == Fault::None
                     && matches!(&reply, Reply::List(Ok(l)) if l.unreadable.is_empty());
                 match (&call, &reply) {
+                    (Call::Keep(copy), Reply::Keep(Err(_)))
+                        if matches!(fault, Fault::Before | Fault::Never) =>
+                    {
+                        self.keep_failed.insert(copy.text.to_string());
+                    }
                     (Call::Keep(copy), Reply::Keep(Ok(at))) => {
+                        self.keep_failed.remove(&*copy.text);
                         if self.page_refused(&copy.page) {
                             self.kept_beside_bad.extend(words_in(&copy.text));
                         }
@@ -1949,6 +1975,7 @@ impl<'a> World<'a> {
                         if *file == self.file =>
                     {
                         if fault != Fault::Hang {
+                            self.core_read(&seen.text);
                             self.page_read_texts.push(TextHash::of(&seen.text));
                             self.came.page_was_read(&seen.text, true);
                         }
@@ -1971,7 +1998,7 @@ impl<'a> World<'a> {
                             landed.known = true;
                         }
                         if fault != Fault::Hang {
-                            self.page_reads.extend(words_in(&page));
+                            self.core_read(&page);
                             self.page_read_texts.push(TextHash::of(&page));
                             self.came.page_was_read(&page, false);
                             self.told_text();
@@ -2024,8 +2051,7 @@ impl<'a> World<'a> {
                 if let Some(text) = shown_text {
                     self.rows_owed = owed_after(self.rows_owed.take(), &reply, (id, text));
                 }
-                self.deletion_seen |= self.page_is_deleted()
-                    && matches!(&reply, Reply::View(Ok(view)) if view.pages.iter().any(|p| matches!(p, PageView::Absent)));
+                self.deletion_seen |= fault != Fault::Hang && self.shows_deletion(&reply);
                 if let Reply::View(Ok(view)) = &reply
                     && view
                         .pages
@@ -2396,6 +2422,16 @@ impl<'a> World<'a> {
         self.decided_none = false;
     }
 
+    /// A read gave `text` to the core.
+    fn core_read(&mut self, text: &str) {
+        self.all_reads.extend(words_in(text));
+        if self.page_is_deleted()
+            && let Some(read) = &mut self.start_read
+        {
+            read.insert(TextHash::of(text));
+        }
+    }
+
     /// A parked call comes back now, without a fault.
     pub fn end_late(&mut self, at: usize) {
         if !self.parked.is_empty() {
@@ -2412,6 +2448,12 @@ impl<'a> World<'a> {
             if let Reply::ReadSlot(DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown)) = &reply {
                 self.slot_reads.extend(words_in(&shown.text));
             }
+            if let Reply::ReadSlot(seen) | Reply::Read(seen) = &reply
+                && let DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown) = seen
+            {
+                self.core_read(&shown.text);
+            }
+            self.deletion_seen |= self.shows_deletion(&reply);
             self.hub.end(id, reply);
         }
         self.poll_all();

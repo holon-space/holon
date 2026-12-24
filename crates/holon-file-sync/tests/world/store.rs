@@ -56,8 +56,10 @@ pub fn read_field(block: &Block, field: &BlockWriteField) -> Option<Value> {
             .map(|m| Value::String(holon_api::marks_to_json(m))),
         BlockWriteField::TaskState => block.properties.get(STATE).cloned(),
         BlockWriteField::SourceLanguage | BlockWriteField::SourceName => {
-            assert!(block.source_language.is_none() && block.source_name.is_none());
-            None
+            let row = block.to_storage_row().into_iter();
+            let mut row = row.filter(|(_, value)| !matches!(value, Value::Null));
+            row.find(|(key, _)| key.as_ref() == field.as_str())
+                .map(|(_, value)| value)
         }
         other => panic!("the world store holds no field {other:?}"),
     }
@@ -134,7 +136,7 @@ impl StoreState {
     }
 
     /// The blocks above, from the top.
-    fn above(&self, id: &EntityUri) -> Vec<Block> {
+    pub fn above(&self, id: &EntityUri) -> Vec<Block> {
         let mut above = Vec::new();
         let mut at = &self.blocks[id];
         while let Some(up) = self.blocks.get(&at.parent_id) {

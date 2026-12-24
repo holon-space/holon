@@ -16,7 +16,6 @@ use holon_api::block::Block;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::RngSeed;
-use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
 use super::*;
@@ -507,6 +506,7 @@ fn name_of(fate: &Fate<'_>) -> &'static str {
         Fate::CopyWaits { .. } => "CopyWaits",
         Fate::WaitsForUnread { .. } => "WaitsForUnread",
         Fate::HolonMoved => "HolonMoved",
+        Fate::PageBelowIt => "PageBelowIt",
         Fate::NotDeleted { .. } => "NotDeleted",
         Fate::PutBack => "PutBack",
         Fate::OwnLine { .. } => "OwnLine",
@@ -744,6 +744,24 @@ impl World {
         self.person.pasted.contains(&(f, id.clone())) && !self.now.files[f].in_last_sync(id)
     }
 
+    /// The file of its page shows an untouched paste, and another file the line
+    /// with an edit that no take-in saw.
+    fn beside_its_edited_original(&self, id: &LineId) -> bool {
+        let State { store, files, .. } = &self.now;
+        let Some(page) = store.page_of(id) else {
+            return false;
+        };
+        let held = &store.line(id).unwrap().text;
+        let untouched = (files[page].text.get(id)).is_some_and(|l| l.text == *held);
+        let edited = files.iter().enumerate().any(|(f, file)| {
+            let texts = file.text.get(id).zip(file.base.get(id));
+            f != page
+                && file.in_last_sync(id)
+                && texts.is_some_and(|(now, was)| now.text != was.text)
+        });
+        untouched && !files[page].in_last_sync(id) && edited
+    }
+
     /// The line has a paste in a file that is not the one of its page, and none
     /// of these is a copy.
     fn only_pasted_back(&self, id: &LineId) -> bool {
@@ -973,7 +991,10 @@ impl World {
                 }
                 if !self.has_copy(&id) {
                     let mut gone = Vec::new();
-                    for file in &self.now.files {
+                    // An edit of a pasted copy says nothing about the line.
+                    for (_, file) in (self.now.files.iter().enumerate())
+                        .filter(|(f, _)| !self.pasted_new(*f, &id))
+                    {
                         let [now, was] = [&file.text, &file.base].map(|doc| doc.get(&id));
                         let was = was.map(|l| l.text.clone());
                         let edited = now.is_some_and(|l| Some(&l.text) != was.as_ref());
@@ -1120,10 +1141,13 @@ impl World {
             })
             .collect();
         let between = Between {
+            is_layout: &|_| false,
+            stays: &|_| false,
             file: &keys[f],
             page: &file.text.page,
             text: Side::new(&texts[f]),
             base: Side::new(&bases[f]),
+            open: Side::new(&none),
             marks: &file.marks,
             holders: &holders,
             slots: &slots,
@@ -1770,6 +1794,7 @@ impl Job<'_> {
                 }
                 Some(Fate::HolonMoved) => own_base,
                 Some(Fate::MovedHere | Fate::CopyIsLine) => None,
+                Some(Fate::PageBelowIt) => panic!("no page here stands below a line"),
                 Some(fate @ (Fate::NotDeleted { .. } | Fate::PutBack)) => {
                     panic!("{fate:?} for a line that the file shows")
                 }
@@ -1863,6 +1888,12 @@ impl Job<'_> {
                 at = std::mem::replace(&mut parent, above);
             }
             last.insert(parent, at);
+        }
+        for (id, fate) in self.fates {
+            if let Fate::NotDeleted { in_doubt: true, .. } = fate {
+                let copy = was.files[f].base.get(id).expect("of the last sync");
+                self.kept.insert(copy.text.clone());
+            }
         }
         self.delete_missing();
         for write in &around.after {
@@ -1981,6 +2012,8 @@ const LEFT_BEFORE: &str = "a place of Holon ended when the line above went to an
 const CUT_BESIDE_NEW: &str =
     "a copy that waited is cut, and the new file of its line has it from Holon";
 const BACK_BELOW: &str = "a place of Holon ended when the line above came back to the page";
+const EDITED_ORIGINAL: &str =
+    "a paste stands beside its line, which Holon moved to it and the person edited in its old file";
 const CASES: &str = "cases";
 
 impl End {
@@ -2160,6 +2193,9 @@ fn nothing_twice(begin: &World, ends: &[End]) -> Result<BTreeSet<&'static str>, 
     for line in ends[0].lines.iter().map(|s| &s.line) {
         let files = &begin.now.files;
         let shown = files.iter().filter(|f| f.text.get(line).is_some()).count();
+        if ends.iter().any(|end| end.of(line).len() > 1) && begin.beside_its_edited_original(line) {
+            used.insert(EDITED_ORIGINAL);
+        }
         let least = ends.iter().map(|end| end.of(line).len()).min();
         let least = least.expect("there is an order");
         if least <= shown.max(1) {
@@ -2670,10 +2706,102 @@ fn fixed() -> Vec<(String, Case)> {
             ],
         );
     }
-    for (name, steps) in found() {
+    for (name, steps) in (edited_copies().into_iter())
+        .chain(texts_in_doubt())
+        .chain(found())
+    {
         add(name.to_string(), steps);
     }
     out
+}
+
+/// A take-in stops after its paste came into the store. Holon edits the line;
+/// the person cuts it, and pastes the text from before that edit.
+fn texts_in_doubt() -> Vec<(&'static str, Vec<Step>)> {
+    let top = Spot {
+        at: Nth(0),
+        below: false,
+    };
+    let edited = vec![
+        Step::CopyAlone(B, Named("y")),
+        Step::Paste(A, after("e"), Shape::AsCut),
+        Step::Take(A, Until::Saved),
+        Step::CutAlone(B, Named("y")),
+        Step::Take(B, Until::Saved),
+        Step::Take(A, Until::Stopped),
+        Step::Holon(Holon::Edit(Named("y"))),
+        Step::Copy(A, Named("y")),
+        Step::Paste(B, top, Shape::AsCut),
+        Step::Take(B, Until::Saved),
+    ];
+    let cut = [&edited[..], &[Step::Cut(A, Named("y"))]].concat();
+    let and_edited = [&cut[..], &[Step::Edit(B, Named("y"))]].concat();
+    vec![
+        (
+            "a line that a stopped take-in brought is edited in Holon, and its old text goes on",
+            cut,
+        ),
+        ("the same, and the person edits the paste too", and_edited),
+    ]
+}
+
+/// The person edits a copy, and Holon moves the line to it. In the last case
+/// the person cuts the line too.
+fn edited_copies() -> Vec<(&'static str, Vec<Step>)> {
+    let top = Spot {
+        at: Nth(0),
+        below: false,
+    };
+    let copy = [
+        Step::Copy(A, Named("d")),
+        Step::Paste(B, after("y"), Shape::AsCut),
+        Step::Take(B, Until::Saved),
+    ];
+    let to_b = Step::Holon(Holon::Move(Named("d"), B, after("z")));
+    let with = |steps: &[Step]| [&copy[..], steps].concat();
+    vec![
+        (
+            "a child of a copy is edited, and Holon moves the section to it",
+            with(&[
+                Step::Edit(B, Named("c")),
+                Step::Cut(A, Named("x")),
+                to_b,
+                Step::Paste(B, after("d"), Shape::AsCut),
+            ]),
+        ),
+        (
+            "a copy is edited, and Holon moves the line to it",
+            with(&[Step::Edit(B, Named("d")), to_b]),
+        ),
+        (
+            "a copy is edited, and Holon moves the line to it and writes its old file",
+            with(&[
+                Step::Edit(B, Named("d")),
+                to_b,
+                Step::Take(A, Until::Saved),
+                Step::Write(A),
+            ]),
+        ),
+        (
+            "two pastes, one edited and back in the old file, and Holon moves the line to the other",
+            vec![
+                Step::Copy(B, Named("y")),
+                Step::Paste(C, top, Shape::AsCut),
+                Step::Edit(C, Named("z")),
+                Step::Copy(B, Named("y")),
+                Step::Paste(A, top, Shape::AsCut),
+                Step::Cut(B, Named("y")),
+                Step::Copy(C, Named("y")),
+                Step::Paste(B, top, Shape::AsCut),
+                Step::Holon(Holon::Move(Named("y"), A, top)),
+                Step::Cut(C, Named("y")),
+            ],
+        ),
+        (
+            "a copy is edited, the line is cut, and Holon moves it to the copy",
+            with(&[Step::Edit(B, Named("d")), Step::Cut(A, Named("d")), to_b]),
+        ),
+    ]
 }
 
 /// Cases that a random run found, as it drew them.
@@ -5003,9 +5131,11 @@ fn a_line_in_more_than_one_file_is_never_lost_or_doubled() {
         }
     };
     let mut reds = 0;
+    let mut of_fixed = BTreeSet::new();
     for (name, case) in fixed() {
         let mut log = String::new();
-        let (_, result) = run_caught(&case, &mut log);
+        let (seen, result) = run_caught(&case, &mut log);
+        of_fixed.extend(seen.into_keys());
         if let Err(e) = result {
             reds += 1;
             println!("RED fixed \"{name}\": {e}\n{log}");
@@ -5014,38 +5144,62 @@ fn a_line_in_more_than_one_file_is_never_lost_or_doubled() {
     let seed = seed();
     println!("SEEDS {seed} and {} more", RUNNERS - 1);
     let cases = Config::default().cases;
-    let runner = |at: u64| {
-        TestRunner::new(Config {
-            cases: if cases == 1 { 1 } else { cases * FACTOR },
-            failure_persistence: None,
-            max_shrink_iters: 4000,
-            rng_seed: RngSeed::Fixed(seed.wrapping_add(at)),
-            ..Config::default()
-        })
-        .run(&drawn(), |case| {
-            let (seen, result) = run_caught(&case, &mut String::new());
-            count(case.1.len(), seen);
-            result.map_err(TestCaseError::fail)
-        })
-        .err()
-    };
-    let runner = &runner;
-    let found: Vec<_> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..RUNNERS)
-            .map(|at| scope.spawn(move || runner(at)))
-            .collect();
-        threads.into_iter().map(|t| t.join().unwrap()).collect()
-    });
-    for error in found.into_iter().flatten() {
-        reds += 1;
-        match error {
-            proptest::test_runner::TestError::Fail(why, case) => {
-                let mut log = String::new();
-                let _ = run_caught(&case, &mut log);
-                println!("RED random: {why}\n{log}");
-            }
-            abort => println!("RED random: {abort}"),
+    let red_of = |case: &Case| run_caught(case, &mut String::new()).1.err();
+    let found: Mutex<BTreeMap<String, (usize, Case)>> = Mutex::default();
+    std::thread::scope(|scope| {
+        for at in 0..RUNNERS {
+            let (red_of, found, count) = (&red_of, &found, &count);
+            scope.spawn(move || {
+                let config = Config {
+                    cases: if cases == 1 { 1 } else { cases * FACTOR },
+                    failure_persistence: None,
+                    rng_seed: RngSeed::Fixed(seed.wrapping_add(at)),
+                    ..Config::default()
+                };
+                let done = TestRunner::new(config).run(&drawn(), |mut case| {
+                    let (seen, result) = run_caught(&case, &mut String::new());
+                    count(case.1.len(), seen);
+                    let Err(why) = result else {
+                        return Ok(());
+                    };
+                    let kind = kind_of(&why);
+                    let mut at = 0;
+                    while at < case.1.len() {
+                        let mut less = case.clone();
+                        less.1.remove(at);
+                        if red_of(&less).is_some_and(|why| kind_of(&why) == kind) {
+                            (case, at) = (less, 0);
+                        } else {
+                            at += 1;
+                        }
+                    }
+                    let class = format!("{kind} | {}", kinds(&case.1));
+                    let mut found = found.lock().unwrap();
+                    let one = found.entry(class).or_insert_with(|| (0, case.clone()));
+                    one.0 += 1;
+                    if case.1.len() < one.1.1.len() {
+                        one.1 = case;
+                    }
+                    Ok(())
+                });
+                done.unwrap();
+            });
         }
+    });
+    let mut found: Vec<_> = found.into_inner().unwrap().into_iter().collect();
+    let weight = |class: &str| {
+        let first = ["LOST", "TWICE"].iter().position(|c| class.starts_with(c));
+        first.unwrap_or(2)
+    };
+    found.sort_by_key(|(class, (n, case))| (weight(class), case.1.len(), std::cmp::Reverse(*n)));
+    reds += found.len();
+    for (class, (n, _)) in &found {
+        println!("CLASS {n} times: {class}");
+    }
+    for (class, (_, case)) in found.iter().take(10) {
+        let mut log = String::new();
+        let why = run_caught(case, &mut log).1.unwrap_err();
+        println!("RED random: {why}\nof {class}\n{log}");
     }
     let mut fates: BTreeMap<&str, usize> = BTreeMap::new();
     let show = |of: &str, counts: &BTreeMap<&str, usize>| {
@@ -5073,6 +5227,7 @@ fn a_line_in_more_than_one_file_is_never_lost_or_doubled() {
             LEFT_BEFORE,
             CUT_BESIDE_NEW,
             BACK_BELOW,
+            EDITED_ORIGINAL,
         ] {
             let share = 100.0 * n(name) as f64 / n(CASES) as f64;
             println!("SHARE {of}, {} cases, {name}: {share:.2} of 100", n(CASES));
@@ -5093,6 +5248,51 @@ fn a_line_in_more_than_one_file_is_never_lost_or_doubled() {
             assert!(fates.contains_key(name), "{name} never came up");
         }
     }
+    assert!(
+        of_fixed.contains(EDITED_ORIGINAL),
+        "no fixed case has this limit"
+    );
+}
+
+/// The first words of a red, without the names of lines and texts.
+fn kind_of(why: &str) -> String {
+    let named = |word: &&str| {
+        why.starts_with("PANIC") || word.len() > 2 && !word.contains(|c: char| c.is_ascii_digit())
+    };
+    let words = why.split_whitespace().filter(named).take(4);
+    words.collect::<Vec<_>>().join(" ")
+}
+
+fn kinds(steps: &[Step]) -> String {
+    let mut files: Vec<usize> = Vec::new();
+    let mut name = |f: usize| {
+        let at = files.iter().position(|o| *o == f).unwrap_or_else(|| {
+            files.push(f);
+            files.len() - 1
+        });
+        at + 1
+    };
+    let mut one = |step: &Step| match step {
+        Step::Edit(f, _) => format!("edit {}", name(*f)),
+        Step::New(f, _) => format!("new {}", name(*f)),
+        Step::Cut(f, _) => format!("cut {}", name(*f)),
+        Step::CutAlone(f, _) => format!("cut-alone {}", name(*f)),
+        Step::Copy(f, _) => format!("copy {}", name(*f)),
+        Step::CopyAlone(f, _) => format!("copy-alone {}", name(*f)),
+        Step::Paste(f, ..) => format!("paste {}", name(*f)),
+        Step::Holon(Holon::Edit(_)) => "HOLON edit".to_string(),
+        Step::Holon(Holon::Move(_, f, _)) => format!("HOLON move to {}", name(*f)),
+        Step::Holon(Holon::Delete(_)) => "HOLON delete".to_string(),
+        Step::Holon(Holon::Add(f, _)) => format!("HOLON add {}", name(*f)),
+        Step::Refuse(f) => format!("refuse {}", name(*f)),
+        Step::Good(f) => format!("good {}", name(*f)),
+        Step::Time => "time".to_string(),
+        Step::Take(f, Until::Saved) => format!("take {}", name(*f)),
+        Step::Take(f, Until::Stopped) => format!("take-stopped {}", name(*f)),
+        Step::Take(f, Until::Beside(_)) => format!("take-beside {}", name(*f)),
+        Step::Write(f) => format!("write {}", name(*f)),
+    };
+    steps.iter().map(&mut one).collect::<Vec<_>>().join(", ")
 }
 
 /// The cases in which one order has one more copy, each without the steps that
@@ -5100,37 +5300,6 @@ fn a_line_in_more_than_one_file_is_never_lost_or_doubled() {
 #[test]
 #[ignore = "prints counts"]
 fn shapes_of_one_more_copy() {
-    fn kinds(steps: &[Step]) -> String {
-        let mut files: Vec<usize> = Vec::new();
-        let mut name = |f: usize| {
-            let at = files.iter().position(|o| *o == f).unwrap_or_else(|| {
-                files.push(f);
-                files.len() - 1
-            });
-            at + 1
-        };
-        let mut one = |step: &Step| match step {
-            Step::Edit(f, _) => format!("edit {}", name(*f)),
-            Step::New(f, _) => format!("new {}", name(*f)),
-            Step::Cut(f, _) => format!("cut {}", name(*f)),
-            Step::CutAlone(f, _) => format!("cut-alone {}", name(*f)),
-            Step::Copy(f, _) => format!("copy {}", name(*f)),
-            Step::CopyAlone(f, _) => format!("copy-alone {}", name(*f)),
-            Step::Paste(f, ..) => format!("paste {}", name(*f)),
-            Step::Holon(Holon::Edit(_)) => "HOLON edit".to_string(),
-            Step::Holon(Holon::Move(_, f, _)) => format!("HOLON move to {}", name(*f)),
-            Step::Holon(Holon::Delete(_)) => "HOLON delete".to_string(),
-            Step::Holon(Holon::Add(f, _)) => format!("HOLON add {}", name(*f)),
-            Step::Refuse(f) => format!("refuse {}", name(*f)),
-            Step::Good(f) => format!("good {}", name(*f)),
-            Step::Time => "time".to_string(),
-            Step::Take(f, Until::Saved) => format!("take {}", name(*f)),
-            Step::Take(f, Until::Stopped) => format!("take-stopped {}", name(*f)),
-            Step::Take(f, Until::Beside(_)) => format!("take-beside {}", name(*f)),
-            Step::Write(f) => format!("write {}", name(*f)),
-        };
-        steps.iter().map(&mut one).collect::<Vec<_>>().join(", ")
-    }
     let has = |case: &Case| {
         let (seen, result) = run(case, &mut String::new());
         result.is_ok() && seen.contains_key(ONE_MORE)
@@ -5258,15 +5427,18 @@ fn time_of_one_decision_for_a_long_page() {
                     marks: &marks,
                 }];
                 let between = Between {
+                    is_layout: &|_| false,
                     file: &keys[f],
                     page: &pages[f].page,
                     text: Side::new(&texts[f]),
                     base: Side::new(&synced[f]),
+                    open: Side::new(&[]),
                     marks: &marks,
                     holders: &holders,
                     slots: &[],
                     view: &view,
                     waited: Duration::ZERO,
+                    stays: &|_| false,
                 };
                 let fates = fates(&between);
                 let around = around_moves(&between, &fates);

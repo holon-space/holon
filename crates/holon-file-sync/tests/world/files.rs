@@ -4,12 +4,14 @@
 //! LEFT OUT: a program that saves a text that it read before another change of
 //! the file; damaged and refused texts; a disk that cannot exchange names.
 
+mod blocks;
 mod cases;
 mod check;
 mod draw;
 mod judge;
 mod judged;
 mod ledger;
+mod slots;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -21,6 +23,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use holon_api::BlockWriteField;
+use holon_api::ContentType;
 use holon_api::EntityUri;
 use holon_api::Value;
 use holon_api::block::Block;
@@ -35,6 +38,7 @@ use holon_file_sync::file_port::DiskSeen;
 use holon_file_sync::file_port::FileChange;
 use holon_file_sync::file_port::FileEnd;
 use holon_file_sync::file_port::ListedKind;
+use holon_file_sync::file_port::SlotName;
 use holon_file_sync::net::EffectId;
 use holon_file_sync::net::Work;
 use holon_file_sync::notice::About;
@@ -78,17 +82,24 @@ use super::disk::Stage;
 use super::editors::HolonOp;
 use super::editors::holon_writes;
 use super::editors::page_lines;
+use super::editors::with_more;
+use super::format::IMAGE;
 use super::format::Outline;
 use super::format::OutlineLine;
+use super::format::SOURCE;
 use super::format::WordMerge;
 use super::format::hidden;
+use super::format::is_block_text;
 use super::format::is_org;
 use super::format::read_outline;
 use super::format::root;
+use super::format::shown_text;
 use super::format::shown_title;
+use super::format::shows_id;
 use super::format::use_org;
 use super::format::write_outline;
 use super::oracle::word_list;
+use super::org::org_block;
 use super::org::write_org_over;
 use super::property::format;
 use super::records::SimRecords;
@@ -105,6 +116,8 @@ const STEP_GUARD: usize = 3_000;
 const LEFT: &str = "a page left a deleted line";
 /// The slow listing comes each 300 s.
 const REST: Duration = Duration::from_secs(400);
+/// A take-in that ran beside the removal saves the row of the slot again.
+const SLOT_AGAIN: &str = "the row of a removed slot is saved again";
 const LAST_PART: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +126,8 @@ pub enum Op {
     Append,
     /// Another text for the line.
     Replace,
+    /// All words of the line go, the line stays.
+    CutWords,
     /// A new line behind it.
     Add,
     AddBelow,
@@ -129,6 +144,13 @@ pub enum Step {
     /// A person changes line `at` of a file.
     Edit(&'static str, Op, usize),
     Carry(Carried),
+    /// A person puts a new block that is no headline directly below line `at`
+    /// of a file.
+    PutBlock(&'static str, usize, BlockKind),
+    /// The same in Holon below line `at` of a page: before the other lines
+    /// there, or behind them.
+    HolonBlock(&'static str, usize, bool, BlockKind),
+    PasteBlock(PastedBlock),
     Rename(&'static str, &'static str),
     Exchange(&'static str, &'static str),
     CopyFile(&'static str, &'static str),
@@ -158,6 +180,8 @@ pub enum Step {
         to_at: usize,
     },
     DeletePage(&'static str),
+    /// Holon moves the first page below the second one, as its last child.
+    Under(&'static str, &'static str),
     /// A new page with this title and one line.
     NewPage(&'static str),
     /// The same, but first below line `at` of this page.
@@ -177,6 +201,9 @@ pub enum Step {
     /// under this parent: in a file, or in Holon.
     ShiftIn(&'static str, Shift),
     ShiftHolon(&'static str, Shift),
+    /// A program that still has the file open that came off a page last saves it
+    /// without line `at`.
+    SaveLate(usize),
     /// Holon hears nothing of what was done to the files until now.
     Lose,
     /// So many calls and events, in the order of the case.
@@ -184,6 +211,15 @@ pub enum Step {
     Wait(u64),
     /// The next call does its work, and its end never comes.
     Hang,
+    /// The end of the change that hung comes: a good one, or an error.
+    HangEnds(bool),
+    /// Time passes until Holon removes a slot. This call does nothing until
+    /// [`Step::RemovalEnds`].
+    HoldRemoval,
+    /// The held removal does its work, and its end comes.
+    RemovalEnds,
+    /// An editor saves the text of the first slot into this file.
+    OldText(&'static str),
     /// The disk has no rename that never replaces a file.
     NoSwap,
     /// The next call of this kind ends so.
@@ -192,8 +228,45 @@ pub enum Step {
     Crash(usize),
     /// The process ends, and the records on the disk are so many commits older.
     CrashOldRecords(usize),
+    /// Time passes until Holon ended the record of this page and it has no file
+    /// yet; then the process ends. Does nothing when this never comes.
+    CrashWithoutFile(&'static str),
+    /// The judge of a hidden value: the page has the one that it began with.
+    Hidden(&'static str),
     /// Time passes until all is done, and the judge looks.
     Rest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    /// A source block with two lines of text.
+    Source,
+    /// The same, with the id that its place gives it: its file shows no id.
+    SourceOfItsPlace,
+    Image,
+}
+
+/// Line `at` with the block directly below it goes to the end of another file,
+/// where the block stands below another headline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PastedBlock {
+    pub from: &'static str,
+    pub at: usize,
+    pub to: &'static str,
+    /// Below a new headline, else below the last line of the file.
+    pub below_new: bool,
+    /// The pasted block has one word more.
+    pub edited: bool,
+    pub how: PasteHow,
+    /// So many calls and events between the two saves of a cut and a paste.
+    pub between: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteHow {
+    Copy,
+    CutFirst,
+    PasteFirst,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +277,8 @@ pub struct Shift {
     pub to: usize,
 }
 
-/// A line goes from one file to another by cut or copy, and paste.
+/// A line goes by cut or copy, and paste, to another file or to another place
+/// of its own one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Carried {
     pub from: &'static str,
@@ -213,10 +287,21 @@ pub struct Carried {
     /// It stands behind this line.
     pub to_at: usize,
     pub what: CarryWhat,
-    /// The file with the pasted line is saved first.
+    /// The file with the pasted line is saved first. In one file: there is one
+    /// save, and it has both.
     pub paste_first: bool,
     /// So many calls and events between the two saves.
     pub between: usize,
+    /// Holon gets one word more for the first carried line.
+    pub typed: Option<Typed>,
+}
+
+/// So many calls and events after the word, or after the saves before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typed {
+    BeforeTheSaves(usize),
+    BetweenTheSaves(usize),
+    AfterTheSaves(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +309,22 @@ pub enum CarryWhat {
     CutAlone,
     CutWithAllBelow,
     Copy,
+}
+
+const LOST_ITS_ID: &str =
+    "a text that lost its id stays the file of its page beside a refused copy";
+const BEFORE_THE_END: &str = "a new text came before the end of the job of the copy";
+const THEN_ITS_PAGE: &str = "a new text before the end of the job of the copy is the page";
+const THEN_A_NEW_ONE: &str = "a new text before the end of the job of the copy is a new page";
+
+/// A new text without an id at the path of a page, beside a copy that has the
+/// id. The lines are those of the moment when it came.
+struct LostId {
+    page: String,
+    /// The last text at the path.
+    had: Vec<Line>,
+    in_store: Vec<Line>,
+    new: Vec<Line>,
 }
 
 type Running = (EffectId, Pin<Box<dyn Future<Output = Ended> + 'static>>);
@@ -240,6 +341,12 @@ pub struct Files {
     /// The new paths of the renames between their two steps, see
     /// [`Step::NoSwap`]. No person sees such a file yet.
     twice: BTreeMap<u64, String>,
+    /// The removal of a slot that [`Step::HoldRemoval`] holds.
+    held: Option<u64>,
+    /// The change that hangs, and its good end.
+    hung_change: Option<(u64, Reply)>,
+    /// The slots whose end the records have.
+    ended_slots: BTreeSet<SlotName>,
     /// Since the last rest.
     messages_lost: bool,
     told: Vec<Told>,
@@ -250,6 +357,8 @@ pub struct Files {
     /// When each job began.
     jobs: Vec<Duration>,
     ledger: Ledger,
+    /// The parent that a person of Holon gave a page, and all above it.
+    under: BTreeMap<EntityUri, Vec<EntityUri>>,
     excused: Excused,
     /// The title of a page after a crash took its new one away.
     names_lost: BTreeMap<String, String>,
@@ -262,16 +371,29 @@ pub struct Files {
     off_a_live_page: BTreeSet<String>,
     /// The conflict files that a listing of this process showed.
     listed_conflicts: BTreeSet<String>,
-    met: Vec<String>,
     /// The take-ins that run and began after a person put their file back.
     take_ins: BTreeMap<EffectId, FileKey>,
     /// The page files that a person took away, with their texts.
     lost: Vec<(String, String)>,
     /// The paths of `lost` where a copy of a page file stood last.
     lost_copies: BTreeSet<String>,
-    /// The pages that Holon let go with their files and that a file brought
-    /// back.
-    back_as_new: BTreeSet<String>,
+    /// The last texts of the page files at the paths that they left: by a
+    /// deletion, or by a rename over their own copy.
+    left_paths: Vec<(String, String)>,
+    /// The copies that this process read, each with its page.
+    read_copies: BTreeMap<String, String>,
+    /// Those of them whose job ended after a read of the file of the page.
+    refused_copies: BTreeMap<String, String>,
+    /// The take-ins that run.
+    looks: BTreeMap<EffectId, String>,
+    /// The new texts that can be the file of the page or a new page.
+    either: BTreeMap<String, LostId>,
+    /// The paths where Holon last read that no file is there.
+    gone_seen: BTreeSet<String>,
+    /// The pages that a job of Holon took out of the store, also when they
+    /// live again.
+    let_go: BTreeSet<String>,
+    left_a_line: BTreeSet<String>,
     /// The notices that stand, and those that came without a reason.
     stands: Vec<Notice>,
     without_reason: Broken,
@@ -295,6 +417,19 @@ fn text_with(old: &str, outline: &Outline) -> String {
         write_org_over(old, outline).expect("a file that the test can read")
     } else {
         write_outline(outline)
+    }
+}
+
+fn page_in(text: &str) -> Option<String> {
+    read_outline(text).ok()?.page
+}
+
+/// The text of a line with one word more: in the name of an image, else at the
+/// end.
+fn with_word(text: &str, word: &str) -> String {
+    match text.strip_suffix(".png]]") {
+        Some(name) => format!("{name}-{word}.png]]"),
+        None => with_more(text, word),
     }
 }
 
@@ -386,6 +521,33 @@ fn hidden_of(state: &StoreState) -> impl Iterator<Item = (String, String)> {
         })
 }
 
+fn take_out(outline: &mut Outline, carried: &[OutlineLine]) {
+    for line in carried {
+        let Some(at) = find(&outline.lines, line) else {
+            continue;
+        };
+        for more in below(&outline.lines, at) {
+            outline.lines[more].depth -= 1;
+        }
+        outline.lines.remove(at);
+    }
+}
+
+/// The lines stand behind the line `behind` and all below it, else at the end.
+fn put_in(outline: &mut Outline, behind: Option<&OutlineLine>, carried: &[OutlineLine]) {
+    let lines = &mut outline.lines;
+    let at = behind.and_then(|line| find(lines, line));
+    let (to, depth) = at.map_or((lines.len(), 0), |at| {
+        (below(lines, at).end, lines[at].depth)
+    });
+    let top = (carried.iter().map(|l| l.depth).min()).expect("a line is carried");
+    let moved = carried.iter().map(|l| OutlineLine {
+        depth: l.depth - top + depth,
+        ..l.clone()
+    });
+    lines.splice(to..to, moved);
+}
+
 fn view_of(state: &StoreState) -> View {
     let lines = |page: &EntityUri| {
         let mut depths = BTreeMap::from([(page.clone(), 0)]);
@@ -395,9 +557,9 @@ fn view_of(state: &StoreState) -> View {
                 let depth = depths[&b.block.parent_id];
                 depths.insert(b.block.id.clone(), depth + 1);
                 Line {
-                    id: Some(b.block.id.id().to_string()),
+                    id: shows_id(&b.block).then(|| b.block.id.id().to_string()),
                     depth,
-                    text: b.block.content,
+                    text: shown_text(&b.block),
                 }
             })
             .collect()
@@ -434,6 +596,9 @@ impl Files {
             running: Vec::new(),
             touched: Vec::new(),
             twice: BTreeMap::new(),
+            held: None,
+            hung_change: None,
+            ended_slots: BTreeSet::new(),
             messages_lost: false,
             told: Vec::new(),
             now: Now {
@@ -444,6 +609,7 @@ impl Files {
             pages: 0,
             jobs: Vec::new(),
             ledger: Ledger::default(),
+            under: BTreeMap::new(),
             excused: Excused::new(),
             names_lost: BTreeMap::new(),
             known: BTreeMap::new(),
@@ -451,11 +617,17 @@ impl Files {
             deleted: BTreeMap::new(),
             off_a_live_page: BTreeSet::new(),
             listed_conflicts: BTreeSet::new(),
-            met: Vec::new(),
             take_ins: BTreeMap::new(),
             lost: Vec::new(),
             lost_copies: BTreeSet::new(),
-            back_as_new: BTreeSet::new(),
+            left_paths: Vec::new(),
+            read_copies: BTreeMap::new(),
+            refused_copies: BTreeMap::new(),
+            looks: BTreeMap::new(),
+            either: BTreeMap::new(),
+            gone_seen: BTreeSet::new(),
+            let_go: BTreeSet::new(),
+            left_a_line: BTreeSet::new(),
             stands: Vec::new(),
             without_reason: Broken::new(),
             waits: BTreeMap::new(),
@@ -578,15 +750,9 @@ impl Files {
     /// took this row, and the saved store lacks it.
     fn lose_records(&mut self, commits: usize) -> Option<()> {
         let mut went = self.hidden_rows();
-        let rows = |files: &Self| -> BTreeSet<String> {
-            let rows = files.records.disk.hidden.iter();
-            rows.map(|row| row.line.id().into()).collect()
-        };
-        let before = rows(self);
         if !self.records.lose(commits) {
             return None;
         }
-        self.ledger.lost_rows.extend(&before - &rows(self));
         self.ledger.older_records = true;
         let still: BTreeMap<_, _> = hidden_of(&self.store.saved)
             .chain(self.hidden_rows())
@@ -603,6 +769,8 @@ impl Files {
     fn crash(&mut self, older: usize) {
         let mem = self.store_view();
         self.running.clear();
+        self.held = None;
+        self.hung_change = None;
         assert!(self.hub.is_empty(), "a port call outlived its future");
         self.disk.removals_stop();
         // The stop came between the two steps of a rename.
@@ -619,11 +787,23 @@ impl Files {
         self.jobs.clear();
         self.now.awake = Duration::ZERO;
         self.stands.clear();
+        self.ledger.no_notice_stands();
         self.listed_conflicts.clear();
         self.ledger.hung.clear();
         self.ledger.hung_reads.clear();
+        self.ledger.hung_slots.clear();
         self.ledger.failed.clear();
+        self.ledger.hung_listing = false;
         self.take_ins.clear();
+        self.looks.clear();
+        self.read_copies.clear();
+        // The next start knows only what a saved record says.
+        let recorded = |name: &String| {
+            let mut rows = self.records.disk.files.iter();
+            rows.any(|row| row.file.as_str() == name)
+        };
+        self.refused_copies.retain(|copy, _| recorded(copy));
+        self.gone_seen.retain(|name| !recorded(name));
         let pages = self.store.mem.pages();
         let titles = pages
             .iter()
@@ -659,6 +839,38 @@ impl Files {
                 }
                 self.ledger.can_be_called(&page, has.into_iter().chain(had));
             }
+        }
+    }
+
+    fn was_read(&mut self, name: &str, seen: &DiskSeen) {
+        let text = match seen {
+            DiskSeen::Text(shown) => &shown.text,
+            DiskSeen::Gone(_) => {
+                self.gone_seen.insert(name.into());
+                self.read_copies.remove(name);
+                self.refused_copies.remove(name);
+                return;
+            }
+            _ => return,
+        };
+        self.gone_seen.remove(name);
+        if let Some(page) = page_in(text)
+            && self.ledger.copies.contains(name)
+        {
+            self.read_copies.insert(name.into(), page);
+        }
+    }
+
+    /// The take-in of a copy refused it when the last reads found its page in
+    /// both files.
+    fn take_in_ended(&mut self, name: &str) {
+        let Some(page) = self.read_copies.get(name) else {
+            return;
+        };
+        let has_it = |text: &String| page_in(text).as_ref() == Some(page);
+        let in_copy = self.known.get(name).is_some_and(has_it);
+        if in_copy && (self.known.iter()).any(|(file, text)| file != name && has_it(text)) {
+            self.refused_copies.insert(name.into(), page.clone());
         }
     }
 
@@ -700,18 +912,29 @@ impl Files {
     }
 
     fn notices_are(&mut self, now: Vec<Notice>) {
+        self.ledger.notices_are(&now);
         let came = now.iter().filter(|n| !self.stands.contains(n));
         let came: Vec<Notice> = came.cloned().collect();
         if !came.is_empty() {
             self.adopt();
             let mut seen = self.seen();
             seen.notices.clone_from(&now);
-            let ledger = self.ledger.since_the_last_rest();
             for notice in came {
                 if let What::GoneAtStart { copies } = &notice.what {
                     let paths = copies.iter().map(|at| at.as_str().to_string());
                     self.ledger.gone_copies.extend(paths);
                 }
+                let mut ledger = self.ledger.since_the_last_rest();
+                let rows = self.records.disk.slots.iter();
+                let unread = rows.filter(|row| self.disk.unread_slots.contains(&row.name.0));
+                for row in unread {
+                    (ledger.unread_slots).insert(row.name.0.clone(), row.page.id().into());
+                    ledger
+                        .gone_beside_unreadable
+                        .extend(self.page_in(&row.name.0));
+                }
+                let news = judge::news_in(&notice, &seen, &ledger);
+                self.ledger.told(&news, &notice.about);
                 self.trace.push(format!("  CAME {notice:?}"));
                 let what = format!("{:?}", notice.what);
                 let ends: &[char] = match notice.what {
@@ -726,17 +949,41 @@ impl Files {
                         .or_default() += 1;
                     continue;
                 }
+                if judge::told_beside_a_file_that_came_off(&notice, &seen, &ledger) {
+                    *(self.excused)
+                        .entry("a notice about a page whose file Holon wrote over, with a copy")
+                        .or_default() += 1;
+                }
+                if judge::beside_a_lost_id(&notice, &seen, &ledger) {
+                    *(self.excused.entry(judge::BESIDE_A_LOST_ID)).or_default() += 1;
+                }
+                if judge::told_before_the_event(&notice, &seen, &ledger) {
+                    *(self.excused.entry(judge::BEFORE_THE_EVENT)).or_default() += 1;
+                }
+                if judge::beside_the_written_file(&notice, &seen, &ledger) {
+                    *(self.excused.entry(judge::BESIDE_THE_WRITTEN_FILE)).or_default() += 1;
+                }
+                if judge::a_line_stays_with_a_new_word(&notice, &seen, &ledger) {
+                    let what = "lines stay, one with a word that its file never showed";
+                    *self.excused.entry(what).or_default() += 1;
+                }
+                if let What::KeptCopy { at, .. } = &notice.what
+                    && let Some(text) = seen.kept.get(at.as_str())
+                    && judge::kept_beside_an_older_file(text, &notice.about, &seen, &ledger)
+                {
+                    let what = "a kept copy has the last place of a word of a deleted file";
+                    *self.excused.entry(what).or_default() += 1;
+                }
                 let goes_again = (judge::can_come_for_a_time(&notice, &ledger)
                     && (!matches!(notice.what, What::NoFile(WhyNoFile::Going { .. }))
                         || judge::something_holds_pages(&seen, &ledger)))
                     || judge::is_copy_of_older_records(&notice, &seen, &ledger)
                     || judge::is_slot_of_lost_records(&notice, &seen)
-                    || judge::is_page_of_lost_records(&notice, &seen, &ledger)
                     || judge::named_at_a_start(&notice, &ledger);
                 if !goes_again && !judge::has_a_reason(&notice, &seen, &ledger) {
                     self.without_reason
                         .push((judge::CAME, format!("came without a reason: {notice:?}")));
-                } else if !judge::read_both(&notice, &seen) {
+                } else if !judge::read_both(&notice, &seen, &ledger) {
                     self.without_reason.push((
                         judge::CAME,
                         format!("came before both were read: {notice:?}"),
@@ -754,6 +1001,9 @@ impl Files {
                 line.truncate(line.floor_char_boundary(120));
                 self.trace.push(line);
                 self.jobs.push(self.now.awake);
+                if let Job::TakeIn(file) = job {
+                    self.looks.insert(effect.id, file.as_str().into());
+                }
                 if let Job::TakeIn(file) = job
                     && self.ledger.back.values().any(|at| at == file.as_str())
                 {
@@ -776,6 +1026,9 @@ impl Files {
             }
         });
         for (id, end) in ended {
+            if let Some(file) = self.looks.remove(&id) {
+                self.take_in_ended(&file);
+            }
             let effects = self
                 .core
                 .as_mut()
@@ -811,6 +1064,7 @@ impl Files {
         let mut saves = BTreeSet::new();
         let mut open = self.hub.open_ids();
         open.sort();
+        open.retain(|id| Some(*id) != self.held);
         open.retain(|id| {
             let kind = self.hub.open_kind(*id);
             !matches!(kind, Kind::Save | Kind::SaveRecords) || saves.insert(kind)
@@ -864,6 +1118,14 @@ impl Files {
         {
             self.ledger.hung_reads.insert(file.as_str().into());
         }
+        self.ledger.hung_listing |= hangs && matches!(call, Call::List(..));
+        if let Call::LookAtSlot(slot) = &call
+            && hangs
+        {
+            let rows = self.records.disk.slots.iter();
+            let of = rows.filter(|row| row.name == *slot);
+            (self.ledger.hung_slots).extend(of.map(|row| row.page.id().to_string()));
+        }
         if hangs {
             let file = call_path.as_ref().map(|file| file.as_str().to_string());
             // The job of a file with a new name looks at its old path too.
@@ -886,6 +1148,10 @@ impl Files {
             }
             _ => None,
         };
+        let slot_of_change = match &call {
+            Call::Change(_, slot) => Some(slot.clone()),
+            _ => None,
+        };
         let moves = matches!(&call, Call::Change(FileChange::Move { .. }, _));
         let kind = call.kind();
         let saved = match &call {
@@ -896,6 +1162,19 @@ impl Files {
             }),
             _ => None,
         };
+        if let Call::SaveRecords(changes) = &call {
+            for change in changes {
+                match change {
+                    RecordChange::EndSlot(name) => _ = self.ended_slots.insert(name.clone()),
+                    RecordChange::Slot(row)
+                        if self.ended_slots.contains(&row.name) && !row.back.is_empty() =>
+                    {
+                        *self.done.entry(SLOT_AGAIN.into()).or_default() += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let reply = match call.kind() {
             Kind::View | Kind::Apply | Kind::ApplyDecided | Kind::Save => {
                 let before = self.store.mem.clone();
@@ -905,9 +1184,13 @@ impl Files {
                     let line = &before.blocks[page].parent_id;
                     now.is_live(page) && *line != root() && !now.is_live(line)
                 };
-                if before.pages().iter().any(left) {
+                let left: Vec<_> = before.pages().into_iter().filter(left).collect();
+                if !left.is_empty() {
                     *self.done.entry(LEFT.into()).or_default() += 1;
                 }
+                let gone = before.pages().into_iter().filter(|p| !now.is_live(p));
+                self.let_go.extend(gone.map(|page| page.id().to_string()));
+                (self.left_a_line).extend(left.iter().map(|page| page.id().to_string()));
                 reply
             }
             Kind::SaveRecords => self.records.answer(call, fault),
@@ -958,7 +1241,18 @@ impl Files {
         }) = &reply
             && let Some(changed) = &changed
         {
-            self.file_came_off(call_path.as_ref().unwrap().as_str(), changed, &off.text);
+            let at = call_path.as_ref().unwrap().as_str();
+            self.file_came_off(at, changed, &off.text);
+            if let Some(slot) = &slot_of_change
+                && self.disk.text(&slot.0).is_some()
+                && self.ledger.unreadable.remove(at)
+            {
+                self.disk.unread_slots.insert(slot.0.clone());
+                *(self
+                    .done
+                    .entry("a file that nobody can read came off".into()))
+                .or_default() += 1;
+            }
         }
         if let Reply::Change(FileEnd::Changed {
             came_off: Some(off),
@@ -1019,7 +1313,12 @@ impl Files {
         }
         self.told.append(&mut self.store.told);
         if !hangs {
+            if let (Some(file), Reply::Read(seen)) = (&call_path, &reply) {
+                self.was_read(file.as_str(), seen);
+            }
             self.hub.end(id, reply);
+        } else if let Reply::Change(_) = &reply {
+            self.hung_change = Some((id, reply));
         }
         self.spawn(Vec::new());
     }
@@ -1037,19 +1336,64 @@ impl Files {
                     && !self.ledger.copies.contains(file)
                     && (self.outline(file)).is_some_and(|o| o.page.as_ref() == Some(&expected))
             };
-            if let Some(file) = self.page_files().into_iter().find(has_the_page) {
-                self.ledger.off_with_another_page.insert(off.into());
-                self.ledger.off_the_old_path.insert(file, off.into());
+            if self.page_files().iter().any(has_the_page) {
+                self.ledger
+                    .off_with_another_page
+                    .insert(off.into(), (name.into(), expected.clone()));
                 let count = "a new file came off the old path of a renamed one";
                 *self.done.entry(count.into()).or_default() += 1;
             }
             return;
         };
         if expected != other {
-            self.ledger.off_with_another_page.insert(off.into());
+            let came = (name.to_string(), other.clone());
+            self.ledger.off_with_another_page.insert(off.into(), came);
             self.ledger.written_over.insert(expected, off.into());
             let count = "the file of another page came off a path";
             *self.done.entry(count.into()).or_default() += 1;
+            // A removal: a write that puts a page back is judged in
+            // `text_came_off`.
+            let has_a_file = |file: &String| self.page_at(file).as_ref() == Some(&other);
+            if self.disk.text(name).is_none()
+                && self.store.mem.is_live(&EntityUri::block(&other))
+                && !self.page_files().iter().any(has_a_file)
+            {
+                self.off_the_path_of_a_page(&other, name);
+            }
+        }
+    }
+
+    /// SLOTUNREAD1987: the text of a page is only in a slot that nobody could
+    /// read up to this rest. For Holon a person deleted the file.
+    fn pages_in_unread_slots_went(&mut self) {
+        for slot in self.disk.unread_slots.clone() {
+            if self.ledger.unread_slots.contains_key(&slot) {
+                continue;
+            }
+            let row = (self.records.disk.slots.iter())
+                .find(|row| row.name.0 == slot)
+                .expect("a slot with a text has its row");
+            self.ledger
+                .unread_slots
+                .insert(slot.clone(), row.page.id().into());
+            let off = read_outline(self.disk.text(&slot).unwrap()).unwrap();
+            let Some(page) = off.page.filter(|page| page != row.page.id()) else {
+                continue;
+            };
+            let after = self.files_view();
+            if after.contains_key(&page) {
+                continue;
+            }
+            let mut before = after.clone();
+            before.insert(page.clone(), view_lines(&off.lines));
+            self.ledger.did(Side::Outside, &before, &after);
+            self.ledger.put_at.remove(&page);
+            self.ledger.gone_beside_unreadable.insert(page.clone());
+            let beside = BTreeSet::from([slot]);
+            self.ledger.went_beside.insert(page.clone(), (1, beside));
+            self.ledger.taken.insert(page);
+            let what = "a page went whose text is in a slot that nobody can read";
+            *self.done.entry(what.into()).or_default() += 1;
         }
     }
 
@@ -1094,6 +1438,7 @@ impl Files {
         }
         let store = self.store_view().remove(&page).unwrap_or_default();
         let [expected, off] = [expected, off].map(|text| view_lines(&text.lines));
+        self.ledger.cut_while_written(&page, &expected, &off);
         *self
             .excused
             .entry("a line that a text in a slot lacks stays")
@@ -1174,6 +1519,10 @@ impl Files {
         self.outline(name).filter(|_| !hidden)
     }
 
+    fn page_in(&self, slot: &str) -> Option<String> {
+        read_outline(self.disk.text(slot)?).ok()?.page
+    }
+
     fn page_files(&self) -> Vec<String> {
         let mut files = self.disk.vault_files();
         files.retain(|name| {
@@ -1214,6 +1563,20 @@ impl Files {
         let taken = self.ledger.taken.clone();
         self.ledger.gone_beside_unreadable.extend(taken);
         for name in names {
+            if let Some(page) = self.page_at(name) {
+                // Holon still knows the page at the path that the file had.
+                let is_page =
+                    |text: &str| read_outline(text).is_ok_and(|o| o.page.as_ref() == Some(&page));
+                let went = (self.known.iter())
+                    .filter(|(at, text)| self.disk.text(at).is_none() && is_page(text))
+                    .map(|(at, _)| at.clone());
+                self.ledger.gone_paths.extend(went);
+                self.ledger.gone_beside_unreadable.insert(page);
+            }
+            self.ledger.unreadable_at_rest.remove(name);
+            for (_, files) in self.ledger.went_beside.values_mut() {
+                files.remove(name);
+            }
             self.ledger.unreadable.insert(name.clone());
             self.ledger.were_unreadable.insert(name.clone());
             self.touched.push(path(name));
@@ -1282,6 +1645,29 @@ impl Files {
         self.touched.push(path(name));
     }
 
+    /// A line that the text lacks is no deletion (contract, W3): it stays wanted,
+    /// and only the notice about it has a reason.
+    fn save_late(&mut self, at: usize) -> Option<()> {
+        let slot = self.disk.slots().pop()?.0;
+        let text = self.disk.text(&slot).unwrap();
+        let mut outline = read_outline(text).unwrap();
+        let at = at.checked_rem(outline.lines.len())?;
+        let page = outline.page.clone()?;
+        let shown = self.files_view().remove(&page).unwrap_or_default();
+        for line in outline.lines.drain(at..below(&outline.lines, at).end) {
+            // The old text can be from before Holon gave the line its id.
+            let same = shown.iter().find(|l| l.text == line.text);
+            if let Some(id) = line.id.or_else(|| same?.id.clone()) {
+                self.ledger.line_was_cut(id, &page);
+            }
+            let words = word_list(&line.text).into_iter();
+            (self.ledger.cut).extend(words.map(|word| (word, page.clone())));
+        }
+        self.ledger.came_off.insert(page);
+        let (inode, text) = (self.disk.inode_of(&slot)?, text_with(text, &outline));
+        self.disk.write_inode(inode, &text).then_some(())
+    }
+
     fn edit(&mut self, name: &str, op: Op, at: usize) -> Option<()> {
         let mut outline = self.can_read(name)?;
         let lines = &mut outline.lines;
@@ -1294,13 +1680,19 @@ impl Files {
             return None;
         }
         match op {
-            Op::Append => lines[at].text += &format!(" {}", self.ledger.new_word()),
+            Op::Append => lines[at].text = with_word(&lines[at].text, &self.ledger.new_word()),
+            Op::Replace if is_block_text(&lines[at].text) => {
+                lines[at].text = with_word(&lines[at].text, &self.ledger.new_word());
+            }
             Op::Replace => lines[at].text = self.ledger.new_word(),
+            Op::CutWords if lines[at].text.is_empty() => return None,
+            Op::CutWords => lines[at].text.clear(),
             Op::Add | Op::AddBelow => {
                 let depth = lines.get(at).map_or(0, |l| l.depth);
                 let (to, depth) = match op {
                     _ if lines.is_empty() => (0, 0),
                     Op::Add => (below(lines, at).end, depth),
+                    _ if is_block_text(&lines[at].text) => (at + 1, depth),
                     _ => (at + 1, depth + 1),
                 };
                 lines.insert(to, plain_line(depth, self.ledger.new_word()));
@@ -1348,19 +1740,49 @@ impl Files {
         self.holon(&writes)
     }
 
+    /// Whether the store merges the texts of a line.
+    pub fn merges(&mut self, merges: bool) {
+        self.ledger.no_merge = !merges;
+        self.ports.merge = self.ledger.merge_of_store();
+    }
+
+    /// Holon gets one word more for the line, wherever the line is now.
+    fn type_into(&mut self, line: &OutlineLine) {
+        let id = line.id.as_ref().map(|id| EntityUri::block(id));
+        let Some(block) = id.filter(|id| self.store.mem.is_live(id)) else {
+            *self.done.entry("Typed did nothing".into()).or_default() += 1;
+            return;
+        };
+        let old = self.store.mem.blocks[&block].content.clone();
+        let text = |text: String| BlockWrite::SetField {
+            block: block.clone(),
+            field: BlockWriteField::Content,
+            value: Some(Value::String(text)),
+        };
+        let new = format!("{old} {}", self.ledger.new_word());
+        self.trace
+            .push(format!("  Holon types {new:?} into {block:?}"));
+        let what = match self.hub.open_ids().is_empty() {
+            true => "Typed",
+            false => "Typed beside an open call",
+        };
+        *self.done.entry(what.into()).or_default() += 1;
+        self.holon(&[text(new)]);
+        if planted_faults::fault!(
+            "holon-file-sync::world-the-older-text-of-a-carried-line-stands-alone",
+            false,
+            true
+        ) {
+            self.store.change(&[], &[text(old)]);
+            self.told.append(&mut self.store.told);
+        }
+    }
+
     fn cut(&mut self, name: &str, carried: &[OutlineLine]) {
         let Some(mut outline) = self.outline(name) else {
             return;
         };
-        for line in carried {
-            let Some(at) = find(&outline.lines, line) else {
-                continue;
-            };
-            for more in below(&outline.lines, at) {
-                outline.lines[more].depth -= 1;
-            }
-            outline.lines.remove(at);
-        }
+        take_out(&mut outline, carried);
         self.save(name, &outline);
     }
 
@@ -1368,24 +1790,27 @@ impl Files {
         let mut outline = self
             .outline(name)
             .expect("only Holon acts between the saves");
-        let lines = &mut outline.lines;
-        let at = behind.and_then(|line| find(lines, line));
-        let (to, depth) = at.map_or((lines.len(), 0), |at| {
-            (below(lines, at).end, lines[at].depth)
-        });
-        let top = carried[0].depth;
-        let moved = carried.iter().map(|l| OutlineLine {
-            depth: l.depth - top + depth,
-            ..l.clone()
-        });
-        lines.splice(to..to, moved);
+        let page = outline.page.as_deref().map(EntityUri::block);
+        if let Some(page) = page.filter(|page| self.store.mem.is_live(page)) {
+            let above = self.store.mem.above(&page);
+            let ids = carried.iter().filter_map(|l| l.id.clone());
+            let below = ids.filter(|id| above.iter().any(|b| b.id == EntityUri::block(id)));
+            self.ledger.pasted_below_itself.extend(below);
+        }
+        let there = view_lines(&outline.lines);
+        self.ledger.also_pasted(&there, &view_lines(carried));
+        put_in(&mut outline, behind, carried);
         self.save(name, &outline);
     }
 
     fn carry(&mut self, from_name: &str, to_name: &str, carry: Carried) -> Option<()> {
         let from = self.can_read(from_name)?.lines;
         let to = self.can_read(to_name)?.lines;
-        if from.is_empty() || from_name == to_name {
+        if from.is_empty() {
+            return None;
+        }
+        let one_file = from_name == to_name;
+        if one_file && carry.what == CarryWhat::Copy {
             return None;
         }
         let at = carry.at % from.len();
@@ -1395,24 +1820,58 @@ impl Files {
         };
         let carried = &from[at..end];
         // No text has an id two times.
-        if carried.iter().any(|l| find(&to, l).is_some()) {
+        if !one_file && carried.iter().any(|l| find(&to, l).is_some()) {
             return None;
         }
+        let mut to = to;
+        if one_file {
+            to.retain(|l| !carried.contains(l));
+            // The line stays where it was, or no other one is there.
+            if to.is_empty()
+                || at
+                    .checked_sub(1)
+                    .is_some_and(|at| from[at] == to[carry.to_at % to.len()])
+            {
+                return None;
+            }
+        }
         let behind = to.get(carry.to_at % to.len().max(1));
+        if let Some(Typed::BeforeTheSaves(go)) = carry.typed {
+            self.type_into(&carried[0]);
+            self.do_go(go);
+        }
+        let between = |files: &mut Self| {
+            if let Some(Typed::BetweenTheSaves(go)) = carry.typed {
+                files.do_go(go);
+                files.type_into(&carried[0]);
+            }
+            files.do_go(carry.between);
+        };
         let cuts = carry.what != CarryWhat::Copy;
         if !cuts {
             self.ledger.second_made(&view_lines(carried));
         }
-        if cuts && !carry.paste_first {
-            self.cut(from_name, carried);
-            self.do_go(carry.between);
+        if one_file && carry.paste_first {
+            let mut outline = self.outline(from_name)?;
+            take_out(&mut outline, carried);
+            put_in(&mut outline, behind, carried);
+            self.save(from_name, &outline);
+        } else {
+            if cuts && !carry.paste_first {
+                self.cut(from_name, carried);
+                between(self);
+            }
+            // Holon can have taken the file away.
+            self.disk.text(to_name)?;
+            self.paste(to_name, behind, carried);
+            if cuts && carry.paste_first {
+                between(self);
+                self.cut(from_name, carried);
+            }
         }
-        // Holon can have taken the file away.
-        self.disk.text(to_name)?;
-        self.paste(to_name, behind, carried);
-        if cuts && carry.paste_first {
-            self.do_go(carry.between);
-            self.cut(from_name, carried);
+        if let Some(Typed::AfterTheSaves(go)) = carry.typed {
+            self.do_go(go);
+            self.type_into(&carried[0]);
         }
         Some(())
     }
@@ -1440,6 +1899,39 @@ impl Files {
         None
     }
 
+    fn hold_removal(&mut self) -> Option<()> {
+        for _ in 0..STEP_GUARD {
+            let calls = self.free_calls();
+            let removal = |id: &&u64| self.hub.open_kind(**id) == Kind::RemoveSlot;
+            self.held = calls.iter().find(removal).copied();
+            if self.held.is_some() {
+                self.ledger.hung.push(None);
+                return Some(());
+            }
+            self.do_go(1);
+        }
+        None
+    }
+
+    /// A job keeps a copy, and one more listing ends before this call does.
+    fn list_before_the_keep_ends(&mut self) {
+        let open = |files: &Self, kind| {
+            let calls = files.free_calls();
+            calls.iter().any(|id| files.hub.open_kind(*id) == kind)
+        };
+        for _ in 0..STEP_GUARD {
+            if open(self, Kind::Keep) {
+                break;
+            }
+            self.do_go(1);
+        }
+        assert!(open(self, Kind::Keep), "no job keeps a copy");
+        self.tell(Event::WatchLost);
+        assert!(open(self, Kind::List), "no listing beside the job");
+        self.fails(Kind::List, Fault::None);
+        assert!(open(self, Kind::Keep), "the copy is kept already");
+    }
+
     /// Before a step and a judge: the new files that have a page now.
     fn adopt(&mut self) {
         for name in self.ledger.new_files.clone() {
@@ -1456,8 +1948,13 @@ impl Files {
                 **other != name && names.get(*other).is_some_and(|n| n.as_ref() == Some(&page))
             };
             let twins = Vec::from_iter(self.ledger.new_files.iter().filter(twin).cloned());
+            if self.ledger.has_path(&name, &page) {
+                self.ledger.both_made(&page);
+                *self.excused.entry(judge::ONE_PATH).or_default() += 1;
+            }
             self.ledger.has_a_page(&name, &page, &twins);
         }
+        self.new_texts_end();
         for copy in self.ledger.twins.clone() {
             let notices = self.core.as_ref().map_or(Vec::new(), FileSync::notices);
             let refused_for_it = |n: &Notice| match (&n.about, &n.what) {
@@ -1511,12 +2008,16 @@ impl Files {
         };
         let old =
             (self.lost.iter().rev().find_map(was)).filter(|_| !self.lost_copies.contains(name));
+        let old = old.filter(|p| self.store.mem.is_live(&EntityUri::block(p)));
+        let lost_id = (page.is_none())
+            .then(|| self.lost_id(name, &outline))
+            .flatten();
         // The person moved the file of the page away: this one is a new page
         // (NEWATOLDPATH1987).
         let moved = |p: &String| {
             (self.page_files().iter()).any(|file| self.page_at(file).as_ref() == Some(p))
         };
-        let old = old.filter(|p| self.store.mem.is_live(&EntityUri::block(p)) && !moved(p));
+        let old = old.filter(|p| !moved(p));
         let old = old
             .or_else(|| self.page_that_was_at(name))
             .filter(|_| page.is_none());
@@ -1531,7 +2032,115 @@ impl Files {
         }
         self.ledger.did(Side::Outside, &before, &self.files_view());
         self.touched.push(path(name));
+        if let Some(lost) = lost_id.filter(|_| self.ledger.new_files.contains(name)) {
+            let copy = self.last_file_of(name, &lost.page).expect("it has the id");
+            if self.refused_copies.get(&copy) == Some(&lost.page) {
+                self.loses_its_id(name, &copy, lost);
+                *self.excused.entry(LOST_ITS_ID).or_default() += 1;
+            } else {
+                self.either.insert(name.into(), lost);
+                *self.excused.entry(BEFORE_THE_END).or_default() += 1;
+            }
+        }
+        self.pages_at_new_files();
         Some(())
+    }
+
+    /// The file that has the page while none is at `name`.
+    fn last_file_of(&self, name: &str, page: &str) -> Option<String> {
+        self.page_files().into_iter().find(|file| {
+            file != name
+                && !self.ledger.copies.contains(file)
+                && self.page_at(file).as_deref() == Some(page)
+        })
+    }
+
+    /// `None`: Holon saw that the path was empty, or it did not read the copy
+    /// while it was one. Then the text at the path is a new page.
+    fn lost_id(&self, name: &str, new: &Outline) -> Option<LostId> {
+        let mut texts = (self.left_paths.iter().rev()).filter(|(path, _)| path == name);
+        let last = &texts.clone().next()?.1;
+        let page = texts.find_map(|(_, text)| page_in(text))?;
+        let copy = self.last_file_of(name, &page)?;
+        let read = [&self.read_copies, &self.refused_copies]
+            .iter()
+            .any(|copies| copies.get(&copy) == Some(&page));
+        let live = self.store.mem.is_live(&EntityUri::block(&page));
+        (read && live && !self.gone_seen.contains(name)).then(|| LostId {
+            had: view_lines(&read_outline(last).unwrap().lines),
+            in_store: self.store_view().remove(&page).unwrap(),
+            new: view_lines(&new.lines),
+            page,
+        })
+    }
+
+    /// For Holon the text at the path only lost the id: it stays the file of
+    /// the page, and the copy stays one.
+    fn loses_its_id(&mut self, name: &str, copy: &str, lost: LostId) {
+        let LostId {
+            page,
+            had,
+            in_store,
+            new,
+        } = lost;
+        self.stands_for(name, &page);
+        let in_copy = view_lines(&self.outline(copy).unwrap().lines);
+        self.ledger
+            .is_still_a_copy(&page, copy, in_copy, [had.clone(), in_store].concat());
+        let [had, new] = [had, new].map(|lines| View::from([(page.clone(), lines)]));
+        self.ledger.did(Side::Outside, &had, &new);
+    }
+
+    /// The store or the id in the file shows which end the new texts of
+    /// `either` have.
+    fn new_texts_end(&mut self) {
+        for (name, lost) in std::mem::take(&mut self.either) {
+            if !self.ledger.new_files.contains(&name) {
+                if self.ledger.adopted.contains_key(&name) {
+                    *self.excused.entry(THEN_A_NEW_ONE).or_default() += 1;
+                }
+                continue;
+            }
+            let key = BTreeSet::from([new_key(&name)]);
+            let own = |w: &String| self.ledger.tokens.get(w).is_some_and(|t| t.at == key);
+            let store = self.store_view().remove(&lost.page).unwrap_or_default();
+            let is_page = self
+                .outline(&name)
+                .is_some_and(|o| o.page.as_ref() == Some(&lost.page))
+                || store
+                    .iter()
+                    .flat_map(|l| word_list(&l.text))
+                    .any(|w| own(&w));
+            match self.last_file_of(&name, &lost.page) {
+                Some(copy) if is_page => {
+                    self.loses_its_id(&name, &copy, lost);
+                    *self.excused.entry(THEN_ITS_PAGE).or_default() += 1;
+                }
+                Some(_) => _ = self.either.insert(name, lost),
+                None => {}
+            }
+        }
+    }
+
+    /// After a new file or a new page: see [`Ledger::same_path`].
+    fn pages_at_new_files(&mut self) {
+        let files = self.page_files();
+        let with_file: BTreeSet<String> = files.iter().filter_map(|f| self.page_at(f)).collect();
+        let no_page = |f: &&String| self.outline(f).is_some_and(|o| o.page.is_none());
+        let mem = &self.store.mem;
+        let mut same = Vec::new();
+        for name in self.ledger.new_files.iter().filter(no_page) {
+            for page in mem.children.get(&root()).into_iter().flatten() {
+                let title = &mem.blocks[page].content;
+                let path = format!("{}.outline", ledger::file_name(title));
+                if path == *name && !with_file.contains(page.id()) {
+                    same.push((name.clone(), page.id().to_string()));
+                }
+            }
+        }
+        for (name, page) in same {
+            self.ledger.same_path.entry(name).or_default().insert(page);
+        }
     }
 
     /// The page that Holon last read at this path, when no file is left of it.
@@ -1558,6 +2167,9 @@ impl Files {
         let title = self.outline(name).expect("a file with a text").title;
         self.ledger.has_a_page(name, page, &[]);
         self.ledger.taken.remove(page);
+        if let Some((_, must)) = self.ledger.put_at.get_mut(page) {
+            *must = false;
+        }
         let stem = judge::stem(name).to_string();
         self.ledger
             .can_be_called(page, title.into_iter().chain([stem]));
@@ -1569,7 +2181,22 @@ impl Files {
     /// A person put the file of `other` over the one of `page`, and an open
     /// write of Holon put `page` back there (SLOTOFOTHERPAGE1987).
     fn page_stands_again(&mut self, page: &str, name: &str, other: &str) {
-        let was_copy = self.ledger.stands_again(page, name);
+        let has_its_file = |file: &String| {
+            file != name
+                && !self.ledger.copies.contains(file)
+                && self.page_at(file).as_deref() == Some(page)
+        };
+        let own = self.page_files().into_iter().find(has_its_file);
+        let renamed = own.is_some();
+        if let Some(own) = own {
+            // It is a second file from now on.
+            let in_own = view_lines(&self.outline(&own).unwrap().lines);
+            let of_page = self.store_view().remove(page).unwrap_or_default();
+            self.ledger.is_still_a_copy(page, &own, in_own, of_page);
+            let what = "Holon wrote a page over the file that a person exchanged with its own";
+            *self.done.entry(what.into()).or_default() += 1;
+        }
+        let was_copy = self.ledger.stands_again(page, name, renamed);
         if was_copy {
             return;
         }
@@ -1578,8 +2205,26 @@ impl Files {
                 self.ledger.only_the_copy_is_left(other, &copy);
             }
             Some(_) => self.copy_decides(other, name),
-            None => _ = self.ledger.taken.insert(other.into()),
+            None => self.off_the_path_of_a_page(other, name),
         }
+    }
+
+    /// Holon took the only file of `other` off the path `name`, not the person:
+    /// the page gets a file again (OPENOVER1987).
+    fn off_the_path_of_a_page(&mut self, other: &str, name: &str) {
+        let of_other = |text: &str| {
+            read_outline(text).is_ok_and(|outline| outline.page.as_deref() == Some(other))
+        };
+        let was_at = self.known.iter().filter(|(_, text)| of_other(text));
+        let was_at = Vec::from_iter(was_at.map(|(name, _)| name.clone()));
+        let title = self.title(other).expect("the page is in the store");
+        self.ledger
+            .can_be_called(other, [ledger::file_name(&title).to_string()]);
+        self.ledger.gone_paths.extend(was_at);
+        let put_at = (judge::stem(name).to_string(), true);
+        self.ledger.put_at.insert(other.into(), put_at);
+        let what = "Holon took the file of a page off the path of another one";
+        *self.done.entry(what.into()).or_default() += 1;
     }
 
     /// The person takes this file away, by a deletion or with another file.
@@ -1598,11 +2243,17 @@ impl Files {
         let page = self.page_at(name).unwrap();
         self.ledger.adopted.remove(name);
         let text = self.disk.text(name).unwrap().to_string();
-        self.lost.push((name.into(), text));
+        self.lost.push((name.into(), text.clone()));
         let was_copy = self.ledger.copies.contains(name);
         match was_copy {
-            true => _ = self.lost_copies.insert(name.into()),
-            false => _ = self.lost_copies.remove(name),
+            true => {
+                self.lost_copies.insert(name.into());
+                self.left_paths.retain(|(path, _)| path != name);
+            }
+            false => {
+                self.lost_copies.remove(name);
+                self.left_paths.push((name.into(), text));
+            }
         }
         self.disk.remove(name);
         let copy = self.copy_of(&page).filter(|_| !was_copy);
@@ -1624,7 +2275,15 @@ impl Files {
                     if !(self.ledger.unreadable.is_empty() && self.ledger.hung_reads.is_empty()) {
                         self.ledger.gone_beside_unreadable.insert(page.clone());
                     }
-                    self.ledger.taken.insert(page.clone());
+                    let mut beside = &self.ledger.unreadable & &self.ledger.unreadable_at_rest;
+                    beside
+                        .retain(|f| !self.disk.placeholders.contains(f) && !self.disk.is_closed(f));
+                    if !beside.is_empty() {
+                        let went = self.ledger.went_beside.entry(page.clone()).or_default();
+                        went.0 += 1;
+                        went.1 = beside;
+                    }
+                    self.ledger.file_went(&page);
                 }
                 if copy.is_some() {
                     self.copy_decides(&page, name);
@@ -1673,9 +2332,6 @@ impl Files {
         self.ledger.taken.remove(&page);
         self.ledger.back.insert(page.clone(), name.into());
         let store = self.store_view();
-        if !store.contains_key(&page) && !self.ledger.holon_deleted(&page) {
-            self.back_as_new.insert(page.clone());
-        }
         // OLDFILEBACK1987, for each line. A page that went lives again with all
         // its lines in a file with another text, and in one that comes after
         // Holon saw that the old one is gone.
@@ -1785,6 +2441,13 @@ impl Files {
             self.touched.extend([path(old), path(new)]);
         }
         self.ledger.renamed(paths);
+        self.either = std::mem::take(&mut self.either)
+            .into_iter()
+            .map(|(name, lost)| {
+                let new = paths.iter().find(|(old, _)| *old == name);
+                (new.map_or(name, |(_, new)| new.clone()), lost)
+            })
+            .collect();
         for (_, new) in paths {
             if self.outline(new).unwrap().page.is_none()
                 && let Some(page) = self.page_that_was_at(new)
@@ -1832,21 +2495,83 @@ impl Files {
         Some(())
     }
 
+    fn put_under(&mut self, page: &str, parent: &str) -> Option<()> {
+        let [page, parent] = [page, parent].map(EntityUri::block);
+        let mem = &self.store.mem;
+        if !mem.is_live(&page) || !mem.is_live(&parent) {
+            return None;
+        }
+        if mem.blocks[&page].parent_id == parent {
+            return None;
+        }
+        let place = Place {
+            after: mem.children.get(&parent).and_then(|c| c.last().cloned()),
+            parent: parent.clone(),
+        };
+        let write = BlockWrite::Move {
+            block: page.clone(),
+            place,
+        };
+        self.holon(&[write])?;
+        if planted_faults::fault!(
+            "holon-file-sync::world-a-moved-page-goes-back-to-its-older-place",
+            false,
+            true
+        ) {
+            let place = self.store.mem.last_place();
+            let block = page.clone();
+            let back = BlockWrite::Move { block, place };
+            self.store.change(&[], &[back]);
+            self.told.append(&mut self.store.told);
+        }
+        self.under.insert(page, vec![parent]);
+        let blocks = &self.store.mem.blocks;
+        for above in self
+            .under
+            .values_mut()
+            .filter(|a| blocks.contains_key(&a[0]))
+        {
+            above.truncate(1);
+            while let Some(block) = blocks.get(&above[above.len() - 1]) {
+                above.push(block.parent_id.clone());
+            }
+        }
+        Some(())
+    }
+
     fn holon_edit(&mut self, page: &str, op: Op, at: usize) -> Option<()> {
         let page = EntityUri::block(page);
         if !self.store.mem.is_live(&page) {
             return None;
         }
         let word = match op {
-            Op::Delete => String::new(),
+            Op::Delete | Op::CutWords => String::new(),
             _ => self.ledger.new_word(),
         };
+        let lines = self.store.mem.subtree(&page).split_off(1);
+        if let Some(line) = lines.get(at % lines.len().max(1))
+            && matches!(op, Op::Append | Op::Replace)
+            && is_block_text(&shown_text(&line.block))
+        {
+            let text = with_word(&shown_text(&line.block), &word);
+            let content = match line.block.content_type {
+                ContentType::Text => text.as_str(),
+                ContentType::Source => &text[SOURCE.len()..],
+                ContentType::Image => &text[IMAGE.len()..text.len() - 2],
+            };
+            return self.holon(&[BlockWrite::SetField {
+                block: line.block.id.clone(),
+                field: BlockWriteField::Content,
+                value: Some(Value::String(content.into())),
+            }]);
+        }
         let op = match op {
             Op::Append => HolonOp::Append,
             Op::Replace => HolonOp::Edit,
             Op::Add => HolonOp::AddAfter,
             Op::AddBelow => HolonOp::AddChild,
             Op::Delete => HolonOp::Delete,
+            Op::CutWords => HolonOp::CutWords,
         };
         let writes = holon_writes(&self.store, &page, op, at, 0, &word)?;
         self.holon(&writes)
@@ -1880,6 +2605,94 @@ impl Files {
             return None;
         }
         self.holon(&[BlockWrite::Move { block: line, place }])
+    }
+
+    /// A new source block or image with new words, as the test writes it.
+    fn new_block(&mut self, kind: BlockKind) -> String {
+        let word = self.ledger.new_word();
+        if kind == BlockKind::Image {
+            return format!("{IMAGE}{word}.png]]");
+        }
+        let line_end = if is_org() { '\n' } else { ' ' };
+        format!("{SOURCE}{word}{line_end}{}", self.ledger.new_word())
+    }
+
+    fn put_block(&mut self, name: &str, at: usize, kind: BlockKind) -> Option<()> {
+        assert_ne!(kind, BlockKind::SourceOfItsPlace, "only Holon makes one");
+        let mut outline = self.can_read(name)?;
+        let depth = outline.lines.get(at)?.depth + 1;
+        let block = plain_line(depth, self.new_block(kind));
+        outline.lines.insert(at + 1, block);
+        self.save(name, &outline);
+        Some(())
+    }
+
+    fn holon_block(&mut self, page: &str, at: usize, last: bool, kind: BlockKind) -> Option<()> {
+        let lines = self.store.mem.subtree(&EntityUri::block(page)).split_off(1);
+        let parent = lines.get(at)?.block.id.clone();
+        let children = lines.iter().filter(|l| l.place.parent == parent);
+        let after = children.last().filter(|_| last).map(|l| l.block.id.clone());
+        let text = self.new_block(kind);
+        let place = if kind == BlockKind::Image {
+            "img"
+        } else {
+            "src"
+        };
+        let id = EntityUri::block(&format!("{}::{place}::0", parent.id()));
+        let mut block = match is_org() {
+            true => org_block(&parent, &text),
+            false => Block::new_text(id, parent.clone(), text),
+        };
+        if kind == BlockKind::Source {
+            block.id = EntityUri::block(&format!("s{}", self.ledger.new_word()));
+        }
+        self.holon(&[BlockWrite::Create {
+            block: Box::new(StoredBlock {
+                block,
+                place: Place { parent, after },
+            }),
+            moved_from: None,
+        }])
+    }
+
+    /// In one save: the headline, and the block that stood below it, now below
+    /// another one.
+    fn paste_block(&mut self, from_name: &str, to_name: &str, paste: PastedBlock) -> Option<()> {
+        let from = self.can_read(from_name)?.lines;
+        let carried = from.get(paste.at..paste.at + 2)?;
+        let [head, block] = carried else {
+            unreachable!("two lines");
+        };
+        if !is_block_text(&block.text) {
+            return None;
+        }
+        let e = plain_line(head.depth, self.ledger.new_word());
+        let mut text = block.text.clone();
+        if paste.edited {
+            text = with_word(&text, &self.ledger.new_word());
+        }
+        let block = OutlineLine {
+            text,
+            ..block.clone()
+        };
+        if paste.how == PasteHow::Copy {
+            self.ledger.second_made(&view_lines(carried));
+        }
+        if paste.how == PasteHow::CutFirst {
+            self.cut(from_name, carried);
+            self.do_go(paste.between);
+        }
+        let head = head.clone();
+        let carried_there = match paste.below_new {
+            true => vec![head, e, block],
+            false => vec![block, head],
+        };
+        self.paste(to_name, None, &carried_there);
+        if paste.how == PasteHow::PasteFirst {
+            self.do_go(paste.between);
+            self.cut(from_name, carried);
+        }
+        Some(())
     }
 
     /// The names of the draw: `#n` is the file n of those that a person can
@@ -1927,14 +2740,17 @@ impl Files {
             .push(format!("{:?} STEP {step:?}", self.now.awake));
         let (first, second) = match step {
             Step::Edit(a, ..)
+            | Step::PutBlock(a, ..)
             | Step::ShiftIn(a, _)
             | Step::DeleteFile(a)
             | Step::NewFile(a, _)
+            | Step::OldText(a)
             | Step::Readable(a, _)
             | Step::Conflict(a, _)
             | Step::Placeholder(a, _) => (a, ""),
             Step::Rename(a, b) | Step::Exchange(a, b) | Step::CopyFile(a, b) => (a, b),
             Step::Carry(carry) => (carry.from, carry.to),
+            Step::PasteBlock(paste) => (paste.from, paste.to),
             _ => ("", ""),
         };
         let first = self.name(first, "");
@@ -1945,29 +2761,38 @@ impl Files {
         }
         let (page, to_page) = match step {
             Step::Holon(page, ..)
+            | Step::HolonBlock(page, ..)
             | Step::DeletePage(page)
             | Step::ShiftHolon(page, _)
             | Step::NewPageBelow(page, ..)
             | Step::Name(page, _) => (page, ""),
-            Step::Move { page, to, .. } => (page, to),
+            Step::Move { page, to, .. } | Step::Under(page, to) => (page, to),
             _ => ("", ""),
         };
         let [page, to_page] = [page, to_page].map(|name| self.page_name(name));
         if !page.is_empty() {
             self.trace.push(format!("  of {page} {to_page}"));
         }
-        self.met
-            .extend([first, second, &page, &to_page].map(String::from));
         let there = |files: &Self, name: &str| files.disk.text(name).is_some();
         let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         let did = match step {
             Step::Edit(_, op, at) => self.edit(first, op, at),
             Step::Carry(carry) => self.carry(first, second, carry),
+            Step::PutBlock(_, at, kind) => self.put_block(first, at, kind),
+            Step::HolonBlock(_, at, last, kind) => self.holon_block(&page, at, last, kind),
+            Step::PasteBlock(paste) => self.paste_block(first, second, paste),
             Step::Rename(..) => {
                 let open = !self.disk.is_closed(first) && !self.disk.is_closed(second);
                 let can = open && there(self, first) && first != second && !second.is_empty();
                 can.then(|| {
                     if there(self, second) {
+                        let over_its_copy = self.ledger.copies.contains(second)
+                            && !self.ledger.new_files.contains(first)
+                            && self.page_at(first) == self.page_at(second);
+                        if over_its_copy {
+                            let text = self.disk.text(first).unwrap().to_string();
+                            self.left_paths.push((first.into(), text));
+                        }
                         self.lose_file(second);
                     }
                     self.rename(&[pair(first, second)]);
@@ -1991,9 +2816,13 @@ impl Files {
                 });
                 (!paths.is_empty() && free).then(|| self.rename(&paths))
             }
-            Step::Readable(_, true) => self.ledger.unreadable.remove(first).then(|| {
-                self.touched.push(path(first));
-            }),
+            Step::Readable(_, true) => {
+                let slots = !std::mem::take(&mut self.disk.unread_slots).is_empty();
+                self.ledger.unread_slots.clear();
+                (self.ledger.unreadable.remove(first) || slots).then(|| {
+                    self.touched.push(path(first));
+                })
+            }
             Step::Readable(_, false) => {
                 there(self, first).then(|| self.nobody_can_read(&[first.to_string()]))
             }
@@ -2013,7 +2842,9 @@ impl Files {
             Step::NewPage(title) => {
                 let place = self.store.mem.last_place();
                 let (writes, _) = self.page_with(title, &[0], place);
-                self.holon(&writes)
+                let did = self.holon(&writes);
+                self.pages_at_new_files();
+                did
             }
             Step::NewPageBelow(_, title, at) => {
                 let lines = page_lines(&self.store, &EntityUri::block(&page));
@@ -2035,6 +2866,33 @@ impl Files {
             Step::Holon(_, op, at) => self.holon_edit(&page, op, at),
             Step::Move { at, to_at, .. } => self.holon_move(&page, at, &to_page, to_at),
             Step::DeletePage(_) => self.delete_page(&page),
+            Step::HangEnds(good) => self.hung_change.take().map(|(id, reply)| {
+                let file = self.ledger.hung.pop().expect("this change hangs");
+                self.ledger.hung.clear();
+                let reply = match good {
+                    true => reply,
+                    false => {
+                        let reason = "the change that hung failed".to_string();
+                        self.ledger.failed.push((file, reason.clone()));
+                        Reply::Change(FileEnd::NotKnown(Reason(reason)))
+                    }
+                };
+                self.hub.end(id, reply);
+                self.spawn(Vec::new());
+            }),
+            Step::HoldRemoval => self.hold_removal(),
+            Step::RemovalEnds => self.held.take().map(|id| {
+                while self.hub.open_ids().contains(&id) {
+                    self.release(id, false, Fault::None);
+                }
+                let hung = &mut self.ledger.hung;
+                let held = hung.iter().position(Option::is_none);
+                hung.remove(held.expect("the held call hangs"));
+            }),
+            Step::OldText(_) => self.disk.slots().first().cloned().map(|slot| {
+                let old = read_outline(self.disk.text(&slot.0).unwrap()).unwrap();
+                self.save(first, &old);
+            }),
             Step::NoSwap => Some(self.disk.no_swap = true),
             Step::Name(_, new) => {
                 let block = EntityUri::block(&page);
@@ -2051,8 +2909,10 @@ impl Files {
                 })
             }
             Step::Called(page, name) => Some(self.is_called(page, name)),
+            Step::Under(..) => self.put_under(&page, &to_page),
             Step::ShiftIn(_, shift) => self.shift_in(first, shift),
             Step::ShiftHolon(_, shift) => self.shift_holon(&page, shift),
+            Step::SaveLate(at) => self.save_late(at),
             Step::Lose => (!self.touched.is_empty()).then(|| {
                 self.touched.clear();
                 self.messages_lost = true;
@@ -2079,6 +2939,14 @@ impl Files {
                 Some(())
             }
             Step::CrashOldRecords(commits) => self.lose_records(commits),
+            Step::CrashWithoutFile(page) => self.crash_without_file(page),
+            Step::Hidden(page) => {
+                let hidden = BTreeMap::from_iter(hidden_of(&self.store.mem));
+                let trace = self.trace.join("\n");
+                let began = format!("secret of {page}");
+                assert_eq!(hidden.get(page), Some(&began), "{page}\n{trace}");
+                Some(())
+            }
             Step::Rest => unreachable!("run does the rests"),
         };
         self.stand_in();
@@ -2091,6 +2959,28 @@ impl Files {
     fn title(&self, page: &str) -> Option<String> {
         let page = EntityUri::block(page);
         (self.store.mem.is_live(&page)).then(|| self.store.mem.subtree(&page)[0].block.title())
+    }
+
+    fn crash_without_file(&mut self, page: &str) -> Option<()> {
+        self.ledger.holon_listened();
+        let limit = self.now.awake + LAST_PART;
+        loop {
+            let has_record = (self.records.disk.files.iter()).any(|r| r.page.id() == page);
+            let mut files = self.page_files().into_iter();
+            let has_file = files.any(|file| self.page_at(&file).as_deref() == Some(page));
+            if !has_record && !has_file {
+                break;
+            }
+            if !self.go(false) && !self.go_on(limit) {
+                return None;
+            }
+        }
+        assert!(
+            self.store_view().contains_key(page),
+            "{page} left the store"
+        );
+        self.crash(0);
+        Some(())
     }
 
     fn is_called(&mut self, page: &str, name: &str) {
@@ -2137,12 +3027,14 @@ impl Files {
         self.disk.create(to, &text);
         self.ledger.copies.insert(to.into());
         // A program that saves by a rename and a new file does the same, so the
-        // path decides.
-        let read_here = self
-            .known
-            .get(to)
-            .map(|text| read_outline(text).unwrap().page);
-        if read_here.is_some_and(|read| read == page) {
+        // path decides. Nobody can tell the two apart when Holon read the page only
+        // at a third path.
+        let read_at = |path: &str| {
+            let text = self.known.get(path);
+            text.is_some_and(|text| read_outline(text).unwrap().page == page)
+        };
+        let read_before = (page.as_ref()).is_some_and(|page| self.known_of_page.contains_key(page));
+        if read_at(to) || read_before && !read_at(from) {
             self.ledger.twins.insert(to.into());
         }
         self.ledger.were_copies.insert(to.into());
@@ -2164,13 +3056,15 @@ impl Files {
             may_double: self.ledger.may_double.clone(),
             both_named: self.ledger.both_named(),
             known: self.known.clone(),
+            untold: (self.touched.iter())
+                .map(|file| file.as_str().to_string())
+                .collect(),
             known_of_page: self.known_of_page.clone(),
             conflicts,
             never_listed,
             placeholders: self.disk.placeholders.clone(),
             closed: self.disk.closed.clone(),
-            met: self.met.clone(),
-            back_as_new: self.back_as_new.clone(),
+            let_go: self.let_go.clone(),
             unwanted: (self.off_a_live_page.iter())
                 .filter(|text| self.is_unwanted(text))
                 .cloned()
@@ -2179,8 +3073,13 @@ impl Files {
                 .filter(|row| matches!(row.why, WhyNoFile::Going { .. }))
                 .map(|row| row.page.id().to_string())
                 .collect(),
+            slots: (self.disk.slots().iter())
+                .filter_map(|slot| Some(self.disk.text(&slot.0)?.to_string()))
+                .collect(),
+            left_a_line: self.left_a_line.clone(),
             ..Seen::default()
         };
+        seen.find_cuts(&self.ledger);
         for page in self.store.mem.pages() {
             let block = &self.store.mem.blocks[&page];
             seen.titles
@@ -2222,9 +3121,16 @@ impl Files {
             self.pass(LAST_PART);
         }
         self.adopt();
+        self.pages_in_unread_slots_went();
         self.ledger.failed.clear();
         self.ledger.at_rest();
         let seen = self.seen();
+        let double = self.ledger.stays_double(&seen.store);
+        if double > 0 {
+            *(self.excused)
+                .entry("a line that a person cut while Holon wrote its file stays (CUTINSLOT1987)")
+                .or_default() += double;
+        }
         self.trace.push(format!("notices {:?}", seen.notices));
         let told = |is: &dyn Fn(&Notice) -> bool| seen.notices.iter().any(is);
         let beside = [
@@ -2243,7 +3149,29 @@ impl Files {
         for (what, _) in beside.into_iter().filter(|(_, is)| *is) {
             *self.done.entry(what.into()).or_default() += 1;
         }
+        let two_texts = self.ledger.two_texts_stay(&seen.store);
         let mut broken = std::mem::take(&mut self.without_reason);
+        for (page, id) in two_texts {
+            match judge::told_once_that_it_stays(&id, &page, &seen) {
+                Some(told) => *self.excused.entry(told).or_default() += 1,
+                None => broken.push((7, format!("{}{id} on {page}", judge::TWO_TEXTS))),
+            }
+        }
+        for (page, above) in &self.under {
+            let blocks = &self.store.mem.blocks;
+            // A page that goes leaves the page below it at its own place.
+            let place = above
+                .iter()
+                .find(|a| **a == root() || blocks.contains_key(a));
+            let is = blocks.get(page).map(|b| &b.parent_id);
+            if is.is_some() && is != place {
+                let why = format!(
+                    "{}{page:?} is at {is:?}, not at {place:?}",
+                    judge::PAGE_PLACE
+                );
+                broken.push((3, why));
+            }
+        }
         broken.extend(judge(&seen, &self.ledger, &mut self.excused));
         let there = self.disk.slots();
         let rows = self.records.disk.slots.iter().map(|row| &row.name);

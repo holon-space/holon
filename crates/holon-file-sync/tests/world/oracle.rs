@@ -45,6 +45,12 @@ pub const ID_TAKEN_OFF: &str =
 
 pub const OWN_WRITE_DELETED: &str = "a program saves its old typing one more time, Holon deleted the line, and the write that the start found open had the word";
 
+pub const IN_QUESTION: &str =
+    "only the last sync has it, and the user is asked about the missing file";
+
+pub const BACK_AFTER_OLD_WINDOW: &str =
+    "Holon brings a page back without a synced word that an old window saved over";
+
 /// Why a word may be absent at rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Why {
@@ -143,6 +149,7 @@ impl Word {
                 self.taken_by = Some((by, program, over, slot));
             }
             Happened::SavedAsOpened(program, unread) if self.typed_over_by(program, unread) => {
+                self.by_editor = true;
                 self.kept_over = self.taken_by.clone().unwrap().2;
             }
             Happened::PutBack | Happened::SavedAsOpened(..) => {
@@ -312,6 +319,9 @@ pub struct Ledger {
     /// Holon words that a program brought back into the file, and that a save
     /// of another one took out before the core was told.
     pub two_programs: u64,
+    /// Words that stay away when Holon brings the page back, because an old
+    /// window that never read them had saved over them.
+    pub back_after_old_window: u64,
     /// Words of a program that Holon typed over in the store, and that the
     /// program saved one more time from its typing before that.
     pub old_typing: u64,
@@ -332,6 +342,9 @@ pub struct Ledger {
     /// Words that stood more often than allowed at an earlier rest, as a
     /// quality result: how many times more.
     pub twice_known: BTreeMap<String, usize>,
+    /// The words of the last sync of a page whose question about its missing
+    /// file stands: the answer gives them back.
+    pub in_question: BTreeSet<String>,
     /// The words that were absent at a rest by an excuse alone, and which.
     pub absent_by: BTreeMap<String, String>,
 }
@@ -368,7 +381,7 @@ fn line_words(line: &super::format::OutlineLine) -> BTreeSet<String> {
 /// Each line of `saved` with `word` has an id, and has no word that the line
 /// with this id lacked in `opened`: the program typed nothing there that it
 /// still holds.
-fn as_opened(word: &str, opened: &str, saved: &str) -> bool {
+pub fn as_opened(word: &str, opened: &str, saved: &str) -> bool {
     let (Ok(opened), Ok(saved)) = (read_outline(opened), read_outline(saved)) else {
         return false;
     };
@@ -906,15 +919,18 @@ impl Ledger {
     /// The end of the process: Holon words that no saved store and no file
     /// hold. `saved_all`: a word that Holon brought back must be saved.
     /// `unchanged`: the words of the lines that the page has as at the last
-    /// sync; the saved deletion of such a line goes on. `true`: a word that
-    /// Holon brought back is lost.
+    /// sync; the saved deletion of such a line goes on. `deleted`: the words
+    /// that the saved store shows as deleted. The words that Holon brought back
+    /// and that are lost: the ones on no disk, and the ones that only their
+    /// saved deletion takes away, while a file has them as at the last sync.
     pub fn crash(
         &mut self,
         saved_store: &BTreeSet<String>,
         disk: &SimDisk,
         saved_all: bool,
         unchanged: &BTreeSet<String>,
-    ) -> bool {
+        deleted: &BTreeSet<String>,
+    ) -> [usize; 2] {
         let words = |changed_only: bool| -> BTreeSet<String> {
             disk.names
                 .values()
@@ -926,22 +942,22 @@ impl Ledger {
         // A line that Holon brought back is not saved by the file that came off
         // before it was deleted.
         let (on_disk, changed) = (words(false), words(true));
-        let lost: Vec<String> = self
-            .words
-            .iter()
-            .filter(|(word, w)| {
-                let on_disk = if w.back { &changed } else { &on_disk };
-                w.side == Side::Holon
-                    && !(w.back && saved_all)
-                    && !saved_store.contains(*word)
-                    && (!on_disk.contains(*word) || w.back && unchanged.contains(*word))
-            })
-            .map(|(word, _)| word.clone())
-            .collect();
-        let back = |w: &String| self.words[w].back && self.words[w].excused.is_none();
-        let any_back = lost.iter().any(back);
-        self.excuse(lost, Why::Crash);
-        any_back
+        let mut lost = [Vec::new(), Vec::new()];
+        for (word, w) in &self.words {
+            if w.side != Side::Holon || w.back && saved_all || saved_store.contains(word) {
+                continue;
+            }
+            let as_synced = !changed.contains(word) || unchanged.contains(word);
+            if !on_disk.contains(word) {
+                lost[0].push(word.clone());
+            } else if w.back && as_synced && deleted.contains(word) {
+                lost[1].push(word.clone());
+            }
+        }
+        let back = |w: &&String| self.words[*w].back && self.words[*w].excused.is_none();
+        let counts = [0, 1].map(|i| lost[i].iter().filter(back).count());
+        self.excuse(lost.concat(), Why::Crash);
+        counts
     }
 
     /// A person brought back a line with these words. `as_synced`: see
@@ -956,6 +972,7 @@ impl Ledger {
             let w = self.words.get_mut(word).expect("a typed word");
             let unread = (w.taken_by.as_ref()).is_some_and(|t| t.2.is_disjoint(slot_reads));
             w.add(self.by, Happened::Back { as_synced, unread });
+            self.back_after_old_window += u64::from(w.excused == Some(Why::OldBuffer));
         }
     }
 
@@ -1114,6 +1131,10 @@ impl Ledger {
             if !here && behind.contains(word) {
                 let by = "a slot whose look hangs".to_string();
                 self.absent_by.entry(word.clone()).or_insert(by);
+            }
+            if !here && self.in_question.contains(word) {
+                self.absent_by.insert(word.clone(), IN_QUESTION.into());
+                continue;
             }
             if !here && !behind.contains(word) {
                 return Err(format!(
@@ -1753,5 +1774,61 @@ fn an_old_text_excuses_only_an_unread_word_of_holon_of_the_last_sync() {
         let base = line(synced);
         let excused = ledger.old_text_goes(&base, &base, &line(false), &line(kept), opened_at);
         assert_eq!(excused, name == "all hold", "{name}");
+    }
+}
+
+/// The core was not told of the second word of Holon: an old window that saved
+/// it once more makes it a word of two programs, else it is a loss.
+#[test]
+fn an_untold_word_goes_only_after_an_old_window_saved_it_again() {
+    let text = |line: &str| format!("#+ID: p1\n#+TITLE: page\n- {line} <<l1>>\n");
+    for again in [false, true] {
+        let mut ledger = Ledger::default();
+        let old = ledger.type_word(Side::Holon, false);
+        let over = ledger.type_word(Side::Editor, false);
+        ledger.entered([&old]);
+        let (was, now) = (text(&old), text(&over));
+        ledger.saw_file(&was);
+        let none = BTreeSet::new();
+        let saver = |program, opened| Saver {
+            program,
+            opened,
+            opened_at: 0,
+            slot: false,
+            slot_reads: &none,
+        };
+        ledger.save_begins();
+        ledger.editor_saves(&was, &was, &was, &now, &none, &saver(0, &was));
+        if again {
+            ledger.save_begins();
+            ledger.editor_saves(&now, "", &was, &was, &none, &saver(1, &was));
+        }
+        let before = (ledger.not_told, ledger.two_programs);
+        if !again {
+            ledger.words.get_mut(&old).unwrap().excused = None;
+        }
+        ledger.save_begins();
+        ledger.editor_saves(&was, "", &now, &now, &none, &saver(0, &now));
+        let counted = (ledger.not_told - before.0, ledger.two_programs - before.1);
+        let want = if again { (0, 1) } else { (1, 0) };
+        assert_eq!(counted, want, "saved again: {again}");
+    }
+}
+
+/// A word that only the last sync has is no loss while the user is asked.
+#[test]
+fn a_word_of_the_last_sync_waits_only_for_an_open_question() {
+    for asked in [false, true] {
+        let mut ledger = Ledger::default();
+        let word = ledger.type_word(Side::Editor, false);
+        ledger.entered([&word]);
+        if asked {
+            ledger.in_question = BTreeSet::from([word.clone()]);
+        }
+        let (store, page) = (SimStore::default(), super::case::page_id());
+        let disk = SimDisk::default();
+        let end = ledger.check_no_loss(&store, &page, None, &disk, &[], &BTreeSet::new());
+        assert_eq!(end.is_ok(), asked, "{end:?}");
+        assert_eq!(ledger.absent_by.contains_key(&word), asked);
     }
 }

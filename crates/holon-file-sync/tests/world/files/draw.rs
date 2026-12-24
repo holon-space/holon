@@ -1,5 +1,6 @@
 //! Random cases of several files.
 
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -29,6 +30,8 @@ pub const NAMES: [&str; 6] = [
 ];
 const RUNNERS: usize = 32;
 const THREADS: usize = 4;
+/// A case takes milliseconds: one that runs longer never ends.
+const CASE_LIMIT: Duration = Duration::from_secs(60);
 /// So many tries make the smallest case of a class smaller.
 const TRIES: usize = 60;
 /// No smaller case is looked for after this time of the test.
@@ -78,24 +81,34 @@ fn carried() -> impl Strategy<Value = Step> {
         1 => Just(CarryWhat::Copy),
     ];
     let between = prop_oneof![Just(0), 1..10_usize];
+    let typed = prop_oneof![
+        3 => Just(None),
+        1 => (0..14_usize).prop_map(|go| Some(Typed::BeforeTheSaves(go))),
+        1 => (0..14_usize).prop_map(|go| Some(Typed::BetweenTheSaves(go))),
+        1 => (0..14_usize).prop_map(|go| Some(Typed::AfterTheSaves(go))),
+    ];
+    // Without another name it is a place of the same file.
+    let to = prop::option::weighted(0.8, another());
     (
         name(),
         0..8_usize,
-        another(),
+        to,
         0..8_usize,
         what,
         any::<bool>(),
         between,
+        typed,
     )
-        .prop_map(|(from, at, to, to_at, what, paste_first, between)| {
+        .prop_map(|(from, at, to, to_at, what, paste_first, between, typed)| {
             Step::Carry(Carried {
                 from,
                 at,
-                to,
+                to: to.unwrap_or(from),
                 to_at,
                 what,
                 paste_first,
                 between,
+                typed,
             })
         })
 }
@@ -118,7 +131,9 @@ fn persons_step() -> impl Strategy<Value = Step> {
             .prop_map(|(page, at, to, to_at)| Step::Move { page, at, to, to_at }),
         1 => page().prop_map(Step::DeletePage),
         3 => (page(), title()).prop_map(|(p, title)| Step::Name(p, title)),
+        1 => (page(), page()).prop_map(|(p, to)| Step::Under(p, to)),
         1 => Just(Step::BringBack),
+        1 => (0..8_usize).prop_map(Step::SaveLate),
         1 => Just(Step::Checkout(true)),
         1 => title().prop_map(Step::NewPage),
         2 => (title(), 0..8_usize).prop_map(|(t, at)| Step::NewPageBelow("@0", t, at)),
@@ -154,6 +169,7 @@ fn case() -> impl Strategy<Value = Case> {
     let step = (persons_step(), gap, prop::bool::weighted(0.3));
     (
         any::<bool>(),
+        prop::bool::weighted(0.7),
         prop::collection::vec(order, 2),
         prop::bool::weighted(0.6),
         prop::option::weighted(0.25, (machine, 0..14_usize)),
@@ -163,7 +179,7 @@ fn case() -> impl Strategy<Value = Case> {
         not_read(),
     )
         .prop_map(
-            |(org, orders, at_once, machine, drawn, later, no_swap, not_read)| {
+            |(org, merges, orders, at_once, machine, drawn, later, no_swap, not_read)| {
                 let mut steps = Vec::from_iter(no_swap.then_some(Step::NoSwap));
                 let mut readable = None;
                 let mut out = false;
@@ -199,8 +215,12 @@ fn case() -> impl Strategy<Value = Case> {
                             let gap = [Step::Go(later), Step::Rest][usize::from(rest)];
                             steps.extend([Step::DeleteFile("#0"), gap, step]);
                         }
-                        // The person deletes or cuts the line above the new
-                        // page.
+                        // The write of Holon puts the old file of the program aside.
+                        Step::SaveLate(at) => {
+                            let write = Step::Holon("@0", Op::Replace, at);
+                            steps.extend([write, Step::Rest, step]);
+                        }
+                        // The person deletes or cuts the line above the new page.
                         Step::NewPageBelow(_, _, at) => {
                             steps.push(step);
                             steps.extend(rest.then_some(Step::Rest));
@@ -214,6 +234,7 @@ fn case() -> impl Strategy<Value = Case> {
                                     what: CarryWhat::CutWithAllBelow,
                                     paste_first: at % 2 == 0,
                                     between: later,
+                                    typed: None,
                                 }),
                             });
                         }
@@ -230,7 +251,12 @@ fn case() -> impl Strategy<Value = Case> {
                     steps.extend(machine.filter(|(_, at)| *at == n).map(|(step, _)| step));
                     steps.extend(rest.then_some(Step::Rest));
                 }
-                Case { org, orders, steps }
+                Case {
+                    org,
+                    merges,
+                    orders,
+                    steps,
+                }
             },
         )
 }
@@ -252,7 +278,9 @@ fn smaller(mut case: Case, class: &str, begin: Instant) -> Case {
 }
 
 /// Each of these must come up in a run of the whole number of cases.
-const MUST_COME: [&str; 43] = [
+const MUST_COME: [&str; 47] = [
+    "SaveLate",
+    "Under",
     "Conflict",
     "Placeholder",
     "Closed",
@@ -261,6 +289,8 @@ const MUST_COME: [&str; 43] = [
     "REST beside a folder that nobody can list",
     "NewPageBelow",
     LEFT,
+    "Typed",
+    "Typed beside an open call",
     "Name",
     "Holon renamed a file",
     "a file is there twice",
@@ -376,6 +406,7 @@ fn files_random_steps_keep_the_nine_rules() {
     );
     let begin = Instant::now();
     let next = AtomicUsize::new(0);
+    let running = Mutex::new(std::collections::BTreeMap::new());
     let work = || {
         let mut stats = Stats::default();
         loop {
@@ -389,13 +420,28 @@ fn files_random_steps_keep_the_nine_rules() {
                 ..Config::default()
             });
             for _ in 0..cases.div_ceil(16) {
-                stats.case(&case().new_tree(&mut runner).unwrap().current());
+                let case = case().new_tree(&mut runner).unwrap().current();
+                running
+                    .lock()
+                    .unwrap()
+                    .insert(at, (Instant::now(), case.clone()));
+                stats.case(&case);
+                running.lock().unwrap().remove(&at);
             }
         }
     };
     let mut stats = Stats::default();
     std::thread::scope(|scope| {
         let threads: Vec<_> = (0..THREADS).map(|_| scope.spawn(work)).collect();
+        while threads.iter().any(|thread| !thread.is_finished()) {
+            std::thread::sleep(Duration::from_millis(50));
+            for (at, (start, case)) in running.lock().unwrap().iter() {
+                if start.elapsed() > CASE_LIMIT {
+                    eprintln!("NEVER ENDS, seed {}: {case:?}", seed + *at as u64);
+                    std::process::exit(101);
+                }
+            }
+        }
         for thread in threads {
             stats.merge(thread.join().unwrap());
         }
@@ -427,4 +473,80 @@ fn files_random_steps_keep_the_nine_rules() {
         let (cases, full) = stats.at_once;
         assert!(3 * full >= cases, "{full} of {cases} at once are compared");
     }
+}
+
+/// One side takes all words of the first line of a page and the other one
+/// changes it, among edits of the other lines and with looks between.
+fn beside_a_line_without_words() -> impl Strategy<Value = Case> {
+    let order = prop::collection::vec(prop_oneof![1 => Just(LAST), 3 => 0..8_usize], 1..8);
+    let change = || prop::sample::select(vec![Op::Append, Op::Replace]);
+    let more = (any::<bool>(), any::<bool>(), change(), 1..3_usize).prop_map(
+        |(in_file, first, op, at)| match (in_file, first) {
+            (true, true) => Step::Edit("a.outline", op, at),
+            (true, false) => Step::Edit("b.outline", op, at),
+            (false, true) => Step::Holon("p1", op, at),
+            (false, false) => Step::Holon("p2", op, at),
+        },
+    );
+    let gap = || prop_oneof![1 => Just(0), 2 => 1..14_usize];
+    let more = || prop::collection::vec((more.clone(), gap()), 0..3);
+    (
+        any::<bool>(),
+        prop::collection::vec(order, 2),
+        [any::<bool>(), any::<bool>(), any::<bool>()],
+        change(),
+        (more(), more(), more()),
+        gap(),
+    )
+        .prop_map(
+            |(org, orders, [file_cuts, file_first, longer], op, (a, b, c), go)| {
+                let steps = |of: Vec<(Step, usize)>| {
+                    of.into_iter().flat_map(|(step, go)| [step, Step::Go(go)])
+                };
+                let [in_file, in_holon] = match file_cuts {
+                    true => [Op::CutWords, op],
+                    false => [op, Op::CutWords],
+                };
+                let mut pair = [
+                    Step::Edit("a.outline", in_file, 0),
+                    Step::Holon("p1", in_holon, 0),
+                ];
+                if !file_first {
+                    pair.reverse();
+                }
+                let longer = longer.then_some([Step::Holon("p1", Op::Append, 0), Step::Rest]);
+                let steps = (longer.into_iter().flatten())
+                    .chain(steps(a))
+                    .chain([pair[0], Step::Go(go)])
+                    .chain(steps(b))
+                    .chain([pair[1]])
+                    .chain(steps(c))
+                    .collect();
+                Case {
+                    org,
+                    merges: true,
+                    orders,
+                    steps,
+                }
+            },
+        )
+}
+
+/// Assures the rules, and that a text beside a line without words is whole,
+/// where other lines change at the same time.
+#[test]
+fn files_random_steps_beside_a_line_without_words() {
+    let seed = random_seed().wrapping_add(RUNNERS as u64);
+    println!("the seed of the cases: {seed}");
+    let mut runner = TestRunner::new(Config {
+        failure_persistence: None,
+        rng_seed: RngSeed::Fixed(seed),
+        ..Config::default()
+    });
+    let mut stats = Stats::default();
+    for _ in 0..Config::default().cases.div_ceil(4) {
+        let case = beside_a_line_without_words().new_tree(&mut runner);
+        stats.case(&case.unwrap().current());
+    }
+    stats.report();
 }

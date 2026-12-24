@@ -12,6 +12,7 @@ use super::editors::HolonOp;
 use super::editors::TextOp;
 use super::fault_cases::Extra as E;
 use super::notices::gone_with_news;
+use super::places::To;
 use super::property::Start;
 use super::property::Want;
 use super::records::MOST_LOST;
@@ -102,6 +103,12 @@ pub fn fault_of(kind: Kind, fault: Fault) -> Vec<Action> {
 /// ones: (name, start, steps, notice wanted).
 pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
     use Action::*;
+    let typed_in_1 = |op, at| Type {
+        buffer: 1,
+        op,
+        at,
+        other: 0,
+    };
     let take_in_then = |op| {
         vec![
             OPEN,
@@ -268,6 +275,42 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
     ];
     let long = "w1 w4 w5 w6 w7 w8 w9 w10 w11";
     vec![
+        (
+            "an old text without the last lines is saved after a line of Holon came between them",
+            Start::FileOnly,
+            vec![
+                holon(HolonOp::Edit, 0),
+                OPEN,
+                Open { buffer: 1 },
+                typed_in_1(TextOp::AddBlock(3), 0),
+                Save {
+                    buffer: 1,
+                    how: SaveHow::InPlace,
+                },
+                Settle,
+                Open { buffer: 1 },
+                typed_in_1(TextOp::AddBlock(2), 4),
+                Holon {
+                    op: HolonOp::MoveBlock {
+                        n: 3,
+                        to: To::Behind,
+                    },
+                    at: 1,
+                    other: 0,
+                },
+                Save {
+                    buffer: 1,
+                    how: SaveHow::InPlace,
+                },
+                ReleaseKind {
+                    kind: Kind::LookAtSlot,
+                    fault: Fault::Before,
+                },
+                SAVE,
+                Rest,
+            ],
+            Want::Nothing,
+        ),
         (
             "both sides add a word, each at its end of one line",
             Start::Both,
@@ -4055,6 +4098,12 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
             Want::Ends("LinesStay", |n| super::notices::lines_stay(n).is_some()),
         ),
         (
+            "R2SAVED 6: the same, then the person closes the notice",
+            Start::Both,
+            [late_deletion(), vec![Close { at: 0 }, Rest]].concat(),
+            Want::Ends("LinesStay", |n| super::notices::lines_stay(n).is_some()),
+        ),
+        (
             "a person takes a word back in the page while a slot with it writes the store",
             Start::Both,
             [late_in_the_window(), vec![Undo { buffer: 0 }, SAVE, Rest]].concat(),
@@ -5148,8 +5197,7 @@ fn late_twice() -> Vec<Action> {
     ]
 }
 
-/// The same, up to the moment when the job of the second word changes the
-/// store.
+/// The same, up to the moment when the job of the second word changes the store.
 fn late_in_the_window() -> Vec<Action> {
     use Action::*;
     let mut steps = late_twice();

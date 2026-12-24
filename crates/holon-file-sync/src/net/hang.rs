@@ -56,6 +56,11 @@ pub(super) fn hang_reason(run: &Running) -> Reason {
     Reason(format!("{} hangs", run.transition))
 }
 
+/// See [`NOT_KNOWN`]. No slot has such a name.
+fn hung_write(id: EffectId) -> String {
+    format!("write {}", id.0)
+}
+
 impl FileSync {
     /// The deadlines of the effects that run.
     pub(super) fn limits(&self) -> Vec<i64> {
@@ -83,6 +88,16 @@ impl FileSync {
             let mut rows = self.hang_rows(&run);
             rows.extend(self.retry_hangs(&run, 1));
             self.put_rows(requests, rows);
+            // Its exchange can have landed, and nobody knows what came off.
+            if matches!(&*run.transition, WRITE_OUT | GIVE_ANSWER) {
+                let name = hung_write(id);
+                let holder = CanHold {
+                    since: run.started,
+                    page: run.subject.clone(),
+                    name: name.clone(),
+                };
+                self.not_known(requests, &name, Some(holder));
+            }
             self.complete(requests, &run, Vec::new());
             self.running.insert(id, run);
             let proof = Vec::from_iter(self.proof_row());
@@ -93,7 +108,11 @@ impl FileSync {
     fn hang_rows(&mut self, run: &Running) -> Vec<Row> {
         let subject = run.subject.as_str();
         let later = self.at_ms(RETRY_MS);
-        let hangs = |key: String| (HANGS, key, content([("pending", flag(true))]));
+        let write = *run.transition == *WRITE_OUT;
+        let hangs = |key: String| {
+            let row = [("pending", flag(true)), ("write", flag(write))];
+            (HANGS, key, content(row))
+        };
         match &*run.transition {
             LOOK | TAKE_IN | WRITE_OUT | PAGE_LOST | TAKE_SLOT | GIVE_ANSWER | REMOVE_SLOT
             | FOLLOW => {
@@ -178,11 +197,18 @@ impl FileSync {
     ) {
         let subject = run.subject.as_str();
         // A save of the records has the key of its file, but holds back no job.
-        let other_hangs = self
-            .running
-            .values()
-            .any(|r| r.hung && r.key == run.key && *r.transition != *SAVE_RECORDS);
-        let free = |key: String| (HANGS, key, content([("pending", flag(other_hangs))]));
+        let others = (self.running.values())
+            .filter(|r| r.hung && r.key == run.key && *r.transition != *SAVE_RECORDS);
+        let others: Vec<bool> = others.map(|r| *r.transition == *WRITE_OUT).collect();
+        let free = |key: String| {
+            let pending = flag(!others.is_empty());
+            let write = flag(others.contains(&true));
+            (
+                HANGS,
+                key,
+                content([("pending", pending), ("write", write)]),
+            )
+        };
         let mut rows = match end {
             End::Look { disk, names, .. } => {
                 let mut rows = self.look_ended(&run, disk, names);
@@ -265,6 +291,7 @@ impl FileSync {
         rows.extend(super::slot_free(&run));
         self.home_waits_rise(requests);
         self.put_rows(requests, rows);
+        self.not_known(requests, &hung_write(id), None);
         self.next_limit(&run);
     }
 

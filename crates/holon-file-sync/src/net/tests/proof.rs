@@ -278,6 +278,8 @@ struct Vault {
     store_no: u64,
     /// `changes` when the user was told that another page has the file.
     replaced_told: BTreeMap<PageId, u64>,
+    /// The clock when the net first knew that the file went.
+    gone_since: BTreeMap<u8, u64>,
     /// The pages that went from Holon and the disk. The start of the job that
     /// lets a page go has its own check.
     removed: BTreeSet<PageId>,
@@ -333,6 +335,7 @@ impl Vault {
             store_on_disk: (0..PAGES).map(page_of).collect(),
             store_no: 0,
             replaced_told: BTreeMap::new(),
+            gone_since: BTreeMap::new(),
             removed: BTreeSet::new(),
             came_back: 0,
         };
@@ -343,6 +346,18 @@ impl Vault {
     fn holds_page(&self, page: u8) -> bool {
         let page = page_of(page);
         self.disk.values().any(|f| f.names.pages().contains(&page))
+    }
+
+    fn only_unread_files_hold(&self, page: u8) -> bool {
+        let id = page_of(page);
+        (self.disk.iter())
+            .filter(|(_, f)| f.names.pages().contains(&id))
+            .all(|(n, _)| {
+                matches!(
+                    self.read(&path_of(*n), &self.disk).0,
+                    DiskSeen::Unreadable(_)
+                )
+            })
     }
 
     /// A file beside this one names the page.
@@ -430,7 +445,9 @@ impl Vault {
             Holder::Slot(_) => None,
             Holder::Page(_) | Holder::FreePath(_) => panic!("{row:?} is no text"),
         });
-        let records = rows.chain(pages).collect::<BTreeSet<_>>().into_iter();
+        let taken_in = sync.marked.keys().filter(|f| *f != file).cloned();
+        let records = rows.chain(pages).chain(taken_in);
+        let records = records.collect::<BTreeSet<_>>().into_iter();
         let records = records.filter_map(|f| Some((f.clone(), sync.records.get(&f)?.clone())));
         assert_eq!(
             *given.records,
@@ -438,6 +455,30 @@ impl Vault {
             "{file:?}\n{}",
             self.hand.table()
         );
+    }
+
+    /// What a job hears of the deletions by files, against a count over all
+    /// that the net knows. Each job that runs or ran beside it is there.
+    fn unsure_told(&self, id: EffectId, given: &Given, starts: bool) {
+        let sync = &self.hand.sync;
+        let unsure = given.unsure.lock().expect("no panic");
+        let is_job = |run: &&Running| matches!(run.work, Work::Job(_));
+        let others = (sync.running.iter()).filter(|(other, _)| **other != id);
+        let others = Vec::from_iter(others.map(|(_, run)| run).filter(is_job));
+        for run in &others {
+            let told = |begun: &&Arc<Mutex<Begun>>| Arc::ptr_eq(begun, &run.begun);
+            let times = unsure.beside.iter().filter(told).count();
+            assert_eq!(times, 1, "{}\n{}", run.key, self.hand.table());
+        }
+        if starts {
+            let mut deleted = BTreeSet::new();
+            for save in sync.pending.values().chain(sync.saving.values()) {
+                deleted.extend(save.deleted.iter().cloned());
+            }
+            assert_eq!(unsure.deleted, deleted, "{}", self.hand.table());
+            let stopped = BTreeSet::from_iter(sync.marked.keys().cloned());
+            assert_eq!(unsure.stopped, stopped, "{}", self.hand.table());
+        }
     }
 
     /// What the net tells a take-in, against a count over all that it knows.
@@ -546,6 +587,9 @@ impl Vault {
     /// A page goes only when a listing found the disk without it.
     fn effects_started(&mut self) {
         for effect in &self.hand.open {
+            if let (Work::Job(Job::TakeIn(_)), Some(given)) = (&effect.work, &effect.given) {
+                self.unsure_told(effect.id, given, !self.starts.contains_key(&effect.id));
+            }
             if self.starts.contains_key(&effect.id) {
                 continue;
             }
@@ -571,8 +615,11 @@ impl Vault {
                 continue;
             }
             let page = (0..PAGES).find(|p| page_of(*p) == *page).expect("a page");
+            let given = effect.given.as_ref().expect("a job");
             assert!(
-                !self.holds_page(page) || self.there_since[&page] > self.proof_end,
+                !self.holds_page(page)
+                    || self.there_since[&page] > self.proof_end
+                    || given.in_unread_slot && self.only_unread_files_hold(page),
                 "page {page} goes, and it is in {:?}\n{}",
                 self.disk,
                 self.hand.table()
@@ -589,6 +636,49 @@ impl Vault {
         self.lines_named();
         self.effects_started();
         self.replaced_notices_stay();
+        self.no_copy_is_told_beside_a_file_that_just_went();
+    }
+
+    /// The files that the user is told of as a second one, with the first one.
+    fn copies_told(&self) -> Vec<(FileKey, FileKey)> {
+        (self.hand.sync.notices().into_iter())
+            .filter_map(|n| match (n.about, n.what) {
+                (
+                    crate::notice::About::File(file),
+                    What::Refused(crate::record::Cause::SecondFile { home }),
+                ) => Some((file, home)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn no_copy_is_told_beside_a_file_that_just_went(&mut self) {
+        let sync = &self.hand.sync;
+        let gone = |n: &u8| {
+            sync.text_of(ON_DISK, path_of(*n).as_str(), "seen")
+                .as_deref()
+                == Some("gone")
+        };
+        let gone: BTreeSet<u8> = (0..FILES).filter(gone).collect();
+        self.gone_since.retain(|n, _| gone.contains(n));
+        for n in gone {
+            self.gone_since.entry(n).or_insert(self.hand.clock);
+        }
+        for (copy, home) in self.copies_told() {
+            let since = self.gone_since.get(&number_of(&home));
+            let page = self.hand.sync.text_of(ON_DISK, copy.as_str(), "page");
+            let page = (page.filter(|page| !page.is_empty())).map_or_else(
+                || self.hand.sync.records[&copy].page.clone(),
+                |p| page_id(&p),
+            );
+            let third = (self.hand.sync.shown.get(&page))
+                .is_some_and(|files| files.iter().any(|file| *file != copy));
+            assert!(
+                third || since.is_none_or(|since| self.hand.clock >= since + 5),
+                "{copy:?} is told as a second file of {home:?}, which went\n{}",
+                self.hand.table()
+            );
+        }
     }
 
     /// The memory has the row before the disk.
@@ -617,6 +707,11 @@ impl Vault {
         }
         self.replaced_told.retain(|page, _| told.contains(page));
         for page in told {
+            assert!(
+                self.replaced_told.contains_key(&page) || self.store.contains(&page),
+                "the notice of {page} comes after the store lost the page\n{}",
+                self.hand.table()
+            );
             self.replaced_told.entry(page).or_insert(self.changes);
         }
     }
@@ -768,11 +863,12 @@ impl Vault {
                     let file = file_key(&file);
                     let (disk, names) = self.read(&file, &self.disk);
                     let old = &self.hand.sync.records[&file];
-                    let waits = self.wait_of(page);
                     let shown = crate::decide::shown(&disk).map(|s| places::text_seen(&s.text));
-                    let writes = shown == Some(places::base(&old.base)) && old.waits != waits;
-                    let new = writes.then(|| FileRecord {
-                        waits,
+                    // As the core: the save says that the file has this page.
+                    let settles = shown == Some(places::base(&old.base));
+                    let new = settles.then(|| FileRecord {
+                        waits: self.wait_of(page),
+                        refusal: None,
                         ..(**old).clone()
                     });
                     let changes = new.map(|new| RecordChange::Record(Arc::new(new)));
@@ -976,6 +1072,7 @@ impl Vault {
                             },
                             base: r.base.clone(),
                             store: r.store_without_file(),
+                            lines: r.lines.clone(),
                             state: None,
                         })
                     });
@@ -989,15 +1086,17 @@ impl Vault {
         };
         let waits = home.filter(|_| matches!(cause, Cause::SecondFile { .. }));
         let waits = waits.map(|(home, disk, _)| {
-            let of = |row, held: Option<TextHash>| crate::record::Wait { row, held };
+            let of = |row, held| crate::record::Wait { row, held };
             let base = given
                 .home
                 .as_ref()
                 .and_then(|h| h.record.as_ref()?.synced());
-            let text = crate::decide::shown(disk).map(|s| TextHash::of(&s.text));
             [
-                of(crate::record::Row::OnDisk(home.clone()), text),
-                of(crate::record::Row::Record(home.clone()), base),
+                of(
+                    crate::record::Row::OnDisk(home.clone()),
+                    crate::record::Held::on_disk(disk),
+                ),
+                of(crate::record::Row::Record(home.clone()), base.into()),
             ]
         });
         let state = self.store.contains(&page).then(|| page.as_str());
@@ -1025,7 +1124,7 @@ impl Vault {
     fn wait_of(&self, page: &PageId) -> Vec<crate::record::Wait> {
         let other = page_of(1);
         let wait = || crate::record::Wait {
-            held: self.synced(&other),
+            held: self.synced(&other).into(),
             row: crate::record::Row::Page(other.clone()),
         };
         (*page == page_of(0)).then(wait).into_iter().collect()
@@ -1075,10 +1174,17 @@ impl Vault {
                     }
                     other => panic!("not in this vault: {other:?}"),
                 };
-                let now = now.filter(|now| now.starts_with("t:"));
-                let held = wait.held.as_ref().map(|hash| format!("t:{}", hex(hash)));
+                let now = match now.as_deref() {
+                    Some("nofolder") => Some("unreadable"),
+                    now => now.filter(|now| now.starts_with("t:") || *now == "unreadable"),
+                };
+                let held = match &wait.held {
+                    crate::record::Held::Text(hash) => Some(format!("t:{}", hex(hash))),
+                    crate::record::Held::Unreadable => Some("unreadable".to_string()),
+                    crate::record::Held::Nothing => None,
+                };
                 assert_eq!(
-                    held,
+                    held.as_deref(),
                     now,
                     "{:?}: {wait:?}\n{}",
                     record.file,
@@ -1279,6 +1385,7 @@ impl Vault {
             }
             Restart => {
                 self.replaced_told.clear();
+                self.gone_since.clear();
                 self.starts.clear();
                 self.read_lines.clear();
                 self.read_once.clear();
@@ -1634,10 +1741,8 @@ const ORDERS: &[(&str, &[Step])] = &[
         ],
     ),
     (
-        "a file takes the path of a page that nothing has to write, the look from before ends after the listing, and the next look is slow",
+        "a file takes the path of another page, the look from before ends after the listing, and the next look is slow",
         &[
-            Settle,
-            Write(2, Holds::Page(1), true),
             Settle,
             Hide(2, Hidden::No, true),
             Rename(0, 2, true, false),
@@ -2106,6 +2211,18 @@ const ORDERS: &[(&str, &[Step])] = &[
         ],
     ),
     (
+        "a file is refused beside a file in a closed folder, which is gone when the folder opens",
+        &[
+            DeletePage(1),
+            Settle,
+            Close(true),
+            Write(3, Holds::Page(1), false),
+            Rename(3, 0, false, true),
+            Settle,
+            Close(false),
+        ],
+    ),
+    (
         "a listing that hangs",
         &[
             Settle,
@@ -2534,6 +2651,7 @@ fn a_page_without_a_file_is_read_once_for_each_change_until_the_store_lost_it() 
                 why: why.clone(),
                 base: Base::None,
                 store: None,
+                lines: Default::default(),
                 state: Some(state),
             }],
             ..Loaded::default()
@@ -2626,6 +2744,35 @@ fn a_folder_that_cannot_be_listed_is_told_and_brings_no_listing_each_5_seconds()
     assert!(!told(&vault));
 }
 
+// Example, not a PBT: the only input is the time.
+#[test]
+fn a_copy_beside_a_file_that_went_is_told_when_no_listing_proves_it() {
+    let mut vault = Vault::new();
+    for step in [
+        Settle,
+        Write(1, Holds::Page(0), true),
+        Settle,
+        SecondFile(1),
+    ] {
+        vault.step(step);
+    }
+    let told = [(path_of(1), path_of(0))];
+    assert_eq!(vault.copies_told(), told);
+    for step in [Close(true), Remove(0, true), Settle] {
+        vault.step(step);
+    }
+    for _ in 0..4 {
+        assert_eq!(vault.copies_told(), []);
+        vault.step(Wait(1));
+        vault.step(Settle);
+    }
+    vault.step(Wait(1));
+    assert_eq!(vault.copies_told(), told, "{}", vault.hand.table());
+    vault.step(Close(false));
+    vault.each_lost_page_goes();
+    assert_eq!(vault.copies_told(), []);
+}
+
 // Example, not a PBT: a placeholder has two states, read before or not.
 #[test]
 fn a_placeholder_is_told_while_it_stands() {
@@ -2669,6 +2816,7 @@ fn a_page_that_stays_without_a_file_gets_none() {
                 why: crate::record::WhyNoFile::GoneWithNews,
                 base: Base::None,
                 store: None,
+                lines: Default::default(),
                 state: None,
             })),
             ..Loaded::default()
@@ -2854,6 +3002,7 @@ fn each_wait_of_a_page_that_lost_its_file_is_told_with_its_cause() {
                 why: WhyNoFile::Going { at: file() },
                 base,
                 store: None,
+                lines: Default::default(),
                 state: None,
             };
             let mut hand = Hand::start(Loaded {

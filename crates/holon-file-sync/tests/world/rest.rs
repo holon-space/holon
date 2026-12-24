@@ -554,11 +554,7 @@ impl Case<'_> {
             if !over.back || !now.has(&id) {
                 continue;
             }
-            if now.text_of(&id) == over.typed || over.arrived {
-                let gone = words_in(&over.old)
-                    .difference(&words_in(&over.typed))
-                    .cloned()
-                    .collect::<Vec<_>>();
+            if let Some(gone) = super::excused::typed_over_stands(&over, now.text_of(&id)) {
                 if !slot {
                     self.ledger.excuse(gone, Why::Removed);
                 }
@@ -748,10 +744,11 @@ impl Case<'_> {
         let Some(words) = &self.person_deleted else {
             return Ok(false);
         };
-        if !self.world.store.mem.is_live(&page_id()) {
-            if self.back_seen == Some(true) {
-                return Ok(false);
-            }
+        let live = self.world.store.mem.is_live(&page_id());
+        if !live && !super::excused::went_with_deleted_file(live, self.back_seen) {
+            return Ok(false);
+        }
+        if !live {
             self.ledger.excuse(words.iter().cloned(), Why::Removed);
             self.world
                 .counts
@@ -833,7 +830,13 @@ impl Case<'_> {
         bound += self.page_without_file()?;
         if self.bad_line().is_some() {
             let notices = self.world.core.as_ref().unwrap().notices();
-            if !notices.iter().any(|n| matches!(n.what, What::Refused(_))) {
+            let asked = |n: &Notice| matches!(n.what, What::NoFile(_)) && n.question.is_some();
+            let there = self.world.disk.text(FILE).is_some();
+            if super::no_file::bad_line_needs_no_refusal(there, notices.iter().any(asked)) {
+                self.world
+                    .counts
+                    .add(super::page_deleted::BAD_LINE_WITHOUT_FILE);
+            } else if !notices.iter().any(|n| matches!(n.what, What::Refused(_))) {
                 return Err(
                     "the page holds a line the format cannot write, and no notice says so".into(),
                 );
@@ -855,6 +858,7 @@ impl Case<'_> {
         let notices = self.world.core.as_ref().unwrap().notices();
         let page = page_id();
         let here = store_words(&self.world.store, &page);
+        self.excuse_cut_off();
         let given_up = std::mem::take(&mut self.given_up);
         self.ledger.excuse(
             given_up
@@ -862,6 +866,14 @@ impl Case<'_> {
                 .filter(|w| !here.contains(w) && !words_in(&text).contains(w)),
             Why::Removed,
         );
+        let live = self.world.store.mem.is_live(&page);
+        let owed = self.world.rows_owed.is_some();
+        if super::no_file::rows_go_with_page(live, owed) {
+            self.world.rows_owed = None;
+            self.world
+                .counts
+                .add(super::page_deleted::ROWS_GO_WITH_PAGE);
+        }
         if self.faults == 0
             && !was_restarted
             && let Some((_, owed)) = &self.world.rows_owed
@@ -891,7 +903,8 @@ impl Case<'_> {
         self.moved_lines_twice(&text);
         self.put_back_twice(&notices);
         for (line, _) in std::mem::take(&mut self.world.deleted_again) {
-            if !self.world.store.mem.is_live(&line) && !super::format::has_id(&text, line.id()) {
+            let live = self.world.store.mem.is_live(&line);
+            if super::excused::deleted_again(live, super::format::has_id(&text, line.id())) {
                 let words = block_words(&self.world.store.mem.deleted[&line].block);
                 self.ledger.excuse(words, Why::Removed);
                 self.world
@@ -914,6 +927,15 @@ impl Case<'_> {
         self.synced_ended();
         let asked = self.asked_about_the_deleted_file(&notices)?;
         self.last_sync_stays_deleted();
+        let rows = self.world.records.disk.no_file.iter();
+        let bases = rows.filter(|row| asked && row.page == page);
+        self.ledger.in_question = bases
+            .filter_map(|row| match &row.base {
+                Base::Known { text, .. } => Some(words_in(text)),
+                Base::NotKnown(_) | Base::None => None,
+            })
+            .flatten()
+            .collect();
         let twice = self.ledger.check_no_loss(
             &self.world.store,
             &page,
@@ -1517,8 +1539,7 @@ impl Case<'_> {
                 self.world.counts.add(super::page_deleted::VALUE_OF_DELETED);
                 continue;
             }
-            // Only the row knew the value, and no other part of Holon can tell
-            // it.
+            // Only the row knew the value, and no other part of Holon can tell it.
             let lost_row = (told.iter()).find(|(at, ..)| {
                 let lost = &self.world.records.lost_kept;
                 (lost.iter()).any(|row| row.at == *at && names(&row.lost, &id, &value))
@@ -1539,16 +1560,22 @@ impl Case<'_> {
             holds_value.extend(with);
         }
         let went = self.went_before_rest(&notices)?;
+        let file_text = self.file_text();
+        let deleted = Vec::from_iter(self.world.store.mem.deleted.keys().cloned());
+        let of_page = |id: &EntityUri| {
+            *id == page
+                || now.has(id)
+                || deleted.contains(id)
+                || super::format::has_id(&file_text, id.id())
+        };
         for n in notices
             .iter()
             .chain(&went)
             .filter(|n| !self.notices_at_rest.contains(n) && !notes_lost(n))
         {
-            match self
-                .failed
-                .iter()
-                .find_map(|&kind| super::notices::fault_allows(kind, n, &self.world.file, &page))
-            {
+            match self.failed.iter().find_map(|&kind| {
+                super::notices::fault_allows(kind, n, &self.world.file, &page, of_page)
+            }) {
                 Some(why) => {
                     self.world.counts.add(format!("O4 excused: {why}"));
                     // A kept copy stays until the user reads it.
@@ -1695,11 +1722,21 @@ impl Case<'_> {
                 {
                     self.world.counts.add(CUT_COPY);
                 }
+                None if matches!(&n.what, What::KeptCopy { at, .. }
+                    if super::excused::start_decided(&self.start_decided, self.world.disk.text(at.as_str()))) =>
+                {
+                    let why = super::page_deleted::BACK_AFTER_START;
+                    self.world.counts.add(format!("O4 excused: {why}"));
+                }
                 None if matches!(n.what, What::KeptCopy { .. })
                     && let Some(why) = self
                         .copy_allowed
                         .or(self.page_saves.iter().find_map(|s| s.allows.copy))
-                        .or(self.no_old_text) =>
+                        .or(super::case::start_keeps_a_copy(
+                            self.no_old_text,
+                            self.older_differs,
+                            self.typed_holon || self.typed_file,
+                        )) =>
                 {
                     self.world.counts.add(format!("O4 excused: {why}"));
                 }
@@ -1745,7 +1782,9 @@ impl Case<'_> {
         self.over_shown.clear();
         self.deleted_over.clear();
         self.page_saves.clear();
+        self.made_page.clear();
         self.copy_allowed = None;
+        self.start_decided.clear();
         (self.no_old_text, self.no_base_yet) = (None, None);
         self.moved_early.clear();
         self.world.early.clear();
@@ -1862,8 +1901,9 @@ fn shows(copy: &str, value: &Value) -> bool {
 
 /// The notice of a copy says that its text lacks this value of this line.
 fn names(lost: &[RenderLoss], id: &EntityUri, value: &Value) -> bool {
-    let detail = left_out(SHOWN, value);
-    lost.iter().any(|l| l.block == *id && l.detail == detail)
+    let text = value.to_display_string();
+    lost.iter()
+        .any(|l| l.block == *id && l.field == SHOWN && l.value == text)
 }
 
 /// The rows are the whole input space of the check.
@@ -1873,10 +1913,7 @@ fn a_list_names_a_value_only_with_its_own_line_and_its_newest_value() {
     let now = Value::Integer(7);
     for line in [&l1, &l2] {
         for (field, value) in [(SHOWN, 7), (SHOWN, 6), ("q", 7)] {
-            let lost = [RenderLoss {
-                block: line.clone(),
-                detail: left_out(field, &Value::Integer(value)),
-            }];
+            let lost = [left_out(line, field, &Value::Integer(value))];
             let wanted = line == &l2 && field == SHOWN && value == 7;
             assert_eq!(names(&lost, &l2, &now), wanted, "{lost:?}");
         }

@@ -370,6 +370,7 @@ fn a_page_without_a_file_takes_a_path_only_when_no_record_has_it() {
         page: p1(),
         why: WhyNoFile::GoneWithNews,
         base: Base::None,
+        lines: Default::default(),
         store: None,
         state: None,
     };
@@ -457,14 +458,36 @@ fn p2() -> PageId {
 /// and the page of the slot still has the file or lost it.
 #[test]
 fn a_page_that_stands_again_over_the_file_of_another_one_is_told() {
-    for (in_slot, page, told) in [
-        (OTHER_PAGE, p1(), true),
-        (OTHER_PAGE, p2(), false),
-        (EDITED, p1(), false),
+    // `other`: the inode of another file of the page; the one that Holon wrote
+    // had 1.
+    for (in_slot, page, other, told) in [
+        (OTHER_PAGE, p1(), None, true),
+        (OTHER_PAGE, p1(), Some(1), false),
+        (OTHER_PAGE, p1(), Some(2), true),
+        (OTHER_PAGE, p2(), None, false),
+        (EDITED, p1(), None, false),
     ] {
-        let case = format!("{in_slot:?} {page}");
+        let case = format!("{in_slot:?} {page} {other:?}");
+        let mut slot = slot_row(BASE);
+        slot.old = Base::Known {
+            text: BASE.into(),
+            stamp: Some(Stamp {
+                modified_ns: 0,
+                size: 1,
+                inode: 1,
+            }),
+        };
+        let other = other.map(|inode| {
+            let DiskSeen::Text(mut shown) = text(BASE) else {
+                panic!("a text")
+            };
+            shown.stamp.inode = inode;
+            (key("c.org"), DiskSeen::Text(shown))
+        });
         let world = World {
-            slot: Some((slot_row(BASE), in_slot)),
+            format: &NamedLines,
+            slot: Some((slot, in_slot)),
+            other_files: Mutex::new(other.into_iter().collect()),
             ..World::new(text(BASE), &[(p1(), "one\ntwo")])
         };
         let record = FileRecord {

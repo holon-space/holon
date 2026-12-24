@@ -32,6 +32,7 @@ use super::case::page_id;
 use super::driver::World;
 use super::format::read_outline;
 use super::notices::cause_fits;
+use super::sides::Rows;
 use super::store::DAMAGE;
 
 /// What the core tells after each of its steps, and what there was to tell
@@ -43,6 +44,9 @@ pub struct Came {
     /// Refusals and notices about lines, with the ids of the lines of Holon
     /// that the format could not write at that moment.
     since_rest: Vec<(Notice, Vec<String>)>,
+    /// The questions about a page without its file that came while the page had
+    /// a change that no file has.
+    asked_with_news: Vec<Notice>,
     /// The texts that the page had, and if they were cut in a letter.
     texts: BTreeSet<(String, bool)>,
     /// The reasons of the calls that failed.
@@ -336,6 +340,16 @@ impl Came {
 }
 
 impl World<'_> {
+    fn has_news_without_file(&self) -> bool {
+        let there = self.disk.text(self.file.as_str()).is_some();
+        let store = Rows::of_store(&self.store, &page_id());
+        let synced = self
+            .synced_text()
+            .and_then(|t| Rows::of_old_text(t, &page_id()));
+        let behind = self.removal.store_behind;
+        super::no_file::question_has_its_cause(there, behind, &store, &synced.unwrap_or_default())
+    }
+
     /// After each step of the core.
     pub fn look_at_notices(&mut self, notices: Vec<Notice>) {
         let file = self.file.as_str();
@@ -429,6 +443,11 @@ impl World<'_> {
                         self.counts.add("a notice came with its cause");
                         continue;
                     }
+                    if n.what == What::NoFile(WhyNoFile::GoneWithNews)
+                        && self.has_news_without_file()
+                    {
+                        self.came.asked_with_news.push(n.clone());
+                    }
                     self.came.comes(n, ids);
                     continue;
                 }
@@ -492,6 +511,11 @@ impl Case<'_> {
                     self.world.counts.add(PAGE_IS_BACK);
                     continue;
                 }
+                // A save made the file again, and that ended the question.
+                What::NoFile(WhyNoFile::GoneWithNews) if last.asked_with_news.contains(n) => {
+                    self.world.counts.add(QUESTION_ENDED);
+                    continue;
+                }
                 _ => false,
             };
             if caused {
@@ -517,6 +541,9 @@ pub const ANSWER_WITHOUT_ID: &str = "an answer waits for a file whose text lost 
 
 pub const PAGE_IS_BACK: &str =
     "the notice that a page went at a start had its cause, and the page came back";
+
+pub const QUESTION_ENDED: &str =
+    "a question about a page without its file had its cause, and ended before the rest";
 
 const OTHER_FILE: &str = "another file is at this path";
 

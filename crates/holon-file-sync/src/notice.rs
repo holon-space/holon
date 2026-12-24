@@ -57,7 +57,7 @@ pub enum What {
     /// The user deleted the line, and it stays because Holon had changed it.
     PutBack,
     Overruled(Overruled),
-    /// The page is called as its file now; no file shows this title.
+    /// The page is called as its file now; no file of it shows this name.
     OldTitle(String),
     /// A saved text of the page lacks these lines, and they stay.
     LinesStay(BTreeSet<LineId>),
