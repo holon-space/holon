@@ -7,7 +7,10 @@ Cell mode (Loro) is a follow-up card (draft at the end).
 
 - `Keystroke.tla` models typing into a focused SqlOnly editor: keystrokes,
   dispatch, the store, the data-sync echo and its five decisions, blur, a
-  structural op, a second view of the block and one external write.
+  structural op, a second view of the block and one external write. With
+  `Session = "queue"` a typed write goes through the queue of the session
+  (`TypedWrites`) before its admission; with `"direct"` it is admitted at the
+  call.
 - On the current design TLC finds that every keystroke reaches the store and
   every view (`NoLostKeystroke`), no write replaces a newer one
   (`NoClobber`) and no view goes back (`MonotoneViews`), while the user only
@@ -19,6 +22,7 @@ Cell mode (Loro) is a follow-up card (draft at the end).
   model:
   1. Lost update: an external write is reverted by the editor's next
      whole-buffer write (keystroke or blur flush) when its echo is late.
+     The session queue makes the window larger: see "Waiting key".
   2. A typed trailing space is lost when the editor converges to a later
      external write.
   3. Enter after a typed trailing space: the split position is past the
@@ -58,7 +62,9 @@ writer appends `ExtChar`.
 | `buf`, `base` | `EditorViewModel::buffer`, the commit funnels' baseline |
 | `last` | `EditorViewModel::last_local_seq` |
 | `clock` | `write_seq::next` (the global counter) |
-| `queue` | admitted, not yet applied writes (key, flush, ext, split, join, create) |
+| `queue` | admitted, not yet applied writes (key, flush, ext, split, join, create, else) |
+| `hold.way` | `TypedWrites::on_the_way`: the blocks whose typed text has no answer yet |
+| `hold.turns` | `TypedWrites::turns`: typed texts and operations that wait in the session, each text with the text it was typed over |
 | `sc`, `ss` | `block_raw.content`, `block_raw.write_seq` |
 | `ech` | row changes in transit to the editor's data subscription |
 | `pch`, `pv` | the second view of the block (a backlink panel) |
@@ -66,7 +72,9 @@ writer appends `ExtChar`.
 
 ### Actions and their code
 
-Every action carries a `Models:` anchor in the spec.
+Every action carries a `Models:` anchor in the spec. The constant
+`Elsewhere` names blocks in which someone types without an end; no property
+looks at their text.
 
 | Action | Code |
 |---|---|
@@ -80,12 +88,22 @@ Every action carries a `Models:` anchor in the spec.
 | `Apply` (`ApplyWrite`, `ApplySplit`, `ApplyJoin`, `ApplyCreate`) | the `set_field` arm of `SqlOperationProvider::execute_operation_with_origin`, `split_block`, `join_block`; admission order |
 | `ApplyDetachedCreate` | `birth_creation_affordance` (pre-fix shape) |
 | `DeliverPanel` | a second view that renders the delivered row |
+| `Submit` (in every action that writes) | `WriteQueue::execute`, `TypedWrites::key`, `TypedWrites::op` |
+| `Release` (`Answer` of one block) | `TypedWrites::accepted` |
+| `TypeElsewhere` | `WriteQueue::execute` for a text of another block |
 
 ### Facts checked at the base
 
-- Admission is synchronous at the dispatch call
-  (`OperationEngine::commit_keystroke` admits when called), so writes on one
-  block land in send order: `Dispatch = "fifo"`.
+- Admission is synchronous at the call into the engine
+  (`OperationEngine::commit_keystroke` admits when called), so admitted
+  writes on one block land in the order of their admission:
+  `Dispatch = "fifo"`.
+- A typed write is admitted when the session sends it, not when the key is
+  typed. Of each block one typed text is on its way; later keys wait in the
+  session and join into one write, and an operation waits for the typed text
+  it touches. So the writes of the session keep the order of the typing, but
+  a write that does not go through the session (`ExternalWrite`) can be
+  admitted before a key that was typed earlier.
 - A write without `write_seq` leaves the column as it is
   (the `set_field` arm of `SqlOperationProvider::execute_operation_with_origin`): an external write is "sticky".
 - The store trims trailing whitespace (`canonicalize_stored_content`).
@@ -102,6 +120,9 @@ Every action carries a `Models:` anchor in the spec.
   may be trimmed; `Keystroke_innerspace` types one that does not) and in
   the editor of its block; every view shows the store; the editor's text
   trims to the store; a keyed structural op took effect.
+- `StructuralOpLands == sop = "pending" ~> sop # "pending"`: a structural op
+  that waits for typed text gets its turn, also while someone types in
+  another block without an end.
 - `ExternalWriteKept == <>[]stopped => <>[]Kept`: the external text is in the
   store and in the editor of its block, or it is disclosed. Nothing discloses
   a dropped external write today (`Disclosed == FALSE`).
@@ -114,21 +135,27 @@ Every action carries a `Models:` anchor in the spec.
 Weak fairness on `Apply` (the runtime polls every spawned dispatch task and
 admission releases claims in order), `DeliverEcho` and `DeliverPanel` (the
 LiveData row signal and the views' loops), `FollowFocus`, `ApplyStrip` and
-`ApplyDetachedCreate` (the foreground tasks that run them). The user and the
-external writer get no fairness.
+`ApplyDetachedCreate` (the foreground tasks that run them). `Answer` has its
+own weak fairness for each block: whoever waits for an answer polls every
+write on its way (`WriteQueue::drive`), so typing in one block cannot hold
+back the answer of another one. The user, the external writer and
+`TypeElsewhere` get no fairness.
 
 ### Witnesses and teeth
 
 - Witnesses (each must be violated, on the same config as its property):
-  run.py (`with_witnesses`) gives every config on which `NoLostKeystroke` or
-  `ExternalWriteKept` must hold its witness row (`NotTypedAndStopped`,
-  `ExternalNeverAdopted`), so a liveness property whose subject never occurs
+  run.py (`with_witnesses`) gives every config on which `NoLostKeystroke`,
+  `ExternalWriteKept` or `StructuralOpLands` must hold its witness row
+  (`NotTypedAndStopped`, `ExternalNeverAdopted`, `NoOpWaits`), so a liveness property whose subject never occurs
   on its config fails. `ExternalWriteKept` is no row on a config with
   `External = "none"`. The witnesses:
   `NotTypedAndStopped` (the user typed every key and stopped),
   `NoStaleEcho` (an echo arrives after a newer keystroke), `NoInSync`,
   `NoAdoptBaseline`, `NoConverge`, `NoDropNoSeq`, `NeverRewritten`,
-  `PanelNeverMoves`, `ExternalNeverAdopted`.
+  `PanelNeverMoves`, `ExternalNeverAdopted`; for the queue: `NothingWaits`,
+  `NoKeysJoin` (two keys join into one write), `NoOpWaits` (an op waits for
+  text), `NoWriteOvertakesAWaitingKey` (an external write that came after a
+  key was typed lands before it).
 - Teeth: `Keystroke_teeth` (no keystroke write lands) violates
   `NoLostKeystroke`; `Keystroke_innerteeth` (a write loses an inner
   whitespace key while no editor is mounted) violates `NoLostKeystroke`
@@ -136,6 +163,16 @@ external writer get no fairness.
   `Converged` excuses every whitespace key; `Keystroke_deltateeth` (no echo
   converges) violates `ExternalWriteKept` on a design where it holds. `NoClobber` and
   `MonotoneViews` are violated by the replays of 2026-07-12 and 2026-08-12.
+- Teeth of the queue: each config switches one rule off and has the bounds
+  of a control config on which the property holds.
+
+  | Rule switched off | Config | Violated | Control |
+  |---|---|---|---|
+  | the waiting turns start when the answer comes | `queue_norelease` | NoLostKeystroke | `queue` |
+  | joined keys write the later text | `queue_joinearlier` | NoLostKeystroke | `queue` |
+  | an op waits for the typed text it touches | `queue_opovertakes` | NoLostKeystroke | `queue_split` |
+  | text waits behind an op that touches its block | `queue_opstarves` | StructuralOpLands | `queue_join` |
+  | one typed text of a block on its way (no queue at all) | `r_unordered` | NoLostKeystroke, NoClobber, MonotoneViews | `queue_unordered` |
 
 ## Results
 
@@ -154,6 +191,21 @@ config has `External = "none"`, so `ExternalWriteKept` is no row there.
 | `splitspace` | current, Enter after a whitespace key | **violated** | n/a (no external write) | holds | holds |
 | `join` | current, Backspace-at-0 | **violated** | n/a (no external write) | holds | holds |
 | `delta` | keystrokes send their edit, not the buffer | holds | holds | holds | holds |
+
+The configs with `Session = "queue"` (the current design of a session).
+`StructuralOpLands` is a row where an op can wait.
+
+| Config | Design | NoLost | ExtKept | NoClobber | Monotone | OpLands |
+|---|---|---|---|---|---|---|
+| `queue` | as `main`, the whitespace key inside the text | holds | n/a (no external write) | holds | holds | - |
+| `queue_unordered` | admitted writes land in any order | holds | n/a (no external write) | holds | holds | - |
+| `queue_birth` | the first key births the block | holds | n/a (no external write) | holds | holds | - |
+| `queue_split` | Enter at the end | holds | n/a (no external write) | holds | holds | holds |
+| `queue_elsewhere` | as `queue_split` with 2 keys, endless typing in another block | holds | n/a (no external write) | holds | holds | holds |
+| `queue_join` | Backspace-at-0 with 1 key, endless typing in two other blocks | **violated** (finding 4) | n/a (no external write) | holds | holds | holds |
+| `queue_delta` | keystrokes send their edit, external write without a write_seq at any time | holds | holds | holds | holds | - |
+| `queue_quiet` | external write without a write_seq after the last key | holds | **violated** | **violated** | **violated** | - |
+| `queue_fresh` | external write with a new write_seq at any time | **violated** | **violated** | **violated** | **violated** | - |
 
 ## Findings on the current design
 
@@ -183,6 +235,30 @@ config has `External = "none"`, so `ExternalWriteKept` is no row there.
   echo's latency.
 - The closing designs in the oracle rows: `Write = "delta"` for 1, a store
   that keeps trailing whitespace (`Trim = FALSE`) for 2 and 3.
+
+### Waiting key
+
+Two orders that exist only because a key can wait in the session. In both an
+external write comes after a key was typed and lands before it.
+
+- A. The external write carries no write_seq (`queue_quiet`; the same bounds
+  without the queue, `quiet`, hold).
+  - Trace: the keys 1, 2, 3 are typed; 1 is on its way, 2 and 3 wait as one
+    write. The external write is admitted. 1 lands, its answer comes and the
+    waiting write is admitted. The external text lands, then "123" lands over
+    it: the external text is gone from the store.
+  - This is finding 1 with a larger window: the window lasts from the typing
+    of the key to its landing, not from its admission.
+  - A write that sends only its letters (`queue_delta`) keeps both texts.
+  - The spec shows the order of the SqlOnly store, which writes the whole
+    text. No run of the product is part of this finding.
+- B. The external write carries a new write_seq (`queue_fresh`).
+  - Its echo is newer than the waiting key, so the editor converges and the
+    key leaves the editor; the echo of the key itself is then dropped as
+    stale.
+  - No code path does this today: `EditorViewModel::apply_local_edit` is the
+    only caller of `write_seq::next` outside tests. A second writer that
+    stamps its writes would open it.
 
 ## Replays of the 15 keystroke bugs
 
