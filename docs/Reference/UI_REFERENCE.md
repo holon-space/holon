@@ -1,5 +1,7 @@
 # UI Reference Guide
 
+This page does not describe the interface of this product (it describes a React and Tauri interface that is not in this repository); see [docs/Architecture/UI.md](../Architecture/UI.md) for the one that is.
+
 ## Visual Components
 
 ### 1. Bullets & Icons

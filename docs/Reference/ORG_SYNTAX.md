@@ -11,15 +11,15 @@ reference (see [Operations.md](../Architecture/Operations.md#entity-references-a
 
 Link targets (`[[target]]` / `[[target][text]]`) are the one place the bare-ID
 rule does not apply — a target is written and read with its full scheme, and the
-renderer emits it verbatim. Targets are classified in three states:
+renderer emits it verbatim. Targets are classified like this:
 
 | Target | Classified as | Example |
 |---|---|---|
 | Web/mail URL | external link, unchanged | `[[https://example.com][site]]` |
 | Scheme-shaped, scheme **registered** as an entity | resolved entity URI | `[[block:abc]]`, `[[tag:rust]]`, `[[person:alice]]`, `[[cc-session:0f3a][the refactor]]` |
-| Scheme-shaped, scheme **not registered** | unknown-scheme link — disclosed, bytes preserved, never a page | `[[Areas:Work]]`, `[[doc:x]]` (retired H7, 2026-07-02) |
+| Scheme-shaped, scheme **not registered**, or the target is no legal URI (`[[tag:a b]]`) | unknown-scheme link — disclosed, bytes preserved, never a page | `[[Areas:Work]]`, `[[doc:x]]` (retired H7, 2026-07-02) |
 | Any `/`-segment scheme-shaped | unknown-scheme link, same as above | `[[Areas/cc-session:abc]]` |
-| Not scheme-shaped | page-creation intent, hashed to a deterministic `block:` UUID | `[[Projects/New thing]]`, `[[Ketosis: How to lose weight]]` |
+| Not scheme-shaped | page-creation intent, hashed to a deterministic `block:` UUID (a `person:` id when the first segment is `person`, in any case) | `[[Projects/New thing]]`, `[[Ketosis: How to lose weight]]` |
 
 "Scheme-shaped" is the RFC 3986 shape — `letter (letter|digit|+|-|.)* ':'` with
 **no space after the colon**. The no-space rule is what keeps ordinary titles
@@ -104,7 +104,7 @@ Holon preserves it. The rules:
   fix is to preserve the authored whitespace per key, which this does not do.
 - **An empty value keeps a trailing space** (`:KEY: `) in the file-level
   drawer. Holon's own reader keeps an empty value, so no literal is needed
-  there (a headline drawer writes `""`, see below).
+  there (a headline drawer writes an empty value the same way).
 - **Indentation is allowed on input and CANONICALIZED on write.** Org's
   `drawer_begin_node` accepts leading horizontal space, so `  :PROPERTIES:` is
   still the file's drawer; Holon re-emits it at column 0. Same disclosure as the
@@ -126,7 +126,7 @@ Holon preserves it. The rules:
 | Fail loud if probe and parse ever disagree | `parser.rs` | the divergence check in `parse_org_file_with` |
 | Reject disagreeing identity carriers | `parser.rs` | `resolve_document_identity()` |
 | Carry it on the doc-root | `models.rs` | `OrgDocumentExt::file_drawer()` / `set_file_drawer()` (`org_props::FILE_PROPERTIES`) |
-| Render it back | `models.rs` | `render_document_header()` emits the drawer before `#+ID:`/`#+TITLE:` |
+| Render it back | `models.rs` | `document_head()` emits the drawer before `#+ID:`/`#+TITLE:` |
 
 ### Heading blocks
 
@@ -138,8 +138,10 @@ Holon preserves it. The rules:
 ```
 
 - `:ID: abc-123` — bare string, no `block:` prefix
-- Parser wraps with `EntityUri::from_raw("abc-123")` → `block:abc-123`
-- Renderer writes `block.id.id()` (path part only) or `block.get_block_id()` (the stored "ID" property)
+- Parser checks it with `DrawerId::parse` and wraps it with
+  `EntityUri::block("abc-123")` → `block:abc-123`
+- Renderer writes the bare `ID` of the block's drawer properties, else the
+  block's own id without `block:` (`headline_drawer_id`)
 
 ### Headline levels
 
@@ -188,7 +190,7 @@ searched forward from the title):
 `Tags::split_org_headline` (`crates/holon-api/src/types.rs`) and the orgize
 fork's `headline_tags_node` implement this rule. Reference: the emacs -Q 30.2 /
 org 9.7.11 fixture `crates/holon-org-format/tests/emacs/headline_tags_org_9_7_11.txt`
-(9819 lines; regenerate with `emacs -Q --batch -l headline_tags_org_9_7_11.el`
+(regenerate with `emacs -Q --batch -l headline_tags_org_9_7_11.el`
 in that directory). One difference is deliberate: **`-` is a tag character**
 (org's class is `[[:alnum:]_@#%]`), for Logseq/Orgzly/Org-roam tags, so
 `* Foo :a-b:` has the tag `a-b` here and the title `Foo :a-b:` in Emacs.
@@ -237,8 +239,8 @@ in `src/syntax/emphasis.rs`.
 
 A block's text after its title line, and a page's text before its first
 headline, is written below the headline. A line that org would read as a
-headline (stars at the start of the line, then a blank or the end of the
-line) or whose text starts with `#+` (after its indentation and any commas)
+headline (stars at the start of the line, then a space) or whose text starts
+with `#+` (after its indentation and any commas)
 gets one more comma before that syntax, and the parser removes one. The comma
 goes after the indentation, as org puts it: `  #+x: y` is written
 `  ,#+x: y`. A line such as `*bold* text` is not a headline and is written as
@@ -263,7 +265,7 @@ unescaped, the pair would become a source block child. A line `,* x` or
 `,#+x` that a person writes in Emacs reads as `* x` / `#+x`.
 
 Org itself removes an escape comma only inside example, export and source
-blocks (measured in `emacs -Q`, `lane-logs/B10-emacs-contexts.log`), and there
+blocks (measured in `emacs -Q`), and there
 before `*` or `#+` at any indentation: Holon writes and reads those lines the
 same way. Inside any other block (quote, center, verse, comment, a special or
 a dynamic block) and inside a drawer a comma is text: `:LOGBOOK:\n,x\n:END:`
@@ -272,9 +274,9 @@ headline ends any block or drawer, so a line `* x` there is written `,* x`
 and a line `,* x` there reads in Holon as `* x` (the D230.a rule below; org
 reads `,* x`, measured in `emacs -Q` 30.2). A `#+KEY:` line there,
 which org reads as a keyword, is written as it is, and the render records a
-loss. Keyword lines org reads inside a quote, center or
+loss. Below a headline, keyword lines org reads inside a quote, center or
 special block or a list item are kept beside the block like section keyword
-lines.
+lines. Before the first headline they stay in the page's text.
 
 In paragraph text Holon deliberately differs from org (ruling D230.a, recorded
 in `docs/Testing/bugfunnel/entries/2026-09-28-block-text-line-starting-with-a-star-becomes-a-new-block.md`):
@@ -287,8 +289,9 @@ authored bytes in the `_authored_text` carrier: the renderer writes them
 while they still read as the block's text, and the escaped form once Holon
 changes the text.
 
-The page id is read only from a `#+ID:` keyword (key in any case: `#+id:`,
-`#+Id:`) before the first headline, as org structures that text: a `#+ID:` line inside a block there (`#+begin_src`,
+The page id is read from the file-level drawer's `:ID:` or from a `#+ID:`
+keyword (key in any case: `#+id:`, `#+Id:`) before the first headline, as org
+structures that text: a `#+ID:` line inside a block there (`#+begin_src`,
 `#+begin_example`, ...) is not a keyword, and a line org reads as a headline
 (`* x`, also inside such a block, as in Emacs) ends that text. Below a
 headline, a `#+ID:` line is block text: the parser keeps it, so it is written
@@ -354,7 +357,8 @@ page's first headline, at the start of the file, and before a source block
 text. The parser records each such line's bytes (a line of spaces or tabs
 included) in the block's `_blank_lines` property (`BlankLines` in
 `models.rs`; a source block's own are the lines before it), and the renderer
-writes them back where they were. Not kept, with no loss raised:
+writes them back where they were. Blank lines and line breaks that change
+with no loss raised include:
 
 - a list body followed directly by a headline gains the blank line that
   closes the list (not at the end of the file);
@@ -408,7 +412,18 @@ emit:
 ```
 
 - `when:` — a guard string parsed by the dual-evaluated `Pattern` AST
-  (`block_exists`, `has_tag`, `and`/`or`/`not`; `{today}` interpolates the clock).
+  (`block_exists`, `has_tag`, `parent`/`child`/`sibling` around another guard,
+  `block.<column> == "x"` or `!=`, `and`/`or`/`not`; `{today}` interpolates the
+  clock). A guard with `{today}` cannot also use `has_tag`, the hops or a column.
+- **What fires today:** a rule with `emit:` runs only when its guard uses
+  `{today}`; any other valid guard gets a `RuleStatus::CompileError`. The watcher does
+  not evaluate the guard of a running rule: when it starts and at each day
+  change it creates the `emit:` block, unless a block with that text already
+  stands under `place`. So write the guard as `not block_exists(...)` of the
+  path that `emit:` creates (`crates/holon/src/api/holon_rule_watcher.rs`).
+- A rule block whose parent also holds a `holon_sql`, `holon_prql` or
+  `holon_gql` source block counts as half of a legacy pair, and this watcher
+  does not run it. Give the rule its own heading.
 - `emit:` — a ratcheted create: `place` (the placement kind) + `name`
   (`{today}`-interpolated leaf content). `place: <root>` places an **inline child**
   of `block:<root>` (`journals` → `block:journals`); `place: page(<root>)` places a
@@ -428,7 +443,7 @@ emit:
   site `DocumentManager::name_chain` (`crates/holon-filesystem/src/sync_ports.rs`).
 - The block is **program-marked** (`is_program`) so it renders as a rule card, not
   as query content. A malformed body surfaces a loud `RuleStatus::ParseError` on
-  the card. The parser is `holon_advice::holon_rule::parse_holon_rule`.
+  the card. The parser is `holon_rules::parse_holon_rule`.
 
 ### Self-page reference (`$context_page_id`)
 
@@ -485,7 +500,7 @@ file-level drawer, and a source block's header arguments
   Otherwise Holon writes it as a JSON string literal on one line, for example
   `:note: "line one\n* not a heading"`. This covers a line break, a value
   with space at the start or end, and a value that itself has the shape of
-  such a literal. An empty value is written as nothing after `:KEY:`, which
+  such a literal. An empty value gets no literal: the line is `:KEY: `, which
   org reads as empty; an authored `""` is the two characters `""`, as org
   reads it. In header arguments, the literal also escapes each space, so it
   stays one token.
@@ -505,7 +520,7 @@ file-level drawer, and a source block's header arguments
   kept. The render re-reads each headline's `:ID:` and records a loss when it
   differs from the id Holon meant to write.
 - **A headline drawer is read as org reads it** (`read_property_drawer`,
-  measured in `lane-logs/B10-emacs-drawers.log`): every line between
+  measured in `emacs -Q`): every line between
   `:PROPERTIES:` and `:END:` (any case, indentation allowed) is `:KEY:` then a
   blank or the line's end; KEY has no whitespace and may hold colons
   (`:a:b: v` is key `a:b`). A drawer with a blank line, a text line, a key with
@@ -548,13 +563,12 @@ file-level drawer, and a source block's header arguments
 - **A key must read back as itself, by the reader of its own carrier**
   (`ValueCarrier::key`, `DrawerKey`). Holon cannot escape a key, and each
   carrier has its own reader, so each has its own key rule:
-  - **Headline drawer** (orgize): not empty; no whitespace, `:` or control
-    character (orgize ends the key at the first space and needs a `:` after
-    it; a bad key makes orgize reject the whole drawer); not `PROPERTIES` or
-    `END` in any case; no trailing `+` (org's append syntax `:KEY+: value`,
-    which orgize reads as `KEY`); not `ID` in any case (`id`, `Id`, `iD`: the
-    parser takes the first of these as the block's identity and drops the
-    others).
+  - **Headline drawer** (Holon's own line reader, `read_property_drawer`):
+    not empty; no whitespace, `:` or control character (a key with a space
+    makes the whole drawer no property drawer); not `PROPERTIES` or `END` in
+    any case; no trailing `+` (org's append syntax `:KEY+: value`); not `ID`
+    in any case (`id`, `Id`, `iD`: the parser takes the last of these as the
+    block's identity).
   - **File-level drawer** (Holon's own line reader, `parse_drawer_line`): not
     empty; no whitespace or `:`; not `PROPERTIES` or `END` in any case. The
     reader keeps a trailing `+` and control characters, so these keys are
@@ -634,8 +648,8 @@ org-drawer spellings on read** and **one canonical spelling on write**:
 - Rendered targets are **sorted** (the edge is a set of blockers; order is not
   semantic), which also makes the round-trip deterministic through the
   `json_group_array` junction hydration (no `ORDER BY`).
-- There is **no distinct `BlockedBy` edge field**: `EdgeField` enumerates only
-  `Tags`, `Requires`, `AdviceSuppressed` (`crates/holon-api/src/edge_field.rs`).
+- There is **no distinct `BlockedBy` edge field**: `EdgeField` has `Tags`,
+  `Requires`, `AdviceSuppressed` and `ContributesTo` (`crates/holon-api/src/edge_field.rs`).
   `:BLOCKED-BY:` is an accepted input surface spelling of the `Requires` edge,
   not a second junction.
 
@@ -649,12 +663,12 @@ org-drawer spellings on read** and **one canonical spelling on write**:
 
 | Role | File | Key function/line |
 |------|------|-------------------|
-| Parse heading ID | `parser.rs` | `EntityUri::from_raw(&id)` at block creation |
-| Parse source ID | `parser.rs` | `EntityUri::block(&src_id)` at source block creation |
+| Parse heading ID | `parser.rs` | `headline_rows()`: `DrawerId::parse(&id)`, then `EntityUri::block` |
+| Parse source ID | `parser.rs` | `emit_section_children()`: `DrawerId::parse(&src_id)`, then `EntityUri::block` |
 | Render heading ID | `models.rs` | `format_properties_drawer()` writes `ID` property (already bare) |
-| Render source ID | `models.rs` | `source_block_to_org()` writes `block.id.id()` |
-| Sync controller | `file_sync_controller.rs` | `build_block_params()` uses `get_block_id()` with `block.id.id()` fallback |
-| Test serializer | `org_utils.rs` | `serialize_block_recursive()` writes `block.id.id()` |
+| Render source ID | `models.rs` | `source_head()` writes the bare id as `:id` |
+| Ingest params | `block_params.rs` | `build_block_params()` writes the full `block.id` as `id` and the bare id as the `ID` property |
+| Test serializer | `org_utils.rs` | `serialize_block_recursive()` calls the production renderer (`prepare_block_for_org`, `to_org`) |
 
 ## Task keywords: the `?` question
 
@@ -679,8 +693,8 @@ Own writes do not produce task state `?` over empty content:
 | org ingest of a headline that no longer carries a keyword (`* ?`, `* `, `* buy milk`) | the stored task state is cleared |
 
 A merge of concurrent peer edits (one clears the text, one sets `?`) can still
-produce the state. The editor then shows the stored content and discloses the
-refusal (`QuestionWithoutText`), and the keyword is not editable there.
+produce the state. The editor then shows the stored content and logs the
+refusal as a warning (`QuestionWithoutText`), and the keyword is not editable there.
 
 Views that could treat an open `?` block as work:
 
@@ -689,7 +703,7 @@ Views that could treat an open `?` block as work:
 | Vault `Now.org` now-query and `now_for_agent` MCP tool | selects TODO/DOING only; `?` excluded |
 | Vault `Now.org` REQUIRES rollup | dependents of an open `?` stay blocked until it is answered |
 | `rank_tasks` (Petri `TaskInfo::from_block`) | open `?` is not ranked and blocks its dependents; a `?` declared done frees them |
-| Petri `? ` content prefix | separate question-arc syntax, unaffected |
+| Petri `?` content prefix | separate question-arc syntax, unaffected |
 | `dense_query` `task_state_category != 'done'` example | lists open `?` blocks as open items |
 | Kanban lanes (`collection_profile.yaml`) | `?` gets its own lane |
 | `state_icon` / `state_display` (`render_eval.rs`) | open-task glyph |

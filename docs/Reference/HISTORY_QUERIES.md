@@ -1,10 +1,13 @@
 # History & Provenance Queries (C2b)
 
 The `block_history` relation (VisionGapAnalysis C2b, ADR 0024 P8) is the
-append-only op/effect stream: every op the engine runs, in order, with
-provenance (origin, firing transition, driving agent session/tool-call, effect
-id). It is a **disclosed ephemeral cache** — Turso-projected, Layer-3,
-rebuildable, never authoritative (see `crates/holon-api/src/history.rs` module
+append-only op stream: one row per field change that an engine op reports, in order,
+with provenance (origin, firing transition, driving agent session/tool-call).
+Undo, redo and changes that arrive from a peer add no rows.
+The `effect_id` column is reserved and holds NULL. The relation is a
+**disclosed ephemeral cache** — Turso-projected, Layer-3, never authoritative.
+A rebuild recovers in part only: one `create` event per block that carries a
+provenance stamp, not the changes between (see `crates/holon-api/src/history.rs` module
 docs). Schema: `crates/holon-turso/sql/schema/history.sql`.
 
 **Raw SQL over `block_history` is sanctioned** (Martin's ruling 2026-07-11): the
@@ -22,7 +25,7 @@ Each file lives in `assets/queries/` and is exercised by
 | Q1 supervision | `assets/queries/history_supervision.sql` | Per-session / per-tool-call op counts (`ops` = distinct op groups, `events` = field-delta rows). |
 | Q2 transitions | `assets/queries/history_transitions_by_transition.sql` | Op fire counts grouped by `transition_id` — the "postponed N times" primitive generalized. |
 | Q3 automations journal | `assets/queries/history_automations_journal.sql` | The user-facing "Daily journal — created 2026-07-10 ⚙" read, over the IVM-maintained `automations_journal` matview (grouped by origin/transition_id/day, `AutomationsJournalSchemaModule`) — not raw `block_history`. |
-| Q4 trust × fires | `assets/queries/history_trust_fires.sql` | `TRUST_PROPOSAL_STATS_SQL` acceptance stats per `(origin, transition_id)` LEFT JOINed with history fire counts ("proposed vs did"). |
+| Q4 trust × fires | `assets/queries/history_trust_fires.sql` | Acceptance stats of `trust_proposals` per `(origin, transition_id)` LEFT JOINed with history fire counts ("proposed vs did"). |
 | Q5 forensic timeline | `assets/queries/history_block_timeline.sql` | Full ordered history for one block (named param `$block_id`). |
 
 ## `query_history` MCP tool

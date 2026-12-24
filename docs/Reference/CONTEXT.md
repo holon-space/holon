@@ -45,21 +45,23 @@ These terms mean the same thing everywhere. Use them verbatim.
 
 - **Block** — the universal content unit. A flat, row-shaped entity (`holon-api`
   `block.rs`). Everything is a block, including pages. Fields: `id`, `parent_id`,
-  `content`, `content_type`, `properties`, `marks`, edge fields `tags`/`requires`,
+  `content`, `content_type`, `properties`, `marks`, edge fields (`EdgeField`),
   timestamps.
 - **EntityUri** — the canonical block identity. Scheme + bare id, e.g. `block:abc-123`.
   The root parent is the sentinel `sentinel:no_parent`.
-- **Page** — a block that is a top-level document/file. **Canonical encoding: the
-  `"Page"` tag** (`PAGE_TAG`) / `Block::is_page()`. (See §4 for the deprecated
-  encodings still in the tree.)
+- **Page** — a block that is a document/file, at the top level or under another page.
+  **Canonical encoding: the `"Page"` tag** (`PAGE_TAG`) / `Block::is_page()`. (See §4
+  for the deprecated encodings still in the tree.)
 - **ParentRef** — conceptual name for `Block.parent_id: EntityUri` + the `CHILD_OF`
   edge. There is no `ParentRef` *type*; do not invent one without an ADR.
 - **ContentType** — `Text` | `Source` | `Image`. Also fixes sibling-order group
   (Source/Image sort before Text — ADR 0005).
 - **TaskState** — `{ keyword, category: Active | Done }`. **Stored inside
-  `properties`, not as a column or a typed field.** (This is what makes H3 a bug.)
+  `properties`, not as a column or a typed field.**
 - **Edge field** — a block field backed by a relationship rather than a scalar:
-  `tags` (→ `block_tags`) and `requires` (→ `block_requires`). Set-shaped; persisted
+  `tags` (→ `block_tags`), `requires` (→ `block_requires`), `advice_suppressed`
+  (→ `advice_suppressed`), `contributes_to` (→ `block_contributes_to`); the closed
+  list is the enum `EdgeField`. Set-shaped; persisted
   as junction rows, hydrated back on read.
 - **Sibling order** — the **canonical representation is the ordered child list**
   (children-as-ordered-list, ADR 0005). It is *not* a `Block` field. The fractional
@@ -73,8 +75,8 @@ These terms mean the same thing everywhere. Use them verbatim.
   op_name, params}`). **ChangeOp** is the only *typed* mutation enum
   (`Create`/`SetField`/`Relocate`/`Delete`); prefer it over stringly op-names where
   you can.
-- **EventOrigin** — provenance tag on an inbound write (`Org`, …) that tells the
-  sync gate to *apply* rather than drop it as an echo. Distinct from `ChangeOrigin`.
+- **EventOrigin** — provenance tag that a caller passes with a SQL write: the system it
+  comes from (`Loro` | `Org` | `Ui` | `Other`). Distinct from `ChangeOrigin`.
 
 ---
 
@@ -98,8 +100,8 @@ terms at the boundary — never leaked outward.
 - **meta `LoroMap`** — the per-node container holding block fields.
 - **container vs field** — a *container* is a CRDT object (`LoroTree`/`LoroMap`/
   `LoroText`, merges); a *field* is a key in the meta map (LWW). `content_raw` is a
-  `LoroText` container (character-merges); `properties` is a single string field (does
-  not — H3).
+  `LoroText` container (character-merges); `properties` is a nested `LoroMap`
+  with one key per property, so edits of different properties merge.
 - **fractional index** — Loro's *materialization* of the canonical ordered child list
   (§2 Sibling order); a per-system representation, not the order authority itself.
 
@@ -123,10 +125,13 @@ terms at the boundary — never leaked outward.
   vs **`ViewModel`** (its frozen snapshot for tests/MCP). Always qualify which.
 - **widget** — overloaded ×3: a `ViewKind` tag, a `shadow_builders/*` builder, and a
   native `AnyElement`. Say which layer you mean.
-- **driver ladder** — `GpuiUserDriver ⊐ ReactiveEngineDriver ⊐ DirectUserDriver`; the
-  layered write path that turns a gesture into an `OperationIntent`.
-- **Cell / Mutable** — local UI state (expand, scroll, cursor) that is Tier-1 and
-  **never round-trips** to the backend.
+- **driver ladder** — `GpuiUserDriver ⊐ ReactiveEngineDriver ⊐ DirectUserDriver`; three
+  ways to drive the app from outside: real window input, an `OperationIntent` through
+  `dispatch_intent`, and `BackendEngine::execute_operation` without an intent.
+- **Cell / Mutable** — **Mutable** is the reactive container of the view models. UI state
+  in it (hover, caret focus, viewport) is Tier-1 and does not round-trip to the backend;
+  the fold state of a block does: a chevron click writes `collapsed`. **Cell** is a handle on one field of an entity,
+  and its `set()` writes through to the backing.
 
 ---
 
@@ -137,8 +142,8 @@ else should converge or die. These are the named hotspots from the Event Storm.
 
 | Concept | Canonical | Deprecated / dialect still in tree | Action | Storm ref |
 |---|---|---|---|---|
-| a block is a page | **`"Page"` tag** / `is_page()` | ~~`is_document()`; `doc:` URI scheme; `set_is_document` op~~ — all deleted 2026-07-02; `doc:` survives only in frozen turso repros (`examples/turso_ivm_*`, `tests/turso_storage_repros/`) | done — the tag is the only encoding | H7 ✅ |
-| block mutation | **`ChangeOp`** (typed) | stringly `op_name`; `Operation`; `OperationIntent`; `BlockDiff` | tighten toward typed; document the rest as boundary forms | H2 |
+| a block is a page | **`"Page"` tag** / `is_page()` | ~~`is_document()`; `doc:` URI scheme; `set_is_document` op~~ — all deleted 2026-07-02; `doc:` survives in turso repros (`examples/turso_ivm_*`, `tests/turso_storage_repros/`), in test data and in a scheme list of `describe_ui_geometry.rs` | done — the tag is the only encoding | H7 ✅ |
+| block mutation | **`ChangeOp`** (typed) | stringly `op_name`; `Operation`; `OperationIntent` | tighten toward typed; document the rest as boundary forms | H2 |
 | sibling order | **ordered child list** (ADR 0005) | fractional index (Loro materialization); `sort_key` column (Turso materialization); `SnapshotBlock.sort_key`; `sequence` (legacy) | treat index/`sort_key` as per-system materializations of the ordered list; retire `sequence` | — |
 | the rendered unit | **Block** + **row** (distinct) | conflating "block" and "row" | keep distinct: block = entity, row = projection | — |
 | live vs frozen VM | **`ReactiveViewModel`** vs **`ViewModel`** | using "ViewModel" unqualified | always qualify | — |
@@ -153,29 +158,14 @@ else should converge or die. These are the named hotspots from the Event Storm.
 These are where the *language itself* over-promises today. Flagged so nobody treats
 them as settled.
 
-- **"Loro is the write-of-record" leaks.** RichText marks are a Phase-1 stub
-  persisted only in Turso's `marks` column (H4); `properties` is a single-key string
-  inside the meta `LoroMap`, so it gets blob-level LWW instead of per-property merge
-  (H3 — concurrent `TODO` vs `PRIORITY` edits clobber). Until resolved, the honest
-  phrasing is **"Loro owns structure; SQL currently owns some presentation/property
-  state."** Decide: make Loro total (nested `LoroMap` for properties, marks in Loro),
-  or rename the principle.
-- **Two Block deserializers** (H1). The serde path drops edge fields (`tags`/
-  `requires` are `#[serde(skip)]`); only the matview `TryFrom<StorageEntity>` is
-  complete. Not purely latent: `SnapshotBlock` embeds a `Block` and is serde-persisted
-  into the Loro projection sidecar, so the sidecar round-trips blocks with empty edge
-  fields — a cold boot seeded from it can re-emit spurious tags/requires writes (see
-  H1 in the storm for the seeding-path caveat). Worth a `StoredBlock` newtype that only
-  the matview path can mint. Removing `Deserialize` from `Block` is blocked
-  (`SnapshotBlock` needs it).
-- **Sharing security is documented but unimplemented** (H5). ADR 0003 describes
-  capability auth / revocation that does not exist yet. Don't cite it as shipped.
+- **Sharing security** (H5). The code says what is built, an ADR says what is decided.
+  The enrollment of a peer is in `share_enrollment.rs`.
 
 ---
 
 ## See also
 - [docs/Architecture/BlockEventStorm.md](../Architecture/BlockEventStorm.md) — the
-  full event timeline, hotspots H1–H11, and file:line references.
+  full event timeline, the hotspots, and file:line references.
 - [docs/adr/0003-all-in-lorotree-architecture.md](../adr/0003-all-in-lorotree-architecture.md)
   — the CRDT-of-record architecture.
 - [docs/adr/0005-children-as-ordered-list.md](../adr/0005-children-as-ordered-list.md)
