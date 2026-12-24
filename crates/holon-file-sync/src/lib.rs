@@ -11,6 +11,9 @@ pub mod file_port;
 pub mod format;
 mod job;
 mod lines;
+// Only its tests call it.
+#[cfg_attr(not(test), expect(dead_code))]
+mod moves;
 pub mod net;
 pub mod notice;
 pub mod record;

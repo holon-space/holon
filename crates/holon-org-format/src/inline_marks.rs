@@ -570,7 +570,7 @@ fn link_adoptions(content: &str) -> Vec<(std::ops::Range<usize>, String)> {
 
 fn collect_link_nodes(node: &SyntaxNode, found: &mut Vec<std::ops::Range<usize>>) {
     for child in node.children() {
-        match inline_mark_kind(child.kind()) {
+        match inline_mark_kind(&child) {
             Some(MarkKindHint::Link) => {
                 let range = child.text_range();
                 found.push(usize::from(range.start())..usize::from(range.end()));
@@ -771,7 +771,7 @@ fn markup_source_spans(text: &str) -> Vec<std::ops::Range<usize>> {
 
 fn collect_markup_spans(node: &SyntaxNode, spans: &mut Vec<std::ops::Range<usize>>) {
     for child in node.children() {
-        match inline_mark_kind(child.kind()) {
+        match inline_mark_kind(&child) {
             // Link delimiters carry the target; quoting them would turn a link
             // into literal text. Their subtree is not descended into for the
             // same reason — see `expected_reparse`, which lets links adopt.
@@ -875,7 +875,7 @@ fn walk_node(node: &SyntaxNode, state: &mut ExtractState) {
 fn walk_elements(children: impl Iterator<Item = orgize::SyntaxElement>, state: &mut ExtractState) {
     for child in children {
         match child {
-            NodeOrToken::Node(child_node) => match inline_mark_kind(child_node.kind()) {
+            NodeOrToken::Node(child_node) => match inline_mark_kind(&child_node) {
                 Some(kind_hint) => {
                     let raw_emphasis = state.keep_emphasis_raw || state.nesting >= MAX_MARK_NESTING;
                     if raw_emphasis && kind_hint != MarkKindHint::Link {
@@ -972,8 +972,12 @@ enum MarkKindHint {
     Link,
 }
 
-fn inline_mark_kind(kind: SyntaxKind) -> Option<MarkKindHint> {
-    Some(match kind {
+/// `None` for `_{}` and `^{}` too: a mark over no character has no place in the
+/// store, so they stay text.
+fn inline_mark_kind(node: &SyntaxNode) -> Option<MarkKindHint> {
+    let empty = usize::from(node.text_range().len()) == "_{}".len();
+    Some(match node.kind() {
+        SyntaxKind::SUBSCRIPT | SyntaxKind::SUPERSCRIPT if empty => return None,
         SyntaxKind::BOLD => MarkKindHint::Bold,
         SyntaxKind::ITALIC => MarkKindHint::Italic,
         SyntaxKind::UNDERLINE => MarkKindHint::Underline,
@@ -1538,15 +1542,6 @@ mod tests {
         let (out, marks) = extract("+strike+");
         assert_eq!(out, "strike");
         assert_eq!(marks, vec![MarkSpan::new(0, 6, InlineMark::Strike)]);
-    }
-
-    #[test]
-    fn sub_empty_braces_strip_to_empty_inner() {
-        // `_{}` is the minimal SUBSCRIPT node (len == prefix+suffix in
-        // strip_prefix_suffix); the braces must still be stripped.
-        let (out, marks) = extract("a_{} b");
-        assert_eq!(out, "a b");
-        assert_eq!(marks, vec![MarkSpan::new(1, 1, InlineMark::Sub)]);
     }
 
     #[test]

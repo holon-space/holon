@@ -1,0 +1,413 @@
+//! The values of a deleted line that its file did not show.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use holon_api::EntityUri;
+use holon_api::Value;
+use holon_api::block::Block;
+
+use super::Act;
+use super::Asked;
+use super::Facts;
+use super::Job;
+use super::Plan;
+use super::StorePage;
+use super::path_of_page;
+use super::store_page;
+use super::take::only_line;
+use super::take::shown_alone;
+use super::take::shown_blocks;
+use crate::format::Format;
+use crate::lines;
+use crate::record::Hidden;
+use crate::record::LineNote;
+use crate::record::Overruled;
+use crate::record::WhyNoFile;
+use crate::store_port::BlockWrite;
+use crate::store_port::LineNow;
+use crate::store_port::StoredBlock;
+use crate::types::FileKey;
+use crate::types::LineId;
+
+type Fields = BTreeMap<String, Value>;
+
+/// Gives each line that `plan` makes its values back, and says which rows its
+/// deletions need and which rows end with its record.
+pub(super) fn add(plan: &mut Plan, job: &Job, facts: &Facts<'_>) {
+    let store: &[StoredBlock] = match store_page(facts.view) {
+        StorePage::Here { blocks, .. } => blocks,
+        StorePage::Absent | StorePage::NotNow => &[],
+    };
+    let mut made = BTreeSet::new();
+    if let Act::Store(change) = &mut plan.act {
+        let gone = deleted(&change.writes, store);
+        if !gone.is_empty() {
+            plan.marks.hidden = rows(&gone, store, job, facts);
+        }
+        made = give_back(&mut change.writes, store, job, facts);
+        // A page that is made again is a new file for the user.
+        let page_lives = planted_faults::fault!(
+            "holon-file-sync::a-page-that-is-made-again-tells-of-each-line",
+            !store.is_empty(),
+            true
+        );
+        if page_lives {
+            let notes = notes_of(&made, &plan.notes, facts);
+            plan.notes.extend(notes);
+        }
+    }
+    plan.marks.gone_in_holon = gone_in_holon(job, facts);
+    let lives = |id: &LineId| {
+        store.iter().any(|b| b.block.id == *id)
+            || matches!(
+                facts.view.lines.get(id),
+                Some(LineNow::Here(_) | LineNow::Elsewhere { .. } | LineNow::NotReachable(_))
+            )
+    };
+    let saved = |id: &LineId| {
+        let mut new = plan.marks.hidden.iter();
+        let page = store.first().map(|page| &page.block.id);
+        new.any(|row| row.line == *id && (!row.fields.is_empty() || page == Some(id)))
+    };
+    let ends = facts.hidden.keys().filter(|id| {
+        made.contains(*id)
+            || planted_faults::fault!(
+                "holon-file-sync::the-hidden-values-of-a-line-that-lives-again-stay",
+                lives(id) && !saved(id),
+                false
+            )
+    });
+    // The mark of this job can write a row over the one that it got.
+    let row = |id: &LineId| {
+        let new = plan.marks.hidden.iter().find(|row| row.line == *id);
+        (id.clone(), new.unwrap_or(&facts.hidden[id]).at)
+    };
+    plan.marks.end_hidden = ends.map(row).collect();
+}
+
+/// The lines that Holon deleted, while the last text that both sides had in
+/// common still holds them.
+fn gone_in_holon(job: &Job, facts: &Facts<'_>) -> Vec<LineId> {
+    let of_page = matches!(
+        job,
+        Job::WriteOut(_) | Job::TakeIn(_) | Job::Answer(Asked::File(_), _)
+    );
+    // After a stopped take-in the file can be the side that deleted them.
+    let sure = facts.record.filter(|r| r.being_taken_in.is_none());
+    let Some(record) = sure.filter(|_| of_page) else {
+        return Vec::new();
+    };
+    let lines = facts.view.lines.iter();
+    lines
+        .filter(|(id, now)| {
+            **now == LineNow::Deleted && **id != record.page && !facts.hidden.contains_key(*id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// For the lines of `made` whose values nobody saved, because Holon deleted
+/// them.
+fn notes_of(made: &BTreeSet<LineId>, notes: &[LineNote], facts: &Facts<'_>) -> Vec<LineNote> {
+    let told = |id: &LineId| {
+        notes.iter().any(|n| match n {
+            LineNote::PutBack { line, .. } | LineNote::Overruled { line, .. } => line == id,
+            LineNote::Lacking { .. } => planted_faults::fault!(
+                "holon-file-sync::a-note-about-lines-that-stay-hides-that-another-line-came-back",
+                false,
+                true
+            ),
+            LineNote::MovedTo { .. } => false,
+        })
+    };
+    let without_values: BTreeSet<&LineId> = made
+        .iter()
+        .filter(|id| facts.hidden[*id].fields.is_empty())
+        .filter(|id| !told(id))
+        .collect();
+    planted_faults::fault!(
+        "holon-file-sync::a-line-that-holon-deleted-comes-back-without-a-note",
+        without_values
+            .into_iter()
+            .map(|id| LineNote::Overruled {
+                line: id.clone(),
+                what: Overruled::Life,
+            })
+            .collect(),
+        Vec::new()
+    )
+}
+
+/// With the lines below each deleted one that no write moves away.
+fn deleted(writes: &[BlockWrite], store: &[StoredBlock]) -> BTreeSet<LineId> {
+    let mut gone = BTreeSet::new();
+    let mut moved = BTreeSet::new();
+    for write in writes {
+        match write {
+            BlockWrite::Delete(id) => _ = gone.insert(id.clone()),
+            BlockWrite::Move { block, .. } => _ = moved.insert(block),
+            BlockWrite::Create { .. } | BlockWrite::SetField { .. } => {}
+        }
+    }
+    if !gone.is_empty() {
+        for b in store {
+            if gone.contains(&b.place.parent) && !moved.contains(&b.block.id) {
+                gone.insert(b.block.id.clone());
+            }
+        }
+    }
+    gone
+}
+
+/// A row without values only replaces an older row of its line. The one of the
+/// page says that a job took the page out of the store, not the user.
+fn rows(
+    gone: &BTreeSet<LineId>,
+    store: &[StoredBlock],
+    job: &Job,
+    facts: &Facts<'_>,
+) -> Vec<Hidden> {
+    let page = &store[0];
+    let shown: BTreeMap<LineId, Fields> = file_of(job, facts)
+        .map(|file| {
+            let whole = shown_blocks(facts.format, &file, &page.block.id, store);
+            whole.unwrap_or_else(|_| {
+                let mut each = shown_alone(facts.format, &file, store);
+                let head = std::slice::from_ref(page);
+                each.extend(
+                    shown_blocks(facts.format, &file, &page.block.id, head)
+                        .into_iter()
+                        .flatten(),
+                );
+                each
+            })
+        })
+        .into_iter()
+        .flatten()
+        .map(|b| (b.block.id.clone(), lines::fields(&b.block)))
+        .collect();
+    let nothing = Fields::new();
+    let row = |b: &StoredBlock| {
+        let raw = lines::fields(&b.block);
+        let shown = shown.get(&b.block.id).unwrap_or(&nothing);
+        let fields: Vec<_> = groups(&raw, shown, facts.format)
+            .into_iter()
+            .filter(|group| of(group, &raw) != of(group, shown))
+            .flatten()
+            .filter_map(|key| {
+                let value = raw.get(&key).filter(|v| !lines::says_nothing(Some(v)))?;
+                Some((lines::field_of(&key), value.clone()))
+            })
+            .collect();
+        Hidden {
+            line: b.block.id.clone(),
+            fields,
+            at: facts.now,
+        }
+    };
+    store
+        .iter()
+        .filter(|b| gone.contains(&b.block.id))
+        .map(row)
+        .filter(|row| {
+            !row.fields.is_empty()
+                || facts.hidden.contains_key(&row.line)
+                || planted_faults::fault!(
+                    "holon-file-sync::a-page-that-went-with-its-file-comes-back-with-a-note",
+                    matches!(job, Job::PageLost(_)) && row.line == page.block.id,
+                    false
+                )
+        })
+        .collect()
+}
+
+/// A take-in that makes the page makes it first.
+fn created(write: &BlockWrite) -> Option<&StoredBlock> {
+    match write {
+        BlockWrite::Create { block, .. } => Some(block),
+        _ => None,
+    }
+}
+
+/// The lines that got their values.
+fn give_back(
+    writes: &mut [BlockWrite],
+    store: &[StoredBlock],
+    job: &Job,
+    facts: &Facts<'_>,
+) -> BTreeSet<LineId> {
+    let mut made = BTreeSet::new();
+    if facts.hidden.is_empty() {
+        return made;
+    }
+    let page = store.first().or_else(|| writes.iter().find_map(created));
+    let page = page.cloned();
+    for write in writes {
+        let BlockWrite::Create { block, .. } = write else {
+            continue;
+        };
+        let row = planted_faults::fault!(
+            "holon-file-sync::hidden-values-of-another-file-come-in",
+            facts.hidden.get(&block.block.id),
+            facts.hidden.values().next()
+        );
+        let Some(row) = row else {
+            continue;
+        };
+        made.insert(row.line.clone());
+        let file = file_of(job, facts).expect("a take-in has its file");
+        let page = page.as_ref().expect("a line is made on a page");
+        let hidden: Fields = row
+            .fields
+            .iter()
+            .map(|(field, value)| (field.as_str().to_string(), value.clone()))
+            .collect();
+        let back = planted_faults::fault!(
+            "holon-file-sync::a-line-comes-back-without-its-hidden-values",
+            still_hidden(&hidden, block, page, &file, facts.format),
+            Fields::new()
+        );
+        block.block = with_values(&block.block, &back);
+    }
+    made
+}
+
+/// The values of `hidden` that say nothing else than the file does now: with
+/// them the line would stand in the file as it stands there.
+fn still_hidden(
+    hidden: &Fields,
+    line: &StoredBlock,
+    page: &StoredBlock,
+    file: &FileKey,
+    format: &dyn Format,
+) -> Fields {
+    let in_file = lines::fields(&line.block);
+    let shown_with = |values: &Fields| -> Option<Fields> {
+        let mut with = line.clone();
+        with.block = with_values(&line.block, values);
+        let blocks = if line.block.id == page.block.id {
+            shown_blocks(format, file, &page.block.id, std::slice::from_ref(&with))
+        } else {
+            only_line(format, file, page, &with)
+        };
+        let shown = blocks.ok()?.into_iter();
+        let mut shown = shown.filter(|b| b.block.id == line.block.id);
+        Some(lines::fields(&shown.next()?.block))
+    };
+    let mut back = Fields::new();
+    for group in groups(hidden, &in_file, format) {
+        let values: Fields = group
+            .iter()
+            .filter_map(|key| Some((key.clone(), hidden.get(key)?.clone())))
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
+        let same = planted_faults::fault!(
+            "holon-file-sync::a-hidden-value-goes-over-a-value-that-the-file-shows-now",
+            match shown_with(&values) {
+                Some(shown) => of(&group, &shown) == of(&group, &in_file),
+                // The format cannot write this value, so only a file without
+                // one says the same.
+                None => group
+                    .iter()
+                    .all(|key| lines::says_nothing(in_file.get(key))),
+            },
+            true
+        );
+        if same {
+            back.extend(values);
+        }
+    }
+    back
+}
+
+/// The file whose text showed the lines, or would show them.
+fn file_of(job: &Job, facts: &Facts<'_>) -> Option<FileKey> {
+    match job {
+        Job::TakeIn(file) | Job::Answer(Asked::File(file), _) => Some(file.clone()),
+        Job::TakeSlot(_) => Some(facts.slot.expect("a slot job has its slot").file.clone()),
+        Job::WriteOut(_) => None,
+        Job::PageLost(_) | Job::Answer(Asked::Page(_), _) => {
+            let of_row = || match &facts.no_file?.why {
+                WhyNoFile::Going { at } | WhyNoFile::Replaced { at, .. } => Some(at.clone()),
+                WhyNoFile::GoneWithNews => None,
+            };
+            let of_title = || match store_page(facts.view) {
+                StorePage::Here { above, blocks, .. } => {
+                    path_of_page(facts.format, above, blocks).ok()
+                }
+                StorePage::Absent | StorePage::NotNow => None,
+            };
+            let record = facts.record.map(|r| r.file.clone());
+            record.or_else(of_row).or_else(of_title)
+        }
+    }
+}
+
+/// The names of `a` and `b`, those that belong together in one group.
+fn groups(a: &Fields, b: &Fields, format: &dyn Format) -> BTreeSet<Vec<String>> {
+    let names: BTreeSet<&str> = a.keys().chain(b.keys()).map(String::as_str).collect();
+    let layout: Vec<&str> = (names.iter().copied())
+        .filter(|name| format.is_layout(name))
+        .collect();
+    names
+        .iter()
+        .map(|name| {
+            let group = lines::group_of(name, &layout).iter();
+            group.map(ToString::to_string).collect()
+        })
+        .collect()
+}
+
+/// An empty value, a false flag and no value are the same.
+fn of<'v>(group: &[String], values: &'v Fields) -> Vec<Option<&'v Value>> {
+    let group: Vec<&str> = group.iter().map(String::as_str).collect();
+    let mut found = lines::group_values(&group, values);
+    for value in &mut found {
+        *value = value.filter(|v| !lines::says_nothing(Some(v)));
+    }
+    found
+}
+
+/// The reverse of [`lines::fields`] for `values`; the others stay.
+fn with_values(block: &Block, values: &Fields) -> Block {
+    let mut row = block.to_storage_row();
+    let mut lists = Vec::new();
+    let mut properties = block.properties.clone();
+    for (name, value) in values {
+        match value {
+            Value::Array(items) if row.contains_key(name.as_str()) => lists.push((name, items)),
+            _ if row.contains_key(name.as_str()) => {
+                let stored = match value {
+                    Value::Boolean(on) => Value::Integer(i64::from(*on)),
+                    other => other.clone(),
+                };
+                row.insert(name.as_str().into(), stored);
+            }
+            _ => _ = properties.insert(name.clone(), value.clone()),
+        }
+    }
+    let mut out = Block::try_from(row).expect("the values of a block of the store");
+    out.properties = properties;
+    for (name, items) in lists {
+        let texts = items.iter().map(|item| match item {
+            Value::String(text) => text.clone(),
+            other => unreachable!("{other:?} in the list {name}"),
+        });
+        let texts: Vec<String> = texts.collect();
+        let uris = || {
+            let uri = |t: &String| EntityUri::parse_owned(t.clone()).expect("a list of ids");
+            texts.iter().map(uri).collect::<Vec<_>>()
+        };
+        match name.as_str() {
+            "tags" => out.tags = texts.into(),
+            "requires" => out.requires = uris(),
+            "advice_suppressed" => out.advice_suppressed = uris(),
+            "contributes_to" => out.contributes_to = uris(),
+            other => unreachable!("the list {other}"),
+        }
+    }
+    out
+}

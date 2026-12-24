@@ -12,10 +12,15 @@ use holon_file_sync::store_port::BlockWrite;
 use holon_file_sync::store_port::Place;
 use holon_file_sync::store_port::StoredBlock;
 use holon_file_sync::types::PageId;
+use holon_org_format::models::OrgDocumentExt;
+use holon_org_format::org_props;
 
+use super::format::Outline;
 use super::format::OutlineLine;
+use super::format::SECOND;
 use super::format::SHOWN;
-use super::format::TYPED_NAME;
+use super::format::STATE;
+use super::format::TOP;
 use super::format::TYPED_NAMES;
 use super::format::bad_line_text;
 use super::format::hidden;
@@ -23,13 +28,26 @@ use super::format::is_bad;
 use super::format::is_org;
 use super::format::line_values;
 use super::format::marks_of;
+use super::format::page_second;
+use super::format::page_shown;
+use super::format::page_top;
 use super::format::read_outline;
+use super::format::shown_part;
 use super::format::task_of;
 use super::format::write_outline;
+use super::oracle::keep_mark;
+use super::oracle::mark_copy;
 use super::oracle::words_in;
 use super::org::LineOp;
+use super::org::edit_org_line;
 use super::org::holon_edits_line;
+use super::org::keyword_op;
+use super::org::mark_ops;
+use super::org::split_keyword;
 use super::org::write_org_over;
+use super::places::To;
+use super::places::pick_block;
+use super::places::plan;
 use super::sides::Rows;
 use super::store::SimStore;
 
@@ -51,6 +69,21 @@ pub enum TextOp {
     Unwrap,
     /// The line and its children go below another line, as its first child.
     MoveUnder,
+    /// `n` neighbours, each with all below it, go to another place.
+    MoveBlock {
+        n: usize,
+        to: To,
+    },
+    /// `n` neighbours go, each with all below it.
+    DeleteBlock(usize),
+    /// A list of `n` new lines comes in.
+    AddBlock(usize),
+    /// [`TextOp::DeleteBlock`], and the editor remembers the lines.
+    CutBlock(usize),
+    /// The editor remembers `n` neighbours; the text stays.
+    CopyBlock(usize),
+    /// The remembered lines come in behind another line, with their ids.
+    InsertCut,
     /// The id of the line goes; text and place stay.
     StripId,
     /// A copy of the line with its id, with a new text, after another line.
@@ -59,14 +92,76 @@ pub enum TextOp {
     PasteMore,
     /// One more word at the end of the line.
     Append,
+    /// Another last word.
+    EditLast,
+    /// The last word of several goes.
+    CutLast,
     /// The same text again, without an id, right after the line.
     Retype,
     /// A line that is no outline.
     Garble,
     /// The title of the page.
     Title,
+    /// The field `p` of the page: a new value, or it goes.
+    PageShown,
+    /// Only in org: the same with the second key of the drawer.
+    PageSecond,
+    /// The text before the first headline: a new one, or it goes.
+    PageTop,
     /// A new value in the field that a line shows.
     SetShown,
+    /// The field that a line shows goes.
+    ClearShown,
+    /// A new text of several hundred letters.
+    LongText,
+    /// A new word between the others.
+    Middle,
+}
+
+/// A text of several hundred letters with the word inside.
+pub fn long_text(word: &str) -> String {
+    let some = |n: usize| "several words of a long line ".repeat(n);
+    format!("{}{word} {}", some(9), some(9).trim_end())
+}
+
+fn in_the_middle(text: &str, word: &str) -> String {
+    let mut words: Vec<&str> = text.split(' ').collect();
+    words.insert(words.len() / 2, word);
+    words.join(" ")
+}
+
+const DAY: &str = "<2026-12-24 Thu>";
+
+/// Every third edit takes away what is there.
+fn new_head(old: &Option<String>, other: usize, new: String) -> Option<String> {
+    (old.is_none() || other % 3 != 2).then_some(new)
+}
+
+/// The text before its last word. A link counts as one word.
+fn before_last(text: &str) -> Option<&str> {
+    let at = match text.ends_with("]]") {
+        true => text.rfind(" [["),
+        false => text.rfind(' '),
+    };
+    at.map(|at| &text[..at])
+}
+
+impl TextOp {
+    /// The new words that the edit types.
+    pub fn words(self) -> usize {
+        match self {
+            TextOp::AddBlock(n) => n,
+            _ => 1,
+        }
+    }
+}
+
+/// The text with another last word.
+fn with_last(text: &str, word: &str) -> String {
+    match before_last(text) {
+        Some(before) => format!("{before} {word}"),
+        None => word.to_string(),
+    }
 }
 
 fn subtree_end(lines: &[OutlineLine], i: usize) -> usize {
@@ -90,23 +185,36 @@ pub fn edit_text(text: &str, op: TextOp, at: usize, other: usize, word: &str) ->
             false => format!("{text}{end}not an outline {word}\n"),
         });
     }
-    if op == TextOp::TypedName {
-        read_outline(text).ok()?;
-        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-        let first = lines.iter().position(|l| !l.starts_with("#+"))?;
-        let name = TYPED_NAMES[other % TYPED_NAMES.len()];
-        let i = first + at % (lines.len() - first);
-        lines[i].push_str(&format!("{TYPED_NAME}{name}={word}"));
-        return Some(lines.join("\n") + "\n");
+    if op == TextOp::SetTask && is_org() {
+        return edit_org_line(text, keyword_op(other), at, other, word);
+    }
+    if op == TextOp::Middle && is_org() {
+        return edit_org_line(text, LineOp::Middle, at, other, word);
+    }
+    if op == TextOp::EditBold && is_org() {
+        return mark_ops(other)
+            .into_iter()
+            .find_map(|op| edit_org_line(text, op, at, other, word));
     }
     let mut outline = read_outline(text).ok()?;
     let lines = &mut outline.lines;
+    // A person who types a text leaves the keyword before it.
+    let retype = |line: &mut OutlineLine, new: &dyn Fn(&str) -> Option<String>| {
+        let (keyword, text) = match is_org() {
+            true => split_keyword(&line.text),
+            false => (None, line.text.as_str()),
+        };
+        let text = new(text)?;
+        line.text = keyword.map_or(text.clone(), |k| format!("{k} {text}"));
+        Some(())
+    };
     let n = lines.len();
     let new = |depth| OutlineLine {
         depth,
         text: word.to_string(),
         shown: None,
         id: None,
+        outside: BTreeMap::new(),
     };
     match op {
         TextOp::Add => {
@@ -114,23 +222,62 @@ pub fn edit_text(text: &str, op: TextOp, at: usize, other: usize, word: &str) ->
             let depth = if i == 0 { 0 } else { lines[i - 1].depth };
             lines.insert(i, new(depth));
         }
+        TextOp::AddBlock(_) => {
+            let i = at % (n + 1);
+            let depth = if i == 0 { 0 } else { lines[i - 1].depth };
+            let line = |word: &str| OutlineLine {
+                text: word.to_string(),
+                ..new(depth)
+            };
+            lines.splice(i..i, word.split(' ').map(line));
+        }
         TextOp::Title => outline.title = Some(format!("page {word}")),
+        TextOp::PageShown => outline.shown = new_head(&outline.shown, other, word.to_string()),
+        TextOp::PageSecond if is_org() => {
+            outline.second = new_head(&outline.second, other, word.to_string())
+        }
+        TextOp::PageSecond => return None,
+        TextOp::PageTop => outline.top = new_head(&outline.top, other, format!("top {word}")),
         _ if n == 0 => return None,
-        TextOp::Edit => lines[at % n].text = word.to_string(),
+        TextOp::Edit | TextOp::EditBold | TextOp::LongText => {
+            let line = &mut lines[at % n];
+            keep_mark(word, &line.text, line.shown.as_deref());
+            retype(line, &|_| {
+                Some(match op {
+                    TextOp::EditBold => format!("*{word}*"),
+                    TextOp::LongText => long_text(word),
+                    _ => word.to_string(),
+                })
+            })?
+        }
         TextOp::Append => {
             let line = &mut lines[at % n];
             line.text = format!("{} {word}", line.text);
+        }
+        TextOp::EditLast => {
+            retype(&mut lines[at % n], &|text| Some(with_last(text, word)))?;
+        }
+        TextOp::CutLast => {
+            retype(&mut lines[at % n], &|text| {
+                before_last(text).map(str::to_string)
+            })?;
         }
         TextOp::Retype => {
             let i = at % n;
             let mut copy = lines[i].clone();
             copy.id = None;
             copy.shown = None;
+            copy.outside.clear();
             let end = subtree_end(lines, i);
             lines.insert(end, copy);
         }
-        TextOp::Garble | TextOp::TypedName => unreachable!(),
-        TextOp::EditBold => lines[at % n].text = format!("*{word}*"),
+        TextOp::Garble => unreachable!(),
+        TextOp::TypedName => {
+            let name = TYPED_NAMES[other % TYPED_NAMES.len()];
+            lines[at % n]
+                .outside
+                .insert(name.to_string(), word.to_string());
+        }
         TextOp::SetTask => lines[at % n].shown = Some(format!("!{word}")),
         TextOp::AddChild => {
             let i = at % n;
@@ -166,16 +313,37 @@ pub fn edit_text(text: &str, op: TextOp, at: usize, other: usize, word: &str) ->
                 lines.insert(j + 1 + k, line);
             }
         }
+        TextOp::MoveBlock { n, to } => {
+            let depths: Vec<usize> = lines.iter().map(|l| l.depth).collect();
+            let (block, place, depth) = plan(&depths, n, to, at, other)?;
+            let base = depths[block.start];
+            let mut moved: Vec<OutlineLine> = lines.drain(block).collect();
+            for line in &mut moved {
+                line.depth = line.depth - base + depth;
+            }
+            lines.splice(place..place, moved);
+        }
+        TextOp::CopyBlock(_) | TextOp::InsertCut => unreachable!("the clipboard is of the buffer"),
+        TextOp::DeleteBlock(n) | TextOp::CutBlock(n) => {
+            let depths: Vec<usize> = lines.iter().map(|l| l.depth).collect();
+            lines.drain(pick_block(&depths, n, at)?);
+        }
         TextOp::SetShown => lines[at % n].shown = Some(word.to_string()),
+        TextOp::ClearShown => lines[at % n].shown.take().map(|_| ())?,
+        TextOp::Middle => lines[at % n].text = in_the_middle(&lines[at % n].text, word),
         TextOp::StripId => lines[at % n].id.take().map(|_| ())?,
         TextOp::Paste | TextOp::PasteMore => {
             let i = at % n;
             let mut copy = lines[i].clone();
             copy.id.as_ref()?;
-            copy.text = if op == TextOp::Paste {
-                word.to_string()
-            } else {
-                format!("{} {word}", copy.text)
+            let kept = match op {
+                TextOp::Paste => "",
+                _ => copy.text.as_str(),
+            };
+            mark_copy(word, kept, copy.shown.as_deref());
+            copy.text = match op {
+                TextOp::Paste => word.to_string(),
+                _ => format!("{kept} {word}"),
             };
             let j = other % n;
             let end = subtree_end(lines, j);
@@ -183,10 +351,36 @@ pub fn edit_text(text: &str, op: TextOp, at: usize, other: usize, word: &str) ->
             lines.insert(end, copy);
         }
     }
+    written_over(text, &outline)
+}
+
+fn written_over(text: &str, outline: &Outline) -> Option<String> {
     Some(match is_org() {
-        true => write_org_over(text, &outline).ok()?,
-        false => write_outline(&outline),
+        true => write_org_over(text, outline).ok()?,
+        false => write_outline(outline),
     })
+}
+
+fn block_lines(text: &str, n: usize, at: usize) -> Option<Vec<OutlineLine>> {
+    let lines = read_outline(text).ok()?.lines;
+    let depths: Vec<usize> = lines.iter().map(|l| l.depth).collect();
+    Some(lines[pick_block(&depths, n, at)?].to_vec())
+}
+
+fn insert_block(text: &str, block: &[OutlineLine], at: usize) -> Option<String> {
+    let mut outline = read_outline(text).ok()?;
+    let base = block.first()?.depth;
+    let lines = &mut outline.lines;
+    let (place, depth) = match lines.len() {
+        0 => (0, 0),
+        n => (subtree_end(lines, at % n), lines[at % n].depth),
+    };
+    let block = block.iter().map(|line| OutlineLine {
+        depth: line.depth - base + depth,
+        ..line.clone()
+    });
+    lines.splice(place..place, block);
+    written_over(text, &outline)
 }
 
 /// An open buffer of an editor: the text it read, and the file it holds open.
@@ -211,9 +405,30 @@ pub struct Buffer {
     pub program: usize,
     /// The page was cut in a letter when the buffer was opened.
     pub read_cut: bool,
+    /// The lines that [`TextOp::InsertCut`] brings in.
+    pub cut: Vec<OutlineLine>,
 }
 
 impl Buffer {
+    /// The text after this edit. `None`: it finds nothing to do.
+    pub fn edited(&mut self, op: TextOp, at: usize, other: usize, word: &str) -> Option<String> {
+        match op {
+            TextOp::CutBlock(n) | TextOp::CopyBlock(n) => {
+                self.cut = block_lines(&self.text, n, at)?;
+                match op {
+                    TextOp::CopyBlock(_) => Some(self.text.clone()),
+                    _ => edit_text(&self.text, op, at, other, word),
+                }
+            }
+            TextOp::InsertCut => {
+                let text = insert_block(&self.text, &self.cut, at)?;
+                self.cut.clear();
+                Some(text)
+            }
+            _ => edit_text(&self.text, op, at, other, word),
+        }
+    }
+
     /// Holon changed the page from `old` to `new`.
     pub fn holon_did(&mut self, old: &Rows, new: &Rows) {
         let changed = |id: &&EntityUri| old.has(id) && old.text_of(id) != new.text_of(id);
@@ -395,6 +610,14 @@ impl Buffer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HolonOp {
     Edit,
+    /// One more word at the start of the line.
+    Prepend,
+    /// One more word at its end.
+    Append,
+    /// Another last word.
+    EditLast,
+    /// The last word of several goes.
+    CutLast,
     AddAfter,
     AddChild,
     Delete,
@@ -404,7 +627,22 @@ pub enum HolonOp {
     Move,
     /// The line goes below another line, as its first child.
     MoveUnder,
+    /// `n` neighbours, each with all below it, go to another place.
+    MoveBlock {
+        n: usize,
+        to: To,
+    },
+    /// `n` neighbours go, each with all below it.
+    DeleteBlock(usize),
+    /// A list of `n` new lines comes in behind a line.
+    AddBlock(usize),
     SetShown,
+    /// The shown field goes.
+    ClearShown,
+    /// A new text of several hundred letters.
+    LongText,
+    /// A new word between the others.
+    Middle,
     /// A value in the shown field that a line shows only in part.
     SetPart,
     /// A value in the shown field that a line does not show.
@@ -422,6 +660,24 @@ pub enum HolonOp {
     EditBad,
     /// The title of the page.
     Title,
+    /// The field `p` of the page: a new value, or it goes.
+    PageShown,
+    /// Only in org: the same with the second key of the drawer.
+    PageSecond,
+    /// The text before the first headline: a new one, or it goes.
+    PageTop,
+    /// Only in org: a property, state, priority or date on the page itself.
+    PagePlain,
+}
+
+impl HolonOp {
+    /// The new words that the edit types.
+    pub fn words(self) -> usize {
+        match self {
+            HolonOp::AddBlock(n) => n,
+            _ => 1,
+        }
+    }
 }
 
 /// The lines of the page in document order, without the page.
@@ -444,7 +700,16 @@ pub fn holon_writes(
 ) -> Option<Vec<BlockWrite>> {
     let lines = page_lines(store, page);
     let target = (!lines.is_empty()).then(|| &lines[at % lines.len()]);
-    let new_line = |place: Place| BlockWrite::Create {
+    let depths = || -> Vec<usize> {
+        let depth = |l: &StoredBlock| {
+            let above = std::iter::successors(Some(l), |l| {
+                lines.iter().find(|up| up.block.id == l.place.parent)
+            });
+            above.count() - 1
+        };
+        lines.iter().map(depth).collect()
+    };
+    let word_line = |word: &str, place: Place| BlockWrite::Create {
         block: Box::new(StoredBlock {
             block: Block::new_text(
                 // Not the word itself: the oracle counts the words in the file.
@@ -456,6 +721,7 @@ pub fn holon_writes(
         }),
         moved_from: None,
     };
+    let new_line = |place: Place| word_line(word, place);
     let field = |key: &str| BlockWriteField::parse(key).expect("a plain property key");
     let mut writes = match (op, target) {
         (HolonOp::Title, _) => vec![BlockWrite::SetField {
@@ -467,8 +733,107 @@ pub fn holon_writes(
             },
             value: Some(Value::String(format!("page {word}"))),
         }],
+        (HolonOp::PageShown | HolonOp::PageSecond, _) if is_org() => {
+            let own = &store.mem.subtree(page)[0].block;
+            let mut drawer = own.file_drawer().expect("a drawer").unwrap_or_default();
+            let (key, old) = match op {
+                HolonOp::PageShown => (SHOWN, page_shown(own)),
+                _ => (SECOND, page_second(own)),
+            };
+            match new_head(&old, other, word.to_string()) {
+                Some(value) => _ = drawer.insert(key.into(), value.into()),
+                None => _ = drawer.remove(key),
+            }
+            let mut new = own.clone();
+            new.set_file_drawer((!drawer.is_empty()).then_some(drawer));
+            vec![BlockWrite::SetField {
+                block: page.clone(),
+                field: field(org_props::FILE_PROPERTIES),
+                value: new.properties.remove(org_props::FILE_PROPERTIES),
+            }]
+        }
+        (HolonOp::PageShown, _) => {
+            let old = page_shown(&store.mem.subtree(page)[0].block);
+            vec![BlockWrite::SetField {
+                block: page.clone(),
+                field: field(SHOWN),
+                value: new_head(&old, other, word.to_string()).map(Value::String),
+            }]
+        }
+        (HolonOp::PagePlain, _) if is_org() => {
+            let own = &store.mem.subtree(page)[0].block;
+            // No word of the ledger: no file shows it.
+            let new = match other % 4 {
+                0 => vec![(SHOWN, Value::String(format!("plain{}", &word[1..])))],
+                1 => vec![
+                    (STATE, Value::String("TODO".into())),
+                    (
+                        org_props::TASK_STATE_CATEGORY,
+                        Value::String("active".into()),
+                    ),
+                ],
+                2 => vec![(org_props::PRIORITY, Value::Integer(1 + other as i64 % 3))],
+                _ => vec![(org_props::DEADLINE, Value::String(DAY.into()))],
+            };
+            let goes = own.properties.contains_key(new[0].0) && other / 4 % 3 == 2;
+            new.into_iter()
+                .map(|(key, value)| BlockWrite::SetField {
+                    block: page.clone(),
+                    field: field(key),
+                    value: (!goes).then_some(value),
+                })
+                .collect()
+        }
+        (HolonOp::PageTop, _) => {
+            let old = &store.mem.subtree(page)[0].block;
+            let top = new_head(&page_top(old), other, format!("{TOP}{word}"));
+            let rest = old.content.lines().filter(|l| !l.starts_with(TOP));
+            let lines: Vec<&str> = rest.chain(top.as_deref()).collect();
+            vec![BlockWrite::SetField {
+                block: page.clone(),
+                field: BlockWriteField::Content,
+                value: Some(Value::String(lines.join("\n"))),
+            }]
+        }
         (HolonOp::BoldWord, Some(t)) if !is_bad(&t.block.content) => {
             holon_edits_line(&t.block, None, LineOp::Bold, other, word).unwrap()?
+        }
+        // An edit at one end leaves the marks of the rest.
+        (HolonOp::Prepend | HolonOp::Append | HolonOp::EditLast | HolonOp::CutLast, Some(t))
+            if is_org() && t.block.marks.is_some() && !is_bad(&t.block.content) =>
+        {
+            let op = match op {
+                HolonOp::Prepend => LineOp::WordsInFront,
+                HolonOp::Append => LineOp::WordsBehind,
+                HolonOp::EditLast => LineOp::LastWord,
+                _ => LineOp::CutLast,
+            };
+            holon_edits_line(&t.block, None, op, other, word).unwrap()?
+        }
+        (HolonOp::EditBold | HolonOp::Middle, Some(t)) if is_org() => {
+            if is_bad(&t.block.content) {
+                return None;
+            }
+            let ops = match op {
+                HolonOp::Middle => [LineOp::Middle; 2],
+                _ => mark_ops(other),
+            };
+            ops.into_iter()
+                .find_map(|op| holon_edits_line(&t.block, None, op, other, word).unwrap())?
+        }
+        (HolonOp::ClearShown, Some(t)) => {
+            t.block.properties.get(SHOWN)?;
+            vec![BlockWrite::SetField {
+                block: t.block.id.clone(),
+                field: field(SHOWN),
+                value: None,
+            }]
+        }
+        (HolonOp::SetTask, Some(t)) if is_org() => {
+            if is_bad(&t.block.content) {
+                return None;
+            }
+            holon_edits_line(&t.block, None, keyword_op(other), other, word).unwrap()?
         }
         (HolonOp::BringBack, _) => {
             let gone: Vec<&StoredBlock> = store.mem.deleted.values().collect();
@@ -487,7 +852,31 @@ pub fn holon_writes(
                 moved_from: None,
             }]
         }
-        (HolonOp::Edit | HolonOp::EditBad | HolonOp::EditBold | HolonOp::FirstText, Some(t)) => {
+        (HolonOp::Prepend | HolonOp::Append | HolonOp::EditLast | HolonOp::CutLast, Some(t)) => {
+            vec![BlockWrite::SetField {
+                block: t.block.id.clone(),
+                field: BlockWriteField::Content,
+                value: Some(Value::String(match op {
+                    HolonOp::Prepend => format!("{word} {}", t.block.content),
+                    HolonOp::Append => format!("{} {word}", t.block.content),
+                    HolonOp::EditLast => with_last(&t.block.content, word),
+                    _ => t.block.content.rsplit_once(' ')?.0.to_string(),
+                })),
+            }]
+        }
+        (
+            HolonOp::Edit
+            | HolonOp::EditBad
+            | HolonOp::EditBold
+            | HolonOp::FirstText
+            | HolonOp::LongText
+            | HolonOp::Middle,
+            Some(t),
+        ) => {
+            if !matches!(op, HolonOp::FirstText | HolonOp::Middle) {
+                let shown = t.block.properties.get(SHOWN).and_then(shown_part);
+                keep_mark(word, &t.block.content, shown.as_deref());
+            }
             vec![BlockWrite::SetField {
                 block: t.block.id.clone(),
                 field: BlockWriteField::Content,
@@ -497,6 +886,10 @@ pub fn holon_writes(
                     format!("w{}", at + 1)
                 } else if op == HolonOp::EditBold {
                     format!("*{word}*")
+                } else if op == HolonOp::LongText {
+                    long_text(word)
+                } else if op == HolonOp::Middle {
+                    in_the_middle(&t.block.content, word)
                 } else {
                     word.to_string()
                 })),
@@ -524,6 +917,49 @@ pub fn holon_writes(
                     after: None,
                 },
             }]
+        }
+        (HolonOp::MoveBlock { n, to }, Some(_)) => {
+            let depths = depths();
+            let (block, at, depth) = plan(&depths, n, to, at, other)?;
+            let base = depths[block.start];
+            let mut rest: Vec<(usize, &StoredBlock)> = depths.iter().copied().zip(&lines).collect();
+            let moved: Vec<_> = rest.drain(block).filter(|(d, _)| *d == base).collect();
+            let above = rest[..at].iter().rev().find(|(d, _)| *d < depth);
+            let parent = above.map_or(page, |(_, l)| &l.block.id).clone();
+            let mut after = rest[..at]
+                .iter()
+                .rev()
+                .take_while(|(d, _)| *d >= depth)
+                .find(|(d, _)| *d == depth)
+                .map(|(_, l)| l.block.id.clone());
+            let mut step = |(_, line): (usize, &StoredBlock)| BlockWrite::Move {
+                block: line.block.id.clone(),
+                place: Place {
+                    parent: parent.clone(),
+                    after: after.replace(line.block.id.clone()),
+                },
+            };
+            moved.into_iter().map(&mut step).collect()
+        }
+        (HolonOp::DeleteBlock(n), Some(_)) => {
+            let depths = depths();
+            let block = pick_block(&depths, n, at)?;
+            let top = |i: &usize| depths[*i] == depths[block.start];
+            let gone = block.clone().filter(top);
+            gone.map(|i| BlockWrite::Delete(lines[i].block.id.clone()))
+                .collect()
+        }
+        (HolonOp::AddBlock(_), target) => {
+            let parent = target.map_or(page, |t| &t.place.parent);
+            let mut after = target.map(|t| t.block.id.clone());
+            let mut line = |word: &str| {
+                let place = Place {
+                    parent: parent.clone(),
+                    after: after.replace(EntityUri::block(&format!("u{}", &word[1..]))),
+                };
+                word_line(word, place)
+            };
+            word.split(' ').map(&mut line).collect()
         }
         (HolonOp::AddAfter, Some(t)) => vec![new_line(Place {
             parent: t.place.parent.clone(),
@@ -590,7 +1026,9 @@ pub fn holon_writes(
                 }),
             }]
         }
-        (HolonOp::BoldWord, Some(_)) | (_, None) => return None,
+        (HolonOp::BoldWord | HolonOp::PageSecond | HolonOp::PagePlain, Some(_)) | (_, None) => {
+            return None;
+        }
     };
     // Holon changes a text with its marks, and a keyword with its category.
     if let (
@@ -647,6 +1085,7 @@ pub fn buffer(inode: u64, opened: &str, read: &str, shows: &str) -> Buffer {
         inode,
         program: inode as usize,
         read_cut: false,
+        cut: Vec::new(),
     }
 }
 

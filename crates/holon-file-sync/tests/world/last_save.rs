@@ -25,6 +25,9 @@ use super::format::OutlineLine;
 use super::format::read_outline;
 use super::format::root;
 use super::oracle::Ledger;
+use super::oracle::Saver;
+use super::oracle::Side;
+use super::oracle::Why;
 use super::oracle::words_in;
 use super::quality::Found;
 use super::quality::Quality;
@@ -60,8 +63,6 @@ struct Save {
     over_in_both: BTreeSet<String>,
     /// The part of `over` that this line had in the last sync and in the store.
     over_in_step: BTreeSet<String>,
-    /// The last sync and the store had exactly the saved words in this line.
-    synced: bool,
     /// The words of Holon in the page that this save, or a save of the page
     /// before it, took out and that its program had read.
     took: BTreeSet<String>,
@@ -100,6 +101,30 @@ struct Bare {
     holon_since: BTreeSet<EntityUri>,
 }
 
+/// The words that this save of an old window takes out of the page unread, with
+/// their lines: the page and the last sync have the word in a line with an id,
+/// and so does the store. The window lacks this id and never showed the word,
+/// so it was opened before a write of Holon gave the line its id. The core sees
+/// one changed line, as after an edit by a person (OLDWINDOWNOID1987).
+fn old_window_over(buf: &Buffer, here: &str, in_step: &InStep) -> BTreeSet<(EntityUri, String)> {
+    let lines = |text: &str| read_outline(text).map(|o| o.lines).unwrap_or_default();
+    let window = [&buf.opened, &buf.read, &buf.text].map(|text| lines(text));
+    let has_id = |id: &String| window.iter().flatten().any(|l| l.id.as_ref() == Some(id));
+    let shown = [&buf.opened, &buf.read, &buf.text].map(|text| words_in(text));
+    let mut out = BTreeSet::new();
+    for line in lines(here) {
+        let Some(id) = line.id.filter(|id| !has_id(id)) else {
+            continue;
+        };
+        let id = EntityUri::block(&id);
+        let taken_in = in_step.get(&id).cloned().unwrap_or_default();
+        let gone = (words_in(&line.text).into_iter())
+            .filter(|w| taken_in.contains(w) && shown.iter().all(|s| !s.contains(w)));
+        out.extend(gone.map(|w| (id.clone(), w)));
+    }
+    out
+}
+
 impl Bare {
     /// This save as one of the line `id`.
     fn of_line(&self, id: &EntityUri) -> Save {
@@ -114,7 +139,6 @@ impl Bare {
             over: BTreeSet::new(),
             over_in_both: BTreeSet::new(),
             over_in_step: BTreeSet::new(),
-            synced: false,
             took: BTreeSet::new(),
             at: self.at,
         }
@@ -132,6 +156,8 @@ pub struct Used {
     /// The page showed the line without its id, so its word stands in a
     /// new line.
     pub new_line: u64,
+    /// The same, and a person typed over the word there in Holon.
+    pub typed_over: u64,
     /// Another program saved its word again without a change after the
     /// last typed word, and the typed one stands.
     pub typed_last: u64,
@@ -140,8 +166,6 @@ pub struct Used {
     /// A word that was saved again went from the page before, and no copy
     /// has it.
     pub over_in_step: u64,
-    /// The same after a save of the page, and no notice names the word.
-    pub synced_lost: u64,
     /// The later word is in a kept copy with its notice, not in the store.
     pub quality: Vec<Found>,
 }
@@ -390,7 +414,6 @@ impl LastSaves {
             let mut over: BTreeSet<String> = there.difference(&known).cloned().collect();
             let mut over_in_both: BTreeSet<String> = over.intersection(in_store).cloned().collect();
             let synced = in_step.get(&EntityUri::block(&id));
-            let is_synced = synced == Some(&holds);
             let mut over_in_step = over.clone();
             over_in_step.retain(|w| synced.is_some_and(|words| words.contains(w)));
             let mut took: BTreeSet<String> = (there.intersection(in_store))
@@ -428,7 +451,6 @@ impl LastSaves {
                 over,
                 over_in_both,
                 over_in_step,
-                synced: is_synced,
                 took,
                 at,
             });
@@ -493,6 +515,26 @@ impl LastSaves {
                 holon_since: buf.holon_since.clone(),
             });
         }
+    }
+
+    /// The last save of a page that showed the word took it from line `id` as
+    /// [`old_window_over`] says. It was a save of the window with the line
+    /// `bare`, perhaps of a text that it had saved into a slot before. No
+    /// program saved the word after that.
+    fn went_under_old_window(&self, bare: &Bare, id: &EntityUri, word: &str) -> bool {
+        let shows = |w: &&Written| w.into == Into::Page && words_in(&w.here).contains(word);
+        let Some(last) = self.3.iter().rfind(shows) else {
+            return false;
+        };
+        let lines = read_outline(&last.buf.opened).map(|o| o.lines);
+        let has_line = |l: &OutlineLine| l.id.is_none() && words_in(&l.text) == bare.opened;
+        let gone = (id.clone(), word.to_string());
+        last.buf.program == bare.program
+            && lines.unwrap_or_default().iter().any(has_line)
+            && old_window_over(&last.buf, &last.here, &last.in_step).contains(&gone)
+            && (self.3.iter())
+                .filter(|w| w.at > last.at)
+                .all(|w| !words_in(&w.buf.text).contains(word))
     }
 
     /// The words of a line without its id that a program saved into a slot
@@ -608,17 +650,22 @@ impl LastSaves {
     /// Each word stands or is in a kept copy. Also how many words went as in
     /// [`Save::wrote_over`], and how many lines have a save without a typed
     /// word before the one that counts. A text that its program took back
-    /// ([`Self::undone`]) has no typed word.
+    /// ([`Self::undone`]) has no typed word. The second number: how
+    /// many words went as in [`Self::went_under_old_window`]. The third one:
+    /// how many of `typed_over` are missing. Holon took such a word in with a
+    /// new line, so `other` does not have the line `id`.
     pub fn check_bare(
         &self,
         other: &BTreeSet<EntityUri>,
+        typed_over: &BTreeSet<String>,
         store: &SimStore,
         disk: &SimDisk,
         notices: &[Notice],
-    ) -> Result<(BTreeSet<String>, u64), String> {
+    ) -> Result<(BTreeSet<String>, [u64; 3]), String> {
         let in_copies = in_copies(disk, notices);
         let on_page = page_words(store);
         let (mut words, mut over_new) = (BTreeSet::new(), 0);
+        let (mut old_window, mut in_holon) = (0, 0);
         for bare in &self.1 {
             for (id, saves) in &self.0 {
                 let same = |s: &&Save| s.into != bare.into && s.opened == bare.opened;
@@ -664,7 +711,14 @@ impl LastSaves {
                     })
                 };
                 over_new += typed.iter().filter(missing).filter(over).count() as u64;
-                let lost = typed.iter().filter(missing).find(|w| !over(w));
+                let under_window =
+                    |w: &&String| !over(w) && self.went_under_old_window(bare, &id, w);
+                old_window += typed.iter().filter(missing).filter(under_window).count() as u64;
+                let by_holon = |w: &&String| typed_over.contains(*w);
+                let alone = |w: &&String| by_holon(w) && !over(w) && !under_window(w);
+                in_holon += typed.iter().filter(missing).filter(alone).count() as u64;
+                let mut lost = typed.iter().filter(missing);
+                let lost = lost.find(|w| !over(w) && !under_window(w) && !by_holon(w));
                 if let Some(word) = lost.filter(|_| !other.contains(&id)) {
                     return Err(format!(
                         "O9: {word}, typed in {id} beside a text without this id, is in no kept copy: {notices:?}\n{bare:?}\n{saves:?}"
@@ -673,7 +727,7 @@ impl LastSaves {
                 words.extend(typed);
             }
         }
-        Ok((words, over_new))
+        Ok((words, [over_new, old_window, in_holon]))
     }
 
     /// The lines that a save of the page took away, without the words that a
@@ -746,10 +800,12 @@ impl LastSaves {
 
     /// `other`: the lines that Holon changed too. How many lines were judged,
     /// and in how many of them an older buffer met an edit in Holon. The words
-    /// that only a hanging look at their slot explains.
+    /// that only a hanging look at their slot explains. `typed_over`: as in
+    /// [`Self::check_bare`].
     pub fn check(
         &self,
         other: &BTreeSet<EntityUri>,
+        typed_over: &BTreeSet<String>,
         store: &SimStore,
         disk: &SimDisk,
         notices: &[Notice],
@@ -825,9 +881,12 @@ impl LastSaves {
             }
             let stands = words_in(&block.content);
             let new_line = !typed.is_subset(&stands) && typed.is_subset(&on_page);
+            let by_holon = |w: &String| on_page.contains(w) || typed_over.contains(w);
+            let in_holon = !typed.is_subset(&stands) && !new_line && typed.iter().all(by_holon);
             let again = self.saved_again(&id, &last);
             used.new_line += u64::from(new_line);
-            if !typed.is_subset(&stands) && !new_line {
+            used.typed_over += u64::from(in_holon);
+            if !typed.is_subset(&stands) && !new_line && !in_holon {
                 let slot = match last.into {
                     Into::Page => last.slot_before(&older).map(|s| s.into),
                     slot => Some(slot),
@@ -846,13 +905,6 @@ impl LastSaves {
                     used.written_last += 1;
                     continue;
                 }
-                if self.saved_like_the_sync(&last, &older, &stands)
-                    && !typed.is_subset(&in_copies)
-                    && last.into == Into::Page
-                {
-                    used.synced_lost += 1;
-                    continue;
-                }
                 // A later save of its program read the typed words and took
                 // them back.
                 let took_back = |s: &Save| {
@@ -861,7 +913,8 @@ impl LastSaves {
                         .all(|w| s.read.contains(w) && s.took_back(last.program, last.at, w))
                         && stands.is_subset(&s.holds)
                 };
-                if self.undone(&last, &older, &stands) || older.iter().any(took_back) {
+                let undone_late = last.into != Into::Page && self.undone(&last, &older, &stands);
+                if undone_late || older.iter().any(took_back) {
                     used.undone += 1;
                     continue;
                 }
@@ -963,15 +1016,6 @@ impl LastSaves {
             .max_by_key(|again| again.at)
     }
 
-    /// Known limit: the last save has the words that Holon knew already, so it
-    /// is no news, and each word that stands was saved into a slot before it.
-    fn saved_like_the_sync(&self, last: &Save, older: &[Save], stands: &BTreeSet<String>) -> bool {
-        let mut standing = self.standing(last, older, stands).peekable();
-        last.synced
-            && standing.peek().is_some()
-            && standing.all(|(into, at)| into != Into::Page && at < last.at)
-    }
-
     /// Known limit: the words of the last save are the ones that its program
     /// read at its open, and a typed word of another program stands.
     fn undone(&self, last: &Save, older: &[Save], stands: &BTreeSet<String>) -> bool {
@@ -1026,6 +1070,7 @@ fn direct_save_opened(
         inode: 0,
         program: 0,
         read_cut: false,
+        cut: Vec::new(),
     };
     let here = text(here);
     saves.saved(into, &buf, &here, "", &words_in(&here));
@@ -1083,11 +1128,21 @@ fn one_of_two_words_stands_when_a_program_saves_its_word_again() {
                 disk.create(copy.as_str(), &line(&others.join(" ")));
                 notices.push(Notice {
                     about: About::File(copy.clone()),
-                    what: What::KeptCopy { at: copy.clone() },
+                    what: What::KeptCopy {
+                        at: copy.clone(),
+                        lost: Vec::new(),
+                    },
                     question: None,
                 });
             }
-            let found = saves.check(&BTreeSet::new(), &store, &disk, &notices, &none);
+            let found = saves.check(
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &store,
+                &disk,
+                &notices,
+                &none,
+            );
             let two = own && again && !(page && has_line);
             let expected = match stands {
                 "w8" => kept || read && !two,
@@ -1165,12 +1220,22 @@ fn a_word_saved_again_needs_a_copy_unless_its_line_was_in_step() {
             disk.create(copy.as_str(), &line("w8"));
             notices.push(Notice {
                 about: About::File(copy.clone()),
-                what: What::KeptCopy { at: copy.clone() },
+                what: What::KeptCopy {
+                    at: copy.clone(),
+                    lost: Vec::new(),
+                },
                 question: None,
             });
         }
         let none = (BTreeSet::new(), BTreeSet::new());
-        let found = saves.check(&none.0, &store("w7"), &disk, &notices, &none.1);
+        let found = saves.check(
+            &none.0,
+            &BTreeSet::new(),
+            &store("w7"),
+            &disk,
+            &notices,
+            &none.1,
+        );
         let over = in_page && !had_read;
         let excused = over && synced && stored && !doubt;
         let expected = kept || if again { excused } else { over || had_read };
@@ -1182,13 +1247,18 @@ fn a_word_saved_again_needs_a_copy_unless_its_line_was_in_step() {
 }
 
 fn store_of_two_lines(first: &str, second: &str) -> SimStore {
+    store_of_lines("page", &[first, second])
+}
+
+/// A page with these lines, one below the other, with the ids l1, l2 and so on.
+pub fn store_of_lines(title: &str, lines: &[&str]) -> SimStore {
     let mut store = SimStore::default();
-    let page = Block::new_text(page_id(), root(), "page");
+    let page = Block::new_text(page_id(), root(), title);
     store.mem.blocks.insert(page_id(), page);
     store.mem.children.insert(root(), vec![page_id()]);
-    for (id, text) in [("l1", first), ("l2", second)] {
-        let id = EntityUri::block(id);
-        let block = Block::new_text(id.clone(), page_id(), text);
+    for (n, text) in lines.iter().enumerate() {
+        let id = EntityUri::block(&format!("l{}", n + 1));
+        let block = Block::new_text(id.clone(), page_id(), *text);
         store.mem.blocks.insert(id.clone(), block);
         store.mem.children.entry(page_id()).or_default().push(id);
     }
@@ -1198,10 +1268,10 @@ fn store_of_two_lines(first: &str, second: &str) -> SimStore {
 /// A program saves w6 into a slot, and w5 is saved into the page or into
 /// another slot. At rest w6 stands, or w9 that nobody typed.
 #[test]
-fn an_earlier_slot_word_stands_only_over_the_word_of_the_last_sync() {
+fn an_earlier_slot_word_stands_only_beside_a_copy_of_the_last_one() {
     let line = |word: &str| format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n- {word} <<l2>>\n");
     let copy = FileKey::parse("page.kept-1.outline").unwrap();
-    let (mut kept, mut lost) = (0, 0);
+    let mut kept = 0;
     for bits in 0..128 {
         let [in_page, synced, stored, slot_later, from_slot, copied, told] =
             [1, 2, 4, 8, 16, 32, 64].map(|b| bits & b != 0);
@@ -1238,24 +1308,32 @@ fn an_earlier_slot_word_stands_only_over_the_word_of_the_last_sync() {
         if told {
             notices.push(Notice {
                 about: About::File(copy.clone()),
-                what: What::KeptCopy { at: copy.clone() },
+                what: What::KeptCopy {
+                    at: copy.clone(),
+                    lost: Vec::new(),
+                },
                 question: None,
             });
         }
         let at_rest = store_of_two_lines("w1", if from_slot { "w6" } else { "w9" });
         let none = (BTreeSet::new(), BTreeSet::new());
-        let found = saves.check(&none.0, &at_rest, &disk, &notices, &none.1);
+        let found = saves.check(
+            &none.0,
+            &BTreeSet::new(),
+            &at_rest,
+            &disk,
+            &notices,
+            &none.1,
+        );
         // A last word in a kept copy with its notice is a quality result.
-        let expected = told || synced && stored && !slot_later && from_slot && in_page;
+        let expected = told;
         assert_eq!(found.is_ok(), expected, "{bits}: {found:?}");
         if let Ok((.., used)) = found {
-            let counted = (used.quality.len() as u64, used.synced_lost);
-            assert_eq!(counted, (u64::from(told), u64::from(!told)), "{bits}");
-            kept += counted.0;
-            lost += counted.1;
+            assert_eq!(used.quality.len(), 1, "{bits}");
+            kept += 1;
         }
     }
-    assert!(kept > 0 && lost > 0);
+    assert!(kept > 0);
 }
 
 /// Two programs save the page one after the other, and the first save goes over
@@ -1298,7 +1376,14 @@ fn a_save_over_a_save_of_the_page_keeps_the_words_that_the_first_one_went_over()
         assert_eq!(last.over_in_both, words(counts && in_store), "{bits}");
         if !had_read && !holds {
             let none = (BTreeSet::new(), BTreeSet::new());
-            let found = saves.check(&none.0, &store, &SimDisk::default(), &[], &none.1);
+            let found = saves.check(
+                &none.0,
+                &BTreeSet::new(),
+                &store,
+                &SimDisk::default(),
+                &[],
+                &none.1,
+            );
             assert_eq!(found.is_ok(), counts, "{bits}");
         }
     }
@@ -1317,7 +1402,10 @@ fn a_second_half_in_a_slot_is_the_last_save_of_its_typed_line() {
     let at = FileKey::parse("page.kept-1.outline").unwrap();
     let notice = Notice {
         about: About::File(at.clone()),
-        what: What::KeptCopy { at: at.clone() },
+        what: What::KeptCopy {
+            at: at.clone(),
+            lost: Vec::new(),
+        },
         question: None,
     };
     let mut disk = SimDisk::default();
@@ -1342,12 +1430,20 @@ fn a_second_half_in_a_slot_is_the_last_save_of_its_typed_line() {
             inode: 4,
             program: 0,
             read_cut: false,
+            cut: Vec::new(),
         };
         let old = text(old_word);
         let none = BTreeSet::new();
         saves.saved(slot(4), &half, "", &old, &none);
         let notices: Vec<_> = copied.then(|| notice.clone()).into_iter().collect();
-        let found = saves.check(&BTreeSet::new(), &store, &disk, &notices, &none);
+        let found = saves.check(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &disk,
+            &notices,
+            &none,
+        );
         // A word that the page showed goes without a copy; with the copy
         // the earlier word may stand.
         let ok = typed && (old_word == "w8" || old_word == "w3" && copied);
@@ -1407,7 +1503,14 @@ fn a_word_that_its_program_took_out_of_the_page_needs_no_copy_after_the_next_sav
         assert_eq!(last.wrote_over(&"w8".to_string()), counts, "{bits}");
         assert_eq!(last.over_in_both.contains("w8"), counts, "{bits}");
         let none = (BTreeSet::new(), BTreeSet::new());
-        let found = saves.check(&none.0, &store, &SimDisk::default(), &[], &none.1);
+        let found = saves.check(
+            &none.0,
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+            &none.1,
+        );
         assert_eq!(found.is_ok(), counts, "{bits}: {found:?}");
     }
 }
@@ -1434,12 +1537,18 @@ fn a_word_of_a_line_goes_under_an_old_text_only_when_both_sides_had_it() {
         let mut store = SimStore::default();
         let block = Block::new_text(l3.clone(), page_id(), "w8");
         store.mem.blocks.insert(l3.clone(), block);
-        let found = saves.check_bare(&BTreeSet::new(), &store, &SimDisk::default(), &[]);
+        let found = saves.check_bare(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+        );
         if in_page && in_store {
             let words = BTreeSet::from(["w7".to_string(), "w8".to_string()]);
             // Beside both texts without the id: the one of the slot and of the
             // page.
-            assert_eq!(found, Ok((words, 2)));
+            assert_eq!(found, Ok((words, [2, 0, 0])));
         } else {
             let red = found.unwrap_err();
             assert!(red.starts_with("O9: w7, typed in block:l3"), "{red}");
@@ -1466,10 +1575,16 @@ fn a_word_of_a_bare_line_goes_only_with_the_page_that_showed_it() {
         // The word of the other program stands, the one of the bare line went.
         let block = Block::new_text(l3.clone(), page_id(), "w7");
         store.mem.blocks.insert(l3.clone(), block);
-        let found = saves.check_bare(&BTreeSet::new(), &store, &SimDisk::default(), &[]);
+        let found = saves.check_bare(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+        );
         if in_page {
             let words = BTreeSet::from(["w7".to_string(), "w8".to_string()]);
-            assert_eq!(found, Ok((words, 1)));
+            assert_eq!(found, Ok((words, [1, 0, 0])));
         } else {
             let red = found.unwrap_err();
             assert!(red.starts_with("O9: w8, typed in block:l3"), "{red}");
@@ -1504,14 +1619,17 @@ fn a_word_beside_a_line_without_its_id_stands_or_is_in_a_copy() {
             disk.create(at.as_str(), &text("- w7 <<l3>>\n"));
             notices.push(Notice {
                 about: About::File(at.clone()),
-                what: What::KeptCopy { at },
+                what: What::KeptCopy {
+                    at,
+                    lost: Vec::new(),
+                },
                 question: None,
             });
         }
-        let found = saves.check_bare(&BTreeSet::new(), &store, &disk, &notices);
+        let found = saves.check_bare(&BTreeSet::new(), &BTreeSet::new(), &store, &disk, &notices);
         if copy {
             let words = BTreeSet::from(["w7".to_string(), "w8".to_string()]);
-            assert_eq!(found, Ok((words, 0)));
+            assert_eq!(found, Ok((words, [0, 0, 0])));
         } else {
             let red = found.unwrap_err();
             assert!(red.starts_with("O9: w7, typed in block:l3"), "{red}");
@@ -1545,9 +1663,15 @@ fn a_word_typed_after_an_undo_beside_a_line_without_its_id_is_asked_for() {
         let mut store = SimStore::default();
         let block = Block::new_text(l3.clone(), page_id(), stands);
         store.mem.blocks.insert(l3.clone(), block);
-        let found = saves.check_bare(&BTreeSet::new(), &store, &SimDisk::default(), &[]);
+        let found = saves.check_bare(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+        );
         match red {
-            None => assert_eq!(found, Ok((BTreeSet::from(["w8".to_string()]), 0))),
+            None => assert_eq!(found, Ok((BTreeSet::from(["w8".to_string()]), [0, 0, 0]))),
             Some(word) => assert!(
                 found
                     .as_ref()
@@ -1605,12 +1729,22 @@ fn a_slot_word_in_a_line_that_the_page_deleted_is_quality_only_in_a_copy() {
             disk.create(copy.as_str(), new);
             notices.push(Notice {
                 about: About::File(copy.clone()),
-                what: What::KeptCopy { at: copy.clone() },
+                what: What::KeptCopy {
+                    at: copy.clone(),
+                    lost: Vec::new(),
+                },
                 question: None,
             });
         }
         let store = SimStore::default();
-        let found = saves.check(&BTreeSet::new(), &store, &disk, &notices, &BTreeSet::new());
+        let found = saves.check(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &disk,
+            &notices,
+            &BTreeSet::new(),
+        );
         match found {
             Ok((.., used)) if kept => {
                 let rules: Vec<_> = used.quality.iter().map(|(q, _)| *q).collect();
@@ -1645,6 +1779,7 @@ fn a_word_of_a_line_without_its_id_stands_in_a_new_line_or_is_lost() {
                 inode: 0,
                 program: 0,
                 read_cut: false,
+                cut: Vec::new(),
             };
             let none = BTreeSet::new();
             saves.saved(into, &buf, &page, "", &none);
@@ -1663,7 +1798,13 @@ fn a_word_of_a_line_without_its_id_stands_in_a_new_line_or_is_lost() {
                 store.mem.children.entry(page_id()).or_default().push(id);
             }
         }
-        let beside = saves.check_bare(&BTreeSet::new(), &store, &SimDisk::default(), &[]);
+        let beside = saves.check_bare(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+        );
         if by_id || new_line {
             assert!(beside.is_ok(), "{beside:?}");
         } else {
@@ -1671,6 +1812,7 @@ fn a_word_of_a_line_without_its_id_stands_in_a_new_line_or_is_lost() {
             assert!(red.starts_with("O9: w8, typed in block:l3"), "{red}");
         }
         let found = saves.check(
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &store,
             &SimDisk::default(),
@@ -1870,7 +2012,13 @@ fn a_bare_word_counts_only_while_its_program_keeps_it() {
             let block = Block::new_text(EntityUri::block(id), page_id(), word);
             store.mem.blocks.insert(EntityUri::block(id), block);
         }
-        let found = saves.check_bare(&BTreeSet::new(), &store, &SimDisk::default(), &[]);
+        let found = saves.check_bare(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+        );
         let form = (later, holds.trim(), elsewhere);
         if later == 0 && holds.contains("w3") && !elsewhere {
             assert!(found.is_ok(), "{form:?}: {found:?}");
@@ -1919,7 +2067,13 @@ fn a_word_of_the_later_save_stands_in_a_new_line() {
             store.mem.blocks.insert(id.clone(), block);
             store.mem.children.entry(page_id()).or_default().push(id);
         }
-        let found = saves.check_bare(&BTreeSet::new(), &store, &SimDisk::default(), &[]);
+        let found = saves.check_bare(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+        );
         if in_new_line {
             assert!(found.is_ok(), "{found:?}");
         } else {
@@ -1968,7 +2122,14 @@ fn a_word_that_its_program_took_back_in_a_later_slot_save_need_not_stand() {
         let stands = if third { "w9" } else { "w2" };
         let block = Block::new_text(l2.clone(), page_id(), stands);
         store.mem.blocks.insert(l2.clone(), block);
-        let found = saves.check(&BTreeSet::new(), &store, &SimDisk::default(), &[], &none);
+        let found = saves.check(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+            &none,
+        );
         let form = (other, holds, third, again);
         if form == (false, false, false, false) {
             assert_eq!(found.map(|(.., used)| used.undone), Ok(1), "{form:?}");
@@ -1976,6 +2137,278 @@ fn a_word_that_its_program_took_back_in_a_later_slot_save_need_not_stand() {
             let red = found.unwrap_err();
             let want = "O9: the last save of block:l2 typed {\"w5\"}";
             assert!(red.starts_with(want), "{form:?}: {red}");
+        }
+    }
+}
+
+/// OLDWINDOWNOID1987: program 1 saves w7 into its slot and into the page,
+/// Holon takes it in, and the window of program 0 shows the line without its
+/// id. The simulation makes only the first form.
+#[test]
+fn a_word_goes_under_an_old_window_only_when_holon_had_it_and_nobody_read_it() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum But {
+        Nothing,
+        /// The same window saves one more time.
+        SavedTwice,
+        /// The window saved its word into a slot before, and now the same text
+        /// into the page.
+        InASlotBefore,
+        /// The same, but the save of the page is of another program.
+        OfAnotherProgram,
+        /// The page shows the word again, and a window with no line there takes
+        /// it out.
+        ShownAgain,
+        NotInTheLastSync,
+        NotInTheStore,
+        NotInThePage,
+        /// The window showed w7 at its last save.
+        Read,
+        /// A program saves w7 again after it.
+        SavedLater,
+        /// The window goes into a slot.
+        IntoSlot,
+    }
+    // The window lacks this line of the page, so no line is known by its place.
+    let page = |line: &str| format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n- w4 <<l2>>\n{line}");
+    let window = |opened: &str, read: &str, new: &str| {
+        let [opened, read, new] = [opened, read, new].map(|l| format!("- w1 <<l1>>\n{l}"));
+        buffer(0, &opened, &read, &new)
+    };
+    let l3 = EntityUri::block("l3");
+    let (bare, old, typed) = ("- w3\n", "- w3 <<l3>>\n", "- w7 <<l3>>\n");
+    for but in [
+        But::Nothing,
+        But::SavedTwice,
+        But::InASlotBefore,
+        But::OfAnotherProgram,
+        But::ShownAgain,
+        But::NotInTheLastSync,
+        But::NotInTheStore,
+        But::NotInThePage,
+        But::Read,
+        But::SavedLater,
+        But::IntoSlot,
+    ] {
+        let mut saves = LastSaves::default();
+        let slot = Into::Slot { inode: 3 };
+        direct_save(&mut saves, slot, old, old, typed);
+        by_program(&mut saves, slot, 1);
+        let stored = if but == But::NotInTheStore {
+            "w5"
+        } else {
+            "w7"
+        };
+        let store = store_of_lines("page", &["w1", "w4", stored]);
+        let line = |without: But| if but == without { old } else { typed };
+        let step = in_step(&[page(line(But::NotInTheLastSync))], &store);
+        let here = page(line(But::NotInThePage));
+        let read = if but == But::Read { "- w7\n" } else { bare };
+        let into = match but {
+            But::IntoSlot => Into::Slot { inode: 5 },
+            _ => Into::Page,
+        };
+        let mut save = |buf: &Buffer, into, here: &str| {
+            let in_store = words_in("w1 w7");
+            saves.saved_in_step(into, buf, here, "", &in_store, &step);
+        };
+        let mut new = window(bare, read, "- w8\n");
+        if matches!(but, But::InASlotBefore | But::OfAnotherProgram) {
+            save(&new, Into::Slot { inode: 5 }, "");
+            new.read = new.text.clone();
+            new.program = if but == But::OfAnotherProgram { 2 } else { 0 };
+        }
+        save(&new, into, &here);
+        if but == But::ShownAgain {
+            let text = "- w1 <<l1>>\n";
+            let without_line = buffer(2, text, text, "- w5 <<l1>>\n");
+            save(&without_line, Into::Page, &here);
+        }
+        if but == But::SavedTwice {
+            save(
+                &window(bare, "- w8\n", "- w9\n"),
+                Into::Page,
+                &page("- w8\n"),
+            );
+        }
+        if but == But::SavedLater {
+            // Program 2 types w7 on a line of its own.
+            let later = window("", "", "- w7\n");
+            save(&later, Into::Slot { inode: 7 }, &page(""));
+        }
+        let last = if but == But::SavedTwice { "w9" } else { "w8" };
+        let store = store_of_lines("page", &["w1", "w4", last]);
+        let found = saves.check_bare(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &store,
+            &SimDisk::default(),
+            &[],
+        );
+        match but {
+            But::Nothing | But::SavedTwice | But::InASlotBefore => {
+                let words = BTreeSet::from(["w7".to_string(), last.to_string()]);
+                assert_eq!(found, Ok((words, [0, 1, 0])), "{but:?}");
+            }
+            _ => assert!(
+                found
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("O9: w7, typed in block:l3")),
+                "{but:?}: {found:?}"
+            ),
+        }
+    }
+    // A window that had the id when it was opened knew the line.
+    let step = InStep::from([(l3.clone(), BTreeSet::from(["w7".to_string()]))]);
+    let gone = |opened| old_window_over(&window(opened, bare, "- w8\n"), &page(typed), &step);
+    assert_eq!(gone(bare), BTreeSet::from([(l3, "w7".to_string())]));
+    assert_eq!(gone(old), BTreeSet::new());
+}
+
+/// Program 1 has w3 in its slot, program 0 saves w2 beside it into the page on
+/// a line without its id. Holon takes w2 in with a new line and has w4 there at
+/// rest. The simulation makes only the forms of a person who types over w2.
+#[test]
+fn a_word_of_a_new_line_goes_only_when_a_person_types_over_it_in_holon() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum By {
+        TypedOver,
+        /// After it a save takes the word out of the file too.
+        TypedOverThenOutOfTheFile,
+        AnotherWordTypedOver,
+        TakeIn,
+        LineDeleted,
+        TypedOverThenSavedAgain,
+        /// After it a save changes another line only.
+        TypedOverThenCarried,
+        TypedOverThenItsLineChanged,
+        TypedOverThenPastedAgain,
+        /// After it a window without the id of the line saves it again.
+        TypedOverThenIdNeverSeen,
+        TypedOverThenIdTakenOff,
+        BeforeItsFirstSave,
+        Nobody,
+    }
+    let text = |line: &str| format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n{line}");
+    let none = BTreeSet::new();
+    for by in [
+        By::TypedOver,
+        By::TypedOverThenOutOfTheFile,
+        By::AnotherWordTypedOver,
+        By::TakeIn,
+        By::LineDeleted,
+        By::TypedOverThenSavedAgain,
+        By::TypedOverThenCarried,
+        By::TypedOverThenItsLineChanged,
+        By::TypedOverThenPastedAgain,
+        By::TypedOverThenIdNeverSeen,
+        By::TypedOverThenIdTakenOff,
+        By::BeforeItsFirstSave,
+        By::Nobody,
+    ] {
+        let mut ledger = Ledger::default();
+        let [first, word] = [(); 2].map(|_| ledger.type_word(Side::Editor, false));
+        ledger.entered([&first]);
+        if by == By::BeforeItsFirstSave {
+            ledger.holon_typed_over([word.clone()]);
+        }
+        let mut file = text("");
+        let mut save = |ledger: &mut Ledger, line: &str| {
+            let new = text(line);
+            ledger.save_begins();
+            // The core was told last of a file with w2.
+            let known = text("- w2\n");
+            ledger.editor_saves(&file, &known, &file, &new, &none, &Saver::nobody());
+            ledger.by = 0;
+            file = new;
+        };
+        // This save is from before the typing, so it is no return of the word.
+        save(&mut ledger, "- w2\n");
+        match by {
+            By::Nobody | By::BeforeItsFirstSave => {}
+            By::AnotherWordTypedOver => ledger.holon_typed_over([first]),
+            By::TakeIn => ledger.excuse([word], Why::OtherEditor),
+            By::LineDeleted => ledger.holon_deleted([word]),
+            _ => ledger.holon_typed_over([word]),
+        }
+        match by {
+            By::TypedOverThenOutOfTheFile => save(&mut ledger, ""),
+            By::TypedOverThenSavedAgain => {
+                save(&mut ledger, "");
+                save(&mut ledger, "- w2\n");
+            }
+            By::TypedOverThenCarried => save(&mut ledger, "- w2\n- more\n"),
+            By::TypedOverThenItsLineChanged => save(&mut ledger, "- w2 more\n"),
+            By::TypedOverThenPastedAgain => save(&mut ledger, "- w2\n- w2\n"),
+            By::TypedOverThenIdNeverSeen | By::TypedOverThenIdTakenOff => {
+                // Holon has written the id into the file.
+                let (bare, with_id) = (text("- w2\n"), text("- w2 <<l9>>\n"));
+                let saw_id = by == By::TypedOverThenIdTakenOff;
+                let saver = Saver {
+                    opened: if saw_id { &with_id } else { &bare },
+                    ..Saver::nobody()
+                };
+                ledger.save_begins();
+                ledger.editor_saves(&with_id, &with_id, &bare, &bare, &none, &saver);
+                ledger.by = 0;
+            }
+            _ => {}
+        }
+        let mut saves = LastSaves::default();
+        let slot = Into::Slot { inode: 3 };
+        direct_save(
+            &mut saves,
+            slot,
+            "- w9 <<l3>>\n",
+            "- w9 <<l3>>\n",
+            "- w3 <<l3>>\n",
+        );
+        by_program(&mut saves, slot, 1);
+        let bare = buffer(
+            0,
+            "- w1 <<l1>>\n- w9\n",
+            "- w1 <<l1>>\n- w9\n",
+            "- w1 <<l1>>\n- w2\n",
+        );
+        saves.saved(Into::Page, &bare, "- w1 <<l1>>\n- w9 <<l3>>\n", "", &none);
+        let store = store_of_lines("page", &["w1", "w4", "w3"]);
+        let typed_over = ledger.typed_over_in_holon();
+        let found = saves.check_bare(
+            &BTreeSet::new(),
+            &typed_over,
+            &store,
+            &SimDisk::default(),
+            &[],
+        );
+        // The page has l3 at the place of the line without the id.
+        let last = saves.check(
+            &BTreeSet::new(),
+            &typed_over,
+            &store,
+            &SimDisk::default(),
+            &[],
+            &none,
+        );
+        if matches!(
+            by,
+            By::TypedOver
+                | By::TypedOverThenOutOfTheFile
+                | By::TypedOverThenCarried
+                | By::TypedOverThenIdNeverSeen
+        ) {
+            let words = BTreeSet::from(["w2".to_string(), "w3".to_string()]);
+            assert_eq!(found, Ok((words, [0, 0, 1])), "{by:?}");
+            assert_eq!(last.unwrap().3.typed_over, 1, "{by:?}");
+        } else {
+            let red = last.unwrap_err();
+            let want = "O9: the last save of block:l3 typed {\"w2\"}";
+            assert!(red.starts_with(want), "{by:?}: {red}");
+            assert!(
+                found
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("O9: w2, typed in block:l3")),
+                "{by:?}: {found:?}"
+            );
         }
     }
 }

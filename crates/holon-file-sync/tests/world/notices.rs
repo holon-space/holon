@@ -2,6 +2,7 @@
 //! failed call may show.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use holon_file_sync::Event;
 use holon_file_sync::notice::About;
@@ -14,6 +15,7 @@ use holon_file_sync::notice::Versions;
 use holon_file_sync::notice::What;
 use holon_file_sync::record::Base;
 use holon_file_sync::record::Cause;
+use holon_file_sync::record::WhyNoFile;
 use holon_file_sync::types::FileKey;
 use holon_file_sync::types::PageId;
 use holon_file_sync::types::Reason;
@@ -35,6 +37,14 @@ use super::format::read_outline;
 use super::oracle::check_agree;
 use super::oracle::store_words;
 use super::oracle::words_in;
+
+/// A person deleted the file of the page, Holon has a change that no file had,
+/// and the user is asked.
+pub fn gone_with_news(n: &Notice) -> bool {
+    n.what == What::NoFile(WhyNoFile::GoneWithNews)
+        && n.about == About::Page(page_id())
+        && n.question.is_some()
+}
 
 /// A cut page is saved whole, and only the older store has a line.
 pub const OLDER_LINE_BESIDE_WHOLE: &str =
@@ -205,7 +215,8 @@ fn cause_fits(
 ) -> bool {
     match cause {
         Cause::Emptied => read.as_ref().is_ok_and(|o| o.lines.is_empty()),
-        Cause::NoPage(_) => read.is_err() || cut || never && !names,
+        Cause::NoPage(_) => read.is_err() || never && !names,
+        Cause::CutInLetter => cut,
         Cause::CannotWrite(_) => names,
         Cause::DiskRefuses(_) => never,
         _ => false,
@@ -222,7 +233,8 @@ fn only_the_text_of_the_refused_side_is_a_cause() {
         let read = read_outline(text);
         let fits = |cause| cause_fits(&cause, &read, cut, never, names);
         let form = format!("{text:?} cut {cut} never {never} names {names}");
-        let file_refused = text == "no line" || cut;
+        let file_refused = text == "no line";
+        assert_eq!(fits(Cause::CutInLetter), cut, "{form}");
         assert_eq!(fits(Cause::CannotWrite(why())), names, "{form}");
         if file_refused {
             assert!(fits(Cause::NoPage(why())), "{form}");
@@ -236,11 +248,11 @@ fn only_the_text_of_the_refused_side_is_a_cause() {
     }
 }
 
-/// The refusal of a page cut in a letter: of its file, or, while the text of
+/// The refusal of a page cut in a letter: of its cut, or, while the text of
 /// Holon cannot be written (`names_bad`), of that text, without a question.
 fn is_cut_refusal(cause: &Cause, names_bad: bool) -> bool {
     match cause {
-        Cause::NoPage(_) => true,
+        Cause::CutInLetter => true,
         Cause::CannotWrite(_) => names_bad,
         _ => false,
     }
@@ -251,7 +263,8 @@ fn is_cut_refusal(cause: &Cause, names_bad: bool) -> bool {
 fn a_cut_page_is_refused_for_its_file_or_for_a_text_of_holon_that_cannot_be_written() {
     let why = || Reason("a reason".into());
     for names_bad in [false, true] {
-        assert!(is_cut_refusal(&Cause::NoPage(why()), names_bad));
+        assert!(is_cut_refusal(&Cause::CutInLetter, names_bad));
+        assert!(!is_cut_refusal(&Cause::NoPage(why()), names_bad));
         assert_eq!(
             is_cut_refusal(&Cause::CannotWrite(why()), names_bad),
             names_bad
@@ -310,6 +323,9 @@ fn only_the_text_that_the_question_saw_is_put_aside() {
     assert_eq!(asked_text(texts.into_iter(), None), None);
 }
 
+/// A write that the disk refused has its next try in this time.
+const REFUSED_TRY: Duration = Duration::from_secs(11 * 60);
+
 impl Case<'_> {
     /// The reason names a line of the page that the format cannot write.
     fn names_bad_line(&self, cause: &Cause) -> bool {
@@ -332,7 +348,7 @@ impl Case<'_> {
                 continue;
             };
             let of_holon = matches!(cause, Cause::CannotWrite(_));
-            let of_file = matches!(cause, Cause::NoPage(_))
+            let of_file = matches!(cause, Cause::NoPage(_) | Cause::CutInLetter)
                 && n.about == About::File(self.world.file.clone());
             let fits = cause_fits(cause, &read, cut, self.never, self.names_bad_line(cause));
             if (of_holon || of_file) && !fits {
@@ -387,7 +403,7 @@ impl Case<'_> {
             let disk = &self.world.disk;
             if aside {
                 // Also of a cut save that later saves of the cut text hide.
-                let lost = Vec::from_iter(disk.cut_lost.iter().cloned()).join(" ");
+                let lost = Vec::from_iter(disk.cut_lost.iter().cloned()).join("\n");
                 let cut_off = cut_off(&lost, &self.file_text(), &self.world.page_reads);
                 if !cut_off.is_empty() {
                     self.world.counts.add(CUT_OFF_GIVEN_UP);
@@ -610,6 +626,7 @@ impl Case<'_> {
                     let whole = self.world.disk.inodes[&inode].whole.clone();
                     self.sides.saved(&whole, &whole, &whole, &page_id(), false);
                     self.world.disk.write_in_place(FILE, &whole);
+                    self.world.page_saved();
                     self.touched();
                     self.typed_file = true;
                     self.expect_file(&whole);
@@ -634,6 +651,7 @@ impl Case<'_> {
             self.world.counts.add(match &cause {
                 Cause::Emptied => "refused Emptied",
                 Cause::NoPage(_) => "refused NoPage",
+                Cause::CutInLetter => "refused CutInLetter",
                 _ => "refused DiskRefuses",
             });
             if let Some(asked) = question
@@ -651,14 +669,25 @@ impl Case<'_> {
                 }
                 self.world.counts.add(QUESTION_AGAIN);
             }
-            if matches!(cause, Cause::DiskRefuses(_)) {
+            if matches!(cause, Cause::DiskRefuses(_)) && self.world.page_is_deleted() {
+                // Nobody can edit the page: the write waits for its next try.
+                self.check_removal_not_done(false)?;
+                self.world
+                    .counts
+                    .add("a removal that the disk refuses is told");
+                self.world.pass(REFUSED_TRY);
+                self.expect = None;
+            } else if matches!(cause, Cause::DiskRefuses(_)) {
                 self.holon(HolonOp::AddAfter, n as usize, 0);
                 self.expect = None;
             } else if self.never && odd || question.is_none() && !page_there {
                 if question.is_none() && live {
                     let told = |n: &Notice| {
                         n.about == About::File(self.world.file.clone())
-                            && matches!(n.what, What::Refused(Cause::NoPage(_)))
+                            && matches!(
+                                n.what,
+                                What::Refused(Cause::NoPage(_) | Cause::CutInLetter)
+                            )
                     };
                     if !notices.iter().any(told) {
                         return Err(format!(
@@ -757,6 +786,7 @@ impl Case<'_> {
         });
         let mut want = self.world.core.as_ref().unwrap().notices();
         want.retain(|n| !(ends && *n == closed));
+        self.world.removal.note_closed(&closed);
         self.world.step(Event::Close(line, closed.what.clone()));
         let now = self.world.core.as_ref().unwrap().notices();
         if now != want {
@@ -767,11 +797,19 @@ impl Case<'_> {
     }
 }
 
+/// The lines that a saved text lacks and that stay.
+pub fn lines_stay(n: &Notice) -> Option<&BTreeSet<holon_file_sync::types::LineId>> {
+    match &n.what {
+        What::LinesStay(lines) => Some(lines),
+        _ => None,
+    }
+}
+
 /// The notice that a failed call of this kind may show (O4), with its reason
 /// from the cards. It ends at the next rest without a fault (O6).
 pub fn fault_allows(kind: Kind, n: &Notice, file: &FileKey, page: &PageId) -> Option<&'static str> {
     let ours = match &n.about {
-        About::File(f) => f == file || matches!(&n.what, What::KeptCopy { at } if at == f),
+        About::File(f) => f == file || matches!(&n.what, What::KeptCopy { at, .. } if at == f),
         About::Page(p) => p == page,
         About::Line(_) => true,
         About::Vault => matches!(n.what, What::RecordNotSaved(_)),

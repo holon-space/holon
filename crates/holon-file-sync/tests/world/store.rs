@@ -13,6 +13,7 @@ use holon_file_sync::store_port::BlockWrite;
 use holon_file_sync::store_port::EndNotKnown;
 use holon_file_sync::store_port::Expect;
 use holon_file_sync::store_port::LineNow;
+use holon_file_sync::store_port::PageBelow;
 use holon_file_sync::store_port::PageView;
 use holon_file_sync::store_port::Place;
 use holon_file_sync::store_port::StoreChange;
@@ -104,16 +105,43 @@ impl StoreState {
         }
     }
 
-    /// The block and everything below it, in document order.
+    /// The block and everything below it, in document order. A page below it
+    /// is no part of it.
     pub fn subtree(&self, id: &EntityUri) -> Vec<StoredBlock> {
-        let mut out = vec![StoredBlock {
+        self.parts(id).0
+    }
+
+    /// The subtree, and the pages directly below one of its blocks.
+    fn parts(&self, id: &EntityUri) -> (Vec<StoredBlock>, Vec<PageBelow>) {
+        let mut blocks = vec![StoredBlock {
             block: self.blocks[id].clone(),
             place: self.place_of(id),
         }];
+        let mut pages = Vec::new();
         for child in self.children.get(id).into_iter().flatten() {
-            out.extend(self.subtree(child));
+            if self.blocks[child].is_page() {
+                pages.push(PageBelow {
+                    page: child.clone(),
+                    place: self.place_of(child),
+                });
+            } else {
+                let (more, below) = self.parts(child);
+                blocks.extend(more);
+                pages.extend(below);
+            }
         }
-        out
+        (blocks, pages)
+    }
+
+    /// The blocks above, from the top.
+    fn above(&self, id: &EntityUri) -> Vec<Block> {
+        let mut above = Vec::new();
+        let mut at = &self.blocks[id];
+        while let Some(up) = self.blocks.get(&at.parent_id) {
+            above.insert(0, up.clone());
+            at = up;
+        }
+        above
     }
 
     /// The nearest page at or above the block; `None` below no page.
@@ -128,8 +156,24 @@ impl StoreState {
         }
     }
 
+    /// Each page, first those below no line.
     pub fn pages(&self) -> Vec<PageId> {
-        self.children.get(&root()).cloned().unwrap_or_default()
+        let mut pages = self.children.get(&root()).cloned().unwrap_or_default();
+        let mut at = 0;
+        while let Some(page) = pages.get(at) {
+            let below = self.parts(page).1;
+            pages.extend(below.into_iter().map(|b| b.page));
+            at += 1;
+        }
+        pages
+    }
+
+    /// Behind all pages that are below no line.
+    pub fn last_place(&self) -> Place {
+        Place {
+            parent: root(),
+            after: self.children.get(&root()).and_then(|p| p.last().cloned()),
+        }
     }
 
     pub fn version_text(&self) -> StoreVersion {
@@ -161,13 +205,16 @@ impl StoreState {
             .pages
             .iter()
             .map(|page| match self.blocks.get(page) {
-                Some(block) if block.is_page() => PageView::Loaded {
-                    doc: StoreDoc::Global,
-                    mount: None,
-                    above: Vec::new(),
-                    blocks: self.subtree(page),
-                    below: Vec::new(),
-                },
+                Some(block) if block.is_page() => {
+                    let (blocks, below) = self.parts(page);
+                    PageView::Loaded {
+                        doc: StoreDoc::Global,
+                        mount: None,
+                        above: self.above(page),
+                        blocks,
+                        below,
+                    }
+                }
                 _ => PageView::Absent,
             })
             .collect();
@@ -230,16 +277,13 @@ impl StoreState {
             }
             Expect::Absent(block) => (block, !self.is_live(block)),
             Expect::Subtree { blocks, pages } => {
-                assert!(
-                    pages.is_empty(),
-                    "the one page of the r1 world has no page below a line"
-                );
                 let top = &blocks
                     .first()
                     .expect("an empty subtree is expected")
                     .block
                     .id;
-                (top, self.is_live(top) && self.subtree(top) == *blocks)
+                let now = self.is_live(top).then(|| self.parts(top));
+                (top, now.is_some_and(|(b, p)| b == *blocks && p == *pages))
             }
         };
         (!holds).then(|| id.clone())
@@ -298,11 +342,9 @@ impl StoreState {
                 if !self.is_live(block) {
                     return Err(stale(block));
                 }
-                if self
-                    .subtree(block)
-                    .iter()
-                    .any(|b| b.block.id == place.parent)
-                {
+                let parent = &place.parent;
+                let inside = || self.above(parent).iter().any(|b| b.id == *block);
+                if parent == block || self.is_live(parent) && inside() {
                     return Err(Box::new(Applied::Never(StoreRefusal::Cycle(block.clone()))));
                 }
                 if place.after.as_ref() == Some(block) {
@@ -317,7 +359,14 @@ impl StoreState {
                 if !self.is_live(block) {
                     return Err(stale(block));
                 }
-                let gone = self.subtree(block);
+                let (gone, pages) = self.parts(block);
+                if let Some(below) = pages.first() {
+                    let refusal = StoreRefusal::PageBelow {
+                        deleted: block.clone(),
+                        page: below.page.clone(),
+                    };
+                    return Err(Box::new(Applied::Never(refusal)));
+                }
                 self.unlink(block);
                 for line in gone {
                     self.blocks.remove(&line.block.id);

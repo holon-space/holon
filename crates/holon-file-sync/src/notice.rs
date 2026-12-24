@@ -1,6 +1,8 @@
 //! What the user is told, and what they can answer. A notice is a function of
 //! facts that are there again after a restart, so it ends with its cause.
 
+use std::collections::BTreeSet;
+
 use holon_api::RenderLoss;
 
 use crate::decide::Asked;
@@ -32,6 +34,9 @@ pub enum About {
 #[derive(Debug, Clone, PartialEq)]
 pub enum What {
     CannotRead(Reason),
+    /// Only a placeholder of the file is here. Until Holon read it once, no
+    /// file that goes takes its page away: the text can be in this one.
+    NotOnThisDisk,
     Refused(Cause),
     /// The file is a second one of a page. `same_text`: it can be deleted
     /// without a loss.
@@ -41,10 +46,19 @@ pub enum What {
     },
     KeptCopy {
         at: FileKey,
+        /// The values that the text of the copy does not hold.
+        lost: Vec<RenderLoss>,
+    },
+    /// These files went while Holon did not run. One notice for each start; the
+    /// copies are what the disk holds, so the list is whole after a stop.
+    GoneAtStart {
+        copies: Vec<FileKey>,
     },
     /// The user deleted the line, and it stays because Holon had changed it.
     PutBack,
     Overruled(Overruled),
+    /// A saved text of the page lacks these lines, and they stay.
+    LinesStay(BTreeSet<LineId>),
     NoFile(WhyNoFile),
     /// The file does not hold these values.
     NotInFormat(Vec<RenderLoss>),
@@ -53,6 +67,8 @@ pub enum What {
     WriteWaits(Reason),
     /// The file of a folder page names another page.
     OtherPageInFolderFile(PageId),
+    /// A program that syncs folders made this file beside another one. Holon
+    /// does not read it in: its text is only on the disk.
     SyncConflictFile,
     OrderNotKnown,
     RecordNotSaved(Reason),

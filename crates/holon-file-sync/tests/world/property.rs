@@ -2,9 +2,11 @@
 //! type, no word is lost in silence, and at rest both sides agree.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt::Debug;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -57,7 +59,7 @@ use super::examples::fault_of;
 use super::fault_cases::back_without_a_list;
 use super::fault_cases::file_at_a_free_path;
 use super::fault_cases::first_slot_saved_last;
-use super::format::LineMerge;
+use super::format::CharMerge;
 use super::format::Outline;
 use super::format::OutlineFormat;
 use super::format::OutlineLine;
@@ -71,18 +73,23 @@ use super::oracle::Side;
 use super::oracle::Why;
 use super::oracle::hidden_values;
 use super::org::OrgFormat;
+use super::places;
+use super::places::TOS;
+use super::places::To;
 use super::quality;
 use super::quality::Found;
+use super::records::MOST_LOST;
+use super::sides::Rows;
 use super::sides::Sides;
 use super::store::SimStore;
 
 static OUTLINE: OutlineFormat = OutlineFormat;
 static ORG: OrgFormat = OrgFormat;
 
-fn format() -> &'static dyn Format {
+pub fn format() -> &'static dyn Format {
     if is_org() { &ORG } else { &OUTLINE }
 }
-static MERGE: LineMerge = LineMerge;
+static MERGE: CharMerge = CharMerge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -116,6 +123,8 @@ pub enum Want {
     Ends(&'static str, fn(&Notice) -> bool),
     /// Shown at the last rest.
     Stays(&'static str, fn(&Notice) -> bool),
+    /// The one notice at the last rest.
+    Only(&'static str, fn(&Notice) -> bool),
 }
 
 fn fault() -> impl Strategy<Value = Fault> {
@@ -159,24 +168,43 @@ fn kind() -> impl Strategy<Value = Kind> {
     ])
 }
 
+/// Off: the core does not yet compare again when its records are older.
+pub fn records_go_back() -> bool {
+    planted_faults::fault!("holon-file-sync::world-records-go-back", false, true)
+}
+
 fn action() -> impl Strategy<Value = Action> {
     let holon_op = prop_oneof![
         3 => Just(HolonOp::Edit),
+        1 => Just(HolonOp::Prepend),
+        1 => Just(HolonOp::Append),
+        1 => Just(HolonOp::EditLast),
+        1 => Just(HolonOp::CutLast),
         2 => Just(HolonOp::AddAfter),
         1 => Just(HolonOp::AddChild),
         1 => Just(HolonOp::Delete),
         1 => Just(HolonOp::BringBack),
         1 => Just(HolonOp::Move),
         1 => Just(HolonOp::MoveUnder),
-        1 => Just(HolonOp::SetShown),
+        2 => Just(HolonOp::SetShown),
+        1 => Just(HolonOp::ClearShown),
+        1 => Just(HolonOp::LongText),
+        1 => Just(HolonOp::Middle),
+        2 => prop::sample::select(TOS.to_vec()).prop_map(|to| HolonOp::MoveBlock { n: 1, to }),
+        1 => Just(HolonOp::DeleteBlock(2)),
+        1 => (2..=3usize).prop_map(HolonOp::AddBlock),
         1 => Just(HolonOp::SetHidden),
         1 => Just(HolonOp::EditBold),
         1 => Just(HolonOp::BoldWord),
-        1 => Just(HolonOp::SetTask),
+        2 => Just(HolonOp::SetTask),
         1 => Just(HolonOp::SetPart),
         1 => Just(HolonOp::SetUnseen),
         1 => Just(HolonOp::EditBad),
         1 => Just(HolonOp::Title),
+        1 => Just(HolonOp::PageShown),
+        1 => Just(HolonOp::PageSecond),
+        1 => Just(HolonOp::PageTop),
+        2 => Just(HolonOp::PagePlain),
     ];
     let text_op = prop_oneof![
         4 => Just(TextOp::Edit),
@@ -185,17 +213,31 @@ fn action() -> impl Strategy<Value = Action> {
         1 => Just(TextOp::Delete),
         1 => Just(TextOp::Unwrap),
         1 => Just(TextOp::MoveUnder),
+        2 => prop::sample::select(TOS.to_vec()).prop_map(|to| TextOp::MoveBlock { n: 1, to }),
+        1 => Just(TextOp::DeleteBlock(2)),
+        1 => (2..=3usize).prop_map(TextOp::AddBlock),
+        1 => (1..=2usize).prop_map(TextOp::CutBlock),
+        1 => (1..=2usize).prop_map(TextOp::CopyBlock),
+        2 => Just(TextOp::InsertCut),
         1 => Just(TextOp::StripId),
         1 => Just(TextOp::Paste),
         1 => Just(TextOp::PasteMore),
         2 => Just(TextOp::Append),
+        1 => Just(TextOp::EditLast),
+        1 => Just(TextOp::CutLast),
         1 => Just(TextOp::Retype),
         1 => Just(TextOp::Garble),
         1 => Just(TextOp::EditBold),
-        1 => Just(TextOp::SetTask),
+        3 => Just(TextOp::SetTask),
         1 => Just(TextOp::TypedName),
         1 => Just(TextOp::Title),
+        1 => Just(TextOp::PageShown),
+        1 => Just(TextOp::PageSecond),
+        1 => Just(TextOp::PageTop),
         2 => Just(TextOp::SetShown),
+        2 => Just(TextOp::ClearShown),
+        1 => Just(TextOp::LongText),
+        1 => Just(TextOp::Middle),
     ];
     let how = prop_oneof![
         4 => Just(SaveHow::InPlace),
@@ -216,6 +258,7 @@ fn action() -> impl Strategy<Value = Action> {
         1 => buffer().prop_map(|buffer| Action::Finish { buffer }),
         1 => buffer().prop_map(|buffer| Action::Late { buffer }),
         1 => Just(Action::DeleteFile),
+        1 => prop_oneof![Just(Action::DeletePage), Just(Action::PageBack)],
         6 => (0..4usize, prop::bool::weighted(0.1))
             .prop_map(|(at, double)| Action::Deliver { at, double }),
         1 => (0..4usize).prop_map(|at| Action::Lose { at }),
@@ -227,7 +270,10 @@ fn action() -> impl Strategy<Value = Action> {
             .prop_map(|(at, pick, agent, old)| Action::Answer { at, pick, agent, old }),
         1 => (0..4usize).prop_map(|at| Action::Close { at }),
         2 => kind().prop_map(Action::RunUntil),
-        1 => back.prop_map(|back| Action::Crash { back }),
+        1 => (back, 0..if records_go_back() { MOST_LOST + 1 } else { 1 }).prop_map(|(back, commits)| match commits {
+            0 => Action::Crash { back },
+            commits => Action::CrashOldRecords { commits },
+        }),
         1 => Just(Action::FolderGone),
         1 => Just(Action::Stop),
         1 => (0..4usize).prop_map(Action::DamageRows),
@@ -267,11 +313,54 @@ fn some_time() -> impl Strategy<Value = u64> {
     prop::sample::select(vec![0, 1_000, 6_000, 310_000, 620_000])
 }
 
+/// A program and Holon set a keyword on one line, and neither knows of the
+/// other.
+fn two_keywords(at: usize, typed: usize, set: usize) -> Vec<Action> {
+    vec![
+        Action::Open { buffer: 0 },
+        Action::Type {
+            buffer: 0,
+            op: TextOp::SetTask,
+            at,
+            other: typed,
+        },
+        Action::Holon {
+            op: HolonOp::SetTask,
+            at,
+            other: set,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+    ]
+}
+
+/// The mark of the first take-in is saved, the store has a change that the mark
+/// does not know, and the app ends before the Apply.
+fn mark_without_its_apply(op: HolonOp, at: usize, crash: bool) -> Vec<Action> {
+    vec![
+        Action::AtOnce,
+        Action::Holon { op, at, other: 0 },
+        Action::ReleaseKind {
+            kind: Kind::SaveRecords,
+            fault: Fault::Hang,
+        },
+        if crash {
+            Action::Crash { back: 0 }
+        } else {
+            Action::Stop
+        },
+        Action::Rest,
+    ]
+}
+
 /// A start, and for some cases the steps to a call of a kind that rarely comes
 /// up, with its fault.
 fn first_steps() -> impl Strategy<Value = (Start, Vec<Action>)> {
     prop_oneof![
         12 => start().prop_map(|start| (start, Vec::new())),
+        8 => (prop::sample::select(vec![Start::Both, Start::FileOnly]), grown()),
         4 => (prop::sample::select(FAULT_KINDS.to_vec()), prop::sample::select(FAULTS.to_vec()))
             .prop_map(|(kind, fault)| (Start::Both, fault_of(kind, fault))),
         1 => (any::<bool>(), some_time())
@@ -285,12 +374,16 @@ fn first_steps() -> impl Strategy<Value = (Start, Vec<Action>)> {
                 let refused = Action::ReleaseKind { kind, fault };
                 (Start::PageOnly, vec![Action::AtOnce, Action::RunUntil(kind), refused])
             }),
+        1 => (0..3usize, 0..9usize, 0..9usize)
+            .prop_map(|(at, typed, set)| (Start::Both, two_keywords(at, typed, set))),
+        1 => (prop::sample::select(vec![HolonOp::Edit, HolonOp::AddAfter, HolonOp::Delete]), 0..3usize, any::<bool>())
+            .prop_map(|(op, at, crash)| (Start::IdlessNoBase, mark_without_its_apply(op, at, crash))),
     ]
 }
 
 /// `RANDOM_SEED=<number>` gives the cases of that seed again, `RANDOM_SEED=new`
 /// new ones; without it the seeds are fixed.
-fn random_seed() -> u64 {
+pub fn random_seed() -> u64 {
     match std::env::var("RANDOM_SEED").as_deref() {
         Err(_) => 1,
         Ok("new") => std::time::SystemTime::now()
@@ -344,8 +437,26 @@ thread_local! {
     static LAST_COUNTS: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-fn last_count(what: &str) -> u64 {
+pub fn last_count(what: &str) -> u64 {
     LAST_COUNTS.with_borrow(|c| c.get(what).copied().unwrap_or(0))
+}
+
+/// After a start the core has the base of the record that it read. The second
+/// half of an old save writes an old title over the new one: when the record
+/// was saved with the new title, the check excuses it once; when its save
+/// failed before, the new title stands, without an excuse.
+#[test]
+fn after_a_start_an_old_save_takes_the_title_only_when_the_record_had_it() {
+    use super::case::TAKEN_BY_START_BASE;
+    for (records, excused) in [(Fault::After, 1), (Fault::Before, 0)] {
+        for org in [false, true] {
+            let steps = super::examples::old_title_after_a_stop(records);
+            run_checked(org, Start::Both, false, &steps, Want::Nothing, true)
+                .unwrap_or_else(|e| panic!("records end {records:?}, org {org}: {e}"));
+            let count = last_count(TAKEN_BY_START_BASE);
+            assert_eq!(count, excused, "records end {records:?}, org {org}");
+        }
+    }
 }
 
 /// Assures that a whole save of a text that an answer put aside is still
@@ -413,6 +524,7 @@ fn file_key() -> FileKey {
 
 fn first_text(lines: &[(usize, &str, Option<&str>)]) -> String {
     let line = |&(depth, text, id): &(usize, &str, Option<&str>)| OutlineLine {
+        outside: Default::default(),
         depth,
         text: text.into(),
         shown: None,
@@ -422,11 +534,12 @@ fn first_text(lines: &[(usize, &str, Option<&str>)]) -> String {
         page: Some("p1".into()),
         title: Some("page".into()),
         lines: lines.iter().map(line).collect(),
+        ..Outline::default()
     })
 }
 
 /// The vault and store before the first start, with two typed lines.
-fn first_state(start: Start, ledger: &mut Ledger) -> (SimDisk, SimStore) {
+pub fn first_state(start: Start, ledger: &mut Ledger) -> (SimDisk, SimStore) {
     let side = match start {
         Start::PageOnly | Start::Upgraded | Start::BaseNotKnown | Start::BaseNoPage => Side::Holon,
         _ => Side::Editor,
@@ -503,7 +616,7 @@ fn first_state(start: Start, ledger: &mut Ledger) -> (SimDisk, SimStore) {
 }
 
 /// The record of the one file that a start of this kind finds.
-fn first_record(start: Start, disk: &SimDisk, store: &SimStore) -> Option<FileRecord> {
+pub fn first_record(start: Start, disk: &SimDisk, store: &SimStore) -> Option<FileRecord> {
     let text: Arc<str> = disk.text(FILE)?.into();
     let (base, version, format, taken_in, owes) = match start {
         Start::Upgraded => (
@@ -533,7 +646,11 @@ fn first_record(start: Start, disk: &SimDisk, store: &SimStore) -> Option<FileRe
         page: page_id(),
         base,
         store: version,
+        stored: None,
+        paired: !matches!(start, Start::Upgraded),
         format,
+        saved: None,
+        over: BTreeMap::new(),
         being_taken_in: taken_in,
         open_write: None,
         lines: BTreeMap::new(),
@@ -541,6 +658,149 @@ fn first_record(start: Start, disk: &SimDisk, store: &SimStore) -> Option<FileRe
         refusal: None,
         waits: Vec::new(),
         owes,
+    })
+}
+
+/// The names under which a step with a block of lines is counted.
+fn block_names(action: &Action) -> Option<Vec<String>> {
+    let names = |who: &str, what: &str, n: usize| vec![format!("{who} {what} {n}")];
+    let moves = |who: &str, n: usize, to: To| {
+        vec![format!("{who} moves {n}"), format!("{who} moves {to:?}")]
+    };
+    match *action {
+        Action::Type { op, .. } => match op {
+            TextOp::MoveBlock { n, to } => Some(moves("file", n, to)),
+            TextOp::DeleteBlock(n) => Some(names("file", "deletes", n)),
+            TextOp::AddBlock(n) => Some(names("file", "adds", n)),
+            TextOp::CutBlock(n) => Some(names("file", "cuts", n)),
+            TextOp::CopyBlock(n) => Some(names("file", "copies", n)),
+            TextOp::InsertCut => Some(vec!["file inserts what it cut".into()]),
+            _ => None,
+        },
+        Action::Holon { op, .. } => match op {
+            HolonOp::MoveBlock { n, to } => Some(moves("Holon", n, to)),
+            HolonOp::DeleteBlock(n) => Some(names("Holon", "deletes", n)),
+            HolonOp::AddBlock(n) => Some(names("Holon", "adds", n)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What random cases must reach, each at least one time in a full run.
+fn random_must() -> Vec<String> {
+    let mut must = Vec::new();
+    for who in ["file", "Holon"] {
+        must.extend((1..=3).map(|n| format!("{who} moves {n}")));
+        must.extend(TOS.map(|to| format!("{who} moves {to:?}")));
+        must.extend([2, 3].map(|n| format!("{who} deletes {n}")));
+        must.extend([2, 3].map(|n| format!("{who} adds {n}")));
+    }
+    must.extend([1, 2].map(|n| format!("file cuts {n}")));
+    must.extend([1, 2].map(|n| format!("file copies {n}")));
+    must.push("file inserts what it cut".into());
+    let judged = [
+        places::HOLON_ALONE,
+        places::FILE_ALONE,
+        places::BOTH,
+        places::PAIRS_OF_BOTH,
+        places::IN_A_RING,
+        places::BESIDE_A_RING,
+    ];
+    must.extend(judged.map(String::from));
+    must.push("O4 excused: a new line in a text whose mark was saved".into());
+    must
+}
+
+fn move_block() -> impl Strategy<Value = (usize, To)> {
+    (1..=3usize, prop::sample::select(TOS.to_vec()))
+}
+
+/// The page gets three neighbours; then the person opens the file, edits one
+/// block and saves; Holon may edit a block at the same time.
+fn block_steps() -> impl Strategy<Value = Vec<Action>> {
+    let text = prop_oneof![
+        5 => move_block().prop_map(|(n, to)| TextOp::MoveBlock { n, to }),
+        1 => (2..=3usize).prop_map(TextOp::DeleteBlock),
+        1 => (2..=3usize).prop_map(TextOp::AddBlock),
+    ];
+    let in_holon = prop::option::weighted(0.4, (move_block(), 0..8usize, 0..8usize));
+    (0..BUFFERS, text, 0..8usize, 0..8usize, in_holon).prop_map(
+        |(buffer, op, at, other, in_holon)| {
+            let text = |op, at, other| Action::Type {
+                buffer,
+                op,
+                at,
+                other,
+            };
+            let save = Action::Save {
+                buffer,
+                how: SaveHow::InPlace,
+            };
+            let mut steps = vec![
+                Action::Open { buffer },
+                text(TextOp::AddBlock(3), other, 0),
+                save.clone(),
+                Action::Settle,
+                Action::Open { buffer },
+                text(op, at, other),
+            ];
+            steps.extend(in_holon.map(|((n, to), at, other)| Action::Holon {
+                op: HolonOp::MoveBlock { n, to },
+                at,
+                other,
+            }));
+            steps.push(save);
+            steps
+        },
+    )
+}
+
+/// The person cuts lines and saves, and puts them behind another line and
+/// saves; Holon reads the file between the two saves or not.
+fn cut_steps() -> impl Strategy<Value = Vec<Action>> {
+    let between = prop::option::of(prop::sample::select(vec![Action::Settle, Action::Rest]));
+    (0..BUFFERS, 1..=2usize, 0..8usize, 0..8usize, between).prop_map(
+        |(buffer, n, from, to, between)| {
+            let text = |op, at| Action::Type {
+                buffer,
+                op,
+                at,
+                other: 0,
+            };
+            let save = Action::Save {
+                buffer,
+                how: SaveHow::InPlace,
+            };
+            let mut steps = vec![
+                Action::Open { buffer },
+                text(TextOp::CutBlock(n), from),
+                save.clone(),
+            ];
+            steps.extend(between);
+            steps.extend([text(TextOp::InsertCut, to), save]);
+            steps
+        },
+    )
+}
+
+/// A page with more lines, at rest.
+fn grown() -> impl Strategy<Value = Vec<Action>> {
+    let list = |at| Action::Type {
+        buffer: 0,
+        op: TextOp::AddBlock(3),
+        at,
+        other: 0,
+    };
+    prop::collection::vec(0..8usize, 1..3).prop_map(move |lists| {
+        let mut steps = vec![Action::Open { buffer: 0 }];
+        steps.extend(lists.into_iter().map(list));
+        steps.push(Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        });
+        steps.push(Action::Rest);
+        steps
     })
 }
 
@@ -555,6 +815,7 @@ pub fn run_case(
     strict: bool,
 ) -> Result<Vec<Found>, String> {
     use_org(org);
+    super::oracle::forget_copies();
     let mut ledger = Ledger::default();
     let (mut disk, store) = first_state(start, &mut ledger);
     disk.no_swap = no_swap;
@@ -576,6 +837,7 @@ pub fn run_case(
     });
     world.linked = record.is_some();
     world.recorded = record.is_some();
+    world.removal.file_named = record.is_some();
     world.records.disk.files.extend(record);
     if start == Start::NotesLost {
         world.records.disk.notes_lost = Some(Reason("the notes file is damaged".into()));
@@ -603,7 +865,11 @@ pub fn run_case(
         notices_at_rest: Vec::new(),
         expect: None,
         hidden_before,
+        plain: BTreeMap::new(),
+        plain_gone: false,
         dropped: BTreeSet::new(),
+        made_again: BTreeSet::new(),
+        file_went: None,
         bad: false,
         told_copies: BTreeSet::new(),
         never: false,
@@ -629,6 +895,8 @@ pub fn run_case(
         noted_put_back: BTreeSet::new(),
         marked_back: BTreeSet::new(),
         file_deleted: BTreeSet::new(),
+        back_seen: None,
+        common_heads: Default::default(),
         marked_lines: BTreeSet::new(),
         overs: Default::default(),
         over_shown: BTreeMap::new(),
@@ -648,6 +916,10 @@ pub fn run_case(
         doubt: None,
         cut_state: None,
         given_up: BTreeSet::new(),
+        page_deleted: None,
+        page_lives_by_save: false,
+        person_deleted: None,
+        common: Rows::default(),
         deleted_in: None,
         quiet,
         notes_lost: start == Start::NotesLost,
@@ -675,22 +947,51 @@ pub fn run_case(
     }
     let mut result = if at_once { Ok(()) } else { case.rest() };
     seen.extend(case.notices_at_rest.iter().cloned());
+    let mut waits_for_join = false;
     for action in actions {
         if result.is_err() {
             break;
         }
-        let name = format!("{action:?}");
-        let name = name.split([' ', '(', '{']).next().unwrap();
-        if case.act(action) {
-            case.world.counts.add(format!("action {name}"));
-            match action {
-                Action::Holon { op, .. } => case.world.counts.add(format!("holon {op:?}")),
-                Action::Type { op, .. } => case.world.counts.add(format!("type {op:?}")),
-                Action::Save { how, .. } => case.world.counts.add(format!("save {how:?}")),
-                _ => {}
+        // A drawn edit finds an open program and something to take away.
+        if let (false, Action::Type { buffer, .. }) = (strict, action)
+            && case.buffers[*buffer].is_none()
+        {
+            case.act(&Action::Open { buffer: *buffer });
+        }
+        let mut did = case.act(action);
+        let instead = gives_first(action).filter(|_| !strict && !did);
+        if let Some(other) = &instead {
+            for name in step_names(action) {
+                case.world.counts.add(format!("replaced: {name}"));
+            }
+            did = case.act(other);
+        }
+        let action = instead.as_ref().unwrap_or(action);
+        if did {
+            if org && super::contents::is_keyword(action) {
+                let name = if matches!(action, Action::Holon { .. }) {
+                    "Holon"
+                } else {
+                    "Type"
+                };
+                case.world
+                    .counts
+                    .add(format!("org: {name} changes a keyword"));
+            }
+            for name in step_names(action) {
+                case.world.counts.add(name);
             }
         } else if strict {
             result = Err(format!("the step {action:?} found nothing to do"));
+            break;
+        } else {
+            for name in step_names(action) {
+                case.world.counts.add(format!("{NOTHING}{name}"));
+            }
+        }
+        waits_for_join = !strict && case.world.waits_for_join();
+        if waits_for_join {
+            case.world.counts.add(super::page_deleted::WAITS_FOR_JOIN);
             break;
         }
         if matches!(action, Action::Rest) {
@@ -698,11 +999,11 @@ pub fn run_case(
             seen.extend(case.notices_at_rest.iter().cloned());
         }
     }
-    if result.is_ok() {
+    if result.is_ok() && !waits_for_join {
         result = case.rest();
         seen.extend(case.notices_at_rest.iter().cloned());
     }
-    if result.is_ok() {
+    if result.is_ok() && !waits_for_join {
         result = case.slots_end();
     }
     let last = &case.notices_at_rest;
@@ -721,10 +1022,18 @@ pub fn run_case(
             Want::Stays(what, has) if !last.iter().any(has) => {
                 Err(format!("no notice {what} at the last rest: {last:?}"))
             }
-            Want::Has(..) | Want::Lacks(..) | Want::Ends(..) | Want::Stays(..) => Ok(()),
+            Want::Only(what, has) if last.len() != 1 || !last.iter().all(has) => Err(format!(
+                "the one notice {what} is not all that stands at the last rest: {last:?}"
+            )),
+            Want::Has(..) | Want::Lacks(..) | Want::Ends(..) | Want::Stays(..) | Want::Only(..) => {
+                Ok(())
+            }
         };
     }
     let result = result.map_err(|e| format!("{e}\n{}", case.world.last_steps()));
+    for by in case.ledger.absent_by.values() {
+        case.world.counts.add(format!("O1 excused: {by}"));
+    }
     LAST_COUNTS.set(case.world.counts.0.clone());
     let mut counts = COUNTS.lock().unwrap();
     let all = counts.get_or_insert_with(Counts::default);
@@ -747,6 +1056,7 @@ pub fn run_case(
     *all.0
         .entry(super::oracle::LATE_WORD_BACK.into())
         .or_default() += case.ledger.late_word_back;
+    *all.0.entry(super::oracle::ID_TAKEN_OFF.into()).or_default() += case.ledger.id_taken_off;
     result.map(|()| case.quality)
 }
 
@@ -754,35 +1064,166 @@ thread_local! {
     static PANIC_AT: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+/// The edit that makes what this one takes away.
+fn gives_first(step: &Action) -> Option<Action> {
+    let mut step = step.clone();
+    match &mut step {
+        Action::Holon { op, .. } => {
+            *op = match op {
+                HolonOp::CutLast => HolonOp::Append,
+                HolonOp::ClearShown => HolonOp::SetShown,
+                HolonOp::BringBack => HolonOp::Delete,
+                _ => return None,
+            }
+        }
+        Action::Type { op, .. } => {
+            *op = match op {
+                TextOp::CutLast => TextOp::Append,
+                TextOp::ClearShown => TextOp::SetShown,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+    Some(step)
+}
+
 /// The step is an edit that only org has.
 fn only_org(step: &Action) -> bool {
     let step = format!("{step:?}");
-    ["BoldWord", "DESCRIPTION", "OnlyOrg"]
-        .iter()
-        .any(|word| step.contains(word))
-}
-
-/// The step has no outline text, mark or keyword of its own, and it puts no id
-/// two times into a file: the org reader refuses such a file as a whole
-///.
-fn fits_org(step: &Action) -> bool {
-    let step = format!("{step:?}");
-    ![
-        "Text {",
-        "PartEnds",
-        "PartBytes",
-        "Paste",
-        "EditBold",
-        "SetTask",
-        "TypedName",
-        "OnlyOutline",
+    [
+        "BoldWord",
+        "DESCRIPTION",
+        "OnlyOrg",
+        "PageTop",
+        "PageSecond",
+        "PagePlain",
     ]
     .iter()
     .any(|word| step.contains(word))
 }
 
+/// Before the name of a step that found nothing to do.
+const NOTHING: &str = "nothing to do: ";
+
+/// The names under which a step is counted.
+fn step_names(step: &Action) -> Vec<String> {
+    let kind = |of: &dyn Debug| {
+        let text = format!("{of:?}");
+        text.split([' ', '(', '{']).next().unwrap().to_string()
+    };
+    let more = match step {
+        Action::Holon { op, .. } => Some(format!("holon {}", kind(op))),
+        Action::Type { op, .. } => Some(format!("type {}", kind(op))),
+        Action::Save { how, .. } => Some(format!("save {}", kind(how))),
+        _ => None,
+    };
+    [format!("action {}", kind(step))]
+        .into_iter()
+        .chain(more)
+        .chain(block_names(step).into_iter().flatten())
+        .collect()
+}
+
+/// The step has no outline text, mark or keyword of its own.
+fn fits_org(step: &Action) -> bool {
+    not_in_org(step).is_none()
+}
+
+/// The word for which the step is no step of an org case.
+fn not_in_org(step: &Action) -> Option<&'static str> {
+    let step = format!("{step:?}");
+    [
+        // Whole lines in the outline's own form.
+        "Text {",
+        // A place in the outline text of a page.
+        "PartEnds",
+        "PartBytes",
+        // The line stands two times until the first one goes.
+        "CopyBlock",
+        "TypedName",
+        "OnlyOutline",
+    ]
+    .into_iter()
+    .find(|word| step.contains(word))
+}
+
+/// What only a fixed case reaches, each with the reason.
+const ONLY_FIXED: [(&str, &str); 0] = [];
+
+/// In how many random cases each count came up, and how often in all.
+#[derive(Default)]
+struct RandomCounts {
+    cases: u64,
+    sums: BTreeMap<String, (u64, u64)>,
+}
+
+impl RandomCounts {
+    /// An edit is counted also for its format.
+    fn add(&mut self, case: &BTreeMap<String, u64>, form: &str) {
+        self.cases += 1;
+        for (what, n) in case.iter().filter(|(_, n)| **n > 0) {
+            let step = what.strip_prefix(NOTHING).unwrap_or(what);
+            let edit = step.starts_with("holon ") || step.starts_with("type ");
+            let of_form = edit.then(|| format!("{what}, {form}"));
+            for name in [what.clone()].into_iter().chain(of_form) {
+                let sum = self.sums.entry(name).or_default();
+                *sum = (sum.0 + 1, sum.1 + n);
+            }
+        }
+    }
+
+    fn times(&self, what: &str) -> u64 {
+        self.sums.get(what).map_or(0, |(_, times)| *times)
+    }
+
+    /// The steps that found nothing to do more often than something.
+    fn mostly_nothing(&self) -> Vec<String> {
+        let steps = self
+            .sums
+            .iter()
+            .filter_map(|(what, (_, nothing))| Some((what.strip_prefix(NOTHING)?, *nothing)));
+        steps
+            .map(|(what, nothing)| (what, self.times(what), nothing))
+            .filter(|(_, did, nothing)| nothing > did)
+            .map(|(what, did, nothing)| format!("{what}: did {did}, nothing to do {nothing}"))
+            .collect()
+    }
+}
+
+#[test]
+fn a_step_that_did_less_than_it_found_nothing_to_do_is_told() {
+    let mut counts = RandomCounts::default();
+    let nothing = |what: &str| format!("{NOTHING}{what}");
+    let first = [
+        ("half".into(), 2),
+        (nothing("half"), 1),
+        (nothing("never"), 1),
+        ("zero".into(), 0),
+        ("holon Edit".into(), 2),
+    ];
+    counts.add(&BTreeMap::from(first), "outline");
+    let second = [
+        (nothing("half"), 1),
+        ("less".into(), 1),
+        (nothing("holon Edit"), 1),
+    ];
+    counts.add(&BTreeMap::from(second), "org");
+    counts.add(&BTreeMap::from([(nothing("less"), 2)]), "org");
+    assert_eq!(counts.cases, 3);
+    assert_eq!(counts.sums["half"], (1, 2));
+    assert_eq!(counts.sums[&nothing("half")], (2, 2));
+    assert!(!counts.sums.contains_key("zero"));
+    let told = [
+        "holon Edit, org: did 0, nothing to do 1",
+        "less: did 1, nothing to do 2",
+        "never: did 0, nothing to do 1",
+    ];
+    assert_eq!(counts.mostly_nothing(), told);
+}
+
 /// [`run_case`]; a panic is a red with its place.
-fn run_checked(
+pub fn run_checked(
     org: bool,
     start: Start,
     no_swap: bool,
@@ -817,8 +1258,18 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         .into_iter()
         .chain(super::fault_cases::fault_cases())
         .chain(super::fault_cases::pasted_above_unknown())
+        .chain(super::contents::cases())
         .map(|(name, start, steps, want)| (name.to_string(), start, steps, want))
         .chain(super::fault_cases::stops_at_each_byte())
+        .chain(super::block_cases::block_cases())
+        .chain(super::lost_words::cases())
+        .chain(super::words_back::cases())
+        .chain(
+            records_go_back()
+                .then(super::examples::older_records)
+                .into_iter()
+                .flatten(),
+        )
         .collect();
     for kind in FAULT_KINDS {
         for fault in FAULTS {
@@ -871,6 +1322,9 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
     );
     let strict_rule = quality::strict_rule();
     let tally = Mutex::new(BTreeMap::new());
+    let random_counts = Mutex::new(RandomCounts::default());
+    // Per word of `not_in_org`, beside the number of the steps that stayed.
+    let org_steps: Mutex<BTreeMap<&str, u64>> = Mutex::default();
     let random = |runner_at: usize| {
         let mut runner = TestRunner::new(Config {
             failure_persistence: None,
@@ -878,6 +1332,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
             rng_seed: RngSeed::Fixed(seed + runner_at as u64),
             ..Config::default()
         });
+        let failed = Cell::new(false);
         runner
             .run(
                 &(
@@ -885,15 +1340,37 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
                     first_steps(),
                     prop::bool::weighted(0.2),
                     prop::bool::weighted(0.33),
-                    prop::collection::vec(action(), 1..60),
+                    prop::collection::vec(
+                        prop_oneof![
+                            15 => action().prop_map(|step| vec![step]),
+                            1 => prop_oneof![3 => block_steps(), 1 => cut_steps()],
+                        ],
+                        1..60,
+                    )
+                    .prop_map(|parts| parts.concat()),
                 ),
                 |(org, (start, first), no_swap, at_once, actions)| {
                     let at_once = at_once.then_some(Action::AtOnce).into_iter().collect();
                     let mut steps = [at_once, first, actions].concat();
+                    for step in steps.iter().filter(|_| org && !failed.get()) {
+                        let word = not_in_org(step).unwrap_or("stays");
+                        *org_steps.lock().unwrap().entry(word).or_default() += 1;
+                    }
                     steps.retain(|step| if org { fits_org(step) } else { !only_org(step) });
                     let found = run_checked(org, start, no_swap, &steps, Want::Nothing, false)
-                        .map_err(|e| TestCaseError::fail(format!("org {org}: {e}")))?;
+                        .map_err(|e| {
+                            failed.set(true);
+                            TestCaseError::fail(format!("org {org}: {e}"))
+                        })?;
+                    // The runner makes a red case smaller; those runs do not
+                    // count.
+                    if failed.get() {
+                        return Ok(());
+                    }
+                    let form = if org { "org" } else { "outline" };
+                    LAST_COUNTS.with_borrow(|case| random_counts.lock().unwrap().add(case, form));
                     if let Some((_, red)) = found.iter().find(|(q, _)| Some(*q) == strict_rule) {
+                        failed.set(true);
                         return Err(TestCaseError::fail(format!("org {org}: {red}")));
                     }
                     let text = format!("org {org}, {start:?}, no_swap {no_swap}: {steps:?}");
@@ -927,6 +1404,8 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
     let randoms: Vec<OnceLock<Option<String>>> = (0..RUNNERS).map(|_| OnceLock::new()).collect();
     let next = AtomicUsize::new(0);
     let begin = Instant::now();
+    // The excuses, each with its fixed case of the fewest steps.
+    let least_cases: Mutex<BTreeMap<String, (usize, String)>> = Mutex::default();
     let (static_end, random_begin) = (Mutex::new(Duration::ZERO), OnceLock::new());
     let work = || {
         loop {
@@ -934,6 +1413,14 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
             if let Some(((name, start, steps, want), no_swap, org)) = pieces.get(at) {
                 let result = run_checked(*org, *start, *no_swap, steps, *want, true)
                     .and_then(|found| quality::check_named(name, *org, &found));
+                LAST_COUNTS.with_borrow(|case| {
+                    let mut least = least_cases.lock().unwrap();
+                    for what in case.keys().filter(|what| what.contains("excused: ")) {
+                        let this = (steps.len(), name.clone());
+                        let least = least.entry(what.clone()).or_insert_with(|| this.clone());
+                        *least = this.min(least.clone());
+                    }
+                });
                 statics[at].set(result).unwrap();
                 let mut end = static_end.lock().unwrap();
                 *end = begin.elapsed().max(*end);
@@ -950,6 +1437,9 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
             scope.spawn(work);
         }
     });
+    for (what, (steps, name)) in least_cases.into_inner().unwrap() {
+        println!("least fixed case of \"{what}\": {steps} steps, \"{name}\"");
+    }
     let random_time = begin.elapsed() - *random_begin.get().unwrap();
     for (((name, ..), no_swap, org), result) in pieces.iter().zip(statics) {
         let name = format!(
@@ -980,10 +1470,45 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         static_end.into_inner().unwrap().as_secs_f64(),
         random_time.as_secs_f64()
     );
+    let random_counts = random_counts.into_inner().unwrap();
+    for (what, (cases, times)) in &random_counts.sums {
+        println!("random cases with \"{what}\": {cases}, {times} times");
+    }
+    println!(
+        "steps of the random org cases, by the word that took them out: {:?}",
+        org_steps.into_inner().unwrap()
+    );
+    println!(
+        "random cases before the first red of their runner: {}",
+        random_counts.cases
+    );
+    // A run of the fixed cases has one random case for each runner, and one
+    // with an early red is red already.
+    let full = random_counts.cases >= 1000;
+    if full {
+        let told = random_counts.mostly_nothing().into_iter();
+        red.extend(told.map(|step| format!("the draw is weak, {step}")));
+    }
     std::panic::set_hook(hook);
     let counts = COUNTS.lock().unwrap().take().unwrap_or_default();
     println!("counted ends: {:#?}", counts.0);
     let mut never: Vec<String> = [
+        super::page_deleted::REMOVAL_RAN,
+        super::page_deleted::HELD_BACK,
+        super::page_deleted::CAME_BACK,
+        super::page_deleted::NEVER_READ,
+        super::page_deleted::NEW_FILE,
+        super::page_deleted::WHOLE_LATER,
+        super::page_deleted::STORE_BEHIND,
+        super::page_deleted::MADE_LATER,
+        super::page_deleted::STOP_NEVER_READ,
+        super::page_deleted::BOTH_DELETED,
+        super::page_deleted::BACK_UNSEEN,
+        super::page_deleted::TYPED_OVER_UNREAD,
+        super::page_deleted::SEEN_NOT_SAVED,
+        super::page_deleted::ASKED_OLDER,
+        super::page_deleted::STOP_WITHOUT_FILE,
+        super::page_deleted::LAST_SYNC_SAVED,
         "job TakeIn",
         "job WriteOut",
         "Change None",
@@ -1110,12 +1635,17 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::rest::UNDONE_WORD,
         super::rest::OLDER_VALUE,
         super::rest::TYPED_THEN_HOLON,
+        super::rest::TYPED_IN_COPY,
         super::rest::BARE_OVER,
+        super::rest::OLD_WINDOW_NO_ID,
+        super::rest::TYPED_OVER_IN_A_NEW_LINE,
         super::ends::BACK_BESIDE_NEW_LINE,
         super::rest::NO_TITLE_LINE,
-        super::rest::ANOTHER_BEFORE,
+        super::rest::HIDDEN_NOT_BACK,
+        super::rest::HIDDEN_NOT_BACK_PAGE,
         super::rest::NOTED_BEFORE,
         super::rest::NOTED_THEN_DELETED,
+        super::rest::NOTED_THEN_DELETED_AGAIN,
         super::rest::BESIDE_REFUSED,
         super::unknown_end::PASTED_ABOVE_UNKNOWN,
         super::case::UNREAD_LINE_TYPED_OVER,
@@ -1123,8 +1653,9 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::rest::TYPED_WORD_LAST,
         super::rest::WORD_SAVED_AGAIN,
         super::rest::SAVED_AGAIN_OVER_IN_STEP,
-        super::rest::SYNCED_WORD_LOST,
+        super::rest::OLD_BUFFER_NO_COPY,
         super::sides::SHOWN_SYNCED_OVER_SLOT,
+        super::sides::KEYWORD_SYNCED_OVER_SLOT,
         super::sides::TITLE_BEHIND_A_HANG,
         super::rest::ANSWERS_WAIT,
         super::rest::IN_A_NEW_LINE,
@@ -1136,6 +1667,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::oracle::OLD_TYPING,
         super::oracle::OWN_WRITE_DELETED,
         super::oracle::LATE_WORD_BACK,
+        super::oracle::ID_TAKEN_OFF,
         "a save over a write that landed and whose end is not known",
         "a save over a word of a recorded write, beside a write without a record",
         super::notices::OLDER_LINE_BESIDE_WHOLE,
@@ -1164,6 +1696,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "a title of a slot beside another one of Holon is kept",
         "a call that hung since an earlier rest ends",
         super::case::UNREAD_SAVE_GOES,
+        super::case::OTHER_WORD_EMPTIED,
         super::case::OLD_TEXT_IS_OPEN_BASE,
         super::notices::ASKED_TEXT_IN_HALF,
         super::notices::QUESTION_AGAIN,
@@ -1268,7 +1801,22 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
             .iter()
             .flat_map(|kind| FAULTS.map(|fault| format!("{kind:?} {fault:?}"))),
     )
-    .filter(|what| counts.get(what) == 0)
+    .chain(
+        super::contents::RANDOM
+            .map(String::from)
+            .into_iter()
+            .chain(random_must())
+            .filter(|_| full),
+    )
+    .filter(|what| {
+        let only_fixed = ONLY_FIXED.iter().any(|(name, _)| name == what);
+        let times = if full && !only_fixed {
+            random_counts.times(what)
+        } else {
+            counts.get(what)
+        };
+        times == 0
+    })
     .collect();
     never.sort();
     if !never.is_empty() {

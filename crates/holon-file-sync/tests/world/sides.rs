@@ -2,6 +2,7 @@
 //! texts that the test itself wrote. What one side alone changed stands at the
 //! next rest; a conflict needs a line that both sides touched.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -16,22 +17,46 @@ use super::format::Outline;
 use super::format::OutlineLine;
 use super::format::SHOWN;
 use super::format::hidden;
+use super::format::is_org;
 use super::format::read_outline;
 use super::format::shown_in_part;
 use super::format::shown_part;
+use super::org::marked;
+use super::org::split_keyword;
+use super::places::Places;
 use super::quality::Found;
 use super::quality::Quality;
 use super::store::SimStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Field {
+    /// Without the keyword of an org headline.
     Text,
+    /// Of an org headline; the outline format has it as the shown field.
+    Keyword,
     Shown,
     Hidden,
     Parent,
 }
 
-const FIELDS: [Field; 4] = [Field::Text, Field::Shown, Field::Hidden, Field::Parent];
+const FIELDS: [Field; 5] = [
+    Field::Text,
+    Field::Keyword,
+    Field::Shown,
+    Field::Hidden,
+    Field::Parent,
+];
+
+/// The two sides changed the two fields, and both changes stand.
+pub const KEYWORD_AND_TEXT: &str =
+    "org: one side changed the keyword and the other one the text of a line";
+pub const KEYWORD_ALONE: &str = "org: a keyword that one side alone changed";
+pub const KEYWORD_OF_BOTH: &str = "org: both sides set another keyword on one line";
+
+thread_local! {
+    // One case runs on one thread.
+    static CHANGES: Cell<u64> = const { Cell::new(0) };
+}
 
 /// One line of a page. `None` as the parent: a line without an id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +69,13 @@ pub struct Row {
 
 impl Row {
     fn get(&self, field: Field) -> Option<String> {
+        let (keyword, text) = match is_org() {
+            true => split_keyword(&self.text),
+            false => (None, self.text.as_str()),
+        };
         match field {
-            Field::Text => Some(self.text.clone()),
+            Field::Text => Some(text.to_string()),
+            Field::Keyword => keyword.map(str::to_string),
             Field::Shown => self.shown.clone(),
             Field::Hidden => self.hidden.clone(),
             Field::Parent => self.parent.as_ref().map(ToString::to_string),
@@ -62,7 +92,15 @@ pub struct Rows {
     /// Parents of lines without an id.
     bare_parents: BTreeSet<EntityUri>,
     pub title: Option<String>,
+    /// As in [`HEADS`].
+    heads: [Option<String>; 3],
 }
+
+const HEADS: [&str; 3] = [
+    "the property p of the page",
+    "the second key of the drawer of the page",
+    "the top text of the page",
+];
 
 impl Rows {
     /// Both have the line with the same text, shown value and parent.
@@ -90,9 +128,13 @@ impl Rows {
         if !store.mem.is_live(page) {
             return rows;
         }
-        rows.title = Some(super::format::shown_title(
-            &store.mem.subtree(page)[0].block,
-        ));
+        let own = &store.mem.subtree(page)[0].block;
+        rows.title = Some(super::format::shown_title(own));
+        rows.heads = [
+            super::format::page_shown(own),
+            super::format::page_second(own),
+            super::format::page_top(own),
+        ];
         for line in page_lines(store, page) {
             let value = |key: &str| match line.block.properties.get(key) {
                 Some(Value::String(v)) => Some(v.clone()),
@@ -127,6 +169,21 @@ impl Rows {
         })
     }
 
+    /// A line that `old` lacks, or has with another text, shown value or
+    /// parent. Another order alone is no such change.
+    pub fn new_to(&self, old: &Rows) -> bool {
+        let retitled = self.title.is_some() && old.title.is_some() && self.title != old.title;
+        retitled || self.gone_in(old).next().is_some() || self.other_than(old).next().is_some()
+    }
+
+    pub fn other_heads(&self, old: &[Option<String>; 3]) -> bool {
+        self.heads != *old
+    }
+
+    pub fn heads(&self) -> &[Option<String>; 3] {
+        &self.heads
+    }
+
     /// `id` and the lines above it, up to the page.
     pub fn up_from<'r>(&'r self, id: &'r EntityUri) -> impl Iterator<Item = &'r EntityUri> {
         std::iter::successors(Some(id), |id| {
@@ -153,9 +210,7 @@ impl Rows {
     /// The words of the text and of the shown field of a line.
     pub fn words_of(&self, id: &EntityUri) -> BTreeSet<String> {
         let row = &self.rows[id];
-        let mut words = super::oracle::words_in(&row.text);
-        words.extend(row.shown.iter().flat_map(|s| super::oracle::words_in(s)));
-        words
+        super::oracle::words_of_line(&row.text, row.shown.as_deref())
     }
 
     /// The lines that `new` lacks.
@@ -191,6 +246,7 @@ impl Rows {
     fn of_outline(outline: Outline, page: &PageId) -> Self {
         let mut rows = Rows {
             title: outline.title,
+            heads: [outline.shown, outline.second, outline.top],
             ..Rows::default()
         };
         let mut above: Vec<Option<EntityUri>> = vec![Some(page.clone())];
@@ -226,7 +282,17 @@ pub struct Touched {
     /// The last value; `None` as the outer value: two files hold the change,
     /// and the core takes them in an order of its own.
     values: BTreeMap<(EntityUri, Field), Option<Option<String>>>,
+    /// The number of the change that set the value last.
+    when: BTreeMap<(EntityUri, Field), u64>,
+    /// The value before the first change, and the one that the last change
+    /// replaced, as its author saw it.
+    from: BTreeMap<(EntityUri, Field), Option<String>>,
+    over: BTreeMap<(EntityUri, Field), Option<String>>,
+    /// Each bold word and each link in the changed texts, before and after.
+    marked: BTreeSet<String>,
     pub title: Option<Option<String>>,
+    /// As `values`, for the heads of the page.
+    heads: [Option<Option<Option<String>>>; 3],
 }
 
 impl Touched {
@@ -245,15 +311,39 @@ impl Touched {
                 Some(old) => self.values.insert(key.clone(), old.clone()),
                 None => self.values.remove(key),
             };
+            match before.when.get(key) {
+                Some(when) => self.when.insert(key.clone(), *when),
+                None => self.when.remove(key),
+            };
+            for (now, old) in [
+                (&mut self.from, &before.from),
+                (&mut self.over, &before.over),
+            ] {
+                match old.get(key) {
+                    Some(value) => now.insert(key.clone(), value.clone()),
+                    None => now.remove(key),
+                };
+            }
         }
         if before.title != after.title && self.title == after.title {
             self.title = before.title.clone();
+        }
+        for (i, head) in self.heads.iter_mut().enumerate() {
+            if before.heads[i] != after.heads[i] && *head == after.heads[i] {
+                *head = before.heads[i].clone();
+            }
         }
     }
 
     /// `slot`: the text went into a file that came off, so a line that it lacks
     /// is not gone.
     pub fn change(&mut self, before: &Rows, after: &Rows, page: &PageId, slot: bool) {
+        let now = CHANGES.get() + 1;
+        CHANGES.set(now);
+        if is_org() {
+            let texts = before.rows.values().chain(after.rows.values());
+            self.marked.extend(texts.flat_map(|row| marked(&row.text)));
+        }
         let mut lines = BTreeSet::new();
         let ids: BTreeSet<_> = before.rows.keys().chain(after.rows.keys()).collect();
         for id in ids {
@@ -283,6 +373,10 @@ impl Touched {
                     // The check of the last save judges the words of the line.
                     let words = slot && old.is_some() && field == Field::Text;
                     let judged = !twice && !sticky && !words;
+                    self.when.insert(key.clone(), now);
+                    let was = old.and_then(|old| old.get(field));
+                    self.from.entry(key.clone()).or_insert(was.clone());
+                    self.over.insert(key.clone(), was);
                     self.values.insert(key, judged.then(|| new.get(field)));
                 }
             }
@@ -304,6 +398,12 @@ impl Touched {
             let twice = slot && self.title.is_some();
             let sticky = self.title == Some(None);
             self.title = Some(after.title.clone().filter(|_| !twice && !sticky));
+        }
+        for (i, head) in self.heads.iter_mut().enumerate() {
+            if before.heads[i] != after.heads[i] {
+                let judged = !(slot && head.is_some()) && *head != Some(None);
+                *head = Some(judged.then(|| after.heads[i].clone()));
+            }
         }
     }
 }
@@ -331,11 +431,13 @@ pub struct Sides {
     pub sure_gone: BTreeMap<EntityUri, Option<EntityUri>>,
     /// Lines that a save into a slot has.
     pub in_slot: BTreeSet<EntityUri>,
-    /// Per program: the shown values that its saves into a slot set.
-    slot_shown: BTreeMap<usize, BTreeMap<EntityUri, Option<String>>>,
-    /// Shown values of a slot whose program then saved the page with the
+    /// Per program: the shown values and keywords that its saves into a slot
+    /// set.
+    slot_shown: BTreeMap<usize, BTreeMap<(EntityUri, Field), Option<String>>>,
+    /// Such values of a slot whose program then saved the page with the
     /// value of the last sync on that line, with that value.
-    synced_over_slot: BTreeMap<EntityUri, (Option<String>, Option<String>)>,
+    synced_over_slot: BTreeMap<(EntityUri, Field), (Option<String>, Option<String>)>,
+    pub places: Places,
 }
 
 /// The lines that the buffer read with their id, that its whole text of the
@@ -364,10 +466,26 @@ pub fn sure_deletions(
 /// The value of the page save is no news, and the slot
 /// value stands.
 pub const SHOWN_SYNCED_OVER_SLOT: &str = "a program takes back a value of its slot and saves the page with the value of the last sync, and the slot value stands";
+/// The same with the keyword of an org headline.
+pub const KEYWORD_SYNCED_OVER_SLOT: &str = "org: a program takes back a keyword of its slot and saves the page with the keyword of the last sync, and the keyword of the slot stands";
+/// What a run judged, no excuse.
+pub const HEAD_ALONE: [&str; 3] = [
+    "one side alone changes the property p of the page",
+    "org: one side alone changes the second key of the drawer of the page",
+    "org: one side alone changes the top text of the page",
+];
+pub const TWO_KEYS: &str = "org: each side changes another key of the drawer, and both stand";
 /// The title waits in a slot whose look hangs, with its notice.
 pub const TITLE_BEHIND_A_HANG: &str = "the title of a program is in a slot whose look hangs";
 
 impl Sides {
+    pub fn at_rest(places: Places) -> Self {
+        Self {
+            places,
+            ..Self::default()
+        }
+    }
+
     /// Program `by` saved `new` into a slot whose old text was `old`.
     pub fn slot_saved(&mut self, by: usize, old: &str, new: &str, page: &PageId) {
         self.saved_later(new, page);
@@ -376,8 +494,15 @@ impl Sides {
         };
         let shown = self.slot_shown.entry(by).or_default();
         for (id, row) in &new.rows {
-            if old.rows.get(id).is_none_or(|o| o.shown != row.shown) {
-                shown.insert(id.clone(), row.shown.clone());
+            for field in [Field::Shown, Field::Keyword] {
+                let old = old.rows.get(id);
+                let new = row.get(field);
+                // The outline has no keyword, so none is no change.
+                if old.is_none_or(|o| o.get(field) != new)
+                    && (old.is_some() || new.is_some() || field == Field::Shown)
+                {
+                    shown.insert((id.clone(), field), new);
+                }
             }
         }
     }
@@ -395,12 +520,13 @@ impl Sides {
         ) else {
             return;
         };
-        for (id, value) in shown {
+        for ((id, field), value) in shown {
             let (Some(n), Some(s)) = (new.rows.get(&id), synced.rows.get(&id)) else {
                 continue;
             };
-            if n.shown == s.shown {
-                self.synced_over_slot.insert(id, (value, s.shown.clone()));
+            if n.get(field) == s.get(field) {
+                self.synced_over_slot
+                    .insert((id, field), (value, s.get(field)));
             }
         }
     }
@@ -413,13 +539,15 @@ impl Sides {
             self.synced_over_slot.clear();
             return;
         };
-        self.synced_over_slot
-            .retain(|id, (_, synced)| new.rows.get(id).is_none_or(|r| r.shown == *synced));
+        self.synced_over_slot.retain(|(id, field), (_, synced)| {
+            new.rows.get(id).is_none_or(|r| r.get(*field) == *synced)
+        });
     }
 
     /// The file got `new` in place of `replaced`, from a buffer that read
     /// `read`.
     pub fn saved(&mut self, replaced: &str, read: &str, new: &str, page: &PageId, slot: bool) {
+        self.places.file_did(replaced, new, page);
         for line in read_outline(new).map(|o| o.lines).unwrap_or_default() {
             if let Some(id) = line.id.map(|id| EntityUri::block(&id)) {
                 self.sure_gone.remove(&id);
@@ -457,6 +585,13 @@ impl Sides {
             let old = Rows::of_old_text(old, page).unwrap_or_default();
             let values = self.file.values.clone();
             self.file.change(&old, &new, page, slot);
+            if let Some(read) = Rows::of_old_text(read, page) {
+                let changed = (self.file.when.iter()).filter(|(_, when)| **when == CHANGES.get());
+                for (key, _) in changed {
+                    let seen = read.rows.get(&key.0).and_then(|r| r.get(key.1));
+                    self.file.over.insert(key.clone(), seen);
+                }
+            }
             if slot && !no_lines(replaced) {
                 let read = Rows::of_old_text(read, page).unwrap_or_default();
                 let lacks = new
@@ -467,6 +602,15 @@ impl Sides {
                     row.shown.is_none() && read.rows.get(*id).is_some_and(|r| r.shown.is_some())
                 });
                 self.taken_out.extend(taken_out.map(|(id, _)| id.clone()));
+                // An old text that nobody changed moves no line.
+                if read == new {
+                    for id in new.rows.keys().filter(|id| old.rows.contains_key(*id)) {
+                        let key = (id.clone(), Field::Parent);
+                        if !values.contains_key(&key) {
+                            self.file.values.remove(&key);
+                        }
+                    }
+                }
                 for key in unchanged_since_read(&old, &read, &new) {
                     match values.get(&key) {
                         Some(value) => self.file.values.insert(key, value.clone()),
@@ -525,18 +669,7 @@ impl Sides {
     /// The hidden values that go with the lines that the file deleted or that
     /// a cut took off (a value that the file cannot show does
     /// not keep its line).
-    /// `back`: the values of the lines that a take-in took away and a slot
-    /// brought back; the text of a slot has no hidden value.
-    pub fn hidden_gone(
-        &self,
-        before: &BTreeMap<EntityUri, Value>,
-        now: &Rows,
-        back: &BTreeMap<EntityUri, String>,
-    ) -> Vec<String> {
-        let came_back = back
-            .iter()
-            .filter(|(id, _)| self.file.gone.contains(*id))
-            .map(|(_, value)| value.clone());
+    pub fn hidden_gone(&self, before: &BTreeMap<EntityUri, Value>, now: &Rows) -> Vec<String> {
         let gone = self
             .file
             .gone
@@ -551,7 +684,6 @@ impl Sides {
             [set.cloned().flatten().flatten(), old]
         })
         .flatten()
-        .chain(came_back)
         .collect()
     }
 
@@ -560,20 +692,25 @@ impl Sides {
         self.file.values.contains_key(&(id.clone(), Field::Shown))
     }
 
-    /// Holon put this line under another one.
-    pub fn holon_moved_under(&self, id: &EntityUri) -> bool {
-        self.holon.values.contains_key(&(id.clone(), Field::Parent))
-    }
-
-    pub fn both_moved(&self, id: &EntityUri) -> bool {
+    pub fn both_moved(&self, id: &EntityUri, now: &Rows, page: &PageId) -> bool {
         let key = (id.clone(), Field::Parent);
         self.holon.values.contains_key(&key) && self.file.values.contains_key(&key)
+            || self.places.both_moved(id, now, page)
+    }
+
+    /// Each side changed the drawer of the page, which the store has as one
+    /// value.
+    fn two_keys(&self) -> bool {
+        let drawer = |side: &Touched| side.heads[..2].iter().any(Option::is_some);
+        is_org() && drawer(&self.holon) && drawer(&self.file)
     }
 
     /// Both sides touched one line.
     pub fn shared(&self) -> bool {
         !self.holon.lines.is_disjoint(&self.file.lines)
             || (self.holon.title.is_some() && self.file.title.is_some())
+            || (0..3).any(|i| self.holon.heads[i].is_some() && self.file.heads[i].is_some())
+            || self.two_keys()
     }
 
     /// A line that a save of the page surely deleted and that Holon did not
@@ -603,6 +740,51 @@ impl Sides {
         Ok(judged)
     }
 
+    /// Both sides set another keyword: the last one stands, or the one that
+    /// lost is in a kept copy with its notice.
+    fn check_keywords_of_both(
+        &self,
+        now: &Rows,
+        copies: &[Rows],
+        counted: &mut Vec<&'static str>,
+    ) -> Result<(), String> {
+        for (key, holon) in &self.holon.values {
+            let (id, field) = key;
+            let (Some(holon), Some(Some(file)), Some(row)) =
+                (holon, self.file.values.get(key), now.rows.get(id))
+            else {
+                continue;
+            };
+            let gone = self.holon.gone.contains(id) || self.file.gone.contains(id);
+            if *field != Field::Keyword || holon == file || gone {
+                continue;
+            }
+            counted.push(KEYWORD_OF_BOTH);
+            let stands = row.get(*field);
+            let holon_last = self.holon.when[key] > self.file.when[key];
+            let ((last, last_side), (first, first_side)) = match holon_last {
+                true => ((holon, &self.holon), (file, &self.file)),
+                false => ((file, &self.file), (holon, &self.holon)),
+            };
+            let kept = |value: &Option<String>| {
+                let has = |c: &Rows| c.rows.get(id).is_some_and(|r| r.get(*field) == *value);
+                copies.iter().any(has)
+            };
+            // Who sets the value back to the one before has no news.
+            let no_news = |side: &Touched, value| side.from.get(key) == Some(value);
+            let saw_first = last_side.over.get(key) == Some(first);
+            let good = (stands == *last
+                && (saw_first || no_news(first_side, first) || kept(first)))
+                || (stands == *first && !saw_first && (no_news(last_side, last) || kept(last)));
+            if !good {
+                return Err(format!(
+                    "both sides set the keyword of {id}, first {first:?}, then {last:?} (its author saw the first one: {saw_first}); at rest it is {stands:?}, and no kept copy with its notice has the other one"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// What one side alone changed stands in the store at rest, or in one of
     /// the kept `copies` with its notice as a quality result. A title of the
     /// file may wait in one of the `hung` slot texts. The number of values that
@@ -616,6 +798,22 @@ impl Sides {
         excused: &mut Vec<&'static str>,
     ) -> Result<u64, String> {
         let mut judged = 0;
+        self.check_keywords_of_both(now, copies, excused)?;
+        for (id, row) in &now.rows {
+            let key = (id.clone(), Field::Text);
+            if is_org()
+                && (self.holon.values.contains_key(&key) || self.file.values.contains_key(&key))
+            {
+                for mark in marked(&row.text) {
+                    if !self.holon.marked.contains(&mark) && !self.file.marked.contains(&mark) {
+                        return Err(format!(
+                            "{id}: nobody made {mark:?} bold or a link: {:?}",
+                            row.text
+                        ));
+                    }
+                }
+            }
+        }
         for (who, own, other) in [
             ("Holon", &self.holon, &self.file),
             ("the file", &self.file, &self.holon),
@@ -637,7 +835,7 @@ impl Sides {
                 }
                 let Some(row) = now.rows.get(id) else {
                     return Err(format!(
-                        "{id} was changed by {who} alone and deleted by nobody, and it is gone"
+                        "{field:?} of {id} was changed by {who} alone to {value:?}, nobody deleted the line, and it is gone"
                     ));
                 };
                 if row.get(*field) != *value {
@@ -646,14 +844,16 @@ impl Sides {
                         row.get(*field)
                     );
                     let copied = |c: &Rows| c.rows.get(id).is_some_and(|r| r.get(*field) == *value);
-                    if *field == Field::Shown
-                        && who == "the file"
+                    if who == "the file"
                         && self
                             .synced_over_slot
-                            .get(id)
+                            .get(&(id.clone(), *field))
                             .is_some_and(|(slot, _)| *slot == row.get(*field))
                     {
-                        excused.push(SHOWN_SYNCED_OVER_SLOT);
+                        excused.push(match field {
+                            Field::Keyword => KEYWORD_SYNCED_OVER_SLOT,
+                            _ => SHOWN_SYNCED_OVER_SLOT,
+                        });
                         continue;
                     }
                     if !copies.iter().any(copied) {
@@ -663,6 +863,34 @@ impl Sides {
                     continue;
                 }
                 judged += 1;
+                if *field == Field::Keyword {
+                    excused.push(KEYWORD_ALONE);
+                    let text = other.values.get(&(id.clone(), Field::Text));
+                    if matches!(text, Some(Some(text)) if *text == row.get(Field::Text)) {
+                        excused.push(KEYWORD_AND_TEXT);
+                    }
+                }
+            }
+            for (i, name) in HEADS.iter().enumerate() {
+                let (Some(Some(value)), None) = (&own.heads[i], &other.heads[i]) else {
+                    continue;
+                };
+                if now.heads[i] == *value {
+                    judged += 1;
+                    excused.push(HEAD_ALONE[i]);
+                    if i < 2 && self.two_keys() {
+                        excused.push(TWO_KEYS);
+                    }
+                    continue;
+                }
+                let red = format!(
+                    "{name} was changed by {who} alone to {value:?}, at rest it is {:?}",
+                    now.heads[i]
+                );
+                if !copies.iter().any(|c| c.heads[i] == *value) {
+                    return Err(red);
+                }
+                quality.push((Quality::ValueInCopy, red));
             }
             if let (Some(Some(title)), None) = (&own.title, &other.title) {
                 if now.title.as_ref() != Some(title) {
@@ -908,6 +1136,30 @@ fn unchanged_since_read(old: &Rows, read: &Rows, new: &Rows) -> Vec<(EntityUri, 
         .collect()
 }
 
+/// The slot has the line under another one, and a late text puts it back.
+#[test]
+fn only_a_changed_text_moves_a_line_in_a_slot() {
+    let page = super::case::page_id();
+    let text = |under: &str, word: &str| {
+        format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n{under}- {word} <<l2>>\n")
+    };
+    let key = (EntityUri::block("l2"), Field::Parent);
+    let (below, beside) = (text("  ", "w2"), text("", "w2"));
+    for (read, new, moves) in [
+        (&beside, &beside, false),
+        (&below, &beside, true),
+        (&beside, &text("", "w4"), true),
+    ] {
+        let mut sides = Sides::default();
+        sides.saved(&below, read, new, &page, true);
+        assert_eq!(sides.file.values.contains_key(&key), moves, "{read} {new}");
+        let mut again = Sides::default();
+        again.saved(&beside, &beside, &below, &page, true);
+        again.saved(&below, read, new, &page, true);
+        assert!(again.file.values.contains_key(&key));
+    }
+}
+
 /// The text in the slot and the read text each lack the line, or have it
 /// without a value or with one of two; the saved text has it.
 #[test]
@@ -1059,18 +1311,14 @@ fn a_hidden_value_goes_only_with_a_line_that_the_file_took_away() {
     let (with, without) = (text("- w2 <<l2>>\n"), text(""));
     let now = Rows::of_text(&with, &page).unwrap();
     let before = BTreeMap::from([(EntityUri::block("l2"), Value::String("w9".into()))]);
-    let back = BTreeMap::from([(EntityUri::block("l2"), "w9".to_string())]);
     let mut sides = Sides::default();
     // The file still has the line.
-    assert!(sides.hidden_gone(&before, &now, &back).is_empty());
+    assert!(sides.hidden_gone(&before, &now).is_empty());
     sides.saved(&with, &with, &without, &page, false);
-    assert_eq!(sides.hidden_gone(&before, &now, &back), ["w9"]);
-    // The line was never away from the store.
-    assert!(
-        sides
-            .hidden_gone(&before, &now, &BTreeMap::new())
-            .is_empty()
-    );
+    // It is gone in the file, and lives in the store.
+    assert!(sides.hidden_gone(&before, &now).is_empty());
+    let now = Rows::of_text(&without, &page).unwrap();
+    assert_eq!(sides.hidden_gone(&before, &now), ["w9"]);
 }
 
 /// In a random case nearly always one line fits, so the texts where the store
@@ -1168,9 +1416,7 @@ fn a_hidden_value_goes_with_a_line_that_a_cut_took_away() {
                 if back {
                     sides.saved(&text(kept), &text(kept), &whole, &page, false);
                 }
-                let excused = !sides
-                    .hidden_gone(&before, &core_deleted_all, &BTreeMap::new())
-                    .is_empty();
+                let excused = !sides.hidden_gone(&before, &core_deleted_all).is_empty();
                 assert_eq!(
                     excused,
                     on >= kept && !back,

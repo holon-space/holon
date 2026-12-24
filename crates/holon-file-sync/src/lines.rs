@@ -27,10 +27,16 @@ use crate::types::FileKey;
 use crate::types::LineId;
 use crate::types::PageId;
 use crate::types::TextHash;
+use crate::types::WallTime;
 
 /// The page of a file whose own text names no page.
 pub(crate) fn page_of_file(file: &FileKey) -> PageId {
     EntityUri::block(&format!("page-{}", short_hash(file.as_str())))
+}
+
+/// The page of the next file at the same path, when another file has `page`.
+pub(crate) fn page_after(page: &PageId) -> PageId {
+    EntityUri::block(&format!("page-{}", short_hash(page.as_str())))
 }
 
 fn short_hash(text: &str) -> String {
@@ -40,7 +46,7 @@ fn short_hash(text: &str) -> String {
 /// The blocks of a parsed text with their lasting ids: the page id of the
 /// record, the ids that earlier reads gave, and new ones made from the file,
 /// the text and the place of the line.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct WithIds {
     pub blocks: Vec<StoredBlock>,
     /// The ids that the text does not hold yet.
@@ -458,6 +464,16 @@ fn second_lines<'a>(
 /// Which one of several equal lines.
 type Which<'a> = dyn Fn(Vec<usize>) -> usize + 'a;
 
+/// The id that the text shows at this line, or the made one of a line without.
+fn written(parsed: &Parsed, at: usize) -> &LineId {
+    let id = &parsed.blocks[at].block.id;
+    planted_faults::fault!(
+        "holon-file-sync::a-second-line-has-the-id-that-the-parser-made",
+        parsed.seconds.get(id).unwrap_or(id),
+        id
+    )
+}
+
 /// Which of these lines, all with one written id, holds it: the one that held
 /// it in this text, else the one that is equal to the known line with this id,
 /// else the first one that is no known second line. `line`: the known line, and
@@ -473,16 +489,19 @@ fn holder(
         return first;
     }
     let block = |at: usize| &parsed.blocks[at].block;
-    let written = &block(first).id;
+    let written = written(parsed, first);
     let text = |at: usize| TextHash::of(&block(at).content);
     let is_second = |ids: &[NewId], n: usize, at: usize| {
         ids.iter()
             .any(|k| k.place == second_id(written, n) && k.text == text(at))
     };
     let given = |(n, at): (usize, &usize)| is_second(known.given, n, *at);
-    if lines.iter().enumerate().any(given)
-        && let Some(n) = (0..lines.len()).find(|n| !given((*n, &lines[*n])))
-    {
+    let is_recorded = planted_faults::fault!(
+        "holon-file-sync::a-record-does-not-say-which-line-holds-an-id",
+        lines.iter().enumerate().any(given),
+        false
+    );
+    if is_recorded && let Some(n) = (0..lines.len()).find(|n| !given((*n, &lines[*n]))) {
         return lines[n];
     }
     let find = |is: &dyn Fn(usize) -> bool| lines.iter().copied().find(|at| is(*at));
@@ -564,84 +583,69 @@ fn holders<'a>(
     out
 }
 
-/// The blocks with each id one time, and the ids of the second lines: a line
-/// with the id of another one, or of its page, gets an id from its place.
-/// The parent and the neighbour of a line are lines here, not written ids.
+/// The blocks with the ids that the text shows, each at the line that holds it,
+/// and the ids of the other lines that show one of these or the id of the page:
+/// each of them gets an id from the written one and its number.
 fn apart(
     parsed: &Parsed,
     page: &PageId,
     known: &Known<'_>,
 ) -> (Vec<StoredBlock>, BTreeSet<LineId>) {
-    let mut blocks = parsed.blocks.clone();
-    let mut seconds = BTreeSet::new();
-    // The lines with one written id so far, the last line below each line, and
-    // the line before the next one with the lines above it.
+    let mut index: BTreeMap<&LineId, usize> = BTreeMap::new();
+    // The lines with each written id. The page holds its own two: the one that
+    // the text names, and the one of the record.
     let mut lines: BTreeMap<&LineId, Vec<usize>> = BTreeMap::new();
-    let mut last: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut open = vec![0];
     lines.insert(&parsed.blocks[0].block.id, vec![0]);
-    lines.entry(page).or_insert_with(|| vec![0]);
-    // The parent and the neighbour of each line.
-    let mut stands: Vec<Option<(usize, Option<usize>)>> = vec![None; blocks.len()];
-    for (at, b) in parsed.blocks.iter().enumerate().skip(1) {
-        let written = |at: usize| &parsed.blocks[at].block.id;
-        let Place { parent, after } = &b.place;
-        if let Some(parents) = lines.get(parent) {
-            let mut above = open.iter().rev().filter(|p| parents.contains(p));
-            let is_after = |p: &&usize| last.get(*p).map(|n| written(*n)) == after.as_ref();
-            // An `after` that no line above has: the nearest one.
-            let below = above
-                .clone()
-                .find(is_after)
-                .or_else(|| above.next())
-                .or(parents.last());
-            let below = planted_faults::fault!(
-                "holon-file-sync::a-line-below-a-second-line-stands-below-the-first-one",
-                *below.expect("each id here has a line"),
-                parents[0]
-            );
-            open.truncate(open.iter().position(|p| *p == below).map_or(1, |p| p + 1));
-            let neighbour = after.as_ref().and_then(|after| {
-                let neighbour = last.get(&below).filter(|n| written(**n) == after);
-                neighbour.or_else(|| lines.get(after)?.last()).copied()
-            });
-            stands[at] = Some((below, neighbour));
-            last.insert(below, at);
+    planted_faults::fault!(
+        "holon-file-sync::a-line-can-hold-the-id-of-the-page-of-the-record",
+        {
+            lines.entry(page).or_insert_with(|| vec![0]);
+        },
+        ()
+    );
+    let mut parents = vec![0; parsed.blocks.len()];
+    let mut neighbours = vec![None; parsed.blocks.len()];
+    let mut depths = vec![0; parsed.blocks.len()];
+    for (at, b) in parsed.blocks.iter().enumerate() {
+        if at > 0 {
+            // Both are lines of the text before this one.
+            parents[at] = index[&b.place.parent];
+            neighbours[at] = b.place.after.as_ref().map(|after| index[after]);
+            depths[at] = depths[parents[at]] + 1;
+            lines.entry(written(parsed, at)).or_default().push(at);
         }
-        lines.entry(&b.block.id).or_default().push(at);
-        open.push(at);
-    }
-    let parents: Vec<usize> = stands
-        .iter()
-        .map(|s| s.map_or(0, |(parent, _)| parent))
-        .collect();
-    let mut depths = vec![0; blocks.len()];
-    for at in 1..blocks.len() {
-        depths[at] = depths[parents[at]] + 1;
+        let earlier = index.insert(&b.block.id, at);
+        assert_eq!(earlier, None, "two lines with the id {}", b.block.id);
     }
     let holders = holders(parsed, &lines, &parents, &depths, known);
-    for (at, b) in parsed.blocks.iter().enumerate().skip(1) {
-        if let Some((parent, neighbour)) = stands[at] {
-            let parent = blocks[parent].block.id.clone();
-            let after = neighbour.map(|n| blocks[n].block.id.clone());
-            blocks[at].block.parent_id = parent.clone();
-            blocks[at].place = Place { parent, after };
-        }
-        let id = &b.block.id;
+    let mut blocks = parsed.blocks.clone();
+    let mut seconds = BTreeSet::new();
+    for (id, same) in &lines {
         let holder = planted_faults::fault!(
             "holon-file-sync::the-first-line-with-an-id-always-holds-it",
             holders[id],
-            lines[id][0]
+            same[0]
         );
-        if at != holder {
-            let n = lines[id]
-                .iter()
-                .position(|same| *same == at)
-                .expect("the line is in it");
-            let id = second_id(id, n);
-            blocks[at].block.id = id.clone();
-            seconds.insert(id);
+        for (n, &at) in same.iter().enumerate().filter(|(_, at)| **at > 0) {
+            blocks[at].block.id = if at == holder {
+                (*id).clone()
+            } else {
+                let id = second_id(id, n);
+                seconds.insert(id.clone());
+                id
+            };
         }
+    }
+    for at in 1..blocks.len() {
+        let parent = planted_faults::fault!(
+            "holon-file-sync::a-line-below-a-second-line-stands-below-the-first-one",
+            parents[at],
+            lines[written(parsed, parents[at])][0]
+        );
+        let parent = blocks[parent].block.id.clone();
+        let after = neighbours[at].map(|n: usize| blocks[n].block.id.clone());
+        blocks[at].block.parent_id = parent.clone();
+        blocks[at].place = Place { parent, after };
     }
     (blocks, seconds)
 }
@@ -705,7 +709,7 @@ pub(crate) fn with_ids(
                 .filter(|(at, b)| is_second(b) && !own.contains_key(at))
             {
                 seconds_of
-                    .entry(&parsed.blocks[at].block.id)
+                    .entry(written(parsed, at))
                     .or_default()
                     .push((at, b));
             }
@@ -918,10 +922,37 @@ pub(crate) fn with_ids(
     }
 }
 
+/// The lines of `here` that move, so that it has the order of `there`: all but
+/// the longest row of lines that stand in the same order in both. Both texts
+/// hold the same ids, each one time.
+pub(crate) fn lines_that_move<'a>(here: &[&'a LineId], there: &[&LineId]) -> BTreeSet<&'a LineId> {
+    let at: BTreeMap<&LineId, usize> = there.iter().copied().zip(0..).collect();
+    let at = Vec::from_iter(here.iter().map(|id| at[id]));
+    // For each length: the end of the row of this length that ends first.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut before = Vec::new();
+    for (n, place) in at.iter().enumerate() {
+        let length = ends.partition_point(|end| at[*end] < *place);
+        before.push(length.checked_sub(1).map(|shorter| ends[shorter]));
+        match ends.get_mut(length) {
+            Some(end) => *end = n,
+            None => ends.push(n),
+        }
+    }
+    let row = std::iter::successors(ends.last().copied(), |n| before[*n]);
+    let stay: BTreeSet<usize> = row.collect();
+    (here.iter().zip(0..))
+        .filter(|(_, n)| !stay.contains(n))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// One side of a page: its blocks by id, the page first.
 pub(crate) struct Side<'a> {
     pub order: Vec<&'a StoredBlock>,
     pub by_id: BTreeMap<&'a LineId, &'a StoredBlock>,
+    /// The number of each block in `order`.
+    at: BTreeMap<&'a LineId, usize>,
 }
 
 impl<'a> Side<'a> {
@@ -929,6 +960,7 @@ impl<'a> Side<'a> {
         Self {
             order: blocks.iter().collect(),
             by_id: blocks.iter().map(|b| (&b.block.id, b)).collect(),
+            at: blocks.iter().map(|b| &b.block.id).zip(0..).collect(),
         }
     }
 
@@ -945,9 +977,62 @@ impl<'a> Side<'a> {
         self.by_id.contains_key(id)
     }
 
+    fn parent(&self, id: &LineId) -> Option<&'a LineId> {
+        self.by_id.get(id).map(|b| &b.place.parent)
+    }
+
+    /// The number of each of these lines in this text. `None`: it does not
+    /// stand below this parent here.
+    fn numbers(&self, lines: &[&LineId], parent: &LineId) -> Vec<Option<usize>> {
+        let number = |id: &&LineId| (self.parent(id) == Some(parent)).then(|| self.at[*id]);
+        lines.iter().map(number).collect()
+    }
+
+    /// The lines that have a group, group after group.
+    fn row<G: Ord>(&self, group: &dyn Fn(&LineId) -> Option<G>) -> Vec<&'a LineId> {
+        let ids = self.lines().map(|b| &b.block.id);
+        let mut row = Vec::from_iter(ids.filter_map(|id| Some((group(id)?, id))));
+        planted_faults::fault!(
+            "holon-file-sync::the-lines-of-all-parents-are-one-row",
+            row.sort_by(|a, b| a.0.cmp(&b.0)),
+            ()
+        );
+        row.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The lines that stand at another place in `other`: below another parent,
+    /// or outside the longest row of lines that stand below this parent in the
+    /// same order in both texts.
+    pub fn moved(&self, other: &Side<'_>) -> BTreeSet<&'a LineId> {
+        let stand_alike = |(a, b): (&StoredBlock, &StoredBlock)| {
+            a.block.id == b.block.id && a.place.parent == b.place.parent
+        };
+        if self.order.len() == other.order.len() && self.lines().zip(other.lines()).all(stand_alike)
+        {
+            return BTreeSet::new();
+        }
+        let same_parent =
+            |id: &LineId| (self.parent(id)).filter(|parent| other.parent(id) == Some(*parent));
+        let out = planted_faults::fault!(
+            "holon-file-sync::a-line-beside-a-moved-neighbour-counts-as-moved",
+            lines_that_move(&self.row(&same_parent), &other.row(&same_parent)),
+            {
+                let common = |id: &LineId| self.has(id) && other.has(id);
+                let (here, there) = (self.places(&common), other.places(&common));
+                let ids = self.lines().map(|b| &b.block.id);
+                ids.filter(|id| there.get(*id).is_some_and(|place| *place != here[*id]))
+                    .collect()
+            }
+        );
+        self.lines()
+            .map(|b| &b.block.id)
+            .filter(|id| other.has(id) && (same_parent(id).is_none() || out.contains(id)))
+            .collect()
+    }
+
     /// Parent and the nearest sibling before it that `common` holds, so that a
     /// new or deleted neighbour does not count as a move.
-    fn places(&self, common: &dyn Fn(&LineId) -> bool) -> BTreeMap<LineId, Place> {
+    pub fn places(&self, common: &dyn Fn(&LineId) -> bool) -> BTreeMap<LineId, Place> {
         let mut last: BTreeMap<&EntityUri, &EntityUri> = BTreeMap::new();
         let mut out = BTreeMap::new();
         for b in self.lines() {
@@ -991,6 +1076,102 @@ pub fn fields(block: &holon_api::block::Block) -> BTreeMap<String, Value> {
     }
     out.retain(|_, v| !matches!(v, Value::Null));
     out
+}
+
+/// [`fields`] of both blocks are equal. Most lines of a page did not change,
+/// and to compare the blocks is much faster than to build their fields.
+pub(crate) fn have_equal_fields(
+    one: &holon_api::block::Block,
+    other: &holon_api::block::Block,
+) -> bool {
+    let holon_api::block::Block {
+        id: _,
+        parent_id: _,
+        created_at: _,
+        updated_at: _,
+        tags,
+        requires,
+        advice_suppressed,
+        contributes_to,
+        content,
+        content_type,
+        source_language,
+        source_name,
+        properties,
+        marks,
+        collapsed,
+        widget_only,
+        block_type,
+    } = one;
+    let are_equal = *content == other.content
+        && planted_faults::fault!(
+            "holon-file-sync::an-edit-of-a-property-counts-as-no-edit",
+            *properties == other.properties,
+            true
+        )
+        && *tags == other.tags
+        && *requires == other.requires
+        && *advice_suppressed == other.advice_suppressed
+        && *contributes_to == other.contributes_to
+        && *content_type == other.content_type
+        && *source_language == other.source_language
+        && *source_name == other.source_name
+        && *marks == other.marks
+        && *collapsed == other.collapsed
+        && *widget_only == other.widget_only
+        && *block_type == other.block_type;
+    are_equal || fields(one) == fields(other)
+}
+
+/// The drawer at the top of an org file, as `org_props::FILE_PROPERTIES` of
+/// `holon-org-format` names it: a JSON object in one string.
+const DRAWER: &str = "_file_properties";
+const DRAWER_KEY: &str = "_file_properties/";
+
+/// As [`fields`], but each key of the drawer is a value of its own, and
+/// [`DRAWER`] is the list of its keys in their order. A drawer that is no JSON
+/// object stays as it is.
+fn split_fields(block: &holon_api::block::Block) -> BTreeMap<String, Value> {
+    let mut out = fields(block);
+    let Some(Value::String(text)) = out.get(DRAWER) else {
+        return out;
+    };
+    let Ok(json) = Value::Json(text.clone()).try_into_json() else {
+        return out;
+    };
+    let Some(drawer) = json.as_object() else {
+        return out;
+    };
+    let keys = drawer.keys().cloned().map(Value::String).collect();
+    out.insert(DRAWER.to_string(), Value::Array(keys));
+    for (key, value) in drawer {
+        let value = match value.as_str() {
+            Some(text) => Value::String(text.to_string()),
+            None => Value::Json(value.to_string()),
+        };
+        out.insert(format!("{DRAWER_KEY}{key}"), value);
+    }
+    out
+}
+
+/// The keys of the drawer in their order. `None`: no drawer that can be read.
+fn drawer_keys(split: &BTreeMap<String, Value>) -> Option<Vec<&str>> {
+    let Some(Value::Array(keys)) = split.get(DRAWER) else {
+        return None;
+    };
+    let names = keys.iter().map(Value::as_string);
+    let names = names.collect::<Option<_>>();
+    Some(names.expect("split_fields() lists names"))
+}
+
+fn drawer_text(keys: &[&str], values: &BTreeMap<&str, Value>) -> Value {
+    let json = |value: Value| value.try_into_json().expect("a value from JSON");
+    let mut drawer = json(Value::Object(Default::default()));
+    let map = drawer.as_object_mut().expect("an empty object");
+    for key in keys {
+        map.insert(key.to_string(), json(values[key].clone()));
+    }
+    Value::String(drawer.to_string())
 }
 
 fn lists_and_flags(block: &holon_api::block::Block) -> [(String, Value); 6] {
@@ -1047,6 +1228,15 @@ pub(crate) struct Rules<'a> {
     /// The base is the old text of a slot. The page is newer: a line of the
     /// base that the store does not hold was deleted since.
     pub slot: bool,
+    /// The text is of a slot that was taken in before, and a person saved the
+    /// page after it. Nobody can tell an undo from a program that never read
+    /// the line, so the value of the page goes to a kept copy.
+    pub page_saved_later: bool,
+    /// See [`crate::record::SlotRow::back`].
+    pub back: &'a BTreeSet<LineId>,
+    /// The lines whose word of the base a person chose after a slot replaced it
+    /// in the store.
+    pub chosen_later: &'a BTreeSet<LineId>,
     /// Nothing says which values and places of the file are edits: those of the
     /// store stand.
     pub store_stands: bool,
@@ -1069,6 +1259,8 @@ pub(crate) struct Rules<'a> {
     /// See `Format::is_layout`.
     pub is_layout: &'a dyn Fn(&str) -> bool,
     pub merge: &'a dyn Merge,
+    /// The time of each block that this take-in creates.
+    pub now: WallTime,
 }
 
 pub(crate) struct InSlot {
@@ -1089,12 +1281,27 @@ pub(crate) struct Meaning {
     /// The lines that the user edited, moved, extended or deleted in the file
     /// since the base. A note about one of them ends.
     pub touched: BTreeSet<LineId>,
+    /// The lines that the file lacks and that stay, see [`LineNote::Lacking`].
+    pub lacking: BTreeSet<LineId>,
 }
 
-/// The page as it stands after the earlier writes of one change.
+#[cfg(test)]
+thread_local! {
+    /// How often the search for deleted lines looked at a line.
+    static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn visit() {
+    #[cfg(test)]
+    VISITED.set(VISITED.get() + 1);
+}
+
+/// The parent of each line after the change.
 struct Tree<'a> {
     page: &'a LineId,
     parent: BTreeMap<LineId, LineId>,
+    /// The lines that go to their place in the file.
+    by_file: BTreeSet<&'a LineId>,
 }
 
 impl Tree<'_> {
@@ -1115,42 +1322,396 @@ impl Tree<'_> {
         }
     }
 
-    /// `id` and every line below it.
-    fn below<'s>(&'s self, id: &'s LineId) -> BTreeSet<&'s LineId> {
-        let mut out = BTreeSet::from([id]);
-        loop {
-            let more: Vec<&LineId> = self
-                .parent
-                .iter()
-                .filter(|(c, p)| out.contains(p) && !out.contains(c))
-                .map(|(c, _)| c)
-                .collect();
-            if more.is_empty() {
-                return out;
+    /// `ids` and every line above one of them.
+    fn with_above<'s>(&'s self, ids: impl Iterator<Item = &'s LineId>) -> BTreeSet<&'s LineId> {
+        let mut out = BTreeSet::new();
+        for mut id in ids {
+            // What stands above a line of `out` is in it already.
+            while planted_faults::fault!(
+                "holon-file-sync::each-deleted-line-walks-the-page-again",
+                out.insert(id),
+                {
+                    out.insert(id);
+                    true
+                }
+            ) {
+                visit();
+                let Some(above) = self.parent.get(id) else {
+                    break;
+                };
+                id = above;
             }
-            out.extend(more);
+        }
+        out
+    }
+}
+
+/// Where each block below the page stands, the pages among the lines too.
+#[derive(Default)]
+struct Siblings {
+    place: BTreeMap<LineId, Place>,
+    /// The block at each place.
+    at: BTreeMap<(LineId, Option<LineId>), LineId>,
+}
+
+impl Siblings {
+    fn set(&mut self, id: &LineId, place: &Place) -> Option<LineId> {
+        self.place.insert(id.clone(), place.clone());
+        self.at
+            .insert((place.parent.clone(), place.after.clone()), id.clone())
+    }
+
+    fn put(&mut self, id: &LineId, place: &Place) {
+        if let Some(next) = self.set(id, place) {
+            self.set(
+                &next,
+                &Place {
+                    parent: place.parent.clone(),
+                    after: Some(id.clone()),
+                },
+            );
+        }
+    }
+
+    fn take(&mut self, id: &LineId) {
+        let place = self.place.remove(id).expect("the block is on the page");
+        self.at.remove(&(place.parent.clone(), place.after.clone()));
+        if let Some(next) = self.at.remove(&(place.parent.clone(), Some(id.clone()))) {
+            self.set(&next, &place);
         }
     }
 }
 
-/// The parent in the file if it lives, else its nearest ancestor that lives;
-/// after the nearest earlier line of the file that stands below that parent.
-fn place_for(
-    f: &StoredBlock,
-    file: &Side<'_>,
-    tree: &Tree<'_>,
-    last: &BTreeMap<LineId, LineId>,
-) -> Place {
-    let mut parent = &f.place.parent;
-    while !tree.lives(parent) {
-        parent = file
-            .by_id
-            .get(parent)
-            .map_or(tree.page, |b| &b.place.parent);
+/// Who moved which line.
+struct Moves<'a> {
+    /// The lines that the user moved in the file.
+    of_file: BTreeSet<&'a LineId>,
+    /// Of these, the lines that Holon did not move.
+    of_file_alone: BTreeSet<&'a LineId>,
+    /// The lines that both sides moved, to different ends.
+    of_both: BTreeSet<&'a LineId>,
+    /// The other lines that stand in the same order in the file and in the
+    /// store.
+    fixed: BTreeSet<&'a LineId>,
+}
+
+impl<'a> Moves<'a> {
+    fn new(
+        file: &Side<'a>,
+        base: Option<&Side<'_>>,
+        old: Option<&Side<'_>>,
+        store: &Side<'a>,
+    ) -> Self {
+        let in_base = |id: &LineId| base.is_some_and(|b| b.has(id));
+        let from_base = base.map_or_else(BTreeSet::new, |b| file.moved(b));
+        let of_store = base.map_or_else(BTreeSet::new, |b| store.moved(b));
+        let mut rows: BTreeMap<&LineId, Vec<&'a LineId>> = BTreeMap::new();
+        for b in file.lines() {
+            rows.entry(&b.place.parent).or_default().push(&b.block.id);
+        }
+        // Two lines of a row of the file stand in the other order in this text.
+        let is_turned = |at: &[Option<usize>], one: usize, other: usize| {
+            Some((at[one]? < at[other]?) != (one < other))
+        };
+        let mut edited = from_base.clone();
+        if let (Some(base), Some(old)) = (base, old) {
+            for (parent, row) in &rows {
+                let [in_base, in_old] = [base, old].map(|text| text.numbers(row, parent));
+                let moved = |(_, id): &(usize, &&LineId)| from_base.contains(*id);
+                for (n, id) in row.iter().enumerate().filter(moved) {
+                    let is_edited = match (in_base[n], in_old[n]) {
+                        (_, None) => true,
+                        (None, Some(_)) => {
+                            (0..row.len()).any(|other| is_turned(&in_old, n, other) == Some(true))
+                        }
+                        (Some(_), Some(_)) => (0..row.len()).any(|other| {
+                            is_turned(&in_base, n, other) == Some(true)
+                                && is_turned(&in_old, n, other) != Some(false)
+                        }),
+                    };
+                    if !is_edited {
+                        edited.remove(id);
+                    }
+                }
+            }
+        }
+        let nobody_moved = |id: &LineId| {
+            let is_in_all = in_base(id) && file.has(id) && store.has(id);
+            is_in_all && !from_base.contains(id) && !of_store.contains(id)
+        };
+        // Nothing says who moved a line that the base lacks.
+        let by_both = |id: &LineId| !in_base(id) || edited.contains(id) && of_store.contains(id);
+        let shared = || file.lines().map(|b| &b.block.id).filter(|id| store.has(id));
+        let ends = match shared().any(by_both) {
+            true => [file, store].map(|side| side.places(&nobody_moved)),
+            false => Default::default(),
+        };
+        let one_end = |id: &LineId| {
+            let end = ends[0]
+                .get(id)
+                .filter(|end| by_both(id) && ends[1].get(id) == Some(*end));
+            end.cloned()
+        };
+        let crossed = lines_that_move(&file.row(&one_end), &store.row(&one_end));
+        // Both sides put the line below a new parent, and one side moved a line
+        // there past it.
+        let mut passed = BTreeSet::new();
+        if let Some(base) = base.filter(|_| !ends[0].is_empty()) {
+            for (parent, row) in &rows {
+                let [in_base, in_store] = [base, store].map(|text| text.numbers(row, parent));
+                let by_one = Vec::from_iter(
+                    (0..row.len()).filter(|n| in_base[*n].is_some() && !by_both(row[*n])),
+                );
+                let is_passed = |n: &usize| {
+                    in_base[*n].is_none()
+                        && (by_one.iter())
+                            .any(|other| is_turned(&in_store, *n, *other) == Some(true))
+                };
+                passed.extend((0..row.len()).filter(is_passed).map(|n| row[n]));
+            }
+        }
+        let differ =
+            |id: &LineId| ends[0][id] != ends[1][id] || crossed.contains(id) || passed.contains(id);
+
+        let of_file: BTreeSet<_> = shared()
+            .filter(|id| match in_base(id) {
+                true => edited.contains(id),
+                false => differ(id),
+            })
+            .collect();
+        let (of_both, of_file_alone) =
+            (of_file.iter().copied()).partition::<BTreeSet<_>, _>(|id| of_store.contains(id));
+        Self {
+            of_both: of_both.into_iter().filter(|id| differ(id)).collect(),
+            fixed: shared()
+                .filter(|id| nobody_moved(id) || by_both(id) && !differ(id))
+                .collect(),
+            of_file,
+            of_file_alone,
+        }
     }
-    Place {
-        parent: parent.clone(),
-        after: last.get(parent).cloned(),
+}
+
+/// The lines of one parent, which stands above each of them in all these texts,
+/// in the order that the sides want. `row` is the order of the store. A pair
+/// stands as the side has it that changed its order. Wishes that contradict
+/// each other in a ring leave the lines of the ring as the store has them.
+fn wished_order<'a>(
+    row: &[&'a LineId],
+    file: &Side<'_>,
+    base: Option<&Side<'_>>,
+    old: Option<&Side<'_>>,
+) -> Vec<&'a LineId> {
+    let Some(parent) = row.first().and_then(|id| file.parent(id)) else {
+        return Vec::new();
+    };
+    let in_file = file.numbers(row, parent);
+    let [in_base, in_old] = [base, old].map(|text| text.map(|text| text.numbers(row, parent)));
+    if in_file.is_sorted() {
+        return row.to_vec();
+    }
+    // Only the file changed the order.
+    let stands = |at: &Vec<Option<usize>>| at.iter().flatten().is_sorted();
+    if [&in_base, &in_old].into_iter().flatten().all(stands) {
+        let mut order = Vec::from_iter(0..row.len());
+        order.sort_unstable_by_key(|n| in_file[*n]);
+        return order.into_iter().map(|n| row[n]).collect();
+    }
+    // The first of the two lines stands before the second one in the store.
+    let turned_round = |first: usize, second: usize| {
+        let is_before = |at: &Vec<Option<usize>>| Some(at[first]? < at[second]?);
+        let file = is_before(&in_file);
+        let Some(base) = in_base.as_ref().and_then(is_before) else {
+            return file == Some(false);
+        };
+        let old = in_old.as_ref().and_then(is_before);
+        base && file == Some(false) && old != Some(false)
+    };
+    let mut before = vec![0; row.len()];
+    for second in 0..row.len() {
+        for first in 0..second {
+            match turned_round(first, second) {
+                true => before[first] += 1,
+                false => before[second] += 1,
+            }
+        }
+    }
+    // Each pair has a wish. So a set of lines stands before all others exactly
+    // when its lines have no more lines before them than each other.
+    let mut order = Vec::from_iter(0..row.len());
+    order.sort_by_key(|n| before[*n]);
+    let (mut start, mut sum) = (0, 0);
+    for end in 1..=order.len() {
+        sum += before[order[end - 1]];
+        if sum == end * (end - 1) / 2 {
+            order[start..end].sort_unstable();
+            start = end;
+        }
+    }
+    order.into_iter().map(|n| row[n]).collect()
+}
+
+/// The lines below each parent after the change, in their order.
+fn orders<'t>(
+    file: &Side<'t>,
+    base: Option<&Side<'_>>,
+    old: Option<&Side<'_>>,
+    store: &Side<'t>,
+    tree: &'t Tree<'_>,
+    moves: &Moves<'_>,
+    places_stand: bool,
+) -> BTreeMap<&'t LineId, Vec<&'t LineId>> {
+    let in_all = |id: &LineId| {
+        let parent = store.parent(id);
+        file.parent(id) == parent && base.is_none_or(|base| base.parent(id) == parent)
+    };
+    // The line that comes directly behind another one, or first, for each side.
+    let [mut of_file, mut of_store] = [(); 2].map(|()| BTreeMap::new());
+    let mut last: BTreeMap<&LineId, &LineId> = BTreeMap::new();
+    for id in file.lines().map(|b| &b.block.id) {
+        let Some(parent) = tree.parent.get(id) else {
+            continue;
+        };
+        if tree.by_file.contains(id) {
+            of_file.insert((parent, last.insert(parent, id)), id);
+        } else if moves.fixed.contains(id) || in_all(id) && moves.of_file_alone.contains(id) {
+            last.insert(parent, id);
+        }
+    }
+    let mut last: BTreeMap<&LineId, &LineId> = BTreeMap::new();
+    let mut rows: BTreeMap<&LineId, Vec<&LineId>> = tree
+        .parent
+        .values()
+        .map(|parent| (parent, Vec::new()))
+        .collect();
+    for id in store
+        .lines()
+        .map(|b| &b.block.id)
+        .filter(|id| !tree.by_file.contains(id))
+    {
+        let parent = &tree.parent[id];
+        let before = last.insert(parent, id);
+        if in_all(id) {
+            rows.get_mut(parent).expect("a parent").push(id);
+        } else {
+            of_store.insert((parent, before), id);
+        }
+    }
+    for (parent, row) in &mut rows {
+        let wished = match places_stand {
+            true => std::mem::take(row),
+            false => wished_order(row, file, base, old),
+        };
+        row.clear();
+        for line in std::iter::once(None).chain(wished.into_iter().map(Some)) {
+            let mut next = vec![line];
+            while let Some(line) = next.pop() {
+                row.extend(line);
+                let behind = [&of_store, &of_file].map(|side| side.get(&(*parent, line)).copied());
+                next.extend(behind.into_iter().flatten().map(Some));
+            }
+        }
+    }
+    rows
+}
+
+/// The lines that the user moved in the file past another one, where the page
+/// after the change does not have the two in this order.
+fn stopped<'a>(
+    file: &Side<'a>,
+    base: &Side<'_>,
+    old: Option<&Side<'_>>,
+    moves: &Moves<'a>,
+    orders: &BTreeMap<&LineId, Vec<&LineId>>,
+) -> BTreeSet<&'a LineId> {
+    let on_page: BTreeMap<&LineId, (usize, usize)> = (orders.values().zip(0..))
+        .flat_map(|(row, parent)| row.iter().zip(0..).map(move |(id, n)| (*id, (parent, n))))
+        .collect();
+    let mut rows: BTreeMap<&LineId, Vec<&'a LineId>> = BTreeMap::new();
+    for b in file.lines() {
+        rows.entry(&b.place.parent).or_default().push(&b.block.id);
+    }
+    // The first of two lines stands before the second one. `None`: they do not
+    // stand below one parent.
+    let is_before = |at: &[Option<(usize, usize)>], one: usize, other: usize| {
+        let (one, other) = (at[one]?, at[other]?);
+        (one.0 == other.0).then_some(one.1 < other.1)
+    };
+    let mut out = BTreeSet::new();
+    for row in rows.values() {
+        let numbers = |text: &Side<'_>| {
+            let number = |id: &&LineId| Some((text.at[text.parent(id)?], text.at[*id]));
+            Vec::from_iter(row.iter().map(number))
+        };
+        let (in_base, in_old) = (numbers(base), old.map(numbers));
+        let now = Vec::from_iter(row.iter().map(|id| on_page.get(id).copied()));
+        let is_stopped = |one: usize, other: usize| {
+            let by_user = Some(one < other);
+            is_before(&now, one, other).is_some_and(|now| Some(now) != by_user)
+                && is_before(&in_base, one, other).is_some_and(|base| Some(base) != by_user)
+                && (in_old.as_ref()).is_none_or(|old| is_before(old, one, other) != by_user)
+        };
+        let movers = (row.iter().enumerate()).filter(|(_, id)| moves.of_file.contains(*id));
+        out.extend(
+            movers
+                .filter(|(n, _)| (0..row.len()).any(|other| other != *n && is_stopped(*n, other)))
+                .map(|(_, id)| *id),
+        );
+    }
+    out
+}
+
+/// The fewest writes that give the lines of the store these orders. Each line
+/// comes after its parent and after the line before it.
+fn place_writes(
+    file: &Side<'_>,
+    store: &Side<'_>,
+    orders: &BTreeMap<&LineId, Vec<&LineId>>,
+    time: WallTime,
+    out: &mut Meaning,
+) {
+    let mut parents = vec![&store.order[0].block.id];
+    while let Some(parent) = parents.pop() {
+        let Some(row) = orders.get(parent) else {
+            continue;
+        };
+        let stayed: BTreeSet<&LineId> = (row.iter().copied())
+            .filter(|id| store.parent(id) == Some(parent))
+            .collect();
+        let now = store.row(&|id| stayed.contains(id).then_some(()));
+        let wished = Vec::from_iter(row.iter().copied().filter(|id| stayed.contains(id)));
+        let moved = lines_that_move(&now, &wished);
+        let mut after = None;
+        for id in row.iter().copied() {
+            let place = Place {
+                parent: parent.clone(),
+                after: after.replace(id).cloned(),
+            };
+            match store.by_id.get(id) {
+                None => {
+                    out.expects.push(Expect::Absent(id.clone()));
+                    out.writes.push(create(file.by_id[id], &place, time));
+                }
+                Some(s)
+                    if planted_faults::fault!(
+                        "holon-file-sync::a-line-counts-as-placed-by-its-place-before-the-change",
+                        !stayed.contains(id) || moved.contains(id),
+                        (!stayed.contains(id) || moved.contains(id)) && s.place != place
+                    ) =>
+                {
+                    out.expects.push(Expect::Place {
+                        block: id.clone(),
+                        place: s.place.clone(),
+                    });
+                    out.writes.push(BlockWrite::Move {
+                        block: id.clone(),
+                        place,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        parents.extend(row.iter().rev());
     }
 }
 
@@ -1173,7 +1734,7 @@ pub(crate) fn meaning(
         None => {
             let page = file.order[0];
             out.expects.push(Expect::Absent(page.block.id.clone()));
-            out.writes.push(create(page, &page.place));
+            out.writes.push(create(page, &page.place, rules.now));
             new_page = Side::new(std::slice::from_ref(page));
             &new_page
         }
@@ -1185,26 +1746,30 @@ pub(crate) fn meaning(
             .lines()
             .map(|b| (b.block.id.clone(), b.place.parent.clone()))
             .collect(),
+        by_file: BTreeSet::new(),
     };
-    let mut last: BTreeMap<LineId, LineId> = BTreeMap::new();
-    let in_both_fb = |id: &LineId| file.has(id) && base.is_some_and(|b| b.has(id));
-    let in_both_fo = |id: &LineId| file.has(id) && old.is_some_and(|o| o.has(id));
-    let in_both_sb = |id: &LineId| store.has(id) && base.is_some_and(|b| b.has(id));
-    let file_places = file.places(&in_both_fb);
-    let file_places_o = file.places(&in_both_fo);
-    let file_vs_store = file.places(&|id: &LineId| file.has(id) && store.has(id));
-    let store_places = store.places(&in_both_sb);
-    let store_vs_file = store.places(&|id: &LineId| file.has(id) && store.has(id));
-    let base_places_f = base.map(|b| b.places(&in_both_fb));
-    let old_places_f = old.map(|o| o.places(&in_both_fo));
-    let base_places_s = base.map(|b| b.places(&in_both_sb));
+    let places_stand = planted_faults::fault!(
+        "holon-file-sync::a-slot-without-an-old-text-moves-lines-of-holon",
+        rules.store_stands,
+        false
+    );
+    let moves = Moves::new(file, base, old, store);
+    let mut below_itself = BTreeSet::new();
+    // The parent in the file if it lives, else its nearest ancestor that lives.
+    let parent_for = |f: &StoredBlock, tree: &Tree<'_>| {
+        let mut parent = &f.place.parent;
+        while !tree.lives(parent) {
+            parent = file.parent(parent).unwrap_or(page);
+        }
+        parent.clone()
+    };
 
     for f in &file.order {
         let id = &f.block.id;
         let b = base.and_then(|b| b.by_id.get(id).copied());
         let o = old.and_then(|o| o.by_id.get(id).copied());
         match b {
-            Some(b) if fields(&b.block) != fields(&f.block) => {
+            Some(b) if !have_equal_fields(&b.block, &f.block) => {
                 out.touched.insert(id.clone());
             }
             None if id != page
@@ -1220,11 +1785,9 @@ pub(crate) fn meaning(
         }
         let Some(s) = store.by_id.get(id) else {
             if absent_in_store(f, [b, o], lines, rules, &mut out) {
-                let place = place_for(f, file, &tree, &last);
-                out.expects.push(Expect::Absent(id.clone()));
-                out.writes.push(create(f, &place));
-                tree.parent.insert(id.clone(), place.parent.clone());
-                last.insert(place.parent, id.clone());
+                let parent = parent_for(f, &tree);
+                tree.parent.insert(id.clone(), parent);
+                tree.by_file.insert(id);
             }
             continue;
         };
@@ -1232,55 +1795,61 @@ pub(crate) fn meaning(
         if id == page {
             continue;
         }
-        let file_moved = match (&base_places_f, b) {
-            (Some(bp), Some(_)) => {
-                file_places.get(id) != bp.get(id)
-                    && old_places_f
-                        .as_ref()
-                        .is_none_or(|op| o.is_none() || file_places_o.get(id) != op.get(id))
-            }
-            _ => file_vs_store.get(id) != store_vs_file.get(id),
-        };
-        let store_moved = match (&base_places_s, b) {
-            (Some(bp), Some(_)) => store_places.get(id) != bp.get(id),
-            _ => false,
-        };
+        let file_moved = moves.of_file.contains(id);
         if file_moved && b.is_some() {
             out.touched.insert(id.clone());
         }
-        if planted_faults::fault!(
-            "holon-file-sync::a-slot-without-an-old-text-moves-lines-of-holon",
-            rules.store_stands,
-            false
-        ) {
-            out.file_loses |= file_moved;
-        } else if file_moved && file_vs_store.get(id) != store_vs_file.get(id) {
-            let place = place_for(f, file, &tree, &last);
-            if store_moved || tree.within(&place.parent, id) {
-                out.notes.push(LineNote::Overruled {
-                    line: id.clone(),
-                    what: Overruled::Place,
-                });
-            } else if place != s.place {
-                out.expects.push(Expect::Place {
-                    block: id.clone(),
-                    place: s.place.clone(),
-                });
-                out.writes.push(BlockWrite::Move {
-                    block: id.clone(),
-                    place: place.clone(),
-                });
-                tree.parent.insert(id.clone(), place.parent);
+        out.file_loses |= file_moved && places_stand;
+        let is_in_order = (base.is_none_or(|b| b.parent(id) == Some(&s.place.parent)))
+            && f.place.parent == s.place.parent;
+        if !places_stand && !is_in_order && moves.of_file_alone.contains(id) {
+            let parent = parent_for(f, &tree);
+            if tree.within(&parent, id) {
+                below_itself.insert(id);
+            } else {
+                tree.parent.insert(id.clone(), parent);
+                tree.by_file.insert(id);
             }
         }
-        last.insert(tree.parent[id].clone(), id.clone());
     }
+    let orders = match tree.by_file.is_empty() && moves.of_file.is_empty() {
+        // The lines stand as in the store.
+        true => Default::default(),
+        false => orders(file, base, old, store, &tree, &moves, places_stand),
+    };
+    let stopped = match base {
+        Some(base) if !places_stand && !moves.of_file.is_empty() => planted_faults::fault!(
+            "holon-file-sync::a-move-that-does-not-land-has-no-note",
+            stopped(file, base, old, &moves, &orders),
+            BTreeSet::new()
+        ),
+        _ => BTreeSet::new(),
+    };
+    let overruled = |id: &&LineId| {
+        below_itself.contains(id) || moves.of_both.contains(id) || stopped.contains(id)
+    };
+    for id in file.lines().map(|b| &b.block.id).filter(overruled) {
+        out.notes.push(LineNote::Overruled {
+            line: id.clone(),
+            what: Overruled::Place,
+        });
+    }
+    place_writes(file, store, &orders, rules.now, &mut out);
 
     let Some(base) = rules.deleted_from else {
         return out;
     };
     // Without a deletion a missing line puts nothing back either.
     if !rules.deletes {
+        out.lacking = planted_faults::fault!(
+            "holon-file-sync::a-line-that-a-saved-text-lacks-stays-without-a-word",
+            base.ids()
+                .filter(|id| *id != page && !file.has(id) && store.has(id))
+                .filter(|id| rules.before_write.is_none_or(|text| text.has(id)))
+                .cloned()
+                .collect(),
+            BTreeSet::new()
+        );
         return out;
     }
     let before_write = planted_faults::fault!(
@@ -1328,27 +1897,37 @@ pub(crate) fn meaning(
                     })
             })
     };
+    // What stands below a line after the moves of this change decides.
+    let with_changed = tree.with_above(tree.parent.keys().filter(|id| {
+        visit();
+        !unchanged(id)
+    }));
+    let not_reached = || {
+        tree.parent.keys().filter(|id| {
+            visit();
+            not_reached.contains(*id) && !file.has(id)
+        })
+    };
+    let with_not_reached = planted_faults::fault!(
+        "holon-file-sync::a-line-goes-with-the-lines-below-it-that-a-stopped-write-did-not-reach",
+        tree.with_above(not_reached()),
+        not_reached().collect()
+    );
     let mut gone: BTreeSet<&LineId> = BTreeSet::new();
     for b in base.lines() {
+        visit();
         let id = &b.block.id;
         if file.has(id) || !store.has(id) {
             continue;
         }
-        // What stands below the line after the moves of this change decides.
-        let section = tree.below(id);
-        let was_not_reached = |l: &&LineId| {
-            not_reached.contains(*l)
-                && !file.has(l)
-                && planted_faults::fault!(
-                    "holon-file-sync::a-line-goes-with-the-lines-below-it-that-a-stopped-write-did-not-reach",
-                    true,
-                    *l == id
-                )
-        };
-        if before_write.is_some_and(|text| !text.has(id)) || section.iter().any(was_not_reached) {
+        if before_write.is_some_and(|text| !text.has(id)) || with_not_reached.contains(id) {
             continue;
         }
-        if section.into_iter().all(&unchanged) {
+        if planted_faults::fault!(
+            "holon-file-sync::a-changed-line-goes-with-the-deleted-line-above-it",
+            !with_changed.contains(id),
+            unchanged(id)
+        ) {
             gone.insert(id);
             out.touched.insert(id.clone());
         } else {
@@ -1358,24 +1937,134 @@ pub(crate) fn meaning(
             });
         }
     }
-    for id in &gone {
-        if gone.contains(&tree.parent[*id]) {
-            continue;
-        }
-        let blocks = subtree(store, id);
-        if below
-            .iter()
-            .any(|p| blocks.iter().any(|b| b.block.id == p.place.parent))
-        {
-            todo!("r2: a page below a deleted line")
-        }
-        out.expects.push(Expect::Subtree {
-            blocks,
-            pages: Vec::new(),
-        });
-        out.writes.push(BlockWrite::Delete((*id).clone()));
+    if !gone.is_empty() {
+        delete(&gone, store, below, &mut out);
     }
     out
+}
+
+/// Deletes the lines `gone`, with which every line below them goes. A page
+/// below them stays, at the place of the line at the top.
+fn delete(gone: &BTreeSet<&LineId>, store: &Side<'_>, below: &[PageBelow], out: &mut Meaning) {
+    // A line of `gone` did not move, so the store has it below its right
+    // parent.
+    let mut subtrees: Vec<(Vec<StoredBlock>, Vec<PageBelow>)> = Vec::new();
+    let mut subtree_of: BTreeMap<&LineId, usize> = BTreeMap::new();
+    let mut tops: Vec<(&LineId, Vec<&PageId>)> = Vec::new();
+    let mut top_of: BTreeMap<&LineId, usize> = BTreeMap::new();
+    let mut siblings = Siblings::default();
+    for b in store.lines() {
+        visit();
+        let (id, parent) = (&b.block.id, &b.place.parent);
+        siblings.set(id, &b.place);
+        let subtree = match subtree_of.get(parent) {
+            Some(at) => *at,
+            None if gone.contains(id) => {
+                subtrees.push(Default::default());
+                subtrees.len() - 1
+            }
+            None => continue,
+        };
+        subtree_of.insert(id, subtree);
+        subtrees[subtree].0.push(b.clone());
+        if gone.contains(id) {
+            let top = top_of.get(parent).copied().unwrap_or_else(|| {
+                tops.push((id, Vec::new()));
+                tops.len() - 1
+            });
+            top_of.insert(id, top);
+        }
+    }
+    for p in below {
+        visit();
+        siblings.set(&p.page, &p.place);
+        let Some(subtree) = subtree_of.get(&p.place.parent) else {
+            continue;
+        };
+        let (blocks, pages) = &mut subtrees[*subtree];
+        planted_faults::fault!(
+            "holon-file-sync::a-page-that-came-below-a-deleted-line-is-not-seen",
+            pages.push(p.clone()),
+            ()
+        );
+        let top = planted_faults::fault!(
+            "holon-file-sync::a-page-leaves-the-line-above-it-that-stays",
+            top_of.get(&p.place.parent),
+            top_of.get(&blocks[0].block.id)
+        );
+        if let Some(top) = top {
+            let (line, pages) = &mut tops[*top];
+            if planted_faults::fault!(
+                "holon-file-sync::a-page-goes-with-the-line-above-it",
+                planted_faults::fault!(
+                    "holon-file-sync::a-page-two-lines-below-a-deleted-line-goes-with-it",
+                    true,
+                    **line == p.place.parent
+                ),
+                false
+            ) {
+                pages.push(&p.page);
+            }
+        }
+    }
+    let writes = planted_faults::fault!(
+        "holon-file-sync::a-page-goes-to-a-place-from-before-the-moves-of-the-file",
+        &out.writes[..],
+        &out.writes[..0]
+    );
+    for write in writes {
+        visit();
+        match write {
+            BlockWrite::Create { block, .. } => siblings.put(&block.block.id, &block.place),
+            BlockWrite::Move { block, place } => {
+                siblings.take(block);
+                siblings.put(block, place);
+            }
+            BlockWrite::SetField { .. } | BlockWrite::Delete(_) => {}
+        }
+    }
+    out.expects.extend(
+        subtrees
+            .into_iter()
+            .map(|(blocks, pages)| Expect::Subtree { blocks, pages }),
+    );
+    planted_faults::fault!(
+        "holon-file-sync::the-pages-of-the-last-deleted-line-move-first",
+        (),
+        tops.reverse()
+    );
+    for (line, mut pages) in tops {
+        planted_faults::fault!(
+            "holon-file-sync::pages-below-a-deleted-line-change-their-order",
+            (),
+            pages.reverse()
+        );
+        let Place { parent, after } = siblings.place[line].clone();
+        let mut after = planted_faults::fault!(
+            "holon-file-sync::a-page-stands-beside-a-line-that-goes",
+            planted_faults::fault!(
+                "holon-file-sync::a-page-below-a-deleted-line-jumps-to-the-top",
+                after,
+                None
+            ),
+            Some(line.clone())
+        );
+        for page in pages {
+            visit();
+            let place = Place {
+                parent: parent.clone(),
+                after: after.replace(page.clone()),
+            };
+            siblings.take(page);
+            siblings.put(page, &place);
+            out.writes.push(BlockWrite::Move {
+                block: page.clone(),
+                place,
+            });
+        }
+        siblings.take(line);
+        out.writes.push(BlockWrite::Delete(line.clone()));
+    }
 }
 
 /// `true`: the line is made in the store. `bases`: its value in the base and
@@ -1412,6 +2101,15 @@ fn absent_in_store(
                 false
             );
             if !brought_back
+                && planted_faults::fault!(
+                    "holon-file-sync::a-line-that-only-a-slot-has-counts-as-deleted-in-holon",
+                    false,
+                    rules.slot && bases.iter().all(Option::is_none)
+                )
+            {
+                return false;
+            }
+            if !brought_back
                 && bases
                     .into_iter()
                     .flatten()
@@ -1423,9 +2121,18 @@ fn absent_in_store(
             life();
             true
         }
-        Some(LineNow::NotReachable(s)) => {
+        Some(now @ (LineNow::NotReachable(_) | LineNow::NotLoaded)) => {
             // The line stays in the file; an edit of it cannot land.
-            out.file_loses |= !same_values(&f.block, &s.block)
+            let lands_not = if let LineNow::NotReachable(s) = now {
+                !same_values(&f.block, &s.block)
+            } else {
+                planted_faults::fault!(
+                    "holon-file-sync::an-edit-of-a-line-that-is-not-loaded-has-no-copy",
+                    true,
+                    false
+                )
+            };
+            out.file_loses |= lands_not
                 && !bases
                     .into_iter()
                     .flatten()
@@ -1435,15 +2142,20 @@ fn absent_in_store(
         Some(LineNow::Elsewhere { .. }) => {
             todo!("r2: a line of this file lives on another page")
         }
-        Some(LineNow::NotLoaded) => todo!("r3: a line of a document that is not loaded"),
         Some(LineNow::Here(_)) => {
             panic!("the store view says {id} is on the page, and the page does not hold it")
         }
     }
 }
 
-fn create(b: &StoredBlock, place: &Place) -> BlockWrite {
+fn create(b: &StoredBlock, place: &Place, now: WallTime) -> BlockWrite {
     let mut block = b.block.clone();
+    // The parser reads the clock.
+    (block.created_at, block.updated_at) = planted_faults::fault!(
+        "holon-file-sync::a-new-line-has-the-time-of-the-parser",
+        (now.0, now.0),
+        (block.created_at, block.updated_at)
+    );
     block.parent_id = place.parent.clone();
     BlockWrite::Create {
         block: Box::new(StoredBlock {
@@ -1542,18 +2254,6 @@ fn same_values(base: &holon_api::block::Block, now: &holon_api::block::Block) ->
             .all(|(k, v)| now.get(k) == Some(v))
 }
 
-fn subtree(side: &Side<'_>, id: &LineId) -> Vec<StoredBlock> {
-    let mut below: BTreeSet<&LineId> = BTreeSet::from([id]);
-    let mut out = Vec::new();
-    for b in &side.order {
-        if &b.block.id == id || below.contains(&b.place.parent) {
-            below.insert(&b.block.id);
-            out.push((*b).clone());
-        }
-    }
-    out
-}
-
 fn count(text: &str, word: &str) -> usize {
     text.split_whitespace().filter(|w| *w == word).count()
 }
@@ -1619,7 +2319,7 @@ const TASK: [&str; 2] = ["task_state", "task_state_category"];
 /// The values that mean something only together with `key`: marks are ranges
 /// over the content, a category belongs to its keyword, and the properties of
 /// `layout` describe one text.
-fn group_of<'a, 'k>(key: &'a &'k str, layout: &'a [&'k str]) -> &'a [&'k str] {
+pub(crate) fn group_of<'a, 'k>(key: &'a &'k str, layout: &'a [&'k str]) -> &'a [&'k str] {
     let alone = std::slice::from_ref(key);
     if TEXT.contains(key) {
         planted_faults::fault!(
@@ -1645,7 +2345,7 @@ fn group_of<'a, 'k>(key: &'a &'k str, layout: &'a [&'k str]) -> &'a [&'k str] {
 }
 
 /// The file has no such value: `fields` gives each list and each flag.
-fn says_nothing(value: Option<&Value>) -> bool {
+pub(crate) fn says_nothing(value: Option<&Value>) -> bool {
     match value {
         None => true,
         Some(Value::Boolean(flag)) => planted_faults::fault!(
@@ -1671,7 +2371,10 @@ fn shows_whole(shown: Option<&Value>, raw: Option<&Value>) -> bool {
 }
 
 /// The values of one group. An empty list of marks is no marks.
-fn group_values<'v>(group: &[&str], of: &'v BTreeMap<String, Value>) -> Vec<Option<&'v Value>> {
+pub(crate) fn group_values<'v>(
+    group: &[&str],
+    of: &'v BTreeMap<String, Value>,
+) -> Vec<Option<&'v Value>> {
     group
         .iter()
         .map(|k| {
@@ -1724,12 +2427,15 @@ fn values(
     rules: &Rules<'_>,
     out: &mut Meaning,
 ) {
+    if have_equal_fields(&f.block, &s.block) {
+        return;
+    }
     let id = &f.block.id;
-    let f_all = fields(&f.block);
-    let raw_all = fields(&s.block);
+    let f_all = split_fields(&f.block);
+    let raw_all = split_fields(&s.block);
     let shown_all = OnceCell::new();
-    let b_all = b.or(o).map(|b| fields(&b.block));
-    let o_all = o.map(|o| fields(&o.block));
+    let b_all = b.or(o).map(|b| split_fields(&b.block));
+    let o_all = o.map(|o| split_fields(&o.block));
     let layout: BTreeSet<&str> = [Some(&f_all), Some(&raw_all), b_all.as_ref()]
         .into_iter()
         .flatten()
@@ -1737,7 +2443,8 @@ fn values(
         .filter(|key| (rules.is_layout)(key))
         .collect();
     let layout = Vec::from_iter(layout);
-    let mut done: BTreeSet<&str> = BTreeSet::new();
+    let mut done: BTreeSet<&str> = BTreeSet::from([DRAWER]);
+    let mut drawer: BTreeMap<&str, Option<Value>> = BTreeMap::new();
     for key in f_all.keys().chain(raw_all.keys()).map(String::as_str) {
         if done.contains(key) {
             continue;
@@ -1766,7 +2473,7 @@ fn values(
             rules.brought_back,
             false
         );
-        if same_as_base && !brought_back {
+        if same_as_base && !brought_back && !rules.chosen_later.contains(id) {
             continue;
         }
         let sv = if bv.as_ref() == Some(&raw) {
@@ -1778,7 +2485,7 @@ fn values(
                     (rules.shown)(id),
                     None
                 )
-                .map_or_else(|| raw_all.clone(), |s| fields(&s.block))
+                .map_or_else(|| raw_all.clone(), |s| split_fields(&s.block))
             });
             group_values(group, shown)
         };
@@ -1794,12 +2501,24 @@ fn values(
         ) {
             continue;
         }
+        if planted_faults::fault!(
+            "holon-file-sync::an-edit-in-a-slot-goes-over-its-old-text-that-the-page-brought-back",
+            rules.back.contains(id) && bv.as_ref() == Some(&sv),
+            false
+        ) {
+            out.file_loses = true;
+            continue;
+        }
         let mut held = Vec::new();
         if bv.as_ref() != Some(&sv) {
             held = (rules.in_slots)(id);
-            held.retain(|h| group_values(group, &fields(&h.line.block)) == sv);
+            held.retain(|h| group_values(group, &split_fields(&h.line.block)) == sv);
         }
-        let saved_later = held.iter().any(|h| h.saved_later);
+        let saved_later = planted_faults::fault!(
+            "holon-file-sync::only-the-first-slot-is-asked-for-a-later-save",
+            held.iter().any(|h| h.saved_later),
+            held.first().is_some_and(|h| h.saved_later)
+        );
         // Not merged: a later slot would not find a joined text as the value of
         // a slot.
         let gives_way = planted_faults::fault!(
@@ -1816,12 +2535,23 @@ fn values(
                 false
             );
         let new: Vec<Option<Value>> = match &bv {
-            Some(bv) if sv == *bv || from_slot || gives_way => {
+            Some(bv)
+                if planted_faults::fault!(
+                    "holon-file-sync::a-text-is-merged-though-the-store-has-the-base",
+                    sv == *bv,
+                    false
+                ) || from_slot
+                    || gives_way =>
+            {
                 fv.iter().map(|v| v.cloned()).collect()
             }
             Some(bv) => {
                 let Some(text) = merged_text(group, bv, &fv, &sv, rules.merge) else {
-                    out.file_loses = true;
+                    out.file_loses = planted_faults::fault!(
+                        "holon-file-sync::a-value-that-both-sides-changed-goes-without-a-copy",
+                        true,
+                        out.file_loses
+                    );
                     continue;
                 };
                 let mut new: Vec<Option<Value>> = sv.iter().map(|v| v.cloned()).collect();
@@ -1891,8 +2621,29 @@ fn values(
                 unchanged_values(o, s, rules)
             )
         };
+        // An older store shows it, and the user changed it in the file since.
+        let last_sync_had_it = || {
+            let last = rules.deleted_from.and_then(|last| last.by_id.get(id));
+            planted_faults::fault!(
+                "holon-file-sync::a-value-of-the-last-sync-in-an-older-store-gets-a-kept-copy",
+                last.is_some_and(|last| unchanged_values(last, s, rules)),
+                false
+            )
+        };
         out.store_loses |= hidden_goes
-            || (replaces && (bv.is_none() || from_slot || (rules.keep_replaced && !only_file())));
+            || (replaces
+                && (bv.is_none() && !last_sync_had_it()
+                    || from_slot
+                    || planted_faults::fault!(
+                        "holon-file-sync::a-slot-text-goes-over-a-later-save-of-the-page-without-a-copy",
+                        rules.page_saved_later,
+                        false
+                    )
+                    || (rules.keep_replaced && !only_file())));
+        if let Some(name) = key.strip_prefix(DRAWER_KEY) {
+            drawer.insert(name, new[0].clone());
+            continue;
+        }
         let expected = planted_faults::fault!(
             "holon-file-sync::a-write-expects-only-its-own-member",
             (0..group.len()).collect(),
@@ -1913,10 +2664,104 @@ fn values(
             });
         }
     }
+
+    // An order that the file did not change since the last sync is none of its
+    // edits.
+    let file_keys = drawer_keys(&f_all);
+    let file_ordered = planted_faults::fault!(
+        "holon-file-sync::an-unchanged-order-of-the-file-goes-over-the-one-of-holon",
+        !rules.store_stands
+            && match &b_all {
+                None => file_keys.is_some(),
+                Some(base) => std::iter::once(base)
+                    .chain(&o_all)
+                    .all(|known| drawer_keys(known) != file_keys),
+            },
+        true
+    );
+    write_drawer(s, &raw_all, file_keys, file_ordered, drawer, out);
+}
+
+/// Puts the drawer together again. `changed`: the keys with a value from the
+/// file. The keys stand as the file has them if it is `file_ordered`, else as
+/// the store has them; the keys of the other side come behind.
+fn write_drawer(
+    s: &StoredBlock,
+    raw: &BTreeMap<String, Value>,
+    file_keys: Option<Vec<&str>>,
+    file_ordered: bool,
+    changed: BTreeMap<&str, Option<Value>>,
+    out: &mut Meaning,
+) {
+    let store_keys = drawer_keys(raw);
+    let mut values: BTreeMap<&str, Value> = raw
+        .iter()
+        .filter_map(|(key, value)| Some((key.strip_prefix(DRAWER_KEY)?, value.clone())))
+        .collect();
+    let same_values = changed.is_empty();
+    for (key, value) in changed {
+        match value {
+            Some(value) => _ = values.insert(key, value),
+            None => _ = values.remove(key),
+        }
+    }
+    let (first, second) = if planted_faults::fault!(
+        "holon-file-sync::the-keys-of-a-drawer-stand-as-the-store-has-them",
+        file_ordered,
+        false
+    ) {
+        (&file_keys, &store_keys)
+    } else {
+        (&store_keys, &file_keys)
+    };
+    let mut keys: Vec<&str> = Vec::new();
+    for key in [first, second].into_iter().flatten().flatten() {
+        if values.contains_key(key) && !keys.contains(key) {
+            keys.push(key);
+        }
+    }
+    let empty = first.as_ref().is_some_and(Vec::is_empty);
+    let new = (!keys.is_empty() || empty).then_some(keys);
+    if same_values && new == store_keys {
+        return;
+    }
+    // Nobody can read the keys of the old one.
+    out.store_loses |= planted_faults::fault!(
+        "holon-file-sync::a-drawer-that-cannot-be-read-goes-without-a-copy",
+        store_keys.is_none() && raw.contains_key(DRAWER),
+        false
+    );
+    let (block, field) = (s.block.id.clone(), field_of(DRAWER));
+    planted_faults::fault!(
+        "holon-file-sync::a-drawer-is-written-over-one-that-the-job-did-not-read",
+        out.expects.push(Expect::Field {
+            block: block.clone(),
+            field: field.clone(),
+            value: fields(&s.block).remove(DRAWER),
+        }),
+        ()
+    );
+    out.writes.push(BlockWrite::SetField {
+        block,
+        field,
+        value: new.map(|keys| drawer_text(&keys, &values)),
+    });
 }
 
 /// A line of `text` has a value that this line has in none of the texts `kept`.
 pub(crate) fn has_other_value(text: &[StoredBlock], kept: &[&[StoredBlock]]) -> bool {
+    // The order of the keys is no value.
+    let fields = |block: &holon_api::block::Block| {
+        planted_faults::fault!(
+            "holon-file-sync::known-keys-of-a-drawer-in-a-new-mix-count-as-a-value",
+            {
+                let mut all = split_fields(block);
+                all.retain(|key, value| key != DRAWER || !matches!(value, Value::Array(_)));
+                all
+            },
+            fields(block)
+        )
+    };
     let mut held: BTreeMap<&LineId, Vec<BTreeMap<String, Value>>> = BTreeMap::new();
     for b in kept.iter().copied().flatten() {
         held.entry(&b.block.id).or_default().push(fields(&b.block));
@@ -1930,7 +2775,7 @@ pub(crate) fn has_other_value(text: &[StoredBlock], kept: &[&[StoredBlock]]) -> 
     })
 }
 
-fn field_of(key: &str) -> BlockWriteField {
+pub(crate) fn field_of(key: &str) -> BlockWriteField {
     writable(key).expect("fields() keeps only writable names")
 }
 
@@ -1953,6 +2798,9 @@ fn edits_old(
 #[cfg(test)]
 pub(crate) mod tests {
     use holon_api::block::Block;
+    use holon_org_format::models::OrgDocumentExt;
+    use holon_org_format::org_props;
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -2005,6 +2853,9 @@ pub(crate) mod tests {
                 before_write: None,
                 old_in_doubt: false,
                 slot: false,
+                page_saved_later: false,
+                back: &BTreeSet::new(),
+                chosen_later: &BTreeSet::new(),
                 store_stands: false,
                 brought_back: false,
                 tried_before: false,
@@ -2019,6 +2870,7 @@ pub(crate) mod tests {
                 },
                 is_layout: &|_| false,
                 merge,
+                now: WallTime(0),
             };
             values(file, base, None, store, &rules, &mut out);
             out
@@ -2170,6 +3022,9 @@ pub(crate) mod tests {
                     before_write: None,
                     old_in_doubt: false,
                     slot: false,
+                    page_saved_later: false,
+                    back: &BTreeSet::new(),
+                    chosen_later: &BTreeSet::new(),
                     store_stands: false,
                     brought_back: false,
                     tried_before: false,
@@ -2178,6 +3033,7 @@ pub(crate) mod tests {
                     in_slots: &|_| Vec::new(),
                     is_layout: &|_| false,
                     merge: &NoMerge,
+                    now: WallTime(0),
                 };
                 let meaning = meaning(
                     &file,
@@ -2251,6 +3107,9 @@ pub(crate) mod tests {
                         before_write: old_side.as_ref(),
                         old_in_doubt: false,
                         slot: false,
+                        page_saved_later: false,
+                        back: &BTreeSet::new(),
+                        chosen_later: &BTreeSet::new(),
                         store_stands: false,
                         brought_back: false,
                         tried_before: false,
@@ -2259,6 +3118,7 @@ pub(crate) mod tests {
                         in_slots: &|_| Vec::new(),
                         is_layout: &|_| false,
                         merge: &NoMerge,
+                        now: WallTime(0),
                     };
                     let o = old_line.as_ref().filter(|_| !landed);
                     values(
@@ -2388,6 +3248,7 @@ pub(crate) mod tests {
                     page: Some(page.clone()),
                     without_id: blocks[1..].iter().map(|b| b.block.id.clone()).collect(),
                     blocks,
+                    seconds: Default::default(),
                 };
                 let first = Known {
                     text: &text,
@@ -2436,8 +3297,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A text with these lines, each at its depth, with the places as a format
-    /// writes them: by the ids of the text.
+    /// A text with these lines, each at its depth, as a format reads it.
     fn parsed(page: &LineId, lines: &[(usize, Option<&str>, &str)]) -> Parsed {
         let new = |id: &LineId, place: Place, text: &str| StoredBlock {
             block: Block::new_text(id.clone(), place.parent.clone(), text),
@@ -2449,13 +3309,23 @@ pub(crate) mod tests {
         };
         let mut blocks = vec![new(page, top, "a page")];
         let mut without_id = BTreeSet::new();
+        let mut seconds = BTreeMap::new();
+        let mut written = BTreeSet::from([page.clone()]);
         // The lines above the next one, each with its last child.
         let mut above: Vec<(LineId, Option<LineId>)> = vec![(page.clone(), None)];
         for (at, (depth, id, text)) in lines.iter().enumerate() {
-            let id = EntityUri::block(&id.map_or_else(|| format!("place-{at}"), str::to_string));
-            if lines[at].1.is_none() {
-                without_id.insert(id.clone());
-            }
+            let place = EntityUri::block(&format!("place-{at}"));
+            let id = match id.map(EntityUri::block) {
+                Some(id) if written.insert(id.clone()) => id,
+                Some(id) => {
+                    seconds.insert(place.clone(), id);
+                    place
+                }
+                None => {
+                    without_id.insert(place.clone());
+                    place
+                }
+            };
             above.truncate(depth + 1);
             let (parent, last) = above.last_mut().expect("the page is above each line");
             let place = Place {
@@ -2469,6 +3339,7 @@ pub(crate) mod tests {
             page: Some(page.clone()),
             blocks,
             without_id,
+            seconds,
         }
     }
 
@@ -2707,22 +3578,6 @@ pub(crate) mod tests {
                     None => "page".to_string(),
                     Some(id) => id.map_or_else(|| format!("place-{}", at - 1), str::to_string),
                 };
-                // The written ids do not say which line is meant when two lines
-                // with one id are open and their last lines have one id too.
-                let last_below =
-                    |p: usize, at: usize| (1..at).rev().find(|b| parents[b - 1] == p).map(written);
-                let unclear = (1..=n).any(|at| {
-                    let parent = parents[at - 1];
-                    let up = |p: &usize| (*p > 0).then(|| parents[p - 1]);
-                    std::iter::successors(Some(at - 1), up).any(|open| {
-                        open != parent
-                            && written(open) == written(parent)
-                            && last_below(open, at) == last_below(parent, at)
-                    })
-                });
-                if unclear {
-                    continue;
-                }
                 let first = with_ids(
                     &file,
                     &page,
@@ -2816,6 +3671,271 @@ pub(crate) mod tests {
             }
         }
         assert!(below_second > 0);
+    }
+
+    /// A line of a drawn text: its depth, its written id and its words.
+    type Line = (usize, Option<&'static str>, &'static str);
+
+    /// The lines at `from` and below it, with their ids, pasted at `to` with
+    /// this depth, the first one with new words.
+    #[derive(Debug, Clone, Copy)]
+    struct Paste {
+        from: usize,
+        to: usize,
+        depth: usize,
+        words: Option<&'static str>,
+    }
+
+    /// No line is deeper than one below the line before it.
+    fn fit(lines: &mut [Line]) {
+        let mut most = 0;
+        for line in lines {
+            line.0 = line.0.min(most);
+            most = line.0 + 1;
+        }
+    }
+
+    fn paste(lines: &mut Vec<Line>, paste: Paste) {
+        if lines.is_empty() {
+            return;
+        }
+        let from = paste.from % lines.len();
+        let top = lines[from].0;
+        let below = lines[from + 1..].iter().take_while(|l| l.0 > top).count();
+        let mut copy = lines[from..=from + below].to_vec();
+        for line in &mut copy {
+            line.0 = line.0 - top + paste.depth;
+        }
+        copy[0].2 = paste.words.unwrap_or(copy[0].2);
+        let to = paste.to % (lines.len() + 1);
+        lines.splice(to..to, copy);
+        fit(lines);
+    }
+
+    /// `names_page`: the text says the id of its page. `last`: the last text,
+    /// with each id one time. Returns the ids of the page and its lines.
+    fn each_line_has_one_id(names_page: bool, last: Option<&[Line]>, now: &[Line]) -> Vec<LineId> {
+        let page = EntityUri::block("page");
+        let file = FileKey::parse("a.org").expect("a path");
+        let head = if names_page {
+            page.clone()
+        } else {
+            page_of_file(&file)
+        };
+        let ids_of = |lines: &[Line], known: &Known<'_>| {
+            let parsed = parsed(&head, lines);
+            with_ids(&file, &page, &parsed, known, true, None)
+        };
+        let last = last.map(|last| (last, ids_of(last, &Known::default())));
+        let known = last.as_ref().map_or_else(Known::default, |(_, l)| Known {
+            text: &l.blocks,
+            text_without_id: &l.new_ids,
+            ..Known::default()
+        });
+        let found = ids_of(now, &known);
+        let case = format!("{names_page} {last:?}\n{now:?}\n{:?}", found.blocks);
+        let id = |at: usize| &found.blocks[at].block.id;
+        let ids = |found: &WithIds| Vec::from_iter(found.blocks.iter().map(|b| b.block.id.clone()));
+
+        assert_eq!(*id(0), page, "{case}");
+        assert_eq!(found.blocks.len(), now.len() + 1, "{case}");
+        let all = BTreeSet::from_iter(ids(&found));
+        assert_eq!(all.len(), now.len() + 1, "each id one time: {case}");
+
+        let parent_of = |at: usize| {
+            let above = |b: &usize| now[b - 1].0 < now[at - 1].0;
+            (1..at).rev().find(above).unwrap_or(0)
+        };
+        for at in 1..=now.len() {
+            let parent = parent_of(at);
+            let after = (1..at).rev().find(|b| parent_of(*b) == parent);
+            let place = Place {
+                parent: id(parent).clone(),
+                after: after.map(|a| id(a).clone()),
+            };
+            let line = &found.blocks[at];
+            assert_eq!(line.place, place, "line {at}: {case}");
+            assert_eq!(line.block.parent_id, place.parent, "line {at}: {case}");
+            assert_eq!(line.block.content, now[at - 1].2, "line {at}: {case}");
+        }
+
+        let new: Vec<&LineId> = found.new_ids.iter().map(|n| &n.id).collect();
+        for written in ["l", "m", "n", "page"] {
+            let shows = Vec::from_iter((1..=now.len()).filter(|at| now[at - 1].1 == Some(written)));
+            let holds: Vec<usize> = shows
+                .iter()
+                .copied()
+                .filter(|at| *id(*at) == EntityUri::block(written))
+                .collect();
+            for at in shows.iter().filter(|at| !holds.contains(at)) {
+                assert!(new.contains(&id(*at)), "line {at} is recorded: {case}");
+            }
+            if written == "page" || shows.is_empty() {
+                assert!(holds.is_empty(), "{written}: {case}");
+                continue;
+            }
+            assert_eq!(holds.len(), 1, "one line holds {written}: {case}");
+            assert!(!new.contains(&id(holds[0])), "{written}: {case}");
+            let line = last.as_ref().and_then(|(lines, l)| {
+                let at = lines.iter().position(|line| line.1 == Some(written))?;
+                Some((lines[at].2, &l.blocks[at + 1].place.parent))
+            });
+            let Some((words, parent)) = line else {
+                let known = last.as_ref().is_some_and(|(_, l)| !l.new_ids.is_empty());
+                assert!(known || holds[0] == shows[0], "{written}: {case}");
+                continue;
+            };
+            let equal = Vec::from_iter(shows.iter().filter(|at| now[**at - 1].2 == words));
+            let home = |at: &usize| *id(parent_of(*at)) == *parent;
+            // Without an id in the text it is not known which line the parent
+            // is.
+            let last_ids = last.as_ref().map_or(&[][..], |(_, l)| &l.new_ids);
+            let parent_has_id = !last_ids.iter().any(|n| n.id == *parent);
+            if parent_has_id && equal.iter().any(|at| home(at)) {
+                assert!(home(&holds[0]), "{written} stays below its line: {case}");
+            }
+            assert!(
+                equal.is_empty() || equal.contains(&&holds[0]),
+                "the equal line holds {written}: {case}"
+            );
+        }
+
+        // The same text is read again: after a stop, and after a save.
+        let recorded = Known {
+            given: &found.new_ids,
+            ..Known::default()
+        };
+        assert_eq!(ids(&ids_of(now, &recorded)), ids(&found), "a stop: {case}");
+        let saved = Known {
+            text: &found.blocks,
+            text_without_id: &found.new_ids,
+            ..Known::default()
+        };
+        assert_eq!(ids(&ids_of(now, &saved)), ids(&found), "a read: {case}");
+        // Holon wrote the ids into the file, and an editor saves the old text.
+        let written = Known {
+            text: &found.blocks,
+            ..Known::default()
+        };
+        assert_eq!(ids(&ids_of(now, &written)), ids(&found), "old text: {case}");
+        ids(&found)
+    }
+
+    #[test]
+    fn each_named_text_with_an_id_two_times_has_one_id_for_each_line() {
+        const S: Line = (0, Some("l"), "S");
+        const C: Line = (1, Some("m"), "c");
+        const X: Line = (0, Some("n"), "see [[l]]");
+        const NEW: Line = (0, Some("l"), "N");
+        let deeper = |(depth, id, words): Line, by: usize| (depth + by, id, words);
+        let last = [S, C, X];
+        for now in [
+            // The id of the page, alone and with lines below it.
+            vec![(0, Some("page"), "P"), S, C, X],
+            vec![S, C, (0, Some("page"), "P"), C, X],
+            // A section beside, inside and two times inside the one it is from.
+            vec![S, C, S, C, X],
+            vec![S, deeper(S, 1), deeper(C, 1), C, X],
+            vec![S, C, deeper(S, 1), deeper(C, 1), X],
+            vec![
+                S,
+                deeper(S, 1),
+                deeper(S, 2),
+                deeper(C, 2),
+                deeper(C, 1),
+                C,
+                X,
+            ],
+            // Above it, with new words and without.
+            vec![NEW, C, S, C, X],
+            vec![S, C, X, S, C],
+            vec![NEW, S, C, X],
+            vec![(0, Some("m"), "c"), S, C, X],
+        ] {
+            for names_page in [true, false] {
+                each_line_has_one_id(names_page, None, &now);
+                each_line_has_one_id(names_page, Some(&last), &now);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_of_equal_lines_holds_the_id_when_the_known_parent_has_none() {
+        const A: Line = (0, None, "A");
+        for (id, last, now) in [
+            (
+                "l",
+                [A, (1, Some("l"), "A"), (2, None, "A")],
+                vec![
+                    (0, Some("l"), "A"),
+                    (1, None, "A"),
+                    A,
+                    (1, Some("l"), "A"),
+                    (2, None, "A"),
+                ],
+            ),
+            (
+                "m",
+                [A, (1, Some("m"), "B"), (2, Some("l"), "B")],
+                vec![
+                    (0, Some("m"), "B"),
+                    (1, Some("l"), "B"),
+                    A,
+                    (1, Some("m"), "B"),
+                    (0, Some("m"), "D"),
+                    (1, Some("l"), "B"),
+                    (2, Some("l"), "B"),
+                    (2, Some("l"), "D"),
+                ],
+            ),
+        ] {
+            for names_page in [true, false] {
+                let ids = each_line_has_one_id(names_page, Some(&last), &now);
+                assert_eq!(ids[1], EntityUri::block(id), "{now:?}");
+            }
+        }
+    }
+
+    fn drawn_lines(ids: &'static [Option<&'static str>]) -> impl Strategy<Value = Vec<Line>> {
+        let line = (
+            0..4_usize,
+            proptest::sample::select(ids),
+            proptest::sample::select(&["A", "B", "C"][..]),
+        );
+        proptest::collection::vec(line, 0..6).prop_map(|mut lines| {
+            fit(&mut lines);
+            lines
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn each_line_of_a_text_has_one_id(
+            names_page: bool,
+            now in drawn_lines(&[Some("l"), Some("m"), Some("n"), Some("page"), None]),
+        ) {
+            each_line_has_one_id(names_page, None, &now);
+        }
+
+        #[test]
+        fn each_line_of_a_text_with_pasted_lines_has_one_id(
+            names_page: bool,
+            mut last in drawn_lines(&[Some("l"), Some("m"), Some("n"), None]),
+            pastes in proptest::collection::vec(
+                (0..8_usize, 0..12_usize, 0..4_usize, proptest::option::of(Just("D"))),
+                1..4,
+            ),
+        ) {
+            let mut ids = BTreeSet::new();
+            for line in &mut last {
+                line.1 = line.1.filter(|id| ids.insert(*id));
+            }
+            let mut now = last.clone();
+            for (from, to, depth, words) in pastes {
+                paste(&mut now, Paste { from, to, depth, words });
+            }
+            each_line_has_one_id(names_page, Some(&last), &now);
+        }
     }
 
     // All cases, not drawn ones: three sections with one or two lines, in each
@@ -3197,6 +4317,9 @@ pub(crate) mod tests {
             before_write: None,
             old_in_doubt: false,
             slot: false,
+            page_saved_later: false,
+            back: &BTreeSet::new(),
+            chosen_later: &BTreeSet::new(),
             store_stands: false,
             brought_back: false,
             tried_before: false,
@@ -3205,9 +4328,59 @@ pub(crate) mod tests {
             in_slots: &|_| Vec::new(),
             is_layout: &|key| ["_form", "_places"].contains(&key),
             merge,
+            now: WallTime(0),
         };
         values(file, base, before, store, &rules, &mut out);
         out
+    }
+
+    /// Each sets one member of a block.
+    const EDITS: [fn(&mut Block); 19] = [
+        |b| b.id = EntityUri::block("m"),
+        |b| b.parent_id = EntityUri::block("q"),
+        |b| b.created_at = 1,
+        |b| b.updated_at = 1,
+        |b| b.tags = holon_api::Tags::from_tag_iter(["x".to_string()]),
+        |b| b.requires = vec![EntityUri::block("m")],
+        |b| b.advice_suppressed = vec![EntityUri::block("m")],
+        |b| b.contributes_to = vec![EntityUri::block("m")],
+        |b| b.content = "words".to_string(),
+        |b| b.content_type = holon_api::ContentType::Source,
+        |b| b.source_language = Some("rust".parse().expect("a language")),
+        |b| b.source_name = Some("name".to_string()),
+        |b| drop(b.properties.insert("one".to_string(), Value::Integer(1))),
+        // No field, so blocks with and without it have equal fields.
+        |b| drop(b.properties.insert("none".to_string(), Value::Null)),
+        |b| b.marks = Some(Vec::new()),
+        |b| b.collapsed = true,
+        |b| b.widget_only = true,
+        |b| b.block_type = Some(holon_api::EntityName::parse_named("person").expect("a name")),
+        |b| drop(b.properties.insert("one".to_string(), Value::Integer(2))),
+    ];
+
+    #[test]
+    fn blocks_are_equal_exactly_when_their_fields_are() {
+        let edited = |edits: &[usize]| {
+            let mut block = one_line(&[]).block;
+            (block.created_at, block.updated_at) = (0, 0);
+            edits.iter().for_each(|n| EDITS[*n](&mut block));
+            block
+        };
+        let check = |one: &[usize], other: &[usize]| {
+            let (one, other) = (edited(one), edited(other));
+            let are_equal = fields(&one) == fields(&other);
+            assert_eq!(
+                have_equal_fields(&one, &other),
+                are_equal,
+                "{one:?} {other:?}"
+            );
+        };
+        for n in 0..EDITS.len() {
+            check(&[], &[n]);
+            check(&[n], &[n]);
+        }
+        let edits = || proptest::sample::subsequence(Vec::from_iter(0..EDITS.len()), 0..4);
+        proptest!(|(one in edits(), other in edits())| check(&one, &other));
     }
 
     // All cases, not drawn ones: only which of the three sides have an equal
@@ -3476,6 +4649,267 @@ pub(crate) mod tests {
         );
     }
 
+    /// The keys of a drawer with their values, in their order.
+    type Drawer = Option<Vec<(&'static str, &'static str)>>;
+
+    const KEYS: [&str; 4] = ["a", "b", "ID", "c \"d\""];
+
+    fn with_drawer(drawer: &Drawer) -> StoredBlock {
+        let text = drawer.as_ref().map(|entries| {
+            let entries = Vec::from_iter(entries.iter().map(|(k, v)| format!("{k:?}:{v:?}")));
+            Value::String(format!("{{{}}}", entries.join(",")))
+        });
+        one_line(&Vec::from_iter(
+            text.map(|text| (org_props::FILE_PROPERTIES, text)),
+        ))
+    }
+
+    /// As Holon's org format reads it.
+    fn drawer_in(line: &StoredBlock) -> Option<Vec<(String, String)>> {
+        let drawer = line.block.file_drawer().expect("a drawer that can be read");
+        let entry = |(k, v): (String, _)| (k, Value::from_json_value(v).to_display_string());
+        drawer.map(|entries| entries.into_iter().map(entry).collect())
+    }
+
+    /// The line of the store after the writes, of which each has its
+    /// expectation.
+    fn after(out: &Meaning, store: &StoredBlock, case: &str) -> StoredBlock {
+        let drawer = org_props::FILE_PROPERTIES;
+        let mut now = store.clone();
+        assert!(out.writes.len() <= 1, "{case}: {:?}", out.writes);
+        let expects = Vec::from_iter(out.writes.iter().map(|_| Expect::Field {
+            block: store.block.id.clone(),
+            field: BlockWriteField::parse(drawer).expect("a name"),
+            value: store.block.properties.get(drawer).cloned(),
+        }));
+        assert_eq!(out.expects, expects, "{case}");
+        for write in &out.writes {
+            let BlockWrite::SetField {
+                block,
+                field,
+                value,
+            } = write
+            else {
+                panic!("{case}: {write:?}")
+            };
+            assert_eq!((block, field.as_str()), (&store.block.id, drawer), "{case}");
+            now.block.properties.remove(drawer);
+            let value = value.clone().map(|value| (drawer.to_string(), value));
+            now.block.properties.extend(value);
+            assert_ne!(now.block, store.block, "{case}: a write without a change");
+        }
+        now
+    }
+
+    /// Each change of a key, and of the order, that one side alone made stands.
+    fn a_drawer_is_merged_by_its_keys(
+        [file, store]: [&Drawer; 2],
+        base: Option<&Drawer>,
+        old: Option<&Drawer>,
+    ) {
+        let case = format!("base {base:?}, old {old:?}, file {file:?}, store {store:?}");
+        let (f, s) = (with_drawer(file), with_drawer(store));
+        let [b, o] = [base, old].map(|known| known.map(with_drawer));
+        let out = decided_after_a_write(&f, b.as_ref(), o.as_ref(), &s, &s, &NoMerge);
+        let now = drawer_in(&after(&out, &s, &case));
+        let known = Vec::from_iter([base, old].into_iter().flatten());
+
+        let of = |drawer: &Drawer, key: &str| {
+            let mut entries = drawer.iter().flatten();
+            entries.find(|(k, _)| *k == key).map(|(_, v)| *v)
+        };
+        let (mut both, mut replaced) = (false, false);
+        for key in KEYS {
+            let (f, s) = (of(file, key), of(store, key));
+            let unchanged = match base {
+                None => f.is_none(),
+                Some(_) => known.iter().any(|known| of(known, key) == f),
+            };
+            let by_holon = base.is_some_and(|base| of(base, key) != s);
+            let stands = if unchanged || by_holon { s } else { f };
+            both |= !unchanged && by_holon && f != s;
+            replaced |= base.is_none() && f.is_some() && s.is_some() && f != s;
+            let mut entries = now.iter().flatten();
+            let is = entries.find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+            assert_eq!(is, stands, "{case}: {key} in {now:?}");
+        }
+        assert_eq!(
+            (out.file_loses, out.store_loses),
+            (both, replaced),
+            "{case}"
+        );
+
+        let keys = |drawer: &Drawer| {
+            (drawer.as_ref()).map(|entries| Vec::from_iter(entries.iter().map(|(k, _)| *k)))
+        };
+        let file_ordered = match base {
+            None => file.is_some(),
+            Some(_) => known.iter().all(|known| keys(known) != keys(file)),
+        };
+        let (first, second) = if file_ordered {
+            (file, store)
+        } else {
+            (store, file)
+        };
+        let [first, second] = [first, second].map(|side| keys(side).unwrap_or_default());
+        let place = |key: &str| match first.iter().position(|k| *k == key) {
+            Some(at) => (0, at),
+            None => (1, second.iter().position(|k| *k == key).expect("a key")),
+        };
+        let places = now.iter().flatten().map(|(k, _)| place(k));
+        assert!(places.is_sorted(), "{case}: the order of {now:?}");
+        if now == Some(Vec::new()) {
+            let side = if file_ordered { file } else { store };
+            assert_eq!(*side, Some(Vec::new()), "{case}: an empty drawer");
+        }
+
+        // The next look at the same file finds nothing to do.
+        let after = after(&out, &s, &case);
+        let again = decided_after_a_write(&f, Some(&f), None, &after, &after, &NoMerge);
+        assert_eq!((again.writes, again.file_loses), (vec![], false), "{case}");
+    }
+
+    #[derive(Debug, Clone)]
+    enum KeyEdit {
+        Set(usize, &'static str),
+        Delete(usize),
+        Move(usize, usize),
+        NoDrawer,
+        Empty,
+    }
+
+    fn edited(drawer: &Drawer, edits: &[KeyEdit]) -> Drawer {
+        let mut now = drawer.clone();
+        for edit in edits {
+            let entries = now.get_or_insert_default();
+            let at = |key: usize| move |(k, _): &(&str, &str)| *k == KEYS[key];
+            match *edit {
+                KeyEdit::Set(key, value) => match entries.iter().position(at(key)) {
+                    Some(n) => entries[n].1 = value,
+                    None => entries.push((KEYS[key], value)),
+                },
+                KeyEdit::Delete(key) => {
+                    entries.retain(|entry| !at(key)(entry));
+                    if entries.is_empty() {
+                        now = None;
+                    }
+                }
+                KeyEdit::Move(from, to) if !entries.is_empty() => {
+                    let entry = entries.remove(from % entries.len());
+                    entries.insert(to % (entries.len() + 1), entry);
+                }
+                KeyEdit::Move(..) => {}
+                KeyEdit::NoDrawer => now = None,
+                KeyEdit::Empty => entries.clear(),
+            }
+        }
+        now
+    }
+
+    fn key_edits() -> impl Strategy<Value = Vec<KeyEdit>> {
+        let key = 0..KEYS.len();
+        let one = prop_oneof![
+            6 => (key.clone(), proptest::sample::select(vec!["", "1", "2", "\"3\", 4"]))
+                .prop_map(|(key, value)| KeyEdit::Set(key, value)),
+            3 => key.clone().prop_map(KeyEdit::Delete),
+            2 => (key.clone(), key).prop_map(|(from, to)| KeyEdit::Move(from, to)),
+            1 => Just(KeyEdit::NoDrawer),
+            1 => Just(KeyEdit::Empty),
+        ];
+        proptest::collection::vec(one, 0..=4)
+    }
+
+    #[test]
+    fn each_side_keeps_its_changes_of_the_drawer() {
+        let ab: Drawer = Some(vec![("a", "1"), ("b", "1")]);
+        let ba: Drawer = Some(vec![("b", "1"), ("a", "1")]);
+        let a2: Drawer = Some(vec![("a", "2"), ("b", "1")]);
+        let b2: Drawer = Some(vec![("a", "1"), ("b", "2")]);
+        let a3: Drawer = Some(vec![("a", "3"), ("b", "1")]);
+        let a: Drawer = Some(vec![("a", "1")]);
+        let id_a: Drawer = Some(vec![("ID", "l"), ("a", "1")]);
+        let (none, empty): (Drawer, Drawer) = (None, Some(vec![]));
+        for (base, file, store) in [
+            (&ab, &a2, &b2),
+            (&ab, &a2, &a3),
+            (&ab, &a, &a2),
+            (&ab, &a, &b2),
+            (&ab, &ba, &a2),
+            (&ab, &a2, &ba),
+            (&a, &id_a, &ab),
+            (&ab, &a, &none),
+            (&none, &empty, &none),
+            (&empty, &none, &empty),
+        ] {
+            a_drawer_is_merged_by_its_keys([file, store], Some(base), None);
+            a_drawer_is_merged_by_its_keys([file, store], None, None);
+        }
+        // The page still shows the text from before the write.
+        a_drawer_is_merged_by_its_keys([&a2, &b2], Some(&b2), Some(&ab));
+        let count = std::cell::Cell::new([0; 2]);
+        proptest!(ProptestConfig::with_cases(4096), |(
+            [first, by_write, by_file, by_holon] in
+                [key_edits(), key_edits(), key_edits(), key_edits()],
+            texts in prop_oneof![1 => Just(0_usize), 2 => Just(1), 2 => Just(2)],
+            from_old: bool,
+        )| {
+            let old = edited(&None, &first);
+            let base = if texts == 2 { edited(&old, &by_write) } else { old.clone() };
+            let read = if from_old { &old } else { &base };
+            let (file, store) = (edited(read, &by_file), edited(&base, &by_holon));
+            a_drawer_is_merged_by_its_keys(
+                [&file, &store],
+                (texts > 0).then_some(&base),
+                (texts == 2).then_some(&old),
+            );
+            let [mut merged, all] = count.get();
+            merged += u32::from(texts > 0 && file != base && store != base && file != store);
+            count.set([merged, all + 1]);
+        });
+        let [merged, all] = count.get();
+    }
+
+    // Fixed cases: only the kinds of text that are no drawer count.
+    #[test]
+    fn a_drawer_that_nobody_can_read_goes_to_a_kept_copy() {
+        for text in ["garbage", "[1]", "5"] {
+            let store = one_line(&[(org_props::FILE_PROPERTIES, Value::String(text.into()))]);
+            let none = with_drawer(&None);
+            let file: Drawer = Some(vec![("a", "1")]);
+            let out = decided(&with_drawer(&file), Some(&none), &store, &none, &NoMerge);
+            let now = drawer_in(&after(&out, &store, text));
+            assert_eq!(now, Some(vec![("a".to_string(), "1".to_string())]));
+            assert_eq!((out.file_loses, out.store_loses), (false, true), "{text}");
+            let out = decided(&none, Some(&none), &store, &none, &NoMerge);
+            assert_eq!((out.writes, out.store_loses), (vec![], false), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_drawer_has_another_value_only_with_a_key_that_no_text_has_like_this() {
+        let has_other = |text: &Drawer, kept: [&Drawer; 2]| {
+            let kept = kept.map(|drawer| [with_drawer(drawer)]);
+            has_other_value(&[with_drawer(text)], &[&kept[0], &kept[1]])
+        };
+        proptest!(|(
+            [first, by_one, by_other] in [key_edits(), key_edits(), key_edits()],
+            from in proptest::collection::vec(0..3_usize, KEYS.len()),
+            new in 0..KEYS.len(),
+        )| {
+            let last = edited(&None, &first);
+            let kept = [edited(&last, &by_one), edited(&last, &by_other)];
+            let entry = |(key, from): (&&'static str, &usize)| {
+                let mut entries = kept.get(*from)?.iter().flatten();
+                entries.find(|(k, _)| k == key).copied()
+            };
+            let mix: Drawer = Some(KEYS.iter().zip(&from).filter_map(entry).collect());
+            let kept = [&kept[0], &kept[1]];
+            prop_assert!(!has_other(&mix, kept), "{mix:?} of {kept:?}");
+            let more = edited(&mix, &[KeyEdit::Set(new, "new")]);
+            prop_assert!(has_other(&more, kept), "{more:?} beside {kept:?}");
+        });
+    }
+
     struct Gives<'a>(&'a str);
     impl Merge for Gives<'_> {
         fn merge(&self, _: &str, _: &str, _: &str) -> MergeEnd {
@@ -3568,6 +5002,1590 @@ pub(crate) mod tests {
                 (!stands, false),
                 "{case}"
             );
+        }
+    }
+
+    /// Takes the line at `from` out with the lines below it, and puts them in
+    /// again at `to` with this depth.
+    fn change(lines: &mut Vec<Line>, from: usize, to: Option<(usize, usize)>) {
+        if lines.is_empty() {
+            return;
+        }
+        let from = from % lines.len();
+        let top = lines[from].0;
+        let below = lines[from + 1..].iter().take_while(|l| l.0 > top).count();
+        let mut section = Vec::from_iter(lines.drain(from..=from + below));
+        if let Some((to, depth)) = to {
+            for line in &mut section {
+                line.0 = line.0 - top + depth;
+            }
+            let to = to % (lines.len() + 1);
+            lines.splice(to..to, section);
+        }
+        fit(lines);
+    }
+
+    fn parent_in<'a>(text: &'a [StoredBlock], id: &LineId) -> Option<&'a LineId> {
+        text.iter()
+            .find(|b| b.block.id == *id)
+            .map(|b| &b.place.parent)
+    }
+
+    /// The lines of `text` that have the parent of `id` in both texts.
+    fn beside<'a>(text: &'a [StoredBlock], other: &[StoredBlock], id: &LineId) -> Vec<&'a LineId> {
+        let has_parent = |text, line: &LineId| parent_in(text, line) == parent_in(text, id);
+        (text.iter().map(|b| &b.block.id))
+            .filter(|line| has_parent(text, line) && has_parent(other, line))
+            .collect()
+    }
+
+    /// Another parent, or another line before it of those beside it in both.
+    fn is_moved(text: &[StoredBlock], other: &[StoredBlock], id: &LineId) -> bool {
+        let before = |a, b| {
+            let lines = beside(a, b, id).into_iter();
+            BTreeSet::from_iter(lines.take_while(|line| *line != id).cloned())
+        };
+        parent_in(text, id) != parent_in(other, id) || before(text, other) != before(other, text)
+    }
+
+    /// The length of the longest row of the lines beside it that stand in the
+    /// same order in both texts, and of the longest one without it. `None`: it
+    /// has another parent.
+    fn rows_without(
+        text: &[StoredBlock],
+        other: &[StoredBlock],
+        id: &LineId,
+    ) -> Option<(usize, usize)> {
+        if parent_in(text, id) != parent_in(other, id) {
+            return None;
+        }
+        let [here, there] = [(text, other), (other, text)].map(|(a, b)| beside(a, b, id));
+        let longest = |without: Option<&LineId>| {
+            let mut best = vec![vec![0; there.len() + 1]; here.len() + 1];
+            for (i, a) in here.iter().enumerate() {
+                for (j, b) in there.iter().enumerate() {
+                    best[i + 1][j + 1] = match a == b && Some(*a) != without {
+                        true => best[i][j] + 1,
+                        false => best[i][j + 1].max(best[i + 1][j]),
+                    };
+                }
+            }
+            best[here.len()][there.len()]
+        };
+        Some((longest(None), longest(Some(id))))
+    }
+
+    /// The lines beside it that stand on its other side in the other text.
+    fn passed(text: &[StoredBlock], other: &[StoredBlock], id: &LineId) -> BTreeSet<LineId> {
+        let [here, there] = [(text, other), (other, text)].map(|(a, b)| {
+            let lines = beside(a, b, id).into_iter();
+            BTreeSet::from_iter(lines.take_while(|line| *line != id).cloned())
+        });
+        here.symmetric_difference(&there).cloned().collect()
+    }
+
+    /// The lines beside it stand as they stood, and it is in no longest row.
+    fn is_moved_for_sure(text: &[StoredBlock], other: &[StoredBlock], id: &LineId) -> bool {
+        is_moved_alone(text, other, id)
+            && (parent_in(text, id) != parent_in(other, id) || passed(text, other, id).len() > 1)
+    }
+
+    /// The lines beside it stand as they stood, so it can be the one that
+    /// moved.
+    fn is_moved_alone(text: &[StoredBlock], other: &[StoredBlock], id: &LineId) -> bool {
+        let others = |a, b| {
+            let lines = beside(a, b, id).into_iter();
+            Vec::from_iter(lines.filter(|line| *line != id).cloned())
+        };
+        is_moved(text, other, id)
+            && (parent_in(text, id) != parent_in(other, id)
+                || others(text, other) == others(other, text))
+    }
+
+    /// The meaning of the file, where each line that the store lacks was
+    /// deleted.
+    fn meaning_of_places(
+        file: &[StoredBlock],
+        last: &[StoredBlock],
+        store: &[StoredBlock],
+    ) -> Meaning {
+        meaning_with(file, last, store, Before::Last)
+    }
+
+    /// What the caller of [`meaning`] knows of the texts before.
+    #[derive(Debug, Clone, Copy)]
+    enum Before<'a> {
+        Last,
+        /// The last text comes from a write that is open; this is the one
+        /// before.
+        LastAndOld(&'a [StoredBlock]),
+        Nothing,
+        /// A slot without an old text.
+        NothingOfASlot,
+    }
+
+    fn meaning_with(
+        file: &[StoredBlock],
+        last: &[StoredBlock],
+        store: &[StoredBlock],
+        known: Before<'_>,
+    ) -> Meaning {
+        let (file, last, store) = (Side::new(file), Side::new(last), Side::new(store));
+        let old = match known {
+            Before::LastAndOld(old) => Some(Side::new(old)),
+            _ => None,
+        };
+        let slot = matches!(known, Before::NothingOfASlot);
+        let has_last = matches!(known, Before::Last | Before::LastAndOld(_));
+        let last = has_last.then_some(last);
+        let deleted = (last
+            .iter()
+            .flat_map(|last| last.lines())
+            .map(|b| &b.block.id))
+        .filter(|id| !store.has(id))
+        .map(|id| (id.clone(), LineNow::Deleted))
+        .collect();
+        let shown = |id: &LineId| store.by_id.get(id).map(|b| (*b).clone());
+        let rules = Rules {
+            deletes: has_last,
+            deleted_from: last.as_ref(),
+            keep_replaced: false,
+            before_write: old.as_ref(),
+            old_in_doubt: false,
+            slot,
+            page_saved_later: false,
+            back: &BTreeSet::new(),
+            chosen_later: &BTreeSet::new(),
+            store_stands: slot,
+            brought_back: false,
+            tried_before: false,
+            shown: &shown,
+            shown_alone: &shown,
+            in_slots: &|_| Vec::new(),
+            is_layout: &|_| false,
+            merge: &NoMerge,
+            now: WallTime(0),
+        };
+        meaning(
+            &file,
+            last.as_ref(),
+            old.as_ref(),
+            Some(&store),
+            &deleted,
+            &[],
+            &rules,
+        )
+    }
+
+    /// Gives the number of lines that each side can have moved alone, and of
+    /// those that need no note, because one side only exchanged two neighbours.
+    fn place_notes_are_for_lines_that_both_sides_moved(
+        last: &[Line],
+        file: &[Line],
+        store: &[Line],
+    ) -> [usize; 2] {
+        let mut counts = [0; 2];
+        let page = EntityUri::block("page");
+        let [last, file, store] = [last, file, store].map(|lines| parsed(&page, lines).blocks);
+        let out = meaning_of_places(&file, &last, &store);
+        let text = |blocks: &[StoredBlock]| {
+            let line = |b: &StoredBlock| format!("{} below {}", b.block.id, b.place.parent);
+            Vec::from_iter(blocks[1..].iter().map(line)).join(", ")
+        };
+        let case = format!(
+            "last text: {}\nfile: {}\nstore: {}\nnotes: {:?}",
+            text(&last),
+            text(&file),
+            text(&store),
+            out.notes
+        );
+        let after = tree_after(&store, &out.writes);
+        for id in last[1..].iter().map(|b| &b.block.id) {
+            if parent_in(&file, id).is_none() || parent_in(&store, id).is_none() {
+                continue;
+            }
+            // The file puts the line below one that stands below it in the
+            // store.
+            let mut above = BTreeSet::from([id]);
+            for _ in 0..file.len() + store.len() {
+                let up = |at: &&LineId| match *at == id {
+                    true => [parent_in(&file, at), None],
+                    false => [parent_in(&file, at), parent_in(&store, at)],
+                };
+                let more = Vec::from_iter(above.iter().flat_map(up).flatten());
+                above.extend(more);
+            }
+            let in_itself =
+                (above.iter()).any(|line| *line != id && parent_in(&store, line) == Some(id));
+            let has_note = |line: &LineId| {
+                out.notes.contains(&LineNote::Overruled {
+                    line: line.clone(),
+                    what: Overruled::Place,
+                })
+            };
+            let noted = has_note(id);
+            let both = |moved: fn(&[StoredBlock], &[StoredBlock], &LineId) -> bool| {
+                moved(&file, &last, id) && moved(&store, &last, id) && moved(&file, &store, id)
+            };
+            let may_move = |text: &[StoredBlock]| {
+                rows_without(text, &last, id).is_none_or(|(all, one)| all == one)
+            };
+            // The file changed the order of the line and another one, and the
+            // page does not have this order.
+            let is_stopped = last[1..].iter().map(|b| &b.block.id).any(|other| {
+                let [last, file] = [&last, &file].map(|text| is_before(text, id, other));
+                file.is_some()
+                    && last.is_some_and(|last| file == Some(!last))
+                    && (after.values())
+                        .find(|beside| beside.contains(id) && beside.contains(other))
+                        .is_some_and(|beside| {
+                            let first = beside.iter().find(|line| [id, other].contains(line));
+                            Some(first == Some(id)) != file
+                        })
+            });
+            let for_sure = is_moved_for_sure(&file, &last, id)
+                && is_moved_for_sure(&store, &last, id)
+                && is_moved_alone(&file, &store, id);
+            if both(is_moved_alone) {
+                counts[0] += 1;
+                counts[1] += usize::from(!for_sure);
+            }
+            if is_stopped && may_move(&file) {
+                continue;
+            }
+            assert!(
+                !noted || in_itself || may_move(&file) && may_move(&store),
+                "a note for {id}, which stays in each longest row of a side\n{case}"
+            );
+            assert!(
+                !noted || both(is_moved) || in_itself && is_moved(&file, &last, id),
+                "a note for {id}, which not both sides moved\n{case}"
+            );
+            // Of two neighbours that only changed places, either one has the
+            // note.
+            let neighbour_is_noted = !is_moved_for_sure(&file, &store, id)
+                && passed(&file, &store, id).iter().all(has_note);
+            assert!(
+                noted || !for_sure || neighbour_is_noted,
+                "no note for {id}, which both sides moved\n{case}"
+            );
+        }
+        counts
+    }
+
+    fn three_texts() -> impl Strategy<Value = [Vec<Line>; 3]> {
+        let place = || (0..6_usize, 0..4_usize);
+        let changes =
+            proptest::collection::vec((0..5_usize, proptest::option::weighted(0.8, place())), 0..4);
+        let side = (changes, proptest::option::of(place()));
+        (
+            proptest::collection::vec(0..4_usize, 3..=5),
+            side.clone(),
+            side,
+        )
+            .prop_map(|(depths, file, store)| {
+                let mut last = Vec::from_iter(
+                    (depths.into_iter().zip(["a", "b", "c", "d", "e"]))
+                        .map(|(depth, id)| (depth, Some(id), "")),
+                );
+                fit(&mut last);
+                let [file, store] =
+                    [(file, "new-f"), (store, "new-s")].map(|((changes, new), id)| {
+                        let mut lines = last.clone();
+                        for (from, to) in changes {
+                            change(&mut lines, from, to);
+                        }
+                        if let Some((to, depth)) = new {
+                            lines.insert(to % (lines.len() + 1), (depth, Some(id), ""));
+                            fit(&mut lines);
+                        }
+                        lines
+                    });
+                [last, file, store]
+            })
+    }
+
+    #[test]
+    fn a_place_is_overruled_only_for_a_line_that_both_sides_moved() {
+        let on_page =
+            |ids: &[&'static str]| Vec::from_iter(ids.iter().map(|id| (0, Some(*id), "")));
+        let at = |lines: [(usize, &'static str); 3]| lines.map(|(d, id)| (d, Some(id), ""));
+        for (last, file, store) in [
+            // Only the file moves "c", only the store moves "d".
+            (
+                at([(0, "x"), (1, "c"), (0, "d")]).to_vec(),
+                on_page(&["x", "c", "d"]),
+                at([(0, "d"), (0, "x"), (1, "c")]).to_vec(),
+            ),
+            // The neighbours of "c" go below other lines.
+            (
+                on_page(&["a", "b", "c"]),
+                at([(0, "a"), (1, "b"), (0, "c")]).to_vec(),
+                at([(0, "c"), (1, "a"), (1, "b")]).to_vec(),
+            ),
+            // The neighbours of "d" change their order.
+            (
+                on_page(&["a", "b", "c", "d"]),
+                on_page(&["a", "c", "b", "d"]),
+                on_page(&["c", "b", "a", "d"]),
+            ),
+            // Both sides take "b" out of "a", the file moves "c" past it.
+            (
+                at([(0, "a"), (1, "b"), (0, "c")]).to_vec(),
+                on_page(&["c", "b", "a"]),
+                at([(0, "b"), (1, "a"), (0, "c")]).to_vec(),
+            ),
+            // Both sides give the line the same new place, "a" goes from the
+            // file.
+            (
+                at([(0, "a"), (1, "b"), (1, "c")]).to_vec(),
+                vec![(0, Some("c"), ""), (1, Some("b"), "")],
+                at([(0, "a"), (1, "b"), (0, "c")]).to_vec(),
+            ),
+            (
+                at([(0, "a"), (1, "b"), (0, "c")]).to_vec(),
+                on_page(&["b", "c"]),
+                on_page(&["a", "b", "c"]),
+            ),
+            // Both sides move "c".
+            (
+                on_page(&["a", "b", "c"]),
+                on_page(&["c", "a", "b"]),
+                on_page(&["a", "c", "b"]),
+            ),
+        ] {
+            place_notes_are_for_lines_that_both_sides_moved(&last, &file, &store);
+        }
+        proptest!(|([last, file, store] in three_texts())| {
+            place_notes_are_for_lines_that_both_sides_moved(&last, &file, &store);
+        });
+    }
+
+    /// The lines below each line and the page, in their order.
+    fn tree(blocks: &[StoredBlock]) -> BTreeMap<LineId, Vec<LineId>> {
+        let mut below: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for line in &blocks[1..] {
+            let beside = below.entry(line.place.parent.clone()).or_default();
+            beside.push(line.block.id.clone());
+        }
+        below
+    }
+
+    /// The page after these writes, as [`tree`]; the store puts a line directly
+    /// after `after`.
+    fn tree_after(page: &[StoredBlock], writes: &[BlockWrite]) -> BTreeMap<LineId, Vec<LineId>> {
+        let mut below = tree(page);
+        for write in writes {
+            if let BlockWrite::Delete(id) = write {
+                let mut gone = vec![id.clone()];
+                while let Some(id) = gone.pop() {
+                    gone.extend(below.remove(&id).unwrap_or_default());
+                }
+                for beside in below.values_mut() {
+                    beside.retain(|line| line != id);
+                }
+                continue;
+            }
+            let (id, place) = match write {
+                BlockWrite::Move { block, place } => (block, place),
+                BlockWrite::Create { block, .. } => (&block.block.id, &block.place),
+                other => panic!("a side that only moves lines brings {other:?}"),
+            };
+            for beside in below.values_mut() {
+                beside.retain(|line| line != id);
+            }
+            let beside = below.entry(place.parent.clone()).or_default();
+            let at = place.after.as_ref().map_or(0, |after| {
+                let before = beside.iter().position(|line| line == after);
+                before.expect("the line before stands there") + 1
+            });
+            beside.insert(at, id.clone());
+        }
+        below.retain(|_, beside| !beside.is_empty());
+        below
+    }
+
+    /// Takes the line at `from` and so many lines after it, each with what is
+    /// below it, and puts them in again at `to`, with their depth or this one.
+    /// Returns how many lines it took, without the ones below them.
+    fn move_block(
+        lines: &mut Vec<Line>,
+        from: usize,
+        more: usize,
+        to: usize,
+        depth: Option<usize>,
+    ) -> usize {
+        let from = from % lines.len();
+        let top = lines[from].0;
+        let ends = |at: &usize| lines.get(*at).is_none_or(|line| line.0 <= top);
+        let mut end = (from + 1..).find(ends).expect("the end of the text");
+        let mut taken = 1;
+        for _ in 0..more {
+            if lines.get(end).is_some_and(|line| line.0 == top) {
+                end = (end + 1..).find(ends).expect("the end of the text");
+                taken += 1;
+            }
+        }
+        let mut block = Vec::from_iter(lines.drain(from..end));
+        for line in &mut block {
+            line.0 = line.0 - top + depth.unwrap_or(top);
+        }
+        let to = to % (lines.len() + 1);
+        lines.splice(to..to, block);
+        fit(lines);
+        taken
+    }
+
+    fn the_side_that_changed_stands(last: &[Line], now: &[Line]) {
+        let page = EntityUri::block("page");
+        let [before, after] = [last, now].map(|lines| parsed(&page, lines).blocks);
+        let case = format!("last text: {last:?}\nnow: {now:?}");
+        let is_place = |n: &LineNote| {
+            matches!(
+                n,
+                LineNote::Overruled {
+                    what: Overruled::Place,
+                    ..
+                }
+            )
+        };
+
+        let of_holon = meaning_of_places(&before, &before, &after);
+        assert_eq!(of_holon.writes, [], "only Holon changed\n{case}");
+        assert!(
+            !of_holon.notes.iter().any(is_place),
+            "only Holon changed\n{case}"
+        );
+
+        let of_file = meaning_of_places(&after, &before, &before);
+        let has_new_parent = |id: &&LineId| rows_without(&after, &before, id).is_none();
+        assert!(
+            (after[1..]
+                .iter()
+                .map(|b| &b.block.id)
+                .filter(has_new_parent))
+            .all(|id| of_file.touched.contains(id)),
+            "a line that has a new parent\n{case}"
+        );
+        let others = (after[1..].iter().map(|b| &b.block.id))
+            .filter(|id| rows_without(&after, &before, id).is_some());
+        let beside = BTreeSet::from_iter(others.clone().map(|id| parent_in(&after, id)));
+        let longest = |parent: &Option<&LineId>| {
+            let mut ids = others.clone().filter(|id| parent_in(&after, id) == *parent);
+            ids.next().map_or(0, |id| {
+                rows_without(&after, &before, id).expect("one parent").0
+            })
+        };
+        assert_eq!(
+            others
+                .clone()
+                .filter(|id| of_file.touched.contains(*id))
+                .count(),
+            others.clone().count() - beside.iter().map(longest).sum::<usize>(),
+            "as few lines as possible move\n{case}"
+        );
+        assert!(
+            !of_file.notes.iter().any(is_place),
+            "only the file changed\n{case}"
+        );
+        assert_eq!(
+            tree_after(&before, &of_file.writes),
+            tree(&after),
+            "only the file changed: the page and the file\n{case}"
+        );
+    }
+
+    /// A text, the text after some moves, and if the case is a wide one: four
+    /// lines under one parent, and a block of two or more that moves.
+    fn moves_of_one_side() -> impl Strategy<Value = (Vec<Line>, Vec<Line>, bool)> {
+        let depth = prop_oneof![6 => Just(0_usize), 3 => Just(1), 1 => Just(2)];
+        let other_depth = proptest::option::weighted(0.25, 0..4_usize);
+        let one = (0..7_usize, 0..3_usize, 0..8_usize, other_depth);
+        let moves = proptest::collection::vec(one, 1..=4);
+        (proptest::collection::vec(depth, 2..=7), moves).prop_map(|(depths, moves)| {
+            let mut last = Vec::from_iter(
+                (depths.into_iter().zip(["a", "b", "c", "d", "e", "f", "g"]))
+                    .map(|(depth, id)| (depth, Some(id), "")),
+            );
+            fit(&mut last);
+            let mut now = last.clone();
+            let mut longest = 0;
+            for (from, more, to, depth) in moves {
+                longest = longest.max(move_block(&mut now, from, more, to, depth));
+            }
+            let text = parsed(&EntityUri::block("page"), &last).blocks;
+            let four = tree(&text).values().any(|beside| beside.len() >= 4);
+            (last, now, four && longest >= 2)
+        })
+    }
+
+    /// With `PROPTEST_CASES=1` a share of the drawn cases says nothing.
+    const ENOUGH_FOR_A_SHARE: u32 = 1_000;
+
+    #[test]
+    fn lines_that_one_side_moved_stand_as_that_side_has_them() {
+        let on_page = |ids: [&'static str; 4]| ids.map(|id| (0, Some(id), ""));
+        // A wide case: two of four lines move together.
+        the_side_that_changed_stands(
+            &on_page(["a", "b", "c", "d"]),
+            &on_page(["c", "d", "a", "b"]),
+        );
+        // "c" and "e" move, "d" goes with "c".
+        the_side_that_changed_stands(
+            &[
+                (0, Some("a"), ""),
+                (0, Some("b"), ""),
+                (0, Some("c"), ""),
+                (1, Some("d"), ""),
+                (0, Some("e"), ""),
+            ],
+            &[
+                (0, Some("e"), ""),
+                (0, Some("c"), ""),
+                (1, Some("d"), ""),
+                (0, Some("a"), ""),
+                (0, Some("b"), ""),
+            ],
+        );
+        let counts = std::cell::Cell::new([0; 2]);
+        proptest!(ProptestConfig::with_cases(4096), |(
+            (last, now, is_wide) in moves_of_one_side()
+        )| {
+            the_side_that_changed_stands(&last, &now);
+            let [cases, wide] = counts.get();
+            counts.set([cases + 1, wide + u32::from(is_wide)]);
+        });
+        let [cases, wide] = counts.get();
+        assert!(
+            cases < ENOUGH_FOR_A_SHARE || wide * 4 >= cases,
+            "only {wide} wide cases of {cases}"
+        );
+    }
+
+    /// `line` stands before `other` in this text; `None`: they are not beside
+    /// each other there.
+    fn is_before(text: &[StoredBlock], line: &LineId, other: &LineId) -> Option<bool> {
+        let parent = parent_in(text, line)?;
+        if parent_in(text, other)? != parent {
+            return None;
+        }
+        let first = text
+            .iter()
+            .map(|b| &b.block.id)
+            .find(|id| [line, other].contains(id));
+        Some(first == Some(line))
+    }
+
+    /// Each pair of lines that stand below one parent in all texts stands as
+    /// the side has it that changed its order, unless the two lines are in a
+    /// ring of such wishes. Gives the number of pairs, and of those in a ring.
+    fn pairs_stand(
+        [last, file, store]: [&[StoredBlock]; 3],
+        old: Option<&[StoredBlock]>,
+        page: &BTreeMap<LineId, Vec<LineId>>,
+        case: &str,
+    ) -> [usize; 2] {
+        let mut counts = [0; 2];
+        for (parent, beside) in page {
+            let in_all = |id: &&LineId| {
+                [last, file, store]
+                    .iter()
+                    .all(|text| parent_in(text, id) == Some(parent))
+            };
+            let row = Vec::from_iter(beside.iter().filter(in_all));
+            let wish = |a: &LineId, b: &LineId| {
+                let [last, file, store] =
+                    [last, file, store].map(|text| is_before(text, a, b).expect("beside"));
+                let is_old = old.is_some_and(|old| is_before(old, a, b) == Some(file));
+                if store == last && !is_old {
+                    file
+                } else {
+                    store
+                }
+            };
+            let mut reaches = Vec::from_iter(
+                row.iter()
+                    .map(|a| Vec::from_iter(row.iter().map(|b| a != b && wish(a, b)))),
+            );
+            for by in 0..row.len() {
+                for from in 0..row.len() {
+                    for to in 0..row.len() {
+                        reaches[from][to] |= reaches[from][by] && reaches[by][to];
+                    }
+                }
+            }
+            for (n, a) in row.iter().enumerate() {
+                for (m, b) in row.iter().enumerate().skip(n + 1) {
+                    let in_ring = reaches[n][m] && reaches[m][n];
+                    counts[0] += 1;
+                    counts[1] += usize::from(in_ring);
+                    assert!(
+                        in_ring || wish(a, b),
+                        "{a} before {b}\n{case}\npage: {page:?}"
+                    );
+                }
+            }
+        }
+        counts
+    }
+
+    fn both_sides_stand(
+        last: &[Line],
+        file: &[Line],
+        store: &[Line],
+        old: Option<&[Line]>,
+    ) -> [usize; 2] {
+        let page = EntityUri::block("page");
+        let case = format!("last text: {last:?}\nfile: {file:?}\nstore: {store:?}\nold: {old:?}");
+        let [last, file, store] = [last, file, store].map(|lines| parsed(&page, lines).blocks);
+        let old = old.map(|lines| parsed(&page, lines).blocks);
+        let known = old.as_deref().map_or(Before::Last, Before::LastAndOld);
+        let out = meaning_with(&file, &last, &store, known);
+        let again = meaning_with(&file, &last, &store, known);
+        assert_eq!(
+            (&out.writes, &out.notes),
+            (&again.writes, &again.notes),
+            "{case}"
+        );
+        let case = format!("{case}\nwrites: {:?}\nnotes: {:?}", out.writes, out.notes);
+
+        let after = tree_after(&store, &out.writes);
+        let mut lines = Vec::from_iter(after.values().flatten());
+        let number = lines.len();
+        lines.sort();
+        lines.dedup();
+        assert_eq!(lines.len(), number, "a line two times\n{case}");
+        let mut reached = vec![&page];
+        let mut next = 0;
+        while next < reached.len() {
+            reached.extend(after.get(reached[next]).into_iter().flatten());
+            next += 1;
+        }
+        assert_eq!(reached.len(), number + 1, "a line below itself\n{case}");
+        for b in &store[1..] {
+            let id = &b.block.id;
+            let was_known = [Some(&last), old.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|text| parent_in(text, id).is_some());
+            let may_go = was_known && parent_in(&file, id).is_none();
+            assert!(may_go || lines.contains(&id), "{id} is lost\n{case}");
+        }
+
+        let noted = |id: &LineId| {
+            out.notes.contains(&LineNote::Overruled {
+                line: id.clone(),
+                what: Overruled::Place,
+            })
+        };
+        for id in lines {
+            let parents = [&last, &file, &store].map(|text| parent_in(text, id));
+            let now = after.iter().find(|(_, beside)| beside.contains(id));
+            let now = now.map(|(parent, _)| parent);
+            if let [Some(was), Some(of_file), Some(of_store)] = parents
+                && (old.as_ref()).is_none_or(|old| parent_in(old, id) == Some(was))
+                && after
+                    .values()
+                    .flatten()
+                    .chain([&page])
+                    .any(|line| line == of_file)
+                && !noted(id)
+            {
+                let wanted = if of_file == was { of_store } else { of_file };
+                assert_eq!(now, Some(wanted), "the parent of {id}\n{case}");
+            }
+        }
+        for beside in after.values() {
+            for (n, a) in beside.iter().enumerate() {
+                for b in &beside[n + 1..] {
+                    let [was, of_file] = [&last, &file].map(|text| is_before(text, a, b));
+                    let is_old = (old.as_ref()).is_some_and(|old| is_before(old, a, b) == of_file);
+                    let is_stopped = was == Some(true) && of_file == Some(false) && !is_old;
+                    assert!(
+                        !is_stopped || noted(a) || noted(b),
+                        "no note, the file puts {b} before {a}\n{case}"
+                    );
+                }
+            }
+        }
+        pairs_stand([&last, &file, &store], old.as_deref(), &after, &case)
+    }
+
+    /// Without a last text the page has the order of the file, and a slot
+    /// without an old text moves nothing.
+    fn texts_without_a_last_one_stand(last: &[Line], file: &[Line], store: &[Line]) {
+        let page = EntityUri::block("page");
+        let case = format!("file: {file:?}\nstore: {store:?}");
+        let [last, file, store] = [last, file, store].map(|lines| parsed(&page, lines).blocks);
+        let of_file = |tree: BTreeMap<LineId, Vec<LineId>>| {
+            let rows = tree.into_iter().map(|(parent, mut beside)| {
+                beside.retain(|id| parent_in(&file, id).is_some());
+                (parent, beside)
+            });
+            BTreeMap::from_iter(rows.filter(|(_, beside)| !beside.is_empty()))
+        };
+
+        let out = meaning_with(&file, &last, &store, Before::Nothing);
+        assert_eq!(out.notes, [], "{case}");
+        assert_eq!(
+            of_file(tree_after(&store, &out.writes)),
+            tree(&file),
+            "{case}"
+        );
+
+        let out = meaning_with(&file, &last, &store, Before::NothingOfASlot);
+        let moves = |write: &BlockWrite| matches!(write, BlockWrite::Move { .. });
+        assert!(!out.writes.iter().any(moves), "{case}");
+        let in_both = |text: &[StoredBlock], other: &[StoredBlock]| {
+            let mut tree = tree(text);
+            for beside in tree.values_mut() {
+                beside.retain(|id| parent_in(other, id).is_some());
+            }
+            tree.retain(|_, beside| !beside.is_empty());
+            tree
+        };
+        let differ = in_both(&file, &store) != in_both(&store, &file);
+        assert_eq!(out.file_loses, differ, "{case}");
+    }
+
+    /// The last text, the file, the store, and a text before the last one.
+    fn moves_of_both_sides() -> impl Strategy<Value = [Vec<Line>; 4]> {
+        let depth = prop_oneof![7 => Just(0_usize), 2 => Just(1), 1 => Just(2)];
+        let one = || {
+            (
+                0..7_usize,
+                0..3_usize,
+                0..8_usize,
+                proptest::option::weighted(0.15, 0..3_usize),
+            )
+        };
+        let moves = |most| proptest::collection::vec(one(), 0..=most);
+        let side = || {
+            let other = 0..8_usize;
+            (
+                moves(2),
+                proptest::option::weighted(0.15, other.clone()),
+                proptest::option::weighted(0.2, other),
+            )
+        };
+        let both = prop_oneof![3 => Just(vec![]), 1 => moves(1)];
+        let depths = proptest::collection::vec(depth, 2..=7);
+        let sides = (
+            side(),
+            side(),
+            (moves(1), Just(None), Just(None)),
+            any::<bool>(),
+        );
+        (depths, both, sides).prop_map(|(depths, both, (file, store, old, from_old))| {
+            let mut last = Vec::from_iter(
+                (depths.into_iter().zip(["a", "b", "c", "d", "e", "f", "g"]))
+                    .map(|(depth, id)| (depth, Some(id), "")),
+            );
+            fit(&mut last);
+            let changed = |text: &[Line], (moves, gone, new): (Vec<_>, _, _), id| {
+                let mut lines = text.to_vec();
+                for (from, more, to, depth) in moves {
+                    move_block(&mut lines, from, more, to, depth);
+                }
+                if let Some(at) = gone {
+                    change(&mut lines, at, None);
+                }
+                if let Some(at) = new {
+                    lines.insert(at % (lines.len() + 1), (0, Some(id), ""));
+                    fit(&mut lines);
+                }
+                lines
+            };
+            let old = changed(&last, old, "");
+            let both = changed(&last, (both, None, None), "");
+            let file = changed(if from_old { &old } else { &both }, file, "new-f");
+            let store = changed(&both, store, "new-s");
+            [last, file, store, old]
+        })
+    }
+
+    #[test]
+    fn lines_that_both_sides_moved_stand_as_the_side_that_moved_them_has_them() {
+        let counts = std::cell::RefCell::new([[0; 2]; 2]);
+        let lines = std::cell::Cell::new([0; 2]);
+        let all = |[last, file, store, old]: [&[Line]; 4]| {
+            let of_both = place_notes_are_for_lines_that_both_sides_moved(last, file, store);
+            lines.set([lines.get()[0] + of_both[0], lines.get()[1] + of_both[1]]);
+            texts_without_a_last_one_stand(last, file, store);
+            for (n, old) in [None, Some(old)].into_iter().enumerate() {
+                let pairs = both_sides_stand(last, file, store, old);
+                let count = &mut counts.borrow_mut()[n];
+                *count = [count[0] + pairs[0], count[1] + pairs[1]];
+            }
+        };
+        let on_page =
+            |ids: &[&'static str]| Vec::from_iter(ids.iter().map(|id| (0, Some(*id), "")));
+        for (last, file, store) in [
+            // The line before the moved one goes to the end in Holon.
+            (
+                on_page(&["a", "b", "c", "d", "e"]),
+                on_page(&["a", "b", "e", "c", "d"]),
+                on_page(&["a", "c", "d", "e", "b"]),
+            ),
+            (
+                on_page(&["a", "b", "c"]),
+                on_page(&["b", "c", "a"]),
+                on_page(&["c", "a", "b"]),
+            ),
+            // Both sides move "c" to the same place, "a" goes from the file.
+            (
+                on_page(&["a", "b", "c"]),
+                on_page(&["c", "b"]),
+                on_page(&["a", "c", "b"]),
+            ),
+            // Both sides take "a" and "b" below "d", in another order.
+            (
+                on_page(&["a", "b", "c", "d"]),
+                vec![
+                    (0, Some("c"), ""),
+                    (0, Some("d"), ""),
+                    (1, Some("a"), ""),
+                    (1, Some("b"), ""),
+                ],
+                vec![
+                    (0, Some("c"), ""),
+                    (0, Some("d"), ""),
+                    (1, Some("b"), ""),
+                    (1, Some("a"), ""),
+                ],
+            ),
+            // A ring.
+            (
+                on_page(&["a", "b", "c"]),
+                on_page(&["b", "a", "c"]),
+                on_page(&["a", "c", "b"]),
+            ),
+        ] {
+            all([&last, &file, &store, &last]);
+        }
+        // The file differs in other lines from the last text than from the old
+        // one.
+        all([
+            &on_page(&["a", "b", "c", "d"]),
+            &on_page(&["c", "d", "a", "b"]),
+            &on_page(&["a", "b", "c", "d"]),
+            &on_page(&["a", "c", "d", "b"]),
+        ]);
+        let seven = on_page(&["a", "b", "c", "d", "e", "f", "g"]);
+        all([
+            &seven,
+            &on_page(&["a", "b", "c", "f", "g", "e"]),
+            &seven,
+            &on_page(&["f", "a", "b", "c", "d", "e", "g"]),
+        ]);
+        // The open write takes "g" from "b", the file has it there at another
+        // place, and "f" too; Holon puts both below "b" in another order.
+        all([
+            &[
+                (0, Some("a"), ""),
+                (0, Some("b"), ""),
+                (1, Some("c"), ""),
+                (2, Some("d"), ""),
+                (0, Some("e"), ""),
+                (1, Some("f"), ""),
+                (1, Some("g"), ""),
+            ],
+            &[
+                (0, Some("a"), ""),
+                (0, Some("e"), ""),
+                (0, Some("b"), ""),
+                (1, Some("c"), ""),
+                (2, Some("d"), ""),
+                (1, Some("g"), ""),
+                (1, Some("f"), ""),
+            ],
+            &[
+                (0, Some("a"), ""),
+                (0, Some("b"), ""),
+                (1, Some("c"), ""),
+                (1, Some("f"), ""),
+                (1, Some("g"), ""),
+                (2, Some("d"), ""),
+                (0, Some("e"), ""),
+            ],
+            &[
+                (0, Some("a"), ""),
+                (0, Some("b"), ""),
+                (1, Some("g"), ""),
+                (1, Some("c"), ""),
+                (2, Some("d"), ""),
+                (0, Some("e"), ""),
+                (1, Some("f"), ""),
+            ],
+        ]);
+        // Holon deleted the line that the file put "b" below, behind "d".
+        all([
+            &on_page(&["a", "b", "c", "d"]),
+            &[
+                (0, Some("a"), ""),
+                (1, Some("d"), ""),
+                (1, Some("b"), ""),
+                (0, Some("c"), ""),
+            ],
+            &on_page(&["b", "c", "d"]),
+            &[
+                (0, Some("a"), ""),
+                (1, Some("d"), ""),
+                (0, Some("b"), ""),
+                (0, Some("c"), ""),
+            ],
+        ]);
+        // A pair beside a ring is judged: the file moves "d" to the front.
+        let beside_a_ring = [
+            on_page(&["a", "b", "c", "d"]),
+            on_page(&["d", "b", "a", "c"]),
+            on_page(&["a", "c", "b", "d"]),
+        ];
+        let [last, file, store] = &beside_a_ring;
+        assert_eq!(both_sides_stand(last, file, store, None), [6, 3]);
+
+        counts.take();
+        lines.take();
+        let cases = std::cell::Cell::new(0);
+        proptest!(ProptestConfig::with_cases(4096), |([last, file, store, old] in moves_of_both_sides())| {
+            all([&last, &file, &store, &old]);
+            cases.set(cases.get() + 1);
+        });
+        let [[pairs, in_ring], with_old] = *counts.borrow();
+        println!(
+            "pairs of the random cases, and of them in a ring: {pairs}, {in_ring}; with an old text: {with_old:?}"
+        );
+        let [of_both, no_demand] = lines.get();
+        println!(
+            "lines that both sides moved: {of_both}, of them without a demand for a note: {no_demand}"
+        );
+        assert!(
+            cases.get() < ENOUGH_FOR_A_SHARE || (in_ring > 0 && in_ring * 5 < pairs),
+            "{in_ring} of {pairs} pairs in a ring"
+        );
+    }
+
+    #[test]
+    #[ignore = "prints how many pairs are in a ring"]
+    fn count_of_the_pairs_in_a_ring() {
+        lines_that_both_sides_moved_stand_as_the_side_that_moved_them_has_them();
+    }
+
+    /// One size of page is enough for the time, so no drawn cases.
+    #[test]
+    #[ignore = "prints the time for a long page"]
+    fn a_long_page_where_each_line_moved_is_decided_fast() {
+        let page = EntityUri::block("page");
+        let ids = Vec::from_iter((0..2000).map(|n| format!("line-{n}")));
+        let text = |depth: &dyn Fn(usize) -> usize, at: &dyn Fn(usize) -> usize| {
+            let line = |n| (depth(n), Some(ids[at(n)].as_str()), "");
+            parsed(&page, &Vec::from_iter((0..ids.len()).map(line))).blocks
+        };
+        let flat = |_| 0;
+        // Each fourth line has three lines below it.
+        let nested = |n: usize| usize::from(n % 4 > 0);
+        let groups_turned = |n: usize| (499 - n / 4) * 4 + [0, 3, 2, 1][n % 4];
+        let last = text(&flat, &|n| n);
+        let mut slow = Vec::new();
+        let last_nested = text(&nested, &|n| n);
+        let moved = |lines: usize| {
+            let mut order = Vec::from_iter(0..2000);
+            let block = Vec::from_iter(order.drain(300..300 + lines));
+            order.splice(1500..1500, block);
+            text(&flat, &|n| order[n])
+        };
+        let mut edited = last.clone();
+        edited[1000].block.content = "another text".to_string();
+        for (name, limit, file, last, store) in [
+            ("one line moved", 20, moved(1), &last, last.clone()),
+            ("ten lines moved", 20, moved(10), &last, last.clone()),
+            ("one text edited", 20, edited, &last, last.clone()),
+            (
+                "the file is turned round",
+                200,
+                text(&flat, &|n| 1999 - n),
+                &last,
+                last.clone(),
+            ),
+            (
+                "both sides",
+                200,
+                text(&flat, &|n| n * 7 % 2000),
+                &last,
+                text(&flat, &|n| 1999 - n),
+            ),
+            (
+                "500 parents",
+                200,
+                text(&nested, &groups_turned),
+                &last_nested,
+                last_nested.clone(),
+            ),
+            (
+                "each line below another parent",
+                200,
+                text(&nested, &|n| n * 7 % 2000),
+                &last_nested,
+                text(&nested, &|n| 1999 - n),
+            ),
+        ] {
+            let start = std::time::Instant::now();
+            let known = Before::LastAndOld(last);
+            let out = meaning_with(&file, last, &store, known);
+            let time = start.elapsed();
+            println!(
+                "{name}: {} writes, {} notes, {time:?}",
+                out.writes.len(),
+                out.notes.len()
+            );
+            slow.extend((time.as_millis() >= limit).then_some(name));
+        }
+        assert!(slow.is_empty(), "too slow: {slow:?}");
+    }
+
+    /// What happened to an entry of a page in Holon since the last sync.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum InHolon {
+        Same,
+        Edited,
+        New,
+        Deleted,
+        /// The line cannot be found: its document is not loaded.
+        NotLoaded,
+        /// No line but a page, or the mount of a shared page.
+        Page,
+    }
+
+    /// What the user did to a line in the file since the last sync.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum InFile {
+        Same,
+        Edited,
+        Deleted,
+    }
+
+    /// A page in the store, with pages below its lines, and its file. Entry
+    /// `i` has the id `ENTRIES[i]`.
+    #[derive(Debug, Clone)]
+    struct WithPages {
+        entries: Vec<(usize, InHolon, InFile)>,
+        /// Lines of the file with all below them: from, to, depth.
+        moves: Vec<(usize, usize, usize)>,
+        /// New lines of the file: to, depth.
+        new: Vec<(usize, usize)>,
+    }
+
+    const ENTRIES: [&str; 10] = ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9"];
+    const NEW: [&str; 2] = ["n0", "n1"];
+
+    fn with_pages() -> impl Strategy<Value = WithPages> {
+        let in_holon = prop_oneof![
+            6 => Just(InHolon::Same),
+            1 => Just(InHolon::Edited),
+            1 => Just(InHolon::New),
+            1 => Just(InHolon::Deleted),
+            1 => Just(InHolon::NotLoaded),
+            6 => Just(InHolon::Page),
+        ];
+        let in_file = prop_oneof![
+            3 => Just(InFile::Same),
+            1 => Just(InFile::Edited),
+            5 => Just(InFile::Deleted),
+        ];
+        (
+            proptest::collection::vec((0..4_usize, in_holon, in_file), 1..=ENTRIES.len()),
+            proptest::collection::vec((0..10_usize, 0..10_usize, 0..4_usize), 0..3),
+            proptest::collection::vec((0..10_usize, 0..4_usize), 0..=NEW.len()),
+        )
+            .prop_map(|(mut entries, moves, new)| {
+                let mut most = 0;
+                for (depth, in_holon, _) in &mut entries {
+                    *depth = (*depth).min(most);
+                    most = *depth + usize::from(*in_holon != InHolon::Page);
+                }
+                WithPages {
+                    entries,
+                    moves,
+                    new,
+                }
+            })
+    }
+
+    /// The children of each block, in order.
+    #[derive(Debug, Clone, Default)]
+    struct Model(BTreeMap<LineId, Vec<LineId>>);
+
+    impl Model {
+        fn of(blocks: &[StoredBlock]) -> Self {
+            let mut model = Self::default();
+            for b in blocks {
+                let siblings = model.0.entry(b.place.parent.clone()).or_default();
+                assert_eq!(siblings.last(), b.place.after.as_ref());
+                siblings.push(b.block.id.clone());
+            }
+            model
+        }
+
+        fn put(&mut self, id: &LineId, place: &Place) {
+            let page = EntityUri::block("page");
+            assert!(place.parent == page || self.0.values().flatten().any(|l| *l == place.parent));
+            let siblings = self.0.entry(place.parent.clone()).or_default();
+            let at = place.after.as_ref().map_or(0, |after| {
+                let at = siblings.iter().position(|s| s == after);
+                at.expect("the neighbour stands there") + 1
+            });
+            siblings.insert(at, id.clone());
+        }
+
+        fn take(&mut self, id: &LineId) {
+            for siblings in self.0.values_mut() {
+                siblings.retain(|s| s != id);
+            }
+        }
+
+        /// `id` and all below it, in document order.
+        fn section(&self, id: &LineId) -> Vec<LineId> {
+            let below = self.0.get(id).into_iter().flatten();
+            let below = below.flat_map(|c| self.section(c));
+            std::iter::once(id.clone()).chain(below).collect()
+        }
+
+        /// Each block below `id` with its parent, without the lines of `gone`:
+        /// what stands below them stands at their place.
+        fn without(&self, id: &LineId, gone: &BTreeSet<LineId>) -> Vec<(LineId, LineId)> {
+            fn go(
+                model: &Model,
+                id: &LineId,
+                parent: &LineId,
+                gone: &BTreeSet<LineId>,
+                out: &mut Vec<(LineId, LineId)>,
+            ) {
+                for child in model.0.get(id).into_iter().flatten() {
+                    if gone.contains(child) {
+                        go(model, child, parent, gone, out);
+                    } else {
+                        out.push((parent.clone(), child.clone()));
+                        go(model, child, child, gone, out);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            go(self, id, id, gone, &mut out);
+            out
+        }
+    }
+
+    /// Returns the pages that moved, in the order of their moves.
+    fn pages_below_deleted_lines_stay(case: &WithPages) -> Vec<LineId> {
+        let page = EntityUri::block("page");
+        let lines_of = |keep: &dyn Fn(InHolon) -> bool, edited: &'static str| -> Vec<Line> {
+            let lines = case.entries.iter().zip(ENTRIES);
+            let mut most = 0;
+            lines
+                .filter(|((_, in_holon, _), _)| keep(*in_holon))
+                .map(|((depth, in_holon, _), id)| {
+                    let depth = (*depth).min(most);
+                    // No line stands below a page.
+                    most = depth + usize::from(*in_holon != InHolon::Page);
+                    let text = if *in_holon == InHolon::Edited {
+                        edited
+                    } else {
+                        "A"
+                    };
+                    (depth, Some(id), text)
+                })
+                .collect()
+        };
+        let in_store = |h| !matches!(h, InHolon::Deleted | InHolon::NotLoaded);
+        let in_base = |h| !matches!(h, InHolon::New | InHolon::Page);
+        let all = parsed(&page, &lines_of(&in_store, "H")).blocks;
+        let base_lines = lines_of(&in_base, "A");
+        let entry = |id: &str| {
+            let at = ENTRIES.iter().position(|e| *e == id).expect("an entry");
+            case.entries[at]
+        };
+        let mut file: Vec<Line> = Vec::new();
+        for (depth, id, text) in &base_lines {
+            match entry(id.expect("an id")).2 {
+                InFile::Same => file.push((*depth, *id, text)),
+                InFile::Edited => file.push((*depth, *id, "F")),
+                InFile::Deleted => {}
+            }
+        }
+        fit(&mut file);
+        for (from, to, depth) in &case.moves {
+            if file.is_empty() {
+                break;
+            }
+            let from = from % file.len();
+            let top = file[from].0;
+            let below = file[from + 1..].iter().take_while(|l| l.0 > top).count();
+            let section: Vec<Line> = file.drain(from..=from + below).collect();
+            let to = to % (file.len() + 1);
+            let section = section.into_iter().map(|l| (l.0 - top + depth, l.1, l.2));
+            file.splice(to..to, section);
+            fit(&mut file);
+        }
+        for ((to, depth), id) in case.new.iter().zip(NEW) {
+            file.insert(to % (file.len() + 1), (*depth, Some(id), "N"));
+            fit(&mut file);
+        }
+        let is_page = |b: &StoredBlock| {
+            let at = ENTRIES
+                .iter()
+                .position(|e| EntityUri::block(e) == b.block.id);
+            at.is_some_and(|at| case.entries[at].1 == InHolon::Page)
+        };
+        let (pages, store): (Vec<_>, Vec<_>) = all.iter().cloned().partition(is_page);
+        let below: Vec<PageBelow> = pages
+            .into_iter()
+            .map(|b| PageBelow {
+                page: b.block.id,
+                place: b.place,
+            })
+            .collect();
+        let (base, file) = (
+            parsed(&page, &base_lines).blocks,
+            parsed(&page, &file).blocks,
+        );
+        let lines = case.entries.iter().zip(ENTRIES);
+        let lines: BTreeMap<LineId, LineNow> = lines
+            .filter_map(|((_, in_holon, _), id)| {
+                let now = match in_holon {
+                    InHolon::Deleted => LineNow::Deleted,
+                    InHolon::NotLoaded => LineNow::NotLoaded,
+                    InHolon::Same | InHolon::Edited | InHolon::New | InHolon::Page => return None,
+                };
+                Some((EntityUri::block(id), now))
+            })
+            .collect();
+        let shown = |id: &LineId| store.iter().find(|b| b.block.id == *id).cloned();
+        let (file, base, side) = (Side::new(&file), Side::new(&base), Side::new(&store));
+        let meaning = meaning(
+            &file,
+            Some(&base),
+            None,
+            Some(&side),
+            &lines,
+            &below,
+            &Rules {
+                page_saved_later: false,
+                back: &BTreeSet::new(),
+                chosen_later: &BTreeSet::new(),
+                deletes: true,
+                deleted_from: Some(&base),
+                keep_replaced: false,
+                before_write: None,
+                old_in_doubt: false,
+                slot: false,
+                store_stands: false,
+                brought_back: false,
+                tried_before: false,
+                shown: &shown,
+                shown_alone: &shown,
+                in_slots: &|_| Vec::new(),
+                is_layout: &|_| false,
+                merge: &NoMerge,
+                now: WallTime(0),
+            },
+        );
+        let says = format!("{case:?}\n{:#?}", meaning.writes);
+
+        let before = Model::of(&all[1..]);
+        let page_of = |id: &LineId| below.iter().find(|p| p.page == *id);
+        let (mut moved, mut now) = (before.clone(), before.clone());
+        let (mut deleted, mut moved_pages) = (Vec::new(), Vec::new());
+        for write in &meaning.writes {
+            match write {
+                BlockWrite::SetField { block, .. } => assert!(page_of(block).is_none(), "{says}"),
+                BlockWrite::Create { block, .. } => {
+                    moved.put(&block.block.id, &block.place);
+                    now.put(&block.block.id, &block.place);
+                }
+                BlockWrite::Move { block, place } => {
+                    now.take(block);
+                    now.put(block, place);
+                    if page_of(block).is_some() {
+                        moved_pages.push(block.clone());
+                    } else {
+                        moved.take(block);
+                        moved.put(block, place);
+                    }
+                }
+                BlockWrite::Delete(id) => {
+                    let section = now.section(id);
+                    assert!(section.iter().all(|l| page_of(l).is_none()), "{says}");
+                    now.take(id);
+                    section.iter().for_each(|l| drop(now.0.remove(l)));
+                    deleted.push(id.clone());
+                }
+            }
+        }
+        let unchanged = |id: &LineId| {
+            page_of(id).is_some()
+                || !file.has(id)
+                    && base.by_id.get(id).is_some_and(|b| {
+                        let s = side.by_id[id];
+                        b.block.content == s.block.content && b.place.parent == s.place.parent
+                    })
+        };
+        let gone: BTreeSet<LineId> = side
+            .lines()
+            .map(|b| b.block.id.clone())
+            .filter(|id| moved.section(id).iter().all(unchanged))
+            .collect();
+        let none = BTreeSet::new();
+        assert_eq!(
+            now.without(&page, &none),
+            moved.without(&page, &gone),
+            "{says}"
+        );
+        let must_move: BTreeSet<&LineId> = below
+            .iter()
+            .filter(|p| gone.contains(&p.place.parent))
+            .map(|p| &p.page)
+            .collect();
+        assert_eq!(moved_pages.len(), must_move.len(), "{says}");
+        assert!(moved_pages.iter().all(|p| must_move.contains(p)), "{says}");
+        for write in &meaning.writes {
+            if let BlockWrite::Move { place, .. } = write {
+                let beside_gone = place.after.as_ref().is_some_and(|a| gone.contains(a));
+                assert!(!beside_gone && !gone.contains(&place.parent), "{says}");
+            }
+        }
+        let mut expected = Vec::new();
+        for expect in &meaning.expects {
+            let Expect::Subtree { blocks, pages } = expect else {
+                continue;
+            };
+            let section = before.section(&blocks[0].block.id);
+            let of_section: Vec<&StoredBlock> = store
+                .iter()
+                .filter(|b| section.contains(&b.block.id))
+                .collect();
+            assert_eq!(blocks.iter().collect::<Vec<_>>(), of_section, "{says}");
+            let pages_of: Vec<&PageBelow> =
+                below.iter().filter(|p| section.contains(&p.page)).collect();
+            assert_eq!(pages.iter().collect::<Vec<_>>(), pages_of, "{says}");
+            expected.extend(blocks.iter().map(|b| b.block.id.clone()));
+        }
+        let expected_once: BTreeSet<LineId> = expected.iter().cloned().collect();
+        assert_eq!(expected_once.len(), expected.len(), "{says}");
+        assert!(gone.is_subset(&expected_once), "{says}");
+        moved_pages
+    }
+
+    proptest! {
+        #[test]
+        fn a_page_below_a_deleted_line_stands_at_the_place_of_the_line(case in with_pages()) {
+            pages_below_deleted_lines_stay(&case);
+        }
+    }
+
+    // The fixed inputs of the property above.
+    #[test]
+    fn the_known_cases_of_a_page_below_a_deleted_line() {
+        use InFile::Deleted;
+        let line = |depth, in_file| (depth, InHolon::Same, in_file);
+        let page = |depth| (depth, InHolon::Page, InFile::Same);
+        let cases = [
+            // Two pages below the line, and one two lines deep.
+            (
+                vec![
+                    line(0, InFile::Same),
+                    line(0, Deleted),
+                    page(1),
+                    line(1, Deleted),
+                    page(2),
+                    page(1),
+                    line(0, InFile::Same),
+                ],
+                vec![],
+                vec!["l2", "l4", "l5"],
+            ),
+            // The line is cut and pasted in the file.
+            (
+                vec![line(0, InFile::Same), page(1), line(0, InFile::Same)],
+                vec![(0, 1, 0)],
+                vec![],
+            ),
+            // Two deleted lines beside each other, at the top of the page.
+            (
+                vec![
+                    line(0, Deleted),
+                    page(1),
+                    line(0, Deleted),
+                    page(1),
+                    page(1),
+                ],
+                vec![],
+                vec!["l1", "l3", "l4"],
+            ),
+            // The line before the deleted one moves to the end of the file.
+            (
+                vec![
+                    line(0, InFile::Same),
+                    line(0, Deleted),
+                    page(1),
+                    line(0, InFile::Same),
+                ],
+                vec![(0, 1, 0)],
+                vec!["l2"],
+            ),
+            // Holon changed a line below the deleted one.
+            (
+                vec![
+                    line(0, Deleted),
+                    page(1),
+                    (1, InHolon::Edited, Deleted),
+                    page(2),
+                ],
+                vec![],
+                vec![],
+            ),
+            // A line moves out of a deleted section, with the page below it.
+            (
+                vec![line(0, Deleted), page(1), line(1, InFile::Same), page(2)],
+                vec![(0, 0, 0)],
+                vec!["l1"],
+            ),
+        ];
+        for (entries, moves, moved) in cases {
+            let case = WithPages {
+                entries,
+                moves,
+                new: Vec::new(),
+            };
+            let moved: Vec<LineId> = moved.into_iter().map(EntityUri::block).collect();
+            assert_eq!(pages_below_deleted_lines_stay(&case), moved, "{case:?}");
+        }
+    }
+
+    // Fixed inputs: the size makes the case, not the drawn values.
+    #[test]
+    fn all_deleted_lines_together_take_one_walk_of_the_page() {
+        const LINES: usize = 2_000;
+        let page = EntityUri::block("page");
+        for (depth, in_holon) in [(1, "A"), (200, "A"), (200, "H")] {
+            let ids: Vec<(String, String)> = (0..LINES)
+                .map(|i| (format!("l{i}"), format!("q{i}")))
+                .collect();
+            let text = |text: &'static str| -> Vec<StoredBlock> {
+                let lines = ids.iter().enumerate();
+                let lines: Vec<_> = lines
+                    .map(|(i, (id, _))| (i % depth, Some(id.as_str()), text))
+                    .collect();
+                parsed(&page, &lines).blocks
+            };
+            let (base, mut store) = (text("A"), text(in_holon));
+            // The page is the first block below its line.
+            let below: Vec<PageBelow> = ids
+                .iter()
+                .map(|(id, page)| PageBelow {
+                    page: EntityUri::block(page),
+                    place: Place {
+                        parent: EntityUri::block(id),
+                        after: None,
+                    },
+                })
+                .collect();
+            for (i, (_, page)) in ids.iter().enumerate() {
+                if let Some(first) = store.get_mut(i + 2).filter(|_| (i + 1) % depth != 0) {
+                    first.place.after = Some(EntityUri::block(page));
+                }
+            }
+            let (file, base, side) = (Side::new(&base[..1]), Side::new(&base), Side::new(&store));
+            let shown = |id: &LineId| side.by_id.get(id).map(|b| (*b).clone());
+            VISITED.set(0);
+            let meaning = meaning(
+                &file,
+                Some(&base),
+                None,
+                Some(&side),
+                &BTreeMap::new(),
+                &below,
+                &Rules {
+                    page_saved_later: false,
+                    back: &BTreeSet::new(),
+                    chosen_later: &BTreeSet::new(),
+                    deletes: true,
+                    deleted_from: Some(&base),
+                    keep_replaced: false,
+                    before_write: None,
+                    old_in_doubt: false,
+                    slot: false,
+                    store_stands: false,
+                    brought_back: false,
+                    tried_before: false,
+                    shown: &shown,
+                    shown_alone: &shown,
+                    in_slots: &|_| Vec::new(),
+                    is_layout: &|_| false,
+                    merge: &NoMerge,
+                    now: WallTime(0),
+                },
+            );
+            let gone = in_holon == "A";
+            let writes = if gone { LINES + LINES / depth } else { 0 };
+            assert_eq!(meaning.writes.len(), writes);
+            let visited = VISITED.get();
+            assert!(
+                (LINES..=10 * LINES).contains(&visited),
+                "depth {depth}, {in_holon}: {visited} looks at {LINES} lines"
+            );
+        }
+    }
+
+    // All cases, not drawn ones: only which of the three texts are equal
+    // counts.
+    #[test]
+    fn a_line_of_a_document_that_is_not_loaded_stays_in_the_file() {
+        let page = EntityUri::block("page");
+        let texts = ["1", "2", "3"];
+        let or_none = || texts.into_iter().map(Some).chain([None]);
+        let olds = or_none().flat_map(|base| or_none().map(move |old| (base, old)));
+        for ((base, old), now) in olds.flat_map(|o| texts.map(|now| (o, now))) {
+            let blocks = |text: Option<&str>| {
+                let line = text.map(|text| (0, Some("l"), text));
+                parsed(&page, line.as_slice()).blocks
+            };
+            let [file, base_text, old_text, store] = [Some(now), base, old, None].map(blocks);
+            let [file, base_text, old_text, store] =
+                [&file, &base_text, &old_text, &store].map(|b| Side::new(b));
+            let meaning = meaning(
+                &file,
+                Some(&base_text),
+                Some(&old_text),
+                Some(&store),
+                &BTreeMap::from([(EntityUri::block("l"), LineNow::NotLoaded)]),
+                &[],
+                &Rules {
+                    page_saved_later: false,
+                    back: &BTreeSet::new(),
+                    chosen_later: &BTreeSet::new(),
+                    deletes: true,
+                    deleted_from: Some(&base_text),
+                    keep_replaced: false,
+                    before_write: Some(&old_text),
+                    old_in_doubt: false,
+                    slot: false,
+                    store_stands: false,
+                    brought_back: false,
+                    tried_before: false,
+                    shown: &|_| None,
+                    shown_alone: &|_| None,
+                    in_slots: &|_| Vec::new(),
+                    is_layout: &|_| false,
+                    merge: &NoMerge,
+                    now: WallTime(0),
+                },
+            );
+            let case = format!("base {base:?}, old {old:?}, file {now:?}");
+            assert_eq!(meaning.writes, [], "{case}");
+            assert_eq!(meaning.expects, [], "{case}");
+            assert!(meaning.notes.is_empty(), "{case}: {:?}", meaning.notes);
+            let edited = ![base, old].contains(&Some(now));
+            assert_eq!(meaning.file_loses, edited, "{case}");
         }
     }
 }

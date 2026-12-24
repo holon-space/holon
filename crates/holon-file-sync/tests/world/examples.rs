@@ -10,8 +10,11 @@ use super::case::SaveHow;
 use super::disk::Fault;
 use super::editors::HolonOp;
 use super::editors::TextOp;
+use super::fault_cases::Extra as E;
+use super::notices::gone_with_news;
 use super::property::Start;
 use super::property::Want;
+use super::records::MOST_LOST;
 
 fn holon(op: HolonOp, at: usize) -> Action {
     Action::Holon { op, at, other: 0 }
@@ -174,7 +177,199 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
     deleted_then_edited.extend([RunUntil(Kind::ApplyDecided), holon(HolonOp::Edit, 4), Rest]);
     let mut nonstop = three_stale();
     nonstop.push(Rest);
+    // Both sides edit line 0 and know nothing of the edit of the other one. The
+    // user first makes `from` of it, one word at a time.
+    let one_line =
+        |from: &'static str, outside, in_holon, to: &'static str, copy: Option<&'static str>| {
+            let mut steps = if from.starts_with('*') {
+                vec![holon(HolonOp::EditBold, 0)]
+            } else {
+                vec![]
+            };
+            steps.push(Rest);
+            for _ in 1..from.split(' ').count() {
+                steps.extend([OPEN, typed(TextOp::Append, 0), SAVE, Rest]);
+            }
+            steps.extend([
+                Extra(E::RememberLines),
+                OPEN,
+                typed(outside, 0),
+                holon(in_holon, 0),
+                SAVE,
+                Rest,
+            ]);
+            steps.push(Extra(E::TextIs { from, to }));
+            steps.extend(copy.map(|word| Extra(E::OneCopy(word))));
+            steps
+        };
+    let copy = Want::Has("KeptCopy", |n| matches!(n.what, What::KeptCopy { .. }));
+    let no_copy = Want::Lacks("KeptCopy", |n| matches!(n.what, What::KeptCopy { .. }));
+    let text = |lines| Extra(E::Text { buffer: 0, lines });
+    let (plain, with_comma) = (
+        "- w1 <<l1>>\n  - w2 <<l2>>\n",
+        "- w1, <<l1>>\n  - w2 <<l2>>\n",
+    );
+    let same_change = vec![
+        Rest,
+        OPEN,
+        text(plain),
+        typed(TextOp::Edit, 0),
+        SAVE,
+        Rest,
+        Extra(E::RememberLines),
+        OPEN,
+        text(plain),
+        holon(HolonOp::FirstText, 0),
+        SAVE,
+        Rest,
+        Extra(E::TextIs {
+            from: "w4",
+            to: "w1",
+        }),
+    ];
+    let same_word_and_more = vec![
+        Rest,
+        OPEN,
+        text(plain),
+        typed(TextOp::Edit, 0),
+        SAVE,
+        Rest,
+        Extra(E::RememberLines),
+        OPEN,
+        text(plain),
+        typed(TextOp::Append, 0),
+        holon(HolonOp::FirstText, 0),
+        holon(HolonOp::Append, 0),
+        SAVE,
+        Rest,
+        Extra(E::TextIs {
+            from: "w4",
+            to: "w1 w7",
+        }),
+        Extra(E::OneCopy("w5")),
+    ];
+    let beside_the_word = vec![
+        Rest,
+        OPEN,
+        text(plain),
+        SAVE,
+        Rest,
+        Extra(E::RememberLines),
+        OPEN,
+        text(with_comma),
+        holon(HolonOp::Edit, 0),
+        SAVE,
+        Rest,
+        Extra(E::TextIs {
+            from: "w1",
+            to: "w4",
+        }),
+        Extra(E::OneCopy("w1")),
+    ];
+    let long = "w1 w4 w5 w6 w7 w8 w9 w10 w11";
     vec![
+        (
+            "both sides add a word, each at its end of one line",
+            Start::Both,
+            one_line("w1", TextOp::Append, HolonOp::Prepend, "w5 w1 w4", None),
+            no_copy,
+        ),
+        (
+            "both sides change another word of one line",
+            Start::Both,
+            one_line(
+                "w1 w4",
+                TextOp::EditLast,
+                HolonOp::Prepend,
+                "w6 w1 w5",
+                None,
+            ),
+            no_copy,
+        ),
+        (
+            "both sides change the same word",
+            Start::Both,
+            one_line("w1", TextOp::Edit, HolonOp::Edit, "w5", Some("w4")),
+            copy,
+        ),
+        (
+            "both sides change the same word of several",
+            Start::Both,
+            one_line(
+                "w1 w4",
+                TextOp::EditLast,
+                HolonOp::EditLast,
+                "w1 w6",
+                Some("w5"),
+            ),
+            copy,
+        ),
+        (
+            "an outside edit deletes the word that Holon changes",
+            Start::Both,
+            one_line(
+                "w1 w4",
+                TextOp::CutLast,
+                HolonOp::EditLast,
+                "w1 w6",
+                Some("w1"),
+            ),
+            copy,
+        ),
+        (
+            "Holon deletes the word that an outside edit changes",
+            Start::Both,
+            one_line(
+                "w1 w4",
+                TextOp::EditLast,
+                HolonOp::CutLast,
+                "w1",
+                Some("w5"),
+            ),
+            copy,
+        ),
+        (
+            "both sides make the same change of a word",
+            Start::Both,
+            same_change,
+            no_copy,
+        ),
+        (
+            "both sides type the same word and another one behind it",
+            Start::Both,
+            same_word_and_more,
+            copy,
+        ),
+        (
+            "an outside edit adds a comma to the word that Holon changes",
+            Start::Both,
+            beside_the_word,
+            copy,
+        ),
+        (
+            "both sides add a word beside a bold part",
+            Start::Both,
+            one_line(
+                "*w4*",
+                TextOp::Append,
+                HolonOp::Prepend,
+                "w6 *w4*",
+                Some("w5"),
+            ),
+            copy,
+        ),
+        (
+            "both sides edit a line that is too long for a merge",
+            Start::Both,
+            one_line(
+                long,
+                TextOp::EditLast,
+                HolonOp::Prepend,
+                "w13 w1 w4 w5 w6 w7 w8 w9 w10 w11",
+                Some("w12"),
+            ),
+            copy,
+        ),
         (
             "nonstop typing in Holon on the lines that a take-in changes",
             Start::Both,
@@ -2357,7 +2552,20 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
                 DeleteFile,
                 Rest,
             ],
-            Want::Nothing,
+            Want::Stays("that the page has no file", gone_with_news),
+        ),
+        (
+            "Holon takes its last word back, then the user deletes the file while that write is open",
+            Start::Both,
+            vec![
+                holon(HolonOp::Append, 0),
+                Settle,
+                holon(HolonOp::CutLast, 0),
+                RunUntil(Kind::Change),
+                DeleteFile,
+                Rest,
+            ],
+            Want::Stays("that the page has no file", gone_with_news),
         ),
         (
             "a program saves its old text while a write runs, the user deletes the file, the program saves it again",
@@ -3791,6 +3999,186 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
             Want::Nothing,
         ),
         (
+            "R2SAVED 1: a late word, a second one, then the page is saved with the first one again",
+            Start::Both,
+            [late_twice(), vec![Undo { buffer: 0 }, SAVE, Rest]].concat(),
+            Want::Nothing,
+        ),
+        (
+            "R2SAVED 2: the same, and another program saves the page as it is",
+            Start::Both,
+            [
+                late_twice(),
+                vec![
+                    Open { buffer: 1 },
+                    Save {
+                        buffer: 1,
+                        how: SaveHow::InPlace,
+                    },
+                    Rest,
+                ],
+            ]
+            .concat(),
+            Want::Nothing,
+        ),
+        (
+            "R2SAVED 3: a late word, then the page is saved with the old text of the slot over a word of Holon",
+            Start::Both,
+            vec![
+                OPEN,
+                holon(HolonOp::Edit, 2),
+                Settle,
+                typed(TextOp::Edit, 2),
+                Late { buffer: 0 },
+                Undo { buffer: 0 },
+                SAVE,
+                Rest,
+            ],
+            Want::Nothing,
+        ),
+        (
+            "R2SAVED 6: a program deletes a line late: it stays, and a notice names it",
+            Start::Both,
+            late_deletion(),
+            Want::Stays("LinesStay", |n| {
+                super::notices::lines_stay(n).is_some_and(|l| l.len() == 1)
+            }),
+        ),
+        (
+            "R2SAVED 7: the same, then the person deletes the line in the page",
+            Start::Both,
+            [
+                late_deletion(),
+                vec![OPEN, typed(TextOp::Delete, 1), SAVE, Rest],
+            ]
+            .concat(),
+            Want::Ends("LinesStay", |n| super::notices::lines_stay(n).is_some()),
+        ),
+        (
+            "a person takes a word back in the page while a slot with it writes the store",
+            Start::Both,
+            [late_in_the_window(), vec![Undo { buffer: 0 }, SAVE, Rest]].concat(),
+            Want::Stays("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+        ),
+        (
+            "a person takes a word back in the page while a slot with it writes the store, then a stop",
+            Start::Both,
+            [
+                late_in_the_window(),
+                vec![
+                    Undo { buffer: 0 },
+                    SAVE,
+                    ReleaseKind {
+                        kind: Kind::Apply,
+                        fault: Fault::None,
+                    },
+                    Crash { back: 0 },
+                    Rest,
+                ],
+            ]
+            .concat(),
+            Want::Stays("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+        ),
+        (
+            "a person takes a word back in the page while a slot with it writes the store, and a stop after the copy",
+            Start::Both,
+            [
+                late_in_the_window(),
+                vec![
+                    Undo { buffer: 0 },
+                    SAVE,
+                    ReleaseKind {
+                        kind: Kind::Keep,
+                        fault: Fault::None,
+                    },
+                    Crash { back: 0 },
+                    Rest,
+                ],
+            ]
+            .concat(),
+            Want::Stays("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+        ),
+        (
+            "another program saves the page as it is while a slot writes the store",
+            Start::Both,
+            [
+                late_in_the_window(),
+                vec![
+                    Open { buffer: 1 },
+                    Save {
+                        buffer: 1,
+                        how: SaveHow::InPlace,
+                    },
+                    Rest,
+                ],
+            ]
+            .concat(),
+            Want::Stays("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+        ),
+        (
+            "another program saves the page as it is while a slot writes the store, and a stop after the copy",
+            Start::Both,
+            [
+                late_in_the_window(),
+                vec![
+                    Open { buffer: 1 },
+                    Save {
+                        buffer: 1,
+                        how: SaveHow::InPlace,
+                    },
+                    ReleaseKind {
+                        kind: Kind::Keep,
+                        fault: Fault::None,
+                    },
+                    Crash { back: 0 },
+                    Rest,
+                ],
+            ]
+            .concat(),
+            Want::Stays("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+        ),
+        (
+            "nobody saves the page while a slot writes the store",
+            Start::Both,
+            [late_in_the_window(), vec![Rest]].concat(),
+            Want::Lacks("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+        ),
+        (
+            "a person saves a third word in the page while a slot writes the store",
+            Start::Both,
+            [
+                late_in_the_window(),
+                vec![typed(TextOp::Edit, 2), SAVE, Rest],
+            ]
+            .concat(),
+            Want::Stays("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+        ),
+        (
+            "a person saves the word of the slot in the page too while the slot writes the store",
+            Start::Both,
+            [late_in_the_window(), vec![SAVE, Rest]].concat(),
+            Want::Lacks("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
+        ),
+        (
+            "a line that a late slot text lacks stays, and the page is saved while the slot writes the store",
+            Start::Both,
+            {
+                let mut steps = late_in_the_window();
+                let late = steps.len() - 3;
+                steps.insert(late, typed(TextOp::Delete, 1));
+                steps.extend([
+                    Open { buffer: 1 },
+                    Save {
+                        buffer: 1,
+                        how: SaveHow::InPlace,
+                    },
+                    Rest,
+                ]);
+                steps
+            },
+            Want::Stays("LinesStay", |n| super::notices::lines_stay(n).is_some()),
+        ),
+        (
             "a program saves a word late over the line it read, saves the page, takes the word back and saves late again",
             Start::Both,
             [
@@ -3976,7 +4364,12 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
                     buffer: 2,
                     how: SaveHow::EmptyThenWrite,
                 },
-                // Runs the core to rest; the second half of the save waits.
+                // Runs the core past the listing, then to rest; the second half
+                // of the save waits.
+                Maybe(&ReleaseKind {
+                    kind: Kind::List,
+                    fault: Fault::Before,
+                }),
                 Maybe(&ReleaseKind {
                     kind: Kind::List,
                     fault: Fault::Before,
@@ -4505,6 +4898,116 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
             ],
             Want::Nothing,
         ),
+        (
+            "Holon deletes a line and brings it back between the two halves of a save that typed over it",
+            Start::Both,
+            back_in_half(SaveHow::DeleteCreate),
+            Want::Nothing,
+        ),
+        (
+            "Holon deletes a line and brings it back while a save that typed over it has emptied the file",
+            Start::Both,
+            back_in_half(SaveHow::EmptyThenWrite),
+            Want::Nothing,
+        ),
+        (
+            "an old buffer saves over a new title, empties the file, another program puts an empty file at the path, and the old buffer saves again",
+            Start::FileOnly,
+            vec![
+                OPEN,
+                holon(HolonOp::Title, 0),
+                ReleaseKind {
+                    kind: Kind::LookAtSlot,
+                    fault: Fault::Before,
+                },
+                SAVE,
+                Save {
+                    buffer: 0,
+                    how: SaveHow::EmptyThenWrite,
+                },
+                Open { buffer: 2 },
+                Save {
+                    buffer: 2,
+                    how: SaveHow::Rename,
+                },
+                SAVE,
+            ],
+            Want::Nothing,
+        ),
+        (
+            "after a stop the second half of an old save writes the old title over a new one",
+            Start::Both,
+            old_title_after_a_stop(Fault::After),
+            Want::Nothing,
+        ),
+    ]
+}
+
+/// Program 0 types over the last line and saves the first half; Holon deletes
+/// the line and brings it back; the rest ends the save.
+fn back_in_half(how: SaveHow) -> Vec<Action> {
+    use Action::*;
+    vec![
+        OPEN,
+        typed(TextOp::Edit, 2),
+        Save { buffer: 0, how },
+        holon(HolonOp::Delete, 2),
+        holon(HolonOp::BringBack, 0),
+        Rest,
+    ]
+}
+
+/// Two programs save late into their slots; program 1 begins a save in two
+/// halves, Holon sets a title, the write of Holon ends, its records are saved
+/// with the end `records`, and a stop comes.
+pub fn old_title_after_a_stop(records: Fault) -> Vec<Action> {
+    use Action::*;
+
+    use super::fault_cases::Extra as X;
+    let typed = |buffer| Type {
+        buffer,
+        op: TextOp::Edit,
+        at: 0,
+        other: 0,
+    };
+    let damage = DamagePage {
+        at: 1,
+        lines_gone: false,
+    };
+    vec![
+        OPEN,
+        holon(HolonOp::Edit, 0),
+        Settle,
+        Open { buffer: 1 },
+        holon(HolonOp::Edit, 0),
+        Settle,
+        Rest,
+        damage.clone(),
+        typed(0),
+        Late { buffer: 0 },
+        Extra(X::Pass { ms: 2000 }),
+        typed(1),
+        Late { buffer: 1 },
+        Extra(X::Pass { ms: 0 }),
+        typed(0),
+        Late { buffer: 0 },
+        Extra(X::SlotsWait { older: 0, newer: 1 }),
+        damage,
+        Save {
+            buffer: 1,
+            how: SaveHow::DeleteCreate,
+        },
+        holon(HolonOp::Title, 0),
+        SAVE,
+        ReleaseKind {
+            kind: Kind::LookAtSlot,
+            fault: Fault::Before,
+        },
+        Release {
+            at: 0,
+            fault: records,
+        },
+        Crash { back: 0 },
     ]
 }
 
@@ -4627,6 +5130,45 @@ fn late_word_on_its_own_line() -> Vec<Action> {
         holon(HolonOp::SetShown, 0),
     ]);
     steps
+}
+
+/// Program 0 saves a word late into its slot; Holon takes it in and writes the
+/// page; then program 0 saves another word there.
+fn late_twice() -> Vec<Action> {
+    use Action::*;
+    vec![
+        OPEN,
+        holon(HolonOp::Edit, 0),
+        Settle,
+        typed(TextOp::Edit, 2),
+        Late { buffer: 0 },
+        Pass { ms: 3_000 },
+        typed(TextOp::Edit, 2),
+        Late { buffer: 0 },
+    ]
+}
+
+/// The same, up to the moment when the job of the second word changes the
+/// store.
+fn late_in_the_window() -> Vec<Action> {
+    use Action::*;
+    let mut steps = late_twice();
+    // The next look at the slot comes 300 s after its first save.
+    steps.extend([Pass { ms: 298_500 }, RunUntil(Kind::Apply)]);
+    steps
+}
+
+/// Program 0 deletes a line, and its save comes off into a slot.
+fn late_deletion() -> Vec<Action> {
+    use Action::*;
+    vec![
+        OPEN,
+        typed(TextOp::Delete, 1),
+        holon(HolonOp::Edit, 0),
+        Settle,
+        Late { buffer: 0 },
+        Rest,
+    ]
 }
 
 /// Programs 0 and 1 read the line `at`; both type over it and save late
@@ -4760,4 +5302,44 @@ pub fn save_delete_save(other: bool, late: bool) -> Vec<Action> {
         Rest,
     ];
     [open, rest].concat()
+}
+
+/// The last commits of the records are gone at a start.
+pub fn older_records() -> Vec<(String, Start, Vec<Action>, Want)> {
+    use Action::*;
+    let mut cases = Vec::new();
+    for commits in 1..=MOST_LOST {
+        let lost = CrashOldRecords { commits };
+        for (name, mut steps, want) in [
+            (
+                "nothing else changed after a take-in",
+                vec![Rest, OPEN, typed(TextOp::Edit, 0), SAVE, Rest],
+                Want::Nothing,
+            ),
+            (
+                "nothing else changed after a write",
+                vec![Rest, holon(HolonOp::Edit, 0), Rest],
+                Want::Nothing,
+            ),
+            (
+                "Holon deletes a line, and the file is written",
+                vec![Rest, holon(HolonOp::Delete, 1), Rest],
+                Want::Nothing,
+            ),
+            (
+                "an outside edit deletes a line",
+                vec![Rest, OPEN, typed(TextOp::Delete, 1), SAVE, Rest],
+                Want::Nothing,
+            ),
+        ] {
+            steps.extend([lost.clone(), Rest]);
+            cases.push((
+                format!("the records lose {commits} commits: {name}"),
+                Start::Both,
+                steps,
+                want,
+            ));
+        }
+    }
+    cases
 }

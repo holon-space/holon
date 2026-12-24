@@ -39,7 +39,7 @@ pub const LIMIT: usize = 3;
 /// The texts of the kept copies that a notice names.
 pub fn noticed_copies<'d>(disk: &'d SimDisk, notices: &[Notice]) -> Vec<&'d str> {
     let copy = |n: &Notice| match &n.what {
-        What::KeptCopy { at } => disk.text(at.as_str()),
+        What::KeptCopy { at, .. } => disk.text(at.as_str()),
         _ => None,
     };
     notices.iter().filter_map(copy).collect()
@@ -78,12 +78,12 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             &[EarlierWord],
         ),
         (
-            "a program saves the synced word over the page beside two slots, then Holon has a bad text",
+            "a program saves the synced word over the page",
             Both,
             &[EarlierWord],
         ),
         (
-            "a program saves the synced word over the page, then Holon has a bad text",
+            "a program exchanges the page for one with the synced word",
             Both,
             &[EarlierWord],
         ),
@@ -189,7 +189,36 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
         ),
         (
             "a slot gets a line without its task, and Holon deleted this line",
-            Outline,
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "R2SAVED 1: a late word, a second one, then the page is saved with the first one again",
+            Both,
+            &[EarlierWord],
+        ),
+        (
+            "a person takes a word back in the page while a slot with it writes the store",
+            Both,
+            &[EarlierWord],
+        ),
+        (
+            "another program saves the page as it is while a slot writes the store",
+            Both,
+            &[NeedlessNotice],
+        ),
+        // The disk shows the same as in the case before, where a person took a
+        // word back: the core cannot tell them apart.
+        (
+            "R2SAVED 2: the same, and another program saves the page as it is",
+            Both,
+            &[NeedlessNotice],
+        ),
+        // The same bytes as an undo in the page: the word of the slot goes to
+        // a copy.
+        (
+            "a program saves the text of its open over a word that another one saved late into its slot",
+            Both,
             &[NeedlessNotice],
         ),
         (
@@ -247,10 +276,15 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             Both,
             &[NeedlessNotice],
         ),
-        ("the same at once", Outline, &[NeedlessNotice]),
+        ("the same at once", Both, &[NeedlessNotice]),
+        (
+            "a slot without a readable old text has a line that Holon deleted",
+            Both,
+            &[NeedlessNotice],
+        ),
         (
             "two programs save one line late, and one pastes a line with its id and saves over the page",
-            Outline,
+            Both,
             &[NeedlessNotice],
         ),
     ];

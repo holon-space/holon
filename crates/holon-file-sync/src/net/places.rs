@@ -5,7 +5,10 @@ use holon_net::exec::Content;
 
 use crate::file_port::DiskSeen;
 use crate::record::Base;
+use crate::record::Row;
+use crate::record::Wait;
 use crate::types::Shown;
+use crate::types::Stamp;
 use crate::types::TextHash;
 
 pub const VAULT: &str = "vault";
@@ -26,31 +29,59 @@ pub const LISTED: &str = "ListedPage";
 pub const LOOK_AGAIN: &str = "LookAgain";
 /// `at`: a program can still write into the page that Holon wrote.
 pub const SETTLES: &str = "Settles";
-/// `seen` (see [`seen`]), `stamp`, `look`: the number of this look.
+/// `seen` (see [`seen`]), `stamp`, `look`: the number of this look,
+/// `backlog` 1|0: only the first look of the start saw the file. `page`: the
+/// page that the text names; "": none, or no text.
 pub const ON_DISK: &str = "OnDisk";
+/// `files`, one per line: the last look at them gave a text that names this
+/// page, and none of them went since.
+pub const SHOWN: &str = "Shown";
 /// `page`, `base` (as `seen`), `open`, `open_slot`, `marked`, `refused_saw`,
 /// `refused_page`, `taken` (the page number that the file was last written at,
-/// or found equal to), `owes` 1|0: written only after the save of the
-/// records.
+/// or found equal to), `owes` 1|0, `beside` (of a refused copy: the file that
+/// has the page; "": none), `waits` (see [`wait_lines`]), `again` 1|0 (its
+/// waits are from before the first looks of this start), `waits_since` and
+/// `waits_until` (ms awake; "": no line waits for a time): written only after
+/// the save of the records. Only `ended`: the record ended, and the row goes at
+/// once.
 pub const RECORD: &str = "Record";
+/// `at` (ms awake), of the vault: the last look that found a file gone or with
+/// the text of another page.
+pub const LAST_LEFT: &str = "LastLeft";
+/// `at`, of the vault: the next listing that can prove files gone. "": only
+/// after a listing that could read each folder.
+pub const PROOF_OWED: &str = "ProofOwed";
+/// Of the vault. `at` (ms awake): the start of the last listing that proves a
+/// file gone when it does not name it. `unread` 1|0: a listing found a file
+/// whose text no look gave since.
+pub const PROOF: &str = "Proof";
+/// `pending` 1|0, per page: it stays without a file. `at`: the file that took
+/// the page with it, while the page still has to leave the store; "": the page
+/// stays.
+pub const NO_FILE: &str = "NoFile";
 /// `file`.
 pub const HOME: &str = "Home";
 /// `pending` 1|0: a listed file can be the home of a page without the net
 /// knowing it, so no page gets its first file now.
 pub const HOME_WAITS: &str = "HomeWaits";
 /// `no`: bumped for each change of the store that the page saw;
-/// [`NO_PAGE`]: no file names this page any more.
+/// [`NO_PAGE`]: no file names this page any more. `edited` 1|0: the user
+/// changed it on this device since the start.
 pub const PAGE_NOW: &str = "PageNow";
 pub const NO_PAGE: &str = "-";
 /// `file` ("" = none), `look`, `page_no`, `until` ("" = no time): a job of this
 /// subject ended without a change and is not started again before one of them
 /// moved. `damaged`, `damaged_no`: the damaged page that it read ("" = none),
-/// and the change of this page before the read.
+/// and the change of this page before the read. `alone`, `synced` (see
+/// [`pages_synced`]): as in the input of the job.
 pub const WAITED_FILE: &str = "WaitedFile";
 pub const WAITED_PAGE: &str = "WaitedPage";
+/// Per page, of the job that decides about a page that lost its file.
+pub const WAITED_LOST: &str = "WaitedLost";
 /// `pending` 1|0, `doc`, `no`, `at`: changes of records that wait for their
-/// save, and before it for a save of `doc` that holds `no`. Subject: the file,
-/// or [`NOTES`].
+/// save, and before it for a save of `doc` that holds `no`, and for those of
+/// `also` ("doc no", one per line). Subject: each file and page that the save
+/// is about, or [`NOTES`]; `key`: the one of them that starts it.
 pub const UNSAVED: &str = "Unsaved";
 pub const NOTES: &str = "\0notes";
 /// `no`, per document of the store.
@@ -76,6 +107,12 @@ pub const SLOT_FREE: &str = "SlotFree";
 pub const PAGE_SLOTS: &str = "PageSlots";
 /// `at` (ms awake).
 pub const LAST_WRITE: &str = "LastWrite";
+/// `line`: the line of the last write, the last file of the backlog or the last
+/// slot that was only compared.
+pub const LAST_TURN: &str = "LastTurn";
+/// `no`: the highest number of the store that went into this line, per line
+/// and document.
+pub const LAST_NEED: &str = "LastNeed";
 /// `pending` 1|0, `at`, and what the last try read: `seen`, `page_no`
 /// ("" = no try yet). The next try comes at `at`, or when one of them moved.
 pub const ANSWER: &str = "Answer";
@@ -153,6 +190,19 @@ pub fn seen(disk: &DiskSeen) -> String {
     }
 }
 
+/// The stamp that [`stamp`] wrote for a text.
+pub fn stamp_of(text: &str) -> Stamp {
+    let parts: Vec<&str> = text.split('/').collect();
+    let [ns, size, inode] = parts[..] else {
+        panic!("file sync net: {text:?} is no stamp of a text")
+    };
+    Stamp {
+        modified_ns: ns.parse().expect("the time of a stamp is a number"),
+        size: size.parse().expect("the size of a stamp is a number"),
+        inode: inode.parse().expect("the inode of a stamp is a number"),
+    }
+}
+
 pub fn stamp(disk: &DiskSeen) -> String {
     match disk {
         DiskSeen::Text(Shown { stamp, .. }) | DiskSeen::CutInLetter(Shown { stamp, .. }) => {
@@ -191,6 +241,104 @@ pub fn shows_refused(refused_saw: &str, seen: &str) -> bool {
 /// A refusal of a text ends when the file shows another one.
 pub fn refusal_counts(refused_saw: &str, seen: &str) -> bool {
     refused_saw.is_empty() || shows_refused(refused_saw, seen)
+}
+
+/// One line for each wait: the place of the row, the hash that it held ("":
+/// none), and its subject.
+pub fn wait_lines(waits: &[Wait]) -> String {
+    let line = |wait: &Wait| {
+        let (place, subject) = match &wait.row {
+            Row::OnDisk(file) => (ON_DISK, file.as_str()),
+            Row::Record(file) => (RECORD, file.as_str()),
+            Row::Slot(slot) => (SLOT, slot.0.as_str()),
+            Row::Page(page) => (HOME, page.as_str()),
+        };
+        let held = wait.held.as_ref().map(hex).unwrap_or_default();
+        format!("{place} {held} {subject}")
+    };
+    waits.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+type RowOf<'a> = dyn FnMut(&str, &str, &str) -> Option<String> + 'a;
+
+/// What each row that a wait of `file` names held, and what it holds now: the
+/// text of a file, of its last sync with the marks, or decided in a slot.
+/// `pages`: the waits for the file of another page, which a write ends; else
+/// those of a take-in.
+/// Reads only these rows.
+fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, String)> {
+    let waits = row(RECORD, file, "waits").unwrap_or_default();
+    let lines = waits.lines().map(|line| {
+        let mut parts = line.splitn(3, ' ');
+        let mut part = || parts.next().expect("a wait has three parts").to_string();
+        (part(), part(), part())
+    });
+    let lines = lines.filter(|(place, ..)| (place == HOME) == pages);
+    let synced = |row: &mut RowOf<'_>, file: &str| {
+        row(RECORD, file, "synced").map(|hash| format!("t:{hash}"))
+    };
+    let now = |(place, held, subject): (String, String, String)| {
+        let now = match place.as_str() {
+            ON_DISK => row(ON_DISK, &subject, "seen"),
+            RECORD => synced(row, &subject),
+            SLOT => row(SLOT, &subject, "decided"),
+            HOME => row(HOME, &subject, "file")
+                .filter(|home| !home.is_empty())
+                .and_then(|home| synced(row, &home)),
+            other => panic!("no wait is for {other}"),
+        };
+        let hash = now.as_deref().and_then(|now| {
+            now.strip_prefix("t:")
+                .or_else(|| now.strip_prefix("cut:"))
+                .or_else(|| Some(now.split_once('|')?.1))
+        });
+        (held, hash.unwrap_or_default().to_string())
+    };
+    lines.map(now).collect()
+}
+
+/// A row that the take-in of `file` waits for changed, or a start came. Without
+/// a text there is nothing to ask again; a file that comes back has a new look.
+pub fn wait_ended(mut row: impl FnMut(&str, &str, &str) -> Option<String>, file: &str) -> bool {
+    let rows = waited_rows(&mut row, file, false);
+    if rows.is_empty() || row(PHASE, VAULT, "phase").as_deref() == Some("start") {
+        return false;
+    }
+    let seen = row(ON_DISK, file, "seen");
+    let has_text = seen.is_some_and(|seen| seen.starts_with("t:") || seen.starts_with("cut:"));
+    if planted_faults::fault!(
+        "holon-file-sync::a-file-without-a-text-asks-again-after-its-wait",
+        !has_text,
+        false
+    ) {
+        return false;
+    }
+    let again = planted_faults::fault!(
+        "holon-file-sync::a-wait-from-before-a-start-is-not-asked-again",
+        row(RECORD, file, "again").as_deref() == Some("1"),
+        false
+    );
+    again
+        || planted_faults::fault!(
+            "holon-file-sync::a-wait-does-not-end-when-its-row-changes",
+            rows.iter().any(|(held, now)| held != now),
+            false
+        )
+}
+
+/// The file of a page that the write of `file` waits for has another last
+/// sync: the ones of all these pages now. "": none changed.
+pub fn pages_synced(mut row: impl FnMut(&str, &str, &str) -> Option<String>, file: &str) -> String {
+    let rows = waited_rows(&mut row, file, true);
+    if !planted_faults::fault!(
+        "holon-file-sync::a-write-waits-though-the-file-of-the-other-page-has-the-line",
+        rows.iter().any(|(held, now)| held != now),
+        false
+    ) {
+        return String::new();
+    }
+    let now: Vec<String> = rows.into_iter().map(|(_, now)| format!("{now};")).collect();
+    now.concat()
 }
 
 pub fn flag(b: bool) -> String {

@@ -78,6 +78,25 @@ pub struct ParseResult {
     pub headline_drawers: HashMap<EntityUri, Vec<(String, String)>>,
 }
 
+/// An org file as it stands, without the check that its ids form a tree: one
+/// id can stand at more than one line, or be the page's.
+pub struct OrgLines {
+    pub document: Block,
+    /// In the order of the file.
+    pub lines: Vec<OrgLine>,
+}
+
+pub struct OrgLine {
+    /// 1 for a child of the page. It alone names the parent: an id in
+    /// `block.parent_id` can stand at more than one line.
+    pub depth: usize,
+    /// The file writes this id; else the parse made it.
+    pub has_id: bool,
+    /// The `:PROPERTIES:` lines as in [`ParseResult::headline_drawers`].
+    pub drawer: Vec<(String, String)>,
+    pub block: Block,
+}
+
 /// The task-keyword config the file's keyword lines declare, as `A,B|C,D`:
 /// every TYP_TODO, TODO and SEQ_TODO keyword element, in org's order.
 fn parse_todo_keywords_config(content: &str) -> Option<String> {
@@ -347,6 +366,73 @@ pub fn parse_org_file_with(
     root: &Path,
     classifier: &holon_api::link_parser::LinkTargetClassifier,
 ) -> Result<ParseResult> {
+    let OrgLines { document, lines } =
+        parse_org_lines(path, content, parent_dir_id, root, classifier)?;
+    let mut blocks = Vec::new();
+    let mut headlines_needing_ids = Vec::new();
+    let mut headline_drawers = HashMap::new();
+    for line in lines {
+        if !line.has_id && line.block.content_type.is_heading() {
+            headlines_needing_ids.push(line.block.id.id().to_string());
+        }
+        if !line.drawer.is_empty() {
+            headline_drawers.insert(line.block.id.clone(), line.drawer);
+        }
+        blocks.push(line.block);
+    }
+
+    // Parse boundary (F8, dogfood 2026-07-21): a single file must project to a
+    // valid FOREST. Every block id must be distinct from the document id and
+    // from every other block id in the file. A duplicate id makes a block its
+    // own ancestor -- the classic case is a doc `#+ID:` equal to a heading
+    // `:ID:`, which sets `block.parent_id == block.id` (a self-parent 1-cycle);
+    // two headings sharing an `:ID:` likewise tie one identity to two nodes.
+    // Downstream the recursive `focus_descendants` tree projection walks
+    // `child.parent_id = fd.id` with no cycle guard, so a self-parent recurses
+    // without bound -- boot stack-overflow that kills the whole app. Parse,
+    // don't validate: reject the malformed file HERE with an enriched error so
+    // the ingest boundary quarantines it (loud + disclosed, other files keep
+    // syncing) instead of writing the cyclic row the projection then crashes
+    // on.
+    reject_id_cycles(
+        path,
+        &document,
+        &blocks,
+        if parse_file_drawer_from_content(content)
+            .as_deref()
+            .and_then(drawer_id)
+            .is_some()
+        {
+            "the document root (file-level :PROPERTIES: :ID:)"
+        } else {
+            "the document root (#+ID:)"
+        },
+    )?;
+
+    // Sibling order is conveyed positionally — blocks are pushed in document
+    // DFS order, so the org sync controller derives each block's
+    // `after_block_id` from that order and the order owner mints the
+    // `sort_key` on create (`place`/`new_child_anchor` for SqlOnly, the Loro
+    // fractional index projected to SQL for Loro mode). The parser must NOT
+    // mint keys: a second key generator here (`gen_n_keys`) lived in a
+    // different value space than the owner's, so the two disagreed on order.
+    Ok(ParseResult {
+        document,
+        blocks,
+        headlines_needing_ids,
+        headline_drawers,
+    })
+}
+
+/// The lines of an org file with their ids as written, for a caller that
+/// settles doubled ids itself.
+pub fn parse_org_lines(
+    path: &Path,
+    content: &str,
+    parent_dir_id: &EntityUri,
+    root: &Path,
+    classifier: &holon_api::link_parser::LinkTargetClassifier,
+) -> Result<OrgLines> {
     // Use the file stem (no extension) as the page title. The reference model
     // and PBT downstream consumers all normalize on stem.
     // ALLOW(fallback): file stem is a deterministic title source, not a
@@ -477,9 +563,7 @@ pub fn parse_org_file_with(
     }
 
     // Extract blocks (headlines)
-    let mut blocks = Vec::new();
-    let mut headlines_needing_ids = Vec::new();
-    let mut headline_drawers = HashMap::new();
+    let mut lines = Vec::new();
     let mut sequence_counter = 0i64;
 
     // Extract done keywords for TaskState categorization
@@ -537,8 +621,9 @@ pub fn parse_org_file_with(
         top_section.sources,
         top_section.image_paths,
         &file_id,
+        1,
         &mut sequence_counter,
-        &mut blocks,
+        &mut lines,
         None,
     )?;
 
@@ -546,53 +631,16 @@ pub fn parse_org_file_with(
         doc.headlines(),
         file_id.as_str(), // Top-level headlines have document as parent
         0,
+        1,
         &file_id,
         &mut sequence_counter,
-        &mut blocks,
-        &mut headlines_needing_ids,
-        &mut headline_drawers,
+        &mut lines,
         &done_kws,
         classifier,
         None,
     )?;
 
-    // Parse boundary (F8, dogfood 2026-07-21): a single file must project to a
-    // valid FOREST. Every block id must be distinct from the document id and
-    // from every other block id in the file. A duplicate id makes a block its
-    // own ancestor -- the classic case is a doc `#+ID:` equal to a heading
-    // `:ID:`, which sets `block.parent_id == block.id` (a self-parent 1-cycle);
-    // two headings sharing an `:ID:` likewise tie one identity to two nodes.
-    // Downstream the recursive `focus_descendants` tree projection walks
-    // `child.parent_id = fd.id` with no cycle guard, so a self-parent recurses
-    // without bound -- boot stack-overflow that kills the whole app. Parse,
-    // don't validate: reject the malformed file HERE with an enriched error so
-    // the ingest boundary quarantines it (loud + disclosed, other files keep
-    // syncing) instead of writing the cyclic row the projection then crashes
-    // on.
-    reject_id_cycles(
-        path,
-        &document,
-        &blocks,
-        if drawer_carries_id {
-            "the document root (file-level :PROPERTIES: :ID:)"
-        } else {
-            "the document root (#+ID:)"
-        },
-    )?;
-
-    // Sibling order is conveyed positionally — blocks are pushed in document
-    // DFS order, so the org sync controller derives each block's
-    // `after_block_id` from that order and the order owner mints the
-    // `sort_key` on create (`place`/`new_child_anchor` for SqlOnly, the Loro
-    // fractional index projected to SQL for Loro mode). The parser must NOT
-    // mint keys: a second key generator here (`gen_n_keys`) lived in a
-    // different value space than the owner's, so the two disagreed on order.
-    Ok(ParseResult {
-        document,
-        blocks,
-        headlines_needing_ids,
-        headline_drawers,
-    })
+    Ok(OrgLines { document, lines })
 }
 
 /// A headline the parser refuses, named as the author wrote it: by its title
@@ -960,8 +1008,9 @@ fn emit_section_children(
     sources: Vec<SectionSource>,
     image_paths: Vec<String>,
     parent: &EntityUri,
+    depth: usize,
     sequence_counter: &mut i64,
-    output: &mut Vec<Block>,
+    output: &mut Vec<OrgLine>,
     template: Option<&TemplateVars>,
 ) -> anyhow::Result<()> {
     let now = holon_api::clock::now_millis();
@@ -979,11 +1028,12 @@ fn emit_section_children(
     {
         // Extract :id from header args if present (preserves ID across
         // round-trips) Otherwise fall back to stable ID based on parent + index
-        let src_id = source_block
+        let written_id = source_block
             .header_args
             .remove("id")
-            .and_then(|v| v.as_string().map(|s| s.to_string()))
-            .unwrap_or_else(|| format!("{}::src::{}", parent_bare, src_index));
+            .and_then(|v| v.as_string().map(|s| s.to_string()));
+        let has_id = written_id.is_some();
+        let src_id = written_id.unwrap_or_else(|| format!("{}::src::{}", parent_bare, src_index));
 
         let src_sequence = *sequence_counter;
         *sequence_counter += 1;
@@ -1144,7 +1194,12 @@ fn emit_section_children(
                 serde_json::to_string(&lines).expect("source lines serialize to JSON"),
             );
         }
-        output.push(src_block);
+        output.push(OrgLine {
+            depth,
+            has_id,
+            drawer: Vec::new(),
+            block: src_block,
+        });
     }
 
     // Create child Block entities for each image link
@@ -1157,7 +1212,12 @@ fn emit_section_children(
         img_block.set_sequence(img_sequence);
         img_block.created_at = now;
         img_block.updated_at = now;
-        output.push(img_block);
+        output.push(OrgLine {
+            depth,
+            has_id: false,
+            drawer: Vec::new(),
+            block: img_block,
+        });
     }
     Ok(())
 }
@@ -1172,11 +1232,10 @@ fn process_headlines(
     headlines: impl Iterator<Item = Headline>,
     parent_id: &str,
     parent_level: i64,
+    depth: usize,
     file_id: &EntityUri,
     sequence_counter: &mut i64,
-    output: &mut Vec<Block>,
-    needs_id: &mut Vec<String>,
-    drawers: &mut HashMap<EntityUri, Vec<(String, String)>>,
+    output: &mut Vec<OrgLine>,
     done_keywords: &[String],
     classifier: &holon_api::link_parser::LinkTargetClassifier,
     template: Option<&TemplateVars>,
@@ -1186,11 +1245,10 @@ fn process_headlines(
             &headline,
             parent_id,
             parent_level,
+            depth,
             file_id,
             sequence_counter,
             output,
-            needs_id,
-            drawers,
             done_keywords,
             classifier,
             template,
@@ -1200,11 +1258,10 @@ fn process_headlines(
             headline.headlines(),
             &id,
             level,
+            depth + 1,
             file_id,
             sequence_counter,
             output,
-            needs_id,
-            drawers,
             done_keywords,
             classifier,
             scope.as_deref(),
@@ -1222,11 +1279,10 @@ fn headline_rows<'t>(
     headline: &Headline,
     parent_id: &str,
     parent_level: i64,
+    depth: usize,
     file_id: &EntityUri,
     sequence_counter: &mut i64,
-    output: &mut Vec<Block>,
-    needs_id: &mut Vec<String>,
-    drawers: &mut HashMap<EntityUri, Vec<(String, String)>>,
+    output: &mut Vec<OrgLine>,
     done_keywords: &[String],
     classifier: &holon_api::link_parser::LinkTargetClassifier,
     template: Option<&'t TemplateVars>,
@@ -1252,9 +1308,6 @@ fn headline_rows<'t>(
         })?
         .as_str()
         .to_string();
-    if needs_write {
-        needs_id.push(id.clone());
-    }
 
     let HeadlineReading {
         keyword,
@@ -1514,13 +1567,10 @@ fn headline_rows<'t>(
         after: blank_lines_after_headline(headline),
     });
 
-    let lines: Vec<_> = drawer_entries(headline)
+    let drawer = drawer_entries(headline)
         .into_iter()
         .map(|(key, value, _)| (key, value))
         .collect();
-    if !lines.is_empty() {
-        drawers.insert(block.id.clone(), lines);
-    }
 
     // Store ID in properties (extract_properties filters it out since it's used
     // for block.id)
@@ -1553,7 +1603,12 @@ fn headline_rows<'t>(
         }
     }
 
-    output.push(block);
+    output.push(OrgLine {
+        depth,
+        has_id: !needs_write,
+        drawer,
+        block,
+    });
 
     // Source-block + image children (shared with the document top-level
     // pass in `parse_org_file`).
@@ -1561,6 +1616,7 @@ fn headline_rows<'t>(
         sources,
         section.image_paths,
         &EntityUri::block(&id),
+        depth + 1,
         sequence_counter,
         output,
         scope,

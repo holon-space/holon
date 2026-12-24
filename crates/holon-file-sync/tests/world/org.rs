@@ -15,6 +15,7 @@ use holon_api::RenderLoss;
 use holon_api::Rendered;
 use holon_api::Value;
 use holon_api::block::Block;
+use holon_api::link_parser::LinkTargetClassifier;
 use holon_file_sync::format::Follows;
 use holon_file_sync::format::Format;
 use holon_file_sync::format::FormatVersion;
@@ -23,12 +24,13 @@ use holon_file_sync::store_port::BlockWrite;
 use holon_file_sync::store_port::Place;
 use holon_file_sync::store_port::StoredBlock;
 use holon_file_sync::types::FileKey;
+use holon_file_sync::types::LineId;
 use holon_file_sync::types::PageId;
 use holon_file_sync::types::Reason;
 use holon_file_sync::types::TextHash;
 use holon_org_format::OrgRenderer;
 use holon_org_format::org_props;
-use holon_org_format::parse_org_file;
+use holon_org_format::parse_org_lines;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
@@ -37,7 +39,10 @@ use proptest::test_runner::TestRunner;
 use super::format::Outline;
 use super::format::OutlineFormat;
 use super::format::OutlineLine;
+use super::format::SECOND;
 use super::format::SHOWN;
+use super::format::TOP;
+use super::format::TYPED_NAME;
 use super::format::has_title_line;
 use super::format::read_outline;
 use super::format::root;
@@ -80,8 +85,14 @@ impl Format for OrgFormat {
     }
 
     fn parse(&self, file: &FileKey, text: &str) -> Result<Parsed, Reason> {
-        let read =
-            parse_org_file(&disk_path(file), text, &root(), Path::new(VAULT)).map_err(reason)?;
+        let read = parse_org_lines(
+            &disk_path(file),
+            text,
+            &root(),
+            Path::new(VAULT),
+            &LinkTargetClassifier::default(),
+        )
+        .map_err(reason)?;
         let page_id = read.document.id.clone();
         let mut without_id = BTreeSet::new();
         if page_id.is_file() {
@@ -99,8 +110,11 @@ impl Format for OrgFormat {
             None => name.to_string(),
         };
         let tag = blake_tag(file.as_str());
-        let mut fixed: BTreeMap<EntityUri, EntityUri> = BTreeMap::new();
+        // The last block seen at each depth.
+        let mut parents = vec![page_id.clone()];
         let mut last_child: BTreeMap<EntityUri, EntityUri> = BTreeMap::new();
+        let mut seconds = BTreeMap::new();
+        let mut written = BTreeSet::from([page_id.clone()]);
         let mut blocks = vec![StoredBlock {
             block: without_position(page),
             place: Place {
@@ -108,23 +122,24 @@ impl Format for OrgFormat {
                 after: None,
             },
         }];
-        for (n, mut block) in read.blocks.into_iter().enumerate() {
+        for (n, line) in read.lines.into_iter().enumerate() {
+            let mut block = line.block;
             if !block.content_type.is_heading() {
                 return Err(Reason(format!("{} is no headline", block.id)));
             }
-            if read
-                .headlines_needing_ids
-                .iter()
-                .any(|id| id == block.id.id())
-            {
+            if !line.has_id || !written.insert(block.id.clone()) {
                 let id = EntityUri::block(&format!("f{tag}-{n}-{}", blake_tag(&block.content)));
-                without_id.insert(id.clone());
-                fixed.insert(std::mem::replace(&mut block.id, id.clone()), id);
+                let in_text = std::mem::replace(&mut block.id, id.clone());
+                if line.has_id {
+                    seconds.insert(id, in_text);
+                } else {
+                    without_id.insert(id);
+                }
             }
-            if let Some(parent) = fixed.get(&block.parent_id) {
-                block.parent_id = parent.clone();
-            }
-            let parent = block.parent_id.clone();
+            parents.truncate(line.depth);
+            let parent = parents[line.depth - 1].clone();
+            parents.push(block.id.clone());
+            block.parent_id = parent.clone();
             let after = last_child.insert(parent.clone(), block.id.clone());
             blocks.push(StoredBlock {
                 block: without_position(block),
@@ -135,6 +150,7 @@ impl Format for OrgFormat {
             page: (!page_id.is_file()).then_some(page_id),
             blocks,
             without_id,
+            seconds,
         })
     }
 
@@ -168,6 +184,14 @@ impl Format for OrgFormat {
             }
         }
         Ok(rendered)
+    }
+
+    fn ids_in(&self, text: &str) -> BTreeSet<LineId> {
+        text.lines()
+            .filter_map(|l| l.strip_prefix("#+ID: ").or_else(|| l.strip_prefix(":ID: ")))
+            .filter(|id| !id.is_empty())
+            .map(EntityUri::block)
+            .collect()
     }
 
     fn follows(&self, _: &FileKey, text: &str) -> Follows {
@@ -226,11 +250,35 @@ const LONE_TEXT: &str = "?";
 /// its two lines in the other order.
 pub fn read_org_file(text: &str) -> Result<OrgFile, String> {
     let mut file = OrgFile::default();
+    let text = match text.strip_prefix(":PROPERTIES:\n") {
+        Some(rest) => {
+            let (drawer, rest) = rest.split_once(":END:\n").ok_or("a drawer without :END:")?;
+            for raw in drawer.lines() {
+                let (slot, value) = match raw.split_once(": ") {
+                    Some((":p", value)) => (&mut file.outline.shown, value),
+                    Some((":q", value)) => (&mut file.outline.second, value),
+                    _ => return Err(format!("{raw:?} is no property of the page")),
+                };
+                if slot.replace(value.to_string()).is_some() {
+                    return Err(format!("{raw:?} stands two times"));
+                }
+            }
+            rest
+        }
+        None => text,
+    };
     let headline = text.lines().position(|l| l.starts_with('*'));
-    let (head, lines): (Vec<_>, Vec<_>) = text
-        .lines()
-        .enumerate()
-        .partition(|(n, l)| headline.is_none_or(|first| *n < first) && HEAD_LINES.contains(l));
+    // The renderer sets a blank line in front of the top text.
+    let is_blank = |(n, l): &(usize, &str)| l.is_empty() && headline.is_none_or(|first| *n < first);
+    let numbered = text.lines().enumerate().filter(|l| !is_blank(l));
+    let (head, lines): (Vec<_>, Vec<_>) = numbered.partition(|(n, l)| {
+        headline.is_none_or(|first| *n < first) && (HEAD_LINES.contains(l) || l.starts_with(TOP))
+    });
+    let (top, head): (Vec<_>, Vec<_>) = head.into_iter().partition(|(_, l)| l.starts_with(TOP));
+    if top.len() > 1 {
+        return Err(format!("two top texts: {top:?}"));
+    }
+    file.outline.top = top.first().map(|(_, l)| l.to_string());
     file.head = head.into_iter().map(|(_, l)| l.to_string()).collect();
     let mut lines = lines.into_iter().peekable();
     // The head lines stand in any order, each one time.
@@ -263,6 +311,7 @@ pub fn read_org_file(text: &str) -> Result<OrgFile, String> {
             text: text.to_string(),
             shown: None,
             id: None,
+            outside: BTreeMap::new(),
         };
         if lines.next_if(|(_, l)| *l == ":PROPERTIES:").is_some() {
             loop {
@@ -290,6 +339,13 @@ pub fn read_org_file(text: &str) -> Result<OrgFile, String> {
 
 pub fn write_org_file(file: &OrgFile) -> String {
     let mut out = String::new();
+    let drawer: String = [(SHOWN, &file.outline.shown), (SECOND, &file.outline.second)]
+        .into_iter()
+        .filter_map(|(key, value)| Some(format!(":{key}: {}\n", value.as_ref()?)))
+        .collect();
+    if !drawer.is_empty() {
+        out.push_str(&format!(":PROPERTIES:\n{drawer}:END:\n"));
+    }
     let mut head = |key: &str, value: &Option<String>| {
         if let Some(value) = value {
             out.push_str(&format!("{key}{value}\n"));
@@ -298,7 +354,7 @@ pub fn write_org_file(file: &OrgFile) -> String {
     head(ID_LINE, &file.outline.page);
     head(TITLE_LINE, &file.outline.title);
     head(TODO_LINE, &file.todo);
-    for line in &file.head {
+    for line in file.head.iter().chain(&file.outline.top) {
         out.push_str(&format!("{line}\n"));
     }
     let known = keywords(file.todo.as_deref()).expect("a todo line of the test");
@@ -309,8 +365,13 @@ pub fn write_org_file(file: &OrgFile) -> String {
         } else {
             ""
         };
+        let outside: String = line
+            .outside
+            .iter()
+            .map(|(name, value)| format!("{TYPED_NAME}{name}={value}"))
+            .collect();
         out.push_str(&format!(
-            "{} {}{end}\n",
+            "{} {}{outside}{end}\n",
             "*".repeat(line.depth + 1),
             line.text
         ));
@@ -434,6 +495,54 @@ fn read_rich(raw: &str, keywords: &[(String, &'static str)]) -> Result<Rich, Str
     })
 }
 
+/// The keyword of a headline text with the default keywords, and what follows.
+pub fn split_keyword(text: &str) -> (Option<&str>, &str) {
+    let (first, after) = text.split_once(' ').unwrap_or((text, ""));
+    let known = keywords(None).expect("the default keywords");
+    match text != LONE_TEXT && known.iter().any(|(k, _)| k == first) {
+        true => (Some(first), after),
+        false => (None, text),
+    }
+}
+
+/// The bold words and the links of a headline text.
+pub fn marked(text: &str) -> Vec<String> {
+    let known = keywords(None).expect("the default keywords");
+    // ALLOW(ok): a text that the user broke has no mark.
+    let rich = read_rich(text, &known).ok();
+    let pieces = rich.into_iter().flat_map(|rich| rich.pieces);
+    pieces
+        .filter(|p| !matches!(p, Piece::Plain(_)))
+        .map(|p| {
+            write_rich(&Rich {
+                keyword: None,
+                pieces: vec![p],
+            })
+        })
+        .collect()
+}
+
+/// The edits that `EditBold` makes in org: the first one that the line has
+/// something for.
+pub fn mark_ops(other: usize) -> [LineOp; 2] {
+    let ops = [
+        LineOp::NewBold,
+        LineOp::AddLink,
+        LineOp::Bold,
+        LineOp::Unbold,
+        LineOp::Retarget,
+    ];
+    [ops[other % ops.len()], LineOp::AddLink]
+}
+
+/// The edit that `SetTask` makes in org.
+pub fn keyword_op(other: usize) -> LineOp {
+    match other % 2 {
+        0 => LineOp::NextKeyword,
+        _ => LineOp::Keyword,
+    }
+}
+
 fn write_rich(rich: &Rich) -> String {
     let pieces = rich.pieces.iter().map(|piece| match piece {
         Piece::Plain(text) => text.clone(),
@@ -541,6 +650,14 @@ pub fn bad_text(word: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineOp {
     WordsInFront,
+    WordsBehind,
+    /// Another last word; a bold word or a link counts as one.
+    LastWord,
+    CutLast,
+    /// A new word between the others.
+    Middle,
+    /// A new text, all of it bold.
+    NewBold,
     /// A link with a new label at the end.
     AddLink,
     /// A plain word gets bold.
@@ -550,15 +667,23 @@ pub enum LineOp {
     Retarget,
     /// Another keyword, or none.
     Keyword,
+    /// None, the first open keyword, the first done one, none again.
+    NextKeyword,
 }
 
-pub const LINE_OPS: [LineOp; 6] = [
+pub const LINE_OPS: [LineOp; 12] = [
     LineOp::WordsInFront,
+    LineOp::WordsBehind,
+    LineOp::LastWord,
+    LineOp::CutLast,
+    LineOp::Middle,
+    LineOp::NewBold,
     LineOp::AddLink,
     LineOp::Bold,
     LineOp::Unbold,
     LineOp::Retarget,
     LineOp::Keyword,
+    LineOp::NextKeyword,
 ];
 
 /// `None`: the line has nothing for the edit. `word` is used by the two edits
@@ -579,6 +704,35 @@ fn edit_rich(
     };
     match op {
         LineOp::WordsInFront => new.pieces.insert(0, Piece::Plain(word.to_string())),
+        LineOp::WordsBehind => new.pieces.push(Piece::Plain(word.to_string())),
+        LineOp::LastWord | LineOp::CutLast => {
+            if let Piece::Plain(text) = new.pieces.pop()?
+                && let Some((before, _)) = text.rsplit_once(' ')
+            {
+                new.pieces.push(Piece::Plain(before.to_string()));
+            }
+            if op == LineOp::LastWord {
+                new.pieces.push(Piece::Plain(word.to_string()));
+            } else if new.pieces.is_empty() {
+                return None;
+            }
+        }
+        LineOp::Middle => {
+            let i = rich.pieces.len() / 2;
+            let word = Piece::Plain(word.to_string());
+            match rich.pieces.get(i) {
+                Some(Piece::Plain(text)) => {
+                    let words: Vec<_> = text.split(' ').collect();
+                    let (before, after) = words.split_at(words.len() / 2);
+                    let plain =
+                        |words: &[&str]| (!words.is_empty()).then(|| Piece::Plain(words.join(" ")));
+                    let parts = [plain(before), Some(word), plain(after)];
+                    new.pieces.splice(i..=i, parts.into_iter().flatten());
+                }
+                _ => new.pieces.insert(i, word),
+            }
+        }
+        LineOp::NewBold => new.pieces = vec![Piece::Bold(word.to_string())],
         LineOp::AddLink => new.pieces.push(Piece::Link {
             target: TARGETS[other % TARGETS.len()].to_string(),
             label: word.to_string(),
@@ -619,6 +773,16 @@ fn edit_rich(
             if new.pieces.is_empty() && new.keyword.as_deref() == Some(LONE_TEXT) {
                 return None;
             }
+        }
+        LineOp::NextKeyword => {
+            let first = |of: &str| known.iter().find(|(_, category)| *category == of);
+            let is_done = |k: &String| known.contains(&(k.clone(), "done"));
+            let next = match &rich.keyword {
+                None => first("active"),
+                Some(k) if is_done(k) => None,
+                Some(_) => first("done"),
+            };
+            new.keyword = next.map(|(k, _)| k.clone());
         }
     }
     // A lone `?` is text, and it is the keyword as soon as words follow it.
@@ -815,6 +979,7 @@ pub fn org_file() -> impl Strategy<Value = OrgFile> {
                     pieces,
                 };
                 lines.push(OutlineLine {
+                    outside: Default::default(),
                     depth: deepest.saturating_sub(up),
                     text: write_rich(&rich),
                     shown: shown.then(&mut word),
@@ -826,6 +991,7 @@ pub fn org_file() -> impl Strategy<Value = OrgFile> {
                     page: page.then(|| "p1".to_string()),
                     title: title.then(|| "page".to_string()),
                     lines,
+                    ..Outline::default()
                 },
                 todo: todo.map(str::to_string),
                 head: Vec::new(),
@@ -1098,6 +1264,67 @@ fn org_parse_of_a_render_gives_the_same_page() {
     seen.check();
 }
 
+/// Parent, neighbour before it, second id, and whether the text has no id.
+type Numbered = (Option<usize>, Option<usize>, Option<LineId>, bool);
+
+/// The place of each block and its second id, with a number for each block in
+/// place of its id: the formats make other ids from the same place.
+fn numbered(parsed: &Parsed) -> Vec<Numbered> {
+    let number = |id: &EntityUri| parsed.blocks.iter().position(|b| b.block.id == *id);
+    parsed
+        .blocks
+        .iter()
+        .map(|b| {
+            (
+                number(&b.place.parent),
+                b.place.after.as_ref().map(|id| number(id).unwrap()),
+                parsed.seconds.get(&b.block.id).cloned(),
+                parsed.without_id.contains(&b.block.id),
+            )
+        })
+        .collect()
+}
+
+/// Assures that the children of a pasted line stand below the copy, and that
+/// the line is told as a second one, as in the outline format.
+#[test]
+fn org_lines_with_one_id_stand_where_the_outline_has_them() {
+    let seen = Seen::of(["one id at two lines", "the id of the page at a line"].map(String::from));
+    let ids = prop::collection::vec(prop::option::weighted(0.6, 0..4usize), 7);
+    for_all((org_file(), ids), |(mut file, ids)| {
+        for (n, (line, id)) in file.outline.lines.iter_mut().zip(ids).enumerate() {
+            line.text = format!("w{n}");
+            line.shown = None;
+            // `p1` is the id of the page.
+            line.id = id.map(|id| {
+                if id == 0 {
+                    "p1".into()
+                } else {
+                    format!("l{id}")
+                }
+            });
+        }
+        file.outline.page = Some("p1".into());
+        let org = OrgFormat
+            .parse(&page_file(), &write_org_file(&file))
+            .map_err(|e| e.0)?;
+        let outline = OutlineFormat
+            .parse(&page_file(), &write_outline(&file.outline))
+            .map_err(|e| e.0)?;
+        let page = EntityUri::block("p1");
+        seen.count(
+            "one id at two lines",
+            org.seconds.values().any(|id| *id != page),
+        );
+        seen.count(
+            "the id of the page at a line",
+            org.seconds.values().any(|id| *id == page),
+        );
+        same("places", &numbered(&org), &numbered(&outline))
+    });
+    seen.check();
+}
+
 /// Assures that a text that a person broke ends as a page or as a reason,
 /// never as a panic, and that the small reader and the parser agree on which
 /// texts are a page.
@@ -1241,14 +1468,14 @@ fn org_line_edit_is_the_same_in_the_file_and_in_holon() {
     };
     let lone_question = OrgFile {
         outline: Outline {
-            page: None,
-            title: None,
             lines: vec![OutlineLine {
+                outside: Default::default(),
                 depth: 0,
                 text: LONE_TEXT.to_string(),
                 shown: None,
                 id: None,
             }],
+            ..Outline::default()
         },
         ..OrgFile::default()
     };

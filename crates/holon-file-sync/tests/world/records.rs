@@ -2,6 +2,7 @@
 //! loads. A save is one commit.
 
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::record::FileRecord;
@@ -17,6 +18,9 @@ use super::calls::Call;
 use super::calls::Reply;
 use super::disk::Fault;
 
+/// The records, the files marked without a record, and the history.
+type Committed = (Loaded, BTreeSet<FileKey>, Vec<(PageId, ChangeNo)>);
+
 #[derive(Debug, Clone, Default)]
 pub struct SimRecords {
     pub disk: Loaded,
@@ -24,6 +28,8 @@ pub struct SimRecords {
     pub marked_without_record: BTreeSet<FileKey>,
     pub history: Vec<(PageId, ChangeNo)>,
     pub commits: usize,
+    /// The states before the last commits of this run, the oldest first.
+    before: VecDeque<Committed>,
     /// The rows of these slots cannot be read from the next start on.
     pub cut_slot_rows: BTreeSet<SlotName>,
     /// Since then a start came.
@@ -34,9 +40,20 @@ pub struct SimRecords {
     pub damaged_at_start: Vec<Reason>,
 }
 
+/// How many commits a crash can take back.
+pub const MOST_LOST: usize = 3;
+
 impl SimRecords {
     fn commit(&mut self, changes: &[RecordChange]) {
         self.commits += 1;
+        if self.before.len() == MOST_LOST {
+            self.before.pop_front();
+        }
+        self.before.push_back((
+            self.disk.clone(),
+            self.marked_without_record.clone(),
+            self.history.clone(),
+        ));
         for change in changes {
             let disk = &mut self.disk;
             match change {
@@ -53,7 +70,9 @@ impl SimRecords {
                     disk.files.push(FileRecord::clone(record));
                     self.marked_without_record.remove(&record.file);
                 }
-                RecordChange::End(file) => disk.files.retain(|r| r.file != *file),
+                RecordChange::End { file, page } => {
+                    disk.files.retain(|r| r.file != *file || r.page != *page);
+                }
                 RecordChange::Slot(row) => {
                     disk.slots.retain(|s| s.name != row.name);
                     disk.slots.push(row.clone());
@@ -64,10 +83,42 @@ impl SimRecords {
                     disk.no_file.push(row.clone());
                 }
                 RecordChange::EndNoFile(page) => disk.no_file.retain(|n| n.page != *page),
+                RecordChange::Hidden(row) => {
+                    let old = disk.hidden.iter().position(|h| h.line == row.line);
+                    if old.is_none_or(|at| row.replaces(&disk.hidden[at])) {
+                        disk.hidden.retain(|h| h.line != row.line);
+                        disk.hidden.push(row.clone());
+                    }
+                }
+                RecordChange::EndHidden { line, at } => {
+                    disk.hidden.retain(|h| h.line != *line || h.at != *at);
+                }
+                RecordChange::Kept(row) => {
+                    disk.kept.retain(|k| k.at != row.at);
+                    disk.kept.push(row.clone());
+                }
+                RecordChange::EndKept(copy) => disk.kept.retain(|k| k.at != *copy),
                 RecordChange::Notes(notes) => disk.notes = notes.clone(),
                 RecordChange::History { page, no } => self.history.push((page.clone(), *no)),
             }
         }
+    }
+
+    /// The last `commits` commits of this run are gone. The notes stay: they
+    /// are a file of their own. False when there were not so many.
+    pub fn lose(&mut self, commits: usize) -> bool {
+        let Some(kept) = self.before.len().checked_sub(commits) else {
+            return false;
+        };
+        if let Some((older, marked, history)) = self.before.drain(kept..).next() {
+            let now = std::mem::replace(&mut self.disk, older);
+            self.disk.notes = now.notes;
+            self.disk.notes_lost = now.notes_lost;
+            self.disk.damaged = now.damaged;
+            self.marked_without_record = marked;
+            self.history = history;
+        }
+        true
     }
 
     /// What a start finds. `slots_on_disk` are the files in the slot folder.
@@ -87,6 +138,7 @@ impl SimRecords {
             self.slot_row_lost = true;
             self.lost_slot_rows.insert(slot);
         }
+        self.before.clear();
         let mut loaded = self.disk.clone();
         self.disk.notes_lost = None;
         self.damaged_at_start = loaded.damaged.clone();

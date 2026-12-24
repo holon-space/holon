@@ -24,6 +24,7 @@ use holon_file_sync::decide::Job;
 use holon_file_sync::file_port::DiskSeen;
 use holon_file_sync::file_port::FileChange;
 use holon_file_sync::file_port::FileEnd;
+use holon_file_sync::file_port::SlotName;
 use holon_file_sync::net::EffectId;
 use holon_file_sync::net::Work;
 use holon_file_sync::notice::About;
@@ -64,6 +65,8 @@ use super::format::is_bad;
 use super::format::line_values;
 use super::format::read_outline;
 use super::oracle::words_in;
+use super::page_deleted::Left;
+use super::page_deleted::RemovalSeen;
 use super::records::SimRecords;
 use super::sides::Rows;
 use super::store::Damage;
@@ -375,19 +378,42 @@ struct TakeInSeen {
     folder_gone: bool,
 }
 
+pub const HIDDEN_BACK: &str = "a hidden value came back with its line";
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The hidden value of a line that the core deleted.
+#[derive(Debug)]
+pub struct HiddenAway {
+    value: Value,
+    at: WallTime,
+    /// The line is live again, in a store that no crash took back.
+    back: bool,
+}
+
 /// What the jobs and Holon did since the last rest.
 #[derive(Debug, Default)]
 pub struct SinceRest {
-    /// The hidden values of the lines that a take-in of the page took away.
-    hidden_away: BTreeMap<EntityUri, String>,
-    /// Those of them whose line a slot brought back.
-    pub hidden_back: BTreeMap<EntityUri, String>,
     /// The hidden values of the lines that an answer AcceptRemoval took away:
     /// the person agreed that they go.
     pub hidden_accepted: BTreeMap<EntityUri, String>,
     /// Lines that Holon deleted after their note of a take-in without a known
     /// end.
     pub noted_then_deleted: BTreeSet<EntityUri>,
+    /// Lines that Holon deleted again after their note, see [`noted_as_back`].
+    pub noted_then_deleted_again: BTreeSet<EntityUri>,
+}
+
+fn has_life_note(line: &EntityUri, notices: &[Notice]) -> bool {
+    notices
+        .iter()
+        .any(|n| n.what == What::Overruled(Overruled::Life) && n.about == About::Line(line.clone()))
+}
+
+/// Holon had deleted `line` before, and the note that it came back is there.
+/// The note was true, and it stays until the person closes it.
+fn noted_as_back(line: &EntityUri, deleted: &BTreeSet<EntityUri>, notices: &[Notice]) -> bool {
+    deleted.contains(line) && has_life_note(line, notices)
 }
 
 /// The note that `line` came back is there, and a take-in without a known end
@@ -398,10 +424,35 @@ fn noted_as_new(
     failed: (&BTreeSet<String>, &BTreeSet<EntityUri>),
     notices: &[Notice],
 ) -> bool {
-    (failed.0.contains(content) || failed.1.contains(line))
-        && notices.iter().any(|n| {
-            n.what == What::Overruled(Overruled::Life) && n.about == About::Line(line.clone())
-        })
+    (failed.0.contains(content) || failed.1.contains(line)) && has_life_note(line, notices)
+}
+
+#[test]
+fn a_note_stands_after_a_deletion_only_when_it_told_that_the_same_line_came_back() {
+    let line = EntityUri::block("l1");
+    let about = |line: &EntityUri, what| Notice {
+        about: About::Line(line.clone()),
+        what,
+        question: None,
+    };
+    let life = || What::Overruled(Overruled::Life);
+    let other = EntityUri::block("l2");
+    let (deleted, others) = (
+        BTreeSet::from([line.clone()]),
+        BTreeSet::from([other.clone()]),
+    );
+    assert!(noted_as_back(&line, &deleted, &[about(&line, life())]));
+    // This is the first deletion of the line: the note told no return.
+    assert!(!noted_as_back(&line, &others, &[about(&line, life())]));
+    // The note comes only after the deletion, is about another line, or tells
+    // something else.
+    assert!(!noted_as_back(&line, &deleted, &[]));
+    assert!(!noted_as_back(&line, &deleted, &[about(&other, life())]));
+    assert!(!noted_as_back(
+        &line,
+        &deleted,
+        &[about(&line, What::PutBack)]
+    ));
 }
 
 #[test]
@@ -459,6 +510,9 @@ pub struct World<'a> {
     /// The text of a take-in whose end nobody knows, until the next one that
     /// ends well.
     pub in_doubt: Option<Doubt>,
+    /// For each take-in that changed the store: the text it read, and the
+    /// number of the change before it.
+    pub took: Vec<(String, u64)>,
     /// What the mark in the saved record names. A stop brings the doubt back.
     marked: Option<Doubt>,
     /// The take-in after such a one read another text.
@@ -481,8 +535,6 @@ pub struct World<'a> {
     pub starts: u64,
     /// The one file of the world.
     pub file: FileKey,
-    /// The file was on the disk at some time.
-    pub file_seen: bool,
     /// Writes on a disk without an exchange of names that are half done.
     stages: BTreeMap<u64, Stage>,
     /// Calls that did their work and whose end does not come, with that end.
@@ -514,6 +566,8 @@ pub struct World<'a> {
     hung_write: Option<String>,
     /// The process ended before the last base was saved.
     base_in_doubt: bool,
+    /// The base of the record of the page that the last start read.
+    start_base: Option<String>,
     /// The process ended after the last new base.
     ended_after_base: bool,
     /// Since the start: a listing of the vault ended.
@@ -546,7 +600,27 @@ pub struct World<'a> {
     /// The core read a text of the file that names the page, or wrote one, or
     /// found a record of it at the first start.
     pub linked: bool,
+    /// A program saved the page after the last text on which a removal of its
+    /// file was decided.
+    pub saved_since_removal: bool,
+    /// The path is free because Holon deleted the page: by its removal, or the
+    /// record ended with the page and the file both gone.
+    pub free_by_holon: bool,
+    /// A person deleted the file of the page that Holon deleted, and nothing is
+    /// at its path since then.
+    pub file_deleted: bool,
+    /// What the jobs did about that file: each does one thing once.
+    pub gone_file_jobs: BTreeSet<&'static str>,
+    /// A view showed the core that Holon deleted the page.
+    pub deletion_seen: bool,
+    /// A removal took the file off since Holon deleted the page.
+    pub removal_ran: bool,
+    pub removal: RemovalSeen,
+    /// The last ones in the trace.
+    traced: Vec<Notice>,
     pub since_rest: SinceRest,
+    pub hidden_away: BTreeMap<EntityUri, HiddenAway>,
+    file_texts: super::bases::Bases,
     slot_work: BTreeMap<EffectId, BTreeSet<u64>>,
     /// The words of each text of the page that a read gave to the core. A page
     /// cut in a letter gives none: the core refuses it as a whole.
@@ -575,6 +649,12 @@ pub struct World<'a> {
     ever_saved: BTreeSet<String>,
     /// How often the base of the core changed.
     pub new_bases: u64,
+    /// The text of the last save on the page, when it was the last sync of a
+    /// deleted page whose record stood.
+    pub last_sync_saved: Option<String>,
+    /// The last sync that found or left a file, with the ids of its write. A
+    /// removal is a sync without a text.
+    last_page_sync: String,
     /// Lines that Holon had deleted, in a text whose Apply ended without a
     /// known end.
     pub failed_back: BTreeSet<EntityUri>,
@@ -628,7 +708,6 @@ impl<'a> World<'a> {
         file: FileKey,
     ) -> Self {
         store.saved = store.mem.clone();
-        let file_seen = disk.text(file.as_str()).is_some();
         World {
             ports,
             hub,
@@ -647,6 +726,7 @@ impl<'a> World<'a> {
             wait_limit: None,
             early: Vec::new(),
             in_doubt: None,
+            took: Vec::new(),
             marked: None,
             doubt_used: false,
             deleted_again: Vec::new(),
@@ -661,7 +741,6 @@ impl<'a> World<'a> {
             jobs: 0,
             starts: 0,
             file,
-            file_seen,
             stages: BTreeMap::new(),
             hung: Vec::new(),
             stale_run: 0,
@@ -682,7 +761,17 @@ impl<'a> World<'a> {
             answers_ended: 0,
             answer_in_doubt: false,
             linked: false,
+            saved_since_removal: false,
+            free_by_holon: false,
+            file_deleted: false,
+            gone_file_jobs: BTreeSet::new(),
+            deletion_seen: false,
+            removal_ran: false,
+            removal: RemovalSeen::default(),
+            traced: Vec::new(),
             since_rest: SinceRest::default(),
+            hidden_away: BTreeMap::new(),
+            file_texts: Default::default(),
             slot_work: BTreeMap::new(),
             page_reads: BTreeSet::new(),
             page_read_texts: Vec::new(),
@@ -695,6 +784,8 @@ impl<'a> World<'a> {
             damage_seen: None,
             ever_saved: BTreeSet::new(),
             new_bases: 0,
+            last_sync_saved: None,
+            last_page_sync: String::new(),
             failed_back: BTreeSet::new(),
             holon_deleted: BTreeSet::new(),
             failed_new: BTreeSet::new(),
@@ -711,6 +802,7 @@ impl<'a> World<'a> {
             recorded_words: BTreeSet::new(),
             open_at_start: BTreeSet::new(),
             base_in_doubt: false,
+            start_base: None,
             ended_after_base: false,
             listed: false,
             back_unlisted: false,
@@ -737,13 +829,19 @@ impl<'a> World<'a> {
             _ => BTreeSet::new(),
         };
         self.counts.add("start");
+        let left = Left {
+            deleted: self.page_is_deleted(),
+            file: self.disk.text(self.file.as_str()).is_some(),
+            saved: &self.records.disk,
+        };
+        self.removal.started(&left, &self.file);
         // Without the folder the load is an error, and the shell tries again.
         (self.disk.folder_gone, self.back_unlisted) = (false, false);
         let loaded = self
             .records
             .load(&self.disk.slots())
             .expect("the world record store loads");
-        let (core, effects) = FileSync::start(loaded, self.now);
+        let (core, effects) = FileSync::start(loaded, super::property::format(), self.now);
         self.core = Some(core);
         self.spawn(effects);
         self.step(Event::Watching(true));
@@ -761,6 +859,11 @@ impl<'a> World<'a> {
         self.disk.removals_stop();
         self.disk.hung_looks.clear();
         self.base_in_doubt = self.bases.len() > 1;
+        let record = self.records.disk.files.iter().find(|r| r.file == self.file);
+        self.start_base = record.and_then(|r| match &r.base {
+            Base::Known { text, .. } => Some(text.to_string()),
+            _ => None,
+        });
         self.in_doubt = self.in_doubt.take().or(self.marked.clone());
         self.parked.clear();
         self.hung.clear();
@@ -800,7 +903,7 @@ impl<'a> World<'a> {
                 self.counts.add(format!("job {}", job_name(job)));
                 self.trace.push(format!("  -> job {}", job_name(job)));
                 self.write_not_read.job(job);
-                if !matches!(job, Job::TakeSlot(_)) {
+                if !matches!(job, Job::TakeSlot(_)) && !self.needed_by_gone_file(job) {
                     self.jobs += 1;
                 }
             }
@@ -903,6 +1006,13 @@ impl<'a> World<'a> {
 
     fn told_text(&mut self) {
         self.known_text = self.file_text();
+    }
+
+    /// What the core has of the page for a save: `known`, and while the last
+    /// base is in doubt, the base of the record that the start read.
+    pub fn known_to_core(&self, known: &str) -> String {
+        let start = self.start_base.as_deref().filter(|_| self.base_in_doubt);
+        format!("{known}\n{}", start.unwrap_or_default())
     }
 
     /// The text that both sides had last, as the core knows it, for a save of
@@ -1073,6 +1183,30 @@ impl<'a> World<'a> {
         }
     }
 
+    pub fn page_is_deleted(&self) -> bool {
+        (self.store.mem.deleted).contains_key(&super::case::page_id())
+    }
+
+    /// The file has a text that was not synced, and Holon did not write it.
+    pub fn has_unread_save(&self) -> bool {
+        let of_holon = |text: &str| {
+            (self.synced_texts().iter().map(String::as_str))
+                .chain(self.hung_write.as_deref())
+                .chain(self.not_told.as_deref())
+                .any(|known| known == text)
+        };
+        self.disk
+            .text(self.file.as_str())
+            .is_some_and(|text| !of_holon(text))
+    }
+
+    /// A slot has a text that Holon did not take in, and the removal of the
+    /// file did not run yet. After it such a text goes to a kept copy.
+    pub fn has_unread_slot(&self) -> bool {
+        let text = |slot: &SlotName| self.disk.text(&slot.0).map(TextHash::of);
+        !self.removal_ran && super::page_deleted::unread_in_slot(&self.records.disk, text)
+    }
+
     /// The words of the write that the last start found open, without those
     /// that the store has. A save into a slot has none.
     pub fn own_write(&self, slot: bool) -> BTreeSet<String> {
@@ -1113,6 +1247,11 @@ impl<'a> World<'a> {
         self.hung_write = None;
         self.base_in_doubt = false;
         self.ended_after_base = false;
+        // A write puts the ids into the text that a take-in read.
+        let known = super::page_deleted::is_last_sync_but_ids(&self.last_page_sync, &text);
+        if !text.is_empty() && !known {
+            self.last_page_sync = text.clone();
+        }
         self.bases.push(text);
     }
 
@@ -1142,7 +1281,7 @@ impl<'a> World<'a> {
                 Some(old) => (text(old), &old.new_ids) == (text(new), &new.new_ids),
                 None => text(new).is_none() && new.new_ids.is_empty(),
             },
-            RecordChange::End(file) => *file != self.file,
+            RecordChange::End { file, .. } => *file != self.file,
             _ => true,
         };
         if changes
@@ -1206,6 +1345,13 @@ impl<'a> World<'a> {
 
     /// Holon deleted this line with this text.
     pub fn deleted(&mut self, line: &EntityUri, content: &str) {
+        if let Some(core) = &self.core
+            && noted_as_back(line, &self.holon_deleted, &core.notices())
+        {
+            self.since_rest
+                .noted_then_deleted_again
+                .insert(line.clone());
+        }
         self.holon_deleted.insert(line.clone());
         if self.mark_saved && self.failed_lines.contains(line) {
             self.counts
@@ -1272,6 +1418,11 @@ impl<'a> World<'a> {
     }
 
     pub fn step(&mut self, event: Event) {
+        let record = (self.records.disk.files.iter()).find(|r| r.file == self.file);
+        self.free_by_holon |= record.is_none() && self.page_is_deleted();
+        self.file_deleted &= self.disk.text(self.file.as_str()).is_none();
+        self.free_by_holon &= self.disk.text(self.file.as_str()).is_none()
+            && record.is_none_or(|r| r.open_write.is_some());
         let Some(core) = self.core.as_mut() else {
             return;
         };
@@ -1287,25 +1438,26 @@ impl<'a> World<'a> {
             }
         }
         let effects = core.step(event, self.now);
+        self.file_texts.saw(self.disk.text(self.file.as_str()));
+        let notices = core.notices();
+        if notices != self.traced {
+            self.trace.push(format!("  notices {notices:?}"));
+            self.traced = notices;
+        }
         self.spawn(effects);
     }
 
-    /// The file is absent, and no write of it is open, also not in the saved
-    /// record (a write that the end of the process cut off): the world holds
-    /// back the end of each call that would tell that it is gone, until the
-    /// file is there again.
-    fn absent_without_write(&self) -> bool {
-        self.file_seen
+    /// A program saves by a delete and a create, and the file is away between
+    /// the two: the world holds back the end of each call that would tell that
+    /// it is gone. Each rest begins with the second half, so the hold has an
+    /// end.
+    fn away_in_a_save(&self) -> bool {
+        self.half_saved
+            && !self.free_by_holon
+            && !self.page_is_deleted()
             && !self.disk.folder_gone
             && self.disk.text(self.file.as_str()).is_none()
             && self.stages.is_empty()
-            && (self.half_saved
-                || !self
-                    .records
-                    .disk
-                    .files
-                    .iter()
-                    .any(|r| r.file == self.file && r.open_write.is_some()))
             && !self
                 .hub
                 .any_open(|c| matches!(c, Call::Change(change, _) if *change.path() == self.file))
@@ -1319,8 +1471,44 @@ impl<'a> World<'a> {
             && !self.records.disk.files.iter().any(|r| r.file == self.file)
     }
 
+    /// A file that a person deleted needs one job that ends its record, and one
+    /// that decides about its page.
+    fn needed_by_gone_file(&mut self, job: &Job) -> bool {
+        let Job::PageLost(page) = job else {
+            return false;
+        };
+        let recorded = self.records.disk.files.iter().any(|r| r.page == *page);
+        let cause = if recorded {
+            "a job ends the record of a deleted file"
+        } else {
+            "a job decides about the page of a deleted file"
+        };
+        let needed = self.file_deleted && self.gone_file_jobs.insert(cause);
+        if needed {
+            self.counts.add(cause);
+        }
+        needed
+    }
+
+    /// The page is live again, and a person deleted its file beside it.
+    pub fn waits_for_join(&self) -> bool {
+        let writes =
+            (self.records.disk.files.iter()).any(|r| r.file == self.file && r.open_write.is_some());
+        self.file_deleted
+            && self.store.mem.is_live(&super::case::page_id())
+            && !self.page_is_deleted()
+            && !self.free_by_holon
+            && !self.disk.folder_gone
+            && self.disk.text(self.file.as_str()).is_none()
+            && self.stages.is_empty()
+            && !writes
+            && !self
+                .hub
+                .any_open(|c| matches!(c, Call::Change(change, _) if *change.path() == self.file))
+    }
+
     fn held_back(&self) -> bool {
-        self.absent_without_write() || self.emptied_without_record()
+        self.away_in_a_save() || self.emptied_without_record()
     }
 
     /// The saves that wait: the saves of one store land in the order of their
@@ -1362,7 +1550,7 @@ impl<'a> World<'a> {
             })
             .collect();
         if free.len() < open.len() {
-            self.counts.add(if self.absent_without_write() {
+            self.counts.add(if self.away_in_a_save() {
                 "gone_held_back"
             } else {
                 "emptied before the first take-in, held back"
@@ -1389,6 +1577,15 @@ impl<'a> World<'a> {
 
     /// A program saved into the page.
     pub fn page_saved(&mut self) {
+        self.saved_since_removal = true;
+        let record = (self.records.disk.files.iter()).any(|r| r.file == self.file);
+        let text = self.disk.text(self.file.as_str()).map(str::to_string);
+        self.last_sync_saved = text.filter(|text| {
+            let same = super::page_deleted::is_last_sync_but_ids;
+            self.page_is_deleted() && record && same(&self.last_page_sync, text)
+        });
+        let cut = self.disk.is_cut(self.file.as_str());
+        self.removal.page_saved(&self.records.disk, &self.file, cut);
         let ids = |text: &str| -> BTreeSet<EntityUri> {
             let lines = read_outline(text).map(|o| o.lines).unwrap_or_default();
             lines
@@ -1578,6 +1775,9 @@ impl<'a> World<'a> {
                     ));
                 }
             }
+            if matches!(change, FileChange::Remove { path, .. } if *path == self.file) {
+                self.saved_since_removal = false;
+            }
             let step = self
                 .disk
                 .change_step(change, slot, work, self.stages.remove(&id));
@@ -1598,6 +1798,14 @@ impl<'a> World<'a> {
                 Ok(end) => {
                     if *change.path() == self.file {
                         self.write_not_read.ended(change, &end);
+                        self.free_by_holon = matches!(change, FileChange::Remove { .. })
+                            && self.disk.text(self.file.as_str()).is_none();
+                        self.saved_since_removal &= !self.free_by_holon;
+                        if self.free_by_holon {
+                            self.removal_ran = true;
+                            self.removal.ran(slot.clone());
+                            self.counts.add(super::page_deleted::REMOVAL_RAN);
+                        }
                     }
                     if end != FileEnd::NotNew {
                         self.inbox.push(Outside::Touched(change.path().clone()));
@@ -1754,6 +1962,8 @@ impl<'a> World<'a> {
                 if let Some(text) = shown_text {
                     self.rows_owed = owed_after(self.rows_owed.take(), &reply, (id, text));
                 }
+                self.deletion_seen |= self.page_is_deleted()
+                    && matches!(&reply, Reply::View(Ok(view)) if view.pages.iter().any(|p| matches!(p, PageView::Absent)));
                 if let Reply::View(Ok(view)) = &reply
                     && view
                         .pages
@@ -1795,6 +2005,7 @@ impl<'a> World<'a> {
                         self.after_apply.landed(&read, &before);
                     }
                     if self.store.change_no != no {
+                        self.took.push((read.clone(), no));
                         self.after_apply.applied(read, fault);
                     }
                 }
@@ -1861,7 +2072,32 @@ impl<'a> World<'a> {
                 if matches!(work, Fault::None | Fault::After)
                     && let Call::SaveRecords(changes) = &call
                 {
+                    let had = self.records.disk.files.iter().find(|r| r.file == self.file);
+                    for change in changes {
+                        if let RecordChange::Record(new) = change
+                            && new.file == self.file
+                        {
+                            match self.file_texts.check(&new.base, had.map(|r| &r.base)) {
+                                Ok(()) => self.counts.add("a saved base stood in the file"),
+                                Err(red) => self.violations.push(red),
+                            }
+                        }
+                    }
+                    let ends = |r: &FileRecord| {
+                        r.store.is_none()
+                            && !self.store.mem.is_live(&r.page)
+                            && changes.iter().any(|c| {
+                                matches!(c, RecordChange::End { file, page } if (file, page) == (&r.file, &r.page))
+                            })
+                    };
+                    if self.records.disk.files.iter().any(ends) {
+                        self.counts.add(
+                            "a record without a store version ends for a page that is not in Holon",
+                        );
+                    }
                     self.marks_saved(id, changes);
+                    self.removal
+                        .records_saved(changes, &self.file, self.now.wall);
                     if self.damage_seen.is_some_and(|last| id > last) {
                         self.record_stands(changes);
                     }
@@ -1919,35 +2155,60 @@ impl<'a> World<'a> {
         self.finish(id, fault, reply);
     }
 
+    /// A line that the core makes again has the hidden value that it had when
+    /// the core deleted it.
+    fn hidden_comes_back(&mut self, before: &Rows, now: &Rows) {
+        let values = super::oracle::hidden_values(&self.store, &super::case::page_id());
+        let wall = self.now.wall;
+        for (id, away) in &mut self.hidden_away {
+            if !now.has(id) || before.has(id) {
+                continue;
+            }
+            away.back = true;
+            if wall.0 - away.at.0 > DAY_MS {
+                self.counts.add("a line came back after more than a day");
+            } else if values.get(id) != Some(&away.value) {
+                self.violations.push(format!(
+                    "{id} came back with the hidden value {:?}, not {:?}",
+                    values.get(id),
+                    away.value
+                ));
+            } else {
+                self.counts.add(HIDDEN_BACK);
+            }
+        }
+    }
+
+    fn hidden_goes(&mut self, before: &Rows, hidden: &BTreeMap<EntityUri, Value>) {
+        let (store, at) = (&self.store.mem, self.now.wall);
+        // Holon deleted the line after it came back.
+        self.hidden_away
+            .retain(|id, away| !away.back || store.is_live(id));
+        for id in before.in_order().iter().filter(|id| !store.is_live(id)) {
+            self.hidden_away.remove(id);
+            if let Some(value) = hidden.get(id) {
+                let (value, back) = (value.clone(), false);
+                let away = HiddenAway { value, at, back };
+                self.hidden_away.insert(id.clone(), away);
+            }
+        }
+    }
+
     /// The change of the store of this call landed.
     fn applied(&mut self, call: u64, before: &Rows, hidden: BTreeMap<EntityUri, Value>) {
         let now = Rows::of_store(&self.store, &super::case::page_id());
-        let since = &mut self.since_rest;
-        if self.slot_work.values().any(|calls| calls.contains(&call)) {
-            let away = std::mem::take(&mut since.hidden_away);
-            let (back, away) = away
-                .into_iter()
-                .partition(|(id, _)| now.has(id) && !before.has(id));
-            since.hidden_away = away;
-            since.hidden_back.extend::<BTreeMap<_, _>>(back);
-        } else if self.take_ins.iter().any(|t| t.calls.contains(&call)) {
-            let gone = hidden.into_iter().filter(|(id, _)| !now.has(id));
-            let text = |v: Value| v.as_string().map(str::to_string);
-            since
-                .hidden_away
-                .extend(gone.filter_map(|(id, value)| Some((id, text(value)?))));
-        } else if let Some(job) = self.answer_calls.get(&call) {
+        self.hidden_comes_back(before, &now);
+        self.hidden_goes(before, &hidden);
+        if let Some(job) = self.answer_calls.get(&call) {
             let choice = self.answer_work.get(job).map(|(_, answer)| answer.choice);
-            since
+            self.since_rest
                 .hidden_accepted
                 .extend(removal_accepted(choice, hidden, &now));
         }
     }
 
     fn finish(&mut self, id: u64, fault: Fault, reply: Reply) {
-        if self.disk.text(self.file.as_str()).is_some() {
-            self.file_seen = true;
-        }
+        self.file_texts.saw(self.disk.text(self.file.as_str()));
         if fault == Fault::Hang {
             self.hung.push((id, reply));
         } else {

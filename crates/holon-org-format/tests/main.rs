@@ -15,6 +15,7 @@ mod holon_filter_source_roundtrip;
 mod inline_marks_proptest;
 mod org_faithful_probe;
 mod org_id_contract;
+mod org_lines_keep_ids_as_written;
 mod org_reads_as_emacs_reads;
 mod org_roundtrip_characterization;
 mod org_text_reads_back_as_written;

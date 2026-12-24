@@ -46,6 +46,8 @@ use super::oracle::store_lines;
 use super::oracle::store_words;
 use super::oracle::text_lines;
 use super::oracle::words_in;
+use super::page_deleted::lacks_known;
+use super::places::Layout;
 use super::sides::Rows;
 use super::store::StoreState;
 
@@ -375,6 +377,18 @@ impl Case<'_> {
             {
                 self.world.counts.add(WRITE_NOT_READ);
                 expect = Some(Expect::Holon(page));
+            } else if file.as_ref() != Ok(&store)
+                && (self.world.removal).leaves_file_at_stop(self.world.page_is_deleted())
+            {
+                self.world.counts.add(super::page_deleted::STOP_NEVER_READ);
+            } else if super::no_file::may_be_missing_at_stop(
+                self.world.file_deleted,
+                self.world.disk.text(FILE),
+            ) {
+                self.world
+                    .counts
+                    .add(super::page_deleted::STOP_WITHOUT_FILE);
+                expect = Some(Expect::Holon(page));
             } else if file.as_ref() != Ok(&store) {
                 self.world.violations.push(format!(
                     "an edit in Holon from before the stop is not in the file at its rest\nstore {store:?}\nfile  {file:?}"
@@ -448,6 +462,7 @@ impl Case<'_> {
         (self.cut_state, self.doubt) = (None, None);
         // After an end of the process the core is not sure of its last sync.
         self.sides.sure_gone.clear();
+        let places = Layout::of(&Rows::of_store(&self.world.store, &page_id()));
         // The answer whose job did not end is gone with the process.
         self.discarded = None;
         self.discarded_again.clear();
@@ -465,7 +480,7 @@ impl Case<'_> {
             .extend(noted(&self.world.records.disk.notes, permitted));
         self.told_copies
             .extend(notices.iter().filter_map(|n| match &n.what {
-                What::KeptCopy { at } => Some(at.as_str().to_string()),
+                What::KeptCopy { at, .. } => Some(at.as_str().to_string()),
                 _ => None,
             }));
         if !self.told_copies.is_empty() {
@@ -501,6 +516,7 @@ impl Case<'_> {
         let mut not_saved = self.over_shown.clone();
         not_saved.retain(|id, value| has_shown(&self.world.store.mem, id, value));
         let gone = self.world.store.mem.deleted.clone();
+        let kept = self.plain_of_page() == self.plain;
         self.world.crash();
         // The load moved the damaged notes aside and told it to the core that
         // ends.
@@ -559,6 +575,7 @@ impl Case<'_> {
         let files = &self.world.records.disk.files;
         let record = files.iter().find(|r| r.file == self.world.file);
         let known = record.and_then(|r| r.store.as_ref());
+        self.world.removal.store_behind = lacks_known(known, &self.world.store.saved);
         let counts = deletions_count(&self.world.store.saved, self.world.read_first, known);
         let unchanged = match counts {
             true => self.world.unchanged_words(),
@@ -584,8 +601,42 @@ impl Case<'_> {
                 .counts
                 .add("a word that Holon brought back is in no saved store");
         }
+        // The base of an older record is not the text of the last sync.
+        let base = self.saved_text();
+        self.world.saved_since_removal =
+            self.world.has_unread_slot() || (self.world.disk.text(FILE)).is_some_and(|t| t != base);
         self.world.start();
-        self.hidden_before = hidden_values(&self.world.store, &page_id());
+        if Layout::of(&Rows::of_store(&self.world.store, &page_id())) != places {
+            self.sides.places.not_judged = Some("a crash before the places in Holon were saved");
+        }
+        let files = &self.world.records.disk.files;
+        let removes = files.iter().any(|r| {
+            r.file == self.world.file
+                && matches!(&r.open_write, Some(w) if matches!(w.change, FileChange::Remove { .. }))
+        });
+        if !removes
+            && (std::mem::take(&mut self.world.deletion_seen) || self.back_seen == Some(true))
+        {
+            self.world.counts.add(super::page_deleted::SEEN_NOT_SAVED);
+        }
+        let back = self.page_deleted.is_some() && !self.world.page_is_deleted();
+        if super::no_file::sight_is_forgotten(removes, back, self.back_seen) {
+            self.back_seen = Some(false);
+        }
+        // The deletion went with the crash: the page is live, or not yet made.
+        if !self.world.page_is_deleted() {
+            self.page_deleted = None;
+        }
+        self.hidden_before
+            .retain(|id, _| !self.world.store.mem.is_live(id));
+        self.hidden_before
+            .extend(hidden_values(&self.world.store, &page_id()));
+        // A write that no saved store holds goes with the process; a value that
+        // went before the end is still wanted.
+        if kept || self.plain_gone {
+            self.plain = self.plain_of_page();
+            self.plain_gone &= self.world.page_is_deleted();
+        }
         if self.world.read_first || !self.older_edits.is_empty() {
             let base = self.saved_base();
             let store = Rows::of_store(&self.world.store, &page_id());

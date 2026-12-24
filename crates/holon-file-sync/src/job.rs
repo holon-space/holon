@@ -1,12 +1,18 @@
 //! What the net gives to an effect, and what the effect gives back. Only `net`
 //! and `run` read it.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use holon_api::RenderLoss;
+
 use crate::decide::After;
+use crate::decide::Begun;
+use crate::decide::Home;
 use crate::file_port::DiskSeen;
 use crate::file_port::ListError;
 use crate::file_port::Listing;
@@ -15,9 +21,11 @@ use crate::file_port::SlotSeen;
 use crate::net::Now;
 use crate::record::Cause;
 use crate::record::FileRecord;
+use crate::record::Hidden;
 use crate::record::LineNote;
+use crate::record::NoFile;
 use crate::record::RecordError;
-use crate::record::Refusal;
+use crate::record::Row;
 use crate::record::SlotRow;
 use crate::record::TakenText;
 use crate::types::ChangeNo;
@@ -42,6 +50,42 @@ pub(crate) struct Given {
     /// The other slots of the page, the one that came off first at the front.
     /// Empty for a file without a record: its page is not known yet.
     pub slots: Arc<[SlotRow]>,
+    /// For a take-in of a slot: [`FileRecord::saved`] with the last look at the
+    /// page. A save of the text that Holon knows starts no job, so the record
+    /// does not have it.
+    pub page_saved: Option<Stamp>,
+    /// The pages that have a slot and no file. Only for a file that no sync
+    /// had: its page is not known before the read.
+    pub removed: Arc<BTreeSet<PageId>>,
+    /// The row of the page of this job; for a take-in the page that the last
+    /// look of its file named.
+    pub no_file: Option<NoFile>,
+    /// The file that the net knows as the one of the page that the last look of
+    /// this file named. Never this file itself.
+    pub home: Option<Home>,
+    /// The page that the last look of the file named. The text that the job
+    /// reads can name another one; then `home` and `no_file` say nothing.
+    pub look_named: Option<PageId>,
+    /// No other file has the page: a listing that began after the last look
+    /// that found the home gone, with each new file read, names none.
+    pub alone: bool,
+    /// The rows whose text names a line, never a [`Row::Page`]. A line that is
+    /// no key was not named by the look.
+    pub holders: Arc<BTreeMap<LineId, BTreeSet<Row>>>,
+    /// The records of the files in `holders`, and of the file of each page that
+    /// a wait of the own record names.
+    pub records: Arc<BTreeMap<FileKey, Arc<FileRecord>>>,
+    /// The slots in `holders`. They can be slots of other pages.
+    pub holder_slots: Arc<[SlotRow]>,
+    /// The page that has the path which the last try of this page found.
+    /// `None` also when no try found one yet.
+    pub path_owner: Option<PageId>,
+    /// The time awake since the lines of the record began to wait for the time
+    /// that is left in their marks.
+    pub waited: Duration,
+    /// Of all files: a line can come back in another one, and the job reads a
+    /// text that no look saw.
+    pub hidden: Arc<BTreeMap<LineId, Hidden>>,
     /// When the oldest text that waits in another slot of the page was saved
     /// (ns since 1970). A take-in of a slot takes no later text in before it.
     pub other_save: Option<i128>,
@@ -55,6 +99,8 @@ pub(crate) struct Given {
     /// The page text, cut in the middle of a letter, that a take-in saw 5 s
     /// ago or more and waited on. Another text or stamp now is a new one.
     pub cut_before: Option<(Stamp, TextHash)>,
+    /// The job writes into it what it begins, also for a job that hangs.
+    pub begun: Arc<Mutex<Begun>>,
     /// The job passed its time limit: from now on it changes nothing more.
     pub gave_up: Arc<AtomicBool>,
     /// The text of the store change that the store can have without a known
@@ -65,21 +111,31 @@ pub(crate) struct Given {
     pub opened: Arc<Mutex<Option<FileRecord>>>,
 }
 
-/// The reason in [`Cause::NoPage`] of a page text that stays cut.
-/// shortcut: only this text tells a refused cut text from a refused whole one
-/// with the same letters; a `Cause` of its own when a second place needs it.
-pub(crate) const CUT_IN_LETTER: &str = "the file ends in the middle of a letter";
+/// The page of a text, as far as the text says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Names {
+    Page(Option<PageId>),
+    /// The text does not parse. It can be the file of each page whose id
+    /// stands in it.
+    Damaged(BTreeSet<LineId>),
+}
 
-impl Refusal {
-    /// The whole text with the same letters is not refused.
-    pub(crate) fn of_cut_text(&self) -> bool {
-        matches!(&self.cause, Cause::NoPage(reason) if reason.0 == CUT_IN_LETTER)
+impl Names {
+    pub fn pages(&self) -> BTreeSet<PageId> {
+        match self {
+            Self::Page(page) => page.iter().cloned().collect(),
+            Self::Damaged(ids) => ids.clone(),
+        }
     }
 }
 
 #[derive(Debug)]
 pub(crate) enum End {
-    Look(DiskSeen),
+    Look {
+        disk: DiskSeen,
+        /// `None`: no text was read.
+        names: Option<Names>,
+    },
     Scan(Result<Listing, ListError>),
     LookSlot(SlotSeen),
     SlotText(DiskSeen),
@@ -94,6 +150,8 @@ pub(crate) enum End {
 #[derive(Debug, Clone)]
 pub(crate) struct PageSeen {
     pub page: PageId,
+    /// The store does not have it.
+    pub absent: bool,
     /// The block with a value that nobody can read, and why.
     pub damaged: Option<(LineId, Reason)>,
 }
@@ -104,6 +162,8 @@ pub(crate) struct JobEnd {
     pub page_seen: Option<PageSeen>,
     /// The mark in the saved record, so the next try does not save it again.
     pub marked: Option<TakenText>,
+    /// Only the rows that a save has really written.
+    pub hidden: Vec<Hidden>,
     /// The record with the open write and the row of its slot, saved in one
     /// commit before the first step on the disk. Without the open write when
     /// the job stopped before that step.
@@ -118,6 +178,8 @@ pub(crate) struct JobEnd {
     /// read-back counts: `None` when a program can still write into the page,
     /// so the net looks again one second later.
     pub seen: Option<DiskSeen>,
+    /// For each text in `seen` and in `after`.
+    pub names: BTreeMap<TextHash, Names>,
     /// The path that `seen` is about.
     pub path: Option<FileKey>,
     /// An Apply of a take-in of this text began and did not say how it ended:
@@ -128,8 +190,9 @@ pub(crate) struct JobEnd {
     /// Why a page without a file gets none; `after` is empty then. The refusal
     /// of a page with a file stands in its record.
     pub refused: Option<Cause>,
-    /// The kept copies, in the order in which they were saved.
-    pub kept: Vec<FileKey>,
+    /// The kept copies, in the order in which they were saved, each with the
+    /// values that its text does not hold.
+    pub kept: Vec<(FileKey, Vec<RenderLoss>)>,
     /// With an `after` that changes a record: the write did not start and is
     /// still owed, so the next try comes soon. With an empty `after`: no try
     /// helps before the page or its file changes. Without `after`: a port

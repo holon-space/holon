@@ -26,7 +26,7 @@ pub enum StoreDoc {
 }
 
 /// Where a block stands: directly after `after`, or first below `parent`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Place {
     pub parent: EntityUri,
     pub after: Option<EntityUri>,

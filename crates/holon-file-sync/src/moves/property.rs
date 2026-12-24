@@ -1,0 +1,5296 @@
+//! A person cuts, copies and pastes lines between three files, edits in Holon
+//! too, and the files are read in any order. A small executor carries out what
+//! [`fates`] and [`around_moves`] decide and does the rules of one file; it
+//! decides nothing about more than one file.
+//!
+//! Not drawn: a page below a line, a stop inside the write of a
+//! file, two documents, and which of two equal lines of one text holds the id.
+
+use std::cell::RefCell;
+use std::panic::AssertUnwindSafe;
+use std::sync::Mutex;
+
+use holon_api::BlockWriteField;
+use holon_api::Value;
+use holon_api::block::Block;
+use proptest::prelude::*;
+use proptest::test_runner::Config;
+use proptest::test_runner::RngSeed;
+use proptest::test_runner::TestCaseError;
+use proptest::test_runner::TestRunner;
+
+use super::*;
+use crate::store_port::MovedFrom;
+use crate::store_port::StoreVersion;
+
+const A: usize = 0;
+const B: usize = 1;
+const C: usize = 2;
+const N: usize = 3;
+const NAMES: [&str; N] = ["A", "B", "C"];
+
+fn id(name: &str) -> LineId {
+    EntityUri::block(name)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Line {
+    id: LineId,
+    parent: LineId,
+    text: String,
+}
+
+/// The lines of a page in document order.
+#[derive(Debug, Clone, PartialEq)]
+struct Doc {
+    page: LineId,
+    lines: Vec<Line>,
+}
+
+impl Doc {
+    /// Each line as "name" or "name<parent"; its text is its name.
+    fn new(page: &str, lines: &str) -> Self {
+        let lines = lines
+            .split_whitespace()
+            .map(|line| {
+                let (name, parent) = line.split_once('<').unwrap_or((line, page));
+                Line {
+                    id: id(name),
+                    parent: id(parent),
+                    text: name.to_string(),
+                }
+            })
+            .collect();
+        Self {
+            page: id(page),
+            lines,
+        }
+    }
+
+    /// The line and each one above it: a cut takes them along as one section.
+    fn above(&self, id: &LineId) -> Vec<LineId> {
+        std::iter::successors(Some(id), |id| self.get(id).map(|l| &l.parent))
+            .cloned()
+            .collect()
+    }
+
+    fn at(&self, id: &LineId) -> Option<usize> {
+        self.lines.iter().position(|l| l.id == *id)
+    }
+
+    fn get(&self, id: &LineId) -> Option<&Line> {
+        self.lines.iter().find(|l| l.id == *id)
+    }
+
+    fn holds(&self, id: &LineId) -> bool {
+        *id == self.page || self.get(id).is_some()
+    }
+
+    /// The index after the line and all below it.
+    fn end(&self, from: usize) -> usize {
+        let mut within = BTreeSet::from([&self.lines[from].id]);
+        let below = self.lines[from + 1..]
+            .iter()
+            .take_while(|l| within.contains(&l.parent) && within.insert(&l.id))
+            .count();
+        from + 1 + below
+    }
+
+    fn section(&self, id: &LineId) -> &[Line] {
+        let from = self.at(id).expect("the line is on the page");
+        &self.lines[from..self.end(from)]
+    }
+
+    fn cut(&mut self, id: &LineId) -> Vec<Line> {
+        let from = self.at(id).expect("the line is on the page");
+        let end = self.end(from);
+        self.lines.drain(from..end).collect()
+    }
+
+    /// Only this line goes; the lines below it come up.
+    fn cut_alone(&mut self, id: &LineId) -> Line {
+        let from = self.at(id).expect("the line is on the page");
+        let line = self.lines.remove(from);
+        for l in &mut self.lines {
+            if l.parent == line.id {
+                l.parent = line.parent.clone();
+            }
+        }
+        line
+    }
+
+    /// `lines`: a line and all below it.
+    fn put(&mut self, mut lines: Vec<Line>, place: &Place) -> Result<(), String> {
+        let missing = |id: &LineId| format!("{id} is not on page {}", self.page);
+        if !self.holds(&place.parent) {
+            return Err(missing(&place.parent));
+        }
+        let at = match &place.after {
+            Some(after) => {
+                let at = self.at(after).ok_or_else(|| missing(after))?;
+                if self.lines[at].parent != place.parent {
+                    return Err(format!("{after} is not below {}", place.parent));
+                }
+                self.end(at)
+            }
+            None => self.at(&place.parent).map_or(0, |at| at + 1),
+        };
+        lines[0].parent = place.parent.clone();
+        self.lines.splice(at..at, lines);
+        Ok(())
+    }
+
+    /// Parent and the nearest line before it below that parent that `common`
+    /// holds.
+    fn places(&self, common: &dyn Fn(&LineId) -> bool) -> BTreeMap<LineId, Place> {
+        let mut last: BTreeMap<&LineId, &LineId> = BTreeMap::new();
+        let mut out = BTreeMap::new();
+        for l in &self.lines {
+            let place = Place {
+                parent: l.parent.clone(),
+                after: last.get(&l.parent).map(|id| (*id).clone()),
+            };
+            out.insert(l.id.clone(), place);
+            if common(&l.id) {
+                last.insert(&l.parent, &l.id);
+            }
+        }
+        out
+    }
+
+    fn place(&self, id: &LineId) -> Place {
+        self.places(&|_| true)[id].clone()
+    }
+
+    fn stored(&self) -> Vec<StoredBlock> {
+        let places = self.places(&|_| true);
+        let page = Place {
+            parent: id("root"),
+            after: None,
+        };
+        std::iter::once(stored(&self.page, page, "a page"))
+            .chain(
+                self.lines
+                    .iter()
+                    .map(|l| stored(&l.id, places[&l.id].clone(), &l.text)),
+            )
+            .collect()
+    }
+
+    fn show(&self) -> String {
+        let mut depth = BTreeMap::from([(&self.page, 0)]);
+        let mut out = String::new();
+        for l in &self.lines {
+            let at = depth[&l.parent];
+            depth.insert(&l.id, at + 1);
+            let name = l.id.id();
+            let text = if l.text == name { "" } else { &l.text };
+            out += &format!(" {}{name}:{text}", ">".repeat(at));
+        }
+        out
+    }
+}
+
+fn stored(id: &LineId, place: Place, text: &str) -> StoredBlock {
+    StoredBlock {
+        block: Block {
+            created_at: 0,
+            updated_at: 0,
+            ..Block::new_text(id.clone(), place.parent.clone(), text)
+        },
+        place,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Store {
+    pages: [Doc; N],
+    deleted: BTreeSet<LineId>,
+}
+
+impl Store {
+    fn page_of(&self, id: &LineId) -> Option<usize> {
+        self.pages.iter().position(|p| p.holds(id))
+    }
+
+    fn line(&self, id: &LineId) -> Option<&Line> {
+        self.pages.iter().find_map(|p| p.get(id))
+    }
+
+    fn ids(&self) -> Vec<LineId> {
+        (self.pages.iter().flat_map(|p| &p.lines))
+            .map(|l| l.id.clone())
+            .collect()
+    }
+
+    fn put(&mut self, lines: Vec<Line>, place: &Place) -> Result<(), String> {
+        let page = self
+            .page_of(&place.parent)
+            .ok_or_else(|| format!("{} is nowhere", place.parent))?;
+        self.pages[page].put(lines, place)
+    }
+
+    /// `Err`: the store answers `Stale`.
+    fn apply(&mut self, write: &BlockWrite) -> Result<(), String> {
+        let page_of = |id: &LineId| (self.page_of(id)).ok_or_else(|| format!("{id} is nowhere"));
+        match write {
+            BlockWrite::Create { block, moved_from } => {
+                let None::<&MovedFrom> = moved_from.as_ref() else {
+                    panic!("there is one document");
+                };
+                let id = &block.block.id;
+                if page_of(id).is_ok() {
+                    return Err(format!("{id} is there already"));
+                }
+                let line = Line {
+                    id: id.clone(),
+                    parent: block.place.parent.clone(),
+                    text: block.block.content.clone(),
+                };
+                self.deleted.remove(id);
+                self.put(vec![line], &block.place)
+            }
+            BlockWrite::SetField {
+                block,
+                field: BlockWriteField::Content,
+                value: Some(Value::String(text)),
+            } => {
+                let page = page_of(block)?;
+                let at = self.pages[page].at(block).expect("a line");
+                self.pages[page].lines[at].text = text.clone();
+                Ok(())
+            }
+            BlockWrite::SetField { .. } => panic!("only the text is drawn: {write:?}"),
+            BlockWrite::Move { block, place } => {
+                let page = page_of(block)?;
+                let lines = self.pages[page].cut(block);
+                self.put(lines, place)
+            }
+            BlockWrite::Delete(block) => {
+                let page = page_of(block)?;
+                let gone = self.pages[page].cut(block);
+                self.deleted.extend(gone.into_iter().map(|l| l.id));
+                Ok(())
+            }
+        }
+    }
+
+    fn meets(&self, expect: &Expect) -> bool {
+        match expect {
+            Expect::Field { block, value, .. } => {
+                (self.line(block)).is_some_and(|l| *value == Some(Value::String(l.text.clone())))
+            }
+            Expect::Place { block, place } => self
+                .page_of(block)
+                .is_some_and(|page| self.pages[page].place(block) == *place),
+            Expect::Absent(id) => self.page_of(id).is_none(),
+            Expect::Subtree { blocks, pages } => {
+                assert!(pages.is_empty(), "no page stands below a line");
+                self.page_of(&blocks[0].block.id).is_some_and(|page| {
+                    section(&self.pages[page].stored(), &blocks[0].block.id) == *blocks
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct File {
+    text: Doc,
+    refused: bool,
+    base: Doc,
+    marks: Marks,
+    waited: Duration,
+    /// The store can hold a take-in that was stopped before the save of this
+    /// record.
+    tried: bool,
+}
+
+impl File {
+    /// The lines of the last sync, and those that left it and wait.
+    fn synced(&self) -> impl Iterator<Item = (&LineId, &String)> {
+        let waits = self.marks.iter().filter_map(|(id, mark)| match mark {
+            LineMark::Waits { was: Some(was), .. } => Some((id, &was.block.content)),
+            _ => None,
+        });
+        (self.base.lines.iter().map(|l| (&l.id, &l.text))).chain(waits)
+    }
+
+    fn in_last_sync(&self, id: &LineId) -> bool {
+        self.base.holds(id) && !self.marks.contains_key(id)
+    }
+
+    fn had(&self, id: &LineId) -> bool {
+        self.synced().any(|(had, _)| had == id)
+    }
+}
+
+/// All that the core reads.
+#[derive(Debug, Clone, PartialEq)]
+struct State {
+    store: Store,
+    files: [File; N],
+    slots: Vec<Doc>,
+    kept: BTreeSet<String>,
+    /// The old texts that a note names.
+    noted: BTreeSet<String>,
+    /// The lines that stay although the person cut them, each with a note.
+    stays: BTreeSet<LineId>,
+}
+
+/// What the person did and knows. No decision reads it.
+#[derive(Debug, Clone, Default)]
+struct Person {
+    clip: Vec<Line>,
+    made: usize,
+    typed: BTreeSet<String>,
+    /// Another text took its place.
+    old: BTreeSet<String>,
+    /// These ones by the side that wrote it: Holon, or the person in a file. A
+    /// text of the start counts as written by both.
+    own_old: BTreeSet<String>,
+    /// Of each text that was typed after the start: in Holon?
+    by_holon: BTreeMap<String, bool>,
+    /// The text of each line when the person last cut it.
+    cut: BTreeMap<LineId, String>,
+    /// The person took it away, and no file showed it then.
+    gone: BTreeSet<String>,
+    /// A take-in that the store took saw the text in a file.
+    read: BTreeSet<String>,
+    /// One that the store refused saw it: its question shows the text.
+    only_looked: BTreeSet<String>,
+    /// Gone with a deletion in Holon, although the person had pasted the line
+    /// at its place of the last sync: no program can see that paste.
+    unseen: BTreeSet<String>,
+    /// Gone with a change of the line in another place, although the person had
+    /// pasted it back into a file of its last sync.
+    pasted_back: BTreeSet<String>,
+    /// Deleted in Holon, and not pasted since.
+    deleted: BTreeSet<LineId>,
+    /// Pasted into this file, and not synced there as far as the person knows.
+    pasted: BTreeSet<(usize, LineId)>,
+    /// The parent that Holon gave the line, while the person placed it in no
+    /// file.
+    put: BTreeMap<LineId, LineId>,
+    used_holon: bool,
+    /// The lines that a stopped take-in brought into the store, by its file.
+    brought: BTreeSet<(usize, LineId)>,
+    /// The lines that it changed, by each file of whose last sync they are. The
+    /// record of that file does not know.
+    unmarked: BTreeSet<(usize, LineId)>,
+    /// The person cut one of these from that file: it looks like a line of
+    /// Holon, and comes back.
+    comes_back: BTreeSet<LineId>,
+    stopped: bool,
+    /// Copies that waited and are cut, taken in when the file of their page
+    /// had them from Holon already.
+    cut_beside_new: BTreeSet<LineId>,
+    /// Lines that Holon placed, with the one above them in the last sync, when
+    /// a take-in found that one on another page: they look like lines that
+    /// stayed behind.
+    left_behind: BTreeMap<LineId, LineId>,
+    /// Two files showed one line.
+    doubled: bool,
+    pastes: BTreeMap<LineId, usize>,
+    /// Holon changed them, or the line above or directly below them.
+    in_holon: BTreeSet<LineId>,
+    /// They stood above or below a line that Holon changed: one cut takes all.
+    around_holon: BTreeSet<LineId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Pick {
+    Nth(usize),
+    Named(&'static str),
+}
+use Pick::Named;
+use Pick::Nth;
+
+impl Pick {
+    fn of(self, ids: &[LineId]) -> Option<LineId> {
+        match self {
+            Nth(_) if ids.is_empty() => None,
+            Nth(n) => Some(ids[n % ids.len()].clone()),
+            Named(name) => {
+                assert!(ids.contains(&id(name)), "{name} is not in {ids:?}");
+                Some(id(name))
+            }
+        }
+    }
+}
+
+/// Behind a line, or first below it; first on the page for its name.
+#[derive(Debug, Clone, Copy)]
+struct Spot {
+    at: Pick,
+    below: bool,
+}
+
+impl Spot {
+    fn of(self, page: &Doc) -> Place {
+        let ids: Vec<LineId> = std::iter::once(page.page.clone())
+            .chain(page.lines.iter().map(|l| l.id.clone()))
+            .collect();
+        let at = self.at.of(&ids).expect("a page has its own id");
+        match page.get(&at) {
+            Some(line) if !self.below => Place {
+                parent: line.parent.clone(),
+                after: Some(at),
+            },
+            _ => Place {
+                parent: at,
+                after: None,
+            },
+        }
+    }
+}
+
+/// How the pasted lines stand to each other.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    AsCut,
+    Beside,
+    BesideTurned,
+    /// Each line below the one before it, the last one first.
+    ChainTurned,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Holon {
+    Edit(Pick),
+    Move(Pick, usize, Spot),
+    Delete(Pick),
+    Add(usize, Spot),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Until {
+    Saved,
+    /// Holon stops between the store change and the save of the records.
+    Stopped,
+    /// Between the decision and the store change.
+    Beside(Holon),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Edit(usize, Pick),
+    New(usize, Spot),
+    Cut(usize, Pick),
+    CutAlone(usize, Pick),
+    Copy(usize, Pick),
+    CopyAlone(usize, Pick),
+    Paste(usize, Spot, Shape),
+    Holon(Holon),
+    Refuse(usize),
+    Good(usize),
+    Time,
+    Take(usize, Until),
+    Write(usize),
+}
+
+#[derive(Debug, Clone)]
+struct World {
+    now: State,
+    person: Person,
+    fates: BTreeMap<&'static str, usize>,
+    /// The lines with a note about their place or their life, and how many.
+    told: BTreeMap<LineId, usize>,
+    /// The line that each line with a new id is a copy of.
+    copies: BTreeMap<LineId, LineId>,
+}
+
+fn name_of(fate: &Fate<'_>) -> &'static str {
+    match fate {
+        Fate::OwnFile { .. } => "OwnFile",
+        Fate::MovedHere => "MovedHere",
+        Fate::CopyWaits { .. } => "CopyWaits",
+        Fate::WaitsForUnread { .. } => "WaitsForUnread",
+        Fate::HolonMoved => "HolonMoved",
+        Fate::NotDeleted { .. } => "NotDeleted",
+        Fate::PutBack => "PutBack",
+        Fate::OwnLine { .. } => "OwnLine",
+        Fate::CopyIsLine => "CopyIsLine",
+    }
+}
+
+const FATES: [&str; 9] = [
+    "OwnFile",
+    "MovedHere",
+    "CopyWaits",
+    "WaitsForUnread",
+    "HolonMoved",
+    "NotDeleted",
+    "PutBack",
+    "OwnLine",
+    "CopyIsLine",
+];
+
+/// Whose text stands.
+enum Stands {
+    Store,
+    File,
+    StoreKeepFile,
+    FileKeepStore,
+}
+
+/// `tried`: a text that equals the base can be one that the person brought
+/// back.
+fn merge(file: &str, base: Option<&str>, store: &str, tried: bool) -> Stands {
+    if tried && base == Some(file) {
+        Stands::StoreKeepFile
+    } else if file == store || base == Some(file) {
+        Stands::Store
+    } else if base == Some(store) {
+        Stands::File
+    } else {
+        Stands::FileKeepStore
+    }
+}
+
+impl World {
+    /// All is synced.
+    fn new(start: &[&str; N]) -> Self {
+        let pages = [A, B, C].map(|f| Doc::new(NAMES[f], start[f]));
+        let typed = (pages.iter().flat_map(|p| &p.lines))
+            .map(|l| l.text.clone())
+            .collect();
+        Self {
+            now: State {
+                files: pages.clone().map(|page| File {
+                    text: page.clone(),
+                    refused: false,
+                    base: page,
+                    marks: Marks::new(),
+                    waited: Duration::ZERO,
+                    tried: false,
+                }),
+                store: Store {
+                    pages,
+                    deleted: BTreeSet::new(),
+                },
+                slots: Vec::new(),
+                kept: BTreeSet::new(),
+                noted: BTreeSet::new(),
+                stays: BTreeSet::new(),
+            },
+            person: Person {
+                typed,
+                ..Person::default()
+            },
+            fates: BTreeMap::new(),
+            told: BTreeMap::new(),
+            copies: BTreeMap::new(),
+        }
+    }
+
+    fn show(&self) -> String {
+        let mut out = String::new();
+        for (f, file) in self.now.files.iter().enumerate() {
+            let marks: Vec<String> = (file.marks.iter())
+                .map(|(id, mark)| match mark {
+                    LineMark::Copy => format!("{} copy", id.id()),
+                    LineMark::Waits { was, left } => {
+                        format!("{} waits was {} left {left:?}", id.id(), was.is_some())
+                    }
+                    other => panic!("no such mark is made here: {other:?}"),
+                })
+                .collect();
+            out += &format!(
+                "    {}: store[{} ] file[{} ]{} base[{} ] marks {marks:?}\n",
+                NAMES[f],
+                self.now.store.pages[f].show(),
+                file.text.show(),
+                if file.refused { " REFUSED" } else { "" },
+                file.base.show(),
+            );
+        }
+        let State { kept, noted, .. } = &self.now;
+        format!(
+            "{out}    kept {kept:?} noted {noted:?}
+"
+        )
+    }
+
+    fn name(&mut self, kind: &str) -> String {
+        self.person.made += 1;
+        let name = format!("{kind}{}", self.person.made);
+        self.person.typed.insert(name.clone());
+        let in_holon = matches!(kind, "h" | "a");
+        self.person.by_holon.insert(name.clone(), in_holon);
+        name
+    }
+
+    fn replaced(&mut self, old: String, in_holon: bool) {
+        let writer = self.person.by_holon.get(&old);
+        if writer.is_none_or(|by_holon| *by_holon == in_holon) {
+            self.person.own_old.insert(old.clone());
+        }
+        self.person.old.insert(old);
+    }
+
+    fn shown_somewhere(&self, text: &str) -> bool {
+        (self.now.files.iter()).any(|f| f.text.lines.iter().any(|l| l.text == text))
+    }
+
+    /// The person saved another text of the file.
+    fn saved(&mut self, f: usize, before: &Doc) {
+        let after = self.now.files[f].text.clone();
+        for line in &before.lines {
+            if !self.shown_somewhere(&line.text) {
+                self.person.gone.insert(line.text.clone());
+            }
+            match after.get(&line.id) {
+                Some(now) if now.parent == line.parent => {}
+                Some(_) => drop(self.person.put.remove(&line.id)),
+                None => {
+                    (self.person.cut).insert(line.id.clone(), line.text.clone());
+                    let line_here = (f, line.id.clone());
+                    // A take-in can have given the paste an id of its own.
+                    let pasted = Some(self.original(&line.id).clone())
+                        .filter(|id| !after.holds(id))
+                        .unwrap_or(line.id.clone());
+                    if self.person.pasted.remove(&(f, pasted.clone()))
+                        && self.now.store.line(&pasted).is_none()
+                    {
+                        self.person.deleted.insert(pasted);
+                        self.person.gone.insert(line.text.clone());
+                    }
+                    if self.person.brought.contains(&line_here)
+                        || self.person.unmarked.contains(&line_here)
+                    {
+                        let made = (self.copies.iter())
+                            .filter(|(own, of)| {
+                                **of == line.id
+                                    && self.person.brought.contains(&(f, (*own).clone()))
+                            })
+                            .map(|(own, _)| own.clone());
+                        self.person.comes_back.extend(made);
+                        self.person.comes_back.insert(line.id.clone());
+                    }
+                    if self.holds_brought(f, &line.id, &after) {
+                        self.person.comes_back.insert(line.id.clone());
+                    }
+                    self.person.put.remove(&line.id);
+                }
+            }
+        }
+        // The lines above one that comes back stay with it, also when it goes
+        // to another file later.
+        let store = &self.now.store;
+        let above: Vec<LineId> = (before.lines.iter())
+            .filter(|l| !after.holds(&l.id) && self.person.comes_back.contains(&l.id))
+            .filter_map(|l| Some(store.pages[store.page_of(&l.id)?].above(&l.id)))
+            .flatten()
+            .filter(|id| before.holds(id) && !after.holds(id))
+            .collect();
+        self.person.comes_back.extend(above);
+        self.forget_cut_parents();
+    }
+
+    /// A line that a stopped take-in brought or changed stands below this one
+    /// in the store, as one that Holon put there, and stays in the file.
+    fn holds_brought(&self, f: usize, id: &LineId, after: &Doc) -> bool {
+        let page = &self.now.store.pages[f];
+        page.holds(id)
+            && (page.section(id).iter()).any(|l| {
+                l.id != *id
+                    && after.holds(&l.id)
+                    && [&self.person.brought, &self.person.unmarked]
+                        .iter()
+                        .any(|lines| lines.contains(&(f, l.id.clone())))
+            })
+    }
+
+    fn forget_cut_parents(&mut self) {
+        let mut put = std::mem::take(&mut self.person.put);
+        put.retain(|_, parent| !self.leaves(parent));
+        self.person.put = put;
+    }
+
+    /// The person cut the line, or one above it that takes it along.
+    fn leaves(&self, id: &LineId) -> bool {
+        let Some(page) = self.now.store.page_of(id) else {
+            return true;
+        };
+        let (doc, file) = (&self.now.store.pages[page], &self.now.files[page]);
+        match doc.get(id) {
+            None => false,
+            Some(_) if file.text.holds(id) => false,
+            Some(_) if file.base.holds(id) || file.marks.contains_key(id) => true,
+            Some(line) => self.leaves(&line.parent),
+        }
+    }
+
+    /// The lines that come back after a stop, and those above them, which stay
+    /// for them.
+    fn come_back(&self) -> BTreeSet<LineId> {
+        let back = &self.person.comes_back;
+        (self.now.store.pages.iter())
+            .flat_map(|page| back.iter().flat_map(|id| page.above(id)))
+            .chain(back.iter().cloned())
+            .collect()
+    }
+
+    /// A paste on the page of the line is the line itself, and one back into a
+    /// file of its last sync is no copy.
+    fn has_copy(&self, id: &LineId) -> bool {
+        let page = self.now.store.page_of(id);
+        (0..N).any(|f| Some(f) != page && self.pasted_new(f, id))
+    }
+
+    /// The person pasted the line into this file, and its last sync lacks it.
+    fn pasted_new(&self, f: usize, id: &LineId) -> bool {
+        self.person.pasted.contains(&(f, id.clone())) && !self.now.files[f].in_last_sync(id)
+    }
+
+    /// The line has a paste in a file that is not the one of its page, and none
+    /// of these is a copy.
+    fn only_pasted_back(&self, id: &LineId) -> bool {
+        let page = self.now.store.page_of(id);
+        let pasted = |f| Some(f) != page && self.person.pasted.contains(&(f, id.clone()));
+        (0..N).any(pasted) && !self.has_copy(id)
+    }
+
+    /// The person pasted the line into another file, whose last sync has it.
+    fn pasted_unseen(&self, f: usize, id: &LineId) -> bool {
+        (0..N).any(|g| {
+            g != f
+                && self.person.pasted.contains(&(g, id.clone()))
+                && self.now.files[g].in_last_sync(id)
+        })
+    }
+
+    /// The store lacks the line, and no other file has this text of it as a
+    /// paste or as an edit.
+    fn last_copy(&self, f: usize, id: &LineId, text: &str) -> bool {
+        let has = |doc: &Doc| doc.get(id).is_some_and(|l| l.text == text);
+        let news = |g: usize| {
+            let file = &self.now.files[g];
+            has(&file.text) && (self.pasted_new(g, id) || !has(&file.base))
+        };
+        self.now.store.line(id).is_none() && !(0..N).any(|g| g != f && news(g))
+    }
+
+    fn step(&mut self, step: Step) {
+        let ids = |doc: &Doc| -> Vec<LineId> { doc.lines.iter().map(|l| l.id.clone()).collect() };
+        match step {
+            Step::Edit(f, line) => {
+                let before = self.now.files[f].text.clone();
+                let Some(id) = line.of(&ids(&before)) else {
+                    return;
+                };
+                let at = before.at(&id).expect("it was picked there");
+                self.now.files[f].text.lines[at].text = self.name("t");
+                let old = before.lines[at].text.clone();
+                // Two files show one line, and neither shows a copy; or this is
+                // the file of its page.
+                let one_line = !self.has_copy(&id)
+                    || self.now.store.page_of(&id) == Some(f)
+                    || self.last_copy(f, &id, &old);
+                if self.last_copy(f, &id, &old) && self.pasted_unseen(f, &id) {
+                    self.person.unseen.insert(old.clone());
+                }
+                if one_line {
+                    if self.only_pasted_back(&id) {
+                        self.person.pasted_back.insert(old.clone());
+                    }
+                    self.person.gone.insert(old.clone());
+                }
+                self.replaced(old, false);
+                self.saved(f, &before);
+            }
+            Step::New(f, spot) => {
+                let name = self.name("n");
+                let text = &mut self.now.files[f].text;
+                let place = spot.of(text);
+                let line = Line {
+                    id: id(&name),
+                    parent: place.parent.clone(),
+                    text: name,
+                };
+                text.put(vec![line], &place).unwrap();
+            }
+            Step::Cut(f, line)
+            | Step::CutAlone(f, line)
+            | Step::Copy(f, line)
+            | Step::CopyAlone(f, line) => {
+                let before = self.now.files[f].text.clone();
+                let Some(id) = line.of(&ids(&before)) else {
+                    return;
+                };
+                let mut after = before.clone();
+                self.person.clip = match step {
+                    Step::CutAlone(..) | Step::CopyAlone(..) => vec![after.cut_alone(&id)],
+                    _ => after.cut(&id),
+                };
+                if matches!(step, Step::Cut(..) | Step::CutAlone(..)) {
+                    self.now.files[f].text = after;
+                    self.saved(f, &before);
+                }
+            }
+            Step::Paste(f, spot, shape) => self.paste(f, spot, shape),
+            Step::Holon(what) => self.holon(what),
+            Step::Refuse(f) => self.now.files[f].refused = true,
+            Step::Good(f) => self.now.files[f].refused = false,
+            Step::Time => {
+                for file in &mut self.now.files {
+                    file.waited += COPY_WAITS;
+                }
+            }
+            Step::Take(f, end) => self.take(f, end),
+            Step::Write(f) => self.write(f),
+        }
+    }
+
+    fn paste(&mut self, f: usize, spot: Spot, shape: Shape) {
+        let mut lines = self.person.clip.clone();
+        if lines.is_empty() {
+            return;
+        }
+        let text = &self.now.files[f].text;
+        let place = spot.of(text);
+        if matches!(shape, Shape::BesideTurned | Shape::ChainTurned) {
+            lines.reverse();
+        }
+        // A second line with one id in a text gets an id of its own.
+        let new: BTreeMap<LineId, LineId> = lines
+            .iter()
+            .map(|l| {
+                let free = (1..)
+                    .map(|n| match n {
+                        1 => l.id.clone(),
+                        n => id(&format!("{}-{n}", l.id.id())),
+                    })
+                    .find(|id| {
+                        !text.holds(id) && (*id == l.id || lines.iter().all(|o| o.id != *id))
+                    })
+                    .expect("a text has an end");
+                (l.id.clone(), free)
+            })
+            .collect();
+        let mut last = place.after.clone();
+        let mut above: Option<LineId> = None;
+        for l in lines {
+            let text = &self.now.files[f].text;
+            let own = new[&l.id].clone();
+            let place = match (shape, &above) {
+                (Shape::AsCut, Some(_)) if new.contains_key(&l.parent) => {
+                    let parent = new[&l.parent].clone();
+                    let after = (text.lines.iter().rev())
+                        .find(|o| o.parent == parent)
+                        .map(|o| o.id.clone());
+                    Place { parent, after }
+                }
+                (Shape::ChainTurned, Some(up)) => Place {
+                    parent: up.clone(),
+                    after: None,
+                },
+                _ => Place {
+                    parent: place.parent.clone(),
+                    after: last.replace(own.clone()),
+                },
+            };
+            let line = Line {
+                id: own.clone(),
+                parent: place.parent.clone(),
+                text: l.text.clone(),
+            };
+            self.now.files[f].text.put(vec![line], &place).unwrap();
+            above = Some(own.clone());
+            // The file is as it was at the last sync: nobody can see the paste.
+            let unseen = self.now.files[f].in_last_sync(&own);
+            if !(unseen && self.person.deleted.contains(&own)) {
+                if !self.person.old.contains(&l.text) {
+                    self.person.gone.remove(&l.text);
+                }
+                self.person.deleted.remove(&own);
+            }
+            self.person.put.remove(&own);
+            *self.person.pastes.entry(l.id.clone()).or_default() += 1;
+            self.person.doubled |=
+                (0..N).any(|g| g != f && self.now.files[g].text.get(&own).is_some());
+            self.person.pasted.insert((f, own));
+        }
+    }
+
+    /// Its neighbours are the ones in the store and in each file. `all`: the
+    /// lines below it too.
+    fn changed_in_holon(&mut self, id: &LineId, all: bool) {
+        let State { store, files, .. } = &self.now;
+        let page = &store.pages[store.page_of(id).expect("picked")];
+        let lines = page.section(id);
+        let lines = if all { lines } else { &lines[..1] };
+        let docs = files.iter().flat_map(|f| [&f.text, &f.base]);
+        for doc in docs.chain([page]) {
+            for l in &doc.lines {
+                for changed in lines {
+                    if l.id == changed.id || l.parent == changed.id {
+                        self.person.in_holon.insert(l.id.clone());
+                    }
+                    if l.id == changed.id {
+                        self.person.in_holon.insert(l.parent.clone());
+                        let below = doc.section(&l.id).iter().map(|l| l.id.clone());
+                        self.person.around_holon.extend(below);
+                        self.person.around_holon.extend(doc.above(&l.parent));
+                    }
+                }
+            }
+        }
+    }
+
+    fn holon(&mut self, what: Holon) {
+        self.person.used_holon = true;
+        let ids = self.now.store.ids();
+        if let Holon::Edit(line) | Holon::Move(line, ..) | Holon::Delete(line) = what
+            && let Some(id) = line.of(&ids)
+        {
+            let below = matches!(what, Holon::Delete(_));
+            self.changed_in_holon(&id, below);
+        }
+        match what {
+            Holon::Edit(line) => {
+                let Some(id) = line.of(&ids) else { return };
+                let text = self.name("h");
+                let old = self.now.store.line(&id).expect("picked").text.clone();
+                self.replaced(old.clone(), true);
+                self.person.gone.insert(old);
+                let write = set_text(&id, &text);
+                self.now.store.apply(&write).unwrap();
+            }
+            Holon::Move(line, page, spot) => {
+                let Some(id) = line.of(&ids) else { return };
+                let store = &mut self.now.store;
+                let from = store.page_of(&id).expect("picked");
+                let old_parent = store.line(&id).expect("picked").parent.clone();
+                let lines = store.pages[from].cut(&id);
+                let place = spot.of(&store.pages[page]);
+                store.pages[page].put(lines, &place).unwrap();
+                self.person.in_holon.insert(place.parent.clone());
+                (self.person.around_holon).extend(store.pages[page].above(&place.parent));
+                for l in store.pages[page].section(&id) {
+                    self.person.pasted.remove(&(from, l.id.clone()));
+                }
+                if !self.has_copy(&id) {
+                    let mut gone = Vec::new();
+                    for file in &self.now.files {
+                        let [now, was] = [&file.text, &file.base].map(|doc| doc.get(&id));
+                        let was = was.map(|l| l.text.clone());
+                        let edited = now.is_some_and(|l| Some(&l.text) != was.as_ref());
+                        gone.extend(was.filter(|_| edited));
+                    }
+                    if self.only_pasted_back(&id) {
+                        self.person.pasted_back.extend(gone.clone());
+                    }
+                    self.person.gone.extend(gone);
+                }
+                let placed_in_a_file = self.now.files.iter().any(|file| {
+                    file.text.get(&id).is_some_and(|l| {
+                        file.marks.contains_key(&id)
+                            || file.base.get(&id).is_none_or(|b| b.parent != l.parent)
+                    })
+                });
+                if placed_in_a_file || old_parent == place.parent {
+                    self.person.put.remove(&id);
+                } else {
+                    self.person.left_behind.remove(&id);
+                    self.person.put.insert(id, place.parent);
+                }
+                self.forget_cut_parents();
+            }
+            Holon::Delete(line) => {
+                let Some(id) = line.of(&ids) else { return };
+                let page = self.now.store.page_of(&id).expect("picked");
+                for l in self.now.store.pages[page].section(&id).to_vec() {
+                    let copy = |f| f != page && self.pasted_new(f, &l.id);
+                    if !(0..N).any(copy) {
+                        if self.pasted_unseen(page, &l.id) {
+                            self.person.unseen.insert(l.text.clone());
+                        }
+                        if self.only_pasted_back(&l.id) {
+                            self.person.pasted_back.insert(l.text.clone());
+                        }
+                        self.person.deleted.insert(l.id.clone());
+                    }
+                    self.person.gone.insert(l.text);
+                    self.person.put.retain(|id, up| *id != l.id && *up != l.id);
+                }
+                self.now.store.apply(&BlockWrite::Delete(id)).unwrap();
+            }
+            Holon::Add(page, spot) => {
+                let name = self.name("a");
+                let to = &self.now.store.pages[page];
+                let place = spot.of(to);
+                self.person.in_holon.insert(place.parent.clone());
+                (self.person.around_holon).extend(to.above(&place.parent));
+                let block = Box::new(stored(&id(&name), place, &name));
+                let moved_from = None;
+                let write = BlockWrite::Create { block, moved_from };
+                self.now.store.apply(&write).unwrap();
+            }
+        }
+    }
+
+    fn take(&mut self, f: usize, end: Until) {
+        if self.now.files[f].refused {
+            return;
+        }
+        let was = self.now.clone();
+        for id in self.person.put.keys() {
+            let up = was.files[f].base.get(id).map(|l| l.parent.clone());
+            let up = up.filter(|up| was.store.page_of(up) != Some(f));
+            if was.store.page_of(id) == Some(f) {
+                (self.person.left_behind).extend(up.map(|up| (id.clone(), up)));
+            }
+        }
+        let looked = was.files.iter().filter(|file| !file.refused);
+        let looked = looked.flat_map(|file| &file.text.lines);
+        let looked = looked.map(|l| l.text.clone());
+        let file = &was.files[f];
+        let pages = was.store.pages.each_ref().map(Doc::stored);
+        let keys = NAMES.map(|name| FileKey::parse(&format!("{name}.org")).unwrap());
+        let texts = was.files.each_ref().map(|file| file.text.stored());
+        let bases = (was.files.each_ref()).map(|file| last_sync(&file.base.stored(), &file.marks));
+        let slots: Vec<Vec<StoredBlock>> = was.slots.iter().map(Doc::stored).collect();
+        let slots: Vec<Side<'_>> = slots.iter().map(|s| Side::new(s)).collect();
+        let names = was.files.each_ref().map(|file| -> BTreeSet<LineId> {
+            (file.text.lines.iter().chain(&file.base.lines))
+                .map(|l| l.id.clone())
+                .chain(file.marks.keys().cloned())
+                .collect()
+        });
+        let none: Vec<StoredBlock> = Vec::new();
+        let asked = (file.text.lines.iter().chain(&file.base.lines))
+            .map(|l| &l.id)
+            .chain(file.marks.keys());
+        let view = StoreView {
+            pages: (pages.iter())
+                .map(|blocks| PageView::Loaded {
+                    doc: StoreDoc::Global,
+                    mount: None,
+                    above: Vec::new(),
+                    blocks: blocks.clone(),
+                    below: Vec::new(),
+                })
+                .collect(),
+            lines: asked
+                .map(|id| {
+                    let now = match was.store.page_of(id) {
+                        Some(page) => {
+                            let side = Side::new(&pages[page]);
+                            let block = Box::new(side.by_id[id].clone());
+                            if page == f {
+                                LineNow::Here(block)
+                            } else {
+                                let page = was.store.pages[page].page.clone();
+                                LineNow::Elsewhere { page, block }
+                            }
+                        }
+                        None if (file.base.holds(id) || file.marks.contains_key(id))
+                            && was.store.deleted.contains(id) =>
+                        {
+                            LineNow::Deleted
+                        }
+                        None => LineNow::NotHeld,
+                    };
+                    (id.clone(), now)
+                })
+                .collect(),
+            version: StoreVersion(String::new()),
+            holds: Vec::new(),
+            older_than_known: false,
+        };
+        let mut others: Vec<usize> = (0..N).filter(|g| *g != f).collect();
+        // The files that show a line of this one come last.
+        others.sort_by_key(|g| {
+            (was.files[*g].text.lines.iter()).any(|l| file.text.get(&l.id).is_some())
+        });
+        let holders: Vec<Holder<'_>> = (others.into_iter())
+            .map(|g| Holder {
+                file: &keys[g],
+                page: &was.files[g].text.page,
+                now: if was.files[g].refused {
+                    HolderNow::Unread(&names[g])
+                } else {
+                    HolderNow::Text(Side::new(&texts[g]))
+                },
+                base: Side::new(&bases[g]),
+                open: Side::new(&none),
+                marks: &was.files[g].marks,
+            })
+            .collect();
+        let between = Between {
+            file: &keys[f],
+            page: &file.text.page,
+            text: Side::new(&texts[f]),
+            base: Side::new(&bases[f]),
+            marks: &file.marks,
+            holders: &holders,
+            slots: &slots,
+            view: &view,
+            waited: file.waited,
+        };
+        let fates = fates(&between);
+        let put_back = (fates.iter()).filter(|(_, fate)| **fate == Fate::PutBack);
+        let put_back: Vec<LineId> = put_back.map(|(id, _)| id.clone()).collect();
+        for fate in fates.values() {
+            *self.fates.entry(name_of(fate)).or_default() += 1;
+        }
+        let around = around_moves(&between, &fates);
+        let job = Job {
+            f,
+            was: &was,
+            between: &between,
+            fates: &fates,
+            sim: was.store.clone(),
+            writes: Vec::new(),
+            expects: Vec::new(),
+            kept: BTreeSet::new(),
+            noted: BTreeSet::new(),
+            stays: BTreeSet::new(),
+            renamed: BTreeMap::new(),
+        }
+        .run(&around);
+        let deleted: BTreeSet<LineId> = (job.sim.deleted.difference(&was.store.deleted))
+            .cloned()
+            .collect();
+        let of = |key: &FileKey| keys.iter().position(|k| k == key).expect("a file");
+        for (key, ids) in forgotten(&deleted, &holders) {
+            let marks = ids.into_iter().map(|id| (id, LineMark::Copy));
+            self.now.files[of(key)].marks.extend(marks);
+        }
+        let told_others = told_others(&between, &fates, &around.along);
+        let told: Vec<LineId> = around.notes.iter().map(line_of).chain(put_back).collect();
+        let change = store_change(&view, around, job.writes, job.expects);
+        if let Until::Beside(what) = end {
+            self.holon(what);
+        }
+        let mut store = self.now.store.clone();
+        let stale = !(change.expects.iter()).all(|(_, expect)| store.meets(expect));
+        let applied = change.writes.iter().try_for_each(|w| store.apply(w));
+        if let Until::Beside(_) = end {
+            if stale || applied.is_err() {
+                for (file, was) in self.now.files.iter_mut().zip(&was.files) {
+                    file.marks = was.marks.clone();
+                }
+                self.person.only_looked.extend(looked);
+                return;
+            }
+        } else {
+            assert!(
+                !stale,
+                "the core expects what the store never had: {change:?}"
+            );
+            applied.unwrap_or_else(|e| panic!("{e}: {change:?}"));
+            assert_eq!(store, job.sim, "the order of the writes: {change:?}");
+        }
+        self.person.read.extend(looked);
+        self.now.store = store;
+        self.now.kept.extend(job.kept);
+        self.now.noted.extend(job.noted);
+        self.now.stays.extend(job.stays);
+        for id in told {
+            *self.told.entry(id).or_default() += 1;
+        }
+        (self.copies).extend(
+            job.renamed
+                .iter()
+                .map(|(id, own)| (own.clone(), id.clone())),
+        );
+        if let Until::Stopped = end {
+            self.person.stopped = true;
+            for (key, marks) in &told_others {
+                let lines = marks.keys().map(|id| (of(key), id.clone()));
+                self.person.unmarked.extend(lines);
+            }
+            for (g, file) in was.files.iter().enumerate() {
+                let changed = |id: &LineId| {
+                    let seen = |store: &Store| store.line(id).cloned();
+                    seen(&was.store) != seen(&self.now.store)
+                };
+                let lines = file.base.lines.iter().filter(|l| changed(&l.id));
+                self.person
+                    .unmarked
+                    .extend(lines.map(|l| (g, l.id.clone())));
+            }
+            self.now.files[f].tried = true;
+            let arrived =
+                |id: &LineId| !file.in_last_sync(id) && self.now.store.page_of(id) == Some(f);
+            let new =
+                (file.text.lines.iter()).filter(|l| !file.base.holds(&l.id) || arrived(&l.id));
+            let copies = job.renamed.iter().flat_map(|(id, own)| [id, own]);
+            let brought = new.map(|l| &l.id).chain(copies);
+            self.person
+                .brought
+                .extend(brought.map(|id| (f, id.clone())));
+            return;
+        }
+        for (key, marks) in told_others {
+            self.now.files[of(key)].marks.extend(marks);
+        }
+        let cut_beside_new = file.marks.iter().filter(|(id, mark)| {
+            let new = |page: usize| page != f && was.files[page].text.holds(id);
+            matches!(mark, LineMark::Waits { was: None, .. })
+                && !file.text.holds(id)
+                && (was.store.page_of(id))
+                    .is_some_and(|page| new(page) && was.files[page].in_last_sync(id))
+        });
+        (self.person.cut_beside_new).extend(cut_beside_new.map(|(id, _)| id.clone()));
+        let mut new = file.text.clone();
+        for l in &mut new.lines {
+            for id in [&mut l.id, &mut l.parent] {
+                if let Some(own) = job.renamed.get(id) {
+                    *id = own.clone();
+                }
+            }
+        }
+        if new != file.text {
+            self.now.slots.push(file.text.clone());
+        }
+        let marks = fates
+            .iter()
+            .filter(|(id, _)| !job.renamed.contains_key(*id))
+            .filter_map(|(id, fate)| Some((id.clone(), fate.mark()?)))
+            .collect();
+        let file = &mut self.now.files[f];
+        file.text = new.clone();
+        file.base = new;
+        file.marks = marks;
+        file.waited = Duration::ZERO;
+        file.tried = false;
+        self.person.brought.retain(|(of, _)| *of != f);
+        self.person.unmarked.retain(|(of, _)| *of != f);
+    }
+
+    /// The page goes into its file, when no save of the file waits.
+    fn write(&mut self, f: usize) {
+        let State { store, files, .. } = &self.now;
+        let file = &files[f];
+        let page = &store.pages[f];
+        let undecided = file
+            .marks
+            .keys()
+            .any(|id| file.text.get(id).is_some() && store.page_of(id).is_none_or(|p| p == f));
+        // The net takes a file in first after a take-in that was stopped.
+        if file.refused || file.tried || file.text != file.base || undecided {
+            return;
+        }
+        let (blocks, text) = (page.stored(), file.text.stored());
+        let shown = without_waiting(&blocks, &Side::new(&text), &file.marks);
+        let mut new = Doc {
+            page: page.page.clone(),
+            lines: (shown[1..].iter())
+                .map(|l| Line {
+                    id: l.block.id.clone(),
+                    parent: l.place.parent.clone(),
+                    text: l.block.content.clone(),
+                })
+                .collect(),
+        };
+        for l in &file.text.lines {
+            let Some(on) = store.page_of(&l.id).filter(|p| *p != f) else {
+                continue;
+            };
+            let other = &files[on];
+            let arrived = other.text.get(&l.id).is_some()
+                && other.base.get(&l.id).is_some()
+                && !other.marks.contains_key(&l.id);
+            if arrived && !file.marks.contains_key(&l.id) {
+                continue;
+            }
+            let mut parent = &l.parent;
+            while !new.holds(parent) {
+                parent = &file.text.get(parent).expect("a line above").parent;
+            }
+            let after = (file.text.lines.iter())
+                .take_while(|o| o.id != l.id)
+                .filter(|o| new.get(&o.id).is_some_and(|n| n.parent == *parent))
+                .last()
+                .map(|o| o.id.clone());
+            let parent = parent.clone();
+            new.put(vec![l.clone()], &Place { parent, after }).unwrap();
+        }
+        let marks = (file.marks.iter())
+            .filter(|(id, mark)| {
+                **mark != LineMark::Copy && (new.get(id).is_some() || page.holds(id))
+            })
+            .map(|(id, mark)| (id.clone(), mark.clone()))
+            .collect();
+        if new != file.text {
+            let old = std::mem::replace(&mut self.now.files[f].text, new.clone());
+            self.now.slots.push(old);
+        }
+        let file = &mut self.now.files[f];
+        file.base = new;
+        file.marks = marks;
+    }
+
+    /// The line that this one is, or a copy of.
+    fn original<'a>(&'a self, id: &'a LineId) -> &'a LineId {
+        std::iter::successors(Some(id), |id| self.copies.get(*id))
+            .last()
+            .expect("the line itself")
+    }
+
+    fn end(&self) -> End {
+        let lines = |f: usize| {
+            let page = &self.now.store.pages[f];
+            page.lines.iter().map(move |l| Stand {
+                line: self.original(&l.id).clone(),
+                page: f,
+                copy: self.copies.contains_key(&l.id),
+                text: l.text.clone(),
+                parent: self.original(&l.parent).clone(),
+            })
+        };
+        End {
+            lines: (0..N).flat_map(lines).collect(),
+            kept: self.now.kept.clone(),
+            told: self.now.kept.union(&self.now.noted).cloned().collect(),
+        }
+    }
+
+    /// Until nothing changes, also after a time.
+    fn settle(&mut self, order: [usize; N], log: &mut String) -> Result<(), String> {
+        for file in &mut self.now.files {
+            file.refused = false;
+        }
+        let mut time_passed = false;
+        for _ in 0..20 {
+            let mut before = self.now.clone();
+            // A take-in counts the time from zero again.
+            before
+                .files
+                .iter_mut()
+                .for_each(|f| f.waited = Duration::ZERO);
+            for f in order {
+                self.take(f, Until::Saved);
+                self.write(f);
+                *log += &format!("  settle {}\n{}", NAMES[f], self.show());
+            }
+            if self.now != before {
+                time_passed = false;
+            } else if time_passed {
+                return Ok(());
+            } else {
+                self.step(Step::Time);
+                time_passed = true;
+            }
+        }
+        Err("it does not end".to_string())
+    }
+
+    /// The line stands below `parent` in a last sync, without the lines above
+    /// it that the person cut: there Holon moved nothing. `left`: without those
+    /// that are on another page now too.
+    fn stood_below(&self, id: &LineId, parent: &LineId, left: bool) -> bool {
+        self.now.files.iter().enumerate().any(|(f, file)| {
+            let went = |id: &LineId| {
+                !file.text.holds(id)
+                    || left && self.now.store.page_of(id).is_some_and(|page| page != f)
+            };
+            let up = |id: &LineId| match file.marks.get(id) {
+                Some(LineMark::Waits { was: Some(was), .. }) => Some(&was.place.parent),
+                _ => file.base.get(id).map(|l| &l.parent),
+            };
+            std::iter::successors(up(id), |cut| went(cut).then(|| up(cut)).flatten()).last()
+                == Some(parent)
+        })
+    }
+
+    /// A note names the line, or the one that Holon moved it with.
+    fn told_of(&self, id: &LineId, begin: &World) -> bool {
+        if self.now.stays.contains(id) || self.told.contains_key(id) {
+            return true;
+        }
+        let Some(line) = begin.now.store.line(id) else {
+            return false;
+        };
+        let went_along = begin.now.files.iter().any(|f| {
+            let was = match f.marks.get(id) {
+                Some(LineMark::Waits { was: Some(was), .. }) => Some(&was.place.parent),
+                _ => f.base.get(id).map(|l| &l.parent),
+            };
+            was == Some(&line.parent)
+        });
+        went_along && self.told_of(&line.parent, begin)
+    }
+
+    /// What each read order must do. `begin`: the world before the last
+    /// take-ins. Gives the exceptions that it needed.
+    fn check(&self, begin: &World, took: bool) -> Result<BTreeSet<&'static str>, String> {
+        let State {
+            store,
+            files,
+            kept,
+            noted,
+            stays,
+            ..
+        } = &self.now;
+        let person = &self.person;
+        let mut used = BTreeSet::new();
+        for text in &person.typed {
+            let stands = (store.pages.iter()).any(|p| p.lines.iter().any(|l| l.text == *text));
+            let told = person.old.contains(text) && noted.contains(text);
+            let copy_edited = begin.now.files.iter().enumerate().any(|(f, file)| {
+                let was = file.base.lines.iter().find(|l| l.text == *text);
+                was.is_some_and(|was| {
+                    begin.person.unmarked.contains(&(f, was.id.clone()))
+                        && store.line(&was.id).is_some_and(|l| {
+                            let now = match file.text.get(&was.id) {
+                                Some(now) => Some(&now.text),
+                                None => begin.person.cut.get(&was.id),
+                            };
+                            // An edit of the person, also when it was cut
+                            // since.
+                            now == Some(&l.text) && person.by_holon.get(&l.text) == Some(&false)
+                        })
+                })
+            });
+            if !stands && !kept.contains(text) && !told && person.unseen.contains(text) {
+                used.insert(UNSEEN_PASTE);
+            }
+            let gone = person.gone.contains(text) && person.pasted_back.contains(text);
+            if !stands && !kept.contains(text) && !told && gone {
+                used.insert(PASTED_BACK);
+            }
+            if !stands && !kept.contains(text) && !person.gone.contains(text) && !told {
+                if copy_edited {
+                    used.insert(TEXT_AFTER_STOP);
+                    continue;
+                }
+                return Err(format!("LOST: the text {text}"));
+            }
+        }
+        for line in begin.now.files.iter().flat_map(|f| &f.text.lines) {
+            if store.line(&line.id).is_none() && !person.deleted.contains(&line.id) {
+                return Err(format!("LOST: the line {}", line.id.id()));
+            }
+        }
+        for line in store.pages.iter().flat_map(|p| &p.lines) {
+            let id = self.original(&line.id);
+            let shown = |text: &str| begin.shown_somewhere(text);
+            let held = begin.now.store.line(id);
+            let in_a_file = (begin.now.files.iter()).any(|f| f.text.get(id).is_some());
+            if held.is_none() && !in_a_file {
+                return Err(format!("NEW: nobody had the line {}", id.id()));
+            }
+            let page = held.map(|_| &begin.now.files[begin.now.store.page_of(id).unwrap()]);
+            let cut = !in_a_file && begin.now.files.iter().any(|f| f.had(id));
+            if cut && !self.told_of(id, begin) {
+                used.insert(if person.comes_back.contains(id) {
+                    CUT_AFTER_STOP
+                } else if person.cut_beside_new.contains(id) {
+                    CUT_BESIDE_NEW
+                } else {
+                    return Err(format!("BACK: the line {} without a note", id.id()));
+                });
+            }
+            let edited = page.is_some_and(|f| {
+                !f.tried
+                    && !f.marks.contains_key(id)
+                    && f.base.get(id).is_some_and(|b| b.text == line.text)
+                    && f.text.get(id).is_some_and(|l| l.text != line.text)
+            });
+            let known = held.is_some_and(|l| l.text == line.text);
+            if !shown(&line.text) && (!known || edited) {
+                return Err(format!("BACK: the text {}", line.text));
+            }
+        }
+        for (f, file) in files.iter().enumerate() {
+            if file.text != store.pages[f] {
+                return Err(format!("APART: file and page {} at rest", NAMES[f]));
+            }
+            if !file.marks.is_empty() {
+                return Err(format!("WAITS: a mark in {} at rest", NAMES[f]));
+            }
+        }
+        for (id, parent) in &person.put {
+            let now = store.line(id).map(|l| &l.parent);
+            let page = |store: &Store, id| store.page_of(id);
+            // The person took the line above it to another file.
+            let stays = page(store, id) == page(&begin.now.store, id);
+            let left_now = stays && page(store, parent) != page(&begin.now.store, parent);
+            if now == Some(parent) || left_now || begin.stood_below(id, parent, false) {
+                continue;
+            }
+            if stays && page(store, parent) != page(store, id)
+                || now.is_none() && begin.stood_below(id, parent, true)
+            {
+                used.insert(LEFT_BEFORE);
+                continue;
+            }
+            if stays && now.is_some() && person.left_behind.get(id) == now {
+                used.insert(BACK_BELOW);
+                continue;
+            }
+            let to = begin.now.store.page_of(id);
+            let on = page(store, id);
+            if on != to && on.is_some_and(|on| begin.now.lost_beside(id) == Some(on)) {
+                continue;
+            }
+            if !begin.person.unmarked.iter().any(|(_, line)| line == id) {
+                return Err(format!(
+                    "UNDONE: Holon put {} below {}, and it is below {now:?}",
+                    id.id(),
+                    parent.id()
+                ));
+            }
+            used.insert(MOVE_AFTER_STOP);
+        }
+        for l in begin.now.store.pages.iter().flat_map(|p| &p.lines) {
+            let back = begin.now.lost_beside(&l.id);
+            if back.is_none() || person.pasted.iter().any(|(_, line)| *line == l.id) {
+                continue;
+            }
+            // Holon put it below this line, and there it is still.
+            let went_along = store.line(&l.id).is_some_and(|now| now.parent == l.parent);
+            if store.page_of(&l.id) == back && !went_along {
+                if !self.told_of(&l.id, begin) {
+                    return Err(format!("SILENT: {} goes back without a note", l.id.id()));
+                }
+                used.insert(BACK_TO_OTHER_FILE);
+            }
+            let notes = |world: &World| world.told.get(&l.id).copied().unwrap_or(0);
+            if notes(self) > notes(begin) + 1 {
+                return Err(format!("NOTES: more than one for {}", l.id.id()));
+            }
+        }
+        let notes = kept.len() + noted.len() + stays.len() + self.told.len();
+        if !person.used_holon && !person.doubled && !person.stopped && notes > 0 {
+            return Err(format!(
+                "NEEDLESS: kept {kept:?} noted {noted:?} stays {stays:?} told {:?}",
+                self.told
+            ));
+        }
+        let shown = begin.now.files.each_ref().map(|f| &f.text);
+        let twice = (0..N)
+            .any(|f| (shown[f].lines.iter()).any(|l| (f + 1..N).any(|g| shown[g].holds(&l.id))));
+        if !person.used_holon && !twice {
+            let back = begin.come_back();
+            for (page, file) in store.pages.iter().zip(shown) {
+                let ids = |doc: &Doc, after_stop: bool| -> BTreeSet<LineId> {
+                    (doc.lines.iter().map(|l| &l.id))
+                        .filter(|id| after_stop || !back.contains(self.original(id)))
+                        .cloned()
+                        .collect()
+                };
+                if ids(page, false) != ids(file, false) {
+                    return Err(format!("OTHER LINES than in the file: {}", page.page.id()));
+                }
+                // It stands somewhere, as each line of a file does.
+                if ids(page, true) != ids(file, true) {
+                    used.insert(CUT_AFTER_STOP);
+                }
+                let shape = |doc: &Doc| -> Vec<(LineId, LineId)> {
+                    (doc.lines.iter())
+                        .map(|l| (l.id.clone(), l.parent.clone()))
+                        .collect()
+                };
+                if !took && shape(page) != shape(file) {
+                    return Err(format!("OTHER PLACES than in the file: {}", page.page.id()));
+                }
+            }
+        }
+        Ok(used)
+    }
+}
+
+impl State {
+    /// The file of the page of the line had it at its last sync, also as a copy
+    /// that waited, and lacks it now; this other one has it since its last
+    /// sync.
+    fn lost_beside(&self, id: &LineId) -> Option<usize> {
+        let page = self.store.page_of(id)?;
+        let shows = |f: usize| self.files[f].text.holds(id);
+        let cut = self.files[page].had(id)
+            && self.files[page].marks.get(id) != Some(&LineMark::Copy)
+            && !shows(page);
+        let known = |f: &usize| self.files[*f].in_last_sync(id) && shows(*f);
+        cut.then(|| (0..N).find(known))?
+    }
+}
+
+impl World {
+    fn known(&self, ends: &[End]) -> Begin {
+        let State { store, files, .. } = &self.now;
+        let person = &self.person;
+        let unmarked = person.unmarked.iter().map(|(_, line)| line);
+        let pasted_again: BTreeSet<LineId> = (person.pastes.iter())
+            .filter(|(_, n)| **n > 1)
+            .map(|(line, _)| line.clone())
+            .collect();
+        let only_looked =
+            |text: &String| person.only_looked.contains(text) && !person.read.contains(text);
+        let lines = store.pages.iter().flat_map(|p| &p.lines);
+        let above_holon =
+            (store.pages.iter()).flat_map(|p| person.in_holon.iter().flat_map(|id| p.above(id)));
+        Begin {
+            old: person.own_old.clone(),
+            only_looked: (person.cut.iter())
+                .filter(|(_, text)| only_looked(text))
+                .map(|(id, _)| id.clone())
+                .collect(),
+            replaced: person.old.difference(&person.own_old).cloned().collect(),
+            free: (self.come_back().into_iter())
+                .chain(unmarked.cloned())
+                .collect(),
+            double: &pasted_again | &person.in_holon,
+            pasted_again,
+            double_around: (person.around_holon.iter().cloned())
+                .chain(above_holon)
+                .collect(),
+            below_cut: (store.pages.iter())
+                .flat_map(|page| {
+                    let cut = |id: &LineId| files.iter().any(|f| f.had(id) && !f.text.holds(id));
+                    (page.lines.iter())
+                        .filter(move |l| page.above(&l.parent).iter().any(cut))
+                        .map(|l| l.id.clone())
+                })
+                .collect(),
+            cut: (files.iter().flat_map(File::synced))
+                .filter(|(id, _)| files.iter().all(|f| f.text.get(id).is_none()))
+                .map(|(id, _)| {
+                    let text = &person.cut[id];
+                    let synced = (files.iter().flat_map(File::synced)).any(|l| l == (id, text));
+                    let read = person.read.contains(text);
+                    (id.clone(), (read && !synced).then(|| text.clone()))
+                })
+                .collect(),
+            parents: lines.map(|l| (l.id.clone(), l.parent.clone())).collect(),
+            everywhere: (ends.iter())
+                .map(|end| end.lines.iter().map(|s| s.text.clone()).collect())
+                .reduce(|all: BTreeSet<String>, end| &all & &end)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+fn line_of(note: &LineNote) -> LineId {
+    match note {
+        LineNote::PutBack { line, .. } | LineNote::Overruled { line, .. } => line.clone(),
+        LineNote::Lacking { .. } => panic!("a move names one line"),
+        LineNote::MovedTo { .. } => panic!("there is one document"),
+    }
+}
+
+fn set_text(id: &LineId, text: &str) -> BlockWrite {
+    BlockWrite::SetField {
+        block: id.clone(),
+        field: BlockWriteField::Content,
+        value: Some(Value::String(text.to_string())),
+    }
+}
+
+/// The part of a take-in that the rules of one file give.
+struct Job<'a> {
+    f: usize,
+    was: &'a State,
+    between: &'a Between<'a>,
+    fates: &'a BTreeMap<LineId, Fate<'a>>,
+    /// The store after the writes so far.
+    sim: Store,
+    writes: Vec<BlockWrite>,
+    expects: Vec<Expect>,
+    kept: BTreeSet<String>,
+    noted: BTreeSet<String>,
+    stays: BTreeSet<LineId>,
+    renamed: BTreeMap<LineId, LineId>,
+}
+
+impl Job<'_> {
+    fn write(&mut self, write: BlockWrite) {
+        (self.sim.apply(&write)).unwrap_or_else(|e| panic!("{e}: {write:?}"));
+        self.writes.push(write);
+    }
+
+    fn run(mut self, around: &Around) -> Self {
+        for write in &around.before {
+            (self.sim.apply(write)).unwrap_or_else(|e| panic!("{e}: {around:?}"));
+        }
+        let (was, f) = (self.was, self.f);
+        let File { text, tried, .. } = &was.files[f];
+        let page = &was.store.pages[f];
+        let marks: Marks = (self.fates.iter())
+            .filter(|(_, fate)| !matches!(fate, Fate::OwnLine { .. }))
+            .filter_map(|(id, fate)| Some((id.clone(), fate.mark()?)))
+            .collect();
+        let blocks = page.stored();
+        // A line that waits is on its way out.
+        let shown = without_waiting(&blocks, &self.between.text, &marks);
+        let shown = Side::new(&shown);
+        let stored_page = Side::new(&blocks);
+        let out: BTreeSet<&LineId> = (page.lines.iter().map(|l| &l.id))
+            .filter(|id| !shown.has(id))
+            .collect();
+        let old = in_store(&self.between.base, self.between.marks, self.fates);
+        let old = without(&Side::new(&old), &out);
+        let old = Side::new(&old);
+        let copied = copied(self.between);
+        let mut last: BTreeMap<LineId, LineId> = BTreeMap::new();
+        for l in &text.lines {
+            let id = &l.id;
+            let stored_line = self.between.text.by_id[id];
+            let own_base = synced(&self.between.base, self.between.marks, id);
+            let place = {
+                let mut parent = &l.parent;
+                loop {
+                    let own = self.renamed.get(parent).unwrap_or(parent);
+                    if self.sim.pages[f].holds(own) {
+                        let (parent, after) = (own.clone(), last.get(own).cloned());
+                        break Place { parent, after };
+                    }
+                    parent = &text.get(parent).expect("a line above").parent;
+                }
+            };
+            let fate = self.fates.get(id);
+            let base_line = match fate {
+                None => self.between.base.by_id.get(id).copied(),
+                Some(Fate::OwnFile { base }) => *base,
+                Some(Fate::CopyWaits { .. } | Fate::WaitsForUnread { .. }) => continue,
+                Some(Fate::OwnLine { id: own }) if was.store.line(own).is_some() => {
+                    // A take-in that was stopped made it.
+                    let held = was.store.line(own).expect("checked above");
+                    if held.text != l.text {
+                        self.kept.insert(l.text.clone());
+                    }
+                    last.insert(held.parent.clone(), own.clone());
+                    self.renamed.insert(id.clone(), own.clone());
+                    continue;
+                }
+                Some(Fate::OwnLine { id: own }) => {
+                    let block = Box::new(stored(own, place.clone(), &l.text));
+                    self.expects.push(Expect::Absent(own.clone()));
+                    let moved_from = None;
+                    self.write(BlockWrite::Create { block, moved_from });
+                    last.insert(place.parent, own.clone());
+                    self.renamed.insert(id.clone(), own.clone());
+                    continue;
+                }
+                Some(Fate::HolonMoved) => own_base,
+                Some(Fate::MovedHere | Fate::CopyIsLine) => None,
+                Some(fate @ (Fate::NotDeleted { .. } | Fate::PutBack)) => {
+                    panic!("{fate:?} for a line that the file shows")
+                }
+            };
+            let Some(held) = was.store.line(id) else {
+                if *tried || base_line.is_none_or(|b| b.block.content != l.text) {
+                    let block = Box::new(stored(id, place.clone(), &l.text));
+                    self.expects.push(Expect::Absent(id.clone()));
+                    let moved_from = None;
+                    self.write(BlockWrite::Create { block, moved_from });
+                    last.insert(place.parent, id.clone());
+                }
+                continue;
+            };
+            let came = matches!(fate, Some(Fate::MovedHere | Fate::CopyIsLine));
+            let stands = if came {
+                let block = stored(id, place.clone(), &held.text);
+                match pasted(stored_line, Some(&block), &copied) {
+                    Pasted::Same(_) => Stands::Store,
+                    Pasted::Old(_) => {
+                        self.noted.insert(l.text.clone());
+                        Stands::Store
+                    }
+                    Pasted::Edited(_) => Stands::File,
+                    Pasted::BothChanged => Stands::StoreKeepFile,
+                    Pasted::NoBase => Stands::FileKeepStore,
+                }
+            } else {
+                merge(
+                    &l.text,
+                    base_line.map(|b| b.block.content.as_str()),
+                    &held.text,
+                    *tried,
+                )
+            };
+            let other_text = l.text != held.text;
+            match stands {
+                Stands::StoreKeepFile if other_text => drop(self.kept.insert(l.text.clone())),
+                Stands::FileKeepStore if other_text => drop(self.kept.insert(held.text.clone())),
+                _ => {}
+            }
+            if other_text && matches!(stands, Stands::File | Stands::FileKeepStore) {
+                self.expects.push(Expect::Field {
+                    block: id.clone(),
+                    field: BlockWriteField::Content,
+                    value: Some(Value::String(held.text.clone())),
+                });
+                self.write(set_text(id, &l.text));
+            }
+            if fate == Some(&Fate::HolonMoved) {
+                if around.along.contains(id) {
+                    let parent = self.sim.line(id).expect("it goes along").parent.clone();
+                    last.insert(parent, id.clone());
+                }
+                continue;
+            }
+            // Holon put it on this page, so its place stands.
+            let moves = if fate == Some(&Fate::CopyIsLine) {
+                false
+            } else if fate == Some(&Fate::MovedHere)
+                || out.contains(&stored_page.by_id[id].place.parent)
+                    && (own_base.is_none()
+                        || taken_off(stored_line, own_base, stored_page.by_id[id]))
+            {
+                true
+            } else if !changed_places(&self.between.text, &shown).contains(id) {
+                false
+            } else if base_line.is_some() && old.has(id) {
+                changed_places(&self.between.text, &old).contains(id)
+                    && !changed_places(&shown, &old).contains(id)
+            } else {
+                true
+            };
+            let sim_page = self.sim.page_of(id).expect("no arrival is deleted");
+            let ring = (self.sim.pages[sim_page].section(id).iter()).any(|b| b.id == place.parent);
+            if moves && !ring && self.sim.pages[sim_page].place(id) != place {
+                if fate != Some(&Fate::MovedHere) {
+                    self.expects.push(Expect::Place {
+                        block: id.clone(),
+                        place: page.place(id),
+                    });
+                }
+                let block = id.clone();
+                self.write(BlockWrite::Move { block, place });
+            }
+            // What stands below a line that waits comes up when that one goes.
+            let up = |id: &LineId| self.sim.line(id).expect("it is there").parent.clone();
+            let (mut at, mut parent) = (id.clone(), up(id));
+            while marks.contains_key(&parent) && !text.holds(&parent) {
+                let above = up(&parent);
+                at = std::mem::replace(&mut parent, above);
+            }
+            last.insert(parent, at);
+        }
+        self.delete_missing();
+        for write in &around.after {
+            (self.sim.apply(write)).unwrap_or_else(|e| panic!("{e}: {around:?}"));
+        }
+        self
+    }
+
+    fn delete_missing(&mut self) {
+        let text = &self.was.files[self.f].text;
+        let base = in_store(&self.between.base, self.between.marks, self.fates);
+        let base = Side::new(&base);
+        let unchanged = |id: &LineId| match self.fates.get(id) {
+            Some(Fate::OwnFile { base: Some(was) }) if !text.holds(id) => {
+                let parent = &base.by_id.get(id).unwrap_or(was).place.parent;
+                (self.was.store.line(id))
+                    .is_some_and(|s| s.text == was.block.content && s.parent == *parent)
+            }
+            _ => false,
+        };
+        let page = &self.sim.pages[self.f];
+        let gone: Vec<LineId> = (page.lines.iter())
+            .filter(|l| page.section(&l.id).iter().all(|b| unchanged(&b.id)))
+            .map(|l| l.id.clone())
+            .collect();
+        let old = self.was.store.pages[self.f].stored();
+        let cut = (self.fates.iter())
+            .filter(|(id, fate)| matches!(fate, Fate::OwnFile { base: Some(_) }) && !text.holds(id))
+            .map(|(id, _)| id);
+        let stays = cut.filter(|id| page.holds(id) && !gone.contains(id));
+        self.stays.extend(stays.cloned());
+        for id in &gone {
+            if self.sim.line(id).is_none() {
+                continue;
+            }
+            self.expects.push(Expect::Subtree {
+                blocks: section(&old, id),
+                pages: Vec::new(),
+            });
+            self.write(BlockWrite::Delete(id.clone()));
+        }
+    }
+}
+
+/// A line of the store at rest.
+#[derive(Debug, Clone, PartialEq)]
+struct Stand {
+    /// For a copy with an id of its own: the line that it was copied from.
+    line: LineId,
+    page: usize,
+    copy: bool,
+    text: String,
+    parent: LineId,
+}
+
+/// The store at the end of one read order, page by page.
+#[derive(Debug, Clone, PartialEq)]
+struct End {
+    lines: Vec<Stand>,
+    kept: BTreeSet<String>,
+    /// The texts that a kept copy or a note has.
+    told: BTreeSet<String>,
+}
+
+/// What both orders begin with.
+#[derive(Debug, Default)]
+struct Begin {
+    /// Texts that the side that wrote them replaced.
+    old: BTreeSet<String>,
+    /// The other side put another text in their place.
+    replaced: BTreeSet<String>,
+    /// The lines that a stopped take-in changed.
+    free: BTreeSet<LineId>,
+    /// The lines that one order can have one time more.
+    double: BTreeSet<LineId>,
+    /// These too, for a change of Holon further up or down in the section.
+    double_around: BTreeSet<LineId>,
+    /// They stand in the store below a line that the person cut from a file.
+    below_cut: BTreeSet<LineId>,
+    /// The person cut them, and no file shows them. With the text at the cut
+    /// when a take-in saw it and no last sync has it.
+    cut: BTreeMap<LineId, Option<String>>,
+    /// Of these, the ones whose text only a refused take-in saw.
+    only_looked: BTreeSet<LineId>,
+    /// The parent of each line in the store.
+    parents: BTreeMap<LineId, LineId>,
+    /// The person pasted them more than once.
+    pasted_again: BTreeSet<LineId>,
+    /// The texts that stand in the files in each read order.
+    everywhere: BTreeSet<String>,
+}
+
+const PLACES: &str = "orders: another place in the page";
+const HOLDER: &str = "orders: another file has the line, and the first one its copy";
+const ONE_MORE: &str = "orders: one more copy";
+const ONE_MORE_AROUND: &str =
+    "orders: one more copy, and Holon changed another line of the section";
+const ONE_MORE_OLD: &str = "orders: one more copy, with the text that the other side replaced";
+const ALONG: &str = "orders: a line that Holon put below a cut line goes with it or stays";
+const OTHER_TEXT: &str = "orders: another text, and nobody misses the one that is gone";
+const OLDER_TEXT: &str = "orders: the older text, and the newer one in a kept copy";
+const TEXT_IN_PASTE: &str = "orders: another text, and a second paste has the one that is gone";
+const CUT_LINE: &str = "orders: a cut line is gone, or back with its note";
+const CUT_LINE_LOOKED: &str =
+    "orders: a cut line is gone, or back with its note, and only a refused take-in saw its text";
+const AFTER_STOP: &str = "after a stop: the orders end differently";
+const CUT_AFTER_STOP: &str = "after a stop: a cut line comes back";
+const CUT_AFTER_STOP_TWICE: &str = "after a stop: a cut line comes back, beside its paste";
+const MOVE_AFTER_STOP: &str = "after a stop: a move of Holon is undone";
+const BACK_TO_OTHER_FILE: &str =
+    "a line goes back with a note: its file had it cut, an older one shows it";
+const TEXT_AFTER_STOP: &str = "after a stop: an edit of a pasted copy goes onto the line";
+const UNSEEN_PASTE: &str = "a line pasted at its old place goes with a deletion in Holon";
+const PASTED_BACK: &str = "a line pasted back at its old file changes with the line itself";
+const LEFT_BEFORE: &str = "a place of Holon ended when the line above went to another file before";
+const CUT_BESIDE_NEW: &str =
+    "a copy that waited is cut, and the new file of its line has it from Holon";
+const BACK_BELOW: &str = "a place of Holon ended when the line above came back to the page";
+const CASES: &str = "cases";
+
+impl End {
+    fn of(&self, line: &LineId) -> Vec<&Stand> {
+        self.lines.iter().filter(|s| s.line == *line).collect()
+    }
+
+    /// The lines that are the same number of times on this page of both.
+    fn beside<'a>(&'a self, other: &End, page: usize) -> Vec<&'a Stand> {
+        let count = |end: &End, line: &LineId| {
+            let on_page = |s: &&Stand| s.page == page && s.line == *line;
+            end.lines.iter().filter(on_page).count()
+        };
+        (self.lines.iter())
+            .filter(|s| s.page == page && count(self, &s.line) == count(other, &s.line))
+            .collect()
+    }
+}
+
+/// `few` without the ones that `many` has too.
+fn missing_in<T: PartialEq>(few: impl Iterator<Item = T>, many: impl Iterator<Item = T>) -> Vec<T> {
+    let mut many: Vec<T> = many.collect();
+    few.filter(|one| match many.iter().position(|o| o == one) {
+        Some(at) => {
+            many.swap_remove(at);
+            false
+        }
+        None => true,
+    })
+    .collect()
+}
+
+/// In what two read orders differ; `Err`: in more than the read order may
+/// decide.
+fn differ(a: &End, b: &End, begin: &Begin) -> Result<BTreeSet<&'static str>, String> {
+    let mut out = BTreeSet::new();
+    let lines: BTreeSet<&LineId> = a.lines.iter().chain(&b.lines).map(|s| &s.line).collect();
+    // Their id can be in another file.
+    let mut swapped: BTreeSet<&LineId> = BTreeSet::new();
+    let mut elsewhere: Vec<&LineId> = Vec::new();
+    for line in lines {
+        let (mut few, mut many) = (a.of(line), b.of(line));
+        let (mut short, mut long) = (a, b);
+        if few.len() > many.len() {
+            std::mem::swap(&mut few, &mut many);
+            std::mem::swap(&mut short, &mut long);
+        }
+        let seen = |stands: &[&Stand]| -> Vec<(usize, bool, String)> {
+            let mut seen: Vec<_> = (stands.iter())
+                .map(|s| (s.page, s.copy, s.text.clone()))
+                .collect();
+            seen.sort();
+            seen
+        };
+        if seen(&few) == seen(&many) {
+            continue;
+        }
+        if begin.free.contains(line) {
+            out.insert(AFTER_STOP);
+            swapped.insert(line);
+            continue;
+        }
+        let cut = (begin.cut.get(line))
+            .is_some_and(|text| text.as_ref().is_none_or(|text| short.kept.contains(text)));
+        if few.is_empty() && many.len() == 1 && cut {
+            out.insert(CUT_LINE);
+            if begin.only_looked.contains(line) {
+                out.insert(CUT_LINE_LOOKED);
+            }
+            swapped.insert(line);
+            continue;
+        }
+        let more = many.len() - few.len();
+        let double = begin.double.contains(line);
+        if few.is_empty() || more > usize::from(double || begin.double_around.contains(line)) {
+            let (few, many) = (few.len(), many.len());
+            return Err(format!(
+                "ORDER: {} stands {few} times or {many} times",
+                line.id()
+            ));
+        }
+        let texts =
+            |stands: &[&Stand]| -> Vec<String> { stands.iter().map(|s| s.text.clone()).collect() };
+        let (texts_few, texts_many) = (texts(&few), texts(&many));
+        let lacks = |end: &End, texts: &[String], others: &[String]| {
+            missing_in(others.iter(), texts.iter())
+                .into_iter()
+                .all(|t| texts.contains(t) || begin.old.contains(t) || end.told.contains(t))
+        };
+        // A second paste of the line has an id of its own, and can have the
+        // text.
+        let pasted = |texts: &[String], others: &[String]| {
+            begin.pasted_again.contains(line)
+                && (missing_in(others.iter(), texts.iter()).into_iter())
+                    .all(|t| begin.everywhere.contains(t))
+        };
+        let same_texts = missing_in(texts_few.iter(), texts_many.iter()).is_empty();
+        // The other side replaced the text that this order lacks, and the order
+        // that has it keeps a copy of the newer one.
+        let newer = |mine: &[String], others: &[String], other: &End| {
+            more == 0
+                && (missing_in(others.iter(), mine.iter()).into_iter())
+                    .all(|t| begin.replaced.contains(t))
+                && (missing_in(mine.iter(), others.iter()).into_iter())
+                    .all(|t| other.told.contains(t))
+        };
+        let older_text =
+            newer(&texts_few, &texts_many, long) || newer(&texts_many, &texts_few, short);
+        let untold =
+            !lacks(short, &texts_few, &texts_many) && !newer(&texts_few, &texts_many, long);
+        // The line itself has the newest text in both orders.
+        let older_copy = untold
+            && more > 0
+            && same_texts
+            && (missing_in(texts_many.iter(), texts_few.iter()).into_iter())
+                .all(|t| begin.replaced.contains(t));
+        if untold && !older_copy
+            || !lacks(long, &texts_many, &texts_few) && !newer(&texts_many, &texts_few, short)
+        {
+            if !pasted(&texts_few, &texts_many) || !pasted(&texts_many, &texts_few) {
+                return Err(format!(
+                    "ORDER: other texts of {}: {texts_few:?} and {texts_many:?}",
+                    line.id()
+                ));
+            }
+            out.insert(TEXT_IN_PASTE);
+        }
+        let pages = |stands: &[&Stand]| -> Vec<usize> { stands.iter().map(|s| s.page).collect() };
+        if missing_in(pages(&few).into_iter(), pages(&many).into_iter()).is_empty() {
+            out.insert(match few.len() == many.len() {
+                true if same_texts => HOLDER,
+                true if older_text => OLDER_TEXT,
+                true => OTHER_TEXT,
+                false if older_copy => ONE_MORE_OLD,
+                false if double => ONE_MORE,
+                false => ONE_MORE_AROUND,
+            });
+            swapped.insert(line);
+        } else if many.len() == 1 && same_texts && begin.below_cut.contains(line) {
+            out.insert(ALONG);
+            swapped.insert(line);
+        } else if many.len() == 1 && same_texts {
+            elsewhere.push(line);
+        } else {
+            return Err(format!("ORDER: {} stands in other files", line.id()));
+        }
+    }
+    // What the store has below a line goes with it or stays.
+    while !elsewhere.is_empty() {
+        let (along, rest): (Vec<&LineId>, Vec<&LineId>) = (elsewhere.into_iter())
+            .partition(|line| (begin.parents.get(*line)).is_some_and(|up| swapped.contains(up)));
+        if along.is_empty() {
+            return Err(format!("ORDER: {} stands in another file", rest[0].id()));
+        }
+        out.insert(HOLDER);
+        swapped.extend(along);
+        elsewhere = rest;
+    }
+    for page in 0..N {
+        let places = |end: &End, other: &End| -> Vec<(LineId, LineId)> {
+            (end.beside(other, page).iter())
+                .map(|s| (s.line.clone(), s.parent.clone()))
+                .collect()
+        };
+        if places(a, b) != places(b, a) {
+            out.insert(PLACES);
+        }
+    }
+    Ok(out)
+}
+
+/// No order has a line more often than the files showed it, if not another one
+/// has it less often. Gives the exceptions that it needed.
+fn nothing_twice(begin: &World, ends: &[End]) -> Result<BTreeSet<&'static str>, String> {
+    let mut used = BTreeSet::new();
+    let back = begin.come_back();
+    for line in ends[0].lines.iter().map(|s| &s.line) {
+        let files = &begin.now.files;
+        let shown = files.iter().filter(|f| f.text.get(line).is_some()).count();
+        let least = ends.iter().map(|end| end.of(line).len()).min();
+        let least = least.expect("there is an order");
+        if least <= shown.max(1) {
+            continue;
+        }
+        // The one that was cut is not back in its file yet. It stands beside
+        // its paste, both as the person saw them.
+        let store = &begin.now.store;
+        let cut = begin.person.cut.contains_key(line)
+            && begin.person.pastes.contains_key(line)
+            && (store.page_of(line)).is_some_and(|page| !files[page].text.holds(line));
+        let seen =
+            |text: &String| begin.shown_somewhere(text) || begin.person.cut.get(line) == Some(text);
+        let as_seen = ends
+            .iter()
+            .all(|end| end.of(line).iter().all(|s| seen(&s.text)));
+        if !back.contains(line) || !cut || least > shown + 1 || !as_seen {
+            return Err(format!("TWICE: {} in each read order", line.id()));
+        }
+        used.insert(CUT_AFTER_STOP_TWICE);
+    }
+    Ok(used)
+}
+
+type Case = ([&'static str; N], Vec<Step>);
+
+/// All read orders from the state after the steps.
+fn run(
+    (start, steps): &Case,
+    log: &mut String,
+) -> (BTreeMap<&'static str, usize>, Result<(), String>) {
+    let mut world = World::new(start);
+    *log += &world.show();
+    for step in steps {
+        *log += &format!("  {step:?}\n");
+        world.step(*step);
+        *log += &world.show();
+    }
+    let took = steps.iter().any(|s| matches!(s, Step::Take(..)));
+    all_orders(&world, took, log)
+}
+
+fn all_orders(
+    world: &World,
+    took: bool,
+    log: &mut String,
+) -> (BTreeMap<&'static str, usize>, Result<(), String>) {
+    let mut begin = world.clone();
+    begin.copies.clear();
+    begin.fates.clear();
+    // Only a step reads a file while another one is refused.
+    let mut fates = world.fates.clone();
+    fates.insert(CASES, 1);
+    let mut used = BTreeSet::new();
+    let mut ends: Vec<End> = Vec::new();
+    let mut result = Ok(());
+    for order in [
+        [A, B, C],
+        [B, A, C],
+        [A, C, B],
+        [B, C, A],
+        [C, A, B],
+        [C, B, A],
+    ] {
+        *log += &format!("  --- read order {:?}\n", order.map(|f| NAMES[f]));
+        let mut world = begin.clone();
+        let checked = (world.settle(order, log)).and_then(|()| world.check(&begin, took));
+        for (name, n) in &world.fates {
+            *fates.entry(*name).or_default() += n;
+        }
+        match checked {
+            Ok(more) => used.extend(more),
+            Err(e) => {
+                result = Err(format!("{e} (read order {:?})", order.map(|f| NAMES[f])));
+                break;
+            }
+        }
+        let end = world.end();
+        if !ends.contains(&end) {
+            ends.push(end);
+        }
+    }
+    let known = begin.known(&ends);
+    let result = result.and_then(|()| {
+        used.extend(nothing_twice(&begin, &ends)?);
+        for (n, one) in ends.iter().enumerate() {
+            for other in &ends[..n] {
+                used.extend(differ(other, one, &known)?);
+            }
+        }
+        Ok(())
+    });
+    for name in used {
+        *fates.entry(name).or_default() += 1;
+    }
+    (fates, result)
+}
+
+thread_local! {
+    /// The last panic of a case, while one runs.
+    static PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn run_caught(
+    case: &Case,
+    log: &mut String,
+) -> (BTreeMap<&'static str, usize>, Result<(), String>) {
+    PANIC.set(Some(String::new()));
+    let done = std::panic::catch_unwind(AssertUnwindSafe(|| run(case, log)));
+    let panic = PANIC.take().expect("set above");
+    done.unwrap_or_else(|_| (BTreeMap::new(), Err(format!("PANIC: {panic}"))))
+}
+
+fn file() -> impl Strategy<Value = usize> {
+    prop_oneof![3 => Just(A), 3 => Just(B), 1 => Just(C)]
+}
+
+fn two_files() -> impl Strategy<Value = (usize, usize)> {
+    (file(), file()).prop_map(|(f, g)| (f, if f == g { (f + 1) % N } else { g }))
+}
+
+fn pick() -> impl Strategy<Value = Pick> {
+    (0..12_usize).prop_map(Nth)
+}
+
+fn spot() -> impl Strategy<Value = Spot> {
+    (pick(), any::<bool>()).prop_map(|(at, below)| Spot { at, below })
+}
+
+fn shape() -> impl Strategy<Value = Shape> {
+    prop::sample::select(vec![
+        Shape::AsCut,
+        Shape::Beside,
+        Shape::BesideTurned,
+        Shape::ChainTurned,
+    ])
+}
+
+fn in_holon() -> impl Strategy<Value = Holon> {
+    prop_oneof![
+        3 => pick().prop_map(Holon::Edit),
+        3 => (pick(), file(), spot()).prop_map(|(l, f, s)| Holon::Move(l, f, s)),
+        1 => pick().prop_map(Holon::Delete),
+        2 => (file(), spot()).prop_map(|(f, s)| Holon::Add(f, s)),
+    ]
+}
+
+fn take() -> impl Strategy<Value = Step> {
+    let end = prop_oneof![
+        6 => Just(Until::Saved),
+        2 => Just(Until::Stopped),
+        1 => in_holon().prop_map(Until::Beside),
+    ];
+    (file(), end).prop_map(|(f, end)| Step::Take(f, end))
+}
+
+fn some_steps() -> impl Strategy<Value = Vec<Step>> {
+    let holon = || in_holon().prop_map(Step::Holon);
+    let one = prop_oneof![
+        2 => (file(), pick()).prop_map(|(f, l)| Step::Edit(f, l)),
+        1 => (file(), spot()).prop_map(|(f, s)| Step::New(f, s)),
+        1 => (file(), pick()).prop_map(|(f, l)| Step::Cut(f, l)),
+        1 => (file(), pick()).prop_map(|(f, l)| Step::CutAlone(f, l)),
+        2 => (file(), spot(), shape()).prop_map(|(f, s, h)| Step::Paste(f, s, h)),
+        4 => holon(),
+        1 => file().prop_map(Step::Refuse),
+        1 => file().prop_map(Step::Good),
+        1 => Just(Step::Time),
+        5 => take(),
+        3 => file().prop_map(Step::Write),
+    ];
+    let between = || prop::collection::vec(prop_oneof![2 => take(), 1 => holon()], 0..3);
+    let line = || (two_files(), pick(), any::<bool>());
+    let paste = || (spot(), shape());
+    let cut_first =
+        (line(), between(), paste()).prop_map(|(((f, g), l, alone), between, (s, h))| {
+            let cut = if alone {
+                Step::CutAlone(f, l)
+            } else {
+                Step::Cut(f, l)
+            };
+            [vec![cut], between, vec![Step::Paste(g, s, h)]].concat()
+        });
+    let paste_first =
+        (line(), between(), paste()).prop_map(|(((f, g), l, alone), between, (s, h))| {
+            let [copy, cut] = if alone {
+                [Step::CopyAlone(f, l), Step::CutAlone(f, l)]
+            } else {
+                [Step::Copy(f, l), Step::Cut(f, l)]
+            };
+            [vec![copy, Step::Paste(g, s, h)], between, vec![cut]].concat()
+        });
+    let copy = (line(), paste())
+        .prop_map(|(((f, g), l, _), (s, h))| vec![Step::Copy(f, l), Step::Paste(g, s, h)]);
+    prop_oneof![
+        6 => one.prop_map(|step| vec![step]),
+        2 => cut_first,
+        2 => paste_first,
+        1 => copy,
+    ]
+}
+
+const START: [&str; N] = ["d c<d x<d e", "y z<y", "w"];
+
+fn drawn() -> impl Strategy<Value = Case> {
+    prop::collection::vec(some_steps(), 1..7).prop_map(|steps| (START, steps.concat()))
+}
+
+fn after(at: &'static str) -> Spot {
+    Spot {
+        at: Named(at),
+        below: false,
+    }
+}
+
+fn below(at: &'static str) -> Spot {
+    Spot {
+        at: Named(at),
+        below: true,
+    }
+}
+
+fn fixed() -> Vec<(String, Case)> {
+    let mut out = Vec::new();
+    let mut add = |name: String, steps: Vec<Step>| out.push((name, (START, steps)));
+    let take = |f| Step::Take(f, Until::Saved);
+    for shape in [
+        Shape::AsCut,
+        Shape::Beside,
+        Shape::BesideTurned,
+        Shape::ChainTurned,
+    ] {
+        let paste = Step::Paste(B, after("y"), shape);
+        add(
+            format!("a section is pasted {shape:?}, then cut"),
+            vec![
+                Step::Copy(A, Named("d")),
+                paste,
+                take(B),
+                Step::Cut(A, Named("d")),
+            ],
+        );
+        add(
+            format!("a section is cut, then pasted {shape:?}"),
+            vec![Step::Cut(A, Named("d")), take(A), paste],
+        );
+    }
+    add(
+        "Holon adds a line below the pasted one, and the person puts it beside".to_string(),
+        vec![
+            Step::CopyAlone(A, Named("e")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            Step::Holon(Holon::Add(A, below("e"))),
+            take(A),
+            Step::Write(A),
+            Step::Cut(A, Named("a1")),
+            Step::Paste(B, after("e"), Shape::AsCut),
+            take(B),
+            Step::CutAlone(A, Named("e")),
+        ],
+    );
+    add(
+        "a line is pasted into a file that is refused, and cut".to_string(),
+        vec![
+            Step::Refuse(B),
+            Step::Copy(A, Named("e")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            Step::Cut(A, Named("e")),
+            take(A),
+            Step::Write(A),
+            Step::Holon(Holon::Edit(Named("y"))),
+            Step::Good(B),
+        ],
+    );
+    add(
+        "a stop between the store change of a move and the save of its record".to_string(),
+        vec![
+            Step::Cut(A, Named("d")),
+            Step::Paste(B, below("y"), Shape::AsCut),
+            Step::Take(B, Until::Stopped),
+            take(A),
+        ],
+    );
+    add(
+        "a stop after a copy became a line of its own".to_string(),
+        vec![
+            Step::Copy(A, Named("d")),
+            Step::Paste(B, below("y"), Shape::AsCut),
+            take(B),
+            Step::Time,
+            Step::Take(B, Until::Stopped),
+        ],
+    );
+    add(
+        "a line is cut from two files, and a stopped take-in put it below another cut line"
+            .to_string(),
+        vec![
+            Step::Copy(A, Named("c")),
+            Step::Paste(B, after("z"), Shape::AsCut),
+            Step::Cut(A, Named("c")),
+            Step::Take(B, Until::Stopped),
+            Step::Cut(B, Named("y")),
+        ],
+    );
+    add(
+        "an edit of a line in its old file, and Holon moved it onto the page of its copy"
+            .to_string(),
+        vec![
+            Step::Copy(B, Named("y")),
+            Step::Paste(A, after("e"), Shape::AsCut),
+            Step::Edit(B, Named("z")),
+            take(A),
+            Step::Holon(Holon::Move(Named("y"), A, after("e"))),
+            take(B),
+        ],
+    );
+    add(
+        "Holon takes a line that waits off the line above it, which goes".to_string(),
+        vec![
+            Step::CutAlone(B, Named("z")),
+            Step::Cut(B, Named("y")),
+            Step::Paste(A, after("e"), Shape::AsCut),
+            take(B),
+            Step::Holon(Holon::Move(
+                Named("z"),
+                B,
+                Spot {
+                    at: Nth(0),
+                    below: false,
+                },
+            )),
+        ],
+    );
+    add(
+        "the parent goes to the other file, and one of its lines below another one".to_string(),
+        vec![
+            Step::CutAlone(A, Named("d")),
+            Step::Paste(B, after("z"), Shape::AsCut),
+            Step::Cut(A, Named("e")),
+            Step::Paste(A, below("c"), Shape::AsCut),
+        ],
+    );
+    add(
+        "a line is cut above one that a stopped take-in brought, and a copy is elsewhere"
+            .to_string(),
+        vec![
+            Step::Copy(B, Named("z")),
+            Step::Paste(A, after("e"), Shape::AsCut),
+            Step::Cut(A, Named("d")),
+            Step::Paste(B, below("y"), Shape::AsCut),
+            Step::Take(B, Until::Stopped),
+            Step::Cut(B, Named("z")),
+            Step::CutAlone(B, Named("y")),
+        ],
+    );
+    add(
+        "a line that waits, and Holon moves the line above it with it".to_string(),
+        vec![
+            Step::CutAlone(B, Named("z")),
+            Step::Cut(B, Named("y")),
+            Step::Paste(C, after("w"), Shape::AsCut),
+            take(B),
+            Step::Holon(Holon::Move(Named("y"), A, after("e"))),
+        ],
+    );
+    add(
+        "a line that Holon put below two lines that wait".to_string(),
+        vec![
+            Step::Copy(B, Named("y")),
+            Step::Paste(C, after("w"), Shape::BesideTurned),
+            Step::Holon(Holon::Move(Named("d"), B, below("z"))),
+            Step::Cut(B, Named("y")),
+            take(B),
+            Step::Paste(A, after("e"), Shape::AsCut),
+        ],
+    );
+    add(
+        "a parent goes to the other file without its child".to_string(),
+        vec![
+            Step::CutAlone(A, Named("d")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            take(A),
+        ],
+    );
+    add(
+        "a pasted copy stays beside its original".to_string(),
+        vec![
+            Step::Copy(A, Named("d")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            take(B),
+            Step::Time,
+        ],
+    );
+    add(
+        "Holon deletes the original of a pasted copy".to_string(),
+        vec![
+            Step::Copy(A, Named("e")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            take(B),
+            Step::Holon(Holon::Delete(Named("e"))),
+        ],
+    );
+    add(
+        "Holon moves a line back before its old file is read".to_string(),
+        vec![
+            Step::Cut(A, Named("e")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            take(B),
+            Step::Holon(Holon::Move(Named("e"), A, after("d"))),
+        ],
+    );
+    add(
+        "a moved line is edited and copied back before its old file is read".to_string(),
+        vec![
+            Step::Cut(A, Named("e")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            take(B),
+            Step::Edit(B, Named("e")),
+            Step::Copy(B, Named("e")),
+            Step::Paste(A, after("d"), Shape::AsCut),
+        ],
+    );
+    add(
+        "Holon edits a line and moves it onto its waiting copy".to_string(),
+        vec![
+            Step::Copy(A, Named("e")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            take(B),
+            Step::Cut(A, Named("e")),
+            Step::Holon(Holon::Edit(Named("e"))),
+            Step::Holon(Holon::Move(Named("e"), B, after("y"))),
+        ],
+    );
+    add(
+        "a child that came off a moved line is cut before its file is read".to_string(),
+        vec![
+            Step::CutAlone(A, Named("d")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            take(B),
+            Step::Cut(A, Named("c")),
+        ],
+    );
+    add(
+        "Holon puts a line below one that goes to the other file".to_string(),
+        vec![
+            Step::Holon(Holon::Move(Named("c"), A, below("e"))),
+            Step::Cut(A, Named("e")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+        ],
+    );
+    add(
+        "Holon deletes a line, and its pasted copy is edited".to_string(),
+        vec![
+            Step::Holon(Holon::Delete(Named("c"))),
+            Step::Copy(A, Named("c")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            Step::Edit(B, Named("c")),
+        ],
+    );
+    add(
+        "two files have a copy of a line of the other one, and Holon deletes both".to_string(),
+        vec![
+            Step::Copy(A, Named("c")),
+            Step::Paste(B, after("y"), Shape::AsCut),
+            Step::Copy(B, Named("z")),
+            Step::Paste(A, after("e"), Shape::AsCut),
+            Step::Holon(Holon::Delete(Named("c"))),
+            Step::Holon(Holon::Delete(Named("z"))),
+        ],
+    );
+    add(
+        "a line waits for its paste while the line above it goes to another file".to_string(),
+        vec![
+            Step::Cut(B, Named("z")),
+            Step::Paste(C, after("w"), Shape::AsCut),
+            Step::Cut(B, Named("y")),
+            take(B),
+            Step::Paste(A, after("d"), Shape::AsCut),
+            take(A),
+            Step::Cut(C, Named("z")),
+            take(B),
+            Step::Paste(A, after("d"), Shape::AsCut),
+        ],
+    );
+    for (name, line, from, to) in [
+        (
+            "a line that Holon moved is cut from its old file",
+            "w",
+            C,
+            A,
+        ),
+        (
+            "a section that Holon moved is cut from its old file",
+            "d",
+            A,
+            B,
+        ),
+    ] {
+        let spot = Spot {
+            at: Nth(0),
+            below: false,
+        };
+        add(
+            name.to_string(),
+            vec![
+                Step::Holon(Holon::Move(Named(line), to, spot)),
+                Step::Cut(from, Named(line)),
+            ],
+        );
+    }
+    for (name, steps) in found() {
+        add(name.to_string(), steps);
+    }
+    out
+}
+
+/// Cases that a random run found, as it drew them.
+fn found() -> Vec<(&'static str, Vec<Step>)> {
+    vec![
+        (
+            "a line below a moved one stays in the page that the line above it left",
+            vec![
+                Step::CopyAlone(1, Nth(0)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(1, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(4),
+                    0,
+                    Spot {
+                        at: Nth(7),
+                        below: false,
+                    },
+                )),
+                Step::Cut(0, Nth(4)),
+                Step::Take(
+                    0,
+                    Until::Beside(Holon::Add(
+                        0,
+                        Spot {
+                            at: Nth(3),
+                            below: true,
+                        },
+                    )),
+                ),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a line is edited and cut before a read, and Holon put a line below it",
+            vec![
+                Step::Edit(1, Nth(2)),
+                Step::Cut(0, Nth(5)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(8),
+                    1,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                )),
+                Step::Cut(1, Nth(6)),
+            ],
+        ),
+        (
+            "a line that Holon placed stays when the line above it goes to another file",
+            vec![
+                Step::CopyAlone(1, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(1, Nth(0)),
+                Step::Cut(0, Nth(6)),
+                Step::Holon(Holon::Edit(Nth(1))),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(0, Nth(4)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(0, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(10),
+                    0,
+                    Spot {
+                        at: Nth(2),
+                        below: true,
+                    },
+                )),
+                Step::Take(1, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a stopped take-in made a copy, and its line is cut",
+            vec![
+                Step::Copy(2, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Saved),
+                Step::Time,
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Stopped),
+                Step::Cut(0, Nth(0)),
+                Step::Cut(1, Nth(3)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a waiting copy is cut, and Holon makes it the line of that page",
+            vec![
+                Step::CutAlone(0, Nth(0)),
+                Step::Holon(Holon::Add(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(1, Nth(2)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Beside(Holon::Edit(Nth(0)))),
+                Step::Cut(1, Nth(2)),
+                Step::Take(
+                    2,
+                    Until::Beside(Holon::Move(
+                        Nth(0),
+                        1,
+                        Spot {
+                            at: Nth(3),
+                            below: true,
+                        },
+                    )),
+                ),
+            ],
+        ),
+        (
+            "Holon deletes a pasted line below one that it moved",
+            vec![
+                Step::CopyAlone(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(0, Nth(0)),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Saved),
+                Step::Cut(0, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(3),
+                    0,
+                    Spot {
+                        at: Nth(3),
+                        below: false,
+                    },
+                )),
+                Step::Holon(Holon::Delete(Nth(5))),
+            ],
+        ),
+        (
+            "a line is cut above one that a stopped take-in brought, and pasted elsewhere",
+            vec![
+                Step::Cut(2, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(8),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(1)),
+                Step::Take(1, Until::Stopped),
+                Step::Cut(1, Nth(2)),
+                Step::Take(1, Until::Saved),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "Holon deletes a line that is pasted at its old place and in another file",
+            vec![
+                Step::Cut(1, Nth(2)),
+                Step::Holon(Holon::Delete(Nth(4))),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Edit(0, Nth(8)),
+            ],
+        ),
+        (
+            "Holon moves a section below a line that is cut, and a line of it stays or goes along",
+            vec![
+                Step::Copy(1, Nth(7)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(4),
+                    2,
+                    Spot {
+                        at: Nth(5),
+                        below: false,
+                    },
+                )),
+                Step::Cut(1, Nth(7)),
+                Step::Holon(Holon::Move(
+                    Nth(0),
+                    2,
+                    Spot {
+                        at: Nth(11),
+                        below: true,
+                    },
+                )),
+                Step::CopyAlone(0, Nth(5)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(0, Nth(5)),
+            ],
+        ),
+        (
+            "a stopped take-in brought a line that goes back to its old place, and Holon deletes it",
+            vec![
+                Step::Cut(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::ChainTurned,
+                ),
+                Step::Take(1, Until::Stopped),
+                Step::Cut(1, Nth(5)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Delete(Nth(8))),
+            ],
+        ),
+        (
+            "a line of a pasted section is cut while it waits, and its section comes from there",
+            vec![
+                Step::Holon(Holon::Move(
+                    Nth(0),
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Copy(0, Nth(9)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Beside(Holon::Edit(Nth(0)))),
+                Step::Cut(0, Nth(9)),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(11),
+                    0,
+                    Spot {
+                        at: Nth(6),
+                        below: false,
+                    },
+                )),
+                Step::Cut(0, Nth(0)),
+                Step::Cut(0, Nth(0)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a second copy below two waiting copies is cut with them",
+            vec![
+                Step::Copy(0, Nth(5)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(3),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(0, Nth(1)),
+                Step::Holon(Holon::Move(
+                    Nth(4),
+                    0,
+                    Spot {
+                        at: Nth(3),
+                        below: false,
+                    },
+                )),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(3),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Saved),
+                Step::Cut(1, Nth(5)),
+                Step::Take(1, Until::Saved),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a line below a waiting copy is cut with it",
+            vec![
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(0, Nth(0)),
+                Step::Copy(1, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(5),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Saved),
+                Step::Cut(1, Nth(0)),
+                Step::Cut(0, Nth(6)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "two lines come off a cut line, and one goes below a line that is not there yet",
+            vec![
+                Step::Cut(0, Nth(5)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(3)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(10),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a line that holon put below a line goes with it into another file",
+            vec![
+                Step::CopyAlone(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(0, Nth(0)),
+                Step::Copy(0, Nth(2)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(9),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(
+                    1,
+                    Until::Beside(Holon::Move(
+                        Nth(3),
+                        1,
+                        Spot {
+                            at: Nth(1),
+                            below: true,
+                        },
+                    )),
+                ),
+                Step::Cut(1, Nth(4)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a line that holon moved is cut, put back and edited",
+            vec![
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(7),
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Cut(0, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Edit(0, Nth(1)),
+            ],
+        ),
+        (
+            "holon edits a line that is cut from its old file and pasted into another one",
+            vec![
+                Step::New(
+                    0,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                ),
+                Step::Cut(1, Nth(2)),
+                Step::Copy(0, Nth(2)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Saved),
+                Step::Holon(Holon::Move(
+                    Nth(10),
+                    2,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                )),
+                Step::Cut(0, Nth(2)),
+                Step::Cut(1, Nth(0)),
+                Step::Holon(Holon::Delete(Nth(1))),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Edit(Nth(4))),
+            ],
+        ),
+        (
+            "a copy below a waiting copy is cut with it",
+            vec![
+                Step::Copy(0, Nth(1)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(10),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Saved),
+                Step::Cut(0, Nth(0)),
+                Step::Cut(1, Nth(3)),
+                Step::Take(1, Until::Saved),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a line that holon moved onto its copy is pasted back and edited",
+            vec![
+                Step::Copy(1, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(4),
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Copy(0, Nth(2)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Edit(1, Nth(0)),
+            ],
+        ),
+        (
+            "a line that waits goes along with the one above it",
+            vec![
+                Step::Cut(0, Nth(1)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(0, Nth(3)),
+                Step::Take(0, Until::Saved),
+                Step::Cut(0, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(0),
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "holon added a line below a section that is pasted into another file",
+            vec![
+                Step::CutAlone(0, Nth(0)),
+                Step::Holon(Holon::Add(
+                    1,
+                    Spot {
+                        at: Nth(2),
+                        below: true,
+                    },
+                )),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(2)),
+                Step::Copy(1, Nth(1)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(6),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(1)),
+                Step::Cut(1, Nth(0)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(0, Nth(11)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "holon deletes a line and its copy in the same file is edited",
+            vec![
+                Step::Copy(0, Nth(4)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(2, Nth(1)),
+                Step::Holon(Holon::Delete(Nth(7))),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Edit(0, Nth(3)),
+            ],
+        ),
+        (
+            "holon moves a line that is cut from both files that showed it",
+            vec![
+                Step::Copy(0, Nth(4)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                    Shape::ChainTurned,
+                ),
+                Step::Take(1, Until::Saved),
+                Step::Cut(0, Nth(4)),
+                Step::Cut(1, Nth(3)),
+                Step::Edit(0, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(8),
+                    1,
+                    Spot {
+                        at: Nth(4),
+                        below: true,
+                    },
+                )),
+            ],
+        ),
+        (
+            "holon edits and moves a cut line whose copy waits",
+            vec![
+                Step::Edit(0, Nth(4)),
+                Step::Copy(0, Nth(4)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Saved),
+                Step::Holon(Holon::Edit(Nth(7))),
+                Step::Cut(0, Nth(4)),
+                Step::Cut(1, Nth(1)),
+                Step::Take(
+                    0,
+                    Until::Beside(Holon::Add(
+                        0,
+                        Spot {
+                            at: Nth(1),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(8),
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a copy waits over a write of its file, and its edited original is cut",
+            vec![
+                Step::Edit(1, Nth(0)),
+                Step::Copy(1, Nth(8)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Beside(Holon::Edit(Nth(0)))),
+                Step::Cut(1, Nth(8)),
+                Step::Write(0),
+            ],
+        ),
+        (
+            "a second paste has the newer text of a line",
+            vec![
+                Step::Holon(Holon::Edit(Nth(2))),
+                Step::Cut(0, Nth(10)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Write(0),
+                Step::Cut(0, Nth(2)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(0),
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Cut(0, Nth(0)),
+            ],
+        ),
+        (
+            "a line above one that a stopped take-in brought is cut",
+            vec![
+                Step::Copy(1, Nth(2)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(1),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Saved),
+                Step::Cut(1, Nth(2)),
+                Step::CopyAlone(0, Nth(1)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Stopped),
+                Step::CutAlone(0, Nth(1)),
+                Step::CutAlone(0, Nth(5)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "holon deletes a line whose own copy is cut",
+            vec![
+                Step::Copy(1, Nth(2)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(0, Nth(2)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Time,
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Saved),
+                Step::Take(0, Until::Beside(Holon::Delete(Nth(3)))),
+                Step::Cut(0, Nth(0)),
+            ],
+        ),
+        (
+            "holon moves a cut line away and back",
+            vec![
+                Step::Cut(1, Nth(1)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(0, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(11),
+                    2,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                )),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(0)),
+                Step::Edit(0, Nth(0)),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(4),
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Take(1, Until::Saved),
+                Step::Cut(0, Nth(0)),
+            ],
+        ),
+        (
+            "a second paste of a line that holon deleted is edited",
+            vec![
+                Step::Holon(Holon::Delete(Nth(4))),
+                Step::Copy(1, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(5),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(9),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Edit(1, Nth(0)),
+            ],
+        ),
+        (
+            "a take-in stops after an edit of a line that is pasted with its old text",
+            vec![
+                Step::Copy(0, Nth(1)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Delete(Nth(4))),
+                Step::Cut(0, Nth(1)),
+                Step::Copy(1, Nth(4)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Edit(1, Nth(1)),
+                Step::Copy(1, Nth(4)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Stopped),
+                Step::Cut(1, Nth(4)),
+            ],
+        ),
+        (
+            "the last waiting copy of a line that holon moved is cut",
+            vec![
+                Step::Cut(1, Nth(0)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Delete(Nth(1))),
+                Step::Take(
+                    1,
+                    Until::Beside(Holon::Move(
+                        Nth(0),
+                        2,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::Cut(0, Nth(0)),
+                Step::Take(0, Until::Saved),
+                Step::Cut(1, Nth(5)),
+            ],
+        ),
+        (
+            "holon moves the line above a cut line to another file",
+            vec![
+                Step::CopyAlone(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(9),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(0, Nth(0)),
+                Step::Cut(0, Nth(3)),
+                Step::Holon(Holon::Move(
+                    Nth(8),
+                    0,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                )),
+                Step::Cut(1, Nth(9)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(7),
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+            ],
+        ),
+        (
+            "take-in and write joined, read orders differ 1",
+            vec![
+                Step::Copy(1, Nth(6)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(6)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(0),
+                    1,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                )),
+            ],
+        ),
+        (
+            "take-in and write joined, read orders differ 2",
+            vec![
+                Step::Holon(Holon::Edit(Nth(4))),
+                Step::Cut(1, Nth(8)),
+                Step::Take(1, Until::Saved),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Edit(Nth(0))),
+            ],
+        ),
+        (
+            "take-in and write joined, read orders differ 3",
+            vec![
+                Step::Cut(0, Nth(6)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(1, Nth(3)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Edit(Nth(2))),
+                Step::Cut(1, Nth(3)),
+                Step::Cut(1, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(0),
+                    0,
+                    Spot {
+                        at: Nth(5),
+                        below: false,
+                    },
+                )),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(
+                    0,
+                    Until::Beside(Holon::Move(
+                        Nth(1),
+                        1,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+            ],
+        ),
+        (
+            "take-in and write joined, read orders differ 4",
+            vec![
+                Step::CutAlone(1, Nth(0)),
+                Step::Take(1, Until::Saved),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Edit(Nth(8))),
+                Step::Cut(0, Nth(0)),
+                Step::Take(0, Until::Saved),
+                Step::Holon(Holon::Move(
+                    Nth(1),
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+            ],
+        ),
+        (
+            "take-in and write joined, read orders differ 5",
+            vec![
+                Step::Copy(1, Nth(0)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(0),
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: true,
+                    },
+                )),
+            ],
+        ),
+        (
+            "take-in and write joined, read orders differ 6",
+            vec![
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(9),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(0, Nth(0)),
+                Step::CutAlone(1, Nth(0)),
+                Step::Take(1, Until::Stopped),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(1, Nth(4)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(4)),
+            ],
+        ),
+        (
+            "a paste on the new page of a moved line, and an edit in its old file",
+            vec![
+                Step::CopyAlone(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(
+                    0,
+                    Until::Beside(Holon::Move(
+                        Nth(0),
+                        1,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::CutAlone(0, Nth(0)),
+                Step::Copy(0, Nth(9)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Edit(0, Nth(9)),
+            ],
+        ),
+        (
+            "take-in and write joined, read orders differ 8",
+            vec![
+                Step::Holon(Holon::Edit(Nth(1))),
+                Step::Cut(0, Nth(4)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "holon puts a line below its page while the line above it is on another page",
+            vec![
+                Step::Cut(1, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(0),
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: true,
+                    },
+                )),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(11),
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Cut(1, Nth(0)),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a line is cut above one that a stopped take-in moved",
+            vec![
+                Step::CutAlone(0, Nth(4)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(2, Nth(1)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(3),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Stopped),
+                Step::Cut(0, Nth(0)),
+                Step::CutAlone(0, Nth(7)),
+            ],
+        ),
+        (
+            "a stopped take-in made a line of a copy, and its original has news",
+            vec![
+                Step::Cut(2, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(1, Nth(0)),
+                Step::Take(1, Until::Saved),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Time,
+                Step::Cut(1, Nth(0)),
+                Step::Take(1, Until::Stopped),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::CutAlone(0, Nth(1)),
+            ],
+        ),
+        (
+            "a line that holon edited and moved is cut from its new file, pasted into its old one, and a third file has a copy",
+            vec![
+                Step::Copy(0, Nth(0)),
+                Step::Paste(
+                    2,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(0, Until::Beside(Holon::Edit(Nth(1)))),
+                Step::Cut(0, Nth(0)),
+                Step::Holon(Holon::Move(
+                    Nth(8),
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: true,
+                    },
+                )),
+                Step::Write(1),
+                Step::Cut(1, Nth(3)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "holon puts a line below its page, and then the line above it on another page",
+            vec![
+                Step::Holon(Holon::Move(
+                    Nth(1),
+                    0,
+                    Spot {
+                        at: Nth(4),
+                        below: false,
+                    },
+                )),
+                Step::Cut(1, Nth(0)),
+                Step::Take(
+                    0,
+                    Until::Beside(Holon::Move(
+                        Nth(8),
+                        1,
+                        Spot {
+                            at: Nth(1),
+                            below: true,
+                        },
+                    )),
+                ),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(5),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a section is cut with lines that a stopped take-in brought below it, and these go to another file",
+            vec![
+                Step::Copy(0, Nth(1)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(5),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(2, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(2, Nth(0)),
+                Step::Copy(2, Nth(0)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(2),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(1, Until::Stopped),
+                Step::Cut(2, Nth(0)),
+                Step::Cut(1, Nth(4)),
+                Step::Take(1, Until::Saved),
+                Step::Take(0, Until::Saved),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+            ],
+        ),
+        (
+            "a copy with a new text that waited is cut, and its line is pasted into its old file over the old text",
+            vec![
+                Step::Edit(0, Nth(1)),
+                Step::Copy(0, Nth(1)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(2),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Take(
+                    1,
+                    Until::Beside(Holon::Move(
+                        Nth(0),
+                        1,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::Cut(0, Nth(1)),
+                Step::Copy(1, Nth(5)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Cut(1, Nth(5)),
+            ],
+        ),
+        (
+            "a copy with a new text that waited is cut, and its line goes to a third file",
+            vec![
+                Step::Edit(0, Named("c")),
+                Step::Copy(0, Named("c")),
+                Step::Paste(1, after("z"), Shape::AsCut),
+                Step::Take(
+                    1,
+                    Until::Beside(Holon::Move(
+                        Named("d"),
+                        1,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::Cut(1, Named("c")),
+                Step::Take(1, Until::Saved),
+                Step::Cut(0, Named("c")),
+                Step::Paste(2, after("w"), Shape::AsCut),
+            ],
+        ),
+        (
+            "a copy with a new text that waited is cut, and comes back into the same file",
+            vec![
+                Step::Edit(0, Named("c")),
+                Step::Copy(0, Named("c")),
+                Step::Paste(1, after("z"), Shape::AsCut),
+                Step::Take(
+                    1,
+                    Until::Beside(Holon::Move(
+                        Named("d"),
+                        1,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::Cut(1, Named("c")),
+                Step::Take(1, Until::Saved),
+                Step::Cut(0, Named("c")),
+                Step::Paste(1, after("z"), Shape::AsCut),
+            ],
+        ),
+        (
+            "a copy with a new text that waited is cut, holon edits the line, and it goes to a third file",
+            vec![
+                Step::Edit(0, Named("c")),
+                Step::Copy(0, Named("c")),
+                Step::Paste(1, after("z"), Shape::AsCut),
+                Step::Take(
+                    1,
+                    Until::Beside(Holon::Move(
+                        Named("d"),
+                        1,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::Cut(1, Named("c")),
+                Step::Take(1, Until::Saved),
+                Step::Cut(0, Named("c")),
+                Step::Holon(Holon::Edit(Named("c"))),
+                Step::Paste(2, after("w"), Shape::AsCut),
+            ],
+        ),
+        (
+            "a section with a new text that waited is cut, only a line below it stays, and the first line goes to a third file",
+            vec![
+                Step::Edit(0, Named("d")),
+                Step::Copy(0, Named("d")),
+                Step::Paste(1, after("y"), Shape::AsCut),
+                Step::Take(
+                    1,
+                    Until::Beside(Holon::Move(
+                        Named("d"),
+                        1,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::Cut(1, Named("d")),
+                Step::CutAlone(0, Named("d")),
+                Step::Take(1, Until::Saved),
+                Step::Paste(2, after("w"), Shape::AsCut),
+            ],
+        ),
+        (
+            "a waiting copy gets a new text, goes to a third file too and is cut, and its old file still shows the old text",
+            vec![
+                Step::Copy(0, Named("c")),
+                Step::Paste(1, after("z"), Shape::AsCut),
+                Step::Edit(1, Named("c")),
+                Step::Copy(1, Named("c")),
+                Step::Paste(2, after("w"), Shape::AsCut),
+                Step::Take(
+                    1,
+                    Until::Beside(Holon::Move(
+                        Named("d"),
+                        1,
+                        Spot {
+                            at: Nth(0),
+                            below: false,
+                        },
+                    )),
+                ),
+                Step::Take(0, Until::Saved),
+                Step::Write(0),
+                Step::Cut(1, Named("c")),
+                Step::Take(1, Until::Saved),
+            ],
+        ),
+        (
+            "a line is cut from its new file while an older file still shows it, and a second paste of it gets a new text",
+            vec![
+                Step::Copy(2, Nth(0)),
+                Step::Paste(
+                    0,
+                    Spot {
+                        at: Nth(6),
+                        below: true,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Copy(0, Nth(11)),
+                Step::Paste(
+                    1,
+                    Spot {
+                        at: Nth(1),
+                        below: false,
+                    },
+                    Shape::AsCut,
+                ),
+                Step::Holon(Holon::Move(
+                    Nth(6),
+                    0,
+                    Spot {
+                        at: Nth(0),
+                        below: false,
+                    },
+                )),
+                Step::Take(0, Until::Saved),
+                Step::Cut(0, Nth(11)),
+                Step::Edit(1, Nth(2)),
+            ],
+        ),
+    ]
+}
+// found: end
+
+/// The lines of the pages as "name", "name<parent", "name=text"; "name'" is a
+/// copy of the line with an id of its own.
+fn end(pages: [&str; N]) -> End {
+    let stand = |page: usize, line: &str| {
+        let (line, text) = line.split_once('=').unwrap_or((line, ""));
+        let (line, parent) = line.split_once('<').unwrap_or((line, NAMES[page]));
+        let name = line.trim_end_matches('\'');
+        Stand {
+            line: id(name),
+            page,
+            copy: line != name,
+            text: if text.is_empty() { name } else { text }.to_string(),
+            parent: id(parent),
+        }
+    };
+    let on = |page: usize| pages[page].split_whitespace().map(move |l| stand(page, l));
+    End {
+        lines: (0..N).flat_map(on).collect(),
+        kept: BTreeSet::from(["k".to_string()]),
+        told: BTreeSet::from(["k".to_string(), "m".to_string()]),
+    }
+}
+
+/// Each difference that the read order may decide, and beside it the ones that
+/// are red: no drawn case ends in most of these.
+#[test]
+fn only_the_named_differences_of_two_read_orders_are_good() {
+    let begin = Begin {
+        old: BTreeSet::from(["e0".to_string()]),
+        replaced: BTreeSet::from(["e1".to_string()]),
+        free: BTreeSet::from([id("s")]),
+        double: BTreeSet::from([id("e")]),
+        double_around: BTreeSet::from([id("f")]),
+        below_cut: BTreeSet::from([id("g")]),
+        cut: ["z", "z1=k", "z2=m"]
+            .map(|line| match line.split_once('=') {
+                Some((line, text)) => (id(line), Some(text.to_string())),
+                None => (id(line), None),
+            })
+            .into(),
+        only_looked: BTreeSet::from([id("z")]),
+        parents: BTreeMap::from([(id("a"), id("e")), (id("b"), id("a"))]),
+        pasted_again: BTreeSet::from([id("e")]),
+        everywhere: BTreeSet::from(["h1".to_string(), "h2".to_string()]),
+    };
+    for (one, other, good) in [
+        (["d c", "", ""], ["d c", "", ""], Some(vec![])),
+        (["d c", "", ""], ["c d", "", ""], Some(vec![PLACES])),
+        (["d c", "", ""], ["d c<d", "", ""], Some(vec![PLACES])),
+        (["d c", "", ""], ["d", "c", ""], None),
+        (["d c", "", ""], ["d c=c2", "", ""], None),
+        (["d c", "", ""], ["d", "", ""], None),
+        (["d c", "", ""], ["d c n", "", ""], None),
+        (["e", "e'", ""], ["e'", "e", ""], Some(vec![HOLDER])),
+        (["e", "e'", ""], ["", "e", "e'"], None),
+        (["e", "e'", ""], ["e'=e2", "e", ""], None),
+        (["e=h", "e'", ""], ["e'", "e=h", ""], Some(vec![HOLDER])),
+        (["e a<e", "e'", ""], ["e'", "e a<e", ""], Some(vec![HOLDER])),
+        (
+            ["e a<e b<a", "e'", ""],
+            ["e'", "e a<e b<a", ""],
+            Some(vec![HOLDER]),
+        ),
+        (["e n<e", "e'", ""], ["e'", "e n<e", ""], None),
+        (
+            ["e a<e", "e'", ""],
+            ["a e'", "e", ""],
+            Some(vec![HOLDER, PLACES]),
+        ),
+        (["e a=e0<e", "e'", ""], ["a=k e'", "e", ""], None),
+        (["e=e0", "", ""], ["e=k", "", ""], Some(vec![OTHER_TEXT])),
+        (["e=e1", "", ""], ["e=k", "", ""], Some(vec![OLDER_TEXT])),
+        (["e=e1", "", ""], ["e=h", "", ""], None),
+        (["e=e0", "", ""], ["", "e=k", ""], None),
+        (["e=h", "", ""], ["e=k", "", ""], None),
+        (["d a<d", "", ""], ["d", "a", ""], None),
+        (
+            ["d z", "", ""],
+            ["d", "", ""],
+            Some(vec![CUT_LINE, CUT_LINE_LOOKED]),
+        ),
+        (["d z1", "", ""], ["d", "", ""], Some(vec![CUT_LINE])),
+        (["d z2", "", ""], ["d", "", ""], None),
+        (["d z", "z'", ""], ["d", "", ""], None),
+        (["d z", "", ""], ["d", "z", ""], None),
+        (["e", "", ""], ["e", "e'", ""], Some(vec![ONE_MORE])),
+        (["", "e", ""], ["e", "e'", ""], Some(vec![ONE_MORE])),
+        (["f", "", ""], ["f", "f'", ""], Some(vec![ONE_MORE_AROUND])),
+        (["f", "", ""], ["f", "f' f'", ""], None),
+        (["g", "", ""], ["", "g", ""], Some(vec![ALONG])),
+        (["g", "", ""], ["", "g=h", ""], None),
+        (["g", "", ""], ["", "", ""], None),
+        (["", "", "e"], ["e", "e'", ""], None),
+        (["d", "", ""], ["d", "d'", ""], None),
+        (["e", "", ""], ["e", "e'", "e'"], None),
+        (["e=h", "", ""], ["e=h", "e'=e0", ""], Some(vec![ONE_MORE])),
+        (["e=h", "", ""], ["e=h", "e'=k", ""], Some(vec![ONE_MORE])),
+        (["e=h", "", ""], ["e=h", "e'=e2", ""], None),
+        (
+            ["e=h", "", ""],
+            ["e=h", "e'=e1", ""],
+            Some(vec![ONE_MORE_OLD]),
+        ),
+        (["e=e1", "", ""], ["e=h", "e'=e1", ""], None),
+        (
+            ["e=e1", "", ""],
+            ["e=h1", "e'=e1", ""],
+            Some(vec![ONE_MORE, TEXT_IN_PASTE]),
+        ),
+        (["e=e1", "", ""], ["e=h", "", ""], None),
+        (["d=h1", "", ""], ["d=h2", "", ""], None),
+        (["d=h", "", ""], ["d=h", "d'=e1", ""], None),
+        (["e=e0", "", ""], ["e=h", "e'=h", ""], None),
+        (["s", "", ""], ["", "s", ""], Some(vec![AFTER_STOP])),
+        (["s e", "", ""], ["", "s e", ""], None),
+    ] {
+        for (one, other) in [(one, other), (other, one)] {
+            let got = differ(&end(one), &end(other), &begin);
+            let wanted = good.as_ref().map(|kinds| kinds.iter().copied().collect());
+            assert_eq!(got.clone().ok(), wanted, "{one:?} {other:?}: {got:?}");
+        }
+    }
+}
+
+/// Each rule for one read order sees a world that breaks only this rule.
+#[test]
+fn a_world_that_breaks_one_rule_is_red() {
+    type Break = fn(&mut World);
+    fn everywhere(world: &mut World, change: impl Fn(&mut Doc)) {
+        for f in 0..N {
+            change(&mut world.now.store.pages[f]);
+            change(&mut world.now.files[f].text);
+        }
+    }
+    fn drop_line(world: &mut World, name: &str) {
+        everywhere(world, |doc| {
+            if doc.get(&id(name)).is_some() {
+                doc.cut(&id(name));
+            }
+        });
+    }
+    fn add_line(world: &mut World, name: &str, text: &str) {
+        let line = Line {
+            id: id(name),
+            parent: id("C"),
+            text: text.to_string(),
+        };
+        everywhere(world, |doc| {
+            if doc.page == id("C") {
+                doc.lines.push(line.clone());
+            }
+        });
+    }
+    let steps = [
+        Step::Edit(A, Named("e")),
+        Step::Cut(B, Named("z")),
+        Step::Cut(A, Named("x")),
+        Step::Paste(B, after("y"), Shape::AsCut),
+    ];
+    let holon = [Step::Holon(Holon::Move(Named("c"), A, below("e")))];
+    let parent_moved_too = [
+        Step::Holon(Holon::Move(Named("c"), A, after("e"))),
+        Step::Holon(Holon::Move(Named("d"), B, after("y"))),
+    ];
+    let cut_and_moved = [
+        Step::Holon(Holon::Move(Named("d"), B, after("y"))),
+        Step::Cut(A, Named("d")),
+    ];
+    fn lose_e(world: &mut World) {
+        world.now.kept.clear();
+        world.now.noted.clear();
+        everywhere(world, |doc| {
+            (doc.lines.iter_mut().filter(|l| l.text == "e")).for_each(|l| l.text = "w".into())
+        });
+    }
+    let copy = [
+        Step::Copy(A, Named("e")),
+        Step::Paste(B, after("y"), Shape::AsCut),
+    ];
+    let edited = [Step::Edit(B, Named("e"))];
+    let not_deleted = [&copy[..], &edited].concat();
+    let deleted = [Step::Holon(Holon::Delete(Named("e")))];
+    let second = [Step::Paste(C, after("w"), Shape::AsCut)];
+    let pasted_too = [&deleted[..], &copy, &second, &edited].concat();
+    let breaks: [(&[Step], &str, Break); 17] = [
+        (&not_deleted, "LOST: the text e", lose_e),
+        (&pasted_too, "LOST: the text e", lose_e),
+        (&cut_and_moved, "BACK: the line", |w| w.told.clear()),
+        (&steps, "LOST: the line", |w| {
+            drop_line(w, "e");
+            w.now.kept.insert("t1".to_string());
+        }),
+        (&steps, "LOST: the text", |w| {
+            everywhere(w, |doc| {
+                (doc.lines.iter_mut().filter(|l| l.text == "t1")).for_each(|l| l.text = "w".into())
+            });
+        }),
+        (&steps, "BACK: the line", |w| add_line(w, "z", "z")),
+        (&steps, "BACK: the text", |w| {
+            w.now.kept.insert("t1".to_string());
+            everywhere(w, |doc| {
+                (doc.lines.iter_mut().filter(|l| l.text == "t1")).for_each(|l| l.text = "e".into())
+            });
+        }),
+        (&steps, "NEW", |w| add_line(w, "q", "w")),
+        (&steps, "APART", |w| {
+            w.now.files[A].text.cut(&id("e"));
+        }),
+        (&steps, "WAITS", |w| {
+            w.now.files[A].marks.insert(id("e"), LineMark::Copy);
+        }),
+        (&holon, "UNDONE", |w| {
+            everywhere(w, |doc| {
+                (doc.lines.iter_mut().filter(|l| l.id == id("c"))).for_each(|l| l.parent = id("A"))
+            });
+        }),
+        (&parent_moved_too, "UNDONE", |w| {
+            everywhere(w, |doc| {
+                (doc.lines.iter_mut().filter(|l| l.id == id("c"))).for_each(|l| l.parent = id("e"))
+            });
+        }),
+        (&steps, "NEEDLESS", |w| {
+            w.now.kept.insert("w".to_string());
+        }),
+        (&steps, "NEEDLESS", |w| {
+            w.now.noted.insert("e".to_string());
+        }),
+        (&steps, "NEEDLESS", |w| {
+            w.told.insert(id("x"), 1);
+        }),
+        (&steps, "OTHER LINES", |w| {
+            let x = w.now.store.pages[B].cut(&id("x"));
+            w.now.files[B].text.cut(&id("x"));
+            w.now.store.pages[C].lines.extend(x.clone());
+            w.now.files[C].text.lines.extend(x);
+        }),
+        (&steps, "OTHER PLACES", |w| {
+            everywhere(w, |doc| {
+                if doc.page == id("B") {
+                    doc.lines.reverse();
+                }
+            });
+        }),
+    ];
+    for (steps, rule, change) in breaks {
+        let mut begin = World::new(&START);
+        steps.iter().for_each(|step| begin.step(*step));
+        let mut world = begin.clone();
+        world.settle([A, B, C], &mut String::new()).unwrap();
+        world.check(&begin, false).unwrap();
+        nothing_twice(&begin, &[world.end()]).unwrap();
+        change(&mut world);
+        let red = world.check(&begin, false).expect_err(rule);
+        assert!(red.starts_with(rule), "{rule}: {red}");
+    }
+
+    let begin = World::new(&START);
+    let [once, twice] = [["e", "", ""], ["e", "e'", ""]].map(end);
+    nothing_twice(&begin, &[once, twice.clone()]).unwrap();
+    nothing_twice(&begin, &[twice]).expect_err("two lines, and nobody copied one");
+
+    // A line that a stopped take-in brought comes back below `e`; nobody cut
+    // `e`.
+    let mut begin = World::new(&START);
+    begin.step(Step::New(A, below("e")));
+    begin.step(Step::Take(A, Until::Stopped));
+    begin.step(Step::Cut(A, Named("n1")));
+    assert!(begin.come_back().contains(&id("e")));
+    nothing_twice(&begin, &[end(["e n1<e", "e'", ""])]).expect_err("nobody cut the line");
+
+    // After a stop a text may go for an edit of the person, not for one of
+    // Holon.
+    for in_holon in [false, true] {
+        let mut begin = World::new(&START);
+        begin.step(Step::Edit(A, Named("e")));
+        begin.step(Step::Take(A, Until::Stopped));
+        begin.person.gone.remove("e");
+        begin.person.by_holon.insert("t1".to_string(), in_holon);
+        let mut world = begin.clone();
+        world.settle([A, B, C], &mut String::new()).unwrap();
+        match world.check(&begin, true) {
+            Ok(used) => assert!(!in_holon && used.contains(TEXT_AFTER_STOP), "{used:?}"),
+            Err(red) => assert!(in_holon && red == "LOST: the text e", "{red}"),
+        }
+    }
+}
+
+/// The records are the same when the person cuts the line before Holon moves it
+/// to that file and after it, so both have one note.
+#[test]
+fn a_line_that_goes_back_to_its_old_file_has_one_note() {
+    let top = Spot {
+        at: Nth(0),
+        below: false,
+    };
+    let to = |page| Step::Holon(Holon::Move(Named("x"), page, top));
+    let cut = Step::Cut(A, Named("x"));
+    let take = Step::Take(B, Until::Saved);
+    for steps in [
+        vec![to(B), take, Step::Write(B), cut, to(A)],
+        vec![to(B), take, Step::Write(B), to(A), cut],
+        vec![to(B), Step::Write(B), Step::Cut(B, Named("x"))],
+    ] {
+        let mut log = String::new();
+        let (seen, result) = run(&(START, steps), &mut log);
+        assert!(result.is_ok(), "{result:?}\n{log}");
+        assert!(seen.contains_key(BACK_TO_OTHER_FILE), "{log}");
+    }
+}
+
+/// The person edits, and cuts lines and pastes them one time; Holon changes
+/// nothing: each line stands one time, in its file, in each read order.
+#[test]
+fn a_line_that_only_the_person_moves_stands_once_in_its_file() {
+    let read = prop_oneof![
+        file().prop_map(|f| Step::Take(f, Until::Saved)),
+        file().prop_map(Step::Write),
+        Just(Step::Time),
+    ];
+    let read = || prop::collection::vec(read.clone(), 0..3);
+    let edit = prop_oneof![
+        (file(), pick()).prop_map(|(f, l)| Step::Edit(f, l)),
+        (file(), spot()).prop_map(|(f, s)| Step::New(f, s)),
+    ];
+    let moved = (two_files(), pick(), any::<bool>(), read(), spot(), shape()).prop_map(
+        |((f, g), line, alone, between, spot, shape)| {
+            let cut = if alone { Step::CutAlone } else { Step::Cut };
+            [
+                vec![cut(f, line)],
+                between,
+                vec![Step::Paste(g, spot, shape)],
+            ]
+            .concat()
+        },
+    );
+    let part = prop_oneof![
+        3 => moved,
+        1 => edit.prop_map(|step| vec![step]),
+        1 => read(),
+    ];
+    let cases = prop::collection::vec(part, 1..6).prop_map(|parts| parts.concat());
+    let mut config = Config::default();
+    config.cases *= 8;
+    config.failure_persistence = None;
+    config.rng_seed = RngSeed::Fixed(seed());
+    let red = TestRunner::new(config).run(&cases, |steps| {
+        let mut world = World::new(&START);
+        for step in &steps {
+            if let Step::Cut(..) | Step::CutAlone(..) = step {
+                world.person.clip.clear();
+            }
+            world.step(*step);
+        }
+        let took = steps.iter().any(|s| matches!(s, Step::Take(..)));
+        let mut log = world.show();
+        let (seen, result) = all_orders(&world, took, &mut log);
+        prop_assert!(result.is_ok(), "{result:?}\n{log}");
+        for kind in [
+            HOLDER,
+            ONE_MORE,
+            ONE_MORE_AROUND,
+            ONE_MORE_OLD,
+            ALONG,
+            OTHER_TEXT,
+            OLDER_TEXT,
+            TEXT_IN_PASTE,
+            CUT_LINE,
+            AFTER_STOP,
+            CUT_AFTER_STOP,
+            CUT_AFTER_STOP_TWICE,
+        ] {
+            prop_assert!(!seen.contains_key(kind), "{kind}\n{log}");
+        }
+        Ok(())
+    });
+    red.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `RANDOM_SEED=<number>` gives the cases of that seed again, `new` other ones.
+fn seed() -> u64 {
+    match std::env::var("RANDOM_SEED").as_deref() {
+        Err(_) => 1,
+        Ok("new") => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64,
+        Ok(seed) => (seed.parse()).unwrap_or_else(|e| panic!("RANDOM_SEED={seed}: {e}")),
+    }
+}
+
+const SIZES: [(usize, &str); 3] = [
+    (3, "up to 3 steps"),
+    (6, "4 to 6 steps"),
+    (usize::MAX, "more steps"),
+];
+
+const RUNNERS: u64 = 8;
+/// Of each runner, for each case that `PROPTEST_CASES` asks for.
+const FACTOR: u32 = 20;
+
+#[test]
+fn a_line_in_more_than_one_file_is_never_lost_or_doubled() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let quiet = PANIC.with_borrow_mut(|panic| {
+            panic
+                .as_mut()
+                .map(|text| *text = info.to_string())
+                .is_some()
+        });
+        if !quiet {
+            before(info);
+        }
+    }));
+    // Of the random cases, by the number of their steps.
+    let counts: [Mutex<BTreeMap<&str, usize>>; 3] = Default::default();
+    let count = |steps: usize, more: BTreeMap<&'static str, usize>| {
+        let mut counts = counts[SIZES.iter().filter(|(to, _)| steps > *to).count()]
+            .lock()
+            .unwrap();
+        for (name, n) in more {
+            *counts.entry(name).or_default() += n;
+        }
+    };
+    let mut reds = 0;
+    for (name, case) in fixed() {
+        let mut log = String::new();
+        let (_, result) = run_caught(&case, &mut log);
+        if let Err(e) = result {
+            reds += 1;
+            println!("RED fixed \"{name}\": {e}\n{log}");
+        }
+    }
+    let seed = seed();
+    println!("SEEDS {seed} and {} more", RUNNERS - 1);
+    let cases = Config::default().cases;
+    let runner = |at: u64| {
+        TestRunner::new(Config {
+            cases: if cases == 1 { 1 } else { cases * FACTOR },
+            failure_persistence: None,
+            max_shrink_iters: 4000,
+            rng_seed: RngSeed::Fixed(seed.wrapping_add(at)),
+            ..Config::default()
+        })
+        .run(&drawn(), |case| {
+            let (seen, result) = run_caught(&case, &mut String::new());
+            count(case.1.len(), seen);
+            result.map_err(TestCaseError::fail)
+        })
+        .err()
+    };
+    let runner = &runner;
+    let found: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..RUNNERS)
+            .map(|at| scope.spawn(move || runner(at)))
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for error in found.into_iter().flatten() {
+        reds += 1;
+        match error {
+            proptest::test_runner::TestError::Fail(why, case) => {
+                let mut log = String::new();
+                let _ = run_caught(&case, &mut log);
+                println!("RED random: {why}\n{log}");
+            }
+            abort => println!("RED random: {abort}"),
+        }
+    }
+    let mut fates: BTreeMap<&str, usize> = BTreeMap::new();
+    let show = |of: &str, counts: &BTreeMap<&str, usize>| {
+        let n = |name: &str| counts.get(name).copied().unwrap_or(0);
+        for name in [
+            PLACES,
+            HOLDER,
+            ONE_MORE,
+            ONE_MORE_AROUND,
+            ONE_MORE_OLD,
+            ALONG,
+            OTHER_TEXT,
+            OLDER_TEXT,
+            TEXT_IN_PASTE,
+            CUT_LINE,
+            CUT_LINE_LOOKED,
+            BACK_TO_OTHER_FILE,
+            CUT_AFTER_STOP,
+            CUT_AFTER_STOP_TWICE,
+            TEXT_AFTER_STOP,
+            MOVE_AFTER_STOP,
+            AFTER_STOP,
+            UNSEEN_PASTE,
+            PASTED_BACK,
+            LEFT_BEFORE,
+            CUT_BESIDE_NEW,
+            BACK_BELOW,
+        ] {
+            let share = 100.0 * n(name) as f64 / n(CASES) as f64;
+            println!("SHARE {of}, {} cases, {name}: {share:.2} of 100", n(CASES));
+        }
+    };
+    for (counts, (_, of)) in counts.into_iter().zip(SIZES) {
+        let counts = counts.into_inner().unwrap();
+        show(of, &counts);
+        for (name, n) in counts {
+            *fates.entry(name).or_default() += n;
+        }
+    }
+    show("all", &fates);
+    println!("FATES {fates:?}");
+    assert_eq!(reds, 0, "the cases above are red");
+    if cases > 1 {
+        for name in FATES {
+            assert!(fates.contains_key(name), "{name} never came up");
+        }
+    }
+}
+
+/// The cases in which one order has one more copy, each without the steps that
+/// it does not need, by their kinds of steps.
+#[test]
+#[ignore = "prints counts"]
+fn shapes_of_one_more_copy() {
+    fn kinds(steps: &[Step]) -> String {
+        let mut files: Vec<usize> = Vec::new();
+        let mut name = |f: usize| {
+            let at = files.iter().position(|o| *o == f).unwrap_or_else(|| {
+                files.push(f);
+                files.len() - 1
+            });
+            at + 1
+        };
+        let mut one = |step: &Step| match step {
+            Step::Edit(f, _) => format!("edit {}", name(*f)),
+            Step::New(f, _) => format!("new {}", name(*f)),
+            Step::Cut(f, _) => format!("cut {}", name(*f)),
+            Step::CutAlone(f, _) => format!("cut-alone {}", name(*f)),
+            Step::Copy(f, _) => format!("copy {}", name(*f)),
+            Step::CopyAlone(f, _) => format!("copy-alone {}", name(*f)),
+            Step::Paste(f, ..) => format!("paste {}", name(*f)),
+            Step::Holon(Holon::Edit(_)) => "HOLON edit".to_string(),
+            Step::Holon(Holon::Move(_, f, _)) => format!("HOLON move to {}", name(*f)),
+            Step::Holon(Holon::Delete(_)) => "HOLON delete".to_string(),
+            Step::Holon(Holon::Add(f, _)) => format!("HOLON add {}", name(*f)),
+            Step::Refuse(f) => format!("refuse {}", name(*f)),
+            Step::Good(f) => format!("good {}", name(*f)),
+            Step::Time => "time".to_string(),
+            Step::Take(f, Until::Saved) => format!("take {}", name(*f)),
+            Step::Take(f, Until::Stopped) => format!("take-stopped {}", name(*f)),
+            Step::Take(f, Until::Beside(_)) => format!("take-beside {}", name(*f)),
+            Step::Write(f) => format!("write {}", name(*f)),
+        };
+        steps.iter().map(&mut one).collect::<Vec<_>>().join(", ")
+    }
+    let has = |case: &Case| {
+        let (seen, result) = run(case, &mut String::new());
+        result.is_ok() && seen.contains_key(ONE_MORE)
+    };
+    let found: Mutex<BTreeMap<String, (usize, Case)>> = Mutex::default();
+    let seed = seed();
+    std::thread::scope(|scope| {
+        for at in 0..RUNNERS {
+            let (has, found) = (&has, &found);
+            scope.spawn(move || {
+                let config = Config {
+                    cases: 20_000 / RUNNERS as u32,
+                    failure_persistence: None,
+                    rng_seed: RngSeed::Fixed(seed.wrapping_add(at)),
+                    ..Config::default()
+                };
+                let done = TestRunner::new(config).run(&drawn(), |mut case| {
+                    if !has(&case) {
+                        return Ok(());
+                    }
+                    let mut at = 0;
+                    while at < case.1.len() {
+                        let mut less = case.clone();
+                        less.1.remove(at);
+                        if has(&less) {
+                            (case, at) = (less, 0);
+                        } else {
+                            at += 1;
+                        }
+                    }
+                    let mut found = found.lock().unwrap();
+                    found.entry(kinds(&case.1)).or_insert((0, case)).0 += 1;
+                    Ok(())
+                });
+                done.unwrap();
+            });
+        }
+    });
+    let mut found: Vec<_> = found.into_inner().unwrap().into_iter().collect();
+    found.sort_by_key(|(_, (n, case))| (std::cmp::Reverse(*n), case.1.len()));
+    let all: usize = found.iter().map(|(_, (n, _))| n).sum();
+    println!(
+        "SHAPES seed {seed}: {all} of 20000 cases, {} shapes",
+        found.len()
+    );
+    for (kinds, (n, case)) in &found {
+        println!("SHAPE {n} times, {} steps: {kinds}", case.1.len());
+    }
+    let short = found.iter().filter(|(_, (_, case))| case.1.len() <= 3);
+    for (kinds, (_, case)) in found.iter().take(3).chain(short) {
+        let mut log = String::new();
+        run(case, &mut log).1.unwrap();
+        println!("SMALLEST of {kinds}\n{log}");
+    }
+}
+
+/// A page of 2,000 lines, one of them cut and pasted into another file, which
+/// has 2,000 too.
+#[test]
+#[ignore = "a measurement: it prints"]
+fn time_of_one_decision_for_a_long_page() {
+    const LINES: usize = 2_000;
+    let long = |name: &str| -> String {
+        (0..LINES)
+            .map(|n| {
+                format!(
+                    "{name}{n}{} ",
+                    if n % 4 == 3 {
+                        format!("<{name}{}", n - 1)
+                    } else {
+                        String::new()
+                    }
+                )
+            })
+            .collect()
+    };
+    let pages = [Doc::new("A", &long("a")), Doc::new("B", &long("b"))];
+    for (what, alone) in [
+        ("a line without lines below it", false),
+        ("a line whose child stays", true),
+    ] {
+        let moved = id(if alone { "a1002" } else { "a1001" });
+        let mut texts = pages.clone();
+        let cut = if alone {
+            vec![texts[A].cut_alone(&moved)]
+        } else {
+            texts[A].cut(&moved)
+        };
+        let place = Place {
+            parent: id("B"),
+            after: Some(id("b1000")),
+        };
+        texts[B].put(cut, &place).unwrap();
+        let keys = [A, B].map(|f| FileKey::parse(&format!("{}.org", NAMES[f])).unwrap());
+        let (bases, texts) = (
+            pages.each_ref().map(Doc::stored),
+            texts.each_ref().map(Doc::stored),
+        );
+        let view = StoreView {
+            pages: (bases.iter())
+                .map(|blocks| PageView::Loaded {
+                    doc: StoreDoc::Global,
+                    mount: None,
+                    above: Vec::new(),
+                    blocks: blocks.clone(),
+                    below: Vec::new(),
+                })
+                .collect(),
+            lines: BTreeMap::new(),
+            version: StoreVersion(String::new()),
+            holds: Vec::new(),
+            older_than_known: false,
+        };
+        let marks = Marks::new();
+        for (f, other) in [(B, A), (A, B)] {
+            let decide = || {
+                let start = std::time::Instant::now();
+                let synced = bases.each_ref().map(|base| last_sync(base, &marks));
+                let holders = [Holder {
+                    file: &keys[other],
+                    page: &pages[other].page,
+                    now: HolderNow::Text(Side::new(&texts[other])),
+                    base: Side::new(&synced[other]),
+                    open: Side::new(&[]),
+                    marks: &marks,
+                }];
+                let between = Between {
+                    file: &keys[f],
+                    page: &pages[f].page,
+                    text: Side::new(&texts[f]),
+                    base: Side::new(&synced[f]),
+                    marks: &marks,
+                    holders: &holders,
+                    slots: &[],
+                    view: &view,
+                    waited: Duration::ZERO,
+                };
+                let fates = fates(&between);
+                let around = around_moves(&between, &fates);
+                let told = told_others(&between, &fates, &around.along);
+                let write = BlockWrite::Move {
+                    block: moved.clone(),
+                    place: place.clone(),
+                };
+                let arrivals = Vec::from_iter((f == B).then_some(write));
+                let change = store_change(&view, around, arrivals, Vec::new());
+                let time = start.elapsed();
+                assert_eq!(told.len(), usize::from(f == B), "{told:?}");
+                assert_eq!(
+                    change.writes.len(),
+                    if f == A { 0 } else { 1 + usize::from(alone) }
+                );
+                time
+            };
+            let mut times: Vec<Duration> = (0..21).map(|_| decide()).collect();
+            times.sort();
+            println!(
+                "TIME {what}, take-in of {}: {:?}, at most {:?}",
+                NAMES[f], times[10], times[20]
+            );
+            assert!(times[10] < Duration::from_millis(20), "{times:?}");
+        }
+    }
+}

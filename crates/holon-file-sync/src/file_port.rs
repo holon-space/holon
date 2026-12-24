@@ -46,7 +46,8 @@ pub enum FileChange {
         path: FileKey,
         text: Arc<str>,
     },
-    /// `expect` is what the core decided on. The port does not compare it.
+    /// Only when a file is at the path. `expect` is what the core decided on.
+    /// The port does not compare it.
     Exchange {
         path: FileKey,
         expect: Shown,
@@ -77,7 +78,8 @@ pub enum FileEnd {
         came_off: Option<Shown>,
         now: Option<DiskSeen>,
     },
-    /// [`FileChange::New`] found a file at its path. Nothing was changed.
+    /// [`FileChange::New`] found a file at its path, or
+    /// [`FileChange::Exchange`] found none. Nothing was changed.
     NotNew,
     /// Not one step was done on the disk.
     NotStarted(Failure),

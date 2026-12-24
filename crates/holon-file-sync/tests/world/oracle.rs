@@ -1,6 +1,7 @@
 //! The oracle. It knows each word the test typed and who took it away; it
 //! reads the store, the disk and the notices, never a record of the core.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -17,6 +18,7 @@ use super::disk::SimDisk;
 use super::editors::page_lines;
 use super::format::SHOWN;
 use super::format::hidden;
+use super::format::page_plain;
 use super::format::read_outline;
 use super::format::shown_part;
 use super::format::shown_text;
@@ -38,6 +40,9 @@ pub const OLD_TYPING: &str =
 pub const LATE_WORD_BACK: &str =
     "a program takes its late word back in the page before its slot is read";
 
+pub const ID_TAKEN_OFF: &str =
+    "a program takes only the id off a line with an old word, and Holon typed over the word";
+
 pub const OWN_WRITE_DELETED: &str = "a program saves its old typing one more time, Holon deleted the line, and the write that the start found open had the word";
 
 /// Why a word may be absent at rest.
@@ -55,6 +60,8 @@ pub enum Why {
     /// The page got the old text of a slot back, and an older save of this slot
     /// stands at the line.
     OldTextBack,
+    /// In the last sync of a page that Holon deleted, saved again by a program.
+    LastSyncOfDeleted,
     /// Written into a slot while its removal ran, and the disk did not take it
     /// back. A notice names the slot.
     NotPutBack,
@@ -65,6 +72,8 @@ pub enum Why {
 enum Happened {
     /// It is in the store or in the file.
     Entered,
+    /// A program saved its line as the file still had it.
+    Carried,
     Gone(Why),
     /// The save of this program that took it away typed these words over it;
     /// `true`: into a slot.
@@ -98,6 +107,8 @@ pub struct Word {
     /// In a field the format cannot show.
     pub hidden: bool,
     pub excused: Option<Why>,
+    /// The places of the check that gave the excuse.
+    given_at: BTreeSet<String>,
     /// Not in the world yet: in a buffer that was not saved, or of an edit
     /// that did not need it.
     pub pending: bool,
@@ -127,7 +138,7 @@ impl Word {
     fn add(&mut self, by: u64, what: Happened) {
         self.log.push((by, what.clone()));
         match what {
-            Happened::Entered => self.pending = false,
+            Happened::Entered | Happened::Carried => self.pending = false,
             Happened::Gone(why) => {
                 self.excused.get_or_insert(why);
                 self.kept_over.clear();
@@ -156,7 +167,10 @@ impl Word {
                     )
                 });
                 let quiet = |(_, h): &(u64, Happened)| {
-                    matches!(h, Happened::Entered | Happened::SyncedEnded)
+                    matches!(
+                        h,
+                        Happened::Entered | Happened::Carried | Happened::SyncedEnded
+                    )
                 };
                 if self.kept_over.is_empty()
                     && at.is_some_and(|at| self.log[at + 1..].iter().all(quiet))
@@ -180,8 +194,8 @@ impl Word {
                 (self.back, self.by_editor) = (true, false);
                 (self.typed_over, self.deleted) = (false, false);
             }
-            Happened::Back { as_synced, .. } => {
-                let removed = as_synced.then(|| self.removed_since_deleted()).flatten();
+            Happened::Back { .. } => {
+                let removed = self.removed_by_a_program(true);
                 // A crash before the save takes it away like each word of
                 // Holon.
                 (self.pending, self.excused, self.side) = (false, removed, Side::Holon);
@@ -192,11 +206,44 @@ impl Word {
         }
     }
 
-    /// A program removed the word after Holon deleted its line.
-    fn removed_since_deleted(&self) -> Option<Why> {
-        let at = (self.log.iter()).rposition(|(_, h)| matches!(h, Happened::Deleted))?;
-        let removed = |(_, h): &(u64, Happened)| matches!(h, Happened::Gone(Why::Removed));
-        self.log[at..].iter().any(removed).then_some(Why::Removed)
+    /// A program whose person saw the word took it out of the file, and no save
+    /// or write put it back since then. `unseen`: also a save over the page
+    /// from a window that never read the word (#2082), with its own reason.
+    fn removed_by_a_program(&self, unseen: bool) -> Option<Why> {
+        let mut returned = false;
+        self.log.iter().fold(None, |removed, (_, h)| {
+            // Holon's own bring-back enters the word right behind itself.
+            let own = std::mem::replace(
+                &mut returned,
+                matches!(
+                    h,
+                    Happened::Back {
+                        as_synced: true,
+                        ..
+                    }
+                ),
+            );
+            match h {
+                Happened::Gone(Why::Removed) => Some(Why::Removed),
+                Happened::TakenBy(_, _, slot) if unseen && !slot => {
+                    removed.or(Some(Why::OldBuffer))
+                }
+                Happened::Entered if own => removed,
+                Happened::Entered
+                | Happened::Carried
+                | Happened::PutBack
+                | Happened::SavedAsOpened(..)
+                | Happened::SyncedEnded
+                | Happened::Back {
+                    as_synced: false, ..
+                } => None,
+                Happened::Gone(_)
+                | Happened::Back { .. }
+                | Happened::TakenBy(..)
+                | Happened::TypedOver
+                | Happened::Deleted => removed,
+            }
+        })
     }
 
     /// Another program took it away by typing over it, or `program` did, late
@@ -220,6 +267,23 @@ impl Word {
     /// Away at rest by an excuse: `stands` says which words are there.
     pub fn away(&self, stands: impl Fn(&String) -> bool) -> bool {
         self.excused.is_some() && self.kept_over.iter().all(stands)
+    }
+
+    /// A person typed over it in Holon while it stood in the store, and nobody
+    /// saved it or brought it back after that. A later save that takes it out
+    /// of a file, or that leaves its line as the file has it, changes nothing.
+    fn typed_over_last(&self) -> bool {
+        let later = |(_, h): &&(u64, Happened)| {
+            !matches!(
+                h,
+                Happened::Carried
+                    | Happened::Gone(_)
+                    | Happened::TakenBy(..)
+                    | Happened::SyncedEnded
+            )
+        };
+        let last = self.log.iter().rev().find(later);
+        last.is_some_and(|(_, h)| matches!(h, Happened::TypedOver))
     }
 
     fn take_back(&mut self, save: u64) {
@@ -266,9 +330,16 @@ pub struct Ledger {
     /// Words that a program saved from its open after its late save over them
     /// into a slot that the core had not read.
     pub late_word_back: u64,
+    /// Words that Holon typed over, and that a program saved from its open in
+    /// a line without the id that the line had there.
+    pub id_taken_off: u64,
+    /// The ids of the lines that Holon deleted and did not bring back.
+    pub deleted_lines: BTreeSet<String>,
     /// Words that stood more often than allowed at an earlier rest, as a
     /// quality result: how many times more.
     pub twice_known: BTreeMap<String, usize>,
+    /// The words that were absent at a rest by an excuse alone, and which.
+    pub absent_by: BTreeMap<String, String>,
 }
 
 /// Who saves: the program, the text it read at its open and when, whether the
@@ -297,8 +368,7 @@ impl Saver<'_> {
 
 /// The words of a line, text and shown field.
 fn line_words(line: &super::format::OutlineLine) -> BTreeSet<String> {
-    let shown = line.shown.as_deref().map(words_in).unwrap_or_default();
-    words_in(&line.text).into_iter().chain(shown).collect()
+    words_of_line(&line.text, line.shown.as_deref())
 }
 
 /// Each line of `saved` with `word` has an id, and has no word that the line
@@ -320,6 +390,46 @@ fn as_opened(word: &str, opened: &str, saved: &str) -> bool {
                 .and_then(at_open)
                 .is_some_and(|o| line_words(l).is_subset(&line_words(o)))
         })
+}
+
+/// Each line of `saved` with `word` has no id and is a line of `opened`, with
+/// the same text and value, whose id `saved` has no more. Each id counts once,
+/// and only while Holon has its line (OLDWORDNOID1987).
+fn id_taken_off(word: &str, opened: &str, saved: &str, deleted: &BTreeSet<String>) -> bool {
+    let (Ok(opened), Ok(saved)) = (read_outline(opened), read_outline(saved)) else {
+        return false;
+    };
+    let gone = |l: &&super::format::OutlineLine| {
+        l.id.as_ref().is_some_and(|id| !deleted.contains(id))
+            && saved.lines.iter().all(|s| s.id != l.id)
+    };
+    let gone: Vec<_> = opened.lines.iter().filter(gone).collect();
+    let with_word = |l: &&super::format::OutlineLine| line_words(l).contains(word);
+    let bare: Vec<_> = saved.lines.iter().filter(with_word).collect();
+    let as_often = |l: &&super::format::OutlineLine| {
+        let same = |o: &&&super::format::OutlineLine| (&o.text, &o.shown) == (&l.text, &l.shown);
+        l.id.is_none() && bare.iter().filter(same).count() <= gone.iter().filter(same).count()
+    };
+    !bare.is_empty() && bare.iter().all(as_often)
+}
+
+/// `saved` has `word` in the same lines as `file`, each one as it was there. Of
+/// an id that `opened` lacks the program knows nothing.
+fn carried(word: &str, file: &str, opened: &str, saved: &str) -> bool {
+    let (Ok(mut file), Ok(opened), Ok(saved)) = (
+        read_outline(file),
+        read_outline(opened),
+        read_outline(saved),
+    ) else {
+        return false;
+    };
+    let known = |id: &Option<String>| opened.lines.iter().chain(&saved.lines).any(|l| l.id == *id);
+    for line in &mut file.lines {
+        line.id.take_if(|id| !known(&Some(id.clone())));
+    }
+    let with_word = |l: &&super::format::OutlineLine| line_words(l).contains(word);
+    let lines: Vec<_> = saved.lines.iter().filter(with_word).collect();
+    !lines.is_empty() && file.lines.iter().filter(with_word).eq(lines)
 }
 
 /// The words that a save typed over `word`: the new ones of the lines of
@@ -355,12 +465,114 @@ pub fn words_in(text: &str) -> BTreeSet<String> {
     word_list(text).into_iter().collect()
 }
 
-/// Every typed word in a text, as often as it stands there.
-pub fn word_list(text: &str) -> Vec<String> {
+/// What a pasted copy of a line took over from it.
+#[derive(Debug, Clone, Default)]
+struct Copied {
+    /// Of the text, with the marks in it.
+    text: BTreeSet<String>,
+    /// Of the field that the line shows.
+    shown: BTreeSet<String>,
+}
+
+thread_local! {
+    /// By the word typed into a pasted copy. One case runs on one thread.
+    static COPIED: RefCell<BTreeMap<String, Copied>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+pub fn forget_copies() {
+    COPIED.take();
+}
+
+/// `word` is typed into a pasted copy: it marks these words as copied.
+pub fn mark_copy(word: &str, text: &str, shown: Option<&str>) {
+    let words = |t: &str| typed_words(t).into_iter().collect();
+    let copied = Copied {
+        text: words(text),
+        shown: shown.map(words).unwrap_or_default(),
+    };
+    COPIED.with_borrow_mut(|all| all.insert(word.to_string(), copied));
+}
+
+/// `word` is typed over the text `old` of a line that keeps its field `shown`:
+/// it marks what the marks in `old` said of the field.
+pub fn keep_mark(word: &str, old: &str, shown: Option<&str>) {
+    let kept: BTreeSet<String> = COPIED.with_borrow(|all| {
+        let marks = typed_words(old);
+        let copied = marks.iter().filter_map(|mark| all.get(mark));
+        let copied: BTreeSet<&String> = copied.flat_map(|c| &c.shown).collect();
+        let shown = shown.map(typed_words).unwrap_or_default();
+        shown.into_iter().filter(|w| copied.contains(w)).collect()
+    });
+    if !kept.is_empty() {
+        let copied = Copied {
+            shown: kept,
+            ..Copied::default()
+        };
+        COPIED.with_borrow_mut(|all| all.insert(word.to_string(), copied));
+    }
+}
+
+/// The words of one line without the ones that its marks copied: these stand
+/// on another line, or nowhere.
+fn own_words(mut words: Vec<String>) -> Vec<String> {
+    COPIED.with_borrow(|all| {
+        let marks: Vec<&Copied> = words.iter().filter_map(|w| all.get(w)).collect();
+        words.retain(|w| !(marks.iter()).any(|c| c.text.contains(w) || c.shown.contains(w)));
+    });
+    words
+}
+
+/// A pasted copy has each word of the text that it copied: an edit takes the
+/// whole text of a line or adds to it.
+fn check_whole_copy(line: &str) -> Result<(), String> {
+    let words = typed_words(line);
+    COPIED.with_borrow(|all| {
+        for mark in &words {
+            let copied = all.get(mark).map(|c| &c.text);
+            if let Some(lost) = copied.into_iter().flatten().find(|w| !words.contains(w)) {
+                return Err(format!(
+                    "O1: {lost} is lost in the copy that {mark} marks: {line:?}"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn typed_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| t.len() > 1 && t.starts_with('w') && t[1..].bytes().all(|b| b.is_ascii_digit()))
         .map(str::to_string)
         .collect()
+}
+
+/// The lines of a text, each with the drawer below it.
+fn with_drawers(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match out.last_mut() {
+            Some(last) if line.trim_start().starts_with(':') => {
+                last.push('\n');
+                last.push_str(line);
+            }
+            _ => out.push(line.to_string()),
+        }
+    }
+    out
+}
+
+/// Every typed word in a text, as often as it stands there; of a pasted copy
+/// only the words typed into it.
+pub fn word_list(text: &str) -> Vec<String> {
+    let lines = with_drawers(text).into_iter();
+    lines.flat_map(|l| own_words(typed_words(&l))).collect()
+}
+
+/// The words of a line, text and shown field, as [`word_list`] counts them.
+pub fn words_of_line(text: &str, shown: Option<&str>) -> BTreeSet<String> {
+    let shown = shown.map(typed_words).unwrap_or_default();
+    let words = typed_words(text).into_iter().chain(shown).collect();
+    own_words(words).into_iter().collect()
 }
 
 /// The words of the page in the store, text and every field, as often as
@@ -378,16 +590,16 @@ pub fn store_word_list(store: &SimStore, page: &PageId) -> Vec<String> {
 
 /// The properties that hold only the form of the org text do not count.
 pub fn block_words(block: &Block) -> Vec<String> {
-    let mut out = word_list(&block.content);
+    let mut out = typed_words(&block.content);
     for (key, value) in &block.properties {
         if org_props::PARSER_CARRIERS.contains(&key.as_str()) {
             continue;
         }
         if let Value::String(text) = value {
-            out.extend(word_list(text));
+            out.extend(typed_words(text));
         }
     }
-    out
+    own_words(out)
 }
 
 pub fn store_words(store: &SimStore, page: &PageId) -> BTreeSet<String> {
@@ -405,7 +617,7 @@ pub fn copied_words(
     notices
         .iter()
         .filter_map(|n| match &n.what {
-            What::KeptCopy { at } => disk.text(at.as_str()).map(words_in),
+            What::KeptCopy { at, .. } => disk.text(at.as_str()).map(words_in),
             _ => None,
         })
         .chain(before)
@@ -423,6 +635,7 @@ impl Ledger {
                 side,
                 hidden,
                 excused: None,
+                given_at: BTreeSet::new(),
                 pending: true,
                 on_disk_at: None,
                 typed_at: self.tick,
@@ -459,9 +672,16 @@ impl Ledger {
         }
     }
 
+    #[track_caller]
     pub fn excuse(&mut self, words: impl IntoIterator<Item = String>, why: Why) {
+        let at = std::panic::Location::caller();
+        let file = at.file().rsplit('/').next().unwrap();
         for word in words {
             if let Some(w) = self.words.get_mut(&word) {
+                if w.excused.is_none() {
+                    w.given_at.clear();
+                }
+                w.given_at.insert(format!("{why:?} {file}:{}", at.line()));
                 w.add(self.by, Happened::Gone(why));
             }
         }
@@ -483,6 +703,12 @@ impl Ledger {
                 w.add(self.by, Happened::TypedOver);
             }
         }
+    }
+
+    /// The words of [`Word::typed_over_last`].
+    pub fn typed_over_in_holon(&self) -> BTreeSet<String> {
+        let over = self.words.iter().filter(|(_, w)| w.typed_over_last());
+        over.map(|(word, _)| word.clone()).collect()
     }
 
     /// Holon deletes the lines with these words of the store.
@@ -533,8 +759,19 @@ impl Ledger {
         let (file, known) = (words_in(file), words_in(known));
         for word in &saved {
             if let Some(w) = self.words.get_mut(word) {
-                w.add(self.by, Happened::Entered);
-                if file.contains(word) || known.contains(word) {
+                let removed = w.removed_by_a_program(false).is_some();
+                let untold = !slot && removed && !w.typed_over && !w.deleted;
+                w.add(
+                    self.by,
+                    if carried(word, file_text, opened, saved_text) {
+                        Happened::Carried
+                    } else {
+                        Happened::Entered
+                    },
+                );
+                // `untold`: the core does not know that the page lacked the
+                // word.
+                if file.contains(word) || known.contains(word) && !untold {
                     continue;
                 }
                 // The person typed it after the open and before the last save,
@@ -548,6 +785,11 @@ impl Ledger {
                     && own_write.contains(word)
                 {
                     self.own_write_deleted += 1;
+                } else if w.excused.is_some()
+                    && w.typed_over
+                    && id_taken_off(word, opened, saved_text, &self.deleted_lines)
+                {
+                    self.id_taken_off += 1;
                 } else if as_opened(word, opened, saved_text) {
                     let unread = (w.taken_by.as_ref()).is_some_and(|t| t.2.is_disjoint(slot_reads));
                     w.add(self.by, Happened::SavedAsOpened(program, unread));
@@ -586,6 +828,7 @@ impl Ledger {
 
     /// A person takes words out of a text that `shown` had and that they read:
     /// `saved` lacks them. `true`: one of them was not excused before.
+    #[track_caller]
     pub fn typed_over(&mut self, shown: &str, read: &str, saved: &str) -> bool {
         let (shown, saved) = (words_in(shown), words_in(saved));
         let gone =
@@ -599,6 +842,7 @@ impl Ledger {
     /// A program saves `saved` over words that another one typed and that
     /// nobody read between the two saves: the core cannot
     /// know them.
+    #[track_caller]
     pub fn overwritten(&mut self, unread: &[String], read: &str, saved: &str) -> bool {
         let (read, saved) = (words_in(read), words_in(saved));
         let gone = |w: &&String| !read.contains(*w) && !saved.contains(*w);
@@ -620,8 +864,10 @@ impl Ledger {
     ) -> BTreeSet<String> {
         let (known, held, saved) = (words_in(known), words_in(held), words_in(saved));
         let old = |w: &String| {
-            let of = &self.words[w];
-            of.side == Side::Holon && of.on_disk_at.is_some_and(|t| t > opened_at)
+            let of = self.words.get(w);
+            of.is_some_and(|of| {
+                of.side == Side::Holon && of.on_disk_at.is_some_and(|t| t > opened_at)
+            })
         };
         let there = words_in(file).into_iter();
         there
@@ -632,6 +878,7 @@ impl Ledger {
     /// `saved` takes the place of `old`, a text of the page that is no longer
     /// at the path; the core compares with `known` (#2082). `true`: a
     /// word was not excused before.
+    #[track_caller]
     pub fn old_text_goes(
         &mut self,
         old: &str,
@@ -784,16 +1031,20 @@ impl Ledger {
 
     /// O1 at rest: each word that nobody took away is in the store and in the
     /// file, or in a kept copy or a waiting slot that a notice names. The words
-    /// that only a hanging look at their slot explains.
+    /// that only a hanging look at their slot explains. `file` is none
+    /// while a question about the page whose file a person deleted stands, so
+    /// the store is enough.
     pub fn check_no_loss(
         &mut self,
         store: &SimStore,
         page: &PageId,
-        file: &str,
+        file: Option<&str>,
         disk: &SimDisk,
         notices: &[Notice],
         told: &BTreeSet<String>,
     ) -> Result<Vec<Found>, String> {
+        let asked = file.is_none();
+        let file = file.unwrap_or_default();
         let mut quality = Vec::new();
         let in_store = store_words(store, page);
         let in_file = words_in(file);
@@ -814,19 +1065,46 @@ impl Ledger {
             ("file", word_list(file)),
             ("store", store_word_list(store, page)),
         ] {
+            if let Some(word) = list.iter().find(|w| !self.words.contains_key(w.as_str())) {
+                return Err(format!(
+                    "{word} stands in the {side}, and nobody typed it\nfile {file}"
+                ));
+            }
             self.check_twice(side, &list, &lines, notices, &noticed, &mut quality)
                 .map_err(|e| format!("{e}\nfile {file}"))?;
+        }
+        for line in with_drawers(file) {
+            check_whole_copy(&line)?;
+        }
+        for line in page_lines(store, page) {
+            check_whole_copy(&line.block.content)?;
         }
         let stands = |word: &String| {
             let hidden = self.words.get(word).is_some_and(|w| w.hidden);
             in_copies.contains(word)
-                || in_store.contains(word) && (hidden || in_file.contains(word))
+                || in_store.contains(word) && (hidden || asked || in_file.contains(word))
         };
         for (word, w) in &self.words {
-            if w.pending || w.away(stands) || in_copies.contains(word) {
+            let here = in_store.contains(word) && (w.hidden || asked || in_file.contains(word));
+            if w.pending || in_copies.contains(word) {
                 continue;
             }
-            let here = in_store.contains(word) && (w.hidden || in_file.contains(word));
+            if w.away(stands) {
+                if !here && !self.absent_by.contains_key(word) {
+                    let by = if w.given_at.is_empty() {
+                        "Removed by an edit in Holon".to_string()
+                    } else {
+                        let at: Vec<_> = w.given_at.iter().cloned().collect();
+                        at.join(" + ")
+                    };
+                    self.absent_by.insert(word.clone(), by);
+                }
+                continue;
+            }
+            if !here && behind.contains(word) {
+                let by = "a slot whose look hangs".to_string();
+                self.absent_by.entry(word.clone()).or_insert(by);
+            }
             if !here && !behind.contains(word) {
                 return Err(format!(
                     "O1: {word} ({:?}{}) is lost: in store {}, in file {}; typed over it and gone {:?}; notices {notices:?}",
@@ -953,6 +1231,19 @@ pub fn check_hidden_kept(
     Ok(())
 }
 
+/// O7 for the page: what Holon wrote there and an org file does not show.
+pub fn check_plain_kept(
+    want: &BTreeMap<String, Value>,
+    store: &SimStore,
+    page: &PageId,
+) -> Result<(), String> {
+    let now = page_plain(&store.mem.subtree(page)[0].block);
+    match now == *want {
+        true => Ok(()),
+        false => Err(format!("O7: the page had {want:?}, now {now:?}")),
+    }
+}
+
 /// The lines of an outline text: depth, text, shown field.
 pub fn text_lines(text: &str) -> Result<Vec<Line>, String> {
     let outline = read_outline(text).map_err(|e| format!("no outline: {e}\n{text}"))?;
@@ -997,6 +1288,23 @@ pub fn check_agree(
             && outline.title.is_none()
             && !block.properties.contains_key("title");
         let title = (!by_path).then(|| shown_title(block));
+        let heads = (
+            super::format::page_shown(block),
+            super::format::page_second(block),
+            super::format::page_top(block),
+        );
+        if heads
+            != (
+                outline.shown.clone(),
+                outline.second.clone(),
+                outline.top.clone(),
+            )
+        {
+            return Err(format!(
+                "O2: drawer and top text of the page differ at rest\nstore {heads:?}\nfile  {:?}",
+                (outline.shown, outline.second, outline.top)
+            ));
+        }
         let (own, shown) = (
             (Some(page.id().to_string()), title),
             (outline.page, outline.title),
@@ -1110,6 +1418,103 @@ fn a_deleted_word_of_an_open_write_stays_away_only_with_its_old_typing() {
     }
 }
 
+/// Holon typed over w1. A program that still shows its line saves it without
+/// the id: only then w1 may be gone at rest. In each other row the program put
+/// w1 there itself, or Holon has no newer word on the line (OLDWORDNOID1987).
+#[test]
+fn an_old_word_goes_only_with_a_save_that_takes_the_id_off_its_line() {
+    enum By {
+        TypedOver,
+        TypedOverThenDeleted,
+        Deleted,
+        AnotherProgram,
+    }
+    let one = "- w1 <<l1>>\n";
+    let two = "- w1 <<l1>>\n- w1 <<l2>>\n";
+    for (name, by, opened, saved, may_go) in [
+        ("only the id goes", By::TypedOver, one, "- w1\n", true),
+        ("two ids go", By::TypedOver, two, "- w1\n- w1\n", true),
+        (
+            "the line stays, a second one is new",
+            By::TypedOver,
+            one,
+            "- w1 <<l1>>\n- w1\n",
+            false,
+        ),
+        (
+            "the line has another word, a second one is new",
+            By::TypedOver,
+            one,
+            "- w9 <<l1>>\n- w1\n",
+            false,
+        ),
+        (
+            "two lines for one id",
+            By::TypedOver,
+            one,
+            "- w1\n- w1\n",
+            false,
+        ),
+        ("other words", By::TypedOver, one, "- w1 w9\n", false),
+        ("another value", By::TypedOver, one, "- w1 :p=x:\n", false),
+        (
+            "the program never showed it",
+            By::TypedOver,
+            "",
+            "- w1\n",
+            false,
+        ),
+        (
+            "Holon deleted the line after that",
+            By::TypedOverThenDeleted,
+            one,
+            "- w1\n",
+            false,
+        ),
+        ("Holon deleted the line", By::Deleted, one, "- w1\n", false),
+        (
+            "another program took it away",
+            By::AnotherProgram,
+            one,
+            "- w1\n",
+            false,
+        ),
+    ] {
+        let mut ledger = Ledger::default();
+        let word = ledger.type_word(Side::Editor, false);
+        ledger.entered([&word]);
+        match by {
+            By::TypedOver | By::TypedOverThenDeleted => ledger.holon_typed_over([word]),
+            By::Deleted => ledger.holon_deleted([word]),
+            By::AnotherProgram => ledger.excuse([word], Why::Removed),
+        }
+        if matches!(by, By::TypedOverThenDeleted | By::Deleted) {
+            ledger.deleted_lines.insert("l1".into());
+        }
+        let text = |lines: &str| format!("#+ID: p1\n#+TITLE: page\n{lines}");
+        let (opened, saved) = (text(opened), text(saved));
+        let saver = Saver {
+            opened: &opened,
+            ..Saver::nobody()
+        };
+        let none = BTreeSet::new();
+        ledger.save_begins();
+        ledger.editor_saves("", "", &opened, &saved, &none, &saver);
+        ledger.by = 0;
+        let now = ledger.type_word(Side::Editor, false);
+        ledger.entered([&now]);
+        let store = super::last_save::store_of_lines("page", &[now.as_str()]);
+        let file = text(&format!("- {now} <<l1>>\n"));
+        let page = super::case::page_id();
+        let end = ledger.check_no_loss(&store, &page, Some(&file), &SimDisk::default(), &[], &none);
+        match end {
+            Ok(_) => assert!(may_go, "{name}: w1 is lost, and the check says nothing"),
+            Err(red) => assert!(!may_go && red.starts_with("O1: w1 "), "{name}: {red}"),
+        }
+        assert_eq!(ledger.id_taken_off, u64::from(may_go), "{name}");
+    }
+}
+
 /// Only a program that read the word can take it back. The two forms are the
 /// whole input space.
 #[test]
@@ -1188,7 +1593,9 @@ fn a_word_saved_again_as_opened_stays_away_only_while_the_word_over_it_stands() 
         }
         let away = ledger.words[&old].away(|w| stands && *w == over);
         let want = match back {
-            true => stands && slot && unread,
+            true if slot && unread => stands,
+            // The person who took it out had read it.
+            true => read && !typed,
             false => read && !typed && stands && (other || slot && unread),
         };
         assert_eq!(away, want, "form {form}");

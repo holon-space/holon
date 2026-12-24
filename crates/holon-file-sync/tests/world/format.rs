@@ -3,12 +3,16 @@
 //! ```text
 //! #+ID: <page id>
 //! #+TITLE: <title>
+//! #+P: <value of the field p of the page>
 //! - <text> :p=<value>: <<id>>
 //!   - <text of a child>
 //! ```
-//! The field `p` is shown; every other field of a line is a loss of the render.
+//! The field `p` is shown. A property with a name that Holon keeps for itself
+//! stands after the id as ` ?<name>=<value>`. Every other field of a line is a
+//! loss of the render.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -25,12 +29,17 @@ use holon_file_sync::format::FormatVersion;
 use holon_file_sync::format::Merge;
 use holon_file_sync::format::MergeEnd;
 use holon_file_sync::format::Parsed;
+use holon_file_sync::format::outside_name;
+use holon_file_sync::format::written_name;
 use holon_file_sync::store_port::Place;
 use holon_file_sync::store_port::StoredBlock;
 use holon_file_sync::types::FileKey;
+use holon_file_sync::types::LineId;
 use holon_file_sync::types::PageId;
 use holon_file_sync::types::Reason;
 use holon_file_sync::types::TextHash;
+use holon_org_format::models::OrgDocumentExt;
+use holon_org_format::org_props;
 
 use super::org::bad_text;
 use super::org::line_as_org;
@@ -96,6 +105,54 @@ pub fn shown_title(page: &Block) -> String {
     }
 }
 
+/// The second key in the drawer of an org file.
+pub const SECOND: &str = "q";
+/// The text of a page before its first headline begins so.
+pub const TOP: &str = "top ";
+/// What an org file does not show when it stands on the page itself.
+pub const PLAIN: [&str; 5] = [
+    SHOWN,
+    STATE,
+    org_props::TASK_STATE_CATEGORY,
+    org_props::PRIORITY,
+    org_props::DEADLINE,
+];
+
+pub fn page_plain(page: &Block) -> BTreeMap<String, Value> {
+    let plain = page.properties.iter();
+    plain
+        .filter(|(key, _)| is_org() && PLAIN.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// A value in the drawer of the file of an org page.
+fn in_drawer(page: &Block, key: &str) -> Option<String> {
+    let drawer = page
+        .file_drawer()
+        .expect("a drawer that the parser wrote")?;
+    Some(drawer.get(key)?.as_str().expect("a text").to_string())
+}
+
+/// The field `p` of a page, as its file shows it.
+pub fn page_shown(page: &Block) -> Option<String> {
+    match is_org() {
+        true => in_drawer(page, SHOWN),
+        false => page.properties.get(SHOWN).and_then(shown_part),
+    }
+}
+
+/// The second key in the drawer; only org has one.
+pub fn page_second(page: &Block) -> Option<String> {
+    in_drawer(page, SECOND).filter(|_| is_org())
+}
+
+/// The text of a page before its first line; only org has one.
+pub fn page_top(page: &Block) -> Option<String> {
+    let top = page.content.lines().skip(1).find(|l| l.starts_with(TOP));
+    top.filter(|_| is_org()).map(str::to_string)
+}
+
 /// The part of a stored value that a line shows: only a text, up to a `~`.
 pub fn shown_part(value: &Value) -> Option<String> {
     match value {
@@ -113,8 +170,7 @@ pub fn shown_in_part(value: &Value) -> bool {
 pub const STATE: &str = "task_state";
 pub const CATEGORY: &str = "task_state_category";
 
-/// Comes before the name of a typed field in a line. The parser hands the
-/// name over as a property, and the core refuses the file.
+/// Comes before a property whose name Holon keeps for itself.
 pub const TYPED_NAME: &str = " ?";
 pub const TYPED_NAMES: [&str; 5] = ["content", "content_type", "marks", "tags", "block_type"];
 
@@ -161,12 +217,21 @@ pub struct OutlineLine {
     pub text: String,
     pub shown: Option<String>,
     pub id: Option<String>,
+    /// The properties whose names Holon keeps for itself, as the file calls
+    /// them.
+    pub outside: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Outline {
     pub page: Option<String>,
     pub title: Option<String>,
+    /// The field `p` of the page.
+    pub shown: Option<String>,
+    /// The second key of the drawer; only org has one.
+    pub second: Option<String>,
+    /// The text before the first line; only org has one.
+    pub top: Option<String>,
     pub lines: Vec<OutlineLine>,
 }
 
@@ -181,9 +246,6 @@ pub fn read_outline(text: &str) -> Result<Outline, String> {
             None => Ok(outline),
         };
     }
-    if text.contains(TYPED_NAME) {
-        return Err("a property has the name of a typed field".into());
-    }
     let mut outline = Outline::default();
     for (n, raw) in text.lines().enumerate() {
         if let Some(id) = raw.strip_prefix("#+ID: ") {
@@ -196,6 +258,11 @@ pub fn read_outline(text: &str) -> Result<Outline, String> {
                 return Err(format!("line {n}: #+TITLE after the lines"));
             }
             outline.title = Some(title.to_string());
+        } else if let Some(value) = raw.strip_prefix("#+P: ") {
+            if !outline.lines.is_empty() || outline.shown.is_some() {
+                return Err(format!("line {n}: #+P after the lines"));
+            }
+            outline.shown = Some(value.to_string());
         } else {
             outline
                 .lines
@@ -235,6 +302,19 @@ fn read_line(raw: &str) -> Result<OutlineLine, String> {
         return Err("odd indent".into());
     }
     let mut rest = body.strip_prefix("- ").ok_or("no '- '")?.to_string();
+    let mut outside = BTreeMap::new();
+    while let Some((before, (name, value))) = rest
+        .rsplit_once(TYPED_NAME)
+        .and_then(|(b, p)| Some((b.to_string(), p.split_once('=')?)))
+    {
+        if outside
+            .insert(name.to_string(), value.to_string())
+            .is_some()
+        {
+            return Err(format!("the property {name} stands two times"));
+        }
+        rest = before;
+    }
     let mut id = None;
     if rest.ends_with(">>") {
         let open = rest.rfind(" <<").ok_or("'>>' without ' <<'")?;
@@ -253,6 +333,7 @@ fn read_line(raw: &str) -> Result<OutlineLine, String> {
         text: rest,
         shown,
         id,
+        outside,
     })
 }
 
@@ -263,6 +344,9 @@ pub fn write_line(line: &OutlineLine) -> String {
     }
     if let Some(id) = &line.id {
         out.push_str(&format!(" <<{id}>>"));
+    }
+    for (name, value) in &line.outside {
+        out.push_str(&format!("{TYPED_NAME}{name}={value}"));
     }
     out
 }
@@ -277,6 +361,9 @@ pub fn write_outline(outline: &Outline) -> String {
     }
     if let Some(title) = &outline.title {
         out.push_str(&format!("#+TITLE: {title}\n"));
+    }
+    if let Some(value) = &outline.shown {
+        out.push_str(&format!("#+P: {value}\n"));
     }
     for line in &outline.lines {
         out.push_str(&write_line(line));
@@ -306,7 +393,10 @@ pub fn line_values(text: &str) -> BTreeSet<(String, String)> {
             }
             let line = read_line(raw).ok()?;
             let name = line.id.map_or(line.text.clone(), |id| format!("<<{id}>>"));
-            Some((name, format!("{} :p={:?}", line.text, line.shown)))
+            Some((
+                name,
+                format!("{} :p={:?} {:?}", line.text, line.shown, line.outside),
+            ))
         })
         .collect()
 }
@@ -317,6 +407,10 @@ fn short_hash(text: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+/// Off: `blocks` has a written id as often as the text, and `seconds` is
+/// empty. The core reads no `seconds` yet and finds such lines itself.
+const SECONDS_APART: bool = true;
 
 pub struct OutlineFormat;
 
@@ -330,24 +424,7 @@ impl Format for OutlineFormat {
     }
 
     fn parse(&self, file: &FileKey, text: &str) -> Result<Parsed, Reason> {
-        // The core refuses such a name, not the format.
-        let mut typed_name = None;
-        let mut plain = text.to_string();
-        if let Some((at, name)) = text
-            .lines()
-            .enumerate()
-            .find_map(|(n, l)| Some((n, l.split_once(TYPED_NAME)?.1)))
-        {
-            typed_name = Some((
-                text.lines()
-                    .take(at)
-                    .filter(|l| !l.starts_with("#+"))
-                    .count(),
-                name.to_string(),
-            ));
-            plain = plain.replace(&format!("{TYPED_NAME}{name}"), "");
-        }
-        let outline = read_outline(&plain).map_err(Reason)?;
+        let outline = read_outline(text).map_err(Reason)?;
         let mut without_id = BTreeSet::new();
         let file_tag = short_hash(file.as_str());
         let page_id = match &outline.page {
@@ -364,6 +441,10 @@ impl Format for OutlineFormat {
             outline.title.clone().unwrap_or_default(),
         );
         page.set_page(true);
+        if let Some(value) = &outline.shown {
+            let value = Value::String(value.clone());
+            page.properties.insert(SHOWN.into(), value);
+        }
         let mut blocks = vec![StoredBlock {
             block: page,
             place: Place {
@@ -374,8 +455,16 @@ impl Format for OutlineFormat {
         // The last block seen at each depth, and the last child of each depth.
         let mut parents: Vec<EntityUri> = vec![page_id.clone()];
         let mut last_child: Vec<Option<EntityUri>> = vec![None];
+        let mut seconds = BTreeMap::new();
+        let mut written = BTreeSet::from([page_id.clone()]);
         for (n, line) in outline.lines.iter().enumerate() {
             let id = match &line.id {
+                Some(id) if SECONDS_APART && !written.insert(EntityUri::block(id)) => {
+                    let place =
+                        EntityUri::block(&format!("f{file_tag}-{n}-{}", short_hash(&line.text)));
+                    seconds.insert(place.clone(), EntityUri::block(id));
+                    place
+                }
                 Some(id) => EntityUri::block(id),
                 None => {
                     let id =
@@ -399,13 +488,11 @@ impl Format for OutlineFormat {
                     .filter_map(|(key, value)| Some((key.to_string(), value?))),
             );
             block.marks = marks_of(&line.text);
-            if let Some((at, name)) = &typed_name
-                && *at == n
-            {
-                let (key, value) = name.split_once('=').unwrap();
-                block
-                    .properties
-                    .insert(key.into(), Value::String(value.into()));
+            for (name, value) in &line.outside {
+                block.properties.insert(
+                    outside_name(name).into_owned(),
+                    Value::String(value.clone()),
+                );
             }
             blocks.push(StoredBlock {
                 block,
@@ -422,6 +509,7 @@ impl Format for OutlineFormat {
             page: outline.page.as_ref().map(|_| page_id),
             blocks,
             without_id,
+            seconds,
         })
     }
 
@@ -434,9 +522,13 @@ impl Format for OutlineFormat {
         let mut outline = Outline {
             page: Some(page.block.id.id().to_string()),
             title: Some(page.block.content.clone()),
-            lines: Vec::new(),
+            shown: page_shown(&page.block),
+            ..Outline::default()
         };
-        for key in page.block.properties.keys() {
+        for (key, value) in &page.block.properties {
+            if key == SHOWN && !shown_in_part(value) {
+                continue;
+            }
             losses.push(RenderLoss {
                 block: page.block.id.clone(),
                 detail: key.clone(),
@@ -456,6 +548,7 @@ impl Format for OutlineFormat {
                 )));
             }
             let mut shown = None;
+            let mut outside = BTreeMap::new();
             if block.marks != marks_of(&block.content) {
                 losses.push(RenderLoss {
                     block: block.id.clone(),
@@ -468,6 +561,11 @@ impl Format for OutlineFormat {
                     .iter()
                     .any(|(k, v)| k == key && v.as_ref() == Some(value))
                 {
+                    continue;
+                }
+                let name = written_name(key);
+                if let (true, Value::String(value)) = (name != key, value) {
+                    outside.insert(name.to_string(), value.clone());
                     continue;
                 }
                 if key == SHOWN {
@@ -485,6 +583,7 @@ impl Format for OutlineFormat {
                 text: block.content.clone(),
                 shown,
                 id: Some(block.id.id().to_string()),
+                outside,
             });
             depth_of.push((block.id.clone(), depth + 1));
         }
@@ -492,6 +591,18 @@ impl Format for OutlineFormat {
             text: write_outline(&outline),
             losses,
         })
+    }
+
+    fn ids_in(&self, text: &str) -> BTreeSet<LineId> {
+        let page = text.lines().filter_map(|l| l.strip_prefix("#+ID: "));
+        let lines = text
+            .lines()
+            .flat_map(|l| l.split("<<").skip(1))
+            .filter_map(|l| Some(l.split_once(">>")?.0));
+        page.chain(lines)
+            .filter(|id| !id.is_empty())
+            .map(EntityUri::block)
+            .collect()
     }
 
     fn follows(&self, _: &FileKey, text: &str) -> Follows {
@@ -525,65 +636,90 @@ impl Format for OutlineFormat {
     }
 }
 
-/// Three-way merge by lines: a region that both sides changed in two ways is
-/// too large.
-pub struct LineMerge;
+/// Three-way merge by characters, with the result of the real one: at one
+/// place the insert of the store stands before the one of the file.
+pub struct CharMerge;
 
-impl Merge for LineMerge {
+/// The real one stops at a limit of work. This one is low, so that a line
+/// with some words more reaches it.
+const LONGEST: usize = 24;
+
+impl Merge for CharMerge {
     fn merge(&self, base: &str, file: &str, store: &str) -> MergeEnd {
-        let base: Vec<&str> = base.lines().collect();
-        let a: Vec<&str> = file.lines().collect();
-        let b: Vec<&str> = store.lines().collect();
-        let in_a = kept_lines(&base, &a);
-        let in_b = kept_lines(&base, &b);
-        let mut out: Vec<&str> = Vec::new();
-        let (mut i, mut ja, mut jb) = (0, 0, 0);
-        loop {
-            // Next base line that both sides kept.
-            let next = (i..base.len()).find(|&k| in_a[k].is_some() && in_b[k].is_some());
-            let (end_base, end_a, end_b) = match next {
-                Some(k) => (k, in_a[k].unwrap(), in_b[k].unwrap()),
-                None => (base.len(), a.len(), b.len()),
-            };
-            let (cb, ca, cbb) = (&base[i..end_base], &a[ja..end_a], &b[jb..end_b]);
-            if ca == cb {
-                out.extend_from_slice(cbb);
-            } else if cbb == cb || ca == cbb {
-                out.extend_from_slice(ca);
-            } else {
-                return MergeEnd::TooLarge;
-            }
-            match next {
-                Some(k) => {
-                    out.push(base[k]);
-                    (i, ja, jb) = (k + 1, end_a + 1, end_b + 1);
-                }
-                None => break,
+        assert!(
+            base != file && base != store && file != store,
+            "a merge without two edits: {base:?}, {file:?}, {store:?}"
+        );
+        let base: Vec<char> = base.chars().collect();
+        let (file, store): (Vec<char>, Vec<char>) =
+            (file.chars().collect(), store.chars().collect());
+        if file.len().max(store.len()) > LONGEST {
+            return MergeEnd::TooLarge;
+        }
+        let of_store = Edit::between(&base, &store);
+        let of_file = planted_faults::fault!(
+            "holon-file-sync::world-merge-gives-one-side",
+            Edit::between(&base, &file),
+            Edit::between(&base, &base)
+        );
+        let mut out = String::new();
+        for gap in 0..=base.len() {
+            out.push_str(&of_store.inserts[gap]);
+            out.push_str(&of_file.inserts[gap]);
+            if gap < base.len() && of_store.keeps[gap] && of_file.keeps[gap] {
+                out.push(base[gap]);
             }
         }
-        let mut text = out.join("\n");
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        MergeEnd::Merged(text)
+        MergeEnd::Merged(out)
     }
 }
 
-/// For each base line, its index in `side` when a longest common subsequence
-/// keeps it.
-fn kept_lines(base: &[&str], side: &[&str]) -> Vec<Option<usize>> {
-    let mut kept = vec![None; base.len()];
-    for op in similar::capture_diff_slices(similar::Algorithm::Myers, base, side) {
-        if let similar::DiffOp::Equal {
-            old_index,
-            new_index,
-            len,
-        } = op
-        {
-            for k in 0..len {
-                kept[old_index + k] = Some(new_index + k);
+/// What one side did to the base.
+struct Edit {
+    /// The new text before each character of the base, and at its end.
+    inserts: Vec<String>,
+    keeps: Vec<bool>,
+}
+
+impl Edit {
+    fn between(base: &[char], side: &[char]) -> Self {
+        let mut edit = Self {
+            inserts: vec![String::new(); base.len() + 1],
+            keeps: vec![true; base.len()],
+        };
+        let mut hook = similar::algorithms::Capture::new();
+        similar::algorithms::myers::diff(&mut hook, base, 0..base.len(), side, 0..side.len())
+            .expect("the hook has no errors");
+        // Changes without a kept character between them are one change: all its
+        // new text stands before all that it deletes.
+        let mut start = None;
+        for op in hook.into_ops() {
+            let (tag, old, new) = op.as_tag_tuple();
+            if tag == similar::DiffTag::Equal {
+                start = None;
+                continue;
             }
+            let start = *start.get_or_insert(old.start);
+            edit.inserts[start].extend(&side[new]);
+            edit.keeps[old].fill(false);
         }
+        edit
     }
-    kept
+}
+
+#[test]
+fn merges_like_the_real_one() {
+    for (base, file, store, merged) in [
+        ("w1", "w5", "w6", "w65"),
+        ("w1", "w1 w4", "w5 w1", "w5 w1 w4"),
+        ("w1", "w1 w4", "w5", "w5 w4"),
+        ("w1 w4", "w1", "w1 w6", "w16"),
+        ("", "w1", "w2", "w2w1"),
+    ] {
+        assert_eq!(
+            CharMerge.merge(base, file, store),
+            MergeEnd::Merged(merged.into()),
+            "{base:?} {file:?} {store:?}"
+        );
+    }
 }

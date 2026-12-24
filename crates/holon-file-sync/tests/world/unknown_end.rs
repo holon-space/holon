@@ -112,6 +112,7 @@ mod tests {
         let lines = lines
             .iter()
             .map(|(id, text)| OutlineLine {
+                outside: Default::default(),
                 depth: 0,
                 text: text.to_string(),
                 shown: None,
@@ -161,7 +162,10 @@ mod tests {
             if noticed {
                 notices.push(Notice {
                     about: About::File(copy.clone()),
-                    what: What::KeptCopy { at: copy.clone() },
+                    what: What::KeptCopy {
+                        at: copy.clone(),
+                        lost: Vec::new(),
+                    },
                     question: None,
                 });
             }

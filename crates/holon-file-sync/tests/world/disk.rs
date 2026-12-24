@@ -106,6 +106,10 @@ pub struct SimDisk {
     pub part_unreadable: bool,
     /// The file of the page cannot be read.
     pub page_unreadable: bool,
+    /// These files are not on this disk; a placeholder stands for each.
+    pub placeholders: BTreeSet<String>,
+    /// Nobody can list these folders or read a file in them.
+    pub closed: BTreeSet<String>,
     /// No listing shows this file. `false`: a look does not show it either,
     /// only a write meets it.
     pub unlisted: Option<(&'static str, bool)>,
@@ -249,10 +253,22 @@ impl SimDisk {
         self.names.remove(name);
     }
 
+    /// The program that wrote last gives the file its older time again.
+    pub fn set_time(&mut self, inode: u64, modified_ns: i128) {
+        self.inodes.get_mut(&inode).unwrap().modified_ns = modified_ns;
+    }
+
     /// The first step of the removal of a slot: the decided text goes off its
     /// name. A program that has it open can still write into it.
     pub fn slot_goes(&mut self, slot: &SlotName, decided: &(Stamp, TextHash)) -> bool {
-        let as_decided = |s: &Shown| s.stamp == decided.0 && TextHash::of(&s.text) == decided.1;
+        let as_decided = |s: &Shown| {
+            s.stamp == decided.0
+                && planted_faults::fault!(
+                    "holon-file-sync::world-a-removal-of-a-slot-compares-only-the-stamp",
+                    TextHash::of(&s.text) == decided.1,
+                    true
+                )
+        };
         if self.folder_gone || !self.shown(&slot.0).as_ref().is_some_and(as_decided) {
             return false;
         }
@@ -338,9 +354,24 @@ impl SimDisk {
             .collect()
     }
 
+    pub fn is_closed(&self, name: &str) -> bool {
+        self.closed.iter().any(|folder| {
+            name.strip_prefix(folder.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     fn read(&self, name: &str, folder: &str) -> DiskSeen {
         if self.folder_gone {
             return DiskSeen::FolderNotPresent;
+        }
+        if self.is_closed(name) {
+            return DiskSeen::Unreadable(Reason("no permission".into()));
+        }
+        if self.placeholders.contains(name) {
+            return DiskSeen::Gone(GoneProof {
+                folder: folder.to_string(),
+            });
         }
         if self.page_unreadable && !name.starts_with('.') {
             return DiskSeen::Unreadable(Reason("no permission".into()));
@@ -373,6 +404,9 @@ impl SimDisk {
         }
         let mut files = Vec::new();
         for name in self.vault_files() {
+            if self.is_closed(&name) {
+                continue;
+            }
             if self.unlisted.is_some_and(|(unlisted, _)| unlisted == name) {
                 continue;
             }
@@ -384,6 +418,10 @@ impl SimDisk {
             }
             let kind = if name.contains(".kept-") {
                 ListedKind::KeptCopy
+            } else if name.contains(".sync-conflict-") {
+                ListedKind::SyncConflict
+            } else if self.placeholders.contains(&name) {
+                ListedKind::Placeholder
             } else {
                 ListedKind::Page
             };
@@ -396,7 +434,12 @@ impl SimDisk {
         Ok(Listing {
             files,
             still: !self.not_still,
-            unreadable: vec![],
+            unreadable: (self.closed.iter())
+                .map(|folder| UnreadableFolder {
+                    folder: folder.clone(),
+                    reason: Reason("no permission".into()),
+                })
+                .collect(),
         })
     }
 
@@ -422,6 +465,17 @@ impl SimDisk {
             ))));
         }
         let path = change.path().as_str().to_string();
+        if self.is_closed(&path) {
+            return FileEnd::NotStarted(Failure::Never(Reason("no permission".into())));
+        }
+        if self.placeholders.contains(&path) {
+            return match change {
+                FileChange::New { .. } | FileChange::Exchange { .. } => FileEnd::NotNew,
+                FileChange::Remove { .. } => {
+                    FileEnd::NotStarted(Failure::Never(Reason("a placeholder".into())))
+                }
+            };
+        }
         let came_off = self.shown(&path);
         let now = match change {
             FileChange::New { text, .. } => {
@@ -432,13 +486,26 @@ impl SimDisk {
                 Some(DiskSeen::Text(self.shown(&path).unwrap()))
             }
             FileChange::Exchange { text, .. } => {
+                if came_off.is_none() {
+                    return FileEnd::NotNew;
+                }
                 self.comes_off(&path, slot);
                 self.create(&path, text);
                 Some(DiskSeen::Text(self.shown(&path).unwrap()))
             }
             FileChange::Remove { path: key, .. } => {
                 self.comes_off(&path, slot);
-                Some(self.read(&path, key.folder()))
+                let now = self.read(&path, key.folder());
+                if let Some(shown) = &came_off
+                    && planted_faults::fault!(
+                        "holon-file-sync::world-a-removal-leaves-the-file",
+                        false,
+                        true
+                    )
+                {
+                    self.create(&path, &shown.text);
+                }
+                Some(now)
             }
         };
         if fault == Fault::After {
@@ -467,7 +534,9 @@ impl SimDisk {
             None if !self.no_swap
                 || fault != Fault::None
                 || self.folder_gone
-                || self.names.contains_key(&slot.0) =>
+                || self.names.contains_key(&slot.0)
+                || (matches!(change, FileChange::Exchange { .. })
+                    && !self.names.contains_key(path.as_str())) =>
             {
                 Ok(self.change(change, slot, fault))
             }
@@ -712,6 +781,30 @@ fn a_page_is_off_its_path_until_a_file_is_there_again() {
                 assert_eq!(ledger.words[&new].excused, None, "only in the new text");
             }
         }
+    }
+}
+
+/// The two kinds of a disk are the whole input space.
+#[test]
+fn an_exchange_without_a_file_at_its_path_changes_nothing() {
+    for no_swap in [false, true] {
+        let mut disk = SimDisk {
+            no_swap,
+            ..SimDisk::default()
+        };
+        disk.create("page.outline", "old");
+        let expect = disk.shown("page.outline").unwrap();
+        disk.remove("page.outline");
+        let change = FileChange::Exchange {
+            path: FileKey::parse("page.outline").unwrap(),
+            expect,
+            text: Arc::from("new"),
+        };
+        let slot = SlotName("s1".into());
+        let end = disk.change_step(&change, &slot, Fault::None, None);
+        assert_eq!(end.unwrap(), FileEnd::NotNew);
+        assert_eq!(disk.vault_files(), [""; 0]);
+        assert_eq!(disk.slots(), []);
     }
 }
 

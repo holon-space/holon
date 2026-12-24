@@ -2,6 +2,7 @@
 //! file. After its limit its pools come back and `Hangs` holds its file, so
 //! nothing else changed the file at its late end, which counts as one in time.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -9,7 +10,7 @@ use holon_net::exec::EffectRequest;
 
 use super::EffectId;
 use super::FileSync;
-use super::Reached;
+use super::Pending;
 use super::Row;
 use super::Running;
 use super::Work;
@@ -23,7 +24,6 @@ use crate::file_port::ListError;
 use crate::job::End;
 use crate::job::JobEnd;
 use crate::record::FileRecord;
-use crate::record::RecordChange;
 use crate::types::FileKey;
 use crate::types::Reason;
 
@@ -93,8 +93,10 @@ impl FileSync {
         let later = self.at_ms(RETRY_MS);
         let hangs = |key: String| (HANGS, key, content([("pending", flag(true))]));
         match &*run.transition {
-            LOOK | TAKE_IN | WRITE_OUT | TAKE_SLOT | GIVE_ANSWER | REMOVE_SLOT | FOLLOW => {
+            LOOK | TAKE_IN | WRITE_OUT | PAGE_LOST | TAKE_SLOT | GIVE_ANSWER | REMOVE_SLOT
+            | FOLLOW => {
                 let mut rows = vec![hangs(run.key.clone())];
+                self.keep_begun(run);
                 let applying = *run.applying.lock().expect("no panic holds it");
                 rows.extend(
                     applying
@@ -110,10 +112,14 @@ impl FileSync {
                     rows.extend(self.first_look_done(&super::file_key(&run.key)));
                 }
                 if run.transition.as_ref() == FOLLOW {
-                    rows.push((
-                        FOLLOW_OWED,
-                        subject.to_string(),
-                        content([("pending", flag(true)), ("at", later)]),
+                    rows.push(planted_faults::fault!(
+                        "holon-file-sync::a-follow-that-hangs-is-owed-by-the-next-record-of-its-path",
+                        self.follow_owed_row(&super::file_key(subject), later),
+                        (
+                            FOLLOW_OWED,
+                            subject.to_string(),
+                            content([("pending", flag(true)), ("at", later)]),
+                        )
                     ));
                 }
                 rows
@@ -152,6 +158,10 @@ impl FileSync {
                     (!planned).then(|| (NEXT_SCAN, VAULT.to_string(), content([("at", later)]))),
                 )
             }
+            PROVE_SCAN => {
+                self.told.scan_failed = Some(hang_reason(run));
+                Vec::from_iter(self.owe_proof(RETRY_MS))
+            }
             other => panic!("{other} has no time limit"),
         }
     }
@@ -172,8 +182,8 @@ impl FileSync {
             .any(|r| r.hung && r.key == run.key && *r.transition != *SAVE_RECORDS);
         let free = |key: String| (HANGS, key, content([("pending", flag(other_hangs))]));
         let mut rows = match end {
-            End::Look(disk) => {
-                let mut rows = self.look_ended(&run, disk);
+            End::Look { disk, names, .. } => {
+                let mut rows = self.look_ended(&run, disk, names);
                 rows.push(free(subject.to_string()));
                 rows
             }
@@ -210,6 +220,7 @@ impl FileSync {
                 let mut rows = match followed {
                     Ok(()) if counts => self.followed(&run, Ok(())),
                     Ok(()) => Vec::new(),
+                    Err(_) if run.overtaken => Vec::new(),
                     Err(reason) => {
                         self.told
                             .follow_failed
@@ -288,15 +299,42 @@ impl FileSync {
         self.slow.insert(of, limit);
     }
 
-    /// A page without a file: `Hangs` holds only the page, so its file or its
-    /// path can have another record since the write began.
+    /// `Hangs` holds only the page or its file, so the path can have the record
+    /// of another page since the write began.
     fn overtaken(&self, run: &Running, end: &JobEnd) -> bool {
         let opened = end.opened.as_ref();
-        *run.transition == *WRITE_OUT
-            && run.key == run.subject
+        if self.other_page_has_file(run)
+            || self.page_moved(run)
+            || self.page_got_another_file(run, end)
+        {
+            return true;
+        }
+        run.first_write()
             && (self.home_of(&run.subject).is_some()
                 || opened.is_some_and(|r| self.has_record(&r.file))
                 || opened.is_some() && matches!(end.seen, Some(DiskSeen::Gone(_))))
+    }
+
+    /// The file went while its write hung, and another page took its path. A
+    /// page that lost this path before has its own row for that.
+    pub(super) fn other_page_has_file(&self, run: &Running) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::a-removal-that-ends-late-takes-the-record-of-the-next-file",
+            matches!(&*run.transition, WRITE_OUT | PAGE_LOST)
+                && run.key != run.subject
+                && self
+                    .records
+                    .get(&super::file_key(&run.key))
+                    .is_some_and(|r| r.page.as_str() != run.subject)
+                && !self.goes_at(&run.subject, &run.key),
+            false
+        )
+    }
+
+    fn goes_at(&self, page: &str, path: &str) -> bool {
+        let row = self.no_file.get(&super::page_id(page));
+        row.and_then(super::going)
+            .is_some_and(|at| at.as_str() == path)
     }
 
     /// Also a record whose save did not end yet.
@@ -311,14 +349,10 @@ impl FileSync {
 
     /// The newest record of this file whose save did not end yet.
     pub(super) fn unsaved_record(&self, file: &FileKey) -> Option<&Arc<FileRecord>> {
-        [&self.pending, &self.saving]
-            .into_iter()
-            .filter_map(|saves| saves.get(file.as_str()))
-            .flat_map(|save| save.changes.iter().rev())
-            .find_map(|change| match change {
-                RecordChange::Record(r) if r.file == *file => Some(r),
-                _ => None,
-            })
+        let saves = [&self.saving, &self.pending].into_iter();
+        let saves = saves.flat_map(|saves| saves.values());
+        let of_file = saves.filter(|save| save.of.contains(file.as_str()));
+        super::newest_record(of_file.flat_map(|save| &save.changes), file)
     }
 
     /// `run` is not in `running`; `others`: so many calls that hang beside it
@@ -326,16 +360,17 @@ impl FileSync {
     /// saves count together.
     fn retry_hangs(&self, run: &Running, others: usize) -> Option<Row> {
         let together = match &*run.transition {
-            SAVE_STORE | SCAN => run.subject.as_str(),
+            SAVE_STORE | SCAN | PROVE_SCAN => run.subject.as_str(),
             SAVE_RECORDS => SAVES,
             _ => return None,
         };
+        let lists = |r: &Running| matches!(r.work, Work::Scan { .. });
         let hung = self
             .running
             .values()
             .filter(|r| {
                 r.hung
-                    && r.transition == run.transition
+                    && (r.transition == run.transition || lists(r) && lists(run))
                     && (together == SAVES || r.subject == run.subject)
             })
             .count();
@@ -346,10 +381,29 @@ impl FileSync {
         ))
     }
 
+    /// A job of the file saves its open write itself, and the memory gets that
+    /// only at its end: until then no save can hold the record of the memory.
+    pub(super) fn job_runs(&self, key: &str) -> bool {
+        self.running
+            .values()
+            .any(|r| matches!(r.work, Work::Job(_)) && r.key == key)
+    }
+
     /// The disk can have another record of this file than the memory.
-    pub(super) fn save_again(&mut self, key: &str) -> Row {
-        let row = self.pending_row(key, Vec::new(), None, Reached::default());
-        self.pending.get_mut(key).expect("just added").again = true;
-        row
+    pub(super) fn save_again(&mut self, key: &str) -> Vec<Row> {
+        if planted_faults::fault!(
+            "holon-file-sync::a-record-is-saved-again-beside-a-job-that-saved-a-newer-one",
+            self.job_runs(key),
+            false
+        ) {
+            self.saved_again_later.insert(super::file_key(key));
+            return Vec::new();
+        }
+        self.saved_again_later.remove(&super::file_key(key));
+        let again = Pending {
+            again: BTreeSet::from([key.to_string()]),
+            ..Default::default()
+        };
+        self.pending_rows(key, again, None)
     }
 }
