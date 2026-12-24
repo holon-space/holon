@@ -160,6 +160,7 @@ pub mod template_placement;
 pub mod theme;
 pub mod theme_arg;
 pub mod tour;
+pub mod typed_writes;
 pub mod user_driver;
 pub mod value_fns;
 pub(crate) mod view_event_handler;
