@@ -722,15 +722,12 @@ fn scenes() -> Vec<Scene> {
                 PeerTypes("say heZlp now"),
                 Sync,
                 Types("say Q now"),
-                // The letters come back together, at the place of the Q.
                 Undo(Applied),
-                Stored("say helpZ now"),
+                Stored("say heZlp now"),
             ],
         ),
-        // Known limit: the first redo puts "AB" before "Z", so the second one
-        // finds "Z" at no place it knows and leaves it.
         (
-            "redo leaves a letter of the other device that the person had replaced",
+            "redo takes the other device's letter that the person had replaced",
             ALL,
             HELP,
             vec![
@@ -746,9 +743,42 @@ fn scenes() -> Vec<Scene> {
                 Undo(Applied),
                 Stored("say hZelp now"),
                 Redo(Applied),
-                Stored("say hABZelp now"),
+                Stored("say hZABelp now"),
                 Redo(Applied),
-                Stored("say hQABZelp now"),
+                Stored("say hQABelp now"),
+            ],
+        ),
+        (
+            "undo after a redo beside a letter that came in between",
+            ALL,
+            HELP,
+            vec![
+                Types("say hp now"),
+                Undo(Applied),
+                Stored("say help now"),
+                Sync,
+                PeerTypes("say heZlp now"),
+                Sync,
+                Redo(Applied),
+                Stored("say hZp now"),
+                Undo(Applied),
+                Stored("say heZlp now"),
+            ],
+        ),
+        (
+            "undo leaves out a letter that the other device typed and erased",
+            ALL,
+            HELP,
+            vec![
+                PeerTypes("say heZlp now"),
+                Sync,
+                Types("say hp now"),
+                Stored("say hZp now"),
+                Sync,
+                PeerTypes("say hp now"),
+                Sync,
+                Undo(Applied),
+                Stored("say help now"),
             ],
         ),
         (
@@ -1138,25 +1168,6 @@ struct Touched {
     erased: Vec<char>,
     peer_typed: usize,
     peer_erased: Vec<char>,
-    /// Runs of redo steps that did something, with no undo inside a run: each
-    /// run redoes an erase at most one time.
-    redo_runs: usize,
-    in_redo_run: bool,
-}
-
-impl Touched {
-    /// Known limit: beside the other device's edits, a redo can put a letter
-    /// back at another place, and the redo of its erase then leaves it there.
-    /// How many copies of `letter` that can leave too many.
-    fn too_many(&self, letter: char) -> usize {
-        let count = |erased: &[char]| erased.iter().filter(|c| **c == letter).count();
-        let (own, peer) = (count(&self.erased), count(&self.peer_erased));
-        if self.peer_typed == 0 && self.peer_erased.is_empty() {
-            0
-        } else {
-            (own + peer) * self.redo_runs
-        }
-    }
 }
 
 fn held(device: &Device) -> String {
@@ -1165,7 +1176,7 @@ fn held(device: &Device) -> String {
 
 /// One undo or redo: only letters that the person typed or erased move, none
 /// is doubled, and the outcome says if the text changed.
-async fn step_back(device: &mut Device, touched: &mut Touched, redo: bool) -> Result<bool, String> {
+async fn step_back(device: &mut Device, touched: &Touched, redo: bool) -> Result<bool, String> {
     let shown = source(&stored(&device.doc));
     let before = held(device);
     let outcome = if redo {
@@ -1174,10 +1185,6 @@ async fn step_back(device: &mut Device, touched: &mut Touched, redo: bool) -> Re
         device.engine.undo().await
     }
     .map_err(|e| format!("redo {redo}: {e:#}"))?;
-    if outcome != UndoOutcome::Empty {
-        touched.redo_runs += usize::from(redo && !touched.in_redo_run);
-        touched.in_redo_run = redo;
-    }
     device.show_stored();
     let after = held(device);
     let others = |text: &str| -> String {
@@ -1191,10 +1198,7 @@ async fn step_back(device: &mut Device, touched: &mut Touched, redo: bool) -> Re
         ));
     }
     let copies = |letter: char| after.chars().filter(|c| *c == letter).count();
-    if after
-        .chars()
-        .any(|c| c != ' ' && copies(c) > 1 + touched.too_many(c))
-    {
+    if after.chars().any(|c| c != ' ' && copies(c) > 1) {
         return Err(format!("redo {redo}: a letter is doubled: {after:?}"));
     }
     let expected = if shown == source(&stored(&device.doc)) {
@@ -1211,7 +1215,7 @@ async fn step_back(device: &mut Device, touched: &mut Touched, redo: bool) -> Re
 }
 
 /// Undo or redo to the end of the history.
-async fn all_back(device: &mut Device, touched: &mut Touched, redo: bool) -> Result<(), String> {
+async fn all_back(device: &mut Device, touched: &Touched, redo: bool) -> Result<(), String> {
     for _ in 0..=touched.typed.len() + touched.erased.len() {
         if !step_back(device, touched, redo).await? {
             return Ok(());
@@ -1275,8 +1279,8 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
                 synced_state = peer_state.clone();
             }
             Draw::Shows => mine.show_stored(),
-            Draw::Undo => drop(step_back(mine, &mut touched, false).await?),
-            Draw::Redo => drop(step_back(mine, &mut touched, true).await?),
+            Draw::Undo => drop(step_back(mine, &touched, false).await?),
+            Draw::Redo => drop(step_back(mine, &touched, true).await?),
         }
         let state = task_state(&stored(&devices[0].doc));
         if state != synced_state {
@@ -1288,11 +1292,11 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
     sync(&devices);
 
     let mine = &mut devices[0];
-    all_back(mine, &mut touched, true).await?;
+    all_back(mine, &touched, true).await?;
     let newest = held(mine);
-    // Each round can leave one more copy of a letter.
+    // What one round moves shows in the next.
     for _ in 0..2 {
-        all_back(mine, &mut touched, false).await?;
+        all_back(mine, &touched, false).await?;
         let oldest = held(mine);
         let peers = (0..touched.peer_typed).map(|n| typed_letter(1, n));
         for letter in WORD.chars().chain(peers) {
@@ -1303,11 +1307,10 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
                 return Err(format!("{letter:?} after the last undo: {oldest:?}"));
             }
         }
-        let left_over = |c: &&char| oldest.matches(**c).count() > touched.too_many(**c);
-        if let Some(left) = touched.typed.iter().find(left_over) {
+        if let Some(left) = touched.typed.iter().find(|c| oldest.contains(**c)) {
             return Err(format!("{left:?} is left after the last undo: {oldest:?}"));
         }
-        all_back(mine, &mut touched, true).await?;
+        all_back(mine, &touched, true).await?;
         let state = task_state(&stored(&mine.doc));
         if state != peer_state {
             return Err(format!(
@@ -1319,10 +1322,7 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
             let there = !touched.peer_erased.contains(&c);
             if there { text.matches(c).count() } else { 0 }
         };
-        let differs = |c: char| {
-            let (first, last) = (settled(&newest, c), settled(&again, c));
-            last < first || last > first + touched.too_many(c)
-        };
+        let differs = |c: char| settled(&newest, c) != settled(&again, c);
         if newest.chars().chain(again.chars()).any(differs) {
             return Err(format!("undone and redone: {newest:?} became {again:?}"));
         }
@@ -1339,7 +1339,7 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
 #[test]
 fn undo_takes_back_only_the_persons_letters() {
     const KINDS: [Kind; 3] = [Kind::Task, Kind::Plain, Kind::Source];
-    // The redo leaves the other device's letter that the person had replaced.
+    // The person replaces a letter of the other device.
     let left_letter = [
         Draw::Letter(1),
         Draw::Letter(2),
@@ -1349,8 +1349,7 @@ fn undo_takes_back_only_the_persons_letters() {
         Draw::Shows,
         Draw::Erase(1, 1, true),
     ];
-    // The other device erases a letter that the person typed; the person never
-    // erases it, and the second redo of everything doubles it.
+    // The other device erases a letter that the person typed.
     let peer_erased = [
         Draw::Letter(0),
         Draw::Letter(0),
@@ -1379,7 +1378,18 @@ fn undo_takes_back_only_the_persons_letters() {
         Draw::Letter(0),
         Draw::PeerState("TODO"),
     ];
-    // Each round leaves the letter that only the person typed and erased.
+    // The person types two letters, the other device one before them, and the
+    // person replaces their own two.
+    let own_letters_replaced_beside_one = [
+        Draw::Letter(1),
+        Draw::Letter(2),
+        Draw::Sync,
+        Draw::PeerLetter(1),
+        Draw::Sync,
+        Draw::Shows,
+        Draw::Erase(2, 2, true),
+    ];
+    // Letters that only the person typed and erased.
     let own_letter = [
         Draw::PeerErase(34),
         Draw::Letter(58),
@@ -1412,15 +1422,16 @@ fn undo_takes_back_only_the_persons_letters() {
         Draw::Letter(8),
         Draw::Erase(16, 3, true),
     ];
-    let known_limits = [
+    let fixed = [
         &left_letter[..],
         &peer_erased,
         &peer_only_erases,
+        &own_letters_replaced_beside_one,
         &own_letter,
         &own_letter_replaced,
     ];
     for kind in KINDS {
-        for draws in known_limits {
+        for draws in fixed {
             block_on(undo_among(kind, draws)).unwrap_or_else(|e| panic!("{kind:?} {draws:?}: {e}"));
         }
     }
@@ -1583,8 +1594,8 @@ async fn marks_among(kind: Kind, first: &[usize], draws: &[MarkDraw]) -> Result<
             }
             MarkDraw::Sync => sync(&devices),
             MarkDraw::Shows => devices[0].show_stored(),
-            MarkDraw::Undo => drop(step_back(&mut devices[0], &mut touched, false).await?),
-            MarkDraw::Redo => drop(step_back(&mut devices[0], &mut touched, true).await?),
+            MarkDraw::Undo => drop(step_back(&mut devices[0], &touched, false).await?),
+            MarkDraw::Redo => drop(step_back(&mut devices[0], &touched, true).await?),
         }
         // Only where both changed the same mark can it be on a part of a word.
         for (word, mark) in WORD_MARKS {
@@ -1602,13 +1613,13 @@ async fn marks_among(kind: Kind, first: &[usize], draws: &[MarkDraw]) -> Result<
 
     let of_the_other = word_marks(&devices[1]);
     let mine = &mut devices[0];
-    all_back(mine, &mut touched, true).await?;
+    all_back(mine, &touched, true).await?;
     let newest = word_marks(mine);
     let newest_text = held(mine);
-    all_back(mine, &mut touched, false).await?;
+    all_back(mine, &touched, false).await?;
     let oldest = word_marks(mine);
     let oldest_text = held(mine);
-    all_back(mine, &mut touched, true).await?;
+    all_back(mine, &touched, true).await?;
     let again = word_marks(mine);
     for (word, mark) in WORD_MARKS {
         // Where both changed the same mark, either one may count.

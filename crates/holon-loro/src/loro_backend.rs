@@ -3657,12 +3657,13 @@ impl LoroBackend {
 
     /// Write what a person changed when they typed `typed` over `before`, at
     /// its place in the stored text. Letters and marks another device put there
-    /// stay.
+    /// stay. `replays`: an undo or redo, so both are texts that were stored.
     pub async fn splice_block_text(
         &self,
         id: &str,
         before: &holon_api::MarkedText,
         typed: &holon_api::MarkedText,
+        replays: bool,
     ) -> Result<SplicedText, ApiError> {
         let target = self.resolve_write_target_checked(id).await?;
         let (write_doc, tree_id) = self.target_doc(&target);
@@ -3684,8 +3685,13 @@ impl LoroBackend {
                         &before.text,
                         is_source,
                     ) == old.text;
+                let changes = if replays {
+                    crate::typed_splice::stored_changes(&before.text, &typed.text)
+                } else {
+                    holon_core::cell::compute_text_delta(&before.text, &typed.text)
+                };
                 let edits =
-                    crate::typed_splice::typed_edits(&before.text, &typed.text, &old.text, trimmed);
+                    crate::typed_splice::typed_edits(changes, &before.text, &old.text, trimmed);
                 crate::doc_lock::mutate_guarded(doc, "a typed text splice", || {
                     crate::typed_splice::apply(&text, &edits)
                 })?;

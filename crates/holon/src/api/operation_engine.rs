@@ -1310,7 +1310,7 @@ impl DispatchingOperationEngine {
         // The marker is consumed either way: the group it stood for is gone
         // from the manager in both branches, so leaving it would desynchronise
         // the 1:1 invariant AND wedge the stack.
-        self.undo_stack.write().await.commit_undo();
+        self.undo_stack.write().await.commit_undo(Vec::new());
         self.persist().await?;
         if !undone {
             tracing::info!(
@@ -1334,7 +1334,7 @@ impl DispatchingOperationEngine {
         let redone = text_undo
             .redo_one()
             .map_err(|e| anyhow::anyhow!("redo: text-epoch marker: {e:#}"))?;
-        self.undo_stack.write().await.commit_redo();
+        self.undo_stack.write().await.commit_redo(Vec::new());
         self.persist().await?;
         if !redone {
             tracing::info!(
@@ -1364,7 +1364,13 @@ impl DispatchingOperationEngine {
     /// [`Self::changes_are_vacuous`]): a provably-vacuous replay
     /// (identical-content set_field) must be reported
     /// as [`UndoOutcome::NoChange`], never as `Applied`.
-    async fn replay(&self, op: &Operation) -> Result<Vec<FieldDelta>> {
+    ///
+    /// The replay of a typed text adds its opposite to `opposites`.
+    async fn replay(
+        &self,
+        op: &Operation,
+        opposites: &mut Vec<Option<Operation>>,
+    ) -> Result<Vec<FieldDelta>> {
         let params: StorageEntity = op
             .params
             .iter()
@@ -1396,6 +1402,10 @@ impl DispatchingOperationEngine {
             .execute_operation(&op.entity_name, &op.op_name, params)
             .await
             .map_err(|e| anyhow::anyhow!("undo/redo replay of '{}' failed: {e}", op.op_name))?;
+        let is_typed = |op: &Operation| op.params.contains_key(holon_api::BEFORE_TEXT_PARAM);
+        if is_typed(op) {
+            opposites.push(result.undo.into_option().filter(is_typed));
+        }
         if let Some(root) = &rehomed {
             self.recategorize(root).await?;
         }
@@ -5070,10 +5080,11 @@ impl OperationEngine for DispatchingOperationEngine {
         // undo. (The already-replayed inverses are NOT rolled back; the entry
         // stays on the undo stack, un-committed, so the loud error is the
         // single source of truth about the partial state.)
+        let mut opposites = Vec::new();
         let inverse_count = entry.inverse_ops().len();
         let replay_all = async {
             for (idx, op) in entry.inverse_ops().iter().enumerate() {
-                let replayed = self.replay(op).await.map_err(|e| {
+                let replayed = self.replay(op, &mut opposites).await.map_err(|e| {
                     anyhow::anyhow!(
                         "undo: composite inverse op {idx} of {inverse_count} ('{}' on '{}') \
                          failed — stopping (partial undo, earlier inverses already applied): {e}",
@@ -5107,7 +5118,7 @@ impl OperationEngine for DispatchingOperationEngine {
         // poison entry must not be re-attempted — but if the inverse replay
         // proved no observable change, report `NoChange` so the caller never
         // claims "undone" for a no-op press (BugFunnel 2026-07-13 undo row).
-        self.undo_stack.write().await.commit_undo();
+        self.undo_stack.write().await.commit_undo(opposites);
         self.persist().await?;
         if vacuous {
             tracing::warn!("undo: inverse replay produced no observable change (no-op entry)");
@@ -5143,10 +5154,11 @@ impl OperationEngine for DispatchingOperationEngine {
         let mut vacuous = true;
         // Symmetric partial-failure discipline (Inc1): a composite redo replays
         // N forwards in order; the first failure stops and names its index.
+        let mut opposites = Vec::new();
         let forward_count = entry.ops().len();
         let replay_all = async {
             for (idx, op) in entry.ops().iter().enumerate() {
-                let replayed = self.replay(op).await.map_err(|e| {
+                let replayed = self.replay(op, &mut opposites).await.map_err(|e| {
                     anyhow::anyhow!(
                         "redo: composite forward op {idx} of {forward_count} ('{}' on '{}') \
                          failed — stopping (partial redo, earlier ops already applied): {e}",
@@ -5176,7 +5188,7 @@ impl OperationEngine for DispatchingOperationEngine {
                 reason: e.to_string(),
             });
         }
-        self.undo_stack.write().await.commit_redo();
+        self.undo_stack.write().await.commit_redo(opposites);
         self.persist().await?;
         if vacuous {
             tracing::warn!("redo: forward replay produced no observable change (no-op entry)");
