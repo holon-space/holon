@@ -15,7 +15,9 @@ use orgize::SyntaxKind;
 use orgize::ast::SourceBlock;
 use orgize::rowan::ast::AstNode;
 
+use crate::models::body_needs_list_terminator;
 use crate::models::parse_header_args_from_str;
+use crate::models::source_lines_after;
 use crate::parser::names_source_block;
 use crate::parser::parse_doc_id_any_carrier;
 use crate::parser::parse_org_file;
@@ -385,12 +387,13 @@ fn with_source(disk: &Outline, at: usize, out: &str) -> String {
             None => placed.headlines.first().map_or(out.len(), |h| h.start),
         },
     };
-    [
-        &with_newline(&out[..place]),
-        &disk.source_text(source),
-        &out[place..],
-    ]
-    .concat()
+    let mut before = with_newline(&out[..place]);
+    // The empty line below a list, which a render drops at the end of a file.
+    if !before.ends_with("\n\n") && body_needs_list_terminator(&before) {
+        before.push('\n');
+    }
+    let source = source_lines_after(&before, disk.source_text(source));
+    [&before, &source, &out[place..]].concat()
 }
 
 /// `out` with `section`, the kept text of headline `at` of `disk`, at the
