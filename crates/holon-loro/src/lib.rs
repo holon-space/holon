@@ -20,6 +20,7 @@
 mod batch_tag_probe;
 mod batch_undo;
 pub mod block_cell_registry;
+pub mod block_text_write;
 pub mod capability;
 pub mod consolidator;
 pub mod container_registry;

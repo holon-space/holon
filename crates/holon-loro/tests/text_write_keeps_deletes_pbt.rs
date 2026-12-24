@@ -25,6 +25,7 @@ use holon_api::BlockEdges;
 use holon_api::EntityRef;
 use holon_api::EntityUri;
 use holon_api::InlineMark;
+use holon_api::MarkSpan;
 use holon_api::SystemClock;
 use holon_core::cell::CellBacking;
 use holon_loro::LoroBackend;
@@ -575,8 +576,9 @@ fn a_text_write_keeps_typed_and_deleted_words() {
     );
 }
 
-/// Some words of a text are rewritten in place; a mark lies over a run of its
-/// words, set before the write or by the other device at the same time.
+/// Some words of a text are rewritten in place, and new words follow the last
+/// of them; a mark lies over a run of its words, set before the write or by the
+/// other device at the same time.
 #[derive(Clone, Debug)]
 struct MarkCase {
     writer: Writer,
@@ -585,6 +587,7 @@ struct MarkCase {
     base: Vec<String>,
     marked: Range<usize>,
     rewritten: Vec<usize>,
+    added: usize,
 }
 
 /// The chars that `words` of a text joined by one blank cover.
@@ -605,9 +608,15 @@ fn run_mark(case: &MarkCase) -> Result<(), String> {
         InlineMark::Bold
     };
     let mut new = case.base.clone();
-    for (&i, fresh) in case.rewritten.iter().zip(FRESH) {
-        new[i] = fresh.to_string();
+    let mut fresh = FRESH.iter().map(|word| word.to_string());
+    for &i in &case.rewritten {
+        new[i] = fresh.next().unwrap();
     }
+    // The added words belong to the last rewritten word, and so to its mark.
+    let last = *case.rewritten.last().unwrap();
+    new.splice(last + 1..last + 1, fresh.take(case.added));
+    let moved = |i: usize| if i > last { i + case.added } else { i };
+    let marked = moved(case.marked.start)..moved(case.marked.end);
     let range = covered(&case.base, &case.marked);
     let (merged, marks) = block_on(async {
         let devices = devices(&case.base.join(" ")).await;
@@ -623,8 +632,12 @@ fn run_mark(case: &MarkCase) -> Result<(), String> {
     if merged != new.join(" ") {
         return Err(format!("merged to {merged:?}"));
     }
-    let found: Vec<_> = marks.iter().map(|m| (m.start..m.end, &m.mark)).collect();
-    let expected = vec![(covered(&new, &case.marked), &mark)];
+    // The blank before a word is written new too, and Loro can put it inside a
+    // mark that the other device starts at that word.
+    let blank_before = |start: usize| case.other_sets_it && merged.chars().nth(start) == Some(' ');
+    let without_blank = |m: &MarkSpan| m.start + usize::from(blank_before(m.start))..m.end;
+    let found: Vec<_> = marks.iter().map(|m| (without_blank(m), &m.mark)).collect();
+    let expected = vec![(covered(&new, &marked), &mark)];
     if found != expected {
         return Err(format!(
             "marks {found:?} of {merged:?}, expected {expected:?}"
@@ -646,15 +659,17 @@ fn mark_case() -> impl Strategy<Value = MarkCase> {
             prop::sample::subsequence(long, len).prop_shuffle(),
             (0..len, 0..len).prop_map(|(a, b)| a.min(b)..a.max(b) + 1),
             prop::sample::subsequence((0..len).collect::<Vec<_>>(), 1..=len),
+            0..3usize,
         )
             .prop_map(
-                |(writer, link, other_sets_it, base, marked, rewritten)| MarkCase {
+                |(writer, link, other_sets_it, base, marked, rewritten, added)| MarkCase {
                     writer,
                     link,
                     other_sets_it,
                     base: base.into_iter().map(str::to_string).collect(),
                     marked,
                     rewritten,
+                    added,
                 },
             )
     })
@@ -662,16 +677,19 @@ fn mark_case() -> impl Strategy<Value = MarkCase> {
 
 #[test]
 fn a_word_written_new_keeps_the_mark_of_the_old_one() {
-    let shapes: [(Range<usize>, Vec<usize>); 6] = [
-        (1..2, vec![1]),
-        (2..3, vec![1, 2]),
-        (1..2, vec![1, 2]),
-        (1..3, vec![1, 2]),
-        (0..3, vec![0, 1, 2]),
-        (0..1, vec![1]),
+    let shapes: [(Range<usize>, Vec<usize>, usize); 9] = [
+        (1..2, vec![1], 0),
+        (2..3, vec![1, 2], 0),
+        (1..2, vec![1, 2], 0),
+        (1..3, vec![1, 2], 0),
+        (0..3, vec![0, 1, 2], 0),
+        (0..1, vec![1], 0),
+        (1..2, vec![1, 2], 1),
+        (2..3, vec![1, 2], 1),
+        (1..3, vec![1, 2], 1),
     ];
     let mut wrong = Vec::new();
-    for (marked, rewritten) in shapes {
+    for (marked, rewritten, added) in shapes {
         for bits in 0..8 {
             let case = MarkCase {
                 writer: WRITERS[bits & 1],
@@ -680,6 +698,7 @@ fn a_word_written_new_keeps_the_mark_of_the_old_one() {
                 base: cut("cat tea cats"),
                 marked: marked.clone(),
                 rewritten: rewritten.clone(),
+                added,
             };
             if let Err(found) = run_mark(&case) {
                 wrong.push(format!("{case:?}: {found}"));

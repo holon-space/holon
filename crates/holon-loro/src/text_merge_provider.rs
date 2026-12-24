@@ -359,7 +359,7 @@ type DiffSpan = (DiffTag, Range<usize>, Range<usize>);
 /// one another and to cover both. They come from the raw Myers hook:
 /// `similar::capture_diff_slices` also compacts them, and its ops' positions
 /// then disagree with their order when items repeat.
-fn walk(ops: &[DiffOp], old_len: usize, new_len: usize) -> Result<Vec<DiffSpan>> {
+pub(crate) fn walk(ops: &[DiffOp], old_len: usize, new_len: usize) -> Result<Vec<DiffSpan>> {
     let (mut old_at, mut new_at) = (0, 0);
     let mut out = Vec::with_capacity(ops.len());
     for op in ops {
@@ -381,7 +381,11 @@ fn walk(ops: &[DiffOp], old_len: usize, new_len: usize) -> Result<Vec<DiffSpan>>
 
 /// The minimal diff of `old` into `new`, or `None` when it costs more than
 /// `work_limit`.
-fn bounded_diff<T: PartialEq>(old: &[T], new: &[T], work_limit: u64) -> Option<Vec<DiffOp>> {
+pub(crate) fn bounded_diff<T: PartialEq>(
+    old: &[T],
+    new: &[T],
+    work_limit: u64,
+) -> Option<Vec<DiffOp>> {
     let span = (old.len() + new.len() + 1) as u64;
     edit_distance_at_most(old, new, (work_limit / span).checked_sub(1)?)?;
     let mut capture = similar::algorithms::Capture::new();

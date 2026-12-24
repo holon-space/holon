@@ -338,15 +338,8 @@ pub fn update_block(doc: &LoroDoc, node: TreeID, new_content: &str) {
     // the original content even after `MergeFromPeer` imports the delta.
     let field = content_field_for(&meta);
     let text: LoroText = crate::mergeable_child::ensure_text(&meta, field).unwrap();
-    // Use `text.update()` (myers-diff, minimal RGA ops) to mirror the
-    // production primary path (`update_text_field` in
-    // `crates/holon/src/api/loro_backend.rs`). A naive
-    // `delete(0, old_len) + insert(0, new)` produces different RGA
-    // structure under shared-prefix scenarios — when peer's new content
-    // happens to overlap the baseline, the wholesale rewrite re-inserts
-    // tombstoned characters that race with primary's diff at position 0,
-    // diverging from `loro_merge_text`'s reference prediction.
-    text.update(new_content, Default::default()).unwrap();
+    // The production write: another op shape would merge to another text.
+    crate::block_text_write::write_block_text(&text, new_content).unwrap();
     doc.commit();
 }
 
