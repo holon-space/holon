@@ -15,6 +15,7 @@
 (*                each block one typed text is on its way, later keys wait *)
 (*                in the session and join, an op waits for the text of the *)
 (*                blocks it touches                                        *)
+(*   Refuses      the store can refuse a typed text without writing it     *)
 (*   Echo         "base": evaluate_data_sync_echo; "ge": converge iff     *)
 (*                echo_seq >= last_local_seq, no AdoptBaseline             *)
 (*   EditorEcho   "delivered": the focused editor's data subscription     *)
@@ -40,12 +41,14 @@
 (* a rule of the session queue: "Release" (the waiting turns start when    *)
 (* the answer comes), "JoinLater" (joined keys write the later text),      *)
 (* "OpWaits" (an op waits for the text it touches), "OpHoldsBack" (text    *)
-(* waits behind an op that touches its block).                             *)
+(* waits behind an op that touches its block), "KeepRefused" (a refused    *)
+(* text is sent again), "LeavePresses" (a leave sends the kept text), or   *)
+(* "TellLoss" (text that is given up is named in a notice).                *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS Keys, Spaces, Struct, External, ExtWhen, Blur,
-          Elsewhere, Dispatch, Session, Echo, EditorEcho, SeqColumn, Chord, SinkBaseline, Born,
+          Elsewhere, Dispatch, Session, Refuses, Echo, EditorEcho, SeqColumn, Chord, SinkBaseline, Born,
           Strip, Write, Trim, Disable
 
 ExtChar == 9
@@ -62,9 +65,10 @@ ASSUME /\ Keys \in 1..8 /\ Spaces \subseteq 1..Keys
        /\ SinkBaseline \in BOOLEAN /\ Born \in {"present", "admitted", "detached"}
        /\ Strip \in {"defer", "spawn"} /\ Write \in {"whole", "delta"} /\ Trim \in BOOLEAN
        /\ Session \in {"direct", "queue"} /\ Elsewhere \subseteq AllBlocks \ Blocks
-       /\ Session = "direct" => Elsewhere = {}
+       /\ Refuses \in BOOLEAN /\ Session = "direct" => Elsewhere = {} /\ ~Refuses
        /\ Disable \in {"none", "Apply", "Converge", "UnmountedSpace",
-                      "Release", "JoinLater", "OpWaits", "OpHoldsBack"}
+                      "Release", "JoinLater", "OpWaits", "OpHoldsBack",
+                      "KeepRefused", "LeavePresses", "TellLoss"}
 
 VARIABLES
     nk,        \* keys typed so far (key ids 1..nk)
@@ -78,7 +82,10 @@ VARIABLES
     clock,     \* write_seq::COUNTER; also stamps writes that carry no seq
     queue,     \* admitted, not yet applied writes
     hold,      \* the session: [way |-> blocks whose text has no answer yet,
-               \* turns |-> waiting [w |-> write, bf |-> the text it was typed over]]
+               \* turns |-> waiting [w |-> write, bf |-> the text it was typed over,
+               \*   held |-> refused and kept, pressed |-> needed in the store now],
+               \* sent |-> of each block the turn on its way, pressed |-> since then,
+               \* told |-> the keys that a notice named as lost]
     create,    \* a detached create is in flight
     born,      \* the first keystroke asked for the block's birth
     ex,        \* the block's row exists
@@ -108,6 +115,8 @@ RECURSIVE Canon(_)
 Canon(s) == IF Trim /\ s # <<>> /\ s[Len(s)] \in Spaces THEN Canon(SubSeq(s, 1, Len(s) - 1)) ELSE s
 RowSeq(s) == IF SeqColumn THEN s ELSE NoSeq
 Drop(s, i) == [j \in 1..(Len(s) - 1) |-> IF j < i THEN s[j] ELSE s[j + 1]]
+Turn(w, bf) == [w |-> w, bf |-> bf, held |-> FALSE, pressed |-> FALSE]
+NoTurn == Turn([k |-> "none"], <<>>)
 
 \* Models: crates/holon-frontend/src/echo.rs:evaluate_data_sync_echo
 Decide(cur, new, s, l) ==
@@ -123,7 +132,8 @@ Init ==
     /\ sc = [b \in Blocks |-> <<>>] /\ ss = [b \in Blocks |-> 0] /\ st = [b \in Blocks |-> 0]
     /\ focus = IF Struct = "join" THEN 2 ELSE 1
     /\ mounted = TRUE /\ buf = <<>> /\ base = <<>> /\ last = 0 /\ clock = 0
-    /\ queue = <<>> /\ hold = [way |-> {}, turns |-> <<>>] /\ create = FALSE /\ born = FALSE
+    /\ queue = <<>> /\ hold = [way |-> {}, turns |-> <<>>, sent |-> [b \in AllBlocks |-> NoTurn],
+                                pressed |-> {}, told |-> {}] /\ create = FALSE /\ born = FALSE
     \* the subscription's first emission is the row as mounted
     /\ ech = IF ex[focus] /\ EditorEcho = "delivered" THEN <<[c |-> <<>>, s |-> RowSeq(0)]>> ELSE <<>>
     /\ pch = [b \in Blocks |-> <<>>] /\ pv = [b \in Blocks |-> [c |-> <<>>, t |-> 0]]
@@ -140,44 +150,82 @@ Touches(w) == IF w.k = "join" THEN AllBlocks ELSE {w.b}
 
 \* Models: crates/holon-frontend/src/typed_writes.rs:Typed::join
 Joined(old, new) ==
-    [bf |-> old.bf,
+    [bf |-> old.bf, held |-> FALSE, pressed |-> old.pressed \/ new.pressed,
      w |-> [new.w EXCEPT !.c = IF Disable = "JoinLater" THEN old.w.c ELSE @,
                          !.keys = old.w.keys \o @]]
 
+\* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::press
+Press(s, blocks) ==
+    IF ~Refuses THEN s
+    ELSE [s EXCEPT !.pressed = @ \cup (s.way \cap blocks),
+                   !.turns = [i \in DOMAIN s.turns |->
+                                 IF IsText(s.turns[i].w) /\ s.turns[i].w.b \in blocks
+                                 THEN [s.turns[i] EXCEPT !.held = FALSE, !.pressed = TRUE]
+                                 ELSE s.turns[i]]]
+
+\* The notice shows the whole text w.
+GiveUp(s, w) == IF Disable = "TellLoss" THEN s ELSE [s EXCEPT !.told = @ \cup Range(w.c)]
+
 \* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::key and
 \* TypedWrites::op, before their call of advance.
-Enqueue(turns, t) ==
-    LET on == {i \in DOMAIN turns : t.w.b \in Touches(turns[i].w)}
+Enqueue(before, t) ==
+    LET s == IF IsText(t.w) THEN before ELSE Press(before, Touches(t.w))
+        on == {i \in DOMAIN s.turns : t.w.b \in Touches(s.turns[i].w)}
         at == IF on = {} THEN 0 ELSE CHOOSE i \in on : \A j \in on : j <= i
-    IN IF IsText(t.w) /\ on # {} /\ IsText(turns[at].w) /\ turns[at].w.c = t.bf
-       THEN [turns EXCEPT ![at] = Joined(@, t)]
-       ELSE Append(turns, t)
+        open == IsText(t.w) /\ on # {} /\ IsText(s.turns[at].w)
+    IN IF open /\ s.turns[at].w.c = t.bf
+       THEN [s EXCEPT !.turns[at] = Joined(@, t)]
+       ELSE IF open /\ s.turns[at].held
+       THEN GiveUp([s EXCEPT !.turns = Append(Drop(@, at), t)], s.turns[at].w)
+       ELSE [s EXCEPT !.turns = Append(@, t)]
 
-\* Every turn that waits for nothing any more starts, in order.
+\* Every turn that waits for nothing any more starts, in order; s.turns has
+\* the ones that wait on.
 \* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::advance
-RECURSIVE Advance(_, _, _, _)
-Advance(turns, kept, way, q) ==
-    IF turns = <<>> THEN [way |-> way, turns |-> kept, queue |-> q]
-    ELSE LET w == Head(turns).w
-             ahead == {i \in DOMAIN kept : \/ IsText(kept[i].w)
-                                          \/ Disable # "OpHoldsBack"}
+RECURSIVE Advance(_, _)
+Advance(turns, s) ==
+    IF turns = <<>> THEN s
+    ELSE LET t == Head(turns)
+             w == t.w
+             ahead == {i \in DOMAIN s.turns : \/ IsText(s.turns[i].w)
+                                             \/ Disable # "OpHoldsBack"}
              waits == IF IsText(w)
-                      THEN w.b \in way \/ \E i \in ahead : w.b \in Touches(kept[i].w)
+                      THEN \/ t.held \/ w.b \in s.way
+                           \/ \E i \in ahead : w.b \in Touches(s.turns[i].w)
                       ELSE /\ Disable # "OpWaits"
-                           /\ \/ \E i \in DOMAIN kept : ~IsText(kept[i].w)
-                              \/ Touches(w) \cap way # {}
-         IN IF waits THEN Advance(Tail(turns), Append(kept, Head(turns)), way, q)
-            ELSE Advance(Tail(turns), kept, IF IsText(w) THEN way \cup {w.b} ELSE way, Append(q, w))
+                           /\ \/ \E i \in DOMAIN s.turns : ~IsText(s.turns[i].w)
+                              \/ Touches(w) \cap s.way # {}
+         IN Advance(Tail(turns),
+                    IF waits THEN [s EXCEPT !.turns = Append(@, t)]
+                    ELSE IF ~IsText(w) THEN [s EXCEPT !.queue = Append(@, w)]
+                    ELSE [s EXCEPT !.queue = Append(@, w), !.way = @ \cup {w.b},
+                                   !.sent[w.b] = IF Refuses THEN t ELSE @,
+                                   !.pressed = IF t.pressed THEN @ \cup {w.b} ELSE @])
+Go(s) == Advance(s.turns, [s EXCEPT !.turns = <<>>])
 
 RECURSIVE Submitted(_, _)
 Submitted(s, ts) ==
     IF ts = <<>> THEN s
     ELSE Submitted(IF Session = "direct" THEN [s EXCEPT !.queue = Append(@, Head(ts).w)]
-                   ELSE Advance(Enqueue(s.turns, Head(ts)), <<>>, s.way, s.queue),
+                   ELSE Go(Enqueue(s, Turn(Head(ts).w, Head(ts).bf))),
                    Tail(ts))
 
-Become(s) == queue' = s.queue /\ hold' = [way |-> s.way, turns |-> s.turns]
-Submit(ts) == Become(Submitted([way |-> hold.way, turns |-> hold.turns, queue |-> queue], ts))
+Now == [way |-> hold.way, turns |-> hold.turns, sent |-> hold.sent, pressed |-> hold.pressed,
+        told |-> hold.told, queue |-> queue]
+Become(s) == /\ queue' = s.queue
+             /\ hold' = [way |-> s.way, turns |-> s.turns, sent |-> s.sent, pressed |-> s.pressed,
+                         told |-> s.told]
+Submit(ts) == Become(Submitted(Now, ts))
+
+\* The editor writes ts and its caret leaves the given blocks.
+\* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::leave
+SubmitAndLeave(ts, blocks) ==
+    LET s == Submitted(Now, ts)
+    IN Become(IF Refuses /\ Disable # "LeavePresses" THEN Go(Press(s, blocks)) ELSE s)
+
+\* The text on its way to block b has its answer.
+\* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::landed
+Landed(b) == [Now EXCEPT !.way = @ \ {b}, !.sent[b] = NoTurn, !.pressed = @ \ {b}]
 
 -----------------------------------------------------------------------------
 (* The editor *)
@@ -242,7 +290,7 @@ FlushOf(b) ==
 
 BlurAway ==
     /\ Blur /\ ~stopped /\ mounted /\ Struct \notin {"split", "join"}
-    /\ Submit(FlushOf(focus))
+    /\ SubmitAndLeave(FlushOf(focus), {focus})
     /\ clock' = clock + 1
     /\ mounted' = FALSE
     /\ ech' = <<>>
@@ -277,7 +325,7 @@ FollowFocus ==
        IN /\ focus' = to
           /\ buf' = sc[to] /\ base' = sc[to] /\ last' = 0
           /\ ech' = IF EditorEcho = "delivered" THEN <<[c |-> sc[to], s |-> RowSeq(ss[to])]>> ELSE <<>>
-    /\ Submit(FlushOf(focus))
+    /\ SubmitAndLeave(FlushOf(focus), AllBlocks \ {focus'})
     /\ clock' = clock + 1
     /\ moved' = TRUE
     /\ UNCHANGED <<nk, home, stopped, mounted, create, born, ex, sc, ss, st, pch, pv, extDone,
@@ -341,10 +389,35 @@ TypeElsewhere ==
 Answer(b) ==
     /\ b \in hold.way /\ Disable # "Release"
     /\ \A i \in DOMAIN queue : ~(IsText(queue[i]) /\ queue[i].b = b)
-    /\ Become(Advance(hold.turns, <<>>, hold.way \ {b}, queue))
+    /\ Become(Go(Landed(b)))
     /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, clock, create, born, ex, sc,
                    ss, st, ech, pch, pv, extDone, extHome, dec, sop, moved, snap>>
 Release == \E b \in AllBlocks : Answer(b)
+
+\* The store refuses the text on its way and writes nothing. Modelling
+\* choice: the answer comes with the refusal.
+\* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::refused
+Refuse ==
+    /\ Refuses
+    /\ \E i \in 1..Len(queue) :
+        /\ Dispatch = "fifo" => i = 1
+        /\ IsText(queue[i])
+        /\ LET b == queue[i].b
+               s == [Landed(b) EXCEPT !.queue = Drop(@, i)]
+               mine == [hold.sent[b] EXCEPT !.pressed = b \in hold.pressed]
+               on == {j \in DOMAIN s.turns : b \in Touches(s.turns[j].w)}
+               at == IF on = {} THEN 0 ELSE CHOOSE j \in on : \A k \in on : j <= k
+               open == on # {} /\ IsText(s.turns[at].w)
+               onIt(t) == ~IsText(t.w) /\ b \in Touches(t.w)
+               ends == ~(open /\ s.turns[at].bf = mine.w.c) /\ (open \/ hold.sent[b].pressed)
+           IN /\ Become(Go(
+                    IF Disable = "KeepRefused" THEN s
+                    ELSE IF ends THEN GiveUp([s EXCEPT !.turns = SelectSeq(@, LAMBDA t : ~onIt(t))], mine.w)
+                    ELSE IF open THEN [s EXCEPT !.turns[at] = Joined(mine, @)]
+                    ELSE [s EXCEPT !.turns = <<[mine EXCEPT !.held = ~mine.pressed]>> \o @]))
+              /\ sop' = IF ends /\ \E j \in on : onIt(s.turns[j]) THEN "aborted" ELSE sop
+    /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, clock, create, born, ex, sc,
+                   ss, st, ech, pch, pv, extDone, extHome, dec, moved, snap>>
 
 -----------------------------------------------------------------------------
 (* The store *)
@@ -466,6 +539,7 @@ Next ==
     \/ ExternalWrite
     \/ TypeElsewhere
     \/ Release
+    \/ Refuse
     \/ Apply
     \/ ApplyDetachedCreate
     \/ DeliverPanel
@@ -476,7 +550,8 @@ Next ==
 \* spawned loops. FollowFocus, ApplyStrip, ApplyDetachedCreate: the
 \* foreground tasks that run them. Answer: whoever waits for an answer polls
 \* every write on its way (typed_writes/queue.rs:WriteQueue::drive), so each
-\* block has its own fairness. The user and the external writer get none.
+\* block has its own fairness. The user, the external writer and a refusal
+\* get none.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Apply) /\ WF_vars(DeliverEcho) /\ WF_vars(DeliverPanel)
@@ -508,6 +583,16 @@ Kept == extDone => (Disclosed \/ (/\ ExtChar \in Range(sc[extHome])
 
 ExternalWriteKept == <>[]stopped => <>[]Kept
 
+\* A typed key that is not in the store is still shown in its editor, or a
+\* notice named it.
+Accounted ==
+    \A k \in 1..nk :
+        \/ k \in Range(buf) \ Range(Canon(buf))
+        \/ ex[home[k]] /\ k \in Range(sc[home[k]])
+        \/ mounted /\ focus = home[k] /\ k \in Range(buf)
+        \/ k \in hold.told
+NoSilentLoss == <>[]stopped => <>[]Accounted
+
 StructuralOpLands == sop = "pending" ~> sop # "pending"
 
 NoClobber == [][\A b \in Blocks : st'[b] >= st[b]]_vars
@@ -530,6 +615,8 @@ PanelNeverMoves == \A b \in Blocks : pv[b].t = 0
 ExtLanded == extDone /\ \A i \in 1..Len(queue) : queue[i].k # "ext"
 NothingWaits == Len(hold.turns) = 0
 NoKeysJoin == \A i \in DOMAIN queue : Len(queue[i].keys) < 2
+NothingTold == hold.told = {}
+NothingHeld == \A i \in DOMAIN hold.turns : ~hold.turns[i].held
 NoOpWaits == \A i \in DOMAIN hold.turns : IsText(hold.turns[i].w)
 \* An external write that came after a key was typed lands before it.
 NoWriteOvertakesAWaitingKey ==
