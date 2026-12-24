@@ -57,15 +57,18 @@ enum Answer {
     FailBefore,
     /// An error that came after the text was written.
     FailAfter,
+    /// A panic before the text was written.
     Panic,
+    PanicAfter,
 }
 
-const ANSWERS: [Answer; 5] = [
+const ANSWERS: [Answer; 6] = [
     Answer::Accept,
     Answer::Refuse,
     Answer::FailBefore,
     Answer::FailAfter,
     Answer::Panic,
+    Answer::PanicAfter,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,6 +127,7 @@ fn event() -> impl Strategy<Value = Event> {
         1 => Just(Answer::FailBefore),
         1 => Just(Answer::FailAfter),
         1 => Just(Answer::Panic),
+        1 => Just(Answer::PanicAfter),
     ];
     let op = prop_oneof![
         3 => block().prop_map(Op::Indent),
@@ -189,7 +193,7 @@ impl StoreEngine {
                 Answer::FailBefore | Answer::FailAfter => {
                     Err(may_be_written(anyhow::anyhow!("the store fails")))
                 }
-                Answer::Panic => panic!("the store panics"),
+                Answer::Panic | Answer::PanicAfter => panic!("the store panics"),
             }
         }
         .boxed()
@@ -674,7 +678,10 @@ impl World {
             }
             store.waiting.remove(at)
         };
-        let written = matches!(answer, Answer::Accept | Answer::FailAfter);
+        let written = matches!(
+            answer,
+            Answer::Accept | Answer::FailAfter | Answer::PanicAfter
+        );
         match call {
             Call::Text {
                 block,
