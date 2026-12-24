@@ -188,3 +188,59 @@ fn settle(
         }),
     }
 }
+
+/// Example-based: they pin what the Loro dependency does, one call each. The
+/// orders and repetitions are generated in `holon-sharing`'s
+/// `waiting_edits_pbt`.
+#[cfg(test)]
+mod loro_facts {
+    use loro::ExportMode;
+
+    use super::*;
+
+    /// A doc that got the second of two edits, and the update with the first.
+    fn waiting_doc() -> (LoroDoc, Vec<u8>) {
+        let author = LoroDoc::new();
+        author.set_peer_id(1).unwrap();
+        author.get_map("m").insert("first", 1).unwrap();
+        author.commit();
+        let first = author.export(ExportMode::all_updates()).unwrap();
+        let after_first = author.oplog_vv();
+        author.get_map("m").insert("second", 1).unwrap();
+        author.commit();
+        let second = author.export(ExportMode::updates(&after_first)).unwrap();
+        let doc = LoroDoc::new();
+        let status = doc.import(&second).unwrap();
+        println!("the import of the second edit alone says {status:?}");
+        assert!(status.pending.is_some());
+        (doc, first)
+    }
+
+    #[test]
+    fn loro_keeps_waiting_edits_in_memory() {
+        let (doc, first) = waiting_doc();
+        assert_eq!(doc.get_map("m").len(), 0);
+        doc.import(&first).unwrap();
+        assert_eq!(doc.get_map("m").len(), 2);
+    }
+
+    #[test]
+    fn no_export_holds_waiting_edits() {
+        for (name, mode) in [
+            ("snapshot", ExportMode::Snapshot),
+            ("all updates", ExportMode::all_updates()),
+        ] {
+            let (doc, first) = waiting_doc();
+            let bytes = doc.export(mode).unwrap();
+            let reopened = LoroDoc::new();
+            let status = reopened.import(&bytes).unwrap();
+            assert_eq!(status.pending, None, "{name}");
+            reopened.import(&first).unwrap();
+            assert_eq!(
+                reopened.get_map("m").len(),
+                1,
+                "{name}: only the first edit"
+            );
+        }
+    }
+}
