@@ -187,8 +187,7 @@ Advance(turns, s) ==
     IF turns = <<>> THEN s
     ELSE LET t == Head(turns)
              w == t.w
-             ahead == {i \in DOMAIN s.turns : \/ IsText(s.turns[i].w)
-                                             \/ Disable # "OpHoldsBack"}
+             ahead == {i \in DOMAIN s.turns : IsText(s.turns[i].w) \/ Disable # "OpHoldsBack"}
              waits == IF IsText(w)
                       THEN \/ t.held \/ w.b \in s.way
                            \/ \E i \in ahead : w.b \in Touches(s.turns[i].w)
