@@ -1,0 +1,193 @@
+#!/usr/bin/python3
+"""Runs the checks of a justfile recipe side by side; scripts/side-by-side.sh calls it and describes the checks.
+
+    side-by-side.py <recipe> <red words> <seconds> <rows> (<name> <log> <last line> <count> <word>...)...
+
+Each check writes its own log. The logs are printed in list order, each with `PASS <name>` or `FAIL <name> (exit N)` after
+it; a check without words is a skipped one, whose log holds its skip line. A check is red when its exit is not 0, when it
+passes the time limit (exit 124), or when the last line of its output is not <last line>,
+where `*` stands for any text and `|` divides two forms.
+HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
+HOLON_CHECK_SECONDS: the time limit of each check, instead of <seconds>.
+INT, TERM and HUP end every check with all processes below it.
+"""
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+GRACE_SECONDS = 5
+TAIL_BYTES = 1 << 16
+stopped_by = []
+
+
+class Check:
+    def __init__(self, name, log, last, words):
+        self.name, self.log, self.last, self.words = name, log, last, words
+        self.verdict = None if words else "skip"
+
+
+def parse(args):
+    checks = []
+    while args:
+        name, log, last, count, *args = args
+        checks.append(Check(name, log, last, args[:int(count)]))
+        args = args[int(count):]
+    for what in ("name", "log"):
+        values = [getattr(check, what) for check in checks]
+        twice = sorted({v for v in values if values.count(v) > 1})
+        assert not twice, f"two checks have the same {what}: {twice}"
+    return checks
+
+
+def positive(variable, default):
+    value = os.environ.get(variable, str(default))
+    if not value.isdigit() or int(value) < 1:
+        sys.exit(f"{variable} must be a whole number from 1, got {value!r}")
+    return int(value)
+
+
+def processes_below(pids):
+    """The living processes below `pids`, and those of every process group that one of them leads."""
+    rows = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,stat="], check=True, stdout=subprocess.PIPE,
+                          universal_newlines=True).stdout.splitlines()
+    table = [(int(pid), int(ppid), int(pgid)) for pid, ppid, pgid, state in (row.split()[:4] for row in rows) if state[0] != "Z"]
+    found, size = set(pids), -1
+    while size != len(found):
+        size = len(found)
+        found |= {pid for pid, ppid, pgid in table if ppid in found or pgid in found}
+    return found & {pid for pid, _, _ in table}
+
+
+def send(pids, signum):
+    for pid in pids:
+        try:
+            os.kill(pid, signum)
+        except ProcessLookupError:
+            pass
+
+
+def end(running):
+    """Ends the checks and all processes below them: TERM, then KILL for those that stay."""
+    targets = processes_below(check.process.pid for check in running)
+    send(targets, signal.SIGTERM)
+    deadline = time.monotonic() + GRACE_SECONDS
+    while targets and time.monotonic() < deadline:
+        time.sleep(0.05)
+        for check in running:
+            check.process.poll()
+        targets = processes_below(targets)
+    send(targets, signal.SIGKILL)
+    for check in running:
+        check.process.wait()
+
+
+def start(check, seconds):
+    with open(check.log, "wb") as log:
+        check.process = subprocess.Popen(["bash", "-uo", "pipefail", "-c", '"$@"', "bash", *check.words],
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    check.deadline = time.monotonic() + seconds
+
+
+def ends_green(check):
+    with open(check.log, "rb") as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - TAIL_BYTES))
+        lines = [line for line in f.read().split(b"\n") if line.strip()]
+    green = "|".join(".*".join(map(re.escape, form.split("*"))) for form in check.last.split("|"))
+    return bool(lines) and re.fullmatch(green, lines[-1].decode(errors="replace").strip()) is not None
+
+
+def settle(check, recipe, seconds, over_time):
+    """Sets the verdict, and gives the log a line end and the reason that its own text does not show."""
+    code = check.process.returncode
+    code = 124 if over_time else 128 - code if code < 0 else code
+    reason = ""
+    if over_time:
+        reason = f"passed its time limit of {seconds} s"
+    elif code == 0 and not ends_green(check):
+        reason = f"exits 0, but its last line is not {check.last!r}"
+    check.verdict = f"FAIL {check.name} (exit {code})" if reason or code else f"PASS {check.name}"
+    with open(check.log, "rb+") as f:
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+        if reason:
+            f.write(f"{recipe}: {check.name} {reason}\n".encode())
+
+
+def end_group(check):
+    """Ends what an ended check left in its group, so nothing writes to its log any more."""
+    try:
+        os.killpg(check.process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):  # macOS answers PermissionError for a group of ended processes
+        pass
+
+
+def show(check):
+    with open(check.log, "rb") as log:
+        shutil.copyfileobj(log, sys.stdout.buffer)
+    if check.words:
+        sys.stdout.buffer.write(check.verdict.encode() + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def run(recipe, checks, rows, at_once, seconds):
+    """Runs and shows every check."""
+    waiting, running, shown = [check for check in checks if check.words], [], 0
+    try:
+        while shown < len(checks):
+            if stopped_by:
+                names = " ".join(check.name for check in running + waiting)
+                print(f"{recipe}: stopped by signal {stopped_by[0]}, without a verdict: {names}", flush=True)
+                sys.exit(128 + stopped_by[0])
+            for check in list(running):
+                over_time = check.process.poll() is None
+                if over_time and time.monotonic() < check.deadline:
+                    continue
+                if over_time:
+                    end([check])
+                running.remove(check)
+                end_group(check)
+                settle(check, recipe, seconds, over_time)
+            for check in list(waiting):
+                busy = {other.name for other in running}
+                if len(running) < at_once and not any(check.name in row and busy & row for row in rows):
+                    start(check, seconds)
+                    waiting.remove(check)
+                    running.append(check)
+            while shown < len(checks) and checks[shown].verdict:
+                show(checks[shown])
+                shown += 1
+            time.sleep(0.02)
+    finally:
+        if running:
+            end(running)
+
+
+def main():
+    recipe, red_words, seconds, rows, *rest = sys.argv[1:]
+    checks = parse(rest)
+    rows = [set(row.split()) for row in rows.split(";") if row]
+    unknown = sorted(set().union(*rows) - {check.name for check in checks})
+    if unknown:
+        sys.exit(f"{recipe}: a row names no check: {' '.join(unknown)}")
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda got, _: stopped_by.append(got))
+    # Half of the cores: a gate runs two recipes at the same time.
+    run(recipe, checks, rows, positive("HOLON_CHECKS_AT_ONCE", max(1, os.cpu_count() // 2)),
+        positive("HOLON_CHECK_SECONDS", seconds))
+    red = [check.name for check in checks if check.verdict.startswith("FAIL")]
+    if red:
+        print(f"{recipe}: {red_words}: {' '.join(red)}")
+        return 1
+    skipped = sum(check.verdict == "skip" for check in checks)
+    print(f"{recipe}: {len(checks) - skipped} passed, {skipped} skipped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
