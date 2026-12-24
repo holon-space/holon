@@ -12007,7 +12007,7 @@ impl FileSyncController {
                 return Ok(true);
             }
             Err(_) => {
-                self.on_file_changed(path).await?;
+                let _ = self.on_file_changed(path).await?;
                 return Ok(false);
             }
         };
@@ -12017,7 +12017,7 @@ impl FileSyncController {
         // Stamp signature *before* the read so the next poll skips this
         // path; the net reads it and ingests only bytes that left the base.
         self.disk_signatures.insert(canonical.clone(), sig);
-        self.on_file_changed(path).await?;
+        let _ = self.on_file_changed(path).await?;
         Ok(true)
     }
 
