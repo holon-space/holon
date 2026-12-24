@@ -16,14 +16,17 @@ use holon_api::OpOrigin;
 use holon_api::OperationEngine;
 use holon_api::SnapshotBlock;
 use holon_api::SystemClock;
+use holon_api::UndoOutcome;
 use holon_api::Value;
 use holon_core::cell_registry::EntityCellRegistry;
 use holon_core::cell_registry::EntityCellRegistryExt;
 use holon_frontend::editor_view_model::EditorViewModel;
+use holon_integration_tests::TestEnvironment;
 use holon_loro::DocScope;
 use holon_loro::LoroBlockOperations;
 use holon_loro::LoroDocument;
 use holon_loro::LoroDocumentStore;
+use holon_loro::WriteOrigin;
 use holon_loro::block_cell_registry::BlockCellRegistry;
 use holon_loro::snapshot_blocks_from_doc;
 use holon_loro_wiring::loro_block_query_source::loro_operation_engine;
@@ -42,6 +45,8 @@ enum Kind {
     Plain,
     /// A normal block whose editor holds a Loro cell.
     Cell,
+    /// A block of source code.
+    Source,
 }
 
 /// What the editor shows after a sync brought the other device's letters.
@@ -121,13 +126,21 @@ fn task_state(block: &SnapshotBlock) -> Option<String> {
         .filter(|state| !state.is_empty())
 }
 
+/// A writer whose steps are not in the person's undo history.
+fn agent() -> OpOrigin {
+    OpOrigin::Agent {
+        session_id: "session".into(),
+        tool_call_id: "call".into(),
+    }
+}
+
 async fn run_op(engine: &dyn OperationEngine, op: &str, params: &[(&str, &str)]) {
     let params = params
         .iter()
         .map(|(k, v)| (Arc::from(*k), Value::String(v.to_string())))
         .collect();
     engine
-        .execute_operation(&EntityName::new("block"), op, params, OpOrigin::User)
+        .execute_operation(&EntityName::new("block"), op, params, agent())
         .await
         .unwrap_or_else(|e| panic!("{op}: {e:#}"));
 }
@@ -198,6 +211,43 @@ impl Device {
         device
     }
 
+    /// The person's text becomes `line`.
+    async fn types_line(&mut self, line: &str) {
+        let intent = self
+            .vm
+            .apply_local_edit(line)
+            .expect("the editor takes the text");
+        if let Some(intent) = intent {
+            holon_frontend::execute_gesture(self.engine.as_ref(), intent)
+                .await
+                .unwrap_or_else(|e| panic!("writing {line:?}: {e:#}"));
+        }
+    }
+
+    /// The text of the editor without the keyword of a task.
+    fn body(&self, kind: Kind) -> String {
+        let line = self.vm.buffer();
+        match kind {
+            // An emptied task shows no space behind its keyword.
+            Kind::Task => line
+                .split_once(' ')
+                .map_or(String::new(), |(_, body)| body.to_string()),
+            _ => line.to_string(),
+        }
+    }
+
+    /// The person's text behind the keyword becomes `body`.
+    async fn types(&mut self, kind: Kind, body: &str) {
+        let line = match kind {
+            Kind::Task => {
+                let keyword = self.vm.buffer().split(' ').next().expect("a keyword");
+                format!("{keyword} {body}")
+            }
+            _ => body.to_string(),
+        };
+        self.types_line(&line).await;
+    }
+
     fn show_stored(&mut self) {
         let block = stored(&self.doc);
         let marks = block.block.marks.clone().unwrap_or_default();
@@ -223,15 +273,7 @@ impl Device {
                 text.remove(self.caret);
             }
         }
-        let intent = self
-            .vm
-            .apply_local_edit(&text)
-            .expect("the editor takes the key");
-        if let Some(intent) = intent {
-            holon_frontend::execute_gesture(self.engine.as_ref(), intent)
-                .await
-                .unwrap_or_else(|e| panic!("writing {text:?}: {e:#}"));
-        }
+        self.types_line(&text).await;
     }
 
     /// The letter of the word left of the caret.
@@ -247,7 +289,7 @@ fn sync(devices: &[Device; 2]) {
     devices[1].doc.apply_update(&from_first).expect("import");
 }
 
-async fn two_devices(case: &Case) -> [Device; 2] {
+async fn two_devices(kind: Kind, content: &str) -> [Device; 2] {
     let first = open_store().await;
     let no_parent = EntityUri::no_parent().to_string();
     let engine = first.engine.as_ref();
@@ -264,11 +306,19 @@ async fn two_devices(case: &Case) -> [Device; 2] {
         &[
             ("id", TYPED),
             ("parent_id", PAGE),
-            ("content", &case.content()),
+            ("content", content),
+            (
+                "content_type",
+                if kind == Kind::Source {
+                    "source"
+                } else {
+                    "text"
+                },
+            ),
         ],
     )
     .await;
-    if case.kind == Kind::Task {
+    if kind == Kind::Task {
         run_op(
             engine,
             "set_field",
@@ -281,14 +331,11 @@ async fn two_devices(case: &Case) -> [Device; 2] {
         .doc
         .apply_update(&first.doc.export_snapshot().expect("snapshot"))
         .expect("import");
-    [
-        Device::focus(first, case.kind),
-        Device::focus(second, case.kind),
-    ]
+    [Device::focus(first, kind), Device::focus(second, kind)]
 }
 
 async fn type_on_two_devices(case: &Case) -> TestCaseResult {
-    let mut devices = two_devices(case).await;
+    let mut devices = two_devices(case.kind, &case.content()).await;
     let keyword = if case.kind == Kind::Task { "TODO " } else { "" };
     let word_start = keyword.len() + case.before.len();
     let mut left: Vec<char> = case.word.chars().collect();
@@ -378,12 +425,16 @@ async fn type_on_two_devices(case: &Case) -> TestCaseResult {
     Ok(())
 }
 
-fn check(case: &Case) -> TestCaseResult {
+fn block_on<T>(work: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime")
-        .block_on(type_on_two_devices(case))
+        .block_on(work)
+}
+
+fn check(case: &Case) -> TestCaseResult {
+    block_on(type_on_two_devices(case))
 }
 
 /// A cell writes at the positions of the editor's text, so its editor is
@@ -450,5 +501,597 @@ fn each_letter_typed_on_two_devices_is_stored_once() {
 
     proptest!(ProptestConfig::with_cases(96), |(case in a_case())| {
         check(&case)?;
+    });
+}
+
+/// One step of a written-out scene. A text is the block's text behind the
+/// keyword of a task, in the syntax the editor shows.
+#[derive(Debug)]
+enum Step {
+    /// The person makes the text of the editor this one.
+    Types(&'static str),
+    /// The same for the whole line of the editor, its keyword too.
+    TypesLine(&'static str),
+    /// The person at the other device does it, in its stored text.
+    PeerTypes(&'static str),
+    /// The other device gives the task this state.
+    PeerSetsState(&'static str),
+    /// An agent writes the whole text on the person's device.
+    AgentWrites(&'static str),
+    Sync,
+    /// The editor takes over the stored text.
+    Shows,
+    Undo(UndoOutcome),
+    Redo(UndoOutcome),
+    /// What the person's device holds now.
+    Stored(&'static str),
+    State(Option<&'static str>),
+}
+
+/// The block's text in the syntax the editor shows.
+fn source(block: &SnapshotBlock) -> String {
+    holon_org_format::render_inline_marks(
+        &block.block.content,
+        block.block.marks.as_deref().unwrap_or_default(),
+    )
+}
+
+async fn play(kind: Kind, content: &str, steps: &[Step]) -> Result<(), String> {
+    use Step::*;
+    let mut devices = two_devices(kind, content).await;
+    for (n, step) in steps.iter().enumerate() {
+        let mine = &mut devices[0];
+        match step {
+            Types(body) => mine.types(kind, body).await,
+            TypesLine(line) => mine.types_line(line).await,
+            PeerTypes(body) => {
+                devices[1].show_stored();
+                devices[1].types(kind, body).await;
+            }
+            PeerSetsState(state) => {
+                run_op(
+                    devices[1].engine.as_ref(),
+                    "set_field",
+                    &[("id", TYPED), ("field", "task_state"), ("value", state)],
+                )
+                .await;
+            }
+            AgentWrites(text) => {
+                run_op(
+                    mine.engine.as_ref(),
+                    "set_field",
+                    &[("id", TYPED), ("field", "content"), ("value", text)],
+                )
+                .await;
+            }
+            Sync => sync(&devices),
+            Shows => mine.show_stored(),
+            Undo(expected) | Redo(expected) => {
+                let outcome = match step {
+                    Undo(_) => mine.engine.undo().await,
+                    _ => mine.engine.redo().await,
+                }
+                .map_err(|e| format!("step {n} {step:?}: {e:#}"))?;
+                // The gesture ends with a new seed of the focused editor.
+                mine.show_stored();
+                if outcome != *expected {
+                    let held = source(&stored(&mine.doc));
+                    return Err(format!("step {n} {step:?}: {outcome:?}, stored {held:?}"));
+                }
+            }
+            Stored(expected) => {
+                let held = source(&stored(&mine.doc));
+                if held != *expected {
+                    return Err(format!("step {n}: {held:?} is stored, not {expected:?}"));
+                }
+            }
+            State(expected) => {
+                let state = task_state(&stored(&mine.doc));
+                if state.as_deref() != *expected {
+                    return Err(format!(
+                        "step {n}: the state is {state:?}, not {expected:?}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+type Scene = (&'static str, &'static [Kind], &'static str, Vec<Step>);
+
+/// Each scene names one order of events between a person's keys, another
+/// writer of the same text, and undo or redo.
+fn scenes() -> Vec<Scene> {
+    use Step::*;
+    use UndoOutcome::Applied;
+    use UndoOutcome::NoChange;
+    const LINES: &[Kind] = &[Kind::Task, Kind::Plain];
+    const ALL: &[Kind] = &[Kind::Task, Kind::Plain, Kind::Source];
+    const TASK: &[Kind] = &[Kind::Task];
+    const HELP: &str = "say help now";
+    vec![
+        (
+            "undo and redo beside the other device's letters",
+            ALL,
+            HELP,
+            vec![
+                Types("say helpa now"),
+                PeerTypes("say Zhelp now"),
+                Sync,
+                Stored("say Zhelpa now"),
+                Undo(Applied),
+                Stored("say Zhelp now"),
+                Redo(Applied),
+                Stored("say Zhelpa now"),
+            ],
+        ),
+        (
+            "undo of a letter that the other device erased",
+            ALL,
+            HELP,
+            vec![
+                Types("say help no"),
+                Types("say helpa no"),
+                Sync,
+                PeerTypes("say help no"),
+                Sync,
+                Undo(NoChange),
+                Stored("say help no"),
+                Undo(Applied),
+                Stored("say help now"),
+            ],
+        ),
+        (
+            "joined keys, the editor keeps its own text",
+            &[Kind::Plain, Kind::Source],
+            HELP,
+            vec![
+                Types("say helpa now"),
+                PeerTypes("say Zhelp now"),
+                Sync,
+                Types("say helpab now"),
+                Undo(Applied),
+                Stored("say Zhelp now"),
+                Redo(Applied),
+                Stored("say Zhelpab now"),
+            ],
+        ),
+        (
+            "joined keys, the editor took over the other device's letters",
+            &[Kind::Plain, Kind::Source],
+            HELP,
+            vec![
+                Types("say helpa now"),
+                PeerTypes("say Zhelp now"),
+                Sync,
+                Shows,
+                Types("say Zhelpab now"),
+                Undo(Applied),
+                Stored("say Zhelp now"),
+                Redo(Applied),
+                Stored("say Zhelpab now"),
+            ],
+        ),
+        (
+            "an agent replaces the text between two keys, the editor shows it",
+            ALL,
+            HELP,
+            vec![
+                Types("say helpa now"),
+                AgentWrites("XY"),
+                Shows,
+                Types("XYb"),
+                Undo(Applied),
+                Stored("XY"),
+            ],
+        ),
+        (
+            "an agent replaces the text between two keys, the editor keeps its own",
+            ALL,
+            HELP,
+            vec![
+                Types("say helpa now"),
+                AgentWrites("XY"),
+                Types("say helpab now"),
+                Undo(Applied),
+                Stored("XY"),
+            ],
+        ),
+        (
+            "a selection is replaced in which the other device typed",
+            ALL,
+            HELP,
+            vec![
+                PeerTypes("say heZlp now"),
+                Sync,
+                Types("say Q now"),
+                // The letters come back together, at the place of the Q.
+                Undo(Applied),
+                Stored("say helpZ now"),
+            ],
+        ),
+        (
+            "the other device erased the word",
+            ALL,
+            HELP,
+            vec![
+                PeerTypes("say now"),
+                Sync,
+                Types("say helpa now"),
+                Undo(Applied),
+                Stored("say now"),
+            ],
+        ),
+        (
+            "a mark behind the place where the other device typed",
+            LINES,
+            "say help ~now~",
+            vec![
+                PeerTypes("Zsay help ~now~"),
+                Sync,
+                Types("say helpa ~now~"),
+                Stored("Zsay helpa ~now~"),
+                Undo(Applied),
+                Stored("Zsay help ~now~"),
+            ],
+        ),
+        (
+            "undo of an erased letter in a mark",
+            LINES,
+            "say ~help~ now",
+            vec![
+                Types("say ~hel~ now"),
+                PeerTypes("Zsay ~help~ now"),
+                Sync,
+                Stored("Zsay ~hel~ now"),
+                Undo(Applied),
+                Stored("Zsay ~help~ now"),
+            ],
+        ),
+        (
+            "the person changes the keyword that the other device changed too",
+            TASK,
+            HELP,
+            vec![
+                PeerSetsState("DONE"),
+                Sync,
+                TypesLine("DOING say help now"),
+                State(Some("DOING")),
+                Stored(HELP),
+            ],
+        ),
+        (
+            "the person takes the keyword out",
+            TASK,
+            HELP,
+            vec![TypesLine("say help now"), State(None), Stored(HELP)],
+        ),
+        (
+            "undo of a changed keyword and letter",
+            TASK,
+            HELP,
+            vec![
+                TypesLine("DOING say helpa now"),
+                State(Some("DOING")),
+                Undo(Applied),
+                State(Some("TODO")),
+                Stored(HELP),
+                Redo(Applied),
+                State(Some("DOING")),
+                Stored("say helpa now"),
+            ],
+        ),
+    ]
+}
+
+/// Example-based: each scene is one order of events that random steps reach
+/// too rarely to count on; `undo_takes_back_only_the_persons_letters` draws the
+/// orders around them.
+#[test]
+fn undo_scenes_beside_another_writer() {
+    let mut failed = Vec::new();
+    for (name, kinds, content, steps) in scenes() {
+        for &kind in kinds {
+            let result = block_on(play(kind, content, &steps));
+            let verdict = if result.is_ok() { "green" } else { "red" };
+            println!("[scene] {verdict} {kind:?}: {name}");
+            if let Err(e) = result {
+                failed.push(format!("{kind:?}: {name}: {e}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "scenes:\n{}", failed.join("\n"));
+}
+
+/// One drawn step; a place counts letters of the text the writer sees.
+#[derive(Debug, Clone)]
+enum Draw {
+    Letter(prop::sample::Index),
+    /// Erase one or more letters, and type one letter for them or none.
+    Erase(prop::sample::Index, usize, bool),
+    PeerLetter(prop::sample::Index),
+    PeerErase(prop::sample::Index),
+    Sync,
+    Shows,
+    Undo,
+    Redo,
+}
+
+fn a_draw() -> impl Strategy<Value = Draw> {
+    let at = any::<prop::sample::Index>;
+    prop_oneof![
+        5 => at().prop_map(Draw::Letter),
+        3 => (at(), 1usize..=3, any::<bool>())
+            .prop_map(|(at, len, typed)| Draw::Erase(at, len, typed)),
+        2 => at().prop_map(Draw::PeerLetter),
+        2 => at().prop_map(Draw::PeerErase),
+        3 => Just(Draw::Sync),
+        2 => Just(Draw::Shows),
+        3 => Just(Draw::Undo),
+        1 => Just(Draw::Redo),
+    ]
+}
+
+/// Which letters each side typed or erased. Every letter is there one time, so
+/// a letter names itself.
+#[derive(Default)]
+struct Touched {
+    typed: Vec<char>,
+    erased: Vec<char>,
+    peer_typed: usize,
+    peer_erased: Vec<char>,
+}
+
+fn held(device: &Device) -> String {
+    stored(&device.doc).block.content
+}
+
+/// One undo or redo: only letters that the person typed or erased move, none
+/// is doubled, and the outcome says if the text changed.
+async fn step_back(device: &mut Device, touched: &Touched, redo: bool) -> Result<bool, String> {
+    let before = held(device);
+    let outcome = if redo {
+        device.engine.redo().await
+    } else {
+        device.engine.undo().await
+    }
+    .map_err(|e| format!("redo {redo}: {e:#}"))?;
+    device.show_stored();
+    let after = held(device);
+    let others = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !touched.typed.contains(c) && !touched.erased.contains(c))
+            .collect()
+    };
+    if others(&before) != others(&after) {
+        return Err(format!(
+            "redo {redo}: letters the person never touched changed: {before:?} to {after:?}"
+        ));
+    }
+    let mut letters: Vec<char> = after.chars().collect();
+    letters.sort_unstable();
+    if letters.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(format!("redo {redo}: a letter is doubled: {after:?}"));
+    }
+    let expected = if before == after {
+        [UndoOutcome::NoChange, UndoOutcome::Empty]
+    } else {
+        [UndoOutcome::Applied, UndoOutcome::Applied]
+    };
+    if !expected.contains(&outcome) {
+        return Err(format!(
+            "redo {redo}: {outcome:?} for {before:?} to {after:?}"
+        ));
+    }
+    Ok(outcome != UndoOutcome::Empty)
+}
+
+/// Undo or redo to the end of the history.
+async fn all_back(device: &mut Device, touched: &Touched, redo: bool) -> Result<(), String> {
+    for _ in 0..=touched.typed.len() + touched.erased.len() {
+        if !step_back(device, touched, redo).await? {
+            return Ok(());
+        }
+    }
+    Err(format!("redo {redo}: the history has more steps than keys"))
+}
+
+async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
+    const WORD: &str = "help";
+    let mut devices = two_devices(kind, WORD).await;
+    let mut touched = Touched::default();
+    for draw in draws {
+        let [mine, peer] = &mut devices;
+        let mut body: Vec<char> = mine.body(kind).chars().collect();
+        match draw {
+            Draw::Letter(at) => {
+                let letter = typed_letter(0, touched.typed.len());
+                body.insert(at.index(body.len() + 1), letter);
+                touched.typed.push(letter);
+                mine.types(kind, &String::from_iter(body)).await;
+            }
+            Draw::Erase(at, len, typed) if !body.is_empty() => {
+                let start = at.index(body.len());
+                let end = body.len().min(start + len);
+                let letter = typed.then(|| typed_letter(0, touched.typed.len()));
+                touched.erased.extend(body.splice(start..end, letter));
+                touched.typed.extend(letter);
+                mine.types(kind, &String::from_iter(body)).await;
+            }
+            Draw::PeerLetter(at) => {
+                peer.show_stored();
+                let mut body: Vec<char> = peer.body(kind).chars().collect();
+                body.insert(
+                    at.index(body.len() + 1),
+                    typed_letter(1, touched.peer_typed),
+                );
+                touched.peer_typed += 1;
+                peer.types(kind, &String::from_iter(body)).await;
+            }
+            Draw::PeerErase(at) => {
+                peer.show_stored();
+                let mut body: Vec<char> = peer.body(kind).chars().collect();
+                if !body.is_empty() {
+                    touched.peer_erased.push(body.remove(at.index(body.len())));
+                    peer.types(kind, &String::from_iter(body)).await;
+                }
+            }
+            Draw::Erase(..) => {}
+            Draw::Sync => sync(&devices),
+            Draw::Shows => mine.show_stored(),
+            Draw::Undo => drop(step_back(mine, &touched, false).await?),
+            Draw::Redo => drop(step_back(mine, &touched, true).await?),
+        }
+    }
+    sync(&devices);
+
+    let mine = &mut devices[0];
+    all_back(mine, &touched, true).await?;
+    let newest = held(mine);
+    all_back(mine, &touched, false).await?;
+    let oldest = held(mine);
+    let peers = (0..touched.peer_typed).map(|n| typed_letter(1, n));
+    for letter in WORD.chars().chain(peers) {
+        // A letter that both erased can come back or stay away.
+        let there = oldest.contains(letter);
+        let erased = touched.peer_erased.contains(&letter);
+        if there == erased && !(erased && touched.erased.contains(&letter)) {
+            return Err(format!("{letter:?} after the last undo: {oldest:?}"));
+        }
+    }
+    if let Some(left) = touched.typed.iter().find(|c| oldest.contains(**c)) {
+        return Err(format!("{left:?} is left after the last undo: {oldest:?}"));
+    }
+    all_back(mine, &touched, true).await?;
+    let again = held(mine);
+    let settled = |text: &str| -> Vec<char> {
+        let mut letters: Vec<char> = text
+            .chars()
+            .filter(|c| !touched.peer_erased.contains(c))
+            .collect();
+        letters.sort_unstable();
+        letters
+    };
+    if settled(&newest) != settled(&again) {
+        return Err(format!("undone and redone: {newest:?} became {again:?}"));
+    }
+    if touched.peer_typed == 0 && touched.peer_erased.is_empty() {
+        if oldest != WORD || newest != again {
+            return Err(format!(
+                "one person alone: {newest:?}, undone {oldest:?}, redone {again:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn undo_takes_back_only_the_persons_letters() {
+    let kinds = prop::sample::select(vec![Kind::Task, Kind::Plain, Kind::Source]);
+    proptest!(ProptestConfig::with_cases(192), |(
+        kind in kinds,
+        draws in prop::collection::vec(a_draw(), 1..=20),
+    )| {
+        block_on(undo_among(kind, &draws)).map_err(TestCaseError::fail)?;
+    });
+}
+
+const TWO_BLOCKS: &str = "\
+#+TITLE: Vault
+#+ID: typing-page
+
+* say help now
+:PROPERTIES:
+:ID: typing-block
+:END:
+* gone soon
+:PROPERTIES:
+:ID: deleted-block
+:END:
+";
+
+/// Example-based: one order of events, in the desktop composition, whose undo
+/// reads the live row before it replays a step.
+#[test]
+fn undo_goes_on_past_a_key_in_a_block_that_the_other_device_deleted() {
+    const DELETED: &str = "block:deleted-block";
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime"),
+    );
+    rt.clone().block_on(async {
+        let env = TestEnvironment::new(rt).expect("TestEnvironment::new");
+        env.write_org_file("vault.org", TWO_BLOCKS)
+            .await
+            .expect("write vault.org");
+        env.start_app(true).await.expect("start_app");
+        env.settle().await;
+        for (id, before, text) in [
+            (TYPED, "say help now", "say helpa now"),
+            (DELETED, "gone soon", "goneb soon"),
+        ] {
+            let mut vm = EditorViewModel::new(
+                Vec::new(),
+                Vec::new(),
+                HashMap::from([("id".to_string(), Value::String(id.into()))]),
+                "content".into(),
+                String::new(),
+            );
+            vm.set_task_vocabulary(TaskKeywordVocabulary::default());
+            let seed = vm.project_authority(before, &[], None);
+            let seq = vm.last_local_seq();
+            vm.set_buffer_from_authority(&seed, seq);
+            let intent = vm
+                .apply_local_edit(text)
+                .expect("the key")
+                .expect("a write");
+            holon_frontend::execute_gesture(env.engine().as_ref(), intent)
+                .await
+                .expect("write the key");
+        }
+        env.settle().await;
+
+        let doc = env
+            .loro_doc_store()
+            .expect("a Loro session")
+            .read()
+            .await
+            .get_doc(DocScope::Global)
+            .await
+            .expect("global doc");
+        let peer = open_store().await;
+        peer.doc
+            .apply_update(&doc.export_snapshot().expect("snapshot"))
+            .expect("import");
+        run_op(
+            peer.engine.as_ref(),
+            "set_field",
+            &[
+                ("id", TYPED),
+                ("field", "content"),
+                ("value", "say Zhelpa now"),
+            ],
+        )
+        .await;
+        run_op(peer.engine.as_ref(), "delete", &[("id", DELETED)]).await;
+        doc.apply_update_with_origin(
+            WriteOrigin::SyncImport,
+            &peer.doc.export_snapshot().expect("snapshot"),
+        )
+        .expect("import");
+        env.settle().await;
+
+        let first = env.engine().undo().await.expect("undo");
+        assert!(
+            matches!(first, UndoOutcome::StaleDropped { .. }),
+            "the undo of a key in a deleted block says so: {first:?}"
+        );
+        let second = env.engine().undo().await.expect("undo");
+        assert_eq!(second, UndoOutcome::Applied);
+        assert_eq!(stored(&doc).block.content, "say Zhelp now");
     });
 }
