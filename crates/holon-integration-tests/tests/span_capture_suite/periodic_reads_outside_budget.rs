@@ -15,6 +15,7 @@ use std::time::Instant;
 use holon::storage::turso::TursoBackend;
 use holon_api::clock::TestClock;
 use holon_api::lifecycle::SessionShutdown;
+use holon_api::periodic::PERIODIC_TASK_ATTR;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
@@ -61,9 +62,12 @@ fn clock_ticks_inside_a_window_are_not_counted_as_its_reads() {
                 .spans_named("query")
                 .iter()
                 .filter(|s| {
-                    s.attributes
-                        .iter()
-                        .any(|kv| kv.key.as_str() == "sql" && kv.value.as_str() == TICK_READ)
+                    let has = |key: &str, value: &str| {
+                        s.attributes
+                            .iter()
+                            .any(|kv| kv.key.as_str() == key && kv.value.as_str() == value)
+                    };
+                    has("sql", TICK_READ) && has(PERIODIC_TASK_ATTR, "clock-scheduler")
                 })
                 .count();
             if ticks >= TICKS_IN_WINDOW {

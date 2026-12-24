@@ -19,4 +19,5 @@ mod periodic_reads_outside_budget;
 mod region_writeback_loss;
 mod render_requirement_manifest;
 mod split_doc_root_idless_duplicates;
+mod statement_window_membership;
 mod substrate_corruption_faults;

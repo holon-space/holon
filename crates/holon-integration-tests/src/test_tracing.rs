@@ -103,8 +103,60 @@ pub struct ProblemsForJudge {
 /// Shared, resettable sink for captured problems.
 type ProblemSink = Arc<Mutex<ProblemWindow>>;
 
-/// Shared, resettable sink for finished spans — one per [`TestScope`].
-type SpanSink = Arc<Mutex<Vec<SpanData>>>;
+/// Shared, resettable span window — one per [`TestScope`].
+type SpanSink = Arc<Mutex<SpanWindow>>;
+
+const SQL_SPAN_NAMES: [&str; 4] = ["query", "execute", "execute_ddl", "execute_ddl_with_deps"];
+const HARNESS_PROBE_SPAN: &str = "pbt.harness_probe";
+
+/// Spans that count in the window that ISSUED them. The SQL actor holds a
+/// handle on its caller's span until after it answered, so these spans, and
+/// the probe above them, can end after the caller opened its next window.
+fn counts_when_issued(name: &str) -> bool {
+    SQL_SPAN_NAMES.contains(&name) || name == HARNESS_PROBE_SPAN
+}
+
+#[derive(Default)]
+struct SpanWindow {
+    /// Every span that ended in this window, in that order.
+    finished: Vec<SpanData>,
+    /// Every [`counts_when_issued`] span that began in this window.
+    issued: Vec<IssuedSpan>,
+}
+
+struct IssuedSpan {
+    span: SpanData,
+    ended: bool,
+}
+
+impl SpanWindow {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The spans this window is charged for. One that still runs lasts until
+    /// now.
+    fn charged(&self) -> Vec<SpanData> {
+        let now = std::time::SystemTime::now();
+        let finished = self
+            .finished
+            .iter()
+            .filter(|s| !counts_when_issued(&s.name))
+            .cloned();
+        let issued = self.issued.iter().map(|issued| {
+            let mut span = issued.span.clone();
+            if !issued.ended {
+                span.end_time = now;
+            }
+            span
+        });
+        finished.chain(issued).collect()
+    }
+}
+
+/// The window each running [`counts_when_issued`] span was issued in.
+static RUNNING_ISSUED: std::sync::LazyLock<Mutex<HashMap<opentelemetry::trace::SpanId, SpanSink>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 /// A `tracing` layer that routes every ERROR- and WARN-level EVENT to the scope
 /// owning the emitting thread. Events (not spans) are what `tracing::error!(…)`
@@ -254,7 +306,7 @@ pub fn begin_test_scope() -> TestScope {
         let scope = TestScope(reg.next_id);
         reg.sinks.insert(scope, ProblemSink::default());
         reg.warns.insert(scope, ProblemSink::default());
-        reg.spans.insert(scope, Arc::new(Mutex::new(Vec::new())));
+        reg.spans.insert(scope, SpanSink::default());
         reg.threads.insert(me, ThreadRole::Driver(scope));
         bump_registry_generation();
         scope
@@ -458,11 +510,9 @@ thread_local! {
     static SPAN_SINK_CACHE: RefCell<Option<(u64, Option<SpanSink>)>> = const { RefCell::new(None) };
 }
 
-/// File a finished span into the window of the scope owning the emitting
-/// thread. Spans that belong to nobody are counted, not charged.
-fn route_span(span: SpanData) {
+fn span_sink() -> Option<SpanSink> {
     let generation = REGISTRY_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-    let sink = SPAN_SINK_CACHE.with(|cache| {
+    SPAN_SINK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         match &*cache {
             Some((cached_gen, sink)) if *cached_gen == generation => sink.clone(),
@@ -472,9 +522,57 @@ fn route_span(span: SpanData) {
                 sink
             }
         }
-    });
-    match sink {
-        Some(sink) => sink.lock().expect("span window lock poisoned").push(span),
+    })
+}
+
+/// File a span that begins into the window of the scope owning the issuing
+/// thread. Spans that belong to nobody are counted, not charged.
+fn route_issued_span(span: SpanData) {
+    let Some(sink) = span_sink() else {
+        UNATTRIBUTED_SPANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
+    RUNNING_ISSUED
+        .lock()
+        .expect("running issued spans poisoned")
+        .insert(span.span_context.span_id(), sink.clone());
+    sink.lock()
+        .expect("span window lock poisoned")
+        .issued
+        .push(IssuedSpan { span, ended: false });
+}
+
+/// File a finished span into the window of the scope owning the emitting
+/// thread, and complete it in the window that issued it unless that window
+/// was reset since. Spans that belong to nobody are counted, not charged.
+fn route_span(span: SpanData) {
+    let id = span.span_context.span_id();
+    let issued_in = RUNNING_ISSUED
+        .lock()
+        .expect("running issued spans poisoned")
+        .remove(&id);
+    if let Some(window) = issued_in {
+        let mut window = window.lock().expect("span window lock poisoned");
+        let issued = window
+            .issued
+            .iter_mut()
+            .rev()
+            .find(|issued| issued.span.span_context.span_id() == id);
+        if let Some(issued) = issued {
+            *issued = IssuedSpan {
+                span: span.clone(),
+                ended: true,
+            };
+        }
+    }
+    match span_sink() {
+        Some(sink) => sink
+            .lock()
+            .expect("span window lock poisoned")
+            .finished
+            .push(span),
+        // An issued span was counted when it began.
+        None if counts_when_issued(&span.name) => {}
         None => {
             UNATTRIBUTED_SPANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -528,6 +626,9 @@ impl opentelemetry_sdk::trace::SpanProcessor for ScopeRoutingProcessor {
         }
         if let Some(HarnessProbe(probe)) = cx.get::<HarnessProbe>() {
             span.set_attribute(opentelemetry::KeyValue::new(HARNESS_PROBE_ATTR, *probe));
+        }
+        if let Some(issued) = span.exported_data().filter(|s| counts_when_issued(&s.name)) {
+            route_issued_span(issued);
         }
     }
 
@@ -915,7 +1016,15 @@ impl SpanCollector {
         scope_spans(current_scope())
             .lock()
             .expect("span window lock poisoned")
+            .finished
             .clone()
+    }
+
+    fn charged_spans(&self) -> Vec<SpanData> {
+        scope_spans(current_scope())
+            .lock()
+            .expect("span window lock poisoned")
+            .charged()
     }
 
     pub fn count_spans(&self, name: &str) -> usize {
@@ -1001,6 +1110,7 @@ impl SpanCollector {
     }
 
     /// Structured snapshot of all collected spans for assertion + persistence.
+    /// A SQL statement counts in the window that issued it, whenever it ends.
     ///
     /// Spans a periodic task's pass emitted are left out of every count: the
     /// window did not cause them (see [`holon_api::periodic`]). So are the
@@ -1008,7 +1118,7 @@ impl SpanCollector {
     /// the harness opened them to watch it.
     pub fn snapshot(&self) -> TransitionMetrics {
         let (periodic, driven): (Vec<SpanData>, Vec<SpanData>) = self
-            .finished_spans()
+            .charged_spans()
             .into_iter()
             .partition(|s| span_attr(s, holon_api::periodic::PERIODIC_TASK_ATTR).is_some());
         let (harness_probes, spans): (Vec<SpanData>, Vec<SpanData>) = driven
@@ -1052,9 +1162,6 @@ impl SpanCollector {
             })
             .count();
 
-        const SQL_SPAN_NAMES: &[&str] =
-            &["query", "execute", "execute_ddl", "execute_ddl_with_deps"];
-
         let sql_spans = spans
             .iter()
             .filter(|s| SQL_SPAN_NAMES.contains(&s.name.as_ref()));
@@ -1070,7 +1177,7 @@ impl SpanCollector {
         // Duplicate SQL detection: count identical SQL texts fired multiple
         // times. The `sql` attribute is set by turso.rs
         // #[tracing::instrument(fields(sql = ...))].
-        let duplicate_sql = find_duplicate_sql(&spans, SQL_SPAN_NAMES);
+        let duplicate_sql = find_duplicate_sql(&spans, &SQL_SPAN_NAMES);
         // Reads only — the budget gate subtracts redundant *read* re-executions
         // from `sql_read_count`, so it must not see write/DDL duplicates.
         let duplicate_reads = find_duplicate_sql(&spans, &["query"]);
@@ -1205,7 +1312,7 @@ pub async fn harness_probe<T>(
     use tracing_opentelemetry::OpenTelemetrySpanExt;
     use tracing_opentelemetry::SetParentError;
 
-    let span = tracing::info_span!(parent: None, "pbt.harness_probe", probe = name);
+    let span = tracing::info_span!(parent: None, HARNESS_PROBE_SPAN, probe = name);
     match span.set_parent(opentelemetry::Context::new().with_value(HarnessProbe(name))) {
         Ok(()) | Err(SetParentError::LayerNotFound | SetParentError::SpanDisabled) => {}
         Err(SetParentError::AlreadyStarted) => {
@@ -1492,7 +1599,7 @@ pub struct SqlBreakdown {
 impl SpanCollector {
     /// Detailed SQL breakdown grouped by type, with deduplication.
     pub fn sql_breakdown(&self) -> SqlBreakdown {
-        let spans = self.finished_spans();
+        let spans = self.charged_spans();
 
         fn group(spans: &[SpanData], names: &[&str]) -> Vec<(String, usize)> {
             let mut counts: HashMap<String, usize> = HashMap::new();
@@ -1548,7 +1655,7 @@ impl SpanCollector {
     /// pair under that chain. Rows are sorted by descending total duration —
     /// the top entries are the highest-leverage targets for follow-up 5.
     pub fn queries_by_origin(&self) -> QueryOriginBreakdown {
-        let spans = self.finished_spans();
+        let spans = self.charged_spans();
         let by_id = span_index(&spans);
 
         let mut buckets: HashMap<String, (usize, Duration)> = HashMap::new();
