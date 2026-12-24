@@ -1694,10 +1694,13 @@ fn held_mismatches(
     let mut out = Vec::new();
     for &row in rows {
         let (expected, id) = (&plan.expected[row], ids[row].as_str());
-        if let Some(loss) = losses.iter().find(|loss| loss.block.as_str() == id) {
+        // An edit passes a loss that a write is silent about: holon-work#2226.
+        if let Some(loss) =
+            (losses.iter()).find(|l| l.block.as_str() == id && l.kind.told_by_a_write())
+        {
             out.push(format!(
-                "{}: its org file leaves out {}",
-                expected.label, loss.detail
+                "{}: its org file leaves out a value: {loss}",
+                expected.label
             ));
             continue;
         }
@@ -11291,22 +11294,25 @@ mod dense_patch_file_check_tests {
         let exact =
             held_mismatches(&plan, &ids, &[0], &written, &[], &stored, &resolve).expect("projects");
         assert!(exact.is_empty(), "the file holds the edit: {exact:?}");
-        let lossy = held_mismatches(
-            &plan,
-            &ids,
-            &[0],
-            &written,
-            &[holon_api::RenderLoss {
+        let with_loss = |kind| {
+            let loss = holon_api::RenderLoss {
                 block: EntityUri::block("plan"),
-                detail: "a property".to_string(),
-            }],
-            &stored,
-            &resolve,
-        )
-        .expect("projects");
+                field: "count".to_string(),
+                value: "42".to_string(),
+                kind,
+            };
+            held_mismatches(&plan, &ids, &[0], &written, &[loss], &stored, &resolve)
+                .expect("projects")
+        };
+        let lossy = with_loss(holon_api::LossKind::NoHeadlineDrawerKey);
         assert!(
-            lossy.len() == 1 && lossy[0].contains("leaves out a property"),
+            lossy.len() == 1 && lossy[0].contains("count \"42\""),
             "a render loss of the row is a mismatch: {lossy:?}"
+        );
+        let number = with_loss(holon_api::LossKind::NotText);
+        assert!(
+            number.is_empty(),
+            "an edit of a block with a number property goes through: {number:?}"
         );
     }
 

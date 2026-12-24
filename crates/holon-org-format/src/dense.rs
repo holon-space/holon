@@ -345,7 +345,7 @@ impl DenseBlock {
             .iter()
             .find(|b| b.id == block.id)
             .ok_or_else(|| anyhow!("org reads this row, rendered, back without its id:\n{text}"))?;
-        crate::models::OrgBlockExt::keyword_lines(back)
+        Ok(crate::models::OrgBlockExt::keyword_lines(back)?)
     }
 
     /// The block a store holds for this row: its parser carriers replaced by

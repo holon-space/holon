@@ -72,6 +72,7 @@ pub use models::ParsedSectionContent;
 pub use models::RenderFidelity;
 pub use models::SourceBlock;
 pub use models::ToOrg;
+pub use models::UnreadableCarrier;
 pub use models::find_document_id;
 pub use models::get_block_file_path;
 pub use models::org_props;

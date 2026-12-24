@@ -89,7 +89,7 @@ fn header_reader_key(k: &str) -> bool {
     !k.is_empty() && !k.chars().any(char::is_whitespace) && k != "id"
 }
 
-fn file_key() -> impl Strategy<Value = String> {
+pub(crate) fn file_key() -> impl Strategy<Value = String> {
     prop_oneof![
         2 => key(),
         2 => "[a-zA-Z0-9_+*#.,=\u{e9}\u{1b}-]{1,8}",
@@ -127,7 +127,7 @@ fn has_line_for(file: &str, k: &str) -> bool {
         .any(|l| (l == head && !delimiter) || l.starts_with(&format!("{head} ")))
 }
 
-fn value() -> impl Strategy<Value = String> {
+pub(crate) fn value() -> impl Strategy<Value = String> {
     let piece = prop_oneof![
         Just("\n"),
         Just("\r"),
@@ -186,7 +186,7 @@ fn own_names() -> Vec<&'static str> {
 
 /// Those of [`own_names`] that a headline drawer can hold and gives to no typed
 /// field.
-fn drawer_names() -> Vec<&'static str> {
+pub(crate) fn drawer_names() -> Vec<&'static str> {
     let mut names = own_names();
     names.retain(|name| {
         TypedDrawerKey::parse(name).is_none() && ValueCarrier::HeadlineDrawer.key(name).is_ok()
@@ -195,7 +195,7 @@ fn drawer_names() -> Vec<&'static str> {
 }
 
 /// Those of [`own_names`] that a source block gives to no typed field.
-fn header_names() -> Vec<&'static str> {
+pub(crate) fn header_names() -> Vec<&'static str> {
     let mut names = own_names();
     names.retain(|name| !["id", "tags", "requires", "advice_suppressed"].contains(name));
     names

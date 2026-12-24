@@ -270,6 +270,8 @@ pub use entity_search::SearchText;
 pub use entity_uri::EntityUri;
 pub use entity_uri::ForeignEntityReference;
 pub use entity_uri::UnschemedEntityReference;
+pub use file_render::DrawerFault;
+pub use file_render::LossKind;
 pub use file_render::RenderLoss;
 pub use file_render::Rendered;
 // Re-export CompiledExpr from holon-expr for FieldLifetime::Computed

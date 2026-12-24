@@ -3,6 +3,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use anyhow::Result;
+use holon_api::DrawerFault;
 use holon_api::block::Block;
 use holon_api::entity_uri::EntityUri;
 use holon_api::template_instantiation::TemplateVars;
@@ -1664,7 +1665,7 @@ pub(crate) fn id_in_body(body: &str) -> Option<String> {
 /// A headline's `:PROPERTIES:` drawer as org reads it.
 pub(crate) struct DrawerReading {
     /// Why org reads no property drawer here, if it does not.
-    pub(crate) unread: Option<String>,
+    pub(crate) unread: Option<DrawerFault>,
     /// The last `:ID:` line's value, as org-entry-get and org-id read it.
     /// Where org reads no property drawer, the value of the first line that
     /// starts with `:ID:`: Holon keeps the id the author wrote, org finds none.
@@ -1718,15 +1719,15 @@ pub(crate) fn read_property_drawer(text: &str) -> DrawerReading {
     let lines = &all[blank..];
     let interior = &lines[1..lines.len().saturating_sub(1).max(1)];
     let mut read = Vec::new();
-    let mut unread = (blank > 0).then(|| "blank lines stand before it".to_string());
+    let mut unread = (blank > 0).then_some(DrawerFault::BlankLineBefore);
     for line in interior.iter().filter(|_| unread.is_none()) {
         match property_line(line) {
             Some(entry) => read.push(entry),
             None => {
                 unread = Some(if line.trim().is_empty() {
-                    "it has a blank line".to_string()
+                    DrawerFault::BlankLineInside
                 } else {
-                    format!("the line {line:?} is no property line")
+                    DrawerFault::NoPropertyLine(line.to_string())
                 });
                 break;
             }
@@ -2172,7 +2173,7 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
     ranges_to_remove.sort_by_key(|r| r.0);
     for (start, end, keyword, source) in ranges_to_remove {
         if pos < start {
-            text_after_source |= after_source && !section_text[pos..start].trim().is_empty();
+            text_after_source |= after_source && has_text(&section_text[pos..start]);
             lines.extend(
                 section_text[pos..start]
                     .lines()
@@ -2190,7 +2191,7 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
         pos = end.max(pos);
     }
     if pos < section_text.len() {
-        text_after_source |= after_source && !section_text[pos..].trim().is_empty();
+        text_after_source |= after_source && has_text(&section_text[pos..]);
         lines.extend(
             section_text[pos..]
                 .lines()
@@ -2241,6 +2242,21 @@ pub(crate) fn is_keyword_line(raw: &str) -> bool {
 /// out, blank lines trimmed off both ends, and each keyword line placed before
 /// the body line it stands before. Blank lines right before a keyword line go
 /// with it, so they stay in its place.
+/// The path of the image block that a trimmed body line makes.
+fn image_of_line(line: &str) -> Option<&str> {
+    line.strip_prefix("[[file:")
+        .and_then(|s| s.strip_suffix("]]"))
+        .filter(|path| is_image_path(path))
+}
+
+/// Whether a part of a section has text of its own. An image line has none: it
+/// is a block, written after the source blocks.
+fn has_text(part: &str) -> bool {
+    part.lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && image_of_line(line).is_none())
+}
+
 fn assemble_body(
     lines: Vec<SectionLine>,
 ) -> (Option<String>, Vec<crate::models::KeywordLine>, Vec<String>) {
@@ -2253,11 +2269,9 @@ fn assemble_body(
                 if t.starts_with("SCHEDULED:") || t.starts_with("DEADLINE:") {
                     continue;
                 }
-                if let Some(path) = t.strip_prefix("[[file:").and_then(|s| s.strip_suffix("]]")) {
-                    if is_image_path(path) {
-                        image_paths.push(path.to_string());
-                        continue;
-                    }
+                if let Some(path) = image_of_line(t) {
+                    image_paths.push(path.to_string());
+                    continue;
                 }
                 kept.push(SectionLine::Text(text));
             }

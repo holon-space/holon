@@ -935,6 +935,10 @@ async fn a_value_the_file_cannot_hold_raises_the_files_writeback_condition() {
             EntityUri::parse("block:a#b").expect("a block URI"),
             |_| {},
         ),
+        // Last: the file list below names only the pages that raise a notice.
+        lossy_page("Numbered", EntityUri::block("numbered-kid"), |kid| {
+            kid.set_property("count", holon_api::Value::Integer(42));
+        }),
     ];
 
     let tmp = tempfile::tempdir().unwrap();
@@ -947,8 +951,16 @@ async fn a_value_the_file_cannot_hold_raises_the_files_writeback_condition() {
             .find(|b| b.id == kid.id)
             .unwrap_or_else(|| panic!("{} must come back from the store", kid.id));
         assert_eq!(
-            (&back.content, back.properties_map().get("a b")),
-            (&kid.content, kid.properties_map().get("a b")),
+            (
+                &back.content,
+                back.properties_map().get("a b"),
+                back.properties_map().get("count")
+            ),
+            (
+                &kid.content,
+                kid.properties_map().get("a b"),
+                kid.properties_map().get("count")
+            ),
             "mechanism: the store keeps the value the file cannot hold"
         );
         pages
@@ -985,6 +997,11 @@ async fn a_value_the_file_cannot_hold_raises_the_files_writeback_condition() {
             _ => None,
         })
     };
+    assert_eq!(
+        (root.join("Numbered.org").exists(), degraded("Numbered.org")),
+        (true, None),
+        "a write is silent about a number property"
+    );
     let mut missing = Vec::new();
     for ((page, kid), file) in cases.iter().zip(["Tagged.org", "Keyed.org", "Refused.org"]) {
         match degraded(file) {
