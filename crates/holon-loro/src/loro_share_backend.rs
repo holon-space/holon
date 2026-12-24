@@ -57,7 +57,6 @@ use crate::iroh_advertiser::OnPeerConnected;
 use crate::iroh_advertiser::ShareAdmission;
 use crate::iroh_advertiser::SharedRoster;
 use crate::iroh_sync_adapter::SharedTreeSyncManager;
-use crate::iroh_sync_adapter::clear_waiting_notice;
 use crate::iroh_sync_adapter::create_endpoint;
 use crate::iroh_sync_adapter::disclose_sync_refusal;
 use crate::iroh_sync_adapter::make_alpn;
@@ -1908,6 +1907,9 @@ impl LoroShareBackend {
             .map_err(|e| err(format!("cannot sync share {shared_tree_id}: {e:#}")))?;
         let alpn_bytes = make_alpn(ALPN_PREFIX, shared_tree_id);
         let advertiser_ep = identity.advertiser().endpoint_for(shared_tree_id).await;
+        crate::loro_document::LoroDocument::from_existing(doc.clone(), shared_tree_id.as_str())
+            .tell_waiting_edits(&self.degraded_bus, shared_tree_id)
+            .map_err(|e| err(format!("waiting edits of {shared_tree_id}: {e:#}")))?;
         let mut synced = 0usize;
         for addr in peers {
             let ep = match advertiser_ep.clone() {
@@ -1945,8 +1947,6 @@ impl LoroShareBackend {
                     // delta and acknowledged it. Dropping the
                     // `Connection` here is safe.
                     drop(conn);
-                    clear_waiting_notice(&self.degraded_bus, shared_tree_id, &doc)
-                        .map_err(|e| err(format!("waiting edits of {shared_tree_id}: {e:#}")))?;
                     synced += 1;
                 }
                 Ok(Err(e)) => {
@@ -2769,6 +2769,12 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
             .endpoint_for(&shared_tree_id)
             .await
             .ok_or_else(|| err("advertiser endpoint missing right after start_share"))?;
+        crate::loro_document::LoroDocument::from_existing(
+            shared_arc.clone(),
+            shared_tree_id.as_str(),
+        )
+        .tell_waiting_edits(&self.degraded_bus, &shared_tree_id)
+        .map_err(|e| err(format!("waiting edits of {shared_tree_id}: {e:#}")))?;
         // The ticket author owns the subtree we just accepted, so it authors
         // into our copy. We prove the ticket's capability to it before any
         // bytes move; a forged ticket gets no further than this dial.
@@ -2786,11 +2792,7 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
             .await
             .map_err(|_| err("initial sync timed out"))?
         {
-            Ok(conn) => {
-                clear_waiting_notice(&self.degraded_bus, &shared_tree_id, &shared_arc)
-                    .map_err(|e| err(format!("waiting edits of {shared_tree_id}: {e:#}")))?;
-                peer_fingerprint(&conn)
-            }
+            Ok(conn) => peer_fingerprint(&conn),
             Err(e) => {
                 disclose_sync_refusal(&self.degraded_bus, &shared_tree_id, &e);
                 match e.downcast_ref::<PeerEditsWait>() {
@@ -4973,12 +4975,13 @@ mod tests {
         seed_block(&backend_b, "root-b", None, "root-b").await;
         let author = {
             let global = backend_a.global_doc().await.unwrap();
-            // ALLOW(loro_doc_escape): single-threaded test; no concurrent
-            // writer exists.
-            let global = global.doc();
-            let root =
-                find_tree_id_by_stable_id(&global, &EntityUri::block("shared-parent")).unwrap();
-            shared_tree::extract_subtree(&global, root, HistoryRetention::Full)
+            global
+                .with_read(|global| {
+                    let root =
+                        find_tree_id_by_stable_id(global, &EntityUri::block("shared-parent"))
+                            .unwrap();
+                    shared_tree::extract_subtree(global, root, HistoryRetention::Full)
+                })
                 .unwrap()
                 .shared_doc
         };
@@ -5018,7 +5021,7 @@ mod tests {
         let wire = holon_api::Secret::new(ticket.encode().unwrap());
         let (accepted, ()) = tokio::join!(
             backend_b.accept_shared_subtree("block:root-b", wire),
-            serve_round(&ep, &ticket, &author, without_first),
+            serve_round(&ep, &ticket, &author, without_first.clone()),
         );
         accepted.expect("waiting edits do not stop the accept");
 
@@ -5032,11 +5035,33 @@ mod tests {
         );
         assert_eq!(late(), 0);
 
+        // The share is opened again, as by a restart, so only a dial has seen
+        // this document.
+        let saved = backend_b
+            .manager
+            .get_doc(&shared_tree_id)
+            .unwrap()
+            .export(loro::ExportMode::Snapshot)
+            .unwrap();
+        backend_b.manager.register(
+            shared_tree_id.to_string(),
+            LoroDoc::from_snapshot(&saved).unwrap(),
+        );
+        let (synced, ()) = tokio::join!(
+            backend_b.sync_with_peers(&shared_tree_id),
+            serve_round(&ep, &ticket, &author, without_first),
+        );
+        assert_eq!(synced.expect("the round that repeats the fault"), 0);
+        assert_eq!(
+            waiting_notices(&backend_b),
+            vec![shared_tree_id.to_string()]
+        );
+
         let (synced, ()) = tokio::join!(
             backend_b.sync_with_peers(&shared_tree_id),
             serve_round(&ep, &ticket, &author, whole),
         );
-        synced.expect("the round with the history");
+        assert_eq!(synced.expect("the round with the history"), 1);
         assert_eq!(late(), 2);
         assert_eq!(waiting_notices(&backend_b), Vec::<String>::new());
     }
