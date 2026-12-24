@@ -9,6 +9,7 @@
 //! Each collection node is judged on its own rows; a collection nested in a row
 //! is judged separately. Rows are grouped by their store parent, so a query
 //! result that holds only some siblings is still judged on the ones it holds.
+//! A placed row (an advice row shows a line of another place) is not judged.
 //! The views that the reference says are open in the main panel must be judged
 //! with all their lines: see `unjudged`.
 //!
@@ -202,6 +203,9 @@ fn collect(
     ref_: &impl RefBlockTree,
     out: &mut Vec<DrawnCollection>,
 ) {
+    if node.is_display_placed() {
+        return;
+    }
     let view = view_of(node, outer, ref_);
     let context = node
         .props
@@ -211,7 +215,7 @@ fn collect(
     if let (Some(i), Some(depth)) = (current, node.props.get("depth")) {
         out[i].depth = depth.parse().expect("a tree_item depth is a number");
     }
-    if let (Some(i), Some(id), false) = (current, &node.entity_id, node.is_display_placed()) {
+    if let (Some(i), Some(id)) = (current, &node.entity_id) {
         let id = EntityUri::parse(id).expect("a drawn id is a URI");
         if !out[i].rows.contains(&id) {
             if out[i].depth == 0 {
