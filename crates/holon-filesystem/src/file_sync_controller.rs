@@ -2128,6 +2128,8 @@ impl FileSyncController {
                     .context("read the open Intents in .holon/bases")?;
                 self.end_exchanges_of_the_last_run(intents, exchange_inodes, &documents)
                     .await?;
+                self.end_bases_without_a_page(&live_rows, &documents)
+                    .await?;
                 // A base no row claims can never be read, so one pass here is
                 // the whole lifecycle. A failed sweep leaves the bases alone
                 // and must not stop the boot, unless the folder is not Holon's
@@ -2212,6 +2214,49 @@ impl FileSyncController {
         // iter_documents_with_blocks here would pay parse+render cost for every
         // doc on every boot.
         info!("[FileSyncController] Initialize complete");
+        Ok(())
+    }
+
+    /// End the base of each recorded path that has no file and no page: the
+    /// page left the store in a run that stopped before the base ended, or the
+    /// file went while Holon was closed.
+    async fn end_bases_without_a_page(
+        &mut self,
+        rows: &[EntityUri],
+        documents: &HashMap<EntityUri, EntityUri>,
+    ) -> Result<()> {
+        for row in rows {
+            // The load of the rows disclosed a path outside the vault.
+            let Ok(Some(canonical)) = self.file_uri_to_canonical_path(row) else {
+                continue;
+            };
+            let page = documents.get(row);
+            if page.is_none() && !self.booted_base_hash.contains_key(&canonical) {
+                continue;
+            }
+            match self.fs.metadata(canonical.as_path_buf()).await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => continue,
+            }
+            if let Some(page) = page {
+                if self
+                    .block_reader
+                    .get_block_authoritative(page)
+                    .await?
+                    .is_some()
+                {
+                    continue;
+                }
+            }
+            if let Err(e) = self.end_base(&canonical).await {
+                // The row stays for the next start; this run has no base of it.
+                self.booted_base_hash.remove(&canonical);
+                self.disclose_start_incomplete("ending the record of a file that is gone", &e);
+            }
+            self.last_projection_doc.remove(&canonical);
+            self.last_projection_hash.remove(&canonical);
+            self.rival_rows.remove(&canonical);
+        }
         Ok(())
     }
 
@@ -2754,7 +2799,18 @@ impl FileSyncController {
 
         let blocks = self.block_reader.get_blocks(&document_uri).await?;
         // Before the first delete: a failed end changes nothing in the store.
-        self.drop_open_write(canonical).await?;
+        self.end_base(canonical).await?;
+        // A deletion that fails half-way leaves a part of the page: a file that
+        // is back by then is compared with the store. The path stays tracked,
+        // so a poll tries again.
+        if !self.is_share_file(canonical).await? {
+            self.last_projection
+                .insert(canonical.clone(), String::new());
+            self.last_projection_hash.remove(canonical);
+            self.base_source.remove(canonical);
+            self.disk_signatures.remove(canonical);
+            self.base_is_empty(&document_uri);
+        }
         info!(
             "[FileSyncController] File deleted externally: {} — cascade-deleting document {} ({} \
              blocks; authority: {authority})",
@@ -2834,7 +2890,7 @@ impl FileSyncController {
         ) {
             disclosure.writeback_resumed(path);
         }
-        self.forget_file_state(canonical).await?;
+        self.forget_file_marks(canonical).await;
         self.vanished.insert(document_uri.clone());
         // Also clear the diff base so a later re-create of the same document
         // id starts from an empty base (all blocks are creates), not from the
@@ -3759,11 +3815,66 @@ impl FileSyncController {
         Ok(())
     }
 
-    /// Drop every per-file tracking entry for a vanished path. The open write
-    /// ends first, so a failed end keeps the path tracked and the next poll
-    /// repeats the whole deletion.
-    async fn forget_file_state(&mut self, canonical: &CanonicalPath) -> Result<()> {
+    /// End the open write and the recorded base of a path whose file goes, so
+    /// that a later file there is a new one: with the old base, each of its
+    /// lines reads as deleted in Holon. An open exchange keeps its base, as in
+    /// `FileProjection::take_page_from`, and so does the file of a share, which
+    /// is held without one.
+    async fn end_base(&mut self, canonical: &CanonicalPath) -> Result<()> {
         self.drop_open_write(canonical).await?;
+        if self.open_exchanges.contains_key(canonical) || self.is_share_file(canonical).await? {
+            return Ok(());
+        }
+        let path = canonical.as_path_buf();
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is outside the vault {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        let (file_uri, name, parent_dir) = file_row_identity(rel_path);
+        let ended = crate::sync_ports::FileProjection {
+            content_hash: String::new(),
+            base_hash: String::new(),
+            document_id: None,
+            read_only_blocks: Vec::new(),
+            exchange_inode: None,
+        };
+        self.block_reader
+            .persist_file_projection(&file_uri, &name, &parent_dir, &ended)
+            .await
+            .with_context(|| format!("end the recorded base of {}", path.display()))?;
+        self.booted_base_hash.remove(canonical);
+        self.empty_hash_rows.remove(canonical);
+        self.persisted_read_only_blocks.remove(canonical);
+        Ok(())
+    }
+
+    /// Whether the page homed at `canonical` is a registered shared-subtree
+    /// mount.
+    async fn is_share_file(&self, canonical: &CanonicalPath) -> Result<bool> {
+        let (Some(registry), Some(page)) = (
+            &self.mount_registry,
+            self.last_projection_doc.get(canonical),
+        ) else {
+            return Ok(false);
+        };
+        Ok(registry.registered_mount(page).await?.is_some())
+    }
+
+    /// Drop every per-file tracking entry for a vanished path. The base ends
+    /// first, so a failed end keeps the path tracked and the next poll repeats
+    /// the whole deletion.
+    async fn forget_file_state(&mut self, canonical: &CanonicalPath) -> Result<()> {
+        self.end_base(canonical).await?;
+        self.forget_file_marks(canonical).await;
+        Ok(())
+    }
+
+    /// The part of [`forget_file_state`](Self::forget_file_state) that is only
+    /// in memory, after [`end_base`](Self::end_base).
+    async fn forget_file_marks(&mut self, canonical: &CanonicalPath) {
         if let Some(registrar) = &self.alias_registrar {
             registrar.forget_aliases_to(canonical.as_path_buf()).await;
         }
@@ -3859,7 +3970,6 @@ impl FileSyncController {
                 holon_conditions::ConditionKind::SHARE_FILE_HELD,
             );
         }
-        Ok(())
     }
 
     /// Move every per-file tracking entry from `from` to `to` — the rename
@@ -12461,7 +12571,7 @@ impl FileSyncController {
                     continue;
                 }
                 proven => {
-                    self.drop_open_write(&prior_canonical).await?;
+                    self.end_base(&prior_canonical).await?;
                     self.fs.remove(prior).await.map_err(|e| {
                         anyhow::anyhow!(
                             "materialize_page_identity_file({page_id}): removing orphaned old file \
@@ -12470,7 +12580,7 @@ impl FileSyncController {
                             path.display()
                         )
                     })?;
-                    self.forget_file_state(&prior_canonical).await?;
+                    self.forget_file_marks(&prior_canonical).await;
                     self.run_post_write_hook(prior);
                     tracing::info!(
                         "[FileSyncController] Removed orphaned old file {} after page {} renamed \

@@ -180,6 +180,19 @@ impl FileSyncController {
         }
     }
 
+    /// Holon holds no text for the file of `doc` any more. The hash is that of
+    /// an empty text and not ABSENT: a file that is still gone differs from it
+    /// too, so the net repeats a deletion that failed.
+    pub(super) fn base_is_empty(&mut self, doc: &EntityUri) {
+        if let Some(authority) = self.net_token(wn::BASE, doc, "authority") {
+            self.net.write(
+                wn::BASE,
+                doc.as_str(),
+                wn::content([("hash", &hash_of(Some(""))), ("authority", &authority)]),
+            );
+        }
+    }
+
     /// The open exchange that held the file at `home` ended, so the next read
     /// decides anew whether it is held, also over the text the hold has seen.
     pub(super) fn reread_if_held(&mut self, home: &CanonicalPath) {
@@ -829,8 +842,12 @@ impl FileSyncController {
             self.owed.remove(doc);
             return unchanged();
         }
-        if let Err(e) = self.drop_open_write(&canonical).await {
-            let cause = format!("end the open write of {}: {e:#}", path.display());
+        let held = match self.last_projection.get(&canonical) {
+            Some(text) if !text.is_empty() => BaseSidecars::hash(text),
+            _ => self.recorded_base_hash(&canonical),
+        };
+        if let Err(e) = self.end_base(&canonical).await {
+            let cause = format!("end the record of {}: {e:#}", path.display());
             self.disclose_stall(doc, &path, &cause);
             return EffectResult::Failed(Cause::retryable(cause));
         }
@@ -838,6 +855,33 @@ impl FileSyncController {
             true => self.fs.remove(&path).await,
             false => Ok(()),
         };
+        // The file stays, so its base does too: else the next start takes the
+        // file for a new one, and the deleted page is back.
+        if removed.is_err() {
+            let hash = self.last_projection_hash.get(&canonical).cloned();
+            let rel_path = path
+                .strip_prefix(&self.root_dir)
+                .expect("a vault path is in the vault")
+                .to_path_buf();
+            if let Err(e) = self
+                .write_file_row(
+                    &canonical,
+                    &rel_path,
+                    &hash.unwrap_or_default(),
+                    &held,
+                    doc,
+                    &[],
+                    None,
+                )
+                .await
+            {
+                warn!(
+                    path = %path.display(),
+                    "[FileSyncController] the file of a deleted page is not removed and has no \
+                     record, so the next start brings the page back: {e:#}"
+                );
+            }
+        }
         match removed {
             Ok(()) => {}
             Err(e) if super::is_read_only_fs(&e) => {
@@ -856,9 +900,7 @@ impl FileSyncController {
         // This effect's outputs set the net's tokens: unhomed first, the
         // forget writes none of its own over the tokens this firing read.
         self.doc_home.remove_at(&canonical);
-        if let Err(e) = self.forget_file_state(&canonical).await {
-            return EffectResult::Failed(Cause::definite(format!("{e:#}")));
-        }
+        self.forget_file_marks(&canonical).await;
         self.run_post_write_hook(&path);
         info!(
             "[FileSyncController] Removed {}: its page is deleted",
