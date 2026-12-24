@@ -24,11 +24,14 @@ use chrono::TimeZone;
 use chrono::Utc;
 use holon::petri::Engine;
 use holon::petri::Executor;
+use holon::petri::OpenTarget;
 use holon::petri::PrototypeValue;
 use holon::petri::RankResult;
 use holon::petri::SelfDescriptor;
 use holon::petri::TaskMarking;
 use holon::petri::TaskNet;
+use holon::petri::WaitReason;
+use holon::petri::WaitingTask;
 use holon::petri::block_to_prototype_props;
 use holon::petri::default_prototype_props;
 use holon::petri::materialize_at;
@@ -56,10 +59,12 @@ type StoredState = (&'static str, Option<&'static str>);
 const TODO: StoredState = ("TODO", None);
 const DONE: StoredState = ("DONE", None);
 const CANCELLED: StoredState = ("CANCELLED", None);
-const TASK_STATES: [StoredState; 9] = [
+const TASK_STATES: [StoredState; 11] = [
     TODO,
     DONE,
     CANCELLED,
+    ("CLOSED", None),
+    ("CLOSED", Some("active")),
     ("DOING", None),
     ("NOW", None),
     ("STARTED", None),
@@ -95,7 +100,7 @@ impl RefBlock {
     fn is_completed(&self) -> bool {
         match self.task_state {
             (_, Some(category)) => category == "done",
-            (keyword, None) => ["DONE", "CANCELLED"].contains(&keyword),
+            (keyword, None) => ["DONE", "CANCELLED", "CLOSED"].contains(&keyword),
         }
     }
 
@@ -423,6 +428,80 @@ impl PetriRefState {
             .collect()
     }
 
+    /// The open targets of an open task, in the order of its drawer.
+    fn open_targets(&self, block: &RefBlock) -> Vec<(String, WaitReason)> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in block.requires.targets.iter().cloned() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.extend(self.awaited_sibling(block).filter(|id| !ids.contains(id)));
+        ids.retain(|id| !self.is_done(id));
+        ids.into_iter()
+            .map(|id| {
+                let reason = match &*id {
+                    NOTE => WaitReason::TargetWithoutState,
+                    OPEN_QUESTION => WaitReason::OpenTask,
+                    _ if !self.blocks.contains_key(&id) => WaitReason::TargetMissing,
+                    _ if !self.all_awaited(&id).contains(&block.id) => WaitReason::OpenTask,
+                    _ => WaitReason::Circle {
+                        members: self
+                            .all_awaited(&block.id)
+                            .into_iter()
+                            .filter(|other| self.all_awaited(other).contains(&block.id))
+                            .map(|other| sut_id(&other))
+                            .collect(),
+                    },
+                };
+                (id, reason)
+            })
+            .collect()
+    }
+
+    /// The open tasks that `id` waits for, directly or through other tasks.
+    fn all_awaited(&self, id: &str) -> BTreeSet<String> {
+        let mut awaited = BTreeSet::new();
+        let mut next = vec![id.to_string()];
+        while let Some(block) = next.pop().map(|id| &self.blocks[&id]) {
+            let targets = block.requires.targets.iter().cloned();
+            for target in targets.chain(self.awaited_sibling(block)) {
+                let is_open = self.blocks.contains_key(&target) && !self.is_done(&target);
+                if is_open && awaited.insert(target.clone()) {
+                    next.push(target);
+                }
+            }
+        }
+        awaited
+    }
+
+    /// What the waiting tasks of this vault wait for.
+    fn wait_kinds(&self) -> Vec<&'static str> {
+        let open = self.blocks.values().filter(|b| !b.is_completed());
+        open.flat_map(|block| {
+            let sibling = self.awaited_sibling(block);
+            self.open_targets(block)
+                .into_iter()
+                .map(move |(id, reason)| match reason {
+                    WaitReason::OpenTask => WAITS_FOR_OPEN,
+                    WaitReason::TargetMissing => WAITS_FOR_MISSING,
+                    WaitReason::TargetWithoutState => WAITS_FOR_NOTE,
+                    WaitReason::Circle { .. }
+                        if sibling.as_ref() == Some(&id)
+                            && !block.requires.targets.contains(&id) =>
+                    {
+                        CIRCLE_THROUGH_SIBLING
+                    }
+                    WaitReason::Circle { members } => match members.len() {
+                        1 => CIRCLE_OF_ONE,
+                        2 => CIRCLE_OF_TWO,
+                        _ => CIRCLE_OF_MORE,
+                    },
+                })
+        })
+        .collect()
+    }
+
     fn target_kind(&self, owner: &str, target: &str) -> &'static str {
         match self.blocks.get(target) {
             _ if target == owner => TARGET_ITSELF,
@@ -722,14 +801,36 @@ impl PetriRefState {
         })
     }
 
-    fn gen_require_each_other(&self) -> Option<BoxedStrategy<PetriTransition>> {
+    /// Two or three tasks that require each other in a circle, or a task that
+    /// requires the one that waits for it as its next sibling.
+    fn gen_close_circle(&self) -> Option<BoxedStrategy<PetriTransition>> {
         let open = self.open_drawn_ids();
-        (open.len() >= 2).then(|| {
-            prop::sample::subsequence(open, 2)
-                .prop_map(|pair| PetriTransition::RequireEachOther {
-                    a: pair[0].clone(),
-                    b: pair[1].clone(),
-                })
+        let mut circles: Vec<BoxedStrategy<Vec<(String, String)>>> = vec![];
+        for size in [2, 3] {
+            if open.len() >= size {
+                circles.push(
+                    prop::sample::subsequence(open.clone(), size)
+                        .prop_shuffle()
+                        .prop_map(|tasks| {
+                            let targets = tasks.iter().cycle().skip(1);
+                            tasks.iter().cloned().zip(targets.cloned()).collect()
+                        })
+                        .boxed(),
+                );
+            }
+        }
+        let next_siblings: Vec<Vec<(String, String)>> = open
+            .iter()
+            .filter_map(|id| Some((self.awaited_sibling(&self.blocks[id])?, id.clone())))
+            .filter(|(sibling, _)| open.contains(sibling))
+            .map(|edge| vec![edge])
+            .collect();
+        if !next_siblings.is_empty() {
+            circles.push(prop::sample::select(next_siblings).boxed());
+        }
+        (!circles.is_empty()).then(|| {
+            prop::strategy::Union::new(circles)
+                .prop_map(|edges| PetriTransition::CloseCircle { edges })
                 .boxed()
         })
     }
@@ -830,10 +931,9 @@ enum PetriTransition {
         new_deadline: Option<String>,
         new_state: Option<StoredState>,
     },
-    /// Two open tasks get each other as their only requirement.
-    RequireEachOther {
-        a: String,
-        b: String,
+    /// Each first task gets the second as its only requirement.
+    CloseCircle {
+        edges: Vec<(String, String)>,
     },
     DeleteBlock {
         id: String,
@@ -874,7 +974,7 @@ impl ReferenceStateMachine for PetriRefState {
         ];
         strategies.extend(state.gen_update_block().map(|s| (1, s)));
         strategies.extend(state.gen_switch_target().map(|s| (2, s)));
-        strategies.extend(state.gen_require_each_other().map(|s| (1, s)));
+        strategies.extend(state.gen_close_circle().map(|s| (1, s)));
         strategies.extend(state.gen_delete_block().map(|s| (1, s)));
         strategies.extend(state.gen_fire_transition().map(|s| (1, s)));
 
@@ -939,8 +1039,8 @@ impl ReferenceStateMachine for PetriRefState {
                     }
                 }
             }
-            PetriTransition::RequireEachOther { a, b } => {
-                for (task, target) in [(a, b), (b, a)] {
+            PetriTransition::CloseCircle { edges } => {
+                for (task, target) in edges {
                     let block = state.blocks.get_mut(task).expect("a precondition");
                     block.requires = Requires {
                         targets: vec![target.clone()],
@@ -972,9 +1072,11 @@ impl ReferenceStateMachine for PetriRefState {
             PetriTransition::UpdateBlock { id, .. } => {
                 state.blocks.contains_key(id) && !id.starts_with("canary_")
             }
-            PetriTransition::RequireEachOther { a, b } => {
+            PetriTransition::CloseCircle { edges } => {
                 let open = state.open_drawn_ids();
-                open.contains(a) && open.contains(b)
+                edges
+                    .iter()
+                    .all(|(task, target)| open.contains(task) && open.contains(target))
             }
             PetriTransition::DeleteBlock { id } => {
                 state.blocks.contains_key(id) && !id.starts_with("canary_")
@@ -1255,6 +1357,31 @@ fn check_ready_tasks_are_ranked(
     }
 }
 
+/// Each open task is either ranked or waiting, and a waiting one names each
+/// open target with its reason.
+fn check_waiting_tasks_say_why(ref_state: &PetriRefState, result: &RankResult) {
+    let open = ref_state.blocks.values().filter(|b| !b.is_completed());
+    let mut demanded: Vec<WaitingTask> = open
+        .map(|block| WaitingTask {
+            block_id: sut_id(&block.id),
+            label: block.base_text.lines().next().unwrap_or("").to_string(),
+            open_targets: ref_state
+                .open_targets(block)
+                .into_iter()
+                .map(|(id, reason)| OpenTarget {
+                    block_id: sut_id(&id),
+                    reason,
+                })
+                .collect(),
+        })
+        .filter(|task| !task.open_targets.is_empty())
+        .collect();
+    demanded.sort_by(|a, b| a.block_id.cmp(&b.block_id));
+    let mut waiting = result.waiting.clone();
+    waiting.sort_by(|a, b| a.block_id.cmp(&b.block_id));
+    assert_eq!(waiting, demanded, "waiting tasks (left), model (right)");
+}
+
 /// The objective writes a weight with 6 decimals.
 fn check_worth(ref_state: &PetriRefState, block: &RefBlock, delta_obj: f64) {
     let worth = ref_state.worth(block);
@@ -1337,6 +1464,7 @@ fn check_vault(ref_state: &PetriRefState) -> (TaskNet, TaskMarking) {
     check_rank_tasks_e2e(ref_state, &result);
     let (net, marking) = materialize_state(ref_state);
     check_ready_tasks_are_ranked(ref_state, &result, &net, &marking);
+    check_waiting_tasks_say_why(ref_state, &result);
     check_ignored_input_keeps_the_ranking(ref_state, &net, &marking);
     check_all_invariants(ref_state, &net, &marking, &ref_state.effective_self());
     (net, marking)
@@ -2343,6 +2471,51 @@ fn requirement_vaults() -> Vec<(String, Vec<RefBlock>, Vec<&'static str>)> {
             vec!["a"],
         ),
         (
+            "three tasks require each other in a circle",
+            vec![
+                own("a"),
+                after(&["c"], own("b")),
+                after(&["d"], own("c")),
+                after(&["b"], own("d")),
+            ],
+            vec!["a"],
+        ),
+        (
+            "a task requires its next sibling, which waits for it",
+            vec![own("a"), after(&["c"], own("b")), next(own("c"))],
+            vec!["a"],
+        ),
+        (
+            "a task outside a circle waits for a member of it",
+            vec![
+                own("a"),
+                after(&["c"], own("b")),
+                after(&["b"], own("c")),
+                after(&["c"], own("d")),
+            ],
+            vec!["a"],
+        ),
+        (
+            "two circles share a task",
+            vec![
+                own("a"),
+                after(&["c", "d"], own("b")),
+                after(&["b"], own("c")),
+                after(&["b"], own("d")),
+            ],
+            vec!["a"],
+        ),
+        (
+            "a done task opens the circle",
+            vec![after(&["c"], own("b")), done(after(&["b"], own("c")))],
+            vec!["b"],
+        ),
+        (
+            "one task waits for a missing block, a note and an open task",
+            vec![own("a"), after(&[NOWHERE, NOTE, "a"], own("b"))],
+            vec!["a"],
+        ),
+        (
             "the open previous sibling is also the target",
             vec![own("a"), next(after(&["a"], own("b")))],
             vec!["a"],
@@ -2441,9 +2614,6 @@ fn drawn_kinds(before: &PetriRefState, operation: &PetriTransition) -> Vec<&'sta
         }
         return kinds;
     }
-    if let PetriTransition::RequireEachOther { .. } = operation {
-        return vec![CIRCLE];
-    }
     let PetriTransition::CreateBlock {
         id,
         wiki_links,
@@ -2497,7 +2667,13 @@ const SAME_TARGET: &str = "one target twice";
 const TWO_TARGETS: &str = "two different targets";
 const THREE_TARGETS: &str = "three different targets";
 const DOUBLED_BY_THE_VIEW: &str = "targets doubled by the view";
-const CIRCLE: &str = "two open tasks require each other";
+const WAITS_FOR_OPEN: &str = "waits for an open task";
+const WAITS_FOR_MISSING: &str = "waits for a missing block";
+const WAITS_FOR_NOTE: &str = "waits for a block without a state";
+const CIRCLE_OF_ONE: &str = "waits for itself";
+const CIRCLE_OF_TWO: &str = "circle of two tasks";
+const CIRCLE_OF_MORE: &str = "circle of three or more tasks";
+const CIRCLE_THROUGH_SIBLING: &str = "circle through the previous sibling";
 const COMES_IN: &str = "comes in when its target is done";
 const GOES_OUT: &str = "goes out when its target is open again";
 const BLOCKED_BY_REQUIREMENT_ONLY: &str = "blocked by a requirement only";
@@ -2661,6 +2837,7 @@ fn check_half_of_the_drawn_vaults() {
                     }
                     vault = after;
                     kinds.extend(vault.requirement_effects());
+                    kinds.extend(vault.wait_kinds());
                     for kind in kinds {
                         *drawn.borrow_mut().entry(kind).or_default() += 1;
                     }
@@ -2678,7 +2855,10 @@ fn check_half_of_the_drawn_vaults() {
         .chain(REQUIRES_KEYS)
         .chain([TARGET_ITSELF, TARGET_NOTE, TARGET_QUESTION])
         .chain([TARGET_MISSING, TARGET_DONE, TARGET_OPEN])
-        .chain([TARGET_DONE_BY_ANOTHER_KEYWORD, CIRCLE, COMES_IN, GOES_OUT])
+        .chain([TARGET_DONE_BY_ANOTHER_KEYWORD, COMES_IN, GOES_OUT])
+        .chain([WAITS_FOR_OPEN, WAITS_FOR_MISSING, WAITS_FOR_NOTE])
+        .chain([CIRCLE_OF_ONE, CIRCLE_OF_TWO, CIRCLE_OF_MORE])
+        .chain([CIRCLE_THROUGH_SIBLING])
         .chain([SAME_TARGET, TWO_TARGETS, THREE_TARGETS, DOUBLED_BY_THE_VIEW])
         .chain([BLOCKED_BY_REQUIREMENT_ONLY, FREED_BY_REQUIREMENTS])
         .chain([COMPUTED_DEFAULT, DEFAULT_BY_PRIORITY])

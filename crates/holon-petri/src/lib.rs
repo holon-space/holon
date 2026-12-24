@@ -1015,6 +1015,8 @@ pub struct MentalSlotsInfo {
 #[derive(Debug)]
 pub struct RankResult {
     pub ranked: Vec<RankedTask>,
+    /// Each open task that is not in `ranked`.
+    pub waiting: Vec<WaitingTask>,
     pub mental_slots: MentalSlotsInfo,
 }
 
@@ -1025,6 +1027,34 @@ pub struct RankedTask {
     pub delta_obj: f64,
     pub delta_per_minute: f64,
     pub duration_minutes: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingTask {
+    pub block_id: String,
+    pub label: String,
+    /// Never empty.
+    pub open_targets: Vec<OpenTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTarget {
+    pub block_id: String,
+    pub reason: WaitReason,
+}
+
+/// Why a target keeps a task waiting. Only `OpenTask` ends when somebody does
+/// a task; the others need a change of the requirement or of its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitReason {
+    OpenTask,
+    TargetMissing,
+    TargetWithoutState,
+    /// The target also waits for this task. `members` are all tasks that wait
+    /// for each other here, sorted by id.
+    Circle {
+        members: Vec<String>,
+    },
 }
 
 /// Materialize a list of blocks into a Petri Net and initial marking.
@@ -1563,6 +1593,7 @@ pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, PetriError> {
 
     Ok(RankResult {
         ranked: ranked_tasks,
+        waiting: Vec::new(),
         mental_slots: MentalSlotsInfo {
             occupied,
             capacity: self_desc.mental_slots_capacity as usize,
