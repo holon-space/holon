@@ -1584,7 +1584,7 @@ fn a_save_after_a_file_was_moved_is_in_holon() {
 }
 
 #[test]
-#[ignore = "known red: #NAMECARD"]
+#[ignore = "known red: #2399"]
 fn a_file_moved_after_a_refused_save_keeps_its_new_name() {
     let pages = check(&[
         Step::Save(0, Text::Unreadable),
