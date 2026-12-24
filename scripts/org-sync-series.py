@@ -9,9 +9,10 @@ of their text, a case once in each class that it names.
 DAMAGE: a line is nowhere and no notice names it, a move of Holon is lost, an edit of a file does not come in, store and
 file differ at rest, or the vault never comes to rest. A text without a class is damage, a class of its own, until CLASSES names it. REST: every
 other red. The classes of KNOWN_ENDS take a text out of damage only when the log of the same case holds their proof.
-Exit 1, a finding: the lane has a damage class that the base lacks, or more cases of one than the base beyond chance
-(one-sided Fisher exact test, p below 0.05 for the class), or one case of a class of IN_NO_STORE, whatever the base has:
-a line is in no store and the user did not delete it. Exit 2: a side did not run all its cases.
+Exit 1, a finding: the lane has more cases of a damage class than the base beyond chance (one-sided Fisher exact test, p
+below 0.05 for the class), or one case of a class of IN_NO_STORE, whatever the base has: a line is in no store and the
+user did not delete it. A damage class that only the lane has, within chance, is named and gives exit 0: it needs a
+forced or replayed case. Exit 2: a side did not run all its cases.
 """
 import collections
 import math
@@ -176,7 +177,6 @@ CLASSES = [
      "no file states a block the store does not hold: block:b below block:other-page", "a store block of b"),
 ]
 IN_NO_STORE = ("moved-line-in-no-store", "line-deleted-by-no-save", "line-the-user-moved-lost")
-ENOUGH = 640
 KNOWN_ENDS = (COPY_CLASS, STOPPED_CLASS, AFTER_ITSELF_CLASS, MOVED_OUT_CLASS)
 BY_CHANCE = (
     "a class that both sides have in 2 of 640 cases is missing on the base in about 1 of 8 series, so a class that the "
@@ -319,7 +319,7 @@ def compare(lane, base, cases):
 
 
 def sure(findings, lane, base, cases):
-    """The findings that need no large number of cases."""
+    """The findings beyond chance."""
     return [name for name in findings
             if name in IN_NO_STORE or chance(len(lane[name]), len(base.get(name, [])), cases) < 0.05]
 
@@ -358,6 +358,16 @@ def self_check():
     assert compare({"NO CLASS: z": ["x"]}, {}, 640) == ["NO CLASS: z"]
     sides = {"never-at-rest": ["x"], "text-differs": ["x"] * 8, "line-deleted-by-no-save": ["x"]}, {}
     assert sure(compare(*sides, 64), *sides, 64) == ["line-deleted-by-no-save", "text-differs"]
+    for name, here, there, code in [("never-at-rest", 1, 0, None), ("never-at-rest", 4, 0, None), ("never-at-rest", 5, 0, 1),
+                                    ("never-at-rest", 20, 20, None), (IN_NO_STORE[0], 1, 1, 1)]:
+        fit = next(fit for of, _, _, fit, _ in CLASSES if of == name)
+        with tempfile.TemporaryDirectory() as folder:
+            for side, n in (("lane", here), ("base", there)):
+                pathlib.Path(folder, side).mkdir()
+                ends = [f"red: Case failed: {fit}"] * n + ["green"] * (640 - n)
+                pathlib.Path(folder, side, "1.log").write_text(
+                    "".join(f"random case {at}: {end}\n" for at, end in enumerate(ends)))
+            assert main(["640", f"{folder}/lane", f"{folder}/base"]) == code, (name, here, there)
     print("org-sync-series: self-check ok")
 
 
@@ -480,14 +490,15 @@ def main(argv):
         print("org-sync-series: NO VERDICT, not all cases ran: read the end of each log")
         return 2
     findings = compare(lane, base, cases)
-    if findings:
-        print(f"\norg-sync-series: FINDING, more damage than the base: {', '.join(findings)}")
+    beyond = sure(findings, lane, base, cases)
+    if one_side := [name for name in findings if name not in beyond]:
+        print(f"\norg-sync-series: SEEN ON ONE SIDE, needs a forced or replayed case: {', '.join(one_side)}")
         print(f"By chance: {BY_CHANCE}")
-        if cases < ENOUGH:
-            print(f"Only {cases} cases, fewer than {ENOUGH}: the findings that say something are "
-                  f"{', '.join(sure(findings, lane, base, cases)) or 'none'}")
+    if beyond:
+        print(f"\norg-sync-series: FINDING: {', '.join(beyond)}")
+        print(f"The test: one-sided Fisher exact test, p below 0.05; one case is enough for {', '.join(IN_NO_STORE)}")
         return 1
-    print("\norg-sync-series: no more damage than the base")
+    print("\norg-sync-series: no more damage than the base beyond chance")
 
 
 if __name__ == "__main__":
