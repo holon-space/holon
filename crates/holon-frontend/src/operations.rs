@@ -184,14 +184,16 @@ impl OperationIntent {
         }
     }
 
-    /// An intent the editor built from its own text. A `set_field` of the
-    /// source line is the editor's keystroke; anything else is an ordinary
-    /// intent.
-    pub(crate) fn from_editor(
+    /// The write of a text a person typed over `before`, the text the editor
+    /// held until then. A `set_field` of the source line is the editor's
+    /// keystroke; anything else is an ordinary intent.
+    pub(crate) fn typed_text(
         entity_name: EntityName,
         op_name: String,
-        params: HashMap<String, Value>,
+        mut params: HashMap<String, Value>,
+        before: String,
     ) -> Self {
+        params.insert(holon_api::BEFORE_TEXT_PARAM.into(), Value::String(before));
         let keystroke = op_name == "set_field"
             && params.get("field").and_then(|v| v.as_string())
                 == Some(holon_api::SOURCE_TEXT_FIELD);
@@ -218,6 +220,7 @@ impl OperationIntent {
         Some(holon_api::SourceKeystroke {
             id: text("id"),
             source: text("value"),
+            before: text(holon_api::BEFORE_TEXT_PARAM),
             write_seq: self.params.get("write_seq").and_then(|v| v.as_i64()),
         })
     }
@@ -578,12 +581,14 @@ mod tests {
         ]);
         let by_name = OperationIntent::new("block".into(), "set_field".into(), params.clone());
         assert_eq!(by_name.keystroke(), None);
-        let from_editor = OperationIntent::from_editor("block".into(), "set_field".into(), params);
+        let from_editor =
+            OperationIntent::typed_text("block".into(), "set_field".into(), params, "TODO ".into());
         assert_eq!(
             from_editor.keystroke(),
             Some(holon_api::SourceKeystroke {
                 id: "block:d".into(),
                 source: "TODO x".into(),
+                before: "TODO ".into(),
                 write_seq: Some(7),
             })
         );

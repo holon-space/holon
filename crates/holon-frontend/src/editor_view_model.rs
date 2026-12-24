@@ -632,7 +632,7 @@ impl EditorViewModel {
             return Ok(None);
         }
         let id = self.handler.edit_target_id();
-        self.buffer = new_text.to_string();
+        let before = std::mem::replace(&mut self.buffer, new_text.to_string());
         if self.handler.slot_refused() {
             return Ok(None);
         }
@@ -666,10 +666,11 @@ impl EditorViewModel {
         params.insert("field".into(), Value::String(field.to_string()));
         params.insert("value".into(), Value::String(new_text.to_string()));
         params.insert("write_seq".into(), Value::Integer(seq.get()));
-        Ok(Some(OperationIntent::from_editor(
+        Ok(Some(OperationIntent::typed_text(
             "block".into(),
             "set_field".into(),
             params,
+            before,
         )))
     }
 
@@ -983,13 +984,13 @@ impl EditorViewModel {
     ///
     /// If the text changed, returns `Execute` with a set_field operation.
     pub fn on_blur(&mut self, current_value: &str) -> EditorAction {
-        let mut result = self.handler.handle(ViewEvent::TextSync {
-            value: current_value.to_string(),
-        });
-        if let HandleResult::PopupResult(PopupResult::Execute { params, .. }) = &mut result {
-            self.route_commit_channel(params);
+        match self.pending_commit_intent(current_value) {
+            Some(intent) => {
+                self.hidden_command = None;
+                EditorAction::Execute(intent)
+            }
+            None => EditorAction::None,
         }
-        self.handle_result_to_action(result)
     }
 
     /// Pending-text commit for a STRUCTURAL CHORD ("structural ops are commit
@@ -1029,6 +1030,7 @@ impl EditorViewModel {
     /// tracking: the returned intent MUST be dispatched, ordered BEFORE any
     /// structural op, or the pending text is lost.
     pub fn pending_commit_intent(&mut self, live_text: &str) -> Option<OperationIntent> {
+        let before = self.handler.baseline().to_string();
         let result = self.handler.handle(ViewEvent::TextSync {
             value: live_text.to_string(),
         });
@@ -1040,7 +1042,12 @@ impl EditorViewModel {
                 ..
             }) => {
                 self.route_commit_channel(&mut params);
-                Some(OperationIntent::from_editor(entity_name, op_name, params))
+                Some(OperationIntent::typed_text(
+                    entity_name,
+                    op_name,
+                    params,
+                    before,
+                ))
             }
             _ => None,
         }
@@ -1242,7 +1249,7 @@ impl EditorViewModel {
                 params,
                 strip_prefix_start,
             } => {
-                let intent = OperationIntent::from_editor(entity_name, op_name, params);
+                let intent = OperationIntent::new(entity_name, op_name, params);
                 match strip_prefix_start {
                     Some(strip_prefix_start) => EditorAction::ExecuteAndStripCommand {
                         intent,

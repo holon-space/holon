@@ -14,6 +14,7 @@
 //! is its own entry and closes the open group. Deterministic — no clocks.
 
 use async_trait::async_trait;
+use holon_api::BEFORE_TEXT_PARAM;
 use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::Operation;
@@ -87,6 +88,29 @@ pub struct FieldFingerprint {
     pub expected: Value,
 }
 
+impl FieldFingerprint {
+    /// What must hold of `delta`'s entity for a replay, when the step left
+    /// `value` in the field; `None` when nothing readable tells.
+    fn of(delta: &FieldDelta, value: &Value) -> Option<Self> {
+        // ALLOW(entity_uri_from_raw): the delta's entity id enters from an
+        // operation param, where an unschemed id names the block — the reading
+        // the write leg already gave it.
+        let entity_id = EntityUri::from_raw(&delta.entity_id);
+        let (field, expected) = match delta.fingerprint {
+            DeltaFingerprint::Readable => (delta.field.clone(), value.clone()),
+            DeltaFingerprint::EntityExists => {
+                ("id".to_string(), Value::String(entity_id.to_string()))
+            }
+            DeltaFingerprint::HistoryOnly => return None,
+        };
+        Some(Self {
+            entity_id,
+            field,
+            expected,
+        })
+    }
+}
+
 /// Parse the entity id of a fingerprint read back from a persisted undo
 /// snapshot. Snapshots written before the id was typed can carry an unschemed
 /// id, which is a `block` id — the same reading the write leg gives it.
@@ -111,15 +135,7 @@ impl Precondition {
         Self {
             fields: changes
                 .iter()
-                .filter(|d| d.fingerprint == DeltaFingerprint::Readable)
-                .map(|d| FieldFingerprint {
-                    // ALLOW(entity_uri_from_raw): the delta's entity id enters
-                    // from an operation param, where an unschemed id names the
-                    // block — the reading the write leg already gave it.
-                    entity_id: EntityUri::from_raw(&d.entity_id),
-                    field: d.field.clone(),
-                    expected: d.new_value.clone(),
-                })
+                .filter_map(|d| FieldFingerprint::of(d, &d.new_value))
                 .collect(),
         }
     }
@@ -130,13 +146,7 @@ impl Precondition {
         Self {
             fields: changes
                 .iter()
-                .filter(|d| d.fingerprint == DeltaFingerprint::Readable)
-                .map(|d| FieldFingerprint {
-                    // ALLOW(entity_uri_from_raw): see `forward`.
-                    entity_id: EntityUri::from_raw(&d.entity_id),
-                    field: d.field.clone(),
-                    expected: d.old_value.clone(),
-                })
+                .filter_map(|d| FieldFingerprint::of(d, &d.old_value))
                 .collect(),
         }
     }
@@ -463,6 +473,30 @@ fn restored_text(value: &Value) -> Option<String> {
     }
 }
 
+/// Make `inverses` take back the typed step of `next` too. When `next` was
+/// typed in the text the newest inverse is measured against, that inverse now
+/// starts from the text after `next`; when the editor took over other letters
+/// in between, `next` stays a step of its own, replayed first. An inverse
+/// without that text restores a whole value and covers the run as it is.
+fn join_typed_inverse(inverses: &mut Vec<Operation>, next: &Operation) {
+    let Some(after_next) = next.params.get(BEFORE_TEXT_PARAM) else {
+        return;
+    };
+    let newest = &mut inverses[0];
+    let typed_in = next
+        .params
+        .get("value")
+        .and_then(restored_text)
+        .map(Value::String);
+    if newest.params.get(BEFORE_TEXT_PARAM) == typed_in.as_ref() {
+        newest
+            .params
+            .insert(BEFORE_TEXT_PARAM.to_string(), after_next.clone());
+    } else {
+        inverses.insert(0, next.clone());
+    }
+}
+
 /// The mode of an open coalescing group.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum GroupMode {
@@ -704,17 +738,20 @@ impl UndoStack {
     }
 
     /// Fold `entry` into the open (top) group: extend ops, advance the forward
-    /// precondition; keep the original inverse + redo precondition. `close`
-    /// marks the group closed afterwards (non-alnum boundary).
+    /// precondition; keep the original inverse + redo precondition. An inverse
+    /// of typed text is measured against the text it takes back, so it advances
+    /// too: see [`join_typed_inverse`]. `close` marks the group closed
+    /// afterwards (non-alnum boundary).
     fn coalesce(&mut self, entry: UndoEntry, close: bool) {
         let top = self
             .undo
             .last_mut()
             .expect("open group implies a top undo entry");
-        let (top_ops, _) = top
+        let (top_ops, top_inverses) = top
             .ops_mut()
             .expect("only a coalescible edit opens a group, and a marker is never one");
         top_ops.extend(entry.ops().iter().cloned());
+        join_typed_inverse(top_inverses, &entry.inverse_ops()[0]);
         top.precondition = entry.precondition;
         if close {
             self.open = None;

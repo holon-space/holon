@@ -90,6 +90,7 @@ async fn local_write(sut: &Sut, kind: LocalWrite, n: usize) -> Duration {
                 .commit_keystroke(SourceKeystroke {
                     id: LOCAL.into(),
                     source: format!("Typed {n}"),
+                    before: format!("Typed {}", n - 1),
                     write_seq: None,
                 })
                 .await

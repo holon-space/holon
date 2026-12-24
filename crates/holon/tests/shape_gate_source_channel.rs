@@ -193,6 +193,7 @@ async fn an_editor_keystroke_lands_even_when_it_breaks_the_shape() {
         .commit_keystroke(SourceKeystroke {
             id: DECISION.into(),
             source: DEMOTED.into(),
+            before: "? Which store?".into(),
             write_seq: None,
         })
         .await

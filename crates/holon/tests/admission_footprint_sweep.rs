@@ -922,6 +922,7 @@ async fn footprint_census_report_only() {
                 .commit_keystroke(SourceKeystroke {
                     id: fixture.id("b"),
                     source: source.into(),
+                    before: "bravo".into(),
                     write_seq: None,
                 })
                 .await
