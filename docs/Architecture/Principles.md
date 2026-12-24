@@ -388,7 +388,7 @@ Holon's data flow is layered. Each layer has one job:
             └───────────────┘         └───────────────────┘
 ```
 
-**Key insight**: The UI never queries Loro or external APIs directly. Everything except the editor cell named above goes through the unified Turso cache (Layer 3). This enables:
+**Key insight**: Except for the editor cell named above, the UI never queries Loro or external APIs directly. Everything else goes through the unified Turso cache (Layer 3). This enables:
 
 - The same query languages (PRQL, GQL, SQL) for all data
 - Consistent CDC stream for all changes
@@ -462,18 +462,10 @@ The "bidirectional sync" arrow is not a direct file↔Loro coupling: it runs thr
 
 ### Sync Token Management
 
-Sync tokens are persisted atomically with data in a single transaction:
-
-```
-BEGIN TRANSACTION
-  -- Apply all data changes
-  INSERT/UPDATE/DELETE ...
-  -- Save sync token
-  INSERT INTO sync_states (provider_name, sync_token) VALUES (...)
-COMMIT
-```
-
-This prevents inconsistency between cached data and sync position.
+The integration sync saves the sync token after the data, in a separate write to
+`sync_states`. After a crash between the two, it fetches the same records again and
+writes them again, so no record is lost. The file provider saves its token after it
+sent the changes to the file cache, which writes them in its own task.
 
 ---
 

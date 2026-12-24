@@ -68,7 +68,7 @@ Four rules follow from this table.
   (`frontends/mcp/src/tools.rs`). This is a one-step look ahead, not a
   search.
 - The `holon-engine` command line has `simulate` (fire the best transition,
-  N times) and `whatif` (fire one transition on a copy)
+  up to N times) and `whatif` (fire one transition on a copy)
   (`Command` in `crates/holon-engine/src/main.rs`). These work on YAML nets, not
   on the vault.
 - The trust gate can turn an operation into a proposal instead of a real

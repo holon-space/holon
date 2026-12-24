@@ -183,11 +183,11 @@ Each block contains:
   Turso block_raw INSERT/UPDATE/DELETE
         │
         ▼
-  Turso CDC → matviews update incrementally
+  Turso commit updates the matviews (IVM), then CDC reports their changed rows
         │
         ├──▶ LiveData<Block> (BlockFeed) → OrgMode re-render
         ▼
-  UI re-renders
+  watch stream of each query → ReactiveRowSet → UI re-renders
 ```
 
 **Data Flow: SqlOnly mode (degraded, tests / no-Loro builds)**
@@ -510,7 +510,7 @@ pub trait FileFormatAdapter: Send + Sync {
 
 The app has one vault `FormatRegistry`, built from `OrgFormatAdapter` and the bundled `PluginFormatAdapter`s (`crates/holon-app/src/wiring.rs`). A container that binds no registry gets an org-only one (`resolve_format_registry` in `crates/holon-orgmode/src/di.rs`). Holon therefore reads no markdown vault today: only tests construct the two adapters of `crates/holon-markdown`, and the vault scan does not ingest a `.md` file. The two markdown adapters are held out deliberately: both claim `md`, and the registry refuses a duplicate extension at construction until a vault-flavor discriminator picks between them (ruling D56.a, comment at the registry construction in `wiring.rs`).
 
-**Cooklang front matter.** Each front-matter key except `title` becomes one document property whose value is one text. A scalar keeps its own text and a list of scalars joins with `", "`. A nested value (a map, or a list holding a map or list) is stored as canonical JSON: source key order, integers and floats kept apart. A value JSON cannot hold losslessly (a non-string map key, a YAML tag, NaN or infinity) inside a nested value refuses the whole recipe by name with the path to the value. At top level a YAML tag, a non-string key and an empty (null) value, also inside a scalar list, are refused the same way, while a scalar or scalar list that holds NaN or infinity is kept as its YAML text. The unclosed-component-brace guard scans the body only, because a wrapped flow map in the front matter legitimately leaves a `{` open at a line end. No `.cook` writer exists. A future writer emits a nested value as block YAML (a small leaf map may use flow style), never as the embedded JSON string, and builds it from `yaml_from_property_text` in `guests/cooklang/src/metadata.rs`. `crates/holon-plugin-host/tests/cook_metadata_pbt.rs` pins the round trip.
+**Cooklang front matter.** Each front-matter key except `title` becomes one document property whose value is one text. A scalar keeps its own text and a list of scalars joins with `", "`. A nested value (a map, or a list holding a map or list) is stored as canonical JSON: source key order, integers and floats kept apart. A value JSON cannot hold losslessly (a non-string map key, a YAML tag, NaN or infinity) inside a nested value refuses the whole recipe by name with the path to the value. At top level a YAML tag, a non-string key and an empty (null) value, also inside a scalar list, are refused the same way, while a scalar or scalar list that holds NaN or infinity is kept as its YAML text. The unclosed-component-brace guard scans the body only, because a wrapped flow map in the front matter legitimately leaves a `{` open at a line end. No `.cook` writer exists. A future writer emits a nested value as block YAML (a small leaf map may use flow style), never as the embedded JSON string, and builds it from `yaml_from_property_text` in `guests/cooklang/src/metadata.rs`. `crates/holon-plugin-host/tests/cook_metadata_pbt.rs` pins the round trip. The code differs today: a key that differs from `title` only in letter case, and a `title` value that is not a string, become no property and are not refused, and the page takes its title from the file name unless a string `title` key exists. The code differs today: the brace guard skips the front matter only when its opening `---` is the first line of the file, while the cooklang parser also accepts front matter that starts later.
 
 **Foreign markdown vaults are never written.** Both adapters report `WriteTier::ReadOnly`, and three layers enforce it: `FileSyncController` checks the write tier before it writes (`refuses_projection_change`), the adapter's `writeback_drops` refuses, and its render functions return an error. Pinned by `crates/holon-markdown/tests/write_guard.rs`; ingest is pinned by `logseq_ingest.rs` and `obsidian_ingest.rs`.
 
@@ -568,16 +568,21 @@ keeps only shared vocabulary (re-exports of `EventOrigin`, `PublishErrorTracker`
           (writes block_raw; _change_origin carries the trace context)
                            │
                            ▼
-                  Turso CDC → block matview
+        Turso commit → block matview → watch views (IVM)
+                           │
+                           ▼
+        CDC → MatviewManager (one stream per watch)
                            │
             ┌──────────────┴──────────────────┐
             ▼                                 ▼
-   LiveData<Block> (BlockFeed)         reactive UI rows
-            │
+   LiveData<Block> (BlockFeed)         enrich_batch → ReactiveRowSet
+            │                          (the UI rows of one query)
             ▼
    OrgMode re-render (FileSyncController,
    base-diff suppresses its own echoes)
 ```
+
+A watched query reads a matview (`watch_view_*`), which the watches of the same statement share. `BlockFeed` is such a watch over `SELECT * FROM block`. A query that the engine cannot maintain as a matview has no watch view: `BackendEngine::eager_requery_stream` runs it again after CDC batches and sends the difference.
 
 A Loro-backed cell does not wait for this stream: `Cell.signal()` fires from the commits of the LoroDoc.
 
@@ -600,9 +605,9 @@ between Holon's write and the stamp of its hash, is overwritten at the next boot
 **External caches (files, MCP integrations such as Todoist)** bypass blocks entirely:
 they write their rows with `QueryableCache::apply_batch`. A task feeds the file cache
 from the broadcast of `OrgModeSyncProvider` (`crates/holon-app/src/turso_seams.rs`),
-and `McpSyncEngine` feeds the integration caches. There is no reactive
-read mirror for them — nothing in the UI reacts to those rows beyond ordinary
-queries.
+and `McpSyncEngine` feeds the integration caches. They have no
+shared feed like `BlockFeed`. The UI watches a query over these rows like a query
+over blocks, so a changed row reaches the screen through the same CDC stream.
 
 **Startup Sequencing:**
 
@@ -628,10 +633,12 @@ of them answers cmd-z.
 #### What runs: the in-process inverse journal
 
 `OperationEngine` keeps an `UndoStack` of `UndoEntry` values in memory
-(`crates/holon/src/api/operation_engine.rs`). Every dispatched operation whose
-`OpOrigin` is `User` journals the ops that reverse it, under the entity write
-guard that produced it, so the journal's order is the write order
-(`journal_step`). `undo()` pops the top entry, checks a precondition
+(`crates/holon/src/api/operation_engine.rs`). A dispatched operation whose
+`OpOrigin` is `User` journals the ops that reverse it (`journal_step`), unless
+its provider declares it irreversible, or it reports field changes and none of
+them changes a value. The operation holds its admission claim until the entry is in
+the journal, so for operations with overlapping footprints the journal's order
+is the write order (`crates/holon-api/src/admission.rs`). `undo()` pops the top entry, checks a precondition
 against current state, and replays the inverse ops; a stale entry is dropped
 with an error rather than approximated.
 

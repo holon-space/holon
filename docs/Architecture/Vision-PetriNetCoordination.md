@@ -69,9 +69,10 @@ Four rules make it efficient and safe:
 - **Memoize.** A place solved once in this pull is solved for all consumers.
   The DI cache is this memo.
 - **Ancestor path.** A place that appears again on its own path is a cycle.
-  Report it with the path. fluxdi does this per resolve with `ResolveGuard`
-  (`fluxdi/src/resolve_guard.rs`) and across tasks with
-  the wait-for graph (`~/.claude/plans/fluxdi-live-edges.md` §7).
+  Report it with the path. fluxdi finds the cycle per resolve with `ResolveGuard`
+  (`fluxdi/src/resolve_guard.rs`), whose error holds only the `TypeId` of the repeated type, and
+  across tasks with the wait-for graph (`~/.claude/plans/fluxdi-live-edges.md` §7),
+  whose error names the types on the cycle.
 - **Rank alternatives.** When several transitions can fill a place, rank them.
   ADR 0017's ranking engine supplies the order
   (`Engine::rank` in `crates/holon-engine/src/engine.rs`).
@@ -386,13 +387,13 @@ supersedes it.
 | ADR 0032 §2 derived projection, meta-transitions | the net as artifact; self-extension |
 | ADR 0032 §3 dispatcher gates | the effectful path |
 | ADR 0032 deferred item 6: relational hop, inhibitor | also needed by the planner to read guards |
-| `holon_net::evaluate` and `Offer` (`crates/holon-net/src/enabledness.rs`) | forward enabledness; pull is its backward dual |
-| `holon_net::Marking` (`crates/holon-net/src/marking.rs`) | read side of the planner's marking |
+| `holon_net::enabledness::evaluate` (`crates/holon-net/src/enabledness.rs`) and `Offer` (`crates/holon-transition-contract/src/lib.rs`) | forward enabledness; pull is its backward dual |
+| `holon_net::marking::Marking` (`crates/holon-net/src/marking.rs`) | read side of the planner's marking |
 | ADR 0035 conditions with declared remedies | recovery transitions on the plan frontier |
 | boot-always places (draft §7) | first contract: process-class DI places |
 | ADR 0031 one catalog, two consumers | transition source for planner, dispatcher and simulator |
 
-`holon_net::evaluate` has no production caller yet; only tests call it. The
+`holon_net::enabledness::evaluate` has no production caller yet; only tests call it. The
 integration supervisor subnet (epic holon-work #1339, not built) is the first
 production net that derives both conditions and the dispatcher's enabledness
 from its marking. The share credential net derives a condition already

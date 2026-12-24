@@ -507,14 +507,16 @@ by deleting all of them. Then Holon writes the page to its own file again.
 **Holon writes a page to its recorded home.** The title decides the path only
 for a page that has no home yet or whose name-chain changes in Holon, so a page
 whose file has another name than its title never gets a second file. A refused
-file stays the home of its page, so the page waits and gets no second file. One exception: the refused file declares
-another page, and the page that its row records is not shared. Then that page has
-no file, and a file without an id can get it.
+file stays the home of its page, so the page waits and gets no second file. One
+exception, for a page that has no home yet in this session: the refused file
+declares another page, and the page that its row records is not shared. Then the
+refused file is not the home of that page. Holon writes the page to the path of its
+title when that path is free, and a file without an id can get the page.
 
 **No file takes away a text that only Holon has.** Two reads can do that. When a
-file other than the recorded one becomes the page's text, Holon writes the page
-as it has it to a conflict copy first, with a notice. The store changes only when
-the copy is on disk. If that write fails, the file waits and the notice names the
+file other than the recorded one becomes the page's text and lacks a text of the
+page, Holon writes the page as it has it to a conflict copy first, with a notice.
+The store changes only when the copy is on disk. If that write fails, the file waits and the notice names the
 write. When a file lost a block that was changed in Holon since the file's Base,
 the block and its ancestors stay, the write-back puts them back in the file, and
 a notice names the block. No conflict copy is made. A second delete without a

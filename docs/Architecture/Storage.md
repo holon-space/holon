@@ -113,7 +113,9 @@ where
 
 Batches of `Change<T>` enter the cache through `apply_batch(changes, sync_token)`,
 which synchronously applies a batch in a single transaction (with retry logic for
-lock contention) and saves the sync token atomically with the data.
+lock contention). It can save a sync token in the same transaction, but the callers
+below pass none. The integration sync saves its token after the data; after a crash
+between the two, it fetches the same records again.
 
 **Live entry points for `apply_batch`:**
 
@@ -204,18 +206,18 @@ let _ = db_handle.execute_ddl("CREATE TABLE IF NOT EXISTS ...").await?;
 
 A command inside `turso_core` can spin or block without yielding (an IVM commit over a stored parent cycle, an endless recursive CTE). Nothing on the actor's runtime can then run, and the command cannot be stopped safely. `actor_watch.rs` watches every actor from one OS thread of its own and only reports:
 
-- A command running past `Timings::actor_hang` (default 30 s; an embedder sets it through `SessionConfig::timings`) is logged with its command kind, its SQL with every string literal and comment blanked, the queue behind it and the last finished commands, inside the span of the code that sent it. Before the bound, WARN records with the same report come at doubling intervals. Each statement is copied at command start up to its first 4 KiB, and the report gives the full length. A report covers only the command the watchdog read: a command that finished or was replaced since is not reported. The span prefix is redacted the same way: every `DbHandle` span, log line and refusal message carries `turso::redact_sql_for_logs`, which blanks comments, string literals and numeric literals before truncating. The one exception is the `HOLON_TRACE_SQL` opt-in, whose whole purpose is replay with real values.
+- A command running past `Timings::actor_hang` (default 30 s; an embedder sets it through `SessionConfig::timings`) is logged with its command kind, its redacted SQL, the queue behind it and the last finished commands, inside the span of the code that sent it. Before the bound, WARN records with the same report come at doubling intervals. Up to four statements of a command are copied at its start, each up to its first 4 KiB. The report gives the number of statements and the full length of each copied one. A report covers only the command the watchdog read: a command that finished or was replaced since is not reported. The span prefix is redacted the same way: every `DbHandle` span, log line and refusal message carries `turso::redact_sql_for_logs`, which blanks comments, string literals and numeric literals before truncating. The one exception is the `HOLON_TRACE_SQL` opt-in, whose whole purpose is replay with real values.
 - The `ConditionBus` that DI attaches (`DbHandle::disclose_stuck_commands_on`) carries `ConditionKind::DatabaseStuck` (a banner that names the command kind and the running time) until the command finishes or the actor stops. The subject names one actor (`database#<n>`), so two actors on one bus raise and clear apart.
 - The watch's bookkeeping runs inside the actor's `catch_unwind`. A panic there fails that command with a logged panic, and the actor serves the next command. A poisoned watch fails every command and raises `ConditionKind::DatabaseWatchFailed` (until restart).
 - The watchdog runs each actor's check inside `catch_unwind`. A check that panics stops the watch of that actor only and raises `DatabaseWatchFailed` for it; the other actors stay watched. If the thread does not start or stops on a panic, every watch raises `DatabaseWatchFailed`, after the unwind has ended. The thread is not restarted. The log and the condition are emitted with no watch lock held. A watch failure never panics: if its log or its condition panics, the other one is still emitted, and the failure is also written to stderr.
 - wasm32-unknown-unknown has no threads, so it has no watchdog; it says so once in the log at startup.
 
-The test guard (`holon::testing::database_stuck_guard`, `inv-no-database-stuck`) watches the `ConditionBus` of every session that `TestEnvironment`, the keystone and the `holon-app` boot tests start. A stuck command never returns to an invariant check, so the guard writes each `DatabaseStuck` report to file descriptor 2, which libtest's capture does not hold. Under `cargo test` the line appears at once. Under nextest it is in the test's captured output, which nextest prints only for a test that fails or times out (`--success-output immediate` prints it for a pass). The guard's job is to name the stuck command in the log of a run that a timeout ends; it does not decide that a run failed. Healthy commands in a loaded debug build run past the 30 s bound (a 2001-statement ingest transaction took 101 s under 6x CPU oversubscription).
+The test guard (`holon::testing::database_stuck_guard`, `inv-no-database-stuck`) watches the `ConditionBus` of each session that `TestEnvironment` and the keystone start, and of a session in a `holon-app` boot test that calls `report_database_stuck_in` in its setup. `deleted_vault_profile_releases_its_claim` and `vault_file_delete_after_ingest` do not call it. A stuck command never returns to an invariant check, so the guard writes each `DatabaseStuck` report to file descriptor 2, which libtest's capture does not hold. Under `cargo test` the line appears at once. Under nextest it is in the test's captured output, which nextest prints only for a test that fails or times out (`--success-output immediate` prints it for a pass). The guard's job is to name the stuck command in the log of a run that a timeout ends; it does not decide that a run failed. Healthy commands in a loaded debug build run past the 30 s bound (a 2001-statement ingest transaction took 101 s under 6x CPU oversubscription).
 
 The guard ends the process itself (exit 101) only where no other timeout would:
 
 - On `DatabaseWatchFailed`, because the watch can no longer report a stuck command.
-- When one command has run for 49 min (2940 s). That is the longest per-test cap in `.config/nextest.toml` (a unit test reads the file and fails if a cap grows past it), and it is longer than the keystone's 120 s wedge bound. The guard sets the end time from the first report that names the command (`now + 2940 s - running time`), so it does not depend on the doubling report schedule. The condition's clear (the command finished) cancels the end. Under nextest, and in a keystone transition, the harness ends the run first, with the guard's reports already in the captured output. Only a `cargo test` run with no timeout (for example a stuck command in `just hand-authored`) reaches the guard's limit.
+- When one command has run for 49 min (2940 s). That is the longest per-test cap in `.config/nextest.toml` (a unit test reads the file and fails if a cap grows past it), and it is longer than the keystone's 120 s wedge bound. The guard sets the end time from the first report that names the command (`now + 2940 s - running time`), so it does not depend on the doubling report schedule. The condition's clear (the command finished) cancels the end. Under nextest, and in a keystone transition, the harness ends the run first. The guard's report is then in the output if the command ran past `Timings::actor_hang` before that. The keystone sets this bound to 600 s (`keystone_boot_timings`), above its wedge bound, so a wedged transition ends without a guard report. Only a `cargo test` run with no timeout (for example a stuck command in `just hand-authored`) reaches the guard's limit.
 
 A guard thread that stops (for example a failed stderr write) no longer counts as guarding: `assert_guarded_in` fails for its bus.
 
@@ -253,34 +255,19 @@ Changes propagate from storage to UI via CDC streams:
 Database Write → Turso CDC Callback → coalesce_row_changes() → BatchWithMetadata<RowChange> → UI Stream
 ```
 
-**Location**: `crates/holon-turso/src/turso.rs` (row_changes method and coalesce_row_changes)
+**Location**: `crates/holon-turso/src/turso.rs` (`process_cdc_event` and `coalesce_row_changes`)
 
 #### CDC Setup
 
-The `row_changes()` method subscribes to the CDC broadcast channel:
+`TursoBackend::new_with_timings` registers one change callback with the engine. After a commit, the engine calls it once per changed relation (table or matview). `process_cdc_event` turns the call into one batch, which gets the next sequence number and goes to a broadcast channel.
 
-```rust
-pub fn row_changes(&self) -> RowChangeStream {
-    let mut broadcast_rx = self.cdc_broadcast.subscribe();
-    let (tx, rx) = mpsc::channel(1024);
-    // spawn_actor routes to the right executor per target (tokio natively, wasm-bindgen-futures on wasm32)
-    crate::util::spawn_actor(async move {
-        loop {
-            match broadcast_rx.recv().await {
-                Ok(batch) => {
-                    if tx.send(batch).await.is_err() { break; }
-                }
-                // ...
-            }
-        }
-    });
-    ReceiverStream::new(rx)
-}
-```
+- `MatviewManager` (`spawn_demux` in `crates/holon-turso/src/matview_manager.rs`) reads the channel in one task and sends each batch to the watches of its view. When this task lags, it closes the streams of all watches; when the queue of one watch is full, it closes that stream. A stream with a missing batch would leave wrong rows, so the reader must watch again.
+- `DbHandle::subscribe_row_changes()` gives the batches of all relations. `BackendEngine::eager_requery_stream` uses it to know when to run its query again.
+- `DbHandle::row_changes()` gives the same batches as a `Stream`, for tests. After a lag it logs a warning and continues without the missed batches.
 
 #### CDC Coalescing
 
-The `coalesce_row_changes()` function optimizes CDC events within a batch to prevent UI flicker:
+The `coalesce_row_changes()` function optimizes CDC events within a batch to prevent UI flicker. "Same entity" means the same relation, watch and entity ID:
 
 | Input Pattern | Output | Reason |
 |---------------|--------|--------|
@@ -288,7 +275,7 @@ The `coalesce_row_changes()` function optimizes CDC events within a batch to pre
 | INSERT + DELETE (same entity) | (nothing) | Net no-op, skip both events |
 | Standalone INSERT/UPDATE/DELETE | Unchanged | Pass through as-is |
 
-This is critical for materialized views where updates often appear as DELETE+INSERT pairs.
+This is critical for materialized views: the engine reports an update of a matview row as a DELETE+INSERT pair.
 
 #### RowChange Structure
 

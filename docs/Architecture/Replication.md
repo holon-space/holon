@@ -81,13 +81,14 @@ rebuilt from SQL at boot. What a file format can carry is a separate profile
   `FullCRDT (Loro store) > 3-way-with-base (git/jj over files) > LWW` — this
   ranks **structural** merge capability; text merge never degrades (see the
   store-vs-merge-function distinction below).
-- **Durable base** = whichever durable component holds truth. *Today we default
-  to the org files*, but that is a stability choice, not an architectural one —
-  org is exactly as optional as every other component. We default to org while
-  Holon matures because a mangled org file is human-readable and trivially
-  repaired, while a mangled Loro doc is not; once Holon is stable enough, Loro
-  becomes the default durable base. The abstraction must allow org **or** Loro
-  to fill the role.
+- **Durable base** = whichever durable component holds truth. For blocks,
+  [ADR 0036](../adr/0036-loro-is-the-only-block-write-authority.md) decides it:
+  Loro is the only write authority in every mode, and the modes differ only in
+  what is durable. With a Loro store that is the Loro snapshot with its update
+  log. Without one it is the SQL database, from which the in-memory Loro
+  document is rebuilt at boot. The code differs today: without a Loro store no
+  Loro document runs, and SQL is also the write authority. Org files are not the durable base: they are replicas that take
+  outside edits, and each is merged against its recorded Base (§3).
 - **Sink** = a derived, read-only consumer that **never re-merges**; it applies
   the consolidated result verbatim. Turso and the UI are sinks.
 
