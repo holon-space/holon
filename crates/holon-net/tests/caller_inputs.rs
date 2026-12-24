@@ -8,6 +8,7 @@
 //! compile on an executor that has none of them yet and fail there for the
 //! panic.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::panic::AssertUnwindSafe;
@@ -24,6 +25,7 @@ use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
 use holon_net::exec::Executor;
+use holon_net::exec::MAX_ROUNDS;
 use holon_net::exec::NetDef;
 use holon_net::exec::OUTCOME_UNKNOWN;
 use holon_net::exec::OccurrenceId;
@@ -1563,6 +1565,9 @@ struct Machine {
     /// thousands, and a scan of the `Vec` per call would make a case quadratic.
     known: BTreeSet<OccurrenceId>,
     fresh: u64,
+    /// Calls that ran out of rounds.
+    ran_out: usize,
+    calls_after_ran_out: usize,
 }
 
 impl Machine {
@@ -1576,6 +1581,8 @@ impl Machine {
             occurrences: vec![],
             known: BTreeSet::new(),
             fresh: 0,
+            ran_out: 0,
+            calls_after_ran_out: 0,
         }
     }
 
@@ -2292,6 +2299,13 @@ fn no_sequence_of_caller_calls_panics() {
             );
         }
     }
+    let (net, ops) = a_net_that_never_quiesces_takes_every_call();
+    let m = run_found(net, &ops)
+        .unwrap_or_else(|e| panic!("static example of a net that never quiesces: {e}"));
+    assert_eq!(
+        m.ran_out, 2,
+        "static example of a net that never quiesces: calls that ran out of rounds"
+    );
     // PROPTEST_CASES above 512 raises the count, as for a proptest! test.
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: ProptestConfig::default().cases.max(512),
@@ -2299,9 +2313,33 @@ fn no_sequence_of_caller_calls_panics() {
         source_file: Some(file!()),
         ..ProptestConfig::default()
     });
+    // Each call that runs out of rounds costs MAX_ROUNDS firings, so only the
+    // first drawn case with calls after such a call runs them, up to its
+    // fourth; a later case ends at its first. A red case freezes the count, so
+    // it shrinks with the same calls.
+    let red = Cell::new(false);
+    let ran_out = Cell::new(0);
+    let calls_after = Cell::new(0);
     runner
-        .run(&calls(), |(net, ops)| run_calls(net, &ops))
+        .run(&calls(), |(net, ops)| {
+            let Some(exec) = load(&net)? else {
+                return Ok(());
+            };
+            let endless = if calls_after.get() == 0 { 4 } else { 1 };
+            let m = run(net, exec, &ops, endless).inspect_err(|_| red.set(true))?;
+            if !red.get() {
+                ran_out.set(ran_out.get() + usize::from(m.ran_out > 0));
+                calls_after.set(calls_after.get() + m.calls_after_ran_out);
+            }
+            Ok(())
+        })
         .unwrap();
+    eprintln!(
+        "drawn cases with a call that ran out of rounds: {}; cases that went on: {}, for {} calls",
+        ran_out.get(),
+        usize::from(calls_after.get() > 0),
+        calls_after.get()
+    );
 }
 
 /// A generator find, kept as its state: T0 binds by reading the pool P0 it
@@ -2986,20 +3024,126 @@ fn an_equal_rewrite_keeps_the_token(
 /// A generator find kept as its state: a net and the calls on it.
 type FoundCase = (NetGen, Vec<Op>);
 
-fn run_calls(net: NetGen, ops: &[Op]) -> Result<(), TestCaseError> {
-    let Some(exec) = load(&net)? else {
-        return Ok(());
+/// T0 only reads P0 and puts nothing, so it fires without end while P0 holds a
+/// token. Two calls run out of rounds; each operation then runs after them,
+/// which most drawn cases stop short of.
+fn a_net_that_never_quiesces_takes_every_call() -> FoundCase {
+    let place = PlaceGen {
+        capacity: PlaceCapacity::Single,
+        pool: None,
     };
-    run(net, exec, ops).map(drop)
+    let bind = BindProg {
+        reads: vec![],
+        out: Some(vec![]),
+    };
+    let reader = |trigger, roles, effect| TransGen {
+        trigger,
+        priority: 0,
+        roles,
+        produces: vec![],
+        facts: vec![],
+        on_failure: None,
+        on_timeout: None,
+        effect,
+        timers: None,
+        bind: bind.clone(),
+        body: BodyProg::Outputs(vec![]),
+    };
+    let net = NetGen {
+        places: vec![place.clone(), place],
+        transitions: vec![
+            reader(Trigger::Auto, vec![Role::Reads, Role::None], None),
+            reader(
+                Trigger::Manual,
+                vec![Role::None, Role::Reads],
+                Some(Receiver::None),
+            ),
+        ],
+        derived: vec![bind.clone()],
+        works: vec![WorkGen {
+            roles: vec![Role::None, Role::Reads],
+            puts: vec![],
+            effect: None,
+            input: None,
+            irreversible: false,
+            undoes: None,
+            bind: bind.clone(),
+            body: BodyProg::Outputs(vec![]),
+        }],
+    };
+    let subject = || "s".to_owned();
+    let write = |place| Op::Write {
+        place: Name::Held(place),
+        subject: subject(),
+        content: vec![],
+        dt: Dt::Same,
+    };
+    // T0's firings are the first occurrences the machine sees, MAX_ROUNDS per
+    // call that runs out; the fire and the answer below come right after them.
+    let after_t0 = |n| Pick::Known(2 * MAX_ROUNDS + n);
+    let ops = vec![
+        write(0),
+        Op::Step { dt: Dt::Forward(1) },
+        Op::Step { dt: Dt::Back(1) },
+        Op::Retract {
+            place: Name::Held(0),
+            subject: subject(),
+            dt: Dt::Same,
+        },
+        write(1),
+        Op::WhyNot {
+            transition: Name::Held(0),
+            subject: subject(),
+        },
+        Op::Asks,
+        Op::Derive {
+            place: Name::Held(2),
+            subject: subject(),
+        },
+        Op::DeriveAll {
+            place: Name::Held(2),
+        },
+        Op::Fire {
+            transition: Name::Held(1),
+            subject: subject(),
+            occurrence: OccGen::Fresh,
+            value: vec![],
+            dt: Dt::Same,
+        },
+        Op::Complete {
+            attempt: Pick::Known(0),
+            result: ResultGen::Unknown,
+            dt: Dt::Same,
+        },
+        Op::Resolve {
+            occurrence: after_t0(0),
+            resolution: ResolutionGen::Drop,
+            dt: Dt::Same,
+        },
+        Op::Answer {
+            work: Name::Held(0),
+            subject: subject(),
+            seen: SeenGen::Offered(0),
+            answer: OccGen::Fresh,
+            value: None,
+            forward: 0,
+        },
+        Op::Undo {
+            answer: after_t0(1),
+            dt: Dt::Same,
+        },
+    ];
+    (net, ops)
 }
 
 /// A static example runs like a drawn case; its net must load.
 fn run_found(net: NetGen, ops: &[Op]) -> Result<Machine, TestCaseError> {
     let exec = load(&net)?.expect("a static example's net loads");
-    run(net, exec, ops)
+    run(net, exec, ops, usize::MAX)
 }
 
-fn run(net: NetGen, exec: Checked, ops: &[Op]) -> Result<Machine, TestCaseError> {
+/// Runs `ops`, at most up to the `endless`th call that runs out of rounds.
+fn run(net: NetGen, exec: Checked, ops: &[Op], endless: usize) -> Result<Machine, TestCaseError> {
     let stored: BTreeSet<String> = exec
         .places()
         .iter()
@@ -3013,7 +3157,13 @@ fn run(net: NetGen, exec: Checked, ops: &[Op]) -> Result<Machine, TestCaseError>
     );
     let mut m = Machine::new(net, exec);
     for op in ops {
+        let seen = m.occurrences.len();
+        m.calls_after_ran_out += usize::from(m.ran_out > 0);
         m.apply(op)?;
+        m.ran_out += usize::from(m.occurrences.len() - seen >= MAX_ROUNDS);
+        if m.ran_out == endless {
+            break;
+        }
     }
     Ok(m)
 }
