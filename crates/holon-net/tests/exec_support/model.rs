@@ -789,7 +789,14 @@ impl Model {
                 subject: call.subject,
                 field,
             }),
-            Err(e) => unreachable!("'{work}' has a manual pure Answer: {e}"),
+            Err(FireError::NotEnabled {
+                why: WhyNot::InFlight,
+                ..
+            }) => Err(UftError::AnswerInFlight {
+                transition: call.transition,
+                subject: call.subject,
+            }),
+            Err(e) => unreachable!("'{work}' has a manual pure Answer without retry: {e}"),
         }
     }
 

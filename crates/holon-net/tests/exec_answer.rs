@@ -846,3 +846,127 @@ fn work_waits_on_a_parked_front_until(label: &str, resolution: Resolution) {
         "{label}: the work took n = 2 on an answer about n = 1"
     );
 }
+
+/// `answer_spec` whose `Answer.Accept` also looks at `Stock`, which the auto
+/// effect `Grab` takes: an answer given while `Grab` runs waits for it.
+fn answer_waits_for_grab() -> Spec {
+    let mut spec = answer_spec().place("Stock", Class::Process).transition(
+        Transition::new(
+            "Grab",
+            Trigger::Auto,
+            bind!(|_r, _s| Some(Content::new())),
+            Body::Effectful(Receiver::None),
+        )
+        .consumes("Stock"),
+    );
+    spec.transitions
+        .iter_mut()
+        .find(|t| t.name == "Answer.Accept")
+        .expect("answer_spec has Answer.Accept")
+        .bind = bind!(|r, s| {
+        r.present("Stock", s);
+        r.present("Asks.Accept", s).then(Content::new)
+    });
+    spec
+}
+
+#[derive(Clone, Debug)]
+enum WaitOp {
+    WriteItem(i64),
+    WriteStock,
+    Answer(&'static str),
+    /// Completes the oldest pending effect.
+    Complete(EffectResult),
+}
+
+fn wait_op() -> impl Strategy<Value = WaitOp> {
+    prop_oneof![
+        2 => (0..3i64).prop_map(WaitOp::WriteItem),
+        2 => Just(WaitOp::WriteStock),
+        4 => prop::sample::select(&IDS[..]).prop_map(WaitOp::Answer),
+        2 => prop::sample::select(vec![
+            EffectResult::Done(vec![]),
+            EffectResult::Failed(Cause::definite("boom")),
+            EffectResult::Unknown(Cause::definite("lost")),
+        ])
+        .prop_map(WaitOp::Complete),
+    ]
+}
+
+/// Runs `ops`, each compared with the model by the driver, and returns how
+/// many answers were refused because an earlier one still ran.
+fn run_wait_ops(ops: &[WaitOp]) -> usize {
+    let mut d = Driver::new(answer_waits_for_grab());
+    let mut refused = 0;
+    for op in ops {
+        match op {
+            WaitOp::WriteItem(n) => d
+                .write("Item", "x", content(&[("n", Value::Integer(*n))]))
+                .expect("the net quiesces"),
+            WaitOp::WriteStock => d
+                .write("Stock", "x", Content::new())
+                .expect("the net quiesces"),
+            WaitOp::Complete(result) => d
+                .complete_oldest(|_| result.clone())
+                .expect("the net quiesces"),
+            WaitOp::Answer(id) => {
+                let running = d
+                    .exec()
+                    .tokens()
+                    .token("Answer.Accept.Running", "x")
+                    .is_some();
+                let known = OccurrenceId::caller(id);
+                let repeated = d.exec().occurrences().any(|(o, _)| *o == known);
+                let call = answer_call(&d, "x", id, false, None);
+                let got = d.answer(call);
+                if repeated {
+                    assert_eq!(got, Err(UftError::AlreadyAnswered), "{id} again");
+                } else if running {
+                    refused += 1;
+                    assert_eq!(
+                        got,
+                        Err(UftError::AnswerInFlight {
+                            transition: TransitionName("Accept".to_string()),
+                            subject: SubjectName("x".to_string()),
+                        }),
+                        "{id} while an earlier answer runs"
+                    );
+                } else {
+                    assert!(
+                        !matches!(got, Err(UftError::AnswerInFlight { .. })),
+                        "{id} with no answer running: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+    refused
+}
+
+/// An answer given while an earlier one of the same question still runs is a
+/// typed refusal, the same from the executor and the model, and the question
+/// can be answered again once nothing runs.
+#[test]
+fn an_answer_while_an_earlier_one_runs_is_refused_by_name() {
+    let done = || WaitOp::Complete(EffectResult::Done(vec![]));
+    let fixed = [
+        WaitOp::WriteItem(1),
+        WaitOp::WriteStock,
+        WaitOp::Answer("a0"),
+        WaitOp::Answer("a1"),
+        WaitOp::Answer("a0"),
+        done(),
+        done(),
+        WaitOp::WriteItem(2),
+        WaitOp::Answer("a1"),
+    ];
+    assert_eq!(run_wait_ops(&fixed), 1, "a1 is refused once, then accepted");
+
+    let refused = AtomicUsize::new(0);
+    proptest!(|(ops in prop::collection::vec(wait_op(), 1..24))| {
+        refused.fetch_add(run_wait_ops(&ops), Ordering::Relaxed);
+    });
+    let refused = refused.into_inner();
+    println!("drawn answers refused while an earlier one ran: {refused}");
+    assert!(refused > 0, "no drawn case answers while an answer runs");
+}

@@ -316,6 +316,13 @@ pub enum UftError {
     NoLongerApplies,
     #[error("already answered")]
     AlreadyAnswered,
+    /// An earlier answer of the same question is accepted and not finished;
+    /// this one changed nothing.
+    #[error("an earlier answer of '{}' for '{}' is still running", transition.0, subject.0)]
+    AnswerInFlight {
+        transition: TransitionName,
+        subject: SubjectName,
+    },
     #[error("no answer '{}'", .0.0)]
     UnknownAnswer(AnswerId),
     #[error("no user-facing transition '{}'", .0.0)]

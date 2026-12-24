@@ -39,6 +39,7 @@ use holon_net::exec::Resolution;
 use holon_net::exec::Subject;
 use holon_net::exec::Token;
 use holon_net::exec::WhyNot;
+use holon_net::exec::answer_transition;
 use holon_net::file::CommandSpec;
 use holon_net::file::DurationSpec;
 use holon_net::file::EffectSpec;
@@ -1979,6 +1980,12 @@ impl Machine {
                     value: value.clone(),
                 };
                 let now = self.clock + Duration::from_nanos(*forward);
+                let in_flight = matches!(
+                    self.exec.why_not(&answer_transition(&work), subject),
+                    Ok(Some(WhyNot::InFlight))
+                );
+                let known = OccurrenceId::caller(&id);
+                let repeated = self.exec.occurrences().any(|(o, _)| *o == known);
                 let exec = &mut self.exec;
                 let r = no_panic(
                     &format!("answer({work:?}, {subject:?}, {id:?}, {now:?})"),
@@ -1986,6 +1993,14 @@ impl Machine {
                 )?;
                 self.take_requests(r.as_ref().ok().map(|q| &q.requests));
                 self.check_clock("answer", now, &before, &r)?;
+                if in_flight {
+                    let form = if repeated {
+                        "AlreadyAnswered"
+                    } else {
+                        "AnswerInFlight"
+                    };
+                    self.check_refused("answer", form, &before, &r)?;
+                }
                 // An answer to a changed situation expires instead of putting
                 // `Answered`, so no round refuses the work.
                 let expired = self
@@ -2218,7 +2233,7 @@ fn load(net: &NetGen) -> Result<Option<Checked>, TestCaseError> {
 fn no_sequence_of_caller_calls_panics() {
     // The third field: the attempt number of each of T0's requests; a retry
     // of the same run counts on, a new run starts at 1 again.
-    let found: [(&str, FoundCase, Option<&[u32]>); 12] = [
+    let found: [(&str, FoundCase, Option<&[u32]>); 13] = [
         (
             "free_of_an_answer_place_counts_its_answer",
             free_of_an_answer_place_counts_its_answer(),
@@ -2272,6 +2287,11 @@ fn no_sequence_of_caller_calls_panics() {
         (
             "an_answer_whose_work_waits_on_a_held_front_is_not_yet_disclosed",
             an_answer_whose_work_waits_on_a_held_front_is_not_yet_disclosed(),
+            None,
+        ),
+        (
+            "a_second_answer_while_the_first_waits_on_a_take",
+            a_second_answer_while_the_first_waits_on_a_take(),
             None,
         ),
         (
@@ -2680,6 +2700,34 @@ fn an_answer_whose_work_waits_on_a_held_front_is_not_yet_disclosed() -> FoundCas
             result: ResultGen::Done(vec![]),
             dt: Dt::Same,
         },
+    ];
+    (net, ops)
+}
+
+/// A generator find, kept as its state: T0 holds the token of P0 for the pool
+/// subject, whose free tokens the binding of W0 counts. So the first answer
+/// waits for T0, and the second one arrives while it still runs.
+fn a_second_answer_while_the_first_waits_on_a_take() -> FoundCase {
+    let mut net = fifo_take_and_work(Some(vec![]));
+    net.works[0].roles = vec![Role::None];
+    net.works[0].bind.reads = vec![ReadOp::Free(Name::Held(0))];
+    let answer = || Op::Answer {
+        work: Name::Held(0),
+        subject: "s".to_owned(),
+        seen: SeenGen::Offered(0),
+        answer: OccGen::Fresh,
+        value: None,
+        forward: 0,
+    };
+    let ops = vec![
+        Op::Write {
+            place: Name::Held(0),
+            subject: POOL_SUBJECT.to_owned(),
+            content: vec![],
+            dt: Dt::Same,
+        },
+        answer(),
+        answer(),
     ];
     (net, ops)
 }
