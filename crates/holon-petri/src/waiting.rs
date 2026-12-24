@@ -71,7 +71,7 @@ impl WaitReason {
 pub enum WaitNode<K> {
     WithoutState,
     /// It ends with an answer, whatever it requires itself.
-    OpenQuestion,
+    OpenQuestion(Place<K>),
     Task(WaitTask<K>),
 }
 
@@ -84,28 +84,38 @@ pub struct WaitTask<K> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Place<K> {
+pub struct Place<K> {
     parent: String,
     order: K,
 }
 
 impl<K> WaitNode<K> {
+    /// `None` for a block that a `>` task behind it skips.
+    fn place(&self) -> Option<&Place<K>> {
+        match self {
+            Self::WithoutState => None,
+            Self::OpenQuestion(place) => Some(place),
+            Self::Task(task) => Some(&task.place),
+        }
+    }
+
     pub fn of(block: &Block, order: K) -> Result<Self, PetriError> {
         let Some(state) = stored_task_state(block)? else {
             return Ok(Self::WithoutState);
         };
+        let place = Place {
+            parent: block.parent_id.to_string(),
+            order,
+        };
         if state.is_open_question() {
-            return Ok(Self::OpenQuestion);
+            return Ok(Self::OpenQuestion(place));
         }
         let (_, after_sibling, _, _) = parse_content_prefixes(&block.content);
         Ok(Self::Task(WaitTask {
             done: state.is_done(),
             requires: distinct(block.requires.iter().map(|id| id.to_string())),
             after_sibling,
-            place: Place {
-                parent: block.parent_id.to_string(),
-                order,
-            },
+            place,
         }))
     }
 }
@@ -149,12 +159,15 @@ impl<K> Default for WaitGraph<K> {
 impl<K: Ord + Clone> WaitGraph<K> {
     /// Sets what `id` is; `None` when the block does not exist.
     pub fn set(&mut self, id: &str, node: Option<WaitNode<K>>) {
-        if let Some(WaitNode::Task(old)) = self.nodes.remove(id) {
-            let list = self.siblings.get_mut(&old.place.parent).unwrap();
-            assert!(list.remove(&(old.place.order, id.to_string())));
+        let old = self.nodes.remove(id);
+        if let Some(place) = old.as_ref().and_then(WaitNode::place) {
+            let list = self.siblings.get_mut(&place.parent).unwrap();
+            assert!(list.remove(&(place.order.clone(), id.to_string())));
             if list.is_empty() {
-                self.siblings.remove(&old.place.parent);
+                self.siblings.remove(&place.parent);
             }
+        }
+        if let Some(WaitNode::Task(old)) = &old {
             for target in &old.requires {
                 let tasks = self.required_by.get_mut(target).unwrap();
                 tasks.remove(id);
@@ -163,9 +176,11 @@ impl<K: Ord + Clone> WaitGraph<K> {
                 }
             }
         }
+        if let Some(place) = node.as_ref().and_then(WaitNode::place) {
+            let list = self.siblings.entry(place.parent.clone()).or_default();
+            list.insert((place.order.clone(), id.to_string()));
+        }
         if let Some(WaitNode::Task(new)) = &node {
-            let list = self.siblings.entry(new.place.parent.clone()).or_default();
-            list.insert((new.place.order.clone(), id.to_string()));
             for target in &new.requires {
                 let tasks = self.required_by.entry(target.clone()).or_default();
                 tasks.insert(id.to_string());
@@ -186,8 +201,8 @@ impl<K: Ord + Clone> WaitGraph<K> {
         }
         let mut near = BTreeSet::from([id.to_string()]);
         for node in [self.nodes.get(id), node.as_ref()] {
-            if let Some(WaitNode::Task(task)) = node {
-                near.extend(self.next_sibling(id, &task.place));
+            if let Some(place) = node.and_then(WaitNode::place) {
+                near.extend(self.next_sibling(id, place));
             }
         }
         let mut reached = near.clone();
@@ -216,9 +231,9 @@ impl<K: Ord + Clone> WaitGraph<K> {
             .collect()
     }
 
-    /// The targets of a task, done ones too: what it requires, then the
-    /// sibling before it when its text starts with `>`. Each target once,
-    /// because two arcs of a transition never bind one token.
+    /// The targets of a task, done ones too: what it requires, then the task
+    /// or open question before it when its text starts with `>`. Each target
+    /// once, because two arcs of a transition never bind one token.
     pub(crate) fn targets(&self, id: &str) -> Vec<String> {
         let Some(WaitNode::Task(task)) = self.nodes.get(id) else {
             return Vec::new();
@@ -243,7 +258,7 @@ impl<K: Ord + Clone> WaitGraph<K> {
         let reason = |target: &str| match self.nodes.get(target) {
             None => Some(WaitReason::TargetMissing),
             Some(WaitNode::WithoutState) => Some(WaitReason::TargetWithoutState),
-            Some(WaitNode::OpenQuestion) => Some(WaitReason::OpenTask),
+            Some(WaitNode::OpenQuestion(_)) => Some(WaitReason::OpenTask),
             Some(WaitNode::Task(task)) if task.done => None,
             Some(WaitNode::Task(_)) => Some(match circles.get(id) {
                 Some(members) if members.iter().any(|member| member == target) => {
