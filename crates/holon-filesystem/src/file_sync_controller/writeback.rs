@@ -471,11 +471,19 @@ impl FileSyncController {
                 } else {
                     Ok(false)
                 };
-                match unbased {
+                let row = self.block_reader.get_block_authoritative(doc).await;
+                match row.and_then(|row| Ok((row, unbased?))) {
                     Err(e) => EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
+                    // The old file of a page that is a line now takes no write.
+                    // Its Base stays the text Holon took last, so the file is
+                    // read again when the line is a page again.
+                    Ok((Some(row), _)) if !row.is_page() => EffectResult::Done(vec![
+                        base(subject, &hash, field(input, "authority")),
+                        on_disk(subject, &hash),
+                    ]),
                     // An ABSENT Base reads as a deleted file; a file that is
                     // there would never be written again.
-                    Ok(true) => {
+                    Ok((_, true)) => {
                         let cause = format!(
                             "the write-back of {doc} cannot start: {} is on disk but Holon \
                              holds no Base for it, so edits under {doc} do not reach the file",
@@ -484,7 +492,7 @@ impl FileSyncController {
                         self.disclose_stall(doc, &path, &cause);
                         EffectResult::Failed(Cause::retryable(cause))
                     }
-                    Ok(false) => {
+                    Ok((_, false)) => {
                         // A deleted file cascades its document away: nothing is
                         // owed.
                         let authority = if self.write_owed.remove(doc) {
@@ -570,15 +578,6 @@ impl FileSyncController {
         // An owed render goes to the path it was rendered for; an ingest's
         // normalization goes back to the file it read.
         let normalizes = field(input, "base_authority") == wn::INGESTED;
-        // The old file of a block that is no page takes no write, and its
-        // ingest keeps the Base: a new read here would come back for ever.
-        if normalizes {
-            match self.block_reader.get_block_authoritative(doc).await {
-                Ok(Some(block)) if !block.is_page() => return unchanged(),
-                Ok(_) => {}
-                Err(e) => return EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
-            }
-        }
         let known_home = match self.owed.get(doc) {
             Some(owed) => Some(owed.home.clone()),
             None => self.doc_home.get(doc).filter(|_| normalizes).cloned(),
