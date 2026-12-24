@@ -29,6 +29,7 @@ use loro::LoroDoc;
 use parking_lot::RwLock;
 
 use crate::stable_id_index::StableIds;
+use crate::waiting_edits::WaitingSlot;
 
 /// A lock wait longer than this is a bug, not contention: writes are
 /// human-scale and short. Report it instead of hanging forever.
@@ -70,6 +71,7 @@ struct Entry {
     lock: Arc<RwLock<()>>,
     waiting: Arc<AtomicUsize>,
     stable_ids: StableIds,
+    waiting_edits: WaitingSlot,
     #[cfg(any(test, feature = "test-helpers"))]
     after_read: HookSlot,
 }
@@ -89,6 +91,17 @@ pub(crate) fn stable_ids_of(doc: &LoroDoc) -> Option<StableIds> {
         .get(&doc_key(doc))
         .filter(|entry| entry.doc.strong_count() > 0)
         .map(|entry| entry.stable_ids.clone())
+}
+
+/// The account of the edits that wait in `doc`. Every import runs under the
+/// doc's write guard, so its entry exists.
+pub(crate) fn waiting_edits_of(doc: &LoroDoc) -> WaitingSlot {
+    registry()
+        .get(&doc_key(doc))
+        .filter(|entry| entry.doc.strong_count() > 0)
+        .expect("a guarded doc has a lock entry")
+        .waiting_edits
+        .clone()
 }
 
 /// Drops `doc`'s entry, and with it the doc's stable-id index. For the last
@@ -113,6 +126,7 @@ impl DocLock {
             lock: Arc::new(RwLock::new(())),
             waiting: Arc::new(AtomicUsize::new(0)),
             stable_ids: StableIds::default(),
+            waiting_edits: WaitingSlot::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             after_read: HookSlot::default(),
         });
