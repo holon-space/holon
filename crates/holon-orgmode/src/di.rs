@@ -342,6 +342,11 @@ pub struct OrgSyncIdleSignal {
     polls: std::sync::atomic::AtomicU64,
     /// Starts a poll pass before the next poll tick.
     poll_requested: tokio::sync::Notify,
+    /// The discovery scans asked for with [`Self::request_scan`].
+    scans_asked: std::sync::atomic::AtomicU64,
+    /// The highest ask that a whole discovery scan answered.
+    scans_answered: std::sync::atomic::AtomicU64,
+    scan_requested: tokio::sync::Notify,
     /// Passes the loop has entered and not yet finished.
     ///
     /// [`tick`](Self::tick) advances only when a pass COMPLETES, so a waiter
@@ -424,6 +429,9 @@ impl OrgSyncIdleSignal {
             polled_change_seq: std::sync::atomic::AtomicU64::new(0),
             polls: std::sync::atomic::AtomicU64::new(0),
             poll_requested: tokio::sync::Notify::new(),
+            scans_asked: std::sync::atomic::AtomicU64::new(0),
+            scans_answered: std::sync::atomic::AtomicU64::new(0),
+            scan_requested: tokio::sync::Notify::new(),
             in_pass: std::sync::atomic::AtomicUsize::new(0),
             bulk_pending: std::sync::atomic::AtomicBool::new(false),
             writeback_fold: std::sync::OnceLock::new(),
@@ -589,6 +597,25 @@ impl OrgSyncIdleSignal {
     /// Ask the loop for a poll pass now instead of at its next tick.
     pub fn request_poll(&self) {
         self.poll_requested.notify_one();
+    }
+
+    /// Ask the loop for a discovery scan now instead of at its next tick.
+    /// [`Self::scans_answered`] reaches the returned number once a scan that
+    /// began after this call has ended.
+    pub fn request_scan(&self) -> u64 {
+        let ask = self
+            .scans_asked
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.scan_requested.notify_one();
+        ask
+    }
+
+    /// The highest number of [`Self::request_scan`] that a whole scan
+    /// answered. A scan of the loop's own tick answers none.
+    pub fn scans_answered(&self) -> u64 {
+        self.scans_answered
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait until the processed-change watermark reaches `seq`, or `timeout`
@@ -1346,6 +1373,7 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                         formats_for_loop,
                         shutdown.clone(),
                         start_reported,
+                        SyncTicks::PRODUCTION,
                     ),
                 );
 
@@ -1864,6 +1892,73 @@ async fn poll_pass(controller: &mut FileSyncController, idle: &OrgSyncIdleSignal
     }
 }
 
+/// How often the loop does each of its periodic passes.
+struct SyncTicks {
+    /// Re-stats every tracked file. One stat() per tracked file, so it scales
+    /// with the vault; an `(mtime, size)` signature skips reading unchanged
+    /// files.
+    poll: std::time::Duration,
+    /// Walks the full tree via `scan_directory` to pick up files created
+    /// during notify's unarmed window on macOS. Expensive (rebuilds
+    /// `ignore::WalkBuilder` gitignore DFAs) so deliberately infrequent.
+    discovery: std::time::Duration,
+    /// Drains an owed bulk re-render.
+    rerender_flush: std::time::Duration,
+}
+
+impl SyncTicks {
+    const PRODUCTION: Self = Self {
+        poll: std::time::Duration::from_secs(5),
+        discovery: std::time::Duration::from_secs(2),
+        rerender_flush: std::time::Duration::from_millis(50),
+    };
+
+    fn every(period: std::time::Duration) -> tokio::time::Interval {
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick
+    }
+}
+
+/// What the discovery scans saw of the loop's progress.
+#[derive(Default)]
+struct Discovery {
+    tick_at_last_scan: Option<u64>,
+    tick_at_last_stamp: Option<u64>,
+}
+
+impl Discovery {
+    /// Picks up new files. The loop is idle when nothing was processed since
+    /// the scan before; the hashes of the files it wrote are recorded then,
+    /// and at a clean stop. A failed record is retried only after the loop
+    /// processes something.
+    async fn pass(&mut self, controller: &mut FileSyncController, idle: &OrgSyncIdleSignal) {
+        let tick = Some(idle.current_tick());
+        if tick == self.tick_at_last_scan
+            && tick != self.tick_at_last_stamp
+            && controller.owes_hash_stamps()
+            && idle.writeback_unsettled().is_empty()
+        {
+            self.tick_at_last_stamp = tick;
+            if let Err(e) = controller.stamp_written_hashes().await {
+                tracing::error!("[OrgMode] at idle: {:#}", e);
+            }
+        }
+        match controller.poll_new_files().await {
+            Ok(n) if n > 0 => {
+                tracing::debug!("[ORGSYNC_TRACE] discovery ingested {} new file(s)", n);
+                idle.mark_progress();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!("[ORGSYNC_TRACE] discovery ERROR: {}", e);
+                tracing::error!("[OrgMode] poll_new_files error: {}", e);
+            }
+        }
+        self.tick_at_last_scan = Some(idle.current_tick());
+    }
+}
+
 /// Backend-blind FileSyncController driver: initialize, build the file watcher,
 /// run the initial scan, hand over to the boot seed (when a [`BootSeedGate`]
 /// is wired), signal readiness, arm the watcher, and run the main `select!`
@@ -1886,6 +1981,7 @@ async fn run_file_sync_controller(
     formats: Arc<holon_core::FormatRegistry>,
     shutdown: Arc<holon_api::lifecycle::SessionShutdown>,
     start_reported: Arc<std::sync::atomic::AtomicBool>,
+    ticks: SyncTicks,
 ) {
     use tracing::Instrument;
     use tracing::error;
@@ -2181,23 +2277,10 @@ async fn run_file_sync_controller(
 
     // Main loop: handle file changes and EventBus block events.
     //
-    // Two periodic tickers backstop the notify-driven
-    // `file_rx` path:
-    //
-    // - `poll_tick` (5s): re-stats every tracked `last_projection` entry. One
-    //   stat() per tracked file per tick, so it scales with the vault; an
-    //   `(mtime, size)` signature skips reading unchanged files.
-    // - `discovery_tick` (2s): walks the full tree via `scan_directory` to pick
-    //   up files created during notify's unarmed window on macOS. Expensive
-    //   (rebuilds `ignore::WalkBuilder` gitignore DFAs) so deliberately
-    //   infrequent.
-    //
-    // Missed FSEvents now become a ≤5s latency blip
-    // for modifications and ≤2s for brand-new files.
-    let mut poll_tick = tokio::time::interval(tokio::time::Duration::from_secs(5));
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut discovery_tick = tokio::time::interval(tokio::time::Duration::from_secs(2));
-    discovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // `ticks.poll` and `ticks.discovery` backstop the notify-driven `file_rx`
+    // path: a missed FSEvent is a latency blip of at most one period.
+    let mut poll_tick = SyncTicks::every(ticks.poll);
+    let mut discovery_tick = SyncTicks::every(ticks.discovery);
     // Coalesce mark_processed across bursty events; flushes
     // Coalesce orphan-event full re-renders. Events that
     // lack routing_doc_uri (and whose payload parent_id
@@ -2207,13 +2290,8 @@ async fn run_file_sync_controller(
     // initial scans. The flag is set in the event arm; a
     // 50ms ticker drains it with a single re-render pass.
     let mut pending_full_rerender = false;
-    let mut rerender_flush_tick = tokio::time::interval(tokio::time::Duration::from_millis(50));
-    rerender_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // The loop is idle when a whole discovery period processed nothing; the
-    // hashes of the files it wrote are recorded then, and at a clean stop.
-    // A failed record is retried only after the loop processes something.
-    let mut tick_at_last_discovery = None;
-    let mut tick_at_last_stamp = None;
+    let mut rerender_flush_tick = SyncTicks::every(ticks.rerender_flush);
+    let mut discovery = Discovery::default();
     let backlog_total = backlog.len();
     let mut backlog_failures = Vec::new();
     let mut backlog_disclosed_at = std::time::Instant::now();
@@ -2342,29 +2420,16 @@ async fn run_file_sync_controller(
                 poll_pass(&mut controller, &idle_signal_for_task).await;
             }
             _ = discovery_tick.tick() => {
-                let tick = Some(idle_signal_for_task.current_tick());
-                if tick == tick_at_last_discovery
-                    && tick != tick_at_last_stamp
-                    && controller.owes_hash_stamps()
-                    && idle_signal_for_task.writeback_unsettled().is_empty()
-                {
-                    tick_at_last_stamp = tick;
-                    if let Err(e) = controller.stamp_written_hashes().await {
-                        error!("[OrgMode] at idle: {:#}", e);
-                    }
-                }
-                match controller.poll_new_files().await {
-                    Ok(n) if n > 0 => {
-                        tracing::debug!("[ORGSYNC_TRACE] discovery ingested {} new file(s)", n);
-                        idle_signal_for_task.mark_progress();
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::debug!("[ORGSYNC_TRACE] discovery ERROR: {}", e);
-                        error!("[OrgMode] poll_new_files error: {}", e);
-                    }
-                }
-                tick_at_last_discovery = Some(idle_signal_for_task.current_tick());
+                discovery.pass(&mut controller, &idle_signal_for_task).await;
+            }
+            () = idle_signal_for_task.scan_requested.notified() => {
+                let asked = idle_signal_for_task
+                    .scans_asked
+                    .load(std::sync::atomic::Ordering::Acquire);
+                discovery.pass(&mut controller, &idle_signal_for_task).await;
+                idle_signal_for_task
+                    .scans_answered
+                    .store(asked, std::sync::atomic::Ordering::Release);
             }
             Some(mut drained) = rerender_rx.recv() => {
                 // One message holds one whole burst of the feed, so no render
