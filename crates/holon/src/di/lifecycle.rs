@@ -240,6 +240,11 @@ pub fn open_and_register_core(
                 },
             ));
 
+            let session_database = super::SessionDatabase::new(db_path.clone(), &db);
+            injector.provide::<super::SessionDatabase>(fluxdi::Provider::root(move |_| {
+                fluxdi::Shared::new(session_database.clone())
+            }));
+
             let (cdc_tx, _) = tokio::sync::broadcast::channel(1024);
 
             tracing::debug!("[DI] Creating TursoBackend...");

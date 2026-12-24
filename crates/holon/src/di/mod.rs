@@ -15,6 +15,7 @@ pub mod lifecycle;
 pub mod registration;
 pub mod runtime;
 pub mod schema_providers;
+pub mod session_database;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers;
 
@@ -39,6 +40,7 @@ pub use runtime::DbHandleCacheFactory;
 pub use runtime::create_queryable_cache_async;
 pub use schema_providers::DbReady;
 pub use schema_providers::DbResource;
+pub use session_database::SessionDatabase;
 use tokio::sync::RwLock;
 
 use crate::storage::turso::DbHandle;

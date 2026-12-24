@@ -84,6 +84,9 @@ pub use seed::seed_default_layout;
 pub use session::kill_session;
 pub use session::new_from_config;
 pub use session::new_from_config_with_di;
+#[cfg(not(target_arch = "wasm32"))]
+pub use session::quit_session;
+pub use session::session_database;
 pub use session::shutdown_session;
 pub use wiring::ConfigDir;
 pub use wiring::FrontendInjectorExt;

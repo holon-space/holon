@@ -52,9 +52,9 @@ thread_local! {
     static BETWEEN_SESSIONS: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
-/// Where [`HeadlessFrontendComponent::reboot_through`] stands when the old
-/// session is dropped and the new one is not built yet.
-pub(super) fn between_sessions() {
+/// Where both rigs stand when the old session is dropped, before they look at
+/// its database themselves.
+pub(crate) fn between_sessions() {
     if let Some(run) = BETWEEN_SESSIONS.take() {
         run();
     }
@@ -130,6 +130,7 @@ impl Running {
     /// files.
     async fn restart(&mut self, end: End, between: impl FnOnce() + 'static) {
         wait_for_the_write_back(&self.injector()).await;
+        BETWEEN_SESSIONS.set(Some(Box::new(between)));
         match self {
             Self::TestEnvironment(app) => {
                 match end {
@@ -137,11 +138,9 @@ impl Running {
                     End::Crash => app.kill_app().await,
                 }
                 .expect("end the session");
-                between();
                 app.start_app(true).await.expect("start the app again");
             }
             Self::HeadlessFrontendComponent(component) => {
-                BETWEEN_SESSIONS.set(Some(Box::new(between)));
                 component
                     .reboot_through(match end {
                         End::Stop => RebootGap::Nothing,
@@ -152,12 +151,12 @@ impl Running {
                         },
                     })
                     .await;
-                assert!(
-                    BETWEEN_SESSIONS.take().is_none(),
-                    "the reboot never stood between its two sessions"
-                );
             }
         }
+        assert!(
+            BETWEEN_SESSIONS.take().is_none(),
+            "the rig never stood between its two sessions"
+        );
     }
 }
 

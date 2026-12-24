@@ -157,6 +157,57 @@ pub async fn shutdown_session(injector: &fluxdi::Injector) -> Result<()> {
     settled
 }
 
+/// The database this container opened, to look at after the container is gone.
+/// `None` for a container without Turso.
+pub fn session_database(injector: &fluxdi::Injector) -> Option<holon::di::SessionDatabase> {
+    match *injector.resolve::<holon::di::StorageSelector>() {
+        holon::di::StorageSelector::LoroMemory => None,
+        holon::di::StorageSelector::Turso => {
+            Some((*injector.resolve::<holon::di::SessionDatabase>()).clone())
+        }
+    }
+}
+
+/// The end of an app's process: [`shutdown_session`], then the container's
+/// teardown, whose errors are only logged. The session shutdown's error is the
+/// process's exit status, returned after the teardown has still run.
+///
+/// A database that stays open is an error in the log, and on stderr of a
+/// developer build: the process ends anyway, and that frees the file.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn quit_session(mut app: fluxdi::Application) -> Result<()> {
+    let injector = app.injector();
+    let database = session_database(&injector);
+    let session_shutdown = shutdown_session(&injector).await;
+    if let Err(e) = &session_shutdown {
+        tracing::error!("Session shutdown failed: {e:#}");
+    }
+    drop(injector);
+
+    // Fires each module's `on_stop` (MCP server stop, etc.).
+    let timeout = std::time::Duration::from_secs(10);
+    // ALLOW(physical_time): a hang guard on process exit, logged loud
+    match tokio::time::timeout(timeout, app.shutdown()).await {
+        Ok(Ok(())) => tracing::info!("Shutdown complete"),
+        Ok(Err(e)) => tracing::warn!("Shutdown error: {e}"),
+        Err(_) => tracing::warn!("Shutdown timed out after {timeout:?}"),
+    }
+    drop(app);
+
+    // A failed shutdown leaves the database open, and its error says why.
+    if let (Some(database), Ok(())) = (database, &session_shutdown) {
+        match database.freed().await {
+            Ok(()) => tracing::info!("the session's database is free"),
+            Err(e) => {
+                tracing::error!("{e:#}");
+                #[cfg(debug_assertions)]
+                eprintln!("[holon] {e:#}");
+            }
+        }
+    }
+    session_shutdown
+}
+
 /// End a session as a killed process ends: the same teardown as
 /// [`shutdown_session`], without waiting for the write-back and without the
 /// Loro checkpoint, so the store and the files stay as the last acknowledged

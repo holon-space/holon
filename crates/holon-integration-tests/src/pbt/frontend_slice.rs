@@ -22,7 +22,7 @@ mod integration_tests;
 mod navigation_pbt;
 
 #[cfg(test)]
-mod restart_reads_file;
+pub(crate) mod restart_reads_file;
 
 #[cfg(test)]
 mod structural_pbt;

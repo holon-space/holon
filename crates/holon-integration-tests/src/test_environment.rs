@@ -1462,6 +1462,7 @@ impl TestEnvironment {
         *self.all_blocks.borrow_mut() = None;
         *self.all_blocks_stream.borrow_mut() = None;
         self.seed_count.set(None);
+        let database = self.injector.get().and_then(holon_app::session_database);
         // `shutdown_session` runs every step before it returns an error, so the
         // session is down either way and the fields below reset either way.
         let shut_down = match self.injector.get() {
@@ -1486,7 +1487,16 @@ impl TestEnvironment {
         self.loro_backend.take();
         self.loro_org_idle.take();
         self.ctx.take();
-        shut_down
+        shut_down?;
+        #[cfg(test)]
+        crate::pbt::frontend_slice::restart_reads_file::between_sessions();
+        if let Some(database) = database {
+            database
+                .freed()
+                .await
+                .unwrap_or_else(|e| panic!("end_app: {e:#}"));
+        }
+        Ok(())
     }
 
     /// Assemble a `LoroMemory` (no-Turso) session entirely through DI
