@@ -16,7 +16,6 @@ use holon_api::block::Block;
 use holon_api::entity_uri::EntityUri;
 use holon_api::types::ContentType;
 use holon_api::types::Priority;
-use holon_api::types::StateCategory;
 use holon_api::types::Tags;
 use holon_api::types::TaskState;
 use holon_api::types::Timestamp;
@@ -1304,22 +1303,14 @@ impl OrgBlockExt for Block {
         let keyword = self
             .get_property(org_props::TASK_STATE)
             .and_then(|v| v.as_string().map(str::to_string))?;
-        match self.get_property(org_props::TASK_STATE_CATEGORY) {
-            Some(v) => {
-                let category = match v.as_string() {
-                    Some("active") => StateCategory::Active,
-                    Some("done") => StateCategory::Done,
-                    other => panic!(
-                        "corrupt task_state_category {:?} on block {} (expected \"active\" or \
-                         \"done\")",
-                        other, self.id
-                    ),
-                };
-                Some(TaskState::new(keyword, category))
-            }
-            // Legacy data / writers that only set the keyword.
-            None => Some(TaskState::from_keyword(&keyword)),
-        }
+        let category = self.get_property(org_props::TASK_STATE_CATEGORY);
+        let state = TaskState::from_stored(&keyword, category.as_ref()).unwrap_or_else(|corrupt| {
+            panic!(
+                "corrupt task_state_category on block {}: {corrupt}",
+                self.id
+            )
+        });
+        Some(state)
     }
 
     fn set_task_state(&mut self, state: Option<TaskState>) {

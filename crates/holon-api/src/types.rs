@@ -701,6 +701,34 @@ impl TaskState {
         Self::new(keyword, category)
     }
 
+    /// The state that a block stores. `category` is what the vocabulary of its
+    /// document gave the keyword; a block without one follows the defaults.
+    pub fn from_stored(keyword: &str, category: Option<&Value>) -> Result<Self, String> {
+        let Some(category) = category else {
+            return Ok(Self::from_keyword(keyword));
+        };
+        category
+            .as_string()
+            .and_then(StateCategory::parse)
+            .map(|category| Self::new(keyword, category))
+            .ok_or_else(|| format!("{category:?} (expected \"active\" or \"done\")"))
+    }
+
+    /// SQL for "the `block` row `alias` is a done task", the rule of
+    /// [`from_stored`](Self::from_stored). Never NULL, also when a LEFT JOIN
+    /// found no row.
+    pub fn is_done_sql(alias: &str) -> String {
+        let keyword = format!("json_extract({alias}.properties, '$.task_state')");
+        let category = format!("json_extract({alias}.properties, '$.task_state_category')");
+        let done_keywords = DEFAULT_DONE_KEYWORDS.join("', '");
+        let done = StateCategory::Done.as_str();
+        let active = StateCategory::Active.as_str();
+        format!(
+            "({keyword} IS NOT NULL AND COALESCE({category}, iif({keyword} IN \
+             ('{done_keywords}'), '{done}', '{active}')) = '{done}')"
+        )
+    }
+
     /// Categorize a keyword using a caller-supplied list of done keywords
     /// (from org `#+TODO:` config or provider mapping).
     pub fn from_keyword_with_done_list(keyword: &str, done_keywords: &[String]) -> Self {

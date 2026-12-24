@@ -4,7 +4,7 @@
 //! This is `inv-matview-consistent-with-recompute` applied at the engine tier,
 //! with a generator whose shapes MUST include the correlated `NOT EXISTS`
 //! anti-join and `OR(EXISTS, NOT EXISTS)` of the legacy `Now.org` shape (see
-//! [`ANTIJOIN`]).
+//! [`antijoin`]).
 //!
 //! The DB is the faithful prod shape: `block_raw` + per-junction aggregation
 //! matviews (`block_requires_agg`, `block_tags_agg`) + the chained `block`
@@ -41,6 +41,9 @@
 use std::collections::HashMap;
 
 use holon_api::Value;
+use holon_api::requires_sql::REQUIRES_DONE_JOINS_SQL;
+use holon_api::requires_sql::requires_done_having_sql;
+use holon_api::types::TaskState;
 use holon_turso::matview_manager::reconcile_named_view;
 use holon_turso::turso::DbHandle;
 use holon_turso::turso::TursoBackend;
@@ -94,6 +97,34 @@ async fn block_schema() -> DbHandle {
     handle
 }
 
+/// The stored `task_state` and `task_state_category`.
+type StoredState = (Option<&'static str>, Option<&'static str>);
+
+const TODO: StoredState = (Some("TODO"), None);
+const STATES: [StoredState; 11] = [
+    TODO,
+    (Some("DONE"), None),
+    (Some("CANCELLED"), None),
+    (Some("CLOSED"), None),
+    (Some("TODO"), Some("active")),
+    (Some("TODO"), Some("done")),
+    (Some("DONE"), Some("active")),
+    (Some("DONE"), Some("done")),
+    (Some("WONTFIX"), Some("done")),
+    (None, None),
+    (None, Some("done")),
+];
+
+fn properties((keyword, category): StoredState, gate: &str) -> String {
+    let mut properties = format!("{{\"gate\":\"{gate}\"");
+    for (key, value) in [("task_state", keyword), ("task_state_category", category)] {
+        if let Some(value) = value {
+            properties.push_str(&format!(",\"{key}\":\"{value}\""));
+        }
+    }
+    properties + "}"
+}
+
 /// A single base-table mutation the generator can emit. Touches BOTH the outer
 /// rows (`block_raw` properties) AND the correlated tables (`block_requires`,
 /// `block_tags`) — the anti-join's correctness depends on deltas from all
@@ -102,7 +133,7 @@ async fn block_schema() -> DbHandle {
 enum Mutation {
     SetBlock {
         id: u8,
-        task_state: &'static str,
+        state: StoredState,
         gate: &'static str,
     },
     DeleteBlock {
@@ -132,12 +163,8 @@ fn bid(id: u8) -> String {
 
 async fn apply(handle: &DbHandle, m: &Mutation) {
     match m {
-        Mutation::SetBlock {
-            id,
-            task_state,
-            gate,
-        } => {
-            let props = format!("{{\"task_state\":\"{task_state}\",\"gate\":\"{gate}\"}}");
+        Mutation::SetBlock { id, state, gate } => {
+            let props = properties(*state, gate);
             handle
                 .execute(
                     "INSERT INTO block_raw (id, properties) VALUES (?, ?) ON CONFLICT(id) DO \
@@ -262,22 +289,36 @@ const SIMPLE_FILTER: &str =
 /// per `SIMPLE_FILTER`) plus the correlated `NOT EXISTS` wrapping an inner
 /// JOIN. The anti-join is the ONLY element added vs `SIMPLE_FILTER`, so a
 /// divergence here attributes cleanly to it.
-const ANTIJOIN_ISOLATED: &str = "SELECT b.id FROM block b WHERE \
-    json_extract(b.properties,'$.task_state') = 'TODO' AND \
-    NOT EXISTS (SELECT 1 FROM block_requires br JOIN block bl ON bl.id = br.required_id \
-        WHERE br.block_id = b.id AND COALESCE(json_extract(bl.properties,'$.task_state'),'') != 'DONE')";
+fn antijoin_isolated() -> String {
+    format!(
+        "SELECT b.id FROM block b WHERE json_extract(b.properties,'$.task_state') = 'TODO' AND \
+         NOT EXISTS (SELECT 1 FROM block_requires br JOIN block bl ON bl.id = br.required_id \
+         WHERE br.block_id = b.id AND NOT {})",
+        TaskState::is_done_sql("bl")
+    )
+}
+
+/// The requirement rule of the live now-query.
+fn requires_aggregate() -> String {
+    format!(
+        "SELECT b.id FROM block b {REQUIRES_DONE_JOINS_SQL} WHERE \
+         json_extract(b.properties,'$.task_state') = 'TODO' {}",
+        requires_done_having_sql()
+    )
+}
 
 /// The legacy Now.org anti-join shape: correlated `NOT EXISTS` (wrapping an
 /// inner JOIN) plus OR(EXISTS, NOT EXISTS). The fork-IVM anti-join maintenance
 /// witness; the live now-query states :REQUIRES: as a per-block LEFT JOIN
-/// aggregate (`block_domain::REQUIRES_DONE_JOINS_SQL`).
-const ANTIJOIN: &str = "SELECT b.id FROM block b WHERE \
-    json_extract(b.properties,'$.task_state') = 'TODO' AND \
-    json_extract(b.properties,'$.gate') = 'G1' AND \
-    NOT EXISTS (SELECT 1 FROM block_requires br JOIN block bl ON bl.id = br.required_id \
-        WHERE br.block_id = b.id AND COALESCE(json_extract(bl.properties,'$.task_state'),'') != 'DONE') AND \
-    (EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'agent') \
-     OR NOT EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'human-only'))";
+/// aggregate ([`requires_aggregate`]).
+fn antijoin() -> String {
+    format!(
+        "{} AND json_extract(b.properties,'$.gate') = 'G1' AND \
+         (EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'agent') \
+         OR NOT EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'human-only'))",
+        antijoin_isolated()
+    )
+}
 
 // --- Generators ------------------------------------------------------------
 
@@ -286,14 +327,10 @@ fn mutation_strategy() -> impl Strategy<Value = Mutation> {
     prop_oneof![
         (
             id.clone(),
-            prop_oneof![Just("TODO"), Just("DONE")],
+            prop_oneof![Just(TODO), prop::sample::select(&STATES[..])],
             prop_oneof![Just("G1"), Just("G2")]
         )
-            .prop_map(|(id, task_state, gate)| Mutation::SetBlock {
-                id,
-                task_state,
-                gate
-            }),
+            .prop_map(|(id, state, gate)| Mutation::SetBlock { id, state, gate }),
         id.clone().prop_map(|id| Mutation::DeleteBlock { id }),
         (id.clone(), id.clone())
             .prop_map(|(block, required)| Mutation::AddRequires { block, required }),
@@ -337,8 +374,16 @@ proptest! {
     /// anti-join.
     #[test]
     fn prop_matview_consistent_antijoin_isolated(muts in mutations_strategy()) {
-        let (mv, fresh) = runtime().block_on(drive(ANTIJOIN_ISOLATED, &muts));
+        let (mv, fresh) = runtime().block_on(drive(&antijoin_isolated(), &muts));
         prop_assert_eq!(mv, fresh, "isolated anti-join matview must equal fresh recompute");
+    }
+
+    /// The grouped aggregate of the live now-query, with the done rule inside
+    /// `sum(iif(...))`.
+    #[test]
+    fn prop_matview_consistent_requires_aggregate(muts in mutations_strategy()) {
+        let (mv, fresh) = runtime().block_on(drive(&requires_aggregate(), &muts));
+        prop_assert_eq!(mv, fresh, "requirement-aggregate matview must equal fresh recompute");
     }
 
     /// ACCEPTANCE PIN for the engine's correlated-EXISTS IVM support: the legacy
@@ -346,8 +391,42 @@ proptest! {
     /// rows equal a fresh recompute after any mutation sequence.
     #[test]
     fn prop_matview_consistent_now_org(muts in mutations_strategy()) {
-        let (mv, fresh) = runtime().block_on(drive(ANTIJOIN, &muts));
+        let (mv, fresh) = runtime().block_on(drive(&antijoin(), &muts));
         prop_assert_eq!(mv, fresh, "Now.org-shape matview must equal fresh recompute");
+    }
+}
+
+/// The done rule in SQL frees a waiting block exactly when
+/// `TaskState::from_stored` calls its target done, in the maintained view too.
+/// An example per state, because the states are a closed list.
+#[tokio::test]
+async fn sql_done_rule_equals_task_state() {
+    for (keyword, category) in STATES {
+        let category_value = category.map(|category| Value::String(category.to_string()));
+        let is_done = keyword.is_some_and(|keyword| {
+            TaskState::from_stored(keyword, category_value.as_ref())
+                .unwrap()
+                .is_done()
+        });
+        let set = |id, state| Mutation::SetBlock {
+            id,
+            state,
+            gate: "G1",
+        };
+        let requires = Mutation::AddRequires {
+            block: 0,
+            required: 1,
+        };
+        let muts = [set(0, TODO), requires, set(1, (keyword, category))];
+        for select in [requires_aggregate(), antijoin_isolated()] {
+            let (view, fresh) = drive(&select, &muts).await;
+            let is_free = |ids: &[String]| ids.contains(&bid(0));
+            assert_eq!(
+                (is_free(&view), is_free(&fresh)),
+                (is_done, is_done),
+                "(view, fresh) for {keyword:?} {category:?}: {select}"
+            );
+        }
     }
 }
 
@@ -420,12 +499,12 @@ async fn now_org_matview_populates_non_empty_and_matches_fresh() {
     let muts = vec![
         Mutation::SetBlock {
             id: 0,
-            task_state: "TODO",
+            state: TODO,
             gate: "G1",
         },
         Mutation::SetBlock {
             id: 1,
-            task_state: "DONE",
+            state: (Some("DONE"), None),
             gate: "G1",
         },
         Mutation::AddRequires {
@@ -437,7 +516,7 @@ async fn now_org_matview_populates_non_empty_and_matches_fresh() {
             tag: "agent",
         },
     ];
-    let (mv, fresh) = drive(ANTIJOIN, &muts).await;
+    let (mv, fresh) = drive(&antijoin(), &muts).await;
     assert!(
         !fresh.is_empty(),
         "seed must yield a non-empty readiness set; got {fresh:?}"

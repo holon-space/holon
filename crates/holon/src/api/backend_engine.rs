@@ -2905,11 +2905,11 @@ mod tests {
             json_extract(b.properties,'$.gate') = 'G1' AND \
             (EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'agent') \
              OR NOT EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'human-only')) \
-            GROUP BY b.id HAVING count(br.required_id) = sum(iif(COALESCE( \
-                json_extract(bl.properties,'$.task_state'),'') = 'DONE', 1, 0))";
+            ".to_string()
+            + holon_api::requires_sql::requires_done_having_sql().as_str();
 
         let mut stream = engine
-            .query_and_watch(sql.to_string(), HashMap::new(), None)
+            .query_and_watch(sql, HashMap::new(), None)
             .await
             .expect("watch anti-join query");
 
@@ -3035,11 +3035,11 @@ mod tests {
             json_extract(b.properties,'$.gate') = 'G1' AND \
             (EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'agent') \
              OR NOT EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'human-only')) \
-            GROUP BY b.id HAVING count(br.required_id) = sum(iif(COALESCE( \
-                json_extract(bl.properties,'$.task_state'),'') = 'DONE', 1, 0))";
+            ".to_string()
+            + holon_api::requires_sql::requires_done_having_sql().as_str();
 
         let rows = engine
-            .execute_query(sql.to_string(), HashMap::new(), None)
+            .execute_query(sql, HashMap::new(), None)
             .await
             .expect("dangling-requires now-query must run");
         let ids: Vec<String> = rows

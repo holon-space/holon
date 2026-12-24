@@ -77,6 +77,7 @@ pub mod render_eval;
 pub mod render_requirements;
 pub mod render_types;
 pub mod repository;
+pub mod requires_sql;
 pub mod row_source;
 pub mod secret;
 pub mod share_props;

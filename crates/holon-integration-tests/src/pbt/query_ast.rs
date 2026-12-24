@@ -31,11 +31,12 @@
 
 use std::collections::HashMap;
 
-use holon::api::block_domain::REQUIRES_DONE_HAVING_SQL;
-use holon::api::block_domain::REQUIRES_DONE_JOINS_SQL;
 use holon_api::Value;
 use holon_api::block::Block;
 use holon_api::entity_uri::EntityUri;
+use holon_api::requires_sql::REQUIRES_DONE_JOINS_SQL;
+use holon_api::requires_sql::requires_done_having_sql;
+use holon_api::types::TaskState;
 
 /// Reference (block-relative) on which a property/edge predicate is evaluated.
 ///
@@ -131,7 +132,7 @@ pub enum Predicate {
     /// Distinct from `EdgeExists{negated:true}` because the quantification is
     /// universal, and because an UNRESOLVABLE target (a `block_requires` row
     /// whose `required_id` has no `block`) must BLOCK. Compiled as the grouped
-    /// aggregate in [`holon::api::block_domain::REQUIRES_DONE_HAVING_SQL`],
+    /// aggregate in [`holon_api::requires_sql::requires_done_having_sql`],
     /// where a dangling requirement leaves the DONE count short of the total.
     AllRequiresDone,
     And(Vec<Predicate>),
@@ -438,7 +439,7 @@ impl QueryAst {
 
         if universal {
             sql.push('\n');
-            sql.push_str(REQUIRES_DONE_HAVING_SQL);
+            sql.push_str(&requires_done_having_sql());
         }
 
         if !self.sort.is_empty() {
@@ -545,7 +546,12 @@ impl<'a> EvalContext<'a> {
                 // state and it must BLOCK: the contract is that EVERY
                 // `:REQUIRES:` target resolves to a DONE block.
                 self.blocks.get(rid).is_some_and(|b| {
-                    b.properties.get("task_state").and_then(|v| v.as_string()) == Some("DONE")
+                    let keyword = b.properties.get("task_state").and_then(|v| v.as_string());
+                    keyword.is_some_and(|keyword| {
+                        TaskState::from_stored(keyword, b.properties.get("task_state_category"))
+                            .expect("a stored category")
+                            .is_done()
+                    })
                 })
             }),
             Predicate::EdgeExists {
@@ -739,7 +745,9 @@ mod tests {
     fn now_query_compiles_to_canonical_sql() {
         let ast = now_query_ast();
         let actual = ast.compile_to_sql().expect("canonical now-query compiles");
-        let expected = "SELECT b.*
+        let having = requires_done_having_sql();
+        let expected = format!(
+            "SELECT b.*
 FROM block b
 LEFT JOIN block_requires br ON br.block_id = b.id
 LEFT JOIN block bl ON bl.id = br.required_id
@@ -749,16 +757,16 @@ WHERE json_extract(b.properties, '$.task_state') = 'TODO'
     EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'agent')
     OR NOT EXISTS (SELECT 1 FROM block_tags bt WHERE bt.block_id = b.id AND bt.tag = 'human-only')
   )
-GROUP BY b.id
-HAVING count(br.required_id) = sum(iif(COALESCE(json_extract(bl.properties, '$.task_state'), '') = 'DONE', 1, 0))
+{having}
 ORDER BY
   json_extract(b.properties, '$.priority'),
   json_extract(b.properties, '$.effort'),
   b.id
-LIMIT 10";
+LIMIT 10"
+        );
         assert_eq!(
             norm_ws(&actual),
-            norm_ws(expected),
+            norm_ws(&expected),
             "compiled SQL differs from canonical form\n--- actual ---\n{actual}\n--- expected \
              ---\n{expected}"
         );
