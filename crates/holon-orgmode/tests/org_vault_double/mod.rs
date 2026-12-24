@@ -187,6 +187,19 @@ impl BlockOrdering for ApplyingOrdering {
             if let Some(text) = params.get("content").and_then(|v| v.as_string()) {
                 existing.content = text.to_string();
             }
+            if let Some(parent) = params.get("parent_id").and_then(|v| v.as_string()) {
+                let parent = EntityUri::parse(parent)?;
+                if parent != existing.parent_id {
+                    self.unlink(existing);
+                    self.children
+                        .lock()
+                        .unwrap()
+                        .entry(parent.clone())
+                        .or_default()
+                        .push(id);
+                    existing.parent_id = parent;
+                }
+            }
         }
         Ok(())
     }

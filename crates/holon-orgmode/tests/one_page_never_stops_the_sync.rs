@@ -769,6 +769,65 @@ fn a_refused_page_whose_file_holds_the_text_of_a_line_stops_no_other_page() {
     page_1_gets_the_text_of_a_line(&refused, &[Step::Edit(1, 7)]);
 }
 
+/// The user cuts a line from the file of page 1, of which the file of page 0
+/// holds a copy: page 0 takes the line, and its file needs a write although the
+/// file and Holon's last text of the page are the ones the last write saw.
+async fn page_0_takes_a_line(copy: &str) -> Result<(), String> {
+    let mut v = vault();
+    let line = format!("{}l", page_id(1));
+    let drawer = format!(":PROPERTIES:\n:ID: {line}\n:END:\n");
+    let own = [0, 1].map(|n| text(n, Text::Line(0)));
+    let paths = [0, 1].map(|n| v.path.with_file_name(format!("Old{n}.org")));
+    for n in 0..PAGES {
+        v.put(page_row(n));
+    }
+    let with_line = format!("{}* a line\n{drawer}", own[1]);
+    let with_copy = format!("{}{}", own[0], copy.replace("DRAWER", &drawer));
+    for (path, text) in [
+        (&paths[1], &with_line),
+        (&paths[0], &own[0]),
+        (&paths[0], &with_copy),
+    ] {
+        std::fs::write(path, text).unwrap();
+        assert!(read(&mut v, path).await, "{text}");
+    }
+    let page = EntityUri::block(&page_id(0));
+    let child = v.store.lock().unwrap()[&EntityUri::block(&format!("{}c", page_id(0)))].clone();
+    let render = BlockDelta::Upsert {
+        block: child,
+        prev: None,
+    };
+    changed(&mut v, &page, render).await;
+    std::fs::write(&paths[1], &own[1]).unwrap();
+    assert!(read(&mut v, &paths[1]).await, "the cut is refused");
+    let taken = v.store.lock().unwrap()[&EntityUri::block(&line)].clone();
+    assert_eq!(taken.parent_id, page, "page 0 did not take the line");
+    let file = std::fs::read_to_string(&paths[0]).unwrap();
+    let normal = format!("{}* {}\n{drawer}", own[0], taken.content);
+    match open_stall(&v, &paths[0]) {
+        Some(notice) => Err(format!("{copy:?}: {notice}")),
+        None if file != normal => Err(format!("{copy:?}: the file has {file:?}")),
+        None => Ok(()),
+    }
+}
+
+#[test]
+fn a_page_that_takes_a_line_of_another_page_is_not_set_aside() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let reds: Vec<String> = [
+        "* a line\nDRAWER",
+        "* a line   \nDRAWER",
+        "* a line\nDRAWER\n\n\n",
+        "*   a line\nDRAWER",
+        "\n\n* a line\nDRAWER",
+        "* other words  \nDRAWER",
+    ]
+    .into_iter()
+    .filter_map(|copy| rt.block_on(page_0_takes_a_line(copy)).err())
+    .collect();
+    assert!(reds.is_empty(), "{reds:#?}");
+}
+
 #[test]
 fn no_page_stops_the_sync_of_the_others() {
     proptest!(ProptestConfig {
