@@ -123,6 +123,7 @@ crates/holon-app/tests/vault_file_delete_after_ingest.rs	liveness	assert!(start.
 crates/holon-app/tests/integration_state_projection.rs	liveness	assert!(Instant::now() < deadline, "never happened: {what}");
 crates/holon-frontend/tests/authored_builder_input_draws_error.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-frontend/tests/drawn_order_matches_store.rs	liveness	start.elapsed() <= GUARD,
+crates/holon-frontend/tests/drawn_order_matches_store.rs	liveness	start.elapsed() < GUARD,
 crates/holon-frontend/tests/driver_settle_schedule.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/boot_suite/a_file_moved_outside_loses_no_text.rs	liveness	assert!(tokio::time::Instant::now() < late, "edit in Holon: {e:#}");
 crates/holon-integration-tests/tests/boot_suite/boot_seed_outcome.rs	liveness	tokio::time::Instant::now() < deadline,
