@@ -164,6 +164,9 @@ impl Case {
 enum Boot {
     /// The app runs all the time.
     Runs,
+    /// The app runs, and the block table does not have Holon's change yet when
+    /// the editor saves.
+    RunsAhead,
     /// The app stops with the change not on disk, and the save happens before
     /// the next start.
     Restarts,
@@ -765,7 +768,9 @@ impl Vault {
             self.env.org_fs.arm_write_failure(&self.path(*at));
             self.change_in_holon(*at, case).await;
         }
-        self.wait_for_holon(&numbered).await;
+        if boot != Boot::RunsAhead {
+            self.wait_for_holon(&numbered).await;
+        }
         if boot == Boot::Restarts
             && let Err(e) = self.env.stop_app().await
         {
@@ -780,6 +785,16 @@ impl Vault {
             );
             self.save(*at, &render_outside(*at, &case.outside)).await;
             self.env.org_fs.clear_write_faults(&self.path(*at));
+        }
+        if boot == Boot::RunsAhead {
+            for (at, case) in &numbered {
+                let row = self.row(*at, "probe").await.expect("the probe's row");
+                assert!(
+                    row.task.as_deref() == Fields::default().task
+                        || case.holon.task == Fields::default().task,
+                    "RIG: case {at}: the table has Holon's change before the save: {row:?}"
+                );
+            }
         }
         if boot == Boot::Restarts {
             self.env.start_app(true).await.expect("restart");
@@ -1251,6 +1266,11 @@ fn static_examples(loro: bool) -> Vec<Case> {
         ..deletes(base(), deleted)
     };
 
+    let edits_beside = |beside| Case {
+        beside,
+        ..edits(base(), headline(" outside"))
+    };
+
     let mut cases = vec![
         // Text: another line, the same word, the same edit, formatting.
         edits(body(" inapp"), headline(" outside")),
@@ -1290,6 +1310,13 @@ fn static_examples(loro: bool) -> Vec<Case> {
         beside(Beside::AddsFirst, Deleted::Probe),
         beside(Beside::AddsBetween, Deleted::Probe),
         beside(Beside::AddsBetween, Deleted::Parent),
+        // The places of the file, and Holon's change beside an edit of the
+        // file.
+        edits(headline(" inapp"), place(Place::ProbeAtTop)),
+        edits(headline(" inapp"), place(Place::ProbeAfterOther)),
+        edits_beside(Beside::DeletesNear),
+        edits_beside(Beside::AddsFirst),
+        edits_beside(Beside::AddsBetween),
         // Text: another word of one line.
         edits(first("-inapp"), body(" outside")),
     ];
@@ -1376,7 +1403,7 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     let batches = match boot {
         _ if part + 1 < parts => 0,
         Boot::Runs => 3,
-        Boot::Restarts | Boot::StartsAgain => 1,
+        Boot::RunsAhead | Boot::Restarts | Boot::StartsAgain => 1,
     };
     let mut runner = TestRunner::new(Config {
         cases: std::env::var("PROPTEST_CASES")
@@ -2609,6 +2636,17 @@ fn lines_with_one_sort_key_keep_their_order_sqlonly() {
         }
         vault.env.stop_app().await.expect("stop_app");
     });
+}
+
+/// Longer than the changes of Holon and the saves of one batch take.
+const LAG_MS: &str = "4000";
+
+#[test]
+fn an_outside_save_keeps_an_edit_the_table_lacks_loro() {
+    // SAFETY: single-threaded test entry, before any engine, runtime or
+    // projector task exists; nextest gives each test its own process.
+    unsafe { std::env::set_var("HOLON_TEST_PROJECTOR_LAG_MS", LAG_MS) };
+    keeps_both(true, Boot::RunsAhead, 0, 1);
 }
 
 #[test]
