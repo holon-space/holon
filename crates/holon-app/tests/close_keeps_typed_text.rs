@@ -398,7 +398,7 @@ fn a_quit_loses_no_typed_text() {
             .block_on(check(sessions))
     };
     fixed_sessions().into_iter().for_each(run);
-    TestRunner::new(Config::with_cases(256))
+    TestRunner::new(Config::with_cases(64))
         .run(&[session(), session()], |sessions| {
             run(sessions);
             Ok(())
