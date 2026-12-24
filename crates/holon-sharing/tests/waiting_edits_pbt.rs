@@ -583,11 +583,11 @@ fn edits_without_their_history_are_told_until_they_can_be_seen() {
     assert!(counts.iter().all(|(_, n)| *n > 0), "vacuous: {counts:?}");
 }
 
-/// Two consecutive updates of one author; the second holds `bytes` bytes that
-/// do not compress.
-fn small_then_large(bytes: usize) -> (Vec<u8>, Vec<u8>) {
+/// Two consecutive updates of `author`; the second holds `bytes` bytes that do
+/// not compress.
+fn small_then_large(author: u64, bytes: usize) -> (Vec<u8>, Vec<u8>) {
     let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    doc.set_peer_id(author + 1).unwrap();
     doc.get_map(EDITS).insert("small", 1).unwrap();
     doc.commit();
     let small = doc.export(loro::ExportMode::all_updates()).unwrap();
@@ -606,7 +606,7 @@ const MIB: usize = 1024 * 1024;
 #[test]
 fn edits_too_large_to_keep_are_told_and_read_again_when_history_arrives() {
     runtime().block_on(async {
-        let (small, large) = small_then_large(11 * MIB);
+        let (small, large) = small_then_large(0, 11 * MIB);
         let mut receiver = Receiver::open().await;
         let own = LoroDoc::new();
         own.set_peer_id(2).unwrap();
@@ -635,7 +635,7 @@ fn edits_too_large_to_keep_are_told_and_read_again_when_history_arrives() {
 #[test]
 fn a_repeated_waiting_envelope_does_not_fill_the_limit() {
     runtime().block_on(async {
-        let (small, large) = small_then_large(4 * MIB);
+        let (small, large) = small_then_large(0, 4 * MIB);
         let mut receiver = Receiver::open().await;
         for _ in 0..4 {
             receiver.arrive(ROOT_CONTAINER_ID, 0, large.clone()).await;
@@ -643,9 +643,18 @@ fn a_repeated_waiting_envelope_does_not_fill_the_limit() {
             assert_eq!(report.waiting.len(), 1, "{:?}", report.waiting);
             assert!(!report.waiting[0].over_limit);
         }
+        let (other_small, other_large) = small_then_large(1, 4 * MIB);
+        receiver.arrive(ROOT_CONTAINER_ID, 1, other_large).await;
+        let report = receiver.pull().await;
+        assert!(!report.waiting[0].over_limit, "{:?}", report.waiting);
+
         receiver.arrive(ROOT_CONTAINER_ID, 0, small).await;
-        assert_eq!(receiver.pull().await.waiting, vec![]);
+        let report = receiver.pull().await;
         assert!(receiver.sees("large"));
+        assert_eq!(report.waiting[0].sender, sender(1));
+
+        receiver.arrive(ROOT_CONTAINER_ID, 1, other_small).await;
+        assert_eq!(receiver.pull().await.waiting, vec![]);
     });
 }
 
