@@ -225,6 +225,11 @@ class FixedDate:
         self.timedelta = datetime.timedelta
 
 
+def seconds_outside_every_clamp(t):
+    """A p95_low that no cap of the table can stand for: below what the lowest cap allows."""
+    return min(cap for _, _, cap, _ in t.cap_rows()) / t.CAP_CEILING_MULTIPLE / 2
+
+
 def planted_ledger(t, tmp, secs):
     """Rows that put every capped test's p95_low at `secs`; dated before every `today` the test uses."""
     path = Path(tmp) / "test-duration-ledger.tsv"
@@ -249,9 +254,10 @@ def check_ignores_the_ledger_and_the_date(t):
     verdicts = set()
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            t.LEDGER = planted_ledger(t, tmp, 40)
+            secs = seconds_outside_every_clamp(t)
+            t.LEDGER = planted_ledger(t, tmp, secs)
             for test, _p95, cap, _ in t.cap_rows():
-                assert not t.in_clamp(cap, 40), f"the planted p95_low must leave {test}'s clamp, or the test proves nothing"
+                assert not t.in_clamp(cap, secs), f"the planted p95_low must leave {test}'s clamp, or the test proves nothing"
             for today in (datetime.date(2026, 11, 2), datetime.date(2026, 11, 20), datetime.date(2027, 3, 1)):
                 t.datetime = FixedDate(today)
                 code, out = run(t.cmd_check)
@@ -266,14 +272,15 @@ def p95_reports_the_re_derivation_without_failing(t):
     saved = t.LEDGER, t.datetime
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            t.LEDGER = planted_ledger(t, tmp, 40)
+            secs = seconds_outside_every_clamp(t)
+            t.LEDGER = planted_ledger(t, tmp, secs)
             t.datetime = FixedDate(datetime.date(2026, 11, 20))
             code, out = run(t.cmd_p95, None)
     finally:
         t.LEDGER, t.datetime = saved
     assert code == 0, out
     for test, _p95, cap, _ in t.cap_rows():
-        assert f"{test}: p95_low 40.0s -> cap {t.cap_for(40)}s" in out, out
+        assert f"{test}: p95_low {secs:.1f}s -> cap {t.cap_for(secs)}s" in out, out
         assert f"cap {cap:.0f}s has left the clamp" in out, out
 
 

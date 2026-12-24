@@ -6,7 +6,8 @@ Each example runs the real recipe text in a scratch folder where every check is 
 exits with the example's code, and asserts:
 - one `PASS <check>` or `FAIL <check> (exit N)` line per check, in recipe order, N the stub's own exit;
 - the recipe exits non-zero iff a check failed;
-- each check's log holds the check's output.
+- each check's log holds the check's output;
+- a check of CONDITIONAL runs only for a diff that touches its path: the first example runs again with another diff.
 An example list, not drawn cases: the input is which checks are red, and the list holds one example per class
 (none, the first, two, the last, one in between).
 """
@@ -36,12 +37,30 @@ CHECKS = [
     ("windowed-gate-logs", "scripts/flow-checks/test-windowed-gate-logs.py", "gate-arch-windowed-gate-logs.log"),
     ("windowed-gate-unit-logs", "scripts/test-windowed-gate-unit-logs.py", "gate-arch-windowed-gate-unit-logs.log"),
     ("lane-nextest", "scripts/test-lane-nextest.py", "gate-arch-lane-nextest.log"),
+    ("select-tests-self-check", "scripts/select-tests.py", "gate-arch-select-tests-self-check.log"),
+    ("own-locks", "scripts/test_own_locks_resolve.py", "gate-arch-own-locks.log"),
+    ("owned-known-reds", "scripts/flow-checks/test-owned-known-reds.py", "gate-arch-owned-known-reds.log"),
+    ("tests-cover-diff", "scripts/flow-checks/test-tests-cover-diff.py", "gate-arch-tests-cover-diff.log"),
+    ("undeclared-test-files", "scripts/flow-checks/test-undeclared-test-files.py", "gate-arch-undeclared-test-files.log"),
+    ("select-tests-nextest-line", "scripts/test-select-tests-nextest-line.py", "gate-arch-select-tests-nextest-line.log"),
+    ("gate-extra-nextest", "scripts/test-gate-extra-nextest.py", "gate-arch-gate-extra-nextest.log"),
+    ("gate-integrate-attestations", "scripts/test-gate-integrate-attestations.py", "gate-arch-gate-integrate-attestations.log"),
+    ("merged-binaries-one-process", "scripts/test-merged-binaries-one-process.py", "gate-arch-merged-binaries-one-process.log"),
+    ("cargo-free-checks-recipe", "scripts/test-cargo-free-checks.py", "gate-arch-cargo-free-checks-recipe.log"),
+    ("known-reds-mutants", "scripts/test-known-reds-mutants.py", "gate-arch-known-reds-mutants.log"),
+    ("known-reds-draw-floor", "scripts/test-known-reds-draw-floor.py", "gate-arch-known-reds-draw-floor.log"),
+    ("test-input-key", "scripts/test-test-input-key.py", "gate-arch-test-input-key.log"),
     ("architecture_rules", "cargo architecture_rules", "gate-arch.log"),
 ]
+# check that runs only for some diffs -> a changed path that makes it run
+CONDITIONAL = {"cargo-free-checks-recipe": "justfile", "known-reds-mutants": "scripts/known_reds_logs.py",
+               "known-reds-draw-floor": "scripts/known_reds_logs.py", "test-input-key": "scripts/test-input-key.py"}
 HELPERS = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
 NAMES = [name for name, _, _ in CHECKS]
 EXAMPLES = [
     set(),
+    {"select-tests-self-check"},
+    {"known-reds-mutants", "test-input-key"},
     {"gate-arch-verdicts"},
     {"run-step-header", "windowed-gate-logs", "windowed-gate-unit-logs"},
     {"architecture_rules"},
@@ -70,7 +89,7 @@ def cargo_stub(exits, last):
             "raise SystemExit(f'cargo stub: no check matches {args}')\n")
 
 
-def run(scratch, recipe, red):
+def run(scratch, recipe, red, changed):
     exits = {name: 3 + i if name in red else 0 for i, name in enumerate(NAMES)}
     last = last_lines(recipe)
     (scratch / "stubs").mkdir(exist_ok=True)
@@ -83,6 +102,13 @@ def run(scratch, recipe, red):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(cargo_stub(exits, last) if cargo else stub(name, exits[name], last[name]))
         path.chmod(0o755)
+    # The recipe reads the changed paths from the script that select-tests-self-check runs too.
+    selector = scratch / "scripts/select-tests.py"
+    selector.write_text(f"#!/usr/bin/env python3\nimport sys\nif sys.argv[1] == '--changed-paths':\n    print({chr(10).join(changed)!r})\n"
+                        "    raise SystemExit\n" + selector.read_text())
+    (scratch / "stubs/uv").write_text('#!/bin/sh\nwhile [ "$1" != python ]; do shift; done\nshift\nexec python3 "$@"\n')
+    (scratch / "stubs/uv").chmod(0o755)
+    shutil.copy2(REPO / "scripts/python311", scratch / "scripts/python311")
     (scratch / "justfile").write_text(f'CANON := "--stubbed"\n\n{recipe}')
     logs = scratch / "target/gate-logs"
     for log in logs.glob("*.log") if logs.exists() else []:
@@ -93,7 +119,7 @@ def run(scratch, recipe, red):
     return r.returncode, r.stdout, exits
 
 
-def problems(rc, out, exits, scratch):
+def problems(rc, out, exits, scratch, changed):
     want = [f"FAIL {n} (exit {exits[n]})" if exits[n] else f"PASS {n}" for n in NAMES]
     got = [line for line in out.splitlines() if VERDICT.fullmatch(line)]
     bad = []
@@ -103,8 +129,9 @@ def problems(rc, out, exits, scratch):
         bad.append(f"exit {rc} with red checks {[n for n in NAMES if exits[n]]}")
     for name, _, log in CHECKS:
         path = scratch / "target/gate-logs" / log if log else None
-        if path and f"stub {name} ran" not in (path.read_text() if path.exists() else ""):
-            bad.append(f"log {log} lacks the output of {name}")
+        runs = CONDITIONAL.get(name) in (None, *changed)
+        if path and (f"stub {name} ran" in (path.read_text() if path.exists() else "")) != runs:
+            bad.append(f"log {log} {'lacks' if runs else 'holds'} the output of {name}")
     return bad
 
 
@@ -114,10 +141,11 @@ def main():
     failures = []
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
-        for red in EXAMPLES:
-            rc, out, exits = run(scratch, recipe, red)
-            bad = problems(rc, out, exits, scratch)
-            print(f"red {sorted(red)}: exit {rc}, {'PASS' if not bad else 'FAIL'}")
+        touched = sorted(set(CONDITIONAL.values()))
+        for red, changed in [(red, touched) for red in EXAMPLES] + [(set(), ["docs/a.md"]), (set(), ["justfile"])]:
+            rc, out, exits = run(scratch, recipe, red, changed)
+            bad = problems(rc, out, exits, scratch, changed)
+            print(f"red {sorted(red)}, changed {changed}: exit {rc}, {'PASS' if not bad else 'FAIL'}")
             failures += [f"EXAMPLES entry {sorted(red)}: {b}\n" + "\n".join("  | " + line for line in
                                                                            out.splitlines()[-20:]) for b in bad]
     for failure in failures:

@@ -1626,6 +1626,7 @@ cargo-free-checks *skip:
     # gate's verdict pin and the long tests' timeout margins. All read the tree
     # only, so they belong here rather than past the build.
     check tree timing-assertions target/gate-logs/gate-arch-timing-assertions.log 'timing-split: assertions PASS*' ./scripts/check-timing-assertions.sh
+    check tree timing-split target/gate-logs/gate-arch-timing-split.log 'test-timing-split: OK' ./scripts/test-timing-split.py
     check script timing-gate-verdict target/gate-logs/gate-arch-timing-gate-verdict.log 'check-timing-gate-verdict: PASS' ./scripts/check-timing-gate-verdict.sh
     check tree timeout-margins target/gate-logs/gate-arch-timeout-margins.log '[timeout-margins] self-check passed' with_self_check ./scripts/check-timeout-margins.py
     check script windowed-gate-proof target/gate-logs/gate-arch-windowed-gate-proof.log '[windowed-gate proof] * planted faults caught: PASS' ./scripts/python311 scripts/test-windowed-gate-proof.py
@@ -1672,6 +1673,18 @@ cargo-free-checks *skip:
     # Keeps the deny.toml ignore of RUSTSEC-2026-0514 true.
     check tree hickory-dnssec-off target/gate-logs/gate-arch-hickory-dnssec-off.log '[hickory-dnssec] self-check: * lock files, 0 wrong' \
         with_self_check ./scripts/check-hickory-dnssec-off.py . {{DENY_OWN_LOCKS}}
+    check tree every-test-has-a-recipe target/gate-logs/gate-arch-every-test-has-a-recipe.log 'test-every-test-has-a-recipe: 0 failure(s) *' ./scripts/test-every-test-has-a-recipe.py
+    check script side-by-side target/gate-logs/gate-arch-side-by-side.log 'test-side-by-side: 0 failure(s) *' ./scripts/test-side-by-side.py
+    check script android target/gate-logs/gate-arch-android.log '* passed*' ./scripts/test-android.sh
+    check script arch-gaps-items target/gate-logs/gate-arch-arch-gaps-items.log 'ok' uv run --no-project --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-items.py
+    check script arch-gaps-errors target/gate-logs/gate-arch-arch-gaps-errors.log 'ok' uv run --no-project --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-errors.py
+    check script check-gate-attestations target/gate-logs/gate-arch-check-gate-attestations.log '[check-gate-attestations] PASS: *' ./scripts/test-check-gate-attestations.py
+    check script copy-tree target/gate-logs/gate-arch-copy-tree.log 'seed *: * cases, 0 failure(s)' ./scripts/test-copy-tree-tracks-tree-under-test.py
+    check script merged-test-list target/gate-logs/gate-arch-merged-test-list.log 'self-check PASS' ./scripts/check-merged-test-list.py --self-check
+    check script gate-keystone-tour target/gate-logs/gate-arch-gate-keystone-tour.log '[gate-keystone-tour] PASS: 0 failing case(s), *' python3 ./scripts/test-gate-keystone-tour.py
+    # The gate judges its own record of the just calls at its end; 0 draws no second run of the slow scripts here.
+    check script just-record-nested target/gate-logs/gate-arch-just-record-nested.log 'nested just record: ok' ./scripts/test-just-record-nested.py 0
+    check script target-gc target/gate-logs/gate-arch-target-gc.log 'PASS' python3 ./scripts/test-target-gc.py
     check tree fmt-check target/gate-logs/gate-fmt-check.log 'fmt-check: PASS' fmt_check
     run_checks "red scripts"
 
@@ -1738,7 +1751,7 @@ gate-arch:
     mkdir -p target/gate-logs
     source scripts/side-by-side.sh
     # The tests build in the same target folder; the others set time limits on what they start.
-    row planted-faults-off architecture_rules
+    row planted-faults-off architecture_rules merged-binaries-one-process
     row gate-integrate-tmpdir lane-nextest
     check script gate-arch-verdicts target/gate-logs/gate-arch-verdicts.log 'test-gate-arch-verdicts: 0 failure(s)' ./scripts/test-gate-arch-verdicts.py
     # Calls `cargo nextest --help`, so it cannot sit among the cargo-free checks.
@@ -1757,6 +1770,32 @@ gate-arch:
     check script windowed-gate-unit-logs target/gate-logs/gate-arch-windowed-gate-unit-logs.log '[windowed-gate unit-log] * drawn runs PASS *' ./scripts/test-windowed-gate-unit-logs.py
     # Builds a fixture crate with cargo.
     check script lane-nextest target/gate-logs/gate-arch-lane-nextest.log 'ok' python3 scripts/test-lane-nextest.py
+    # Each reads `cargo metadata`, rustc or the history of this repository, or builds a fixture crate.
+    check tree select-tests-self-check target/gate-logs/gate-arch-select-tests-self-check.log '[select-tests] self-check PASS: *' ./scripts/select-tests.py --self-check
+    check tree own-locks target/gate-logs/gate-arch-own-locks.log 'PASS own locks' python3 ./scripts/test_own_locks_resolve.py
+    check tree owned-known-reds target/gate-logs/gate-arch-owned-known-reds.log '[owned-known-reds] *: PASS' ./scripts/flow-checks/test-owned-known-reds.py
+    check tree tests-cover-diff target/gate-logs/gate-arch-tests-cover-diff.log '[tests-cover-diff] per change: * chains PASS; *' ./scripts/flow-checks/test-tests-cover-diff.py
+    check tree undeclared-test-files target/gate-logs/gate-arch-undeclared-test-files.log '[undeclared-test-files] generated: * cases PASS' ./scripts/flow-checks/test-undeclared-test-files.py
+    check script select-tests-nextest-line target/gate-logs/gate-arch-select-tests-nextest-line.log 'test-select-tests-nextest-line: 0 failure(s)' ./scripts/test-select-tests-nextest-line.py
+    check tree gate-extra-nextest target/gate-logs/gate-arch-gate-extra-nextest.log 'ok' env "BASE=${MODEL_CHECK_BASE:-main}" python3 ./scripts/test-gate-extra-nextest.py
+    check script gate-integrate-attestations target/gate-logs/gate-arch-gate-integrate-attestations.log '[gate-integrate-attestations] PASS: *' ./scripts/test-gate-integrate-attestations.py
+    # nextest gives each test its own process, so only this check sees a test that leaves state behind.
+    check tree merged-binaries-one-process target/gate-logs/gate-arch-merged-binaries-one-process.log 'GREEN' ./scripts/test-merged-binaries-one-process.py --draws 1
+    # Too slow for every gate: runs only when the diff touches a path that starts with the pattern `paths`.
+    if_changed() {
+        local paths=$1 changed
+        shift
+        changed=$(python3 scripts/select-tests.py --changed-paths "${MODEL_CHECK_BASE:-main}") || return
+        if grep -qE "^($paths)" <<<"$changed"; then "$@"; else echo "SKIP: the diff touches no path of $paths"; fi
+    }
+    check tree cargo-free-checks-recipe target/gate-logs/gate-arch-cargo-free-checks-recipe.log 'test-cargo-free-checks: 0 failure(s)|SKIP: *' \
+        if_changed 'justfile|scripts/|docs/Testing/ModelChecking/' ./scripts/python311 scripts/test-cargo-free-checks.py
+    check tree known-reds-mutants target/gate-logs/gate-arch-known-reds-mutants.log '[known-reds-mutants] PASS: *|SKIP: *' \
+        if_changed 'scripts/(keystone-known-reds|known[-_]reds|test-known-reds)' ./scripts/test-known-reds-mutants.py
+    check tree known-reds-draw-floor target/gate-logs/gate-arch-known-reds-draw-floor.log '[draw-floor] PASS: *|SKIP: *' \
+        if_changed 'scripts/(keystone-known-reds|known[-_]reds|test-known-reds)' env RUNS=0 python3 ./scripts/test-known-reds-draw-floor.py
+    check tree test-input-key target/gate-logs/gate-arch-test-input-key.log '0 of * tests failed|SKIP: *' \
+        if_changed 'scripts/(test-|fixtures/)?test-input-key|rust-toolchain' uv run --no-project --with hypothesis python scripts/test-test-input-key.py
     check tree architecture_rules target/gate-logs/gate-arch.log 'Summary [*' cargo nextest run {{CANON}} --test architecture_rules --no-tests=fail
     run_checks "red checks"
 
