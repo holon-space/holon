@@ -26,7 +26,7 @@ The read path is **one incremental computation**:
 |---|-------|---------|----------|
 | 1 | **Replicas** | org files, Loro store, external APIs, UI editor | Every replica has a base; inbound intent = `diff(base, current)`. No replica writes another replica. |
 | 2 | **Consolidator** | one per vault, epoch-pinned: Loro, in every wiring ([ADR 0036](../adr/0036-loro-is-the-only-block-write-authority.md); SqlOnly runs Turso-LWW until M5 lands) | The only merger and the only block write authority. Monopolist of order: it mints every fractional index. Text merges via the CRDT merge *function*; structure via the tree CRDT (store present) or AST 3-way (absent). |
-| 3 | **Projection** | Turso | The Loro→SQL projection is the only writer of the block tables; verbatim and total; never re-merges; ephemeral by contract. It lags the authority, so no op decides on it (invariant 18). |
+| 3 | **Projection** | Turso | The Loro→SQL projection is the only writer of the block tables; verbatim and total; never re-merges; ephemeral by contract. It lags the authority, so no op decides on it (invariant 18). What does not follow this yet is under NOT YET in invariants 4 and 18. |
 | 4 | **Reactive pipeline** | matviews → CDC → `LiveData<Block>` / cells | Convergent state, not an event log; recovery is resync (`Replace`), not acks. Every derived holder = live recompute at quiescence — the derived-data contract, [Reactivity.md](Reactivity.md). |
 | 5 | **UI** | ViewModel `Mutable`s + `Cell`s | Displays fields and captures intent; owns no entity values. Structural ops are commit points. |
 
@@ -46,12 +46,13 @@ concepts separate even where the config isn't:
 | Storage backend | Loro store on / off |
 | File adapter | org (`OrgFormatAdapter`) plus the bundled wasm format plugins (`PluginFormatAdapter::bundled`; today the cooklang plugin for `.cook`) — the entries of the vault `FormatRegistry` built in `crates/holon-app/src/wiring.rs`. `crates/holon-markdown` is a workspace member carrying two read-only adapters, LogSeq (`LogseqMarkdownAdapter`) and Obsidian (`ObsidianMarkdownAdapter`); neither is in the registry because both claim `md` and the registry refuses that at construction until a vault-flavor discriminator picks between them (ruling D56.a, comment at the registry construction in `wiring.rs`) |
 | Merge fidelity (per field) | op-CRDT ≻ base-3-way ≻ LWW |
-| Transport | Iroh P2P on / off; relay off / n0 / own URL, default off ([DeviceSyncReach.md](DeviceSyncReach.md)) |
+| Transport | Iroh P2P on / off, always without a relay. Target: a relay setting off / n0 / own URL, default off ([DeviceSyncReach.md](DeviceSyncReach.md)) |
 
-Every platform ships with the CRDT layer ON (`crdt.enabled` defaults to `true`,
-ruling D69.a 2026-09-02): sharing and offline merge live behind it, and a
-desktop booting without it cannot share with a phone at all. SqlOnly remains a
-first-class point in the grid, reached by an explicit `crdt.enabled = false`.
+Every native platform ships with the CRDT layer ON (`crdt.enabled` defaults to
+`true`, ruling D69.a 2026-09-02): sharing and offline merge live behind it, and
+a desktop booting without it cannot share with a phone at all. SqlOnly remains a
+first-class point in the grid, reached by an explicit `crdt.enabled = false`; the
+browser worker always runs it.
 
 The storage-backend axis is durability only (ruling D-write-path.a,
 [ADR 0036](../adr/0036-loro-is-the-only-block-write-authority.md)): every
@@ -185,14 +186,15 @@ worst case is not "LWW per field": create the container with its node
       applied as id-keyed block operations. A watcher event while an Intent is
       open waits for the commit, then diffs against the new Base.
     - **Holds.** The file is held (nothing ingested, nothing written, a
-      `share-file-held` condition with exits) only at boot without a Base, at
-      boot when the user edited a block that an open write changed, or when
-      the file declares a block of another document. At boot, a file with
-      no Base whose bytes equal the render is adopted as its Base instead. The
+      `share-file-held` condition with exits) only when it has no Base, when
+      the boot finds that the user edited a block that an open write changed,
+      when the file declares a block of another document, or when an open write
+      does not end and Holon has no Base of this session for the file. A file
+      with no Base whose bytes equal the render is adopted as its Base instead. The
       exits: discard my file edit, keep a copy in `<vault>/.holon/kept/`, and
       for a foreign id publish it here as a new block. Discard is refused when
       the page is no longer in Holon. An exit writes only the
-      held file, over the text that it read once and kept; a later save stops
+      held file, over the text that it read once; a later save stops
       it. Nothing else writes, moves or removes a held file: a new title moves
       it after the hold.
     - **Block share container.** The title of the container page of a block
@@ -238,13 +240,16 @@ worst case is not "LWW per field": create the container with its node
 12. **Every field write resolves a cell backing** — content and scalars do so
     in both modes: `LoroTextCellBacking`/`LoroMetaCellBacking<T>` in Full,
     `LwwTextCellBacking`/`LwwScalarBacking<T>` in SqlOnly (via
-    `BlockCellRegistry::sql_only_wired`). The disclosed exceptions: the
+    `SqlOnlyCellRegistry::wired`). The disclosed exceptions: the
     tree-position fields (`parent_id`/`sort_key`, pending Cells plan
     Phase 2.3 — `set_field("sort_key")` is a hard error, order is minted by
     the consolidator only), the derived/control fields
     (`id`/`depth`/`content_type`/`source_name`, `_expected_*` watermarks —
-    routed to SQL), and the unseeded-vault content case. Per-backing status
-    lives in [Storage §Cells](Storage.md).
+    routed to SQL). A field write to a block that the Loro tree does not hold
+    is refused with `BlockNotInWriteAuthority`. The GPUI editor types through no
+    cell, also with Loro on (D113.a): it commits text as dispatched writes.
+    `TuiModule`, which boots the TUI and blit, installs the editor's cell registry
+    (`install_block_cell_registry`). Per-backing status lives in [Storage §Cells](Storage.md).
 13. **One minting authority per derivation class owns entity identity**
     ([ADR 0029](../adr/0029-entity-identity-single-minting-authority.md)):
     the single sanctioned constructor for a class — unique-random
@@ -256,21 +261,26 @@ worst case is not "LWW per field": create the container with its node
     `Default` impl never mints, and a hand-formatted `format!("block:{…}")`
     never substitutes for the constructor — each reintroduces the
     duplicate-identity bug class the ADR measured (34% of the live vault as
-    duplicate rows from re-minting on re-parse).
+    duplicate rows from re-minting on re-parse). NOT YET: some
+    frontend sites still mint, for example the creation-slot birth and the GPUI
+    image paste (the debt list in that file).
 14. **A read-only home is a write boundary** — a block whose document is homed
     in a `WriteTier::ReadOnly` file (cooklang today) is a projection of input
     Holon ships no writer for, so no store-origin write may name it. The
     decision is made once, at the writers, against one authority
     (`WriteTierAuthority`, `crates/holon-core/src/write_tier_gate.rs`): the
-    operation dispatcher (invariant 4's one writer), the editor's text cell
-    (`ReadOnlyTextCellBacking`, which writes the `LoroText` container directly
+    operation dispatcher (invariant 4's one writer), the editor's text cell where
+    one is installed (`ReadOnlyTextCellBacking`, which writes the `LoroText` container directly
     and so bypasses the dispatcher), the cell registry's `create_entity_sync`,
     and the creation-slot birth (`birth_creation_affordance`, which asks before
     it mints an id, on both legs) all consult it and refuse with the typed
     `EditRefused`. A create names its parent, so a create under a read-only
-    block is refused. Only store-origin writes are judged — `OpOrigin::Ingest`
-    is the file telling the store what it says and `OpOrigin::Sync` is a peer's
-    merged history, and refusing either would break the replica it came from.
+    block is refused. Only store-origin writes are judged. `OpOrigin::Ingest`
+    is exempt: it is the file telling the store what it says. A peer's merged
+    history does not pass the dispatcher: the share projection or the pairing
+    re-import lands it, and a block that arrives under a read-only document
+    becomes read-only too (`adopt_sync_import`).
+    Refusing either would break the replica it came from.
     A refusal is always DISCLOSED (`EDIT_REFUSED_READ_ONLY_FORMAT` on the
     condition bus, below): an edit that silently lands only in the store is the failure
     mode this project ranks last. Pinned by
@@ -333,7 +343,8 @@ worst case is not "LWW per field": create the container with its node
     is SIMULATED over the write authority's reads — the structural ops run
     their own default `BlockOperations` code on an overlay store — so a
     refused write stores nothing, and the refusal names the shape's rule
-    (`DC2`, `B4`, ...) and is disclosed (`EDIT_REFUSED_BY_SHAPE`). A plan
+    (`DC2`, `B4`, ...). A refused gesture of the user is also disclosed
+    (`EDIT_REFUSED_BY_SHAPE`); an agent or a rule gets the error alone. A plan
     that provably touches no tagged block and no tagged block's direct child
     is admitted without simulation: per write the authority answers one
     read of the blocks the plan names, their parents and grandparents, and
@@ -363,7 +374,7 @@ worst case is not "LWW per field": create the container with its node
     exemption is the CHANNEL, not a field: only
     `OperationEngine::commit_keystroke` takes it, and it has no operation
     name, so every write dispatched by name — an MCP `set_field` or
-    `dense_patch`, a rule, a peer — is judged. In the frontend only the
+    `dense_patch`, a rule — is judged. In the frontend only the
     editor marks an `OperationIntent` as a keystroke. A driver that types
     into a live editor acts as the user, so its typing IS keystrokes and
     lands unjudged: MCP `type_text` and `insert_text` into a window, a test's
@@ -444,10 +455,11 @@ vocabulary for all of them
   subscriber, and the emitters that race hardest (boot DI, the detached vault
   scan) are the ones whose failures matter most. A late subscriber is replayed
   the conditions already in effect.
-- **The moment is typed, not prose.** `AllClear` is a `ClearingEvent`, a clean
-  ingest, a remedy applied, an elapsed duration, or `UntilRestart`. The last is
-  legal and disclosed: a condition true for the whole session should say so
-  rather than vanish and look resolved.
+- **The moment is typed, not prose.** `AllClear` names it: for example the
+  next success of a `ClearingEvent`, a clean ingest, a remedy applied, an
+  elapsed duration, or `UntilRestart`. The last is legal and disclosed: a
+  condition true for the whole session should say so rather than vanish and look
+  resolved.
 - **How a condition is drawn is declared per kind, never per frontend.**
   `ConditionKind::profile()` is a total match giving severity, label, placement
   and the legal remedies, so a second frontend inherits them instead of
@@ -458,10 +470,10 @@ vocabulary for all of them
   dispatch path (ADR 0024) — which is also what lets the keystone drive a remedy
   with the existing driver.
 - **Two combinations are unrepresentable,** enforced at compile time because
-  every profile is a `const`: `Elapsed` on anything but `Severity::Info`, and
-  `Dismiss` where nothing else would ever clear the condition. Both hide a
-  degradation that is still true, which invariant 14 already calls the failure
-  mode this project ranks last.
+  every profile is a `const`: `Elapsed` on anything but `ConditionSeverity::Info`,
+  and `Dismiss` where the all-clear is neither `RemedyApplied` nor `Elapsed`.
+  Both hide a degradation that is still true, which invariant 14 already calls
+  the failure mode this project ranks last.
 
 `holon-conditions` carries this vocabulary on top of `holon-api`, and neither
 crate may import a storage backend or a frontend toolkit — the
@@ -493,9 +505,9 @@ the page's `#+ID:` line in the right file, with other names for the others, or
 by deleting all of them. Then Holon writes the page to its own file again.
 
 **Holon writes a page to its recorded home.** The title decides the path only
-for a page that has no home yet, so a page whose file has another name than its
-title never gets a second file. A refused file stays the home of its page, so
-the page waits and gets no second file. One exception: the refused file declares
+for a page that has no home yet or whose name-chain changes in Holon, so a page
+whose file has another name than its title never gets a second file. A refused
+file stays the home of its page, so the page waits and gets no second file. One exception: the refused file declares
 another page, and the page that its row records is not shared. Then that page has
 no file, and a file without an id can get it.
 
@@ -560,8 +572,9 @@ the new root — its first child by `sort_key`, or, for a childless root, that
 root's `block:__virtual:<id>` creation affordance, which the first keystroke
 births. It is never seated on the root itself, which renders through the
 editor-less `page_title` variant and would leave the keyboard dead. Seating
-applies to EVERY such navigation, not only the quick-open path; `go_home` /
-`new_tab` land on the Home page (the `:home:` property of a root-layout child;
+applies to EVERY such navigation, not only the quick-open path, with one
+exception: a childless read-only root offers no affordance and seats nothing.
+`go_home` / `new_tab` land on the Home page (the `:home:` property of a root-layout child;
 without one the `home-not-set` condition says why, with no fallback page) and
 clear the caret, the cursor-only ops
 (`back`/`forward`/`activate`/`close`/`focus_pin`) seat nothing, and a non-`main`
@@ -579,8 +592,8 @@ Command sourcing is *intentional early design*, not dead code. When offline
 lands, the upstream intent channel (Replication §7) **becomes** the durable
 command log; `id_mappings` is the `OwnForeign(map)` ID capability of
 Replication §2. What we keep warm today are the hard-to-retrofit invariants:
-client-minted operation IDs, serializable ops with provenance, inverse ops,
-anchored (not offset) positions.
+serializable ops with provenance, inverse ops, anchored (not offset) positions.
+One more is needed and not built: client-minted operation IDs.
 A delete record (invariant 19) makes the result independent of merge order,
 so a delete made offline needs no replay check; `based_on` (an Observation,
 BASEDON1650) is the early ask while the person is present.

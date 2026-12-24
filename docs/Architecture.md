@@ -30,7 +30,8 @@ The read path is a persistent-node reactive cache: `ReactiveEngine`
 or live query owns a `ReactiveRenderedRows` that IS the cache, accumulator, and
 `Signal<ViewModel>` source; `ReactiveViewModel`
 (`crates/holon-frontend/src/reactive_view_model.rs`) is the persistent-node
-shared-VM boundary consumed by every frontend.
+shared-VM boundary: the GPUI, TUI and blit frontends render it directly, and
+`dioxus-web` renders serialized `ViewModel` snapshots of it.
 
 - Operations are fire-and-forget
 - Effects are observed through sync
@@ -39,7 +40,7 @@ shared-VM boundary consumed by every frontend.
 
 #### Streaming-first render state
 
-`ReactiveRenderedRows` stores a non-optional `Mutable<RenderExpr>` initialized to `loading()` — a regular `FunctionCall { name: "loading" }`. When the first `Structure` event arrives from `watch_ui`, the real render expression replaces it. Consumers (GPUI signals, MCP snapshots) never see `Option<RenderExpr>` — `loading()` flows through the same interpret → build → render pipeline as any other widget. The `loading` builder (in `shadow_builders/loading.rs`) produces an `Empty` reactive view model, so frontends render nothing until real data arrives.
+`ReactiveRenderedRows` stores a non-optional `Mutable<RenderExpr>` initialized to `loading()` — a regular `FunctionCall { name: "loading" }`. When the first `Structure` event arrives from `watch_ui`, the real render expression replaces it. Consumers (GPUI signals, MCP snapshots) never see `Option<RenderExpr>` — `loading()` flows through the same interpret → build → render pipeline as any other widget. The `loading` builder (in `shadow_builders/loading.rs`) produces a `loading` node without content, which the GPUI, TUI and blit frontends draw as a "Loading…" placeholder until the first `Structure` event arrives. `dioxus-web` has no builder for it and draws nothing.
 
 ### Multi-Language Query Support
 
@@ -60,8 +61,9 @@ list(#{item_template: render_entity()})
 **GQL** (graph queries, compiled to SQL using tables and FK relations):
 
 ```
-MATCH (p:Person)-[:KNOWS]->(f:Person)
-RETURN p.name, f.name
+MATCH (root:block)<-[:CHILD_OF*1..3]-(d:block)
+WHERE root.id = 'block:my-page'
+RETURN d.id, d.content
 ```
 
 All query languages can be paired with a sibling render block (`source_language: render`) using Rhai map syntax (`#{key: value}`).
@@ -82,6 +84,7 @@ frontends/
 ├── gpui/        # GPUI frontend (primary — desktop; mobile via gpui-mobile feature)
 ├── mcp/         # MCP server frontend (stdio + HTTP)
 ├── tui/         # Terminal UI frontend
+├── blit/        # blit frontend (terminal; desktop window via the desktop feature)
 ├── dioxus-web/  # Dioxus web frontend (prototype)
 ├── holon-worker/ # Web worker support
 └── waterui/     # WaterUI frontend (excluded from workspace — upstream compatibility issues)
@@ -97,8 +100,8 @@ The per-crate inventory is **generated**, not hand-maintained here. Each crate's
 purpose is the `@c4` annotation at the top of its `src/lib.rs` (the single source
 of truth); [archidoc](https://github.com/GitSmart86/archidoc) projects those into
 **[CrateMap.md](Architecture/CrateMap.md)** (plus C4 PlantUML diagrams under
-`Architecture/c4/`) and `just arch-validate` fails CI if the crate/frontend structure
-drifts from the committed baseline. Regenerate the map and diagrams with
+`Architecture/c4/`) and `just arch-validate`, a step of the landing gate, fails if the
+crate/frontend structure drifts from the committed baseline. Regenerate the map and diagrams with
 `just arch-docs` after editing an annotation.
 
 To change a crate's description, edit its `src/lib.rs` `@c4` block — not this file.
@@ -131,10 +134,11 @@ pub trait CrudOperations<T>: MaybeSendSync {
 ### Entity Behavior
 
 ```rust
+// crates/holon-core/src/traits.rs (abbreviated)
 pub trait BlockEntity: MaybeSendSync {
     fn id(&self) -> &EntityUri;
     fn parent_id(&self) -> Option<&EntityUri>;
-    fn depth(&self) -> i64;
+    fn stored_parent(&self) -> EntityUri; // like parent_id, but keeps the root sentinel
     fn content(&self) -> &str;
     fn tags(&self) -> Tags;            // the `"Page"` tag marks an org-file root
     fn is_page(&self) -> bool;         // default impl: tags().contains("Page")
@@ -161,8 +165,8 @@ pub trait BlockOperations<T>: BlockDataSourceHelpers<T> {
 
     async fn indent(&self, id: &EntityUri) -> Result<OperationResult>; // derives the previous sibling itself
     async fn outdent(&self, id: &EntityUri) -> Result<OperationResult>;
-    async fn move_block(&self, id: &EntityUri, parent_id: &EntityUri, after_block_id: Option<&EntityUri>) -> Result<OperationResult>;
-    async fn move_to_position(&self, id: &EntityUri, parent_id: &EntityUri, after_block_id: Option<&EntityUri>) -> Result<Vec<FieldDelta>>;
+    async fn move_block(&self, id: &EntityUri, to: Placement) -> Result<OperationResult>;
+    async fn move_to_position(&self, id: &EntityUri, to: Placement) -> Result<Vec<FieldDelta>>;
     async fn split_block(&self, id: &EntityUri, position: i64) -> Result<OperationResult>;
     async fn move_up(&self, id: &EntityUri) -> Result<OperationResult>;
     async fn move_down(&self, id: &EntityUri) -> Result<OperationResult>;
@@ -212,7 +216,7 @@ pub struct OperationDescriptor {
 
 The `OperationRegistry` trait lives in `crates/holon-core/src/traits.rs`; the descriptor types (`OperationDescriptor`, `OperationParam` with its `ParamEntryKind` and `ParamRole`, `Placement`, `Trigger`) live in `crates/holon-api/src/render_types.rs`.
 
-Operations return `OperationResult` which includes `Vec<FieldDelta>` for CDC-level change tracking and an `UndoAction` for reversible operations. `FieldDelta` captures individual field changes at the operation level, while CDC captures row-level changes at the database level — both exist because operations may affect multiple rows (e.g., `indent` updates depth on descendants).
+Operations return `OperationResult` which includes `Vec<FieldDelta>` for CDC-level change tracking and an `UndoAction` for reversible operations. `FieldDelta` captures individual field changes at the operation level, while CDC captures row-level changes at the database level — both exist because operations may affect multiple rows (e.g., `delete_subtree` deletes the block and all its descendants).
 
 ## Architecture Details
 
@@ -264,7 +268,7 @@ The one that governs the block write path:
 | `crates/holon-core/src/traits.rs` | Core trait definitions (DataSource, CrudOperations, BlockOperations) |
 | `crates/holon-core/src/undo.rs` | In-memory UndoStack for session-level undo/redo |
 | `crates/holon-core/src/operation_log.rs` | OperationLogEntry entity and OperationStatus enum |
-| `crates/holon/src/core/operation_log.rs` | OperationLogStore for persistent undo/redo |
+| `crates/holon/src/core/operation_log.rs` | OperationLogStore: durable log of executed operations; undo does not read it |
 | `crates/holon-macros/src/lib.rs` | Procedural macros (#[derive(Entity)], #[operations_trait]) |
 | `crates/holon-api/src/entity.rs` | Entity types (DynamicEntity, TypeDefinition, IntoEntity, TryFromEntity) |
 | `crates/holon-api/src/reactive.rs` | Reactive stream operators (scan_state, switch_map, combine_latest, coalesce), MapDiff, CdcAccumulator |
@@ -277,7 +281,7 @@ The one that governs the block write path:
 | `crates/holon-loro/src/multi_peer.rs` | Shared multi-peer Loro sync infrastructure for property-based testing (PeerState/GroupState/GroupTransition) |
 | `crates/holon-loro/src/loro_block_operations.rs` | OperationProvider routing writes through Loro CRDT |
 | `crates/holon-loro/src/loro_sync_controller.rs` | LoroProjection: single writer projecting Loro → SQL block_raw |
-| `crates/holon/src/core/sql_operation_provider.rs` | Direct SQL block operations (fallback when Loro disabled) |
+| `crates/holon/src/core/sql_operation_provider.rs` | SQL row writer: block operations when Loro is disabled, the writes of the Loro → SQL projection, and typed entities |
 | `crates/holon-loro/src/loro_backend.rs` | LoroBackend: CoreOperations implementation for block documents |
 | `crates/holon-api/src/repository.rs` | Repository trait definitions (CoreOperations, Lifecycle, P2POperations) |
 | `crates/holon-petri/src/lib.rs` | Petri-net materialization from blocks for WSJF ranking |

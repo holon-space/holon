@@ -59,7 +59,7 @@ conflict.
 
 ## The Three Modes
 
-Capture, Orient, and Flow ship as **default layout and profile configuration** (overridable by users), which is why no mode enum exists in the production codebase. The modes are a design vocabulary and a default set of layouts/profiles — not a built-in state machine.
+Capture, Orient, and Flow are to ship as **default layout and profile configuration** (overridable by users), which is why no mode enum exists in the production codebase. The modes are a design vocabulary and a default set of layouts/profiles — not a built-in state machine. The default assets hold no layout or profile for a mode yet.
 
 The UI architecture is organized around three modes that match how humans actually work:
 
@@ -104,7 +104,7 @@ The UI architecture is organized around three modes that match how humans actual
 
 ## Context Bundles
 
-When a user focuses on a project or task, the system assembles a **Context Bundle**:
+When a user focuses on a project or task, the system assembles a **Context Bundle** (target, not built):
 
 ```
 Context Bundle for "Project X"
@@ -139,7 +139,7 @@ UI ← CDC Stream ← QueryableCache ← Sync Provider
 
 **Key aspects:**
 
-- Operations are "fire and forget"—the UI doesn't await a response
+- Operations are "fire and forget"—the UI thread doesn't wait for a response. A caller that must show a failure awaits the result in a task
 - Effects are observed through sync with the external system
 - Changes propagate through the QueryableCache as a stream
 - Internal and external modifications are treated identically
@@ -160,7 +160,7 @@ This architecture enables:
 
 ### Trace Context Propagation
 
-Every operation carries trace context through the entire system:
+The Loro projection and an integration sync store trace context with each row that they create or update:
 
 ```
 Frontend (trace_id) → Operation → Database (_change_origin column)
@@ -169,6 +169,8 @@ Frontend (trace_id) → Operation → Database (_change_origin column)
                                         ↓
                      Change event includes origin trace
 ```
+
+One Loro projection pass can write several commits; its rows carry the trace of the newest one. A delete, and a single-field write without Loro, stores no trace: its CDC event carries the trace that the row had.
 
 This enables debugging, audit trails, and understanding causation across async boundaries.
 
@@ -212,7 +214,7 @@ Trust is tracked **per-feature**, not globally. In the Petri-Net model, trust le
 
 ## Privacy & Deployment Architecture
 
-Three deployment models with different privacy/capability tradeoffs:
+Three deployment models with different privacy/capability tradeoffs (target: Holon runs and calls no AI model yet):
 
 ### Option 1: Fully Local (Maximum Privacy)
 
@@ -281,49 +283,44 @@ Three deployment models with different privacy/capability tradeoffs:
 
 ### Declarative Queries with PRQL
 
-Users specify what data they want using PRQL, including how it should be rendered:
+Users specify what data they want in a query block (PRQL, GQL or SQL). A sibling `render` block says how to show it:
 
-```prql
-from todoist_tasks
-filter completed == false
-select {id, content, priority, completed}
-render (list item_template:(row
-  (checkbox checked:this.completed)
-  (text content:this.content)))
+```org
+#+BEGIN_SRC render
+list(#{item_template: row(text(col("content")))})
+#+END_SRC
+#+BEGIN_SRC holon_prql
+from block
+select {id, content}
+#+END_SRC
 ```
 
-The `render` clause is a declarative UI specification that gets compiled alongside the SQL.
+The `render` block is a declarative UI specification. It is parsed on its own; it is not part of the query.
 
 ### Automatic Operation Discovery
 
 The system automatically determines which operations are available for each rendered item:
 
-1. **Lineage Analysis**: Traces which database columns flow into which UI widgets
-2. **Operation Matching**: Compares widget parameters against operation `required_params`
-3. **UI Annotation**: Attaches available operations to the rendered tree
+1. **Descriptors**: the profile of the row's entity type gives the operations
+2. **Operation Matching**: `crates/holon-frontend/src/operation_matcher.rs` compares each operation's `required_params` with the parameters that the context holds
+3. **UI Annotation**: the view-model node carries the available operations (`Vec<OperationWiring>`)
 
-A checkbox bound to `completed` automatically gets `set_completion` wired up because:
+An operation whose required parameters are all in the context can run at once. For another one the UI asks for the missing parameters.
 
-- The widget type is "checkbox"
-- Its `checked` parameter traces to the `completed` column
-- An operation exists that modifies `completed` with the available parameters
-
-For multi-widget operations (e.g., `move_block` requiring `parent_id` from a drop target), **Gesture-Scoped Parameter Providers** extend this system. Widgets declare what params they provide, gestures accumulate params into a context, and operations declare mappings from alternative sources (e.g., `selected_id` → `parent_id`). See `docs/Proposals/GESTURE_PARAM_PROVIDERS.md` for details.
+For multi-widget operations (e.g., `move_block` requiring `parent_id` from a drop target), **Gesture-Scoped Parameter Providers** extend this system. Widgets declare what params they provide, and gestures accumulate params into a context. A parameter takes its value by its name or by its role (`ParamRole`: the subject, a placement from a drop position, or an ask). The matcher reads a drop position from the context; no widget puts one there yet. See `docs/Proposals/GESTURE_PARAM_PROVIDERS.md` and its successor `docs/Proposals/OPERATION_SURFACES.md` for details.
 
 ### RenderSpec Tree
 
-Query compilation produces a `RenderSpec`—a data structure describing what to render:
+A `render` block parses to a `RenderExpr` tree, a data structure that describes what to render:
 
 ```
-RenderSpec
-├── RenderExpr::FunctionCall("list", ...)
-│   └── RenderExpr::FunctionCall("row", ...)
-│       ├── RenderExpr::FunctionCall("checkbox", checked: ColumnRef("completed"))
-│       │   └── operations: [OperationWiring { set_completion... }]
-│       └── RenderExpr::FunctionCall("text", content: ColumnRef("content"))
+RenderExpr::FunctionCall("list", ...)
+└── RenderExpr::FunctionCall("row", ...)
+    ├── RenderExpr::FunctionCall("checkbox", checked: ColumnRef("completed"))
+    └── RenderExpr::FunctionCall("text", content: ColumnRef("content"))
 ```
 
-The frontend interprets this tree to create native UI components while preserving operation bindings.
+The frontend interprets this tree to create native UI components. The operations are on the view-model nodes, not in the tree.
 
 ---
 
@@ -343,7 +340,7 @@ Holon's data flow is layered. Each layer has one job:
                ▼                                  ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │  Layer 2 — Cells (reactive read primitive, in-memory)           │
-│    Cell<T> per (EntityUri, FieldPath); current() / signal() /   │
+│    Cell<T> per (EntityUri, field, T); current() / signal() /    │
 │    set(); rich-op handles for text (Cell<String>)               │
 └──────────────┬──────────────────────────────────┬───────────────┘
                │ project from                     │ dispatch to
@@ -353,7 +350,7 @@ Holon's data flow is layered. Each layer has one job:
 │    (Turso, derived,          │   │    Loro for blocks          │
 │     incrementally maintained)│   │    Todoist API for tasks    │
 │                              │   │    JIRA API for issues      │
-│    Query-shaped, durable     │   │    org files for docs       │
+│    Query-shaped, durable     │   │                             │
 └──────────────────────────────┘   └─────────────────────────────┘
                   ▲                                │
                   │                                │
@@ -366,7 +363,7 @@ Holon's data flow is layered. Each layer has one job:
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-**Authority + Projection rule**: each entity type has exactly one *authority* (the system that can refuse a write). Turso is uniformly downstream — it never holds state the authority hasn't accepted. The UI never queries an authority directly; it always reads cells (Layer 2), which project from the authority through the event log (Layer 1) and matviews (Layer 3).
+**Authority + Projection rule**: each entity type has exactly one *authority* (the system that can refuse a write). Turso is uniformly downstream — it never holds state the authority hasn't accepted. The UI never queries an authority directly: it renders the rows of matviews (Layer 3), which follow the authority through the change log (Layer 1). The text cell (Layer 2) of the TUI and blit editor is the exception: with Loro as the authority, it reads the Loro document itself. The GPUI editor has no cell; it dispatches `set_field`.
 
 > The concrete names in these diagrams — *Loro* for the block authority, *Turso* for the projection cache — are the **default `StorageSelector` wiring**, not structural facts. They are pluggable adapters behind the `StorageBackend` / `OperationProvider` ports (and `FileFormatAdapter` for the file layer); the composition root selects them. See [§Authority by Data Type](#authority-by-data-type-default-wiring) below and [ADR 0004 — Domain/Adapter/Actor split](../adr/0004-domain-adapter-actor-split.md).
 
@@ -377,7 +374,7 @@ Holon's data flow is layered. Each layer has one job:
 │                    UNIFIED TURSO CACHE (projection)             │
 │            (SQLite-compatible, single query surface)            │
 │                                                                 │
-│    PRQL/SQL queries run here against ALL data uniformly        │
+│    PRQL/GQL/SQL queries run here against ALL data uniformly     │
 │    Writes flow Authority → Event Log → Turso projection        │
 └───────────────────┬─────────────────────────┬───────────────────┘
                     ▲                         ▲
@@ -391,11 +388,11 @@ Holon's data flow is layered. Each layer has one job:
             └───────────────┘         └───────────────────┘
 ```
 
-**Key insight**: The UI never queries Loro or external APIs directly. Everything goes through cells (Layer 2) backed by the unified Turso cache (Layer 3). This enables:
+**Key insight**: The UI never queries Loro or external APIs directly. Everything except the editor cell named above goes through the unified Turso cache (Layer 3). This enables:
 
-- Single query language (PRQL/SQL) for all data
+- The same query languages (PRQL, GQL, SQL) for all data
 - Consistent CDC stream for all changes
-- Uniform reactive read primitive (`Cell<T>`) regardless of authority
+- Uniform reactive read primitive (`Cell<T>`) regardless of authority (built for blocks only)
 
 ### Authority by Data Type (default wiring)
 
@@ -410,28 +407,28 @@ permanent property of any adapter.
 | Owned blocks (content, structure, metadata) | Loro CRDT | Projection only — never written directly |
 | External system data (Todoist, JIRA, etc.) | External API | Projection — populated by polling / webhooks |
 | User metadata on external items | Loro CRDT | Projection |
-| AI embeddings | Generated on-device | Projection (computed → Turso) |
-| Pattern/conflict logs | Local only | Stored locally (no upstream authority) |
+| AI embeddings (target, not built) | Generated on-device | Projection (computed → Turso) |
+| Pattern/conflict logs (target, not built) | Local only | Stored locally (no upstream authority) |
 
-**Rationale**: CRDTs excel at collaborative editing of owned data. External systems are server-authoritative—we cache their data and queue operations, but don't pretend to own it. Either way, Turso is downstream of the authoritative system; the UI reads through cells, which read through Turso projections.
+**Rationale**: CRDTs excel at collaborative editing of owned data. External systems are server-authoritative—we cache their data and send operations to them, but don't pretend to own it. Either way, Turso is downstream of the authoritative system.
 
 ### Reactive Read: Cell Registry
 
-Cells (`Cell<T>`) are the system's universal reactive read primitive. Each cell is identified by `(EntityUri, FieldPath)` and exposes:
+Cells (`Cell<T>`) are the system's universal reactive read primitive. Each cell is identified by `(EntityUri, field name, T)` and exposes:
 
 - `current() -> T` — synchronous read of the latest value
 - `signal() -> impl Signal<Item = T>` — reactive stream of updates
-- `set(T)` — write that dispatches via the entity's typed `CrudOperations` methods (NOT through `OperationDispatcher` — that would re-enter dispatch and double-log undo/trace)
+- `set(T)` — write that goes straight to the block authority: the Loro document, or the SQL `set_field` in SqlOnly mode. It does NOT go through `OperationDispatcher` — that would re-enter dispatch and double-log undo/trace
 
-`MutableText` is `Cell<String>` with rich-op methods (`apply_text_op(TextOp)`, cursor anchors, `remote_deltas()`). A CRDT-backed text cell (Loro in the default wiring) supplies rich behaviour natively; LWW backings degrade gracefully to compute-then-replace.
+The text cell is `Cell<String>` with rich-op methods (`apply_text_op(TextOp)`, cursor anchors, `remote_deltas()`). A CRDT-backed text cell (Loro in the default wiring) supplies rich behaviour natively; an LWW backing supports `set` only, and returns an error for a rich op.
 
-Per-entity-type cell registries hold the cells. `BlockCellRegistry` knows how to construct each block field's backing — in the default (CRDT-enabled) wiring: meta-backed for `completed`/`collapsed`/etc., text-backed for `content`; LWW-scalar-backed in SqlOnly mode. The backing kind is a wiring choice, not a property of the field. Cells are `Weak`-keyed: held alive while consumers reference them; reaped when the last consumer drops.
+Per-entity-type cell registries hold the cells; only blocks have one today. `BlockCellRegistry` knows how to construct each block field's backing — meta-backed for `collapsed` and other scalars, text-backed for `content`. In SqlOnly mode `SqlOnlyCellRegistry` takes its place, with LWW backings. The backing kind is a wiring choice, not a property of the field. Cells are `Weak`-keyed: held alive while consumers reference them; reaped when the last consumer drops.
 
 **Cells vs `Mutable<T>`**: `Cell<T>` is for entity field state (has identity, has authority, could be persisted/queried/synced). Per-VM `Mutable<T>` (FU-1 pattern) is for per-instance widget state (tree-item `expanded`, view-mode-switcher selection) — same-id entities in different render slots need independent state. Not everything on a `Mutable<T>` is per-instance, though: `focused_block` is a **window-global `UiState` singleton** (`Mutable<Option<EntityUri>>`, `UiState` in `crates/holon-frontend/src/reactive.rs`), deliberately NOT per-instance — exactly one focused block per window, moved atomically, so two editors can't both believe they hold focus (see [UI.md](UI.md) app-level UI singletons and ADR 0010). Genuinely-ephemeral state (cursor blink, hover, drag offset) stays raw `Mutable<T>` too.
 
 ### Plain-Text File Layer
 
-Local files (Markdown or Org Mode) provide an additional interface to owned data:
+Local files (Org Mode, and read-only formats from bundled plugins) provide an additional interface to owned data:
 
 ```
 ┌─────────────────────────────────────────┐
@@ -442,7 +439,7 @@ Local files (Markdown or Org Mode) provide an additional interface to owned data
                  │
 ┌────────────────▼────────────────────────┐
 │         Plain-Text Files                │
-│    (Markdown/Org Mode on disk)          │
+│    (Org Mode, plugin formats)           │
 └────────────────┬────────────────────────┘
                  │ bidirectional sync
                  │
@@ -452,7 +449,7 @@ Local files (Markdown or Org Mode) provide an additional interface to owned data
 └─────────────────────────────────────────┘
 ```
 
-The "bidirectional sync" arrow is not a direct file↔Loro coupling: it runs through ports. A format-agnostic `FileSyncController` (in `holon-filesystem`) drives the sync, parsing/rendering each file through a `FileFormatAdapter` (`OrgFormatAdapter` / `MarkdownFormatAdapter`) and writing through the `StorageBackend` / `OperationProvider` ports — so Org and Markdown are peer file formats, and the CRDT box is the default-wired backend, both swappable. See [Sync.md §FileFormatAdapter](Sync.md) and [ADR 0004](../adr/0004-domain-adapter-actor-split.md).
+The "bidirectional sync" arrow is not a direct file↔Loro coupling: it runs through ports. A format-agnostic `FileSyncController` (in `holon-filesystem`) drives the sync, parsing/rendering each file through a `FileFormatAdapter` (`OrgFormatAdapter`, `PluginFormatAdapter`) and writing through ports such as `BlockOrdering` and `DocumentManager` — so file formats are peers, and the CRDT box is the default-wired backend, both swappable. `crates/holon-markdown` holds read-only Markdown adapters that are not registered. See [Sync.md §FileFormatAdapter](Sync.md) and [ADR 0004](../adr/0004-domain-adapter-actor-split.md).
 
 **Capabilities**:
 
@@ -486,10 +483,10 @@ Two complementary write surfaces, with a clear cut between them:
 
 | Path | Use case | Reflective? |
 |------|----------|-------------|
-| **Cells** (`cell.set(v)` / `cell.apply_text_op(op)`) | Single-field write where the caller already has the value (keychord toggles, edit-commit, optimistic UI). | No — typed call into `CrudOperations`. Lives at Layer 2. |
-| **OperationProvider / OperationDispatcher** | Multi-param ops, runtime-discovered ops, schema-introspectable ops (`move_block`, `split_block`, `embed_entity`, third-party ops, MCP, GraphQL). | Yes — `find_operations` discovers shape, params gathered from drag&drop / search / clipboard / etc. |
+| **Cells** (`cell.set(v)` / `cell.apply_text_op(op)`) | Single-field write where the caller already has the value. Today: typing in the TUI and blit editor, and the `content` and plain scalar writes inside block operations. Toggles and the GPUI editor dispatch `set_field`. | No — direct write to the authority. Lives at Layer 2. |
+| **OperationProvider / OperationDispatcher** | Multi-param ops, runtime-discovered ops, schema-introspectable ops (`move_block`, `split_block`, `embed_entity`, third-party ops, MCP). | Yes — `find_operations` discovers shape, params gathered from drag&drop / search / clipboard / etc. |
 
-Both paths share the same underlying typed methods on the entity's `CrudOperations` trait — cells are sugar at the chord-op layer, not a parallel write path. They emit the same events with the same origin/trace tagging.
+Both paths end at the same authority, so the projection carries both kinds of write to Turso.
 
 ### Trait-Based Operations
 
@@ -541,16 +538,17 @@ The UI uses this to:
 
 ```
 OperationDispatcher
-├── QueryableCache<TodoistDataSource, TodoistTask>
-├── QueryableCache<JiraDataSource, JiraIssue>
-└── LoroBlockOperations (authority for blocks)
+├── LoroBlockOperations (authority for blocks)
+├── SqlBlockOperations (structural block operations)
+├── McpOperationProvider (one per connected integration)
+└── ...
 ```
 
-Operations are routed by `entity_name` to the appropriate provider. `LoroBlockOperations` (post Phase 2 of the Cells plan) is the authority for the `block` entity — block writes go through Loro first, Turso projects via `LoroSyncController` + `BlockConsolidator`.
+Operations are routed by entity and operation name to the first registered provider that offers them. In the default wiring `LoroBlockOperations` is the authority for the `block` entity — block writes go through Loro first, Turso projects via `LoroSyncController` + `BlockConsolidator`.
 
 ### Cells bypass the dispatcher (typed-method path)
 
-Cells dispatch through *typed* `CrudOperations` methods (`block_ops.set_field(id, field, v)`), NOT through `OperationDispatcher::execute_operation`. Inside a chord op, the chord op is already the dispatched operation; nesting another dispatch would double-log to the operation log (`OperationLogStore`), duplicate the trace span, and fork the undo stack. The typed-method route gives cells the same `event_bus.emit` / origin tagging the dispatcher uses, without re-entering dispatch.
+A cell write goes to the authority through the cell's backing (`LoroTextCellBacking`, `LoroMetaCellBacking`, or the SQL `set_field` in SqlOnly mode), NOT through `OperationDispatcher::execute_operation`. Inside a chord op, the chord op is already the dispatched operation; nesting another dispatch would double-log to the operation log (`OperationLogStore`), duplicate the trace span, and fork the undo stack.
 
 ---
 
@@ -568,22 +566,22 @@ pub fn compile_query(&self, query: &str, language: QueryLanguage) -> Result<Stri
 async fn execute_operation(&self, entity_name: &EntityName, op_name: &str,
     params: StorageEntity) -> Result<OperationResult>;
 
-// crates/holon-api/src/streaming.rs
-async fn watch_changes_since(&self, position: StreamPosition)
-    -> Pin<Box<dyn Stream<Item = Result<Vec<Change<T>>, ApiError>> + Send>>;
+// crates/holon-frontend/src/lib.rs — FrontendSession: a stream of `UiEvent`s
+pub async fn watch_ui(&self, block_id: &EntityUri) -> Result<WatchHandle>;
 ```
 
 This enables:
 
 - GPUI frontend (current primary — desktop; mobile via the optional `mobile` feature, which pulls the `gpui-mobile` dep)
 - TUI frontend (keyboard-driven)
-- Dioxus frontend (prototype); dioxus-web is out-of-workspace, wasm32-only, built via `trunk build`
+- `dioxus-web` frontend (prototype; out-of-workspace, wasm32-only, built via `trunk build`)
+- `blit` frontend (`frontends/blit`: terminal and desktop window; `linuxfb` in it draws on a Linux framebuffer)
 - MCP server frontend
 - Experimental prototypes: `waterui`, `holon-worker` (out-of-workspace wasm worker)
 
 ### Reactive Updates
 
-Frontends subscribe to change streams and update reactively:
+Frontends subscribe to change streams and update reactively. A sketch, not an API:
 
 ```rust
 // GPUI signals (holon-frontend ReactiveViewModel)
@@ -599,7 +597,7 @@ No explicit refresh calls—UI state derives from the change stream.
 
 ## Trust & Flow Observability
 
-The system exposes observable properties that support trust and flow:
+The system exposes observable properties that support trust and flow. This section is the target. Built today: the status of each integration (`integration_state`) and the conditions ([Model.md](Model.md)).
 
 ### Sync Status (Trust)
 
@@ -710,30 +708,28 @@ one decision at a time; there is no rewrite in one step.
 
 ## Dependency Injection
 
-The system uses **fluxdi** (`Injector`, `Module`, `Provider`, `Shared`) for service registration and resolution. Modules implement the `Module` trait and register providers; first-wins semantics apply (the first registration wins; `override_provider` is available for test overrides). The composition root is `crates/holon-app/src/wiring.rs` (`FrontendInjectorExt::add_frontend`), which conditionally registers Loro and OrgMode modules based on runtime config. The Turso-free stack is assembled in `crates/holon-app/src/no_turso.rs`.
+The system uses **fluxdi** (`Injector`, `Module`, `Provider`, `Shared`) for service registration and resolution. Modules implement the `Module` trait and register providers; a second `provide` for the same type panics (`override_provider` replaces a registration), and `provide_into_set` collects several providers of one trait. The composition root is `crates/holon-app/src/wiring.rs` (`FrontendInjectorExt::add_frontend`), which conditionally registers Loro and OrgMode modules based on runtime config. The Turso-free stack is assembled in `crates/holon-app/src/no_turso.rs`.
 
 ```rust
-// Registration via Module trait (fluxdi)
+// Registration via Module trait (fluxdi), abbreviated
 impl Module for OrgModeModule {
     fn configure(&self, injector: &Injector) -> Result<(), fluxdi::Error> {
-        injector.provide::<FileSyncController>(Provider::root_async(|resolver| async move {
-            let block_reader = resolver.resolve::<dyn BlockReader>();
-            let doc_manager = resolver.resolve::<dyn DocumentManager>();
-            Shared::new(FileSyncController::new(block_reader, doc_manager))
+        injector.provide::<dyn BlockReader>(Provider::root_async(|resolver| async move {
+            let block_cache = resolver.resolve_async::<QueryableCache<Block>>().await;
+            Arc::new(CacheBlockReader::new(block_cache)) as Arc<dyn BlockReader>
         }));
         Ok(())
     }
 }
 
-// Extension traits wired in holon-app
-injector.add_orgmode(PathBuf::from("/path/to/org/files"))?;
+// Extension trait of the MCP server (frontends/mcp)
 injector.add_mcp_server(8520)?;
 
 // Resolution
 let session = injector.resolve_async::<FrontendSession>().await;
 ```
 
-Conditional registration: when `HOLON_CRDT_ENABLED` is set, `LoroModule` registers `LoroBlockOperations` as the authority for blocks and `LoroTextCellBacking` for `content` cells. When unset, `SqlOperationProvider` + LWW cell backings are registered instead. The same `FrontendSession` resolution path works for both — the DI container is the switch, not runtime branches.
+Conditional registration: when the CRDT layer is on (the default), `LoroModule` registers `LoroBlockOperations` as the authority for blocks and `LoroTextCellBacking` for `content` cells. With `crdt.enabled = false`, `SqlOperationProvider` + LWW cell backings are registered instead. The same `FrontendSession` resolution path works for both — the DI container is the switch, not runtime branches.
 
 This enables:
 
@@ -746,16 +742,16 @@ This enables:
 
 The converged pattern:
 
-1. **Async boundary at the top**: `open_and_register_core` acquires the `DbHandle`
-   via async Turso initialization. Callers obtain handles before entering DI
-   registration.
+1. **Database first**: `open_and_register_core` (a sync function) opens Turso
+   and has the `DbHandle` before it registers the core services.
 2. **Sync factories capture clones**: `Provider::root` factories receive owned
    clones of `DbHandle`, `Arc<...>`, etc. — they never call `block_in_place`.
 3. **Async work uses `Provider::root_async`**: fluxdi rejects sync resolution of
    an async provider loudly (fail-loud, no silent deadlock).
 4. **The mcp_vtable `block_in_place`**
    (`crates/holon-mcp-client/src/mcp_vtable.rs`) is a deliberate Turso-FFI
-   boundary on a dedicated runtime — it is NOT the DI-deadlock class.
+   boundary on the runtime that connects the integration — it is NOT the
+   DI-deadlock class.
    (Test-side `block_in_place` bridging proptest's multi-thread tokio into
    async is test infrastructure, not DI.)
 
@@ -768,13 +764,11 @@ spec 0007 and the devlog, not here.
 
 ### Adding a New External System
 
-1. Implement `DataSource<T>` for read-only cache access
-2. Implement `CrudOperations<T>` for write operations
-3. Implement domain-specific traits (e.g., `TaskOperations<T>`, `RenameOperations<T>`)
-4. Create a `SyncableProvider` for incremental sync
-5. Register in DI container via a module
-
-All four traits live in `crates/holon-core/src/traits.rs`.
+Write a declarative sidecar (YAML), not a crate, and list it in
+`crates/holon-mcp-client/src/bundled_sidecars.rs`. The connector engine in
+`crates/holon-mcp-client` reads it and gives the sync, the cache tables and the
+operations. The format is in `assets/integrations/README.md`; the decision is
+[ADR 0034](../adr/0034-low-code-connections-formats-and-systems-as-sidecars.md).
 
 ### Adding a New Operation
 
@@ -785,9 +779,10 @@ All four traits live in `crates/holon-core/src/traits.rs`.
 
 ### Adding a New UI Widget Type
 
-1. Add function stub in lineage preprocessor (if using auto-wiring)
-2. Implement widget in each frontend
-3. Widget receives `RenderExpr` with operation bindings
+1. Add a builder file under `crates/holon-frontend/src/shadow_builders/`
+2. Implement the widget in each frontend; it receives a view-model node with the available operations
+
+See [RenderPipeline.md](RenderPipeline.md) for the widget registry seam.
 
 ### Adding a New AI Capability
 
@@ -807,20 +802,20 @@ Within a single client:
 
 - Database transactions ensure atomic updates
 - CDC delivers changes in commit order
-- UI reflects committed state
+- UI follows committed state. The text editor shows its own buffer while the user types, and the GPUI tab strip shows a switch or a close before the commit
 
 ### External Consistency
 
 With external systems:
 
-- Eventually consistent (5-30 second typical delay)
-- Last-write-wins for concurrent edits
-- Sync tokens prevent duplicate processing
-- AI-assisted conflict detection and resolution
+- Eventually consistent; the delay is the poll interval of the connection, or a short debounce after a notification when the MCP server supports resource subscriptions
+- Last-write-wins for concurrent edits in a connected service: a write call carries no version check, and a sync replaces the cached row
+- An entity with a `cursor` in its sidecar stores a sync token after each applied batch and fetches only the later changes; any other entity fetches the full list and writes only the differences
+- AI-assisted conflict detection and resolution (target, not built)
 
 ### P2P Consistency (Future)
 
-Between devices:
+Between devices. Built today: subtree shares sync while both devices run, and pairing copies the whole store once.
 
 - Loro CRDTs ensure convergence
 - No central server required

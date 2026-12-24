@@ -10,11 +10,14 @@ rules. It lives at the repo root in `archlint/` and runs in three places:
 1. **Per-edit hook** — wired into Claude Code's `PostToolUse` (matcher
    `Write|Edit|MultiEdit`). Every file write triggers `archlint hook`,
    which lints the changed file in ~150 ms and surfaces violations
-   inline. See `.claude/settings.local.json`.
-2. **CI / pre-commit** — `cargo test --workspace` picks up
-   `crates/holon-architecture-tests/tests/architecture_rules.rs`, a
-   51-line wrapper that shells out to `archlint --all` and panics with
-   the diagnostic on failure. The full repo sweep takes ~2 s.
+   inline. The wiring is in `.claude/settings.local.json`, which is
+   git-ignored: each checkout sets it up for itself.
+2. **Landing gate** — `just landing-gate` runs `archlint --all` through
+   `just analyze-arch`, and again through `just gate-arch`: the test
+   `archlint_all_passes` in
+   `crates/holon-architecture-tests/tests/architecture_rules.rs` shells
+   out to `archlint --all` and panics with the diagnostic on failure.
+   The GitHub CI workflows do not run it.
 3. **On-demand** — `archlint check FILE`, `archlint --all`,
    `archlint dylint`, `archlint discover` for ad-hoc runs.
 
@@ -36,7 +39,7 @@ single source of truth.
    ▼                     ▼                    ▼
 ┌──────────┐     ┌──────────────┐    ┌──────────────────┐
 │ ast-grep │     │  ripgrep     │    │  dylint cdylib   │
-│   YAML   │     │  smell TOML  │    │  (LateLintPass)  │
+│   YAML   │     │  smell TOML  │    │ archlint dylint  │
 │ ─────────│     │ ─────────────│    │ ─────────────────│
 │ rules/   │     │ smells/      │    │ dylint/<name>/   │
 │ ~5–50 ms │     │ <10 ms       │    │ ~1–2 s warm      │
@@ -70,7 +73,7 @@ tens of seconds.
 ```
 archlint/
 ├── archlint                  # bash wrapper (picks Python ≥ 3.11)
-├── archlint.py               # ~870-line runner
+├── archlint.py               # the runner
 ├── sgconfig.yml              # ast-grep config (ruleDirs: [rules])
 ├── rules/                    # ast-grep YAML rules — one file per rule
 │   ├── ok.yml                                  # `.ok()` defensive pattern
@@ -78,6 +81,7 @@ archlint/
 │   ├── unwrap_or_default.yml                   # `serde_json::from_*().unwrap_or_default()`
 │   ├── no-block-on-in-async.yml                # block_on inside async fn
 │   ├── no-jsonb-as-string.yml                  # `.as_string()` on jsonb cols
+│   ├── no-panic-in-guard-sql.yml               # panic/assert in a guard-SQL builder
 │   └── no-underscore-params.yml                # `fn f(_x: T)` masking unused
 ├── smells/                   # ripgrep regex smells (TOML) — smell ids in the production table below
 │   ├── words.toml            # vocabulary smells (fallback / compatibility / …)
@@ -86,6 +90,10 @@ archlint/
 │   ├── entity_uri.toml       # EntityUri parse-boundary smells
 │   ├── block_writes.toml     # sole_block_writer (single raw-SQL writer for block tables)
 │   ├── order_minting.toml    # order_minting (fractional-index minting monopoly)
+│   ├── identity_minting.toml # identity_minting (entity-id minting monopoly)
+│   ├── physical_time.toml    # physical_time (clock reads outside the Clock port)
+│   ├── keychain_grant.toml   # login_keychain_grant_callers
+│   ├── frontend_builders.toml # platform-builder smells
 │   └── pbt_transitions.toml  # PBT transition / SUT-handle discipline smells
 ├── dylint/                   # type-aware Rust lints (cdylib via dylint 5.0)
 │   ├── README.md
@@ -94,6 +102,7 @@ archlint/
 │   ├── unit_error_type/                      # `Result<T, ()>`
 │   ├── hardcoded_table_name/                 # matview names as bare literals
 │   └── serde_skip_default_on_deserialize/    # silently-defaulted Deserialize fields
+├── baseline.txt              # accepted violations; `--all` fails on new and on stale entries
 └── cache/
     └── jsonb-fields.json     # built by `archlint discover`; auto-refreshed
                               # when crates/**/*.rs is newer than cache mtime
@@ -101,7 +110,7 @@ archlint/
 
 ## Suppression — the ALLOW protocol
 
-Every rule emits a diagnostic that names a canonical ALLOW tag in its
+Most rules emit a diagnostic that names a canonical ALLOW tag in its
 own message text (e.g. `// ALLOW(block_on): <reason>`). archlint
 auto-discovers these tags by scanning each rule's message — there is
 no side-table of aliases. This means the canonical name lives with the
@@ -114,8 +123,14 @@ A diagnostic is suppressed when:
 - Any tag mentioned via `ALLOW(<tag>)` in the rule's message appears as
   `// ALLOW(<tag>)`,
 
-on the same line, the line above the match start, or any line within
-the matched span (multi-line ast-grep matches are common).
+on the same line, in the block of `//` comment lines directly above the
+match start, or on any line within the matched span (multi-line ast-grep
+matches are common). In a `Cargo.toml` only the same line counts.
+
+`archlint --all` also accepts each violation that `archlint/baseline.txt`
+lists. A baseline entry that does not fire any more is an error;
+`archlint --update-baseline` rewrites the file. `check` and `hook` do not
+read the baseline.
 
 For dylint lints, the standard rustc attribute applies:
 `#[allow(<lint_name>)]`.
@@ -210,6 +225,7 @@ definitions: `grep '^id = ' archlint/smells/*.toml`,
 | `no-underscore-params` | ast-grep | `unused_param` | unused-variable warning suppression hygiene |
 | `no-block-on-in-async` | ast-grep | `block_on` | `tokio::Runtime::block_on` inside async deadlocks |
 | `jsonb-as-string` | ast-grep | `jsonb_as_string` | `Value::as_string()` on `#[jsonb]` cols always returns None |
+| `no-panic-in-guard-sql` | ast-grep | — | `panic!` / `assert!` / `unreachable!` in a guard-SQL function of `holon-pattern` |
 | `ok` | ast-grep | `ok` | `.ok()` on Result discards the error |
 | `filter_map_ok` | ast-grep | `filter_map_ok` | `iter.filter_map(\|_\| ... .ok())` drops errors silently |
 | `unwrap_or_default` | ast-grep | `unwrap_or_default` | `serde_json::from_*().unwrap_or_default()` masks corrupt data |
@@ -219,10 +235,14 @@ definitions: `grep '^id = ' archlint/smells/*.toml`,
 | `frontend-provider-dep` | smell | `frontend-provider-dep` | Frontend Cargo.toml must not depend on provider crates |
 | `frontend-storage-backend` | smell | `frontend-storage-backend` | `holon-frontend` must not import Loro/Turso/RowChangeStream |
 | `frontend-raw-sql` | smell | `frontend-raw-sql` | No raw SQL in `holon-frontend` (storage-agnostic ViewModel layer) |
-| `orgmode-raw-sql` | smell | `orgmode-raw-sql` | No raw SQL in `holon-orgmode` outside `di.rs` |
+| `orgmode-raw-sql` | smell | `orgmode-raw-sql` | No raw SQL in `holon-orgmode`; the SQL-backed seam impls live in `holon-app` |
 | `orgmode-holon-dep` / `orgmode-holon-dep-manifest` | smell | same as id | `holon-orgmode` must not depend on the `holon` engine crate (source imports / Cargo.toml) |
 | `mcp-client-holon-dep` / `mcp-client-holon-dep-manifest` | smell | same as id | `holon-mcp-client` must not import the `holon` engine crate (source imports / Cargo.toml) |
 | `global_registry` | smell | `global_registry` | No `Arc<RwLock<HashMap<String, Entity<…>>>>` registries |
+| `api-storage-backend` / `api-storage-backend-manifest` | smell | same as id | `holon-api` and its satellite crates must not depend on Loro/Turso (source imports / Cargo.toml) |
+| `api-frontend-dep` | smell | `api-frontend-dep` | `holon-api` and its satellite crates must not import a frontend toolkit |
+| `decision-core-no-home` | smell | `decision-core-no-home` | `holon-api/src/decision.rs` must not name `Block`, `decision_block` or `task_state` |
+| `dd_outside_holon_views` / `dd_outside_holon_views_manifest` | smell | same as id | Only `holon-views` uses `differential-dataflow` / `timely` (source / Cargo.toml) |
 | `fallback` | smell | `fallback` | The word "fallback" usually means a hidden failure mode |
 | `compatibility` | smell | `compatibility` | "Compatibility" usually means a backwards-compat shim to delete |
 | `direct_focus_mutation` | smell | `direct_focus_mutation` | `ui_state.set_focus(...)` outside the canonical setter |
@@ -230,11 +250,18 @@ definitions: `grep '^id = ' archlint/smells/*.toml`,
 | `focus-no-from-raw` | smell | `focus-no-from-raw` | `EntityUri::from_raw` in the focus/navigation routing layer |
 | `entity_uri_from_raw` | smell | `entity_uri_from_raw` | `EntityUri::from_raw` outside true parse boundaries |
 | `entity_uri_parse_default` | smell | `entity_uri_parse_default` | `EntityUri::parse(..).unwrap_or[_else](..)` silently substituting a default |
+| `entity_uri_block_panics_on_bad_input` | smell | `entity_uri_block_panics_on_bad_input` | `EntityUri::block(..)` as a parse fallback, or `EntityUri::block("")` |
+| `raw_row_id_column` | smell | `raw_row_id_column` | Raw read of a row's `id` column in `holon-api`, `holon-frontend` or the GPUI and TUI frontends — use `holon_api::row_id_of` |
+| `raw_block_id_widget_param` | smell | `raw_block_id_widget_param` | `block_id: String` in a shadow-builder signature |
+| `builder-click-intent-map` | smell | `builder-click-intent-map` | A platform builder that resolves click modifiers itself instead of `click_intents` |
 | `routing_payload_key` | smell | `routing_payload_key` | `"_routing_*"` string literals — typed `Event` fields should be used instead |
 | `sort_key_writer` | smell | `sort_key_writer` | Producer-side `sort_key` write in `holon-orgmode` — emit `after_block_id` instead |
 | `order_minting` | smell | `order_minting` | `gen_key_between` / `new_child_anchor` outside the sibling-set's order owner (Model.md invariants 2/10) |
+| `identity_minting` | smell | `identity_minting` | `EntityUri::block_random` / `Uuid::new_v4` outside `holon-api/src/identity_minting.rs` and the listed exemptions |
 | `sole_block_writer` | smell | `sole_block_writer` | Raw SQL write to `block`/`block_raw` outside the sanctioned single writer |
 | `deleted_cell_symbol` | smell | `deleted_cell_symbol` | Pre-Phase-2 symbols reappearing (`BlockContentResolver`, `live_content`, watermark fields) |
+| `loro_doc_escape` | smell | `loro_doc_escape` | Raw `LoroDocument::doc()` — use `with_read` / `with_write` |
+| `login_keychain_grant_callers` | smell | `login_keychain_grant_callers` | `grant_login_keychain` called outside a shipped entry point |
 | `physical_time` | smell | `physical_time` | A direct clock read or timer (`Instant::now`, `SystemTime::now`, `tokio::time::sleep`, `thread::sleep`, …) outside the `Clock` port in `holon-api/src/clock.rs`; product code only, test code excluded |
 | `pbt-transition-helper-concrete-ref` | smell | `pbt-transition-helper-concrete-ref` | PBT transition helpers binding to concrete `ReferenceState` instead of capability traits |
 | `pbt-slice-invariant-foreign-module` | smell | `pbt-slice-invariant-foreign-module` | Slice test importing `Inv*` from outside `invariants::bodies::` |
@@ -256,7 +283,7 @@ These gates lock in the Cells architecture (see [Storage](Storage.md), [Sync](Sy
 | Rule id | Status | Layer | Tag | What it catches |
 |---------|--------|-------|-----|-----------------|
 | `deleted_cell_symbol` | **Implemented** (smells/words.toml) | smell | `deleted_cell_symbol` | `BlockContentResolver` / `live_content` / `set_live_content` / `EditableTextProvider` / `with_content_resolver` / `_expected_*` watermark fields reappearing in source |
-| `sole_block_writer` | **Implemented** (smells/block_writes.toml) | smell | `sole_block_writer` | Direct `INSERT INTO block` / `UPDATE block SET` outside `BlockConsolidator` and the startup-seed path |
+| `sole_block_writer` | **Implemented** (smells/block_writes.toml) | smell | `sole_block_writer` | Direct `INSERT INTO` / `UPDATE` / `DELETE FROM` on `block` or `block_raw` outside the Loro projection and the SQL block operations |
 | `no-block-content-resolver` | Planned | ast-grep | `no_block_content_resolver` | Re-introducing any `*ContentResolver` trait or struct for blocks |
 | `cells-only-constructed-in-registry-layer` | Planned | ast-grep | `cells_construct` | `Cell::new` and cell backing constructors callable only from cell-registry code + tests |
 | `no-raw-mutable-for-cell-fields` | Planned | ast-grep | `cell_field_mutable` | `Mutable<T>` for entity field types outside cell-registry crates (deny-list grows per migrated field) |
@@ -264,11 +291,11 @@ These gates lock in the Cells architecture (see [Storage](Storage.md), [Sync](Sy
 
 ## Related
 
-- [Principles](Principles.md) — the "Fail Loud, Never Fake" and
+- `CLAUDE.md` — the "Fail Loud, Never Fake" and
   "Parse, Don't Validate" philosophies that the lints encode.
 - `crates/holon-architecture-tests/tests/architecture_rules.rs` —
-  the 51-line cargo wrapper that gives `archlint` CI integration via
-  `cargo test --workspace`.
+  the cargo wrapper that runs `archlint --all` in `just gate-arch`,
+  beside structural tests that are written in Rust.
 - `archlint/dylint/README.md` — when to choose dylint vs ast-grep,
   how to add a new lint, measured per-lint cost.
 - `devlog/2026-05-05-archlint-prototype.md` — the initial design
