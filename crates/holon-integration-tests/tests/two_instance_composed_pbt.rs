@@ -586,9 +586,12 @@ use holon_integration_tests::pbt::composed::two_instance::boot_two_instances_wit
 use holon_pbt_core::capabilities::CapRegion;
 use holon_pbt_core::capabilities::SutBlockCreate;
 use holon_pbt_core::capabilities::SutBlockTreeWrite;
+use holon_pbt_core::capabilities::SutEditorMirrorRead;
 use holon_pbt_core::capabilities::SutEditorMirrorWrite;
 use holon_pbt_core::capabilities::SutFocusWrite;
+use holon_pbt_core::capabilities::SutMutate;
 use holon_pbt_core::composition::CapMap;
+use holon_pbt_core::types::CycleTarget;
 use proptest::prelude::*;
 
 /// One production write, applied to whichever peer the step names. The
@@ -625,7 +628,25 @@ enum PairStep {
     /// A sync round in one direction. Interleaved so writes land while the
     /// peers are divergent.
     Sync { owner_to_receiver: bool },
+    /// Both peers open one block and type in it, with a sync after each round.
+    /// Neither editor is settled after a sync, so its next key starts from the
+    /// text from before that sync.
+    TypeTogether {
+        pick: usize,
+        task: bool,
+        /// Characters between the caret and the end of the text, for the owner
+        /// and the receiver.
+        carets: (usize, usize),
+        /// Keys of the owner and of the receiver in each round.
+        rounds: Vec<(usize, usize)>,
+    },
 }
+
+const MAX_ROUNDS: usize = 5;
+const MAX_KEYS_PER_ROUND: usize = 2;
+/// One letter for each key that a peer can type in one step.
+const OWNER_LETTERS: &str = "ABCDEFGHIJ";
+const RECEIVER_LETTERS: &str = "QRSTUVWXYZ";
 
 fn pair_op() -> impl Strategy<Value = PairOp> {
     prop_oneof![
@@ -642,6 +663,21 @@ fn pair_step() -> impl Strategy<Value = PairStep> {
         4 => (any::<bool>(), 0usize..64, pair_op())
             .prop_map(|(on_owner, pick, op)| PairStep::Write { on_owner, pick, op }),
         1 => any::<bool>().prop_map(|owner_to_receiver| PairStep::Sync { owner_to_receiver }),
+        1 => (
+            0usize..64,
+            any::<bool>(),
+            (0usize..8, 0usize..8),
+            proptest::collection::vec(
+                (0..=MAX_KEYS_PER_ROUND, 0..=MAX_KEYS_PER_ROUND),
+                1..=MAX_ROUNDS,
+            ),
+        )
+            .prop_map(|(pick, task, carets, rounds)| PairStep::TypeTogether {
+                pick,
+                task,
+                carets,
+                rounds,
+            }),
     ]
 }
 
@@ -745,13 +781,7 @@ async fn apply_pair_op(
                 .await;
         }
         PairOp::Type(text) => {
-            // The click hits only what the main panel renders, so open the
-            // target's page first, as a user would.
-            let focus = caps.expect::<dyn SutFocusWrite>();
-            focus
-                .apply_navigate_focus(CapRegion::Main, &page_root(state, &target))
-                .await;
-            focus.apply_focus_editable_text(&target).await;
+            open_editor(caps, state, &target).await;
             caps.expect::<dyn SutEditorMirrorWrite>()
                 .apply_type_chars(text)
                 .await;
@@ -771,6 +801,133 @@ async fn apply_pair_op(
                 .apply_join_block(&target)
                 .await
         }
+    }
+    true
+}
+
+/// The click hits only what the main panel renders, so the target's page is
+/// opened first, as a user would.
+async fn open_editor(caps: &CapMap, state: &TreeState, target: &holon_api::EntityUri) {
+    let focus = caps.expect::<dyn SutFocusWrite>();
+    focus
+        .apply_navigate_focus(CapRegion::Main, &page_root(state, target))
+        .await;
+    focus.apply_focus_editable_text(target).await;
+}
+
+/// Runs one [`PairStep::TypeTogether`] and judges it: each typed letter is in
+/// the block one time, on both peers. Returns `false` when the pair holds no
+/// block to type in.
+async fn type_together(
+    two: &std::sync::Arc<dyn SutTwoInstance>,
+    handle: &std::sync::Arc<
+        holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+    >,
+    [owner, receiver]: [&CapMap; 2],
+    exclude: &BTreeSet<holon_api::EntityUri>,
+    tier: &dyn holon_core::WriteTierAuthority,
+    step: &PairStep,
+) -> bool {
+    let PairStep::TypeTogether {
+        pick,
+        task,
+        carets,
+        rounds,
+    } = step
+    else {
+        unreachable!("not a step of two typing peers: {step:?}")
+    };
+    // Letters are judged only where no earlier write is still on its way.
+    drive_to_sync_fixpoint(two, handle).await;
+    let state = handle.loro_tree_state(true, exclude).await;
+    // The targets of `Outdent` are the blocks that are no page.
+    let mut targets = candidates(&state, tier, &PairOp::Outdent);
+    targets.retain(|id| {
+        state[id.as_str()].block.content_type == holon_api::ContentType::Text
+            && tier
+                .refusal_for(id.as_str())
+                .expect("the vault decides if a block can be edited")
+                .is_none()
+    });
+    targets.sort();
+    if targets.is_empty() {
+        return false;
+    }
+    let target = targets[pick % targets.len()].clone();
+    if *task {
+        open_editor(owner, &state, &target).await;
+        owner
+            .expect::<dyn SutMutate>()
+            .toggle_state(&target, CycleTarget::Todo)
+            .await;
+        drive_to_sync_fixpoint(two, handle).await;
+    }
+    let before = state[target.as_str()].block.content.clone();
+    for (caps, from_end) in [(owner, carets.0), (receiver, carets.1)] {
+        open_editor(caps, &state, &target).await;
+        let surface = caps
+            .expect::<dyn SutEditorMirrorRead>()
+            .editor_live_text(&target)
+            .expect("the opened editor shows its text");
+        let behind: usize = before
+            .chars()
+            .rev()
+            .take(from_end)
+            .map(char::len_utf8)
+            .sum();
+        caps.expect::<dyn SutEditorMirrorWrite>()
+            .apply_move_cursor(surface.len() - behind)
+            .await;
+    }
+
+    let mut typed = String::new();
+    let mut owner_letters = OWNER_LETTERS;
+    let mut receiver_letters = RECEIVER_LETTERS;
+    for (owner_keys, receiver_keys) in rounds {
+        for (caps, letters, keys) in [
+            (owner, &mut owner_letters, *owner_keys),
+            (receiver, &mut receiver_letters, *receiver_keys),
+        ] {
+            let (now, later) = letters.split_at(keys);
+            if !now.is_empty() {
+                caps.expect::<dyn SutEditorMirrorWrite>()
+                    .apply_type_chars(now)
+                    .await;
+            }
+            typed.push_str(now);
+            *letters = later;
+        }
+        two.sync_now(true).await;
+        two.sync_now(false).await;
+    }
+
+    drive_to_sync_fixpoint(two, handle).await;
+    for (side, on_owner) in [("owner", true), ("receiver", false)] {
+        let state = handle.loro_tree_state(on_owner, exclude).await;
+        let after = &state[target.as_str()].block.content;
+        let wrong: String = typed
+            .chars()
+            .filter(|c| after.matches(*c).count() != before.matches(*c).count() + 1)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{side}: letters lost or doubled: {wrong:?}, text {before:?} became {after:?} in              {step:?}"
+        );
+    }
+    // The window's editor takes the other peer's letters from its Loro text
+    // cell. The headless editor has no cell and keeps its old text, so it is
+    // opened again before the next step acts on the text that a person sees.
+    for (caps, on_owner) in [(owner, true), (receiver, false)] {
+        let state = handle.loro_tree_state(on_owner, exclude).await;
+        open_editor(caps, &state, &target).await;
+        let shown = caps
+            .expect::<dyn SutEditorMirrorRead>()
+            .editor_live_text(&target)
+            .expect("the opened editor shows its text");
+        assert!(
+            typed.chars().all(|c| shown.contains(c)),
+            "the opened editor does not show {typed:?}: {shown:?}"
+        );
     }
     true
 }
@@ -860,6 +1017,12 @@ async fn run_pair_script(
     let mut writes = 0usize;
     for step in script {
         match step {
+            PairStep::TypeTogether { .. } => {
+                let caps = [&owner_caps, &receiver_caps];
+                if type_together(&two, &handle, caps, &exclude, &*owner_tier, step).await {
+                    writes += 1;
+                }
+            }
             PairStep::Write { on_owner, pick, op } => {
                 let (caps, tier) = if *on_owner {
                     (&owner_caps, &owner_tier)
@@ -1063,6 +1226,55 @@ proptest! {
         let (owner, receiver, writes, lag, vvs) = rt.block_on(run_pair_script(&ref_state, &script));
         assert_converged(&owner, &receiver, writes, &lag, &vvs, &format!("script {script:?}"));
     }
+}
+
+/// Both peers type at the end of one text for some rounds, the step that the
+/// property above draws rarely.
+fn letters_typed_on_both_peers_stay(task: bool) {
+    let script = [PairStep::TypeTogether {
+        pick: 0,
+        task,
+        carets: (0, 0),
+        rounds: vec![(1, 1), (2, 1), (1, 2)],
+    }];
+    let rt = rt();
+    let ref_state = wide_e2e_ref();
+    let (owner, receiver, writes, lag, vvs) = rt.block_on(run_pair_script(&ref_state, &script));
+    assert_eq!(writes, script.len(), "the step finds a block to type in");
+    assert_converged(&owner, &receiver, writes, &lag, &vvs, "typing together");
+}
+
+#[test]
+fn letters_typed_on_both_peers_in_a_normal_block_are_kept() {
+    letters_typed_on_both_peers_stay(false);
+}
+
+#[test]
+fn letters_typed_on_both_peers_in_a_task_are_kept() {
+    letters_typed_on_both_peers_stay(true);
+}
+
+/// The owner joins the next block to the one that both peers typed in.
+#[test]
+fn a_join_after_both_peers_typed_converges() {
+    let script = [
+        PairStep::TypeTogether {
+            pick: 30,
+            task: false,
+            carets: (0, 0),
+            rounds: vec![(1, 2)],
+        },
+        PairStep::Write {
+            on_owner: true,
+            pick: 31,
+            op: PairOp::Join,
+        },
+    ];
+    let rt = rt();
+    let ref_state = wide_e2e_ref();
+    let (owner, receiver, writes, lag, vvs) = rt.block_on(run_pair_script(&ref_state, &script));
+    assert_eq!(writes, script.len(), "each step finds its block");
+    assert_converged(&owner, &receiver, writes, &lag, &vvs, "join after typing");
 }
 
 /// The worst shape, pinned deterministically: a text edit on the RECEIVER
