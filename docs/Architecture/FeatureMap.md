@@ -433,6 +433,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `outside-save-replaced-by-page-write-back`
 - `outside-write-without-loro-replaces-typed-text`
 - `owner-heavy-indent-join-receiver-not-converged`
+- `pages-on-a-path-time-limit`
 - `pairing-conflict-badge-conflict-copy-content-unpainted`
 - `pairing-conflict-badge-long-copy-content-unpainted`
 - `pairing-conflict-badge-long-copy-load-timeout`
@@ -440,6 +441,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `paste-block-copy-sql-read-repeat-budget`
 - `phone-width-wrap-timeout-under-load`
 - `pinblock-lazy-day-page-shell`
+- `post-write-command-test-stops-too-early`
 - `proptest-sm-shrink-seen-transitions`
 - `quarantine-named-table-row-missing-after-remedy`
 - `quick-open-vault-scale-timeout`
@@ -450,6 +452,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `ref-diverge-content-text-drift`
 - `ref-diverge-parent-reparent`
 - `refused-file-corrected-line-lost`
+- `refused-file-test-reads-a-renamed-file`
 - `refused-profile-fix-clears-refusal-load-timeout`
 - `restart-render-reads-budget`
 - `returned-line-without-notice`
