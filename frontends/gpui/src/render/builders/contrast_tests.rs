@@ -59,17 +59,19 @@ struct Palette {
 
 impl Palette {
     fn apply(&self, cx: &mut App) {
-        let mut colors = ThemeColor::default();
-        colors.background = rgba8_to_hsla(self.background);
-        colors.sidebar = rgba8_to_hsla(self.lane);
-        colors.foreground = rgba8_to_hsla(self.title);
-        colors.muted_foreground = rgba8_to_hsla(self.muted);
-        colors.primary = rgba8_to_hsla(self.primary);
-        colors.accent = rgba8_to_hsla(self.primary);
-        colors.success = rgba8_to_hsla(self.success);
-        colors.danger = rgba8_to_hsla(self.error);
-        colors.warning = rgba8_to_hsla(self.warning);
-        colors.info = rgba8_to_hsla(self.info);
+        let colors = ThemeColor {
+            background: rgba8_to_hsla(self.background),
+            sidebar: rgba8_to_hsla(self.lane),
+            foreground: rgba8_to_hsla(self.title),
+            muted_foreground: rgba8_to_hsla(self.muted),
+            primary: rgba8_to_hsla(self.primary),
+            accent: rgba8_to_hsla(self.primary),
+            success: rgba8_to_hsla(self.success),
+            danger: rgba8_to_hsla(self.error),
+            warning: rgba8_to_hsla(self.warning),
+            info: rgba8_to_hsla(self.info),
+            ..ThemeColor::default()
+        };
         cx.set_global(Theme::from(&colors));
         cx.set_global(PrimaryMuted(rgba8_to_hsla(self.primary_muted)));
     }
