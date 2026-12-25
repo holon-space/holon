@@ -103,7 +103,10 @@ mod writeback;
 /// re-ingest re-stamps each hash under the new version, so only the first boot
 /// after the bump pays for it, and paired devices converge because each
 /// re-derives from the same authored letters.
-pub const RENDERER_VERSION: &str = "2";
+///
+/// `3` reads each page's file-level drawer into the store: a row without it
+/// makes the next write-back delete those lines from the file.
+pub const RENDERER_VERSION: &str = "3";
 
 /// One block's membership change in a document, as the `home_by` combinator
 /// derived it from the CDC block feed.
@@ -6583,17 +6586,25 @@ impl FileSyncController {
         let mut text_merge = self.text_merge.as_deref();
         if let Some(landed) = landed.map(page_of).transpose()? {
             if format.content_differs(&disk, &base) && format.content_differs(&landed, &base) {
-                if format.content_differs(&disk, &landed) {
-                    // An edit of one of the two, and a text merge from the
-                    // wrong one applies Holon's change twice.
-                    text_merge = None;
-                } else {
+                let from_landed = made_from_landed(&base.content, &landed.content, &disk.content);
+                if !format.content_differs(&disk, &landed) || from_landed == Some(true) {
                     base = landed;
+                } else if from_landed.is_none() && landed.content != base.content {
+                    // A text merge from the wrong one of the two applies
+                    // Holon's change twice.
+                    text_merge = None;
                 }
             }
         }
+        // A field that the store lacks is unknown there, not deleted.
+        let mut known = store.clone();
+        for (key, value) in &base.properties {
+            if !key.starts_with('_') && !known.properties.contains_key(key) {
+                known.properties.insert(key.clone(), value.clone());
+            }
+        }
         let before = self.in_file_terms(path, doc, &base)?;
-        let held = self.in_file_terms(path, doc, store)?;
+        let held = self.in_file_terms(path, doc, &known)?;
         let positional = format.positional_property_keys();
         if !fields_differ(&before, &held, positional) {
             return Ok(None);
@@ -6612,7 +6623,7 @@ impl FileSyncController {
         row.properties.retain(|key, _| !key.starts_with('_'));
         for (side, from_file) in [(&disk, true), (store, false)] {
             for (key, value) in &side.properties {
-                if key.starts_with('_') && changed.contains_key(key.as_str()) == from_file {
+                if key.starts_with('_') && (from_file || !changed.contains_key(key.as_str())) {
                     row.properties.insert(key.clone(), value.clone());
                 }
             }
@@ -15111,6 +15122,17 @@ fn as_page(mut parsed: Block, page: &Block) -> Block {
     };
     parsed.id = page.id.clone();
     parsed
+}
+
+/// Whether an editor made `disk` from `landed` and not from `base`, by the
+/// lines that only one of the two has; `None` where those lines do not agree.
+fn made_from_landed(base: &str, landed: &str, disk: &str) -> Option<bool> {
+    let [base, landed, disk] = [base, landed, disk].map(|t| t.lines().collect::<HashSet<_>>());
+    let of_landed = landed.difference(&base).map(|line| disk.contains(line));
+    let of_base = base.difference(&landed).map(|line| !disk.contains(line));
+    let mut votes = of_landed.chain(of_base);
+    let first = votes.next()?;
+    votes.all(|vote| vote == first).then_some(first)
 }
 
 /// The `_`-prefixed layout of `file` that `store` does not hold as it stands

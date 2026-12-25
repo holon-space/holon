@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use anyhow::Context;
 use anyhow::Result;
 use holon_api::EntityUri;
 use holon_api::StorageEntity;
@@ -21,6 +22,7 @@ use crate::block_params::build_block_params;
 use crate::models::KeywordLine;
 use crate::models::OrgBlockExt;
 use crate::models::OrgDocumentExt;
+use crate::models::org_props;
 use crate::org_renderer::OrgRenderer;
 use crate::parser::parse_doc_uri_any_carrier;
 use crate::parser::parse_org_file_with;
@@ -63,19 +65,29 @@ fn take<T: PartialEq>(base: &T, file: &T, store: &T) -> Taken {
     }
 }
 
+/// What a stored `page` holds in one carrier; `None` for one that cannot be
+/// read, which the merge writes again from the file.
+fn readable<T>(carrier: Result<T>, page: &Block) -> Option<T> {
+    carrier
+        .inspect_err(
+            |e| tracing::warn!(page = %page.id, "org merge: {e:#}; the file's value stands"),
+        )
+        .ok() // ALLOW(ok): logged above, and the file's value replaces it
+}
+
 /// The file-level drawer of `merged`, key by key: the keys of the file in its
-/// order, then those only the store has.
+/// order, then those only the store has. A stored row without a readable
+/// drawer says nothing about its keys, so the file's stand.
 fn merge_drawer(
     base: &Block,
     file: &Block,
     store: &Block,
     merged: &mut Block,
 ) -> Result<Vec<String>> {
-    let (base, file, store) = (
-        base.file_drawer()?,
-        file.file_drawer()?,
-        store.file_drawer()?,
-    );
+    let (base, file) = (base.file_drawer()?, file.file_drawer()?);
+    let store = readable(store.file_drawer(), store)
+        .flatten()
+        .or_else(|| base.clone());
     let present = match take(&base.is_some(), &file.is_some(), &store.is_some()) {
         Taken::File => file.is_some(),
         Taken::Store | Taken::Conflict => store.is_some(),
@@ -127,18 +139,18 @@ fn text_lines(page: &Block) -> Vec<&str> {
 
 /// The keyword lines of `merged` before the first headline, all lines of one
 /// keyword as one entry. A line keeps its place in the text: it stands before
-/// the same line of text as in the version it comes from.
+/// the same line of text as in the version it comes from. A stored row without
+/// readable lines says nothing about them, so the file's stand.
 fn merge_header_lines(
     base: &Block,
     file: &Block,
     store: &Block,
     merged: &mut Block,
 ) -> Result<Vec<String>> {
-    let (of_base, of_file, of_store) = (
-        base.header_keyword_lines()?,
-        file.header_keyword_lines()?,
-        store.header_keyword_lines()?,
-    );
+    let (of_base, of_file) = (base.header_keyword_lines()?, file.header_keyword_lines()?);
+    let of_store = readable(store.header_keyword_lines(), store)
+        .filter(|lines| !lines.is_empty())
+        .unwrap_or_else(|| of_base.clone());
     let of_keyword = |lines: &[KeywordLine], keyword: &str| -> Vec<String> {
         lines
             .iter()
@@ -465,6 +477,32 @@ impl FileFormatAdapter for OrgFormatAdapter {
     ) -> Result<Vec<String>> {
         let mut conflicts = merge_drawer(base, file, store, merged)?;
         conflicts.extend(merge_header_lines(base, file, store, merged)?);
+        if readable(merged.blank_lines(), store).is_none() {
+            merged.set_blank_lines(file.blank_lines()?);
+        }
+        if readable(merged.line_breaks(), store).is_none() {
+            merged.set_line_breaks(file.line_breaks()?);
+        }
+        let authored = org_props::AUTHORED_TEXT;
+        let text = |page: &Block| -> Result<Option<String>> {
+            page.get_property(authored)
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    let json = value
+                        .as_string()
+                        .context("the text as written is no text")?;
+                    serde_json::from_str(json).context("read the text as written")
+                })
+                .transpose()
+        };
+        if readable(text(merged), store).is_none() {
+            match file.get_property(authored) {
+                Some(value) => merged.set_property(authored, value),
+                None => {
+                    merged.properties.remove(authored);
+                }
+            }
+        }
         Ok(conflicts)
     }
 

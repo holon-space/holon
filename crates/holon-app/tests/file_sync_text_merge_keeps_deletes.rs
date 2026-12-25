@@ -1181,6 +1181,9 @@ struct Fields {
     header: Vec<String>,
     lines: Vec<String>,
     text_from: Side,
+    /// The file has a second id line, a blank line below its text, and CRLF:
+    /// the page's row then has each field that a file can give it.
+    every_field: bool,
 }
 
 const KEYWORD_LINE: &str = "#+STARTUP: ";
@@ -1209,6 +1212,7 @@ impl Fields {
             header: vec!["#+AUTHOR: base".to_string(), "#+EMAIL: stays".to_string()],
             lines: lines.into_iter().map(str::to_string).collect(),
             text_from: Side::File,
+            every_field: false,
         }
     }
 
@@ -1354,8 +1358,12 @@ impl Fields {
             .iter()
             .map(|(key, value)| format!(":{key}: {value}\n"))
             .collect();
-        let header: String = self.header.iter().map(|line| format!("{line}\n")).collect();
-        org_file("Alpha")
+        let mut header: String = self.header.iter().map(|line| format!("{line}\n")).collect();
+        if self.every_field {
+            header.push_str(&format!("#+ID: {DOC_ID}\n"));
+            text.push('\n');
+        }
+        let file = org_file("Alpha")
             .replacen(":END:\n", &format!("{drawer}:END:\n"), 1)
             .replace(
                 "#+TITLE: Notes\n",
@@ -1363,7 +1371,80 @@ impl Fields {
                     "#+TITLE: {}\n#+TODO: {}\n{header}{text}",
                     self.title, self.task_keywords
                 ),
-            )
+            );
+        if self.every_field {
+            file.replace('\n', "\r\n")
+        } else {
+            file
+        }
+    }
+}
+
+/// The fields of a page's row that come from its file.
+const PAGE_FIELDS: [&str; 9] = [
+    org_props::TITLE,
+    org_props::TODO_KEYWORDS,
+    org_props::FILE_PROPERTIES,
+    org_props::HEADER_LINES,
+    org_props::HEADER_PLACES,
+    org_props::BLANK_LINES,
+    org_props::LINE_BREAKS,
+    org_props::AUTHORED_TEXT,
+    org_props::FILE_ID_KEYWORD,
+];
+
+/// The builds of this renderer version stored no drawer of a page.
+const LAST_VERSION_WITHOUT_DRAWERS: u32 = 2;
+
+/// What an older build, or a fault, left of the page's row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    Whole,
+    /// It lacks this field, or each one.
+    Lacks(Option<&'static str>),
+    /// This field holds text that no reader takes, or each one does.
+    Unreadable(Option<&'static str>),
+}
+
+impl Row {
+    /// Every state but the whole row. The title is plain text, and the task
+    /// keywords have an old form that takes any text.
+    fn damaged() -> impl Iterator<Item = Row> {
+        let each = || PAGE_FIELDS.into_iter().map(Some).chain([None]);
+        let plain = [Some(org_props::TITLE), Some(org_props::TODO_KEYWORDS)];
+        let coded = each().filter(move |field| !plain.contains(field));
+        each().map(Row::Lacks).chain(coded.map(Row::Unreadable))
+    }
+
+    /// Damages `row`, but not the fields that Holon's `edit` wrote.
+    fn damage(self, edit: Edit, row: &mut Block) {
+        let written: &[&str] = match edit {
+            Edit::Title => &[org_props::TITLE],
+            Edit::TaskKeywords => &[org_props::TODO_KEYWORDS],
+            Edit::ChangesADrawerKey | Edit::DropsADrawerKey | Edit::AddsADrawerKey => {
+                &[org_props::FILE_PROPERTIES]
+            }
+            Edit::ChangesAHeaderLine
+            | Edit::DropsAHeaderLine
+            | Edit::ChangesTheKeywordLineInTheText => {
+                &[org_props::HEADER_LINES, org_props::HEADER_PLACES]
+            }
+            _ => &[],
+        };
+        let (Row::Lacks(field) | Row::Unreadable(field)) = self else {
+            return;
+        };
+        let fields = PAGE_FIELDS
+            .into_iter()
+            .filter(|key| field.is_none_or(|field| field == *key) && !written.contains(key));
+        for key in fields {
+            let lacks = matches!(self, Row::Lacks(_));
+            if lacks {
+                row.properties.remove(key);
+            } else if key.starts_with('_') {
+                row.set_property(key, "{");
+            }
+        }
     }
 }
 
@@ -1394,6 +1475,7 @@ impl Record {
 #[derive(Clone, Copy, Debug)]
 struct NewerText {
     part: Part,
+    row: Row,
     in_holon: Edit,
     in_file: Edit,
     record: Record,
@@ -1433,6 +1515,17 @@ const AFTER_THE_FILE: usize = 6;
 /// No draw: the lists are short, and every combination of them runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn text_newer_than_its_file_outlives_a_start() {
+    each_newer_text_meets_its_file(|row| row == Row::Whole).await;
+}
+
+/// A field that the page's row lacks, or that no reader takes, is unknown and
+/// not deleted: the file's stands, also through Holon's later write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_field_that_the_row_of_a_page_lacks_stays_in_its_file() {
+    each_newer_text_meets_its_file(|row| row != Row::Whole).await;
+}
+
+async fn each_newer_text_meets_its_file(takes: fn(Row) -> bool) {
     let current: u32 = holon_filesystem::RENDERER_VERSION.parse().unwrap();
     let page_edits = || Edit::OF_TEXT.into_iter().chain(Edit::OF_PAGE_FIELDS);
     let mut cases = Vec::new();
@@ -1467,6 +1560,12 @@ async fn text_newer_than_its_file_outlives_a_start() {
                     continue;
                 }
                 for version in 1..=current {
+                    // Every older version is read alike: the pairs of edits
+                    // meet the last one only.
+                    let both_edited = in_holon != Edit::None && in_file != Edit::None;
+                    if version + 1 < current && both_edited {
+                        continue;
+                    }
                     // The start skips such a file, and the renderer keeps the
                     // keyword line at its old number in the longer text.
                     let skipped = in_file == Edit::None
@@ -1490,6 +1589,7 @@ async fn text_newer_than_its_file_outlives_a_start() {
                         }
                         cases.push(NewerText {
                             part,
+                            row: Row::Whole,
                             in_holon,
                             in_file,
                             record,
@@ -1499,6 +1599,35 @@ async fn text_newer_than_its_file_outlives_a_start() {
                             edited_late: false,
                         });
                     }
+                }
+            }
+            for row in Row::damaged().filter(|_| part == Part::Page) {
+                // One field alone meets the edits of the file only.
+                let alone = !matches!(row, Row::Lacks(None) | Row::Unreadable(None));
+                if alone && in_holon != Edit::None {
+                    continue;
+                }
+                for (record, version) in [
+                    (Record::BehindStore, current),
+                    (Record::Whole, current),
+                    (Record::Whole, LAST_VERSION_WITHOUT_DRAWERS),
+                ] {
+                    // The start skips such a file.
+                    let recorded_now = version != LAST_VERSION_WITHOUT_DRAWERS;
+                    if in_file == Edit::None && record == Record::Whole && recorded_now {
+                        continue;
+                    }
+                    cases.push(NewerText {
+                        part,
+                        row,
+                        in_holon,
+                        in_file,
+                        record,
+                        version,
+                        shipped: false,
+                        stop: None,
+                        edited_late: false,
+                    });
                 }
             }
             let a_stop_can_split = [
@@ -1527,6 +1656,7 @@ async fn text_newer_than_its_file_outlives_a_start() {
                 }
                 cases.push(NewerText {
                     part,
+                    row: Row::Whole,
                     in_holon,
                     in_file,
                     record: Record::BehindStore,
@@ -1538,6 +1668,7 @@ async fn text_newer_than_its_file_outlives_a_start() {
             }
         }
     }
+    cases.retain(|case| takes(case.row));
     let runs: Vec<_> = cases
         .iter()
         .map(|&case| tokio::spawn(newer_text_meets_its_file(case)))
@@ -1555,6 +1686,7 @@ async fn text_newer_than_its_file_outlives_a_start() {
 async fn newer_text_meets_its_file(case: NewerText) {
     let NewerText {
         part,
+        row: row_state,
         in_holon,
         in_file,
         record,
@@ -1583,7 +1715,8 @@ async fn newer_text_meets_its_file(case: NewerText) {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let path = root.join("Notes.org");
-    let first = Fields::first(part);
+    let mut first = Fields::first(part);
+    first.every_field = row_state != Row::Whole;
     let before = first.in_file(part);
     std::fs::write(&path, &before).unwrap();
     let bus = Arc::new(holon_conditions::ConditionBus::new());
@@ -1609,7 +1742,8 @@ async fn newer_text_meets_its_file(case: NewerText) {
             controller
         }
     };
-    let _ = start().on_file_changed(&path).await.expect("the read");
+    let mut first_run = start();
+    let _ = first_run.on_file_changed(&path).await.expect("the read");
     // The premise: the store had an Alpha that the first file overruled.
     for (copy, _) in conflict_copies(&root) {
         std::fs::remove_file(copy).unwrap();
@@ -1624,7 +1758,13 @@ async fn newer_text_meets_its_file(case: NewerText) {
             Part::Block => blocks.get_mut(&alpha).unwrap(),
         };
         assert!(row.content.contains("middle"), "{row:?}");
+        if first.every_field {
+            for field in PAGE_FIELDS {
+                assert!(row.get_property(field).is_some(), "no {field}: {row:?}");
+            }
+        }
         holons.edit_row(part, in_holon, row);
+        row_state.damage(in_holon, row);
     }
     for row in rows.lock().unwrap().values_mut() {
         row.content_hash = hash_of_version(version, &before);
@@ -1712,15 +1852,30 @@ async fn newer_text_meets_its_file(case: NewerText) {
         && !only_shipped;
     let merged = expected.clone();
     let mut settled = Settled::Merged;
-    let mut controller = start();
+    let mut controller = first_run;
     for at in ["the first start", "the second start"] {
-        controller = start();
-        controller.initialize().await.expect("the start");
+        // The save of a running Holon: no pass of a start writes the file.
+        let running = at == "the first start"
+            && record == Record::Whole
+            && version.to_string() == holon_filesystem::RENDERER_VERSION
+            && in_file != Edit::None
+            && row_state == Row::Whole;
+        if !running {
+            controller = start();
+            controller.initialize().await.expect("the start");
+        }
         let read = controller.on_file_changed(&path).await;
         let page = docs.by_id.lock().unwrap()[&doc].clone();
         let block = store.lock().unwrap()[&alpha].clone();
         let written =
             OrgRenderer::render_document(&page, std::slice::from_ref(&block), &path, &doc).unwrap();
+        if running && !holons.says_the_same(&base) {
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                written.text,
+                "the read of a running Holon writes the merge into the file"
+            );
+        }
         if at == "the first start" {
             let one_place = (in_holon, in_file)
                 == (
@@ -1784,6 +1939,20 @@ async fn newer_text_meets_its_file(case: NewerText) {
         expected.in_file(part),
         "the bytes of the file"
     );
+    if row_state != Row::Whole {
+        store.lock().unwrap().get_mut(&alpha).unwrap().content = "Alpha later".to_string();
+        controller
+            .re_render_all_tracked(&Default::default())
+            .await
+            .expect("the later write");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            expected
+                .in_file(part)
+                .replacen("* Alpha", "* Alpha later", 1),
+            "the file after a later edit of a block in Holon"
+        );
+    }
     let copies = conflict_copies(&root);
     let (overruled, conflict) = match settled {
         Settled::Merged => (overruled, conflict),
