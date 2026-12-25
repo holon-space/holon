@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
+use anyhow::Context;
 use anyhow::Result;
 use holon_api::EntityUri;
 use orgize::Org;
@@ -15,9 +16,8 @@ use orgize::SyntaxKind;
 use orgize::ast::SourceBlock;
 use orgize::rowan::ast::AstNode;
 
-use crate::models::body_needs_list_terminator;
 use crate::models::parse_header_args_from_str;
-use crate::models::source_lines_after;
+use crate::models::with_source_block;
 use crate::parser::names_source_block;
 use crate::parser::parse_doc_id_any_carrier;
 use crate::parser::parse_org_file;
@@ -359,8 +359,9 @@ fn refuse_twice(twice: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `out` with the source block `at` of `disk` at the place `disk` gives it.
-fn with_source(disk: &Outline, at: usize, out: &str) -> String {
+/// `out` with the source block `at` of `disk` at the place `disk` gives it, or
+/// in front of the text there that would take it in.
+fn with_source(disk: &Outline, at: usize, out: &str) -> Result<String> {
     let source = &disk.sources[at];
     let placed = Outline::of(out);
     let mut level = usize::MAX;
@@ -387,13 +388,17 @@ fn with_source(disk: &Outline, at: usize, out: &str) -> String {
             None => placed.headlines.first().map_or(out.len(), |h| h.start),
         },
     };
-    let mut before = with_newline(&out[..place]);
-    // The empty line below a list, which a render drops at the end of a file.
-    if !before.ends_with("\n\n") && body_needs_list_terminator(&before) {
-        before.push('\n');
-    }
-    let source = source_lines_after(&before, disk.source_text(source));
-    [&before, &source, &out[place..]].concat()
+    let before = with_newline(&out[..place]);
+    let after = &out[place..];
+    let end = with_source_block(&before, &disk.source_text(source), after).with_context(|| {
+        let id = source.id.as_deref().map(|id| format!(" block:{id}"));
+        format!(
+            "the text beside the copy of the source block{} would take it in. Remove the copy \
+             from the file, or end the block that is open there",
+            id.unwrap_or_default(),
+        )
+    })?;
+    Ok([&before[..end.from], &end.text, after].concat())
 }
 
 /// `out` with `section`, the kept text of headline `at` of `disk`, at the
@@ -509,7 +514,7 @@ pub fn keep_subtrees(disk: &str, rendered: &str, bare_ids: &[String]) -> Result<
                 let id = on_disk.sources[at].id.iter();
                 let twice: Vec<String> = id.filter(|id| in_render.holds(id)).cloned().collect();
                 refuse_twice(&twice)?;
-                with_source(&on_disk, at, &out)
+                with_source(&on_disk, at, &out)?
             }
         };
     }
