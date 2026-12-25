@@ -700,6 +700,12 @@ async fn converge_session(
             org_idle,
             org_files,
             block_feed,
+            conditions: injector.and_then(|injector| {
+                injector
+                    .try_resolve::<Arc<holon_conditions::ConditionBus>>()
+                    .ok() // ALLOW(ok): optional DI service — absent in a session without a bus
+                    .map(|bus| (*bus).clone())
+            }),
         },
         crate::pbt::convergence::Patience::Budget(deadline),
     )

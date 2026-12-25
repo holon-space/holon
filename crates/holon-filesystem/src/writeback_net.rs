@@ -2,9 +2,9 @@
 //! document's URI. The controller runs the effects; this module holds the
 //! places, the transitions and the reads of the marking.
 //!
-//! - `DiskChanged{generation}`: the newest observed change of the file that no
-//!   read took yet. A register: a newer report replaces an unread one (see
-//!   [`DiskGenerations`]).
+//! - `DiskChanged{generation, asked_by}`: the newest observed change of the
+//!   file that no read took yet. A register: a newer report replaces an unread
+//!   one (see [`DiskGenerations`]).
 //! - `OnDisk{hash}`: the file as `ReadDisk` last read it. A register
 //!   (322/E3.b): the disk read and the catch-up replace the token. Every
 //!   transition that rewrites it also reads it, so each rewrite is a
@@ -22,6 +22,13 @@
 //!   `CatchUpIngest` ingests a file that moved; `CatchUpWrite` writes the
 //!   render of a store that moved over a file at its base. Each keeps its own
 //!   retry, so a write the disk does not take never holds back an ingest.
+//! - `Tried{..}`: the hashes of the file and of the store that the last
+//!   finished ingest worked on, and those of the last write that only asked for
+//!   another read. A register. A read that a change from outside asked for
+//!   forgets them; a read Holon asked for does not.
+//! - `SetAside` (derived): the next catch-up would work on the hashes it has
+//!   already tried, so it does not fire. A write that finished is not kept: its
+//!   `Base` holds the store's hash, and a new mark there is new work.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,6 +52,12 @@ use holon_net::exec::WhyNot;
 
 pub const DISK_CHANGED: &str = "DiskChanged";
 pub const GENERATION: &str = "generation";
+/// Who asked for the read of a `DiskChanged`: [`OUTSIDE`] or [`HOLON`].
+pub const ASKED_BY: &str = "asked_by";
+/// The file changed, or the user answered: what was tried may be tried again.
+pub const OUTSIDE: &str = "outside";
+/// Holon asks for the read itself.
+pub const HOLON: &str = "holon";
 pub const ON_DISK: &str = "OnDisk";
 pub const BASE: &str = "Base";
 pub const AUTHORITY: &str = "Authority";
@@ -57,6 +70,11 @@ pub const SLUG_REFUSED: &str = "SlugRefused";
 /// file, or a file's declared slugs.
 pub const SLUG_INPUT_CHANGED: &str = "SlugInputChanged";
 pub const BEHIND: &str = "Behind";
+pub const TRIED: &str = "Tried";
+pub const SET_ASIDE: &str = "SetAside";
+/// The lines that Holon has told as deleted from the page, which a write may
+/// take out of its file.
+pub const GROUNDS: &str = "Grounds";
 
 pub const READ_DISK: &str = "ReadDisk";
 pub const CATCH_UP_INGEST: &str = "CatchUpIngest";
@@ -69,6 +87,14 @@ pub const RESUME_HELD: &str = "ResumeHeld";
 pub const DISCARD_FILE_EDIT: &str = "DiscardFileEdit";
 pub const KEEP_FILE_COPY: &str = "KeepFileCopy";
 pub const PUBLISH_HERE: &str = "PublishHere";
+/// The transitions the user fires.
+pub const USER_ANSWERS: [&str; 5] = [
+    ACCEPT_REMOVAL,
+    REWRITE_FROM_STORE,
+    DISCARD_FILE_EDIT,
+    KEEP_FILE_COPY,
+    PUBLISH_HERE,
+];
 pub const RECHECK_SLUG: &str = "RecheckSlug";
 
 /// `OnDisk.hash` of a file that does not exist.
@@ -124,11 +150,43 @@ pub struct DiskGenerations(HashMap<String, u64>);
 
 impl DiskGenerations {
     /// The `DiskChanged` content of a new observed change of `doc`'s file.
-    pub fn changed(&mut self, doc: &str) -> Content {
+    pub fn changed(&mut self, doc: &str, asked_by: &str) -> Content {
         let generation = self.0.entry(doc.to_string()).or_default();
         *generation += 1;
-        content([(GENERATION, &generation.to_string())])
+        content([(GENERATION, &generation.to_string()), (ASKED_BY, asked_by)])
     }
+}
+
+/// The `Tried` fields that hold the hash of the file and of the store.
+fn tried_fields(transition: &str) -> [&'static str; 2] {
+    match transition {
+        CATCH_UP_INGEST => ["read_disk", "read_authority"],
+        CATCH_UP_WRITE => ["write_disk", "write_authority"],
+        other => panic!("{other} is no catch-up"),
+    }
+}
+
+/// `Tried` with nothing in it: no hash is empty.
+pub fn nothing_tried(doc: &Subject) -> Output {
+    let none = CATCH_UP.into_iter().flat_map(tried_fields);
+    let content = none.map(|f| (f.to_string(), Value::String(String::new())));
+    Output::new(TRIED, doc, content.collect())
+}
+
+/// `Tried` after `transition` worked on `input`.
+pub fn tried(exec: &Executor, transition: &str, doc: &Subject, input: &Content) -> Output {
+    let mut tried = nothing_tried(doc);
+    if let Some(held) = exec.tokens().token(TRIED, doc.as_str()) {
+        tried.content = held.record().clone();
+    }
+    for (kept, of) in tried_fields(transition)
+        .into_iter()
+        .zip(["disk", "authority"])
+    {
+        let hash = Value::String(field(input, of).to_string());
+        tried.content.insert(kept.to_string(), hash);
+    }
+    tried
 }
 
 fn behind(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
@@ -146,11 +204,35 @@ fn behind(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     })
 }
 
+fn was_tried(r: &mut Reader<'_>, s: &Subject, transition: &str, behind: &Content) -> bool {
+    let [disk, authority] = tried_fields(transition).map(|f| r.text(TRIED, s, f));
+    disk.as_deref() == Some(field(behind, "disk"))
+        && authority.as_deref() == Some(field(behind, "authority"))
+}
+
 fn disk_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
-    behind(r, s).filter(|c| field(c, "disk") != field(c, "base"))
+    ingest_due(r, s).filter(|c| !was_tried(r, s, CATCH_UP_INGEST, c))
 }
 
 fn store_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    let due = write_due(r, s)?;
+    // Read here, so the failure mark of a refused write holds for these only.
+    r.text(GROUNDS, s, "removed");
+    (!was_tried(r, s, CATCH_UP_WRITE, &due)).then_some(due)
+}
+
+fn set_aside(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    if let Some(c) = ingest_due(r, s) {
+        return was_tried(r, s, CATCH_UP_INGEST, &c).then_some(c);
+    }
+    write_due(r, s).filter(|c| was_tried(r, s, CATCH_UP_WRITE, c))
+}
+
+fn ingest_due(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    behind(r, s).filter(|c| field(c, "disk") != field(c, "base"))
+}
+
+fn write_due(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     behind(r, s).filter(|c| {
         field(c, "disk") == field(c, "base")
             && planted_faults::fault!(
@@ -169,7 +251,10 @@ fn disk_changed(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     let generation = r
         .text(DISK_CHANGED, s, GENERATION)
         .expect("a DiskChanged token carries its generation");
-    Some(content([(GENERATION, &generation)]))
+    let asked_by = r
+        .text(DISK_CHANGED, s, ASKED_BY)
+        .expect("a DiskChanged token names who asked");
+    Some(content([(GENERATION, &generation), (ASKED_BY, &asked_by)]))
 }
 
 fn resume(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
@@ -227,6 +312,11 @@ pub fn net() -> NetDef {
 /// [`net`] with `backoff` between the tries of a catch-up the disk does not
 /// take, so a test can hold a retry pending for as long as it runs.
 pub fn net_with_backoff(backoff: Duration) -> NetDef {
+    net_with_retry(backoff, CATCH_UP_ATTEMPTS)
+}
+
+/// [`net_with_backoff`] with `attempts` tries, so a test can see the last one.
+pub fn net_with_retry(backoff: Duration, attempts: u32) -> NetDef {
     holon_net::exec::new_net()
         .register(DISK_CHANGED, Class::Process)
         .register(ON_DISK, Class::Process)
@@ -236,7 +326,10 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
         .place(HELD, Class::Process)
         .register(SLUG_REFUSED, Class::Process)
         .register(SLUG_INPUT_CHANGED, Class::Process)
+        .register(TRIED, Class::Process)
+        .register(GROUNDS, Class::Process)
         .derived(BEHIND, Arc::new(behind))
+        .derived(SET_ASIDE, Arc::new(set_aside))
         .transition(
             TransitionDef::new(
                 READ_DISK,
@@ -248,10 +341,11 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
             .reads(ON_DISK)
             .fact(ON_DISK)
             .fact(SLUG_INPUT_CHANGED)
-            .retry(backoff, 3),
+            .fact(TRIED)
+            .retry(backoff, attempts),
         )
-        .transition(catch_up(CATCH_UP_INGEST, disk_moved, backoff))
-        .transition(catch_up(CATCH_UP_WRITE, store_moved, backoff))
+        .transition(catch_up(CATCH_UP_INGEST, disk_moved, backoff, attempts))
+        .transition(catch_up(CATCH_UP_WRITE, store_moved, backoff, attempts))
         .transition(
             TransitionDef::new(
                 RECHECK_SLUG,
@@ -274,7 +368,7 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
             .fact(HELD)
             .fact(DISK_CHANGED)
             .fact(SLUG_REFUSED)
-            .retry(backoff, CATCH_UP_ATTEMPTS),
+            .retry(backoff, attempts),
         )
         .transition(
             TransitionDef::new(RESUME, Trigger::Auto, Arc::new(resume), Body::pure(resumed))
@@ -302,6 +396,7 @@ fn catch_up(
     name: &str,
     guard: fn(&mut Reader<'_>, &Subject) -> Option<Content>,
     backoff: Duration,
+    attempts: u32,
 ) -> TransitionDef {
     TransitionDef::new(
         name,
@@ -324,7 +419,8 @@ fn catch_up(
     .fact(HELD)
     .fact(DISK_CHANGED)
     .fact(SLUG_REFUSED)
-    .retry(backoff, CATCH_UP_ATTEMPTS)
+    .fact(TRIED)
+    .retry(backoff, attempts)
 }
 
 /// A remedy the user fires on a refusal. It reads `Base` and `OnDisk` as well
@@ -345,6 +441,7 @@ fn manual(name: &str) -> TransitionDef {
     .fact(BASE)
     .fact(ON_DISK)
     .fact(DISK_CHANGED)
+    .fact(TRIED)
 }
 
 /// A hold exit the user fires: Holon writes the render over
@@ -360,6 +457,7 @@ fn hold_exit(name: &str) -> TransitionDef {
     .fact(BASE)
     .fact(ON_DISK)
     .fact(DISK_CHANGED)
+    .fact(TRIED)
 }
 
 fn token_field(exec: &Executor, place: &str, doc: &str, field: &str) -> Option<String> {
@@ -495,6 +593,58 @@ pub fn unsettled(exec: &Executor) -> Vec<String> {
         .collect();
     docs.sort();
     docs
+}
+
+/// Why a page is set aside: which side holds a text the other does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetAside {
+    pub file_text_waits: bool,
+    pub holon_text: HolonText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HolonText {
+    InFile,
+    NotInFile,
+    /// [`INGESTED`]: no write has compared the store with the file yet.
+    Unconfirmed,
+}
+
+/// The begin of the notice of a page that is set aside.
+pub const SET_ASIDE_NOTICE: &str = "Holon cannot finish ";
+
+/// Each document that waits for a change of its file, a change in Holon or an
+/// answer of the user, because its catch-up would only repeat itself.
+pub fn set_aside_docs(exec: &Executor) -> Vec<(String, SetAside)> {
+    set_aside_among(exec, exec.tokens().subjects(TRIED))
+}
+
+/// [`set_aside_docs`] of `docs` alone.
+pub fn set_aside_among(
+    exec: &Executor,
+    docs: impl IntoIterator<Item = Subject>,
+) -> Vec<(String, SetAside)> {
+    docs.into_iter()
+        .filter_map(|doc| {
+            let row = exec
+                .derive(SET_ASIDE, &doc)
+                .unwrap_or_else(|e| panic!("the write-back net derives {SET_ASIDE}: {e}"))?;
+            let read = token_field(exec, TRIED, doc.as_str(), "read_disk");
+            let base = field(&row, "base");
+            Some((
+                doc.to_string(),
+                SetAside {
+                    file_text_waits: field(&row, "disk") != base
+                        || read.is_some_and(|read| !read.is_empty() && read != base),
+                    holon_text: match field(&row, "base_authority") {
+                        INGESTED => HolonText::Unconfirmed,
+                        base if base == field(&row, "authority") => HolonText::InFile,
+                        _ => HolonText::NotInFile,
+                    },
+                },
+            ))
+        })
+        .collect()
 }
 
 /// The documents a shutdown waits for: the [`unsettled`] ones, except where
@@ -737,7 +887,11 @@ mod tests {
             one(&mut exec, 0).is_empty(),
             "the catch-up is inhibited by Refused"
         );
-        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+        exec.write(
+            DISK_CHANGED,
+            DOC,
+            content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+        );
         let reqs = one(&mut exec, 1);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.complete(
@@ -762,7 +916,7 @@ mod tests {
     fn a_disk_change_is_new_input_once_per_generation() {
         let mut exec = seeded();
         let mut generations = DiskGenerations::default();
-        let first = generations.changed(DOC);
+        let first = generations.changed(DOC, OUTSIDE);
         exec.write(DISK_CHANGED, DOC, first.clone());
         let reqs = one(&mut exec, 0);
         assert_eq!(&*reqs[0].transition, READ_DISK);
@@ -778,7 +932,7 @@ mod tests {
             "the same report is no new input"
         );
         assert_eq!(converged(&exec, DOC), Err(NotConverged::ReadFailed));
-        exec.write(DISK_CHANGED, DOC, generations.changed(DOC));
+        exec.write(DISK_CHANGED, DOC, generations.changed(DOC, OUTSIDE));
         let reqs = one(&mut exec, 3);
         let fired: Vec<_> = reqs.iter().map(|r| &*r.transition).collect();
         assert_eq!(fired, [READ_DISK], "a new generation is read again");
@@ -895,7 +1049,11 @@ mod tests {
     fn a_read_disk_whose_hash_differs_rewrites_on_disk() {
         let mut exec = seeded();
         let doc = Subject::new(DOC);
-        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+        exec.write(
+            DISK_CHANGED,
+            DOC,
+            content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+        );
         let reqs = one(&mut exec, 0);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.complete(
@@ -963,7 +1121,11 @@ mod tests {
     fn a_read_disk_fact_loses_to_the_absent_token_written_while_it_ran() {
         let mut exec = seeded();
         let doc = Subject::new(DOC);
-        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+        exec.write(
+            DISK_CHANGED,
+            DOC,
+            content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+        );
         let reqs = one(&mut exec, 0);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.write(ON_DISK, DOC, content([("hash", ABSENT)]));
@@ -1033,7 +1195,11 @@ mod tests {
         exec.write(AUTHORITY, DOC, content([("hash", "a2")]));
         let write = one(&mut exec, 0);
         assert_eq!(&*write[0].transition, CATCH_UP_WRITE);
-        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+        exec.write(
+            DISK_CHANGED,
+            DOC,
+            content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+        );
         let read = one(&mut exec, 1);
         assert_eq!(&*read[0].transition, READ_DISK);
         exec.complete(
@@ -1118,8 +1284,6 @@ mod tests {
         use super::*;
 
         pub(super) const DOCS: [&str; 2] = ["doc:a", "doc:b"];
-        /// The tries of one disk read; after them it fails for good.
-        pub(super) const READ_TRIES: u32 = 3;
         /// The idle check of the slug recheck: no recheck without a new input
         /// of the slug check, and at most one per input change.
         const RECHECK_IDLE: &str = "a slug refusal is rechecked only after an input of the \
@@ -1136,6 +1300,10 @@ mod tests {
             /// the base keeps its authority; any other effect lands as
             /// [`Outcome::Done`].
             NothingOwed,
+            /// The ingest takes no part of the file's new text and keeps the
+            /// base text, as for the text of another page; any other effect
+            /// lands as [`Outcome::Done`].
+            TookNothing,
             /// The adapter refuses the bytes an ingest read; any other effect
             /// lands as [`Outcome::Done`].
             Refused,
@@ -1169,6 +1337,7 @@ mod tests {
             let outcome = prop_oneof![
                 Just(Outcome::Done),
                 Just(Outcome::NothingOwed),
+                Just(Outcome::TookNothing),
                 Just(Outcome::Refused),
                 Just(Outcome::SlugRefused),
                 Just(Outcome::Retryable),
@@ -1195,8 +1364,8 @@ mod tests {
             /// The last write attempt failed retryably and no write ran since.
             write_retry_pending: bool,
             /// The failed tries of the disk read of the last reported change;
-            /// at [`READ_TRIES`] its `DiskChanged` stays and inhibits every
-            /// catch-up until the file changes again.
+            /// at [`CATCH_UP_ATTEMPTS`] its `DiskChanged` stays and inhibits
+            /// every catch-up until the file changes again.
             read_failures: u32,
             /// The generation of the last reported change.
             reported: String,
@@ -1318,7 +1487,7 @@ mod tests {
                             .write(AUTHORITY, DOCS[d], content([("hash", &base)]));
                     }
                     Step::FileChanges(d) => {
-                        let change = self.generations.changed(DOCS[d]);
+                        let change = self.generations.changed(DOCS[d], OUTSIDE);
                         let seen = self.seen.get_mut(DOCS[d]).unwrap();
                         seen.read_failures = 0;
                         seen.reported = field(&change, GENERATION).to_string();
@@ -1348,15 +1517,16 @@ mod tests {
                             seen.read_failures = match outcome {
                                 Outcome::Done
                                 | Outcome::NothingOwed
+                                | Outcome::TookNothing
                                 | Outcome::Refused
                                 | Outcome::SlugRefused => 0,
                                 Outcome::Retryable => seen.read_failures + 1,
-                                Outcome::Definite => READ_TRIES,
+                                Outcome::Definite => CATCH_UP_ATTEMPTS,
                             };
                         }
                         let result = match (outcome, &*req.transition) {
                             (
-                                Outcome::Done | Outcome::NothingOwed,
+                                Outcome::Done | Outcome::NothingOwed | Outcome::TookNothing,
                                 CATCH_UP_INGEST | RECHECK_SLUG,
                             ) => {
                                 seen.ingest_failed = false;
@@ -1402,6 +1572,7 @@ mod tests {
                             (
                                 Outcome::Done
                                 | Outcome::NothingOwed
+                                | Outcome::TookNothing
                                 | Outcome::Refused
                                 | Outcome::SlugRefused,
                                 CATCH_UP_WRITE,
@@ -1447,6 +1618,7 @@ mod tests {
                             (
                                 Outcome::Done
                                 | Outcome::NothingOwed
+                                | Outcome::TookNothing
                                 | Outcome::Refused
                                 | Outcome::SlugRefused,
                                 READ_DISK,
@@ -1506,7 +1678,7 @@ mod tests {
                     let read = |place, field| token_field(&self.net, place, doc, field);
                     let write_can_land = write_running
                         || (seen.write_retry_pending
-                            && seen.read_failures < READ_TRIES
+                            && seen.read_failures < CATCH_UP_ATTEMPTS
                             && read(ON_DISK, "hash") == read(BASE, "hash")
                             && read(AUTHORITY, "hash") != read(BASE, "authority")
                             && read(BASE, "authority").as_deref() != Some(REFUSED_READ));
@@ -1963,7 +2135,11 @@ mod tests {
                             .unwrap();
                         }
                         let effect = remedy.unwrap_or_else(|| {
-                            exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
+                            exec.write(
+                                DISK_CHANGED,
+                                DOC,
+                                content([(GENERATION, "1"), (ASKED_BY, OUTSIDE)]),
+                            );
                             one(&mut exec, 2)
                                 .into_iter()
                                 .find(|r| &*r.transition == READ_DISK)
@@ -2014,7 +2190,6 @@ mod tests {
 
         use super::stop::DOCS;
         use super::stop::Outcome;
-        use super::stop::READ_TRIES;
         use super::stop::Step;
         use super::stop::step;
         use super::*;
@@ -2307,12 +2482,12 @@ mod tests {
             }
 
             /// A new observed change of the file: the `DiskChanged` content.
-            fn report(&mut self, doc: &'static str) -> Content {
+            fn report(&mut self, doc: &'static str, asked_by: &str) -> Content {
                 let d = self.docs.get_mut(doc).unwrap();
                 d.unread = true;
                 d.read_failures = 0;
                 d.reported += 1;
-                self.generations.changed(doc)
+                self.generations.changed(doc, asked_by)
             }
 
             fn land_disk(&mut self, doc: &'static str, read: u32, text: &str) {
@@ -2348,7 +2523,7 @@ mod tests {
                     Step::FileChanges(d) => {
                         let text = self.fresh();
                         self.docs.get_mut(DOCS[d]).unwrap().file = text;
-                        let change = self.report(DOCS[d]);
+                        let change = self.report(DOCS[d], OUTSIDE);
                         self.net.write(DISK_CHANGED, DOCS[d], change);
                     }
                     Step::Complete(i, outcome) => {
@@ -2394,11 +2569,11 @@ mod tests {
                         let d = self.docs.get_mut(doc).unwrap();
                         d.read_failures = match outcome {
                             Outcome::Retryable => d.read_failures + 1,
-                            _ => READ_TRIES,
+                            _ => CATCH_UP_ATTEMPTS,
                         };
                     }
                     if matches!(outcome, Outcome::Retryable)
-                        && !(read && self.docs[doc].read_failures >= READ_TRIES)
+                        && !(read && self.docs[doc].read_failures >= CATCH_UP_ATTEMPTS)
                     {
                         self.retries
                             .insert((req.transition.to_string(), doc), self.now + self.backoff);
@@ -2409,9 +2584,12 @@ mod tests {
                 match &*req.transition {
                     READ_DISK => {
                         self.docs.get_mut(doc).unwrap().read_failures = 0;
-                        let result =
-                            EffectResult::Done(vec![output(ON_DISK, &subject, [("hash", &file)])]);
-                        self.net.complete(req, result, self.now);
+                        let mut outputs = vec![output(ON_DISK, &subject, [("hash", &file)])];
+                        if field(&req.input, ASKED_BY) == OUTSIDE {
+                            outputs.push(nothing_tried(&subject));
+                        }
+                        self.net
+                            .complete(req, EffectResult::Done(outputs), self.now);
                         self.land_disk(doc, asked.disk, &file);
                     }
                     CATCH_UP_INGEST if matches!(outcome, Outcome::Refused) => {
@@ -2425,6 +2603,21 @@ mod tests {
                         self.net.complete(req, result, self.now);
                         let base = (text.to_string(), Mark::Refused);
                         self.completed((asked, None, Some(base)));
+                    }
+                    CATCH_UP_INGEST if matches!(outcome, Outcome::TookNothing) => {
+                        self.docs.get_mut(doc).unwrap().refused = None;
+                        let kept = field(&req.input, "base").to_string();
+                        let result = EffectResult::Done(vec![
+                            output(
+                                BASE,
+                                &subject,
+                                [("hash", kept.as_str()), ("authority", INGESTED)],
+                            ),
+                            output(ON_DISK, &subject, [("hash", &kept)]),
+                            self.tried(req),
+                        ]);
+                        self.net.complete(req, result, self.now);
+                        self.completed((asked, Some(kept.clone()), Some((kept, Mark::Ingested))));
                     }
                     CATCH_UP_INGEST => {
                         self.docs.get_mut(doc).unwrap().refused = None;
@@ -2442,6 +2635,7 @@ mod tests {
                                 [("hash", file.as_str()), ("authority", authority)],
                             ),
                             output(ON_DISK, &subject, [("hash", &file)]),
+                            self.tried(req),
                         ]);
                         self.net.complete(req, result, self.now);
                         self.completed((asked, Some(file.clone()), Some((file.clone(), mark))));
@@ -2452,9 +2646,11 @@ mod tests {
                     }
                     CATCH_UP_WRITE if file != field(&req.input, "disk") => {
                         self.docs.get_mut(doc).unwrap().unwritten = Some(Unwritten::Stopped);
-                        let change = self.report(doc);
-                        let result =
-                            EffectResult::Done(vec![Output::new(DISK_CHANGED, &subject, change)]);
+                        let change = self.report(doc, HOLON);
+                        let result = EffectResult::Done(vec![
+                            Output::new(DISK_CHANGED, &subject, change),
+                            self.tried(req),
+                        ]);
                         self.net.complete(req, result, self.now);
                         self.completed((asked, None, None));
                     }
@@ -2475,6 +2671,47 @@ mod tests {
                 }
             }
 
+            fn tried(&self, req: &EffectRequest) -> Output {
+                self.net
+                    .exec(|exec| tried(exec, &req.transition, &req.subject, &req.input))
+            }
+
+            fn set_aside(&self) -> BTreeMap<String, SetAside> {
+                self.net.exec(set_aside_docs).into_iter().collect()
+            }
+
+            /// A page at rest whose file and store differ says why: it is set
+            /// aside, its text is refused, or its last step failed.
+            fn no_page_waits_unsaid(&self) -> Result<(), TestCaseError> {
+                let set_aside = self.set_aside();
+                for (doc, observed) in DOCS.iter().zip(self.observed()) {
+                    let behind = observed == Err(NotConverged::Behind);
+                    let failed = self
+                        .net
+                        .exec(|exec| matches!(unlanded(exec, doc), Some(Unlanded::Failed(_))));
+                    prop_assert!(
+                        !behind
+                            || failed
+                            || set_aside.contains_key(*doc)
+                            || self.docs[doc].mark == Mark::Refused,
+                        "{} waits and nothing says so: {:?}",
+                        doc,
+                        self.docs[doc]
+                    );
+                    // A failed read of the file hides `Behind`.
+                    let d = &self.docs[doc];
+                    let read_failed = observed == Err(NotConverged::ReadFailed)
+                        && (d.disk_seen != d.base || d.mark != Mark::Render(d.store.clone()));
+                    prop_assert!(
+                        behind || read_failed || !set_aside.contains_key(*doc),
+                        "{} is set aside and {:?}",
+                        doc,
+                        observed
+                    );
+                }
+                Ok(())
+            }
+
             fn busy(&self, transition: &str, doc: &str) -> bool {
                 self.outstanding
                     .iter()
@@ -2492,7 +2729,7 @@ mod tests {
                 if let Some(t) = CATCH_UP.into_iter().find(|t| self.busy(t, doc)) {
                     return Err(NotConverged::CatchingUp(t));
                 }
-                if d.read_failures >= READ_TRIES {
+                if d.read_failures >= CATCH_UP_ATTEMPTS {
                     return Err(NotConverged::ReadFailed);
                 }
                 let agree = d.disk_seen == d.file
@@ -2611,7 +2848,21 @@ mod tests {
                 model.check()?;
             }
             settle(&mut model, Outcome::Done)?;
+            model.no_page_waits_unsaid()?;
             for &(d, ingest) in corrections {
+                model.apply(&Step::FileChanges(d));
+                settle(&mut model, Outcome::Done)?;
+                model.apply(&Step::FileChanges(d));
+                settle(&mut model, Outcome::TookNothing)?;
+                model.no_page_waits_unsaid()?;
+                prop_assert!(
+                    model
+                        .set_aside()
+                        .get(DOCS[d])
+                        .is_some_and(|why| why.file_text_waits),
+                    "a text that Holon does not take is asked for again: {:?}",
+                    model.docs
+                );
                 model.apply(&Step::FileChanges(d));
                 settle(&mut model, Outcome::Refused)?;
                 model.apply(&Step::StoreMoves(d));
@@ -2796,6 +3047,16 @@ mod tests {
                         Step::Advance(150),
                         Step::StoreMoves(0),
                     ],
+                    // A read that fails three times is tried again.
+                    vec![
+                        Step::FileChanges(0),
+                        Step::Complete(0, Outcome::Retryable),
+                        Step::Advance(100),
+                        Step::Complete(0, Outcome::Retryable),
+                        Step::Advance(100),
+                        Step::Complete(0, Outcome::Retryable),
+                        Step::Advance(100),
+                    ],
                     // The file changes again while its read runs, and that read
                     // fails for good.
                     vec![
@@ -2847,6 +3108,14 @@ mod tests {
                         Step::FileChanges(0),
                         Step::Complete(0, Outcome::Definite),
                         Step::FileChanges(0),
+                    ],
+                    // A write finds a newer text in the file of a page that
+                    // took nothing, and the read of that text fails for good.
+                    vec![
+                        Step::DiskMoves(0),
+                        Step::Complete(0, Outcome::TookNothing),
+                        Step::Complete(0, Outcome::Done),
+                        Step::Complete(0, Outcome::Definite),
                     ],
                     // A read fails retryably, then the file changes again
                     // while the retry waits.

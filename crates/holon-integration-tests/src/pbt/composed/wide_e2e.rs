@@ -314,6 +314,7 @@ fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
             org_idle: comp.org_idle_signal(),
             org_files: Some(comp.org_files()),
             block_feed: comp.block_feed(),
+            conditions: comp.degraded_bus(),
         },
         None => crate::pbt::convergence::Signals {
             engine: handle.engine.as_ref(),
@@ -322,6 +323,7 @@ fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
             org_idle: None,
             org_files: None,
             block_feed: None,
+            conditions: None,
         },
     }
 }

@@ -340,6 +340,7 @@ const PATH_DERIVATION_SITE: &str = "page-file-path-derivation";
 const IMAGE_PATH_SITE: &str = "image-file-path-derivation";
 const BATCH_RENDER_SITE: &str = "batch-pass-render";
 const BATCH_READ_SITE: &str = "batch-pass-read";
+const NO_ANSWER_SITE: &str = "file-gives-no-answer";
 /// Identity-refusal disclosure conditions, kept apart so one does not mute
 /// the other for the same file.
 const DUPLICATE_ID_SITE: &str = "duplicate-doc-id";
@@ -939,6 +940,9 @@ pub struct FileSyncController {
     /// Pages whose refused file reads again: a rename that waited for it is
     /// due.
     readable_again: Vec<EntityUri>,
+    /// The user gave a file a new name and its page still has the old title,
+    /// so no page moves to the file of its title.
+    title_follows_file: bool,
 
     /// The `file` rows could not be read at startup, so no file this session
     /// has not ingested itself is known to hold a page.
@@ -1230,9 +1234,11 @@ pub struct FileSyncController {
 
     /// The per-file write-back net: it owns each file's write-back state and
     /// decides when to read the disk and when to write it.
-    net: holon_net_shell::Shell,
+    net: writeback::Net,
     /// Renders the next `CatchUpWrite` of a document writes.
     owed: HashMap<EntityUri, writeback::Owed>,
+    /// The hash of each document's last render from its holder.
+    holder_renders: HashMap<EntityUri, String>,
     /// Documents whose ingest owes a normalization write: their next `Base`
     /// records the `INGESTED` authority.
     write_owed: HashSet<EntityUri>,
@@ -1434,6 +1440,7 @@ impl FileSyncController {
             persisted_read_only_blocks: HashMap::new(),
             persisted_refusals: HashMap::new(),
             readable_again: Vec::new(),
+            title_follows_file: false,
             recorded_homes_unknown: false,
             disk_signatures: HashMap::new(),
             base_store: SyncBaseStore::in_memory(),
@@ -1481,9 +1488,12 @@ impl FileSyncController {
             boot_seeding: true,
             seed_pristine: HashMap::new(),
             writeback_readonly: HashSet::new(),
-            net: holon_net_shell::Shell::new(crate::writeback_net::net())
-                .expect("the write-back net loads"),
+            net: writeback::Net::new(
+                holon_net_shell::Shell::new(crate::writeback_net::net())
+                    .expect("the write-back net loads"),
+            ),
             owed: HashMap::new(),
+            holder_renders: HashMap::new(),
             write_owed: HashSet::new(),
             ingest_results: HashMap::new(),
             disk_generations: Default::default(),
@@ -1511,6 +1521,17 @@ impl FileSyncController {
             name_waits: HashMap::new(),
             scan_read_out: false,
         }
+    }
+
+    /// Before the first file: a step the disk does not take ends after
+    /// `attempts` tries.
+    #[cfg(feature = "crash-injection")]
+    pub fn try_at_most(&mut self, attempts: u32) {
+        use crate::writeback_net as wn;
+        self.net = writeback::Net::new(
+            holon_net_shell::Shell::new(wn::net_with_retry(wn::CATCH_UP_BACKOFF, attempts))
+                .expect("the write-back net loads"),
+        );
     }
 
     /// Enter initial-scan mode: the per-file feed barriers (sites A and C in
@@ -1982,7 +2003,7 @@ impl FileSyncController {
     /// Share the write-back net with whoever must read its marking (idle
     /// probe, shutdown).
     pub fn with_writeback_net(mut self, net: holon_net_shell::Shell) -> Self {
-        self.net = net;
+        self.net = writeback::Net::new(net);
         self
     }
 
@@ -3256,12 +3277,23 @@ impl FileSyncController {
             if &block.id == doc_root {
                 continue;
             }
+            let Some(home) = self.block_home.get(&block.id).filter(|h| *h != candidate) else {
+                continue;
+            };
+            let authority = self.authority_file_of(&block.id).await?;
+            // Asked before the claimant is read, so that a claimant without a
+            // readable text stops no other file.
+            if authority
+                .as_ref()
+                .is_some_and(|file| file == home.as_path_buf() || file == candidate.as_path_buf())
+            {
+                continue;
+            }
             let Some(claimant) = self.live_block_claimant_of(&block.id, candidate).await? else {
                 continue;
             };
-            let contested = match self.authority_file_of(&block.id).await? {
+            let contested = match authority {
                 None => true,
-                Some(file) if file == claimant || &file == candidate.as_path_buf() => false,
                 Some(file) => {
                     !(self.is_on_disk(&file, &block.id).await?
                         && self.last_projection_declares(candidate, &block.id)?)
@@ -3890,6 +3922,7 @@ impl FileSyncController {
         }
         for doc in &gone {
             self.owed.remove(doc);
+            self.holder_renders.remove(doc);
             let authority = self
                 .net
                 .read(|exec| {
@@ -4170,7 +4203,10 @@ impl FileSyncController {
         // even when a rename coincides with a content edit that re-ingests.
         // A refusal of `to` is disclosed by that ingest and does not stop the
         // retitle: the file moved even though its bytes are refused.
-        let refusal = match self.on_file_changed(to).await {
+        self.title_follows_file = true;
+        let ingested = self.on_file_changed(to).await;
+        self.title_follows_file = false;
+        let refusal = match ingested {
             Ok(_) => None,
             Err(e) if e.downcast_ref::<AdapterRefusal>().is_some() => Some(e),
             Err(e) => return Err(e),
@@ -4253,6 +4289,10 @@ impl FileSyncController {
                         .insert(canonical.clone(), (meta.modified, meta.len));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // The read by the net says whether the file answers.
+                Err(_) if self.net_owns(&canonical).is_some() => {
+                    self.disk_signatures.remove(&canonical);
+                }
                 Err(e) => {
                     self.page_claims.insert(canonical, PageClaim::Unknown);
                     return Err(e).with_context(|| {
@@ -4263,10 +4303,11 @@ impl FileSyncController {
         }
         if let Some(doc) = self.net_owns(&canonical) {
             self.ingest_results.remove(&doc);
-            let change = self.disk_generations.changed(doc.as_str());
+            let change = self.ask_for_read(doc.as_str(), crate::writeback_net::OUTSIDE);
             self.net
                 .write(crate::writeback_net::DISK_CHANGED, doc.as_str(), change);
             self.drive_writeback_net().await?;
+            self.file_answers(path);
             return self
                 .ingest_results
                 .remove(&doc)
@@ -4282,7 +4323,17 @@ impl FileSyncController {
             ))),
         };
         self.sync_base_at(&canonical);
+        if let Some(doc) = self.net_owns(&canonical) {
+            self.forget_tried(&doc);
+        }
         self.drive_writeback_net().await?;
+        // A refused text was read too.
+        if outcome
+            .as_ref()
+            .map_or_else(|e| e.is::<AdapterRefusal>(), |_| true)
+        {
+            self.file_answers(path);
+        }
         outcome
     }
 
@@ -4561,7 +4612,9 @@ impl FileSyncController {
                 }
             }
         }
-        match self.ingest_file(path).await {
+        // Boxed: the future of an ingest is large, and unboxed each caller up
+        // to the test holds a copy of it on a 2 MiB stack.
+        match Box::pin(self.ingest_file(path)).await {
             Ok(outcome) => {
                 self.settle_quarantine(path, &outcome).await?;
                 Ok(outcome)
@@ -11597,7 +11650,10 @@ impl FileSyncController {
 
         #[cfg(feature = "crash-injection")]
         crate::crash_injection::render_reached(&path).await;
-        let rendered = self.render_doc_from_holder(doc_id, &path).await?;
+        let mut rendered = self.render_doc_from_holder(doc_id, &path).await?;
+        if self.repeats_a_replaced_render(doc_id, &rendered) {
+            rendered = self.render_file_by_doc_id(doc_id, &path).await?;
+        }
         // Only an image block's upsert pays for the second full read that
         // `materialize_images` makes.
         let images = matches!(delta, BlockDelta::Upsert { block, .. } if block.is_image_block());
@@ -11946,46 +12002,98 @@ impl FileSyncController {
             .collect();
 
         for (canonical, path) in keys {
-            // Cheap dirty check: stat() the file and compare (mtime, size)
-            // against the cached signature. Avoids the per-tick full-file
-            // read_to_string for every tracked org file (~38 files at 10Hz
-            // dominated idle CPU before this).
-            let meta = match self.fs.metadata(&path).await {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Backstop for a deletion the event watcher missed: a
-                    // tracked file vanished — cascade-delete its document
-                    // (also drops the path from `last_projection`, so the
-                    // next poll no longer visits it).
-                    self.on_file_deleted(&path, &canonical).await?;
-                    ingested += 1;
-                    continue;
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("[poll_external_changes] Cannot stat {}", path.display())
-                    });
-                }
-            };
-            let sig = (meta.modified, meta.len);
-            if self.disk_signatures.get(&canonical) == Some(&sig) {
-                continue;
+            match self.poll_tracked_file(&canonical, &path).await {
+                Ok(changed) => ingested += usize::from(changed),
+                Err(e) => self.contain_file_failure(&path, &e, "poll_tracked_files"),
             }
-
-            // Stamp signature *before* the read so the next poll skips this
-            // path; the net reads it and ingests only bytes that left the base.
-            self.disk_signatures.insert(canonical.clone(), sig);
-            match self.on_file_changed(&path).await {
-                Ok(_) => {}
-                // Disclosed by the ingest; the rest of the pass still runs.
-                Err(e) if e.downcast_ref::<AdapterRefusal>().is_some() => {}
-                Err(e) => return Err(e),
-            }
-            ingested += 1;
         }
         // A catch-up waiting out its retry backoff runs on this tick.
         self.drive_writeback_net().await?;
         Ok(ingested)
+    }
+
+    /// Whether the file changed and was read.
+    async fn poll_tracked_file(&mut self, canonical: &CanonicalPath, path: &Path) -> Result<bool> {
+        // Cheap dirty check: a full read of every tracked file on every tick
+        // would dominate the idle CPU.
+        let sig = match self.fs.metadata(path).await {
+            Ok(meta) => (meta.modified, meta.len),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Backstop for a deletion the event watcher missed. It also
+                // drops the path from `last_projection`, so the next poll no
+                // longer visits it.
+                self.on_file_deleted(path, canonical).await?;
+                self.file_answers(path);
+                return Ok(true);
+            }
+            Err(_) => {
+                let _ = self.on_file_changed(path).await?;
+                return Ok(false);
+            }
+        };
+        if self.disk_signatures.get(canonical) == Some(&sig) {
+            return Ok(false);
+        }
+        // Stamp signature *before* the read so the next poll skips this
+        // path; the net reads it and ingests only bytes that left the base.
+        self.disk_signatures.insert(canonical.clone(), sig);
+        let _ = self.on_file_changed(path).await?;
+        Ok(true)
+    }
+
+    /// Whether the next poll asks for a file that failed with `err`. A failure
+    /// on the text of the file waits for a new text.
+    fn is_asked_again(&self, file: &CanonicalPath, err: &anyhow::Error) -> bool {
+        !err.is::<AdapterRefusal>()
+            && (!self.quarantined.contains_key(file)
+                || err.chain().any(|cause| cause.is::<std::io::Error>()))
+    }
+
+    /// `path` failed in a pass over all files, which goes on with the next one.
+    fn contain_file_failure(&mut self, path: &Path, err: &anyhow::Error, pass: &str) {
+        if err.is::<AdapterRefusal>() {
+            return;
+        }
+        let canonical = CanonicalPath::new(path);
+        let quarantined = self.quarantined.contains_key(&canonical);
+        if self.is_asked_again(&canonical, err) {
+            self.disk_signatures.remove(&canonical);
+        }
+        if !self.first_failure_for_doc(&batch_file_key(path), NO_ANSWER_SITE) {
+            tracing::debug!(path = %path.display(), pass, "[FileSyncController] again: {err:#}");
+            return;
+        }
+        tracing::error!(
+            path = %path.display(),
+            pass,
+            "[FileSyncController] this file cannot go on, the others do: {err:#}",
+        );
+        if quarantined {
+            // The failed ingest raised the file's condition.
+            return;
+        }
+        if let Some(disclosure) = &self.writeback_disclosure {
+            let cause = format!(
+                "Holon cannot go on with {}: {err:#}; Holon tries again",
+                path.display()
+            );
+            disclosure.writeback_stalled(path, &cause);
+        }
+    }
+
+    /// Ends the notice of [`contain_file_failure`](Self::contain_file_failure).
+    fn file_answers(&self, path: &Path) {
+        let failed = self
+            .failure_disclosed
+            .lock()
+            .expect("failure_disclosed poisoned")
+            .remove(&(batch_file_key(path), NO_ANSWER_SITE));
+        // The write-back net ends its own notice of the same file.
+        let file = CanonicalPath::new(path);
+        let stalled = (self.stall_disclosed.values()).any(|(p, _)| CanonicalPath::new(p) == file);
+        if let (true, Some(disclosure)) = (failed && !stalled, &self.writeback_disclosure) {
+            disclosure.writeback_resumed(path);
+        }
     }
 
     /// Phase B: walk the tree and discover NEW files (paths not yet in
@@ -12027,9 +12135,9 @@ impl FileSyncController {
                 // reappears.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("[poll_new_files] Cannot stat {}", path.display())
-                    });
+                    let e = anyhow::Error::new(e).context("[poll_new_files] Cannot stat it");
+                    self.contain_file_failure(&path, &e, "poll_new_files");
+                    continue;
                 }
             };
 
@@ -12118,6 +12226,9 @@ impl FileSyncController {
                 Ok(IngestOutcome::WaitsForScan) => {
                     unreachable!("a file waits only during the initial scan")
                 }
+                Err(e) if self.is_asked_again(&canonical, &e) => {
+                    self.contain_file_failure(&path, &e, "poll_new_files");
+                }
                 Err(e) => {
                     self.ingest_quarantine.insert(
                         canonical.clone(),
@@ -12175,155 +12286,191 @@ impl FileSyncController {
         let keys: Vec<CanonicalPath> = self.last_projection.keys().cloned().collect();
 
         for canonical in keys {
-            let path: PathBuf = (*canonical).to_path_buf();
-            // If disk content differs from last_projection, ingest the pending
-            // external change first so the re-render includes both the block
-            // event and external edit.
-            let mut basis = self.fs.read_stamped(&path).await.with_context(|| {
-                format!("[re_render_all_tracked] Cannot read {}", path.display())
-            })?;
-            let Some(mut disk_content) = basis.content.clone() else {
-                debug!("[re_render_all_tracked] File deleted: {}", path.display(),);
-                continue;
-            };
-            let last = self
-                .last_projection
-                .get(&canonical)
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            if disk_content != last {
-                info!(
-                    "[FileSyncController] Processing pending external change for {} before \
-                     re-render",
-                    path.display()
-                );
-                if let Err(e) = self.on_file_changed(&path).await {
-                    // A refusal is disclosed by the ingest itself.
-                    if e.downcast_ref::<AdapterRefusal>().is_none() {
-                        self.disclose_batch_read_failure(&path, &e, "re_render_all_tracked");
-                    }
-                    continue;
-                }
-                // The ingest may have written the file, and the write-back and
-                // its removal guard must compare against the bytes it would
-                // replace.
-                basis = read_basis(&self.fs, &path).await?;
-                let Some(content) = basis.content.clone() else {
-                    debug!("[re_render_all_tracked] File deleted: {}", path.display(),);
-                    continue;
-                };
-                disk_content = content;
+            match self
+                .re_render_tracked(&canonical, sanctioned_removals)
+                .await
+            {
+                Ok(()) => self.file_answers(&canonical),
+                Err(e) => self.contain_file_failure(&canonical, &e, "re_render_all_tracked"),
             }
-
-            // A read-only-tier format is not a re-render candidate: its file is
-            // authoritative input. The tier question belongs to the caller, so
-            // the write-tier gate below is never asked about a healthy file.
-            // The pending external change above still ingests — that leg reads
-            // the file.
-            if self.adapter(&path)?.write_tier() == WriteTier::ReadOnly {
-                if self.readonly_rerender_skipped.insert(canonical.clone()) {
-                    tracing::info!(
-                        path = %path.display(),
-                        format = self.adapter(&path)?.format_name(),
-                        "[re_render_all_tracked] not a re-render candidate — its format is \
-                         read-only (authoritative input only). Edits reach the store and the UI, \
-                         never this file. (Logged once per file.)",
-                    );
-                }
-                continue;
-            }
-
-            // Resolve path → doc_id
-            let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
-                format!(
-                    "[re_render_all_tracked] {} not under root_dir {}",
-                    path.display(),
-                    self.root_dir.display(),
-                )
-            })?;
-            // Resolve the document by its authoritative `#+ID` first.
-            // Name-chain resolution (below) is ambiguous when a same-named
-            // subdirectory has minted a placeholder page with the file's title,
-            // so it can pick the wrong page and re-mint the file's `#+ID` on
-            // write-back (data loss). The disk bytes carry the id, so prefer it
-            // whenever present.
-            let declared = match self.adapter(&path)?.doc_id_from_content(&disk_content) {
-                Ok(declared) => {
-                    self.clear_failure(&batch_file_key(&path), BATCH_READ_SITE);
-                    declared
-                }
-                Err(e) => {
-                    self.disclose_batch_read_failure(&path, &e, "re_render_all_tracked");
-                    continue;
-                }
-            };
-            let doc = match declared {
-                Some(id) => match self.doc_manager.get_by_id(&id).await {
-                    Ok(Some(doc)) => Some(doc.id),
-                    // Without an alias, only the home record still names a
-                    // deleted page's file; its empty render removes it.
-                    Ok(None) if self.is_deleted_page_homed_at(&id, &canonical).await? => Some(id),
-                    Ok(None) => None,
-                    Err(e) => {
-                        warn!(
-                            "[re_render_all_tracked] get_by_id({id}) failed for {}: {} — skipping",
-                            path.display(),
-                            e
-                        );
-                        continue;
-                    }
-                },
-                None => None,
-            };
-            let segments = path_to_name_chain(rel_path);
-            let segment_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-            let doc = match doc {
-                Some(doc) => doc,
-                None => match self.doc_manager.find_by_name_chain(&segment_refs).await {
-                    Ok(Some(doc)) => doc.id,
-                    Ok(None) => {
-                        // Path was tracked but no document entity exists (e.g.
-                        // empty file was registered before the skip-empty
-                        // guard). Downgraded to debug: re_render_all_tracked is
-                        // now debounced and runs on every burst, so warn-level
-                        // would flood the log on every initial scan.
-                        debug!(
-                            "[re_render_all_tracked] No document found for path {} (segments: \
-                             {:?}) — skipping",
-                            path.display(),
-                            segment_refs
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(
-                            "[re_render_all_tracked] Doc lookup error for {}: {} — skipping",
-                            path.display(),
-                            e
-                        );
-                        continue;
-                    }
-                },
-            };
-
-            let rendered = match self.render_file_by_doc_id(&doc, &path).await {
-                Ok(rendered) => {
-                    self.clear_failure(&doc, BATCH_RENDER_SITE);
-                    rendered
-                }
-                Err(e) => {
-                    self.disclose_batch_render_failure(&doc, &path, &e, "re_render_all_tracked");
-                    continue;
-                }
-            };
-
-            self.pending_removals
-                .entry(doc.clone())
-                .or_default()
-                .extend(sanctioned_removals.iter().cloned());
-            self.owe_render(&doc, &canonical, rendered, true);
         }
         self.drive_writeback_net().await
+    }
+
+    async fn re_render_tracked(
+        &mut self,
+        canonical: &CanonicalPath,
+        sanctioned_removals: &HashSet<String>,
+    ) -> Result<()> {
+        let path: PathBuf = canonical.to_path_buf();
+        // If disk content differs from last_projection, ingest the pending
+        // external change first so the re-render includes both the block
+        // event and external edit.
+        let read = self
+            .fs
+            .read_stamped(&path)
+            .await
+            .with_context(|| format!("[re_render_all_tracked] Cannot read {}", path.display()));
+        let basis = match (read, self.net_owns(canonical)) {
+            (Ok(basis), _) => basis,
+            // The write by the net compares with the file when it answers.
+            (Err(_), Some(doc)) if self.adapter(&path)?.write_tier() != WriteTier::ReadOnly => {
+                return self
+                    .owe_rerender(&doc, canonical, sanctioned_removals)
+                    .await;
+            }
+            (Err(e), _) => return Err(e),
+        };
+        let Some(mut disk_content) = basis.content else {
+            debug!("[re_render_all_tracked] File deleted: {}", path.display(),);
+            return Ok(());
+        };
+        let last = self
+            .last_projection
+            .get(canonical)
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        if disk_content != last {
+            info!(
+                "[FileSyncController] Processing pending external change for {} before \
+                     re-render",
+                path.display()
+            );
+            if let Err(e) = self.on_file_changed(&path).await {
+                // A refusal is disclosed by the ingest itself.
+                if e.downcast_ref::<AdapterRefusal>().is_none() {
+                    self.disclose_batch_read_failure(&path, &e, "re_render_all_tracked");
+                }
+                return Ok(());
+            }
+            // The ingest may have written the file, and the write-back and
+            // its removal guard must compare against the bytes it would
+            // replace.
+            let Some(content) = read_basis(&self.fs, &path).await?.content else {
+                debug!("[re_render_all_tracked] File deleted: {}", path.display(),);
+                return Ok(());
+            };
+            disk_content = content;
+        }
+
+        // A read-only-tier format is not a re-render candidate: its file is
+        // authoritative input. The tier question belongs to the caller, so
+        // the write-tier gate below is never asked about a healthy file.
+        // The pending external change above still ingests — that leg reads
+        // the file.
+        if self.adapter(&path)?.write_tier() == WriteTier::ReadOnly {
+            if self.readonly_rerender_skipped.insert(canonical.clone()) {
+                tracing::info!(
+                    path = %path.display(),
+                    format = self.adapter(&path)?.format_name(),
+                    "[re_render_all_tracked] not a re-render candidate — its format is \
+                     read-only (authoritative input only). Edits reach the store and the UI, \
+                     never this file. (Logged once per file.)",
+                );
+            }
+            return Ok(());
+        }
+
+        // Resolve path → doc_id
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "[re_render_all_tracked] {} not under root_dir {}",
+                path.display(),
+                self.root_dir.display(),
+            )
+        })?;
+        // Resolve the document by its authoritative `#+ID` first.
+        // Name-chain resolution (below) is ambiguous when a same-named
+        // subdirectory has minted a placeholder page with the file's title,
+        // so it can pick the wrong page and re-mint the file's `#+ID` on
+        // write-back (data loss). The disk bytes carry the id, so prefer it
+        // whenever present.
+        let declared = match self.adapter(&path)?.doc_id_from_content(&disk_content) {
+            Ok(declared) => {
+                self.clear_failure(&batch_file_key(&path), BATCH_READ_SITE);
+                declared
+            }
+            Err(e) => {
+                self.disclose_batch_read_failure(&path, &e, "re_render_all_tracked");
+                return Ok(());
+            }
+        };
+        let doc = match declared {
+            Some(id) => match self.doc_manager.get_by_id(&id).await {
+                Ok(Some(doc)) => Some(doc.id),
+                // Without an alias, only the home record still names a
+                // deleted page's file; its empty render removes it.
+                Ok(None) if self.is_deleted_page_homed_at(&id, canonical).await? => Some(id),
+                Ok(None) => None,
+                Err(e) => {
+                    warn!(
+                        "[re_render_all_tracked] get_by_id({id}) failed for {}: {} — skipping",
+                        path.display(),
+                        e
+                    );
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+        let segments = path_to_name_chain(rel_path);
+        let segment_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
+        let doc = match doc {
+            Some(doc) => doc,
+            None => match self.doc_manager.find_by_name_chain(&segment_refs).await {
+                Ok(Some(doc)) => doc.id,
+                Ok(None) => {
+                    // Path was tracked but no document entity exists (e.g.
+                    // empty file was registered before the skip-empty
+                    // guard). Downgraded to debug: re_render_all_tracked is
+                    // now debounced and runs on every burst, so warn-level
+                    // would flood the log on every initial scan.
+                    debug!(
+                        "[re_render_all_tracked] No document found for path {} (segments: \
+                             {:?}) — skipping",
+                        path.display(),
+                        segment_refs
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!(
+                        "[re_render_all_tracked] Doc lookup error for {}: {} — skipping",
+                        path.display(),
+                        e
+                    );
+                    return Ok(());
+                }
+            },
+        };
+
+        self.owe_rerender(&doc, canonical, sanctioned_removals)
+            .await
+    }
+
+    async fn owe_rerender(
+        &mut self,
+        doc: &EntityUri,
+        canonical: &CanonicalPath,
+        sanctioned_removals: &HashSet<String>,
+    ) -> Result<()> {
+        let rendered = match self.render_file_by_doc_id(doc, canonical).await {
+            Ok(rendered) => {
+                self.clear_failure(doc, BATCH_RENDER_SITE);
+                rendered
+            }
+            Err(e) => {
+                self.disclose_batch_render_failure(doc, canonical, &e, "re_render_all_tracked");
+                return Ok(());
+            }
+        };
+
+        self.pending_removals
+            .entry(doc.clone())
+            .or_default()
+            .extend(sanctioned_removals.iter().cloned());
+        self.owe_render(doc, canonical, rendered, true);
+        Ok(())
     }
 
     /// Whether `doc` is gone from the store while `canonical` is still its
@@ -12828,8 +12975,12 @@ impl FileSyncController {
             if self.backlog_holds_a_twin_of(&doc_id, &path) {
                 continue;
             }
-            let basis = read_basis(&self.fs, &path).await?;
-            if basis.content.as_ref().is_some_and(|c| !c.is_empty()) {
+            let basis = read_basis(&self.fs, &path).await;
+            let holds_other_text = basis
+                .as_ref()
+                .is_ok_and(|b| b.content.as_ref().is_some_and(|c| !c.is_empty()));
+            let was_its_file = self.last_projection_doc.get(&canonical) == Some(&doc_id);
+            if holds_other_text && (!was_its_file || self.doc_home.contains_key(&doc_id)) {
                 continue;
             }
             let rendered = match self.render_doc_blocks(&doc_id, &path, &blocks).await {
@@ -12857,12 +13008,37 @@ impl FileSyncController {
             if self.gate_virtual_seed_write(&doc_id, &canonical, &rendered, false) {
                 continue;
             }
-            if self
-                .write_back_or_skip_readonly(&doc_id, &vault_path, &basis, &rendered, true)
-                .await?
-                != ProjectionWrite::Written
-            {
+            // An edit of the last run is not in the file. From the Base of that
+            // run the net sets the page aside again, with its notice.
+            if holds_other_text {
+                let rel_path = path
+                    .strip_prefix(&self.root_dir)
+                    .expect("a VaultPath is inside the vault");
+                let base = self.booted_base_for(&canonical, rel_path).await;
+                if base.is_empty() || base == rendered {
+                    continue;
+                }
+                self.last_projection.insert(canonical.clone(), base);
+                self.note_doc_home(&doc_id, &path, HomeMembership::Untouched)?;
+                self.owe_render(&doc_id, &canonical, rendered, true);
                 continue;
+            }
+            let written = match &basis {
+                Ok(basis) => {
+                    self.write_back_or_skip_readonly(&doc_id, &vault_path, basis, &rendered, true)
+                        .await
+                }
+                Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            };
+            match written {
+                Ok(ProjectionWrite::Written) => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    // The net tries again and says why the page waits.
+                    warn!("[materialize_missing_page_files] {doc_id} waits: {e:#}");
+                    self.owe_render(&doc_id, &canonical, rendered, true);
+                    continue;
+                }
             }
             self.run_post_write_hook(&path);
             self.last_projection.insert(canonical.clone(), rendered);
@@ -13346,9 +13522,22 @@ impl FileSyncController {
             if !seen.insert(sibling_canonical) {
                 continue;
             }
-            let content = read_disk_or_empty(&self.fs, &sibling).await?;
-            if !content.trim().is_empty() {
-                grounding.siblings.push((sibling, content));
+            let content = match read_disk_or_empty(&self.fs, &sibling).await {
+                Ok(content) => grounding_adapter
+                    .parse(&sibling, &content, &parent, &self.root_dir)
+                    .map(|_| content),
+                Err(e) => Err(e),
+            };
+            match content {
+                Ok(content) if content.trim().is_empty() => {}
+                Ok(content) => grounding.siblings.push((sibling, content)),
+                // It proves nothing about any block; this write goes on.
+                Err(e) => tracing::warn!(
+                    path = %path.display(),
+                    sibling = %sibling.display(),
+                    "[FileSyncController] the file that has the moved block gives no evidence \
+                     for this write: {e:#}"
+                ),
             }
         }
         Ok(grounding)
@@ -13369,26 +13558,6 @@ impl FileSyncController {
     /// Returns `Ok(())` to proceed with the write, `Err` (after quarantining)
     /// to refuse it. Real parse/IO defects propagate as `Err` WITHOUT
     /// quarantining (they are bugs to surface, not removals).
-    /// Would this render pass the removal guard? Same computation as
-    /// [`veto_ungrounded_removals`](Self::veto_ungrounded_removals) with no
-    /// side effects — no quarantine, no ERROR, no `Err`.
-    ///
-    /// This is how a veto-caused quarantine gets disproven. The entry says "one
-    /// render of this file was lossy"; only the guard can say that a later one
-    /// is not, and it cannot say so from behind an early-return that skips it.
-    async fn writeback_render_is_grounded(
-        &self,
-        path: &Path,
-        source: &str,
-        rendered: &str,
-        sanctioned_removals: &HashSet<String>,
-    ) -> Result<bool> {
-        let (verdict, unresolvable) = self
-            .writeback_drops(path, source, rendered, sanctioned_removals)
-            .await?;
-        Ok(verdict.dropped.is_empty() && unresolvable.is_empty())
-    }
-
     async fn veto_ungrounded_removals(
         &mut self,
         path: &Path,

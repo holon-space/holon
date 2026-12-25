@@ -227,14 +227,183 @@ WORK_RUNTIME = {
         "NoUserTextLost": ("INVARIANT", True, "the same replay: the text is in no place any more"),
     },
     "RefusedFile_wait_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
         "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
         "NoUserTextLost": ("INVARIANT", False, "property"),
         "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverEditWaits": ("INVARIANT", True, "witness of RefusedTextKept and NoticeStays: an edit waits on a refused "
+                            "file"),
+        "NeverBothSides": ("INVARIANT", True, "witness of NoUserTextLost and WaitingEditWritten: after a restart the "
+                            "file holds the text of both sides"),
+    },
+    "RefusedFile_line_loops_fails": {
+        "OtherGoesOn": ("PROPERTY", True, "replay of the old file of a line that is read and written for ever: a "
+                            "change of another page is never taken (bugfunnel "
+                            "2026-12-24-the-old-file-of-a-line-stops-the-file-sync-of-the-vault)"),
+        "ComesToRest": ("PROPERTY", True, "the same replay: the pass never ends"),
+    },
+    "RefusedFile_line_rests_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
         "WaitingEditWritten": ("PROPERTY", False, "property"),
-        "NeverEditWaits": ("INVARIANT", True, "witness of RefusedTextKept and NoticeStays: an edit waits "
-                           "on a refused file"),
-        "NeverBothSides": ("INVARIANT", True, "witness of NoUserTextLost and WaitingEditWritten: after a "
-                           "restart the file holds the text of both sides"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+    },
+    "RefusedFile_line_tried_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a read for a line that counts as a try of its page: the "
+                            "page comes back with the same texts and is set aside, and its save never comes in"),
+        "NoFalseAside": ("INVARIANT", True, "the same replay: the page could go on"),
+    },
+    "RefusedFile_line_aside_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverPageAgain": ("INVARIANT", True, "witness of SavesInOrder: a line is a page again and its newest save is "
+                            "taken"),
+    },
+    "RefusedFile_stuck_fails": {
+        "OtherGoesOn": ("PROPERTY", True, "replay of a page whose reads take nothing: a change of another page is "
+                            "never taken"),
+    },
+    "RefusedFile_stuck_aside_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverAside": ("INVARIANT", True, "witness of OtherGoesOn and NoFalseAside: a page is set aside"),
+    },
+    "RefusedFile_kept_text_fails": {
+        "SavesInOrder": ("PROPERTY", True, "replay of a page set aside with a copy of its text: an older save is "
+                            "taken after a newer one"),
+    },
+    "RefusedFile_kept_page_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NeverPageAgain": ("INVARIANT", True, "witness of SavesInOrder: a line is a page again and its newest save is "
+                            "taken"),
+    },
+    "RefusedFile_again_silent_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a line that is a page again with the same text in Holon: its "
+                            "waiting edit is never written"),
+    },
+    "RefusedFile_again_asks_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+    },
+    "RefusedFile_records_seen_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a refused read that records the text seen before it: an edit "
+                            "waits for ever after the old text is back"),
+    },
+    "RefusedFile_records_read_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+    },
+    "RefusedFile_same_edit_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of an edit that the user deletes in the file and Holon makes again "
+                            "before it has rendered the page: the edit is never written"),
+    },
+    "RefusedFile_same_edit_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverMadeAgain": ("INVARIANT", True, "witness of WaitingEditWritten: the edit that was deleted in the file is in "
+                            "it again"),
+    },
+    "RefusedFile_drop_settled_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a write that is refused because Holon has not told of a deletion "
+                            "yet, and that counts as settled: the file keeps the deleted line"),
+    },
+    "RefusedFile_drop_marked_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a refused write that is due again only for another text: the "
+                            "deletion that Holon tells later changes no text, so the file keeps the line"),
+    },
+    "RefusedFile_drop_due_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "OnlyToldTakenOut": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverRefusedWrite": ("INVARIANT", True, "witness of WaitingEditWritten and OnlyToldTakenOut: a write is refused"),
+    },
+    "RefusedFile_owed_kept_fails": {
+        "SavedTextStays": ("PROPERTY", True, "replay of a render that waits for its write while a read beside the net "
+                           "takes a save in: the write takes the saved line out of the file"),
+    },
+    "RefusedFile_owed_settled_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a read beside the net that drops the waiting render and counts "
+                               "as settled: the edit made in Holon never comes into the file"),
+    },
+    "RefusedFile_owed_dropped_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavedTextStays": ("PROPERTY", False, "property"),
+        "FailedWriteWaits": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverOvertaken": ("INVARIANT", True, "witness of SavedTextStays: a read beside the net overtakes a render "
+                           "that waits"),
+    },
+    "RefusedFile_mark_first_fails": {
+        "FailedWriteWaits": ("PROPERTY", True, "replay of a failed write that moves the mark of the store before it "
+                             "writes: the moved mark ends the wait, and the next try comes at once"),
+    },
+    "RefusedFile_mark_after_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavedTextStays": ("PROPERTY", False, "property"),
+        "FailedWriteWaits": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverWaits": ("INVARIANT", True, "witness of FailedWriteWaits: a write waits, and the store is newer than its "
+                       "last render"),
     },
     "ShareFileBase_slot_holds": {
         "TypeOK": ("INVARIANT", False, "property"),

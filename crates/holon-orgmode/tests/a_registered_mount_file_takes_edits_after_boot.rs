@@ -1510,6 +1510,58 @@ fn hold_exits_of_a_retitled_page(exit: Exit) -> Vec<(Case, Habits)> {
     cases
 }
 
+/// The user's save lands in a write of Holon and is read in; then the page's
+/// event comes with the rows from before that save.
+fn events_with_rows_from_before_a_save() -> Vec<(Case, Habits)> {
+    let mut cases = Vec::new();
+    for save in [
+        OutsideEdit::Move { pick: 0 },
+        OutsideEdit::Content { pick: 1 },
+    ] {
+        for at_the_name in [AtTheName::AFile, AtTheName::Nothing] {
+            for sorts_first in [false, true] {
+                for write in [
+                    ExitWrite::Lands,
+                    ExitWrite::SwapBackFails(SwapBackFault::NoExchange),
+                ] {
+                    let steps = vec![
+                        Step::Foreign {
+                            at_boot: false,
+                            exit: Exit::TakeOut,
+                        },
+                        Step::HolonRaced {
+                            edit: Edit::Content { pick: 0 },
+                            save: save.clone(),
+                            again: None,
+                        },
+                        match write {
+                            ExitWrite::Lands => Step::Foreign {
+                                at_boot: false,
+                                exit: Exit::Discard,
+                            },
+                            write => Step::ForeignExitCut {
+                                at_boot: false,
+                                exit: Exit::Discard,
+                                write,
+                            },
+                        },
+                    ];
+                    let habits = Habits {
+                        retitled: Some(Retitled {
+                            at_the_name,
+                            sorts_first,
+                        }),
+                        render: RenderAfter::NoStep,
+                        ..Habits::default()
+                    };
+                    cases.push((page_share(steps), habits));
+                }
+            }
+        }
+    }
+    cases
+}
+
 /// Whether Holon boots between the new title and the end of the hold.
 fn boots_in_the_hold(hold: &Step) -> bool {
     let boots = |write: &ExitWrite| write.stops() || *write == ExitWrite::RacedThenRestarts;
@@ -5539,6 +5591,7 @@ fn a_registered_mount_file_takes_edits_after_boot() {
         static_cases()
             .into_iter()
             .map(|case| (case, Habits::default()))
+            .chain(events_with_rows_from_before_a_save())
             // Found by the generator: with its cut read in, the publish of a
             // paste writes no file, so the page keeps its second name.
             .chain([
@@ -6578,15 +6631,17 @@ async fn another_file_at_the_slot_stops_only_its_page(
     let calls = run.v.disclosures.calls().len();
     run.reopen(false).await?;
     let started = scan(&mut run.controller, &run.v).await;
-    // The boot's sweep cannot write the page file past the slot; a real start
-    // goes on after it.
-    let sweep = "the boot's sweep of pages without a file: ";
-    match (page_on_disk, started) {
-        (true, Ok(_)) => {}
-        (false, Err(e)) if e.starts_with(sweep) && e.contains("is in the way") => {}
-        (_, other) => return Err(format!("premise: the start gives {other:?}")),
-    }
+    started.map_err(|e| format!("premise: the start gives {e}"))?;
     run.the_start_leaves_the_slot(&before.0[&slot], calls)?;
+    if !page_on_disk {
+        // The boot's sweep cannot write the page file past the slot.
+        let driven = run.controller.drive_writeback_net().await;
+        driven.map_err(|e| format!("drive: {e:#}"))?;
+        let shown = run.v.disclosures.calls().split_off(calls);
+        if !shown.iter().any(|c| c.contains("is in the way")) {
+            return Err(format!("no notice for a page that waits: {shown:?}"));
+        }
+    }
     let edit = format!(":PROPERTIES:\n:ID: {OTHER_PAGE}\n:END:\n#+TITLE: Other\n* other edit\n");
     std::fs::write(run.other_page_path(), edit).map_err(|e| format!("write Other.org: {e}"))?;
     run.see_other_page().await?;
@@ -6616,11 +6671,14 @@ async fn another_file_at_the_slot_stops_only_its_page(
     }
     match page_on_disk {
         true => run.watch().await?,
-        false => run
-            .controller
-            .drive_writeback_net()
-            .await
-            .map_err(|e| format!("drive the net: {e:#}"))?,
+        false => {
+            tokio::time::sleep(holon_filesystem::writeback_net::CATCH_UP_BACKOFF).await;
+            let driven = run.controller.drive_writeback_net().await;
+            driven.map_err(|e| format!("drive the net: {e:#}"))?;
+            if !run.v.path.exists() {
+                return Err("the page has no file after the slot is free".to_string());
+            }
+        }
     }
     let page = run.v.path.display().to_string();
     let after = &run.v.disclosures.calls()[calls..];
@@ -6976,7 +7034,8 @@ async fn three_versions_of_one_block(exit: Exit, stops_again: bool) -> Result<()
     run.reopen(false).await?;
     if stops_again {
         *run.fs.crash.lock().unwrap() = Some(CrashAt::InTheSwapBackOfTheBoot);
-        dies(scan(&mut run.controller, &run.v).await.map(|_| ()))?;
+        let started = scan(&mut run.controller, &run.v).await;
+        run.died(&started)?;
         run.reopen(false).await?;
     }
     let seen = scan(&mut run.controller, &run.v).await?;
@@ -7240,14 +7299,7 @@ fn a_move_that_fails_at_the_start_is_made_later() {
         mode(0o500)?;
         let started = boot_scan(&mut run.controller, &run.v).await;
         mode(0o755)?;
-        // The sweep's own write fails in the same folder; a real start goes on
-        // after it.
-        let sweep = "the boot's sweep of pages without a file: ";
-        match started {
-            Err(e)
-                if e.starts_with(sweep) && e.contains("/Other.org failed: Permission denied") => {}
-            other => return Err(format!("premise: {other:?}")),
-        }
+        started.map_err(|e| format!("premise: {e}"))?;
         if !run.v.path.exists() {
             return Err("premise: the first move went through".to_string());
         }

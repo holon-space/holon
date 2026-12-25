@@ -472,6 +472,13 @@ impl OrgSyncIdleSignal {
         )
     }
 
+    /// The pages that are set aside: settled for [`Self::writeback_unsettled`],
+    /// while a text of the file or of Holon still waits.
+    pub fn writeback_set_aside(&self) -> Vec<(String, holon_filesystem::writeback_net::SetAside)> {
+        self.writeback_net
+            .read(holon_filesystem::writeback_net::set_aside_docs)
+    }
+
     /// What a shutdown still waits for: [`Self::writeback_unsettled`] without
     /// the files whose ingest run already failed.
     pub fn writeback_stop_waits_for(&self) -> Vec<&'static str> {

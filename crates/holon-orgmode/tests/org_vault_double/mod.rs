@@ -83,6 +83,8 @@ impl Power {
 #[derive(Clone, Default)]
 struct ApplyingOrdering {
     store: Store,
+    /// The rows of the pages, the same rows as in `store` in the product.
+    docs: PageStore,
     children: Children,
     refuses_ingests: Arc<AtomicBool>,
     refuses_after_the_page: Arc<AtomicBool>,
@@ -186,6 +188,22 @@ impl BlockOrdering for ApplyingOrdering {
         if let Some(existing) = store.get_mut(&id) {
             if let Some(text) = params.get("content").and_then(|v| v.as_string()) {
                 existing.content = text.to_string();
+                if let Some(page) = self.docs.by_id.lock().unwrap().get_mut(&id) {
+                    page.content = text.to_string();
+                }
+            }
+            if let Some(parent) = params.get("parent_id").and_then(|v| v.as_string()) {
+                let parent = EntityUri::parse(parent)?;
+                if parent != existing.parent_id {
+                    self.unlink(existing);
+                    self.children
+                        .lock()
+                        .unwrap()
+                        .entry(parent.clone())
+                        .or_default()
+                        .push(id);
+                    existing.parent_id = parent;
+                }
             }
         }
         Ok(())
@@ -425,9 +443,23 @@ pub struct Disclosures(
     AtomicUsize,
 );
 
+const NEXT_PROCESS: &str = "Holon starts again";
+
 impl Disclosures {
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// Holon starts again: its notices live in memory only.
+    pub fn end_with_the_process(&self) {
+        self.0.lock().unwrap().push(NEXT_PROCESS.to_string());
+    }
+
+    /// The calls of the process that runs now.
+    pub fn calls_since_the_start(&self) -> Vec<String> {
+        let mut calls = self.calls();
+        let start = calls.iter().rposition(|call| call == NEXT_PROCESS);
+        calls.split_off(start.map_or(0, |start| start + 1))
     }
 
     /// Each ambiguous-crash-write condition as `<path>: <block ids>`.
@@ -692,6 +724,7 @@ impl Vault {
     pub fn restart_over(&self, fs: Arc<dyn FileSystem>) -> holon_filesystem::FileSyncController {
         let ordering = ApplyingOrdering {
             store: self.store.clone(),
+            docs: self.docs.clone(),
             children: self.children.clone(),
             refuses_ingests: self.refuses_ingests.clone(),
             refuses_after_the_page: self.refuses_after_the_page.clone(),
@@ -785,7 +818,10 @@ fn parts_at(
     Arc<Disclosures>,
     holon_net_shell::Shell,
 ) {
-    let ordering = ApplyingOrdering::default();
+    let ordering = ApplyingOrdering {
+        docs: docs.clone(),
+        ..Default::default()
+    };
     let store = ordering.store.clone();
     let children = ordering.children.clone();
     let rows = Rows::default();

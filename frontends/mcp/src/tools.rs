@@ -4278,7 +4278,8 @@ impl HolonMcpServer {
         description = "TEST-ONLY: block until the live session owes nothing (CDC routed and \
                        applied through the emitted seq, Loro frontier caught up, org write-back \
                        idle), capped at budget_ms (default 30000). Returns the reached CDC seq \
-                       as reached_seq; errors with the owed list if the budget is exhausted."
+                       as reached_seq and the pages that wait for the user as set_aside; errors with \
+                       the owed list if the budget is exhausted."
     )]
     async fn await_quiescence(
         &self,
@@ -4376,12 +4377,18 @@ impl HolonMcpServer {
 
             if owed.is_empty() {
                 let lamport_height = self.live_lamport_height().await?;
+                let set_aside: Vec<String> = org_idle
+                    .iter()
+                    .flat_map(|idle| idle.writeback_set_aside())
+                    .map(|(doc, why)| format!("{doc} {why:?}"))
+                    .collect();
                 let result = serde_json::json!({
                     "converged": true,
                     "reached_seq": target,
                     "waited_ms": clock.since(start).as_millis() as u64,
                     "lamport_height": lamport_height,
                     "signals": signals,
+                    "set_aside": set_aside,
                 });
                 return Ok(CallToolResult::success(vec![Content::text(
                     result.to_string(),

@@ -604,7 +604,7 @@ async fn block_driven_writeback_vetoes_single_ungrounded_drop() {
         "the vetoed write must leave b2 on disk; got {after:?}"
     );
 
-    // Quarantined: a later edit is skipped rather than written.
+    // Quarantined: a later edit is refused rather than written.
     let mut b1_v2 = b1.clone();
     b1_v2.content = "First heading edited".to_string();
     h.reader.set_blocks(vec![b1_v2.clone(), b3.clone()]);
@@ -619,7 +619,7 @@ async fn block_driven_writeback_vetoes_single_ungrounded_drop() {
     h.controller
         .on_block_changed(&h.doc.id, &delta)
         .await
-        .expect("a quarantined file's later edit is skipped (Ok), not an error");
+        .expect_err("a later edit is not in the refused file, and nobody is told");
     let after_edit = std::fs::read_to_string(&h.path).unwrap();
     assert!(
         after_edit.contains("Second heading"),
@@ -707,7 +707,7 @@ async fn block_driven_writeback_vetoes_mass_truncation() {
     h.controller
         .on_block_changed(&h.doc.id, &delta)
         .await
-        .expect("a quarantined file's later edit is skipped (Ok), not an error");
+        .expect_err("a later edit is not in the refused file, and nobody is told");
     let after_second = std::fs::read_to_string(&h.path).unwrap();
     assert!(
         after_second.contains("heading 19"),
@@ -1066,7 +1066,7 @@ async fn name_chain_failed_ungrounded_drop_hard_vetoes() {
     h.controller
         .on_block_changed(&h.doc.id, &delta)
         .await
-        .expect("a quarantined file's later edit is skipped (Ok), not an error");
+        .expect_err("a later edit is not in the refused file, and nobody is told");
     let after_second = std::fs::read_to_string(&h.path).unwrap();
     assert!(
         after_second.contains("heading 7"),

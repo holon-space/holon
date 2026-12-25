@@ -1500,6 +1500,10 @@ impl HeadlessFrontendComponent {
                     .try_resolve::<holon_api::live_data::BlockFeed>()
                     .ok() // ALLOW(ok): optional DI service — absent without a block matview
                     .map(|bf| bf.0.clone()),
+                conditions: injector
+                    .try_resolve::<Arc<holon_conditions::ConditionBus>>()
+                    .ok() // ALLOW(ok): optional DI service — absent in a session without a bus
+                    .map(|bus| (*bus).clone()),
             },
             crate::pbt::convergence::Patience::Budget(remaining),
         )
@@ -5237,6 +5241,7 @@ impl HeadlessFrontendComponent {
             org_idle: self.org_idle_signal(),
             org_files: Some(self.org_files()),
             block_feed: self.block_feed(),
+            conditions: self.degraded_bus(),
         };
         if let Err(gave_up) = crate::pbt::convergence::converge_signals(signals, patience).await {
             panic!("[{site}] projections did not reach a fixed point {gave_up}");
@@ -5948,6 +5953,12 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
              {:?}, {:?}",
             net.read(|exec| holon_filesystem::writeback_net::converged(exec, &subject)),
             net.read(holon_filesystem::writeback_net::failed_writebacks)
+        );
+        // A page that is set aside is settled too, but its file is behind.
+        let set_aside = net.read(holon_filesystem::writeback_net::set_aside_docs);
+        assert!(
+            set_aside.iter().all(|(page, _)| *page != subject),
+            "[disarm_write_churn] {doc} is set aside after the faults cleared: {set_aside:?}"
         );
     }
 

@@ -3,9 +3,9 @@ id: 2026-12-24-the-old-file-of-a-line-stops-the-file-sync-of-the-vault
 date: 2026-12-24
 gap: COVERAGE
 secondary: null
-model: SPEC-COVERAGE  # model work: holon-work#2245
+model: SPEC-COVERAGE
 spec: docs/Testing/ModelChecking/RefusedFile.tla
-status: PARTIAL
+status: FIXED
 summary: >-
   When the old file of a page that is a line now is saved with text Holon
   cannot read and then with readable text, the file sync of the whole vault
@@ -69,6 +69,7 @@ readable text that Holon does not take, and `WaitingEditWritten` stays green.
   back, and restarts. After each step the other pages sync in the usual time,
   and a page and its file have one text or a notice names the file. At the end
   an unchanged file is not read again.
-- Open in holon-work#2245: the variable "the page is a line now" in
-  `RefusedFile.tla` with a replay that is red on the design before the repair,
-  and a sync in which one page never holds back another.
+- Done: `RefusedFile.tla` lets a page become a line and a page again.
+  `RefusedFile_line_loops_fails.cfg` is the design before the repair and is red.
+- Done: one page never holds back another. See
+  `2026-12-25-a-file-with-the-text-of-another-page-stops-the-file-sync-of-the-vault`.
