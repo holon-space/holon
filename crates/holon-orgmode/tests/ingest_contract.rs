@@ -1077,6 +1077,7 @@ impl holon_filesystem::WritebackDisclosure for DisclosureLog {
             .push(format!("recovered {}", path.display()));
     }
 
+    fn shared_page_file_gone(&self, _: &Path) {}
     fn vault_file_emptied(&self, path: &Path, _: &str) {
         self.entries
             .lock()

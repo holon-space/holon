@@ -54,6 +54,17 @@ pub struct FileProjection {
 }
 
 impl FileProjection {
+    /// What Holon records of a file that is gone: nothing, so its row goes.
+    pub fn ended() -> Self {
+        Self {
+            content_hash: String::new(),
+            base_hash: String::new(),
+            document_id: None,
+            read_only_blocks: Vec::new(),
+            exchange_inode: None,
+        }
+    }
+
     /// Take the page this row records away from each of `others`: an emptied
     /// row names no page and vouches for no bytes. A row with an open exchange
     /// keeps its base, which tells Holon's text from another one at its end.
@@ -207,6 +218,7 @@ pub trait BlockReader: Send + Sync {
     ///
     /// One page has one recorded home: the same write takes the page away from
     /// each other row ([`FileProjection::take_page_from`]).
+    /// [`FileProjection::ended`] deletes the row, unless it holds a refusal.
     ///
     /// Hash and membership travel together because the fast path keys on the
     /// hash and then requires the membership: a stored hash without one is a
@@ -740,6 +752,13 @@ pub trait WritebackDisclosure: Send + Sync {
     // contract.
     fn crash_write_ambiguous(&self, _path: &Path, _blocks: &[EntityUri]) {}
 
+    /// Signal that the file `path` of a page that is or holds a share is gone:
+    /// the page stays, and Holon does not write the file again. Keyed by
+    /// `path`. Lifted by
+    /// [`file_condition_cleared`](Self::file_condition_cleared) when the file
+    /// is read again.
+    fn shared_page_file_gone(&self, path: &Path);
+
     /// Signal that Holon holds the share mount file `path` (`reason`, held
     /// `of`) until the user's exit. Keyed by `path`.
     // ALLOW(unused_param): trait default; the names document the override's
@@ -931,6 +950,9 @@ pub trait MountRegistry: Send + Sync {
     /// user-authored `share-role` drawer property. A mount whose kind cannot
     /// be read is an error.
     async fn registered_mount(&self, block_id: &EntityUri) -> Result<Option<MountKind>>;
+
+    /// Whether `block_id` is a registered mount or has one below it.
+    async fn holds_mount(&self, block_id: &EntityUri) -> Result<bool>;
 }
 
 /// What a registered mount's file holds.

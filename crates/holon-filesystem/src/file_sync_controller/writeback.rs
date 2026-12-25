@@ -612,7 +612,13 @@ impl FileSyncController {
         };
         let vault_path = match derived {
             Ok(Some(p)) => p,
-            Ok(None) => return unchanged(),
+            // The page left Holon: only the record of its missing file names
+            // the path.
+            Ok(None) => match self.away_file_of(doc) {
+                Some(file) => super::VaultPath::inside(&self.root_dir, file.as_path_buf().clone())
+                    .expect("a missing file was inside the vault"),
+                None => return unchanged(),
+            },
             Err(e) => {
                 self.disclose_derivation_failure(
                     doc,
@@ -629,7 +635,9 @@ impl FileSyncController {
             Ok(b) => b,
             Err(e) => return EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
         };
-        if at_home && hash_of(basis.content.as_deref()) != disk {
+        // `disk` of a file that went is its base.
+        let away = self.away.contains(&canonical);
+        if at_home && !away && hash_of(basis.content.as_deref()) != disk {
             return EffectResult::Done(vec![self.disk_changed(subject)]);
         }
         let disk_text = basis.content.clone().unwrap_or_default();

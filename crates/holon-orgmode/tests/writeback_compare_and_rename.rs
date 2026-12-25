@@ -494,6 +494,7 @@ impl WritebackDisclosure for Disclosures {
         self.record("ingest_refused", path);
     }
     fn ingest_recovered(&self, _: &Path) {}
+    fn shared_page_file_gone(&self, _: &Path) {}
     fn vault_file_emptied(&self, _: &Path, _: &str) {}
     fn writeback_lossy(&self, _: &Path, _: &str) {}
     fn writeback_faithful(&self, _: &Path) {}

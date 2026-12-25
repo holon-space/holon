@@ -122,6 +122,9 @@ impl MountRegistry for PageMount {
                 .then_some(self.kind),
         )
     }
+    async fn holds_mount(&self, page: &EntityUri) -> anyhow::Result<bool> {
+        Ok(self.registered_mount(page).await?.is_some())
+    }
 }
 
 type Save = Box<dyn FnOnce() + Send>;

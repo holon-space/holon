@@ -1002,6 +1002,7 @@ impl holon_filesystem::WritebackDisclosure for Degradations {
     fn writeback_resumed(&self, _: &std::path::Path) {}
     fn ingest_refused(&self, _: &std::path::Path, _: &str, _: &str) {}
     fn ingest_recovered(&self, _: &std::path::Path) {}
+    fn shared_page_file_gone(&self, _: &std::path::Path) {}
     fn vault_file_emptied(&self, _: &std::path::Path, _: &str) {}
     fn writeback_lossy(&self, _: &std::path::Path, _: &str) {}
     fn writeback_faithful(&self, _: &std::path::Path) {}

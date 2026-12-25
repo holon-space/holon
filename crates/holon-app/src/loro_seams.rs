@@ -788,6 +788,13 @@ impl holon_filesystem::WritebackDisclosure for WritebackDegradedDisclosure {
         });
     }
 
+    fn shared_page_file_gone(&self, path: &Path) {
+        self.bus.emit(holon_conditions::Condition {
+            subject: file_subject(path),
+            reason: holon_conditions::ConditionKind::SharedPageFileGone,
+        });
+    }
+
     fn share_file_held(&self, path: &Path, reason: &str, of: holon_conditions::HeldFor) {
         self.bus.emit(holon_conditions::Condition {
             subject: file_subject(path),
@@ -1079,6 +1086,13 @@ impl holon_filesystem::MountRegistry for LoroMountRegistry {
             .registered_mount(block_id.as_str())
             .await
             .map_err(|e| anyhow::anyhow!("mount registry check for {block_id}: {e}"))
+    }
+
+    async fn holds_mount(&self, block_id: &EntityUri) -> anyhow::Result<bool> {
+        self.backend
+            .holds_mount(block_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("mounts at or below {block_id}: {e}"))
     }
 }
 

@@ -106,6 +106,10 @@ enum Step {
     GoesWithASyncInside,
     /// The control of the step above: it stands still, and nothing syncs.
     GoesWithAStop,
+    /// The file is back with another first note.
+    GoesBackChanged,
+    /// The file of the ordinary page that holds the share goes.
+    PageAroundGoes,
 }
 
 struct Device {
@@ -119,6 +123,7 @@ struct Booted {
     engine: Arc<holon::api::BackendEngine>,
     injector: fluxdi::Injector,
     hold: Arc<Hold>,
+    bus: Arc<ConditionBus>,
     notices: holon_conditions::ConditionSubscription,
     _session: Arc<holon_frontend::FrontendSession>,
 }
@@ -169,7 +174,7 @@ impl Device {
             ),
             state,
             HashSet::new(),
-            bus,
+            bus.clone(),
             move |injector| {
                 let credentials = Arc::new(ShareCredentials::in_memory(&namespace));
                 injector.override_provider::<ShareCredentials>(fluxdi::Provider::root(move |_| {
@@ -201,19 +206,44 @@ impl Device {
             engine,
             injector,
             hold,
+            bus,
             notices,
             _session: session,
         });
     }
 
     async fn restart(&mut self) {
+        self.stop().await;
+        self.start().await;
+    }
+
+    async fn stop(&mut self) {
         self.collect_notices();
         let app = self.app.take().expect("the device runs");
         holon_app::shutdown_session(&app.injector)
             .await
             .expect("PRECONDITION: the session shuts down");
         drop(app);
+    }
+
+    /// A new start while the file sync still owes a write that it cannot make.
+    async fn restart_unsettled(&mut self) {
+        self.collect_notices();
+        let app = self.app.take().expect("the device runs");
+        holon_app::shutdown_session(&app.injector)
+            .await
+            .expect_err("PRECONDITION: the file sync owes a write");
+        drop(app);
         self.start().await;
+    }
+
+    /// The one file that holds `line`, and its text.
+    fn home_of(&self, line: &str) -> (PathBuf, String) {
+        let id = format!(":ID: {line}\n");
+        let mut homes = self.files();
+        homes.retain(|_, text| text.contains(&id));
+        assert_eq!(homes.len(), 1, "one file of {} holds {line}", self.name);
+        homes.pop_first().unwrap()
     }
 
     fn collect_notices(&mut self) {
@@ -261,6 +291,26 @@ impl Device {
         self.try_op("block", "set_field", &params).await.map(drop)
     }
 
+    /// Until the notice that `file` is gone stands (`true`) or ended.
+    async fn notice_of_gone(&self, file: &Path, stands: bool) {
+        let kind = holon_conditions::ConditionKind::SHARED_PAGE_FILE_GONE;
+        let subject = file.display().to_string();
+        let now = || {
+            let mut current = self.app().bus.current().into_iter();
+            current.any(|c| c.reason.condition_kind() == kind && c.subject == subject)
+        };
+        let began = Instant::now();
+        while now() != stands {
+            assert!(
+                began.elapsed() < HANG,
+                "{} waits for the notice that {subject} is gone to {}",
+                self.name,
+                if stands { "come" } else { "end" }
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn shares(&self) -> Arc<LoroShareBackend> {
         let resolved = self.app().injector.resolve_async::<Arc<LoroShareBackend>>();
         (*resolved.await).clone()
@@ -282,6 +332,21 @@ impl Device {
         rows.iter()
             .map(|row| (field(row, "id"), field(row, "content")))
             .collect()
+    }
+
+    /// Whether the table `file` has a row of `file`.
+    async fn records(&self, file: &Path) -> bool {
+        let row = file.strip_prefix(self.vault()).expect("in the vault");
+        let id = holon_api::EntityUri::file(row.to_str().unwrap()).to_string();
+        let rows = self
+            .app()
+            .engine
+            .execute_query("SELECT id FROM file".to_string(), HashMap::new(), None)
+            .await
+            .expect("read the file rows");
+        assert!(!rows.is_empty(), "each vault has a file");
+        rows.iter()
+            .any(|row| row.get("id").and_then(|v| v.as_string()) == Some(id.as_str()))
     }
 
     /// The page that Holon made on this device around a shared block.
@@ -516,11 +581,11 @@ async fn lines_stay(shared: Shared, recipients_file: bool, step: Step, more: usi
     b.raised.clear();
 
     let near = if recipients_file { &b } else { &a };
-    let holds_first = |(_, text): &(&PathBuf, &String)| text.contains(":ID: note-1\n");
-    let files = near.files();
-    let homes: Vec<_> = files.iter().filter(holds_first).collect();
-    assert_eq!(homes.len(), 1, "PRECONDITION: one file holds the share");
-    let (file, text) = (homes[0].0.clone(), homes[0].1.clone());
+    let first = match step {
+        Step::PageAroundGoes => "own-inbox",
+        _ => "note-1",
+    };
+    let (file, text) = near.home_of(first);
     let far = if recipients_file { &a } else { &b };
     let gone = async {
         if step == Step::GoesWhileTyping {
@@ -532,106 +597,127 @@ async fn lines_stay(shared: Shared, recipients_file: bool, step: Step, more: usi
             );
         }
         if step == Step::Stays {
-            return "never".to_string();
+            return;
         }
         let stops = matches!(step, Step::GoesWithASyncInside | Step::GoesWithAStop);
         if stops {
             near.app().hold.arm();
         }
         std::fs::remove_file(&file).unwrap();
-        if stops {
-            tokio::time::timeout(HANG, near.app().hold.reached())
-                .await
-                .expect("PRECONDITION: Holon deletes a line");
-            if step == Step::GoesWithASyncInside {
-                let reached = near.dial(&tree).await;
-                assert_eq!(
-                    reached, "1",
-                    "PRECONDITION: the sync reaches the other device"
-                );
+        tokio::select! {
+            () = near.notice_of_gone(&file, true) => {}
+            () = near.app().hold.reached() => {
+                if step == Step::GoesWithASyncInside {
+                    let reached = near.dial(&tree).await;
+                    assert_eq!(reached, "1", "PRECONDITION: the sync reaches the other device");
+                }
+                near.app().hold.release();
             }
-            near.app().hold.release();
         }
-        let began = Instant::now();
-        while near.rows().await.contains_key("block:note-1") {
-            if began.elapsed() > Duration::from_secs(20) {
-                return "never".to_string();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        format!("{}ms", began.elapsed().as_millis())
     };
     let typing = async {
         for typed in 1.. {
             if step != Step::GoesWhileTyping {
                 break;
             }
-            if let Err(e) = far.edit("note-2", &format!("Typed {typed}")).await {
-                println!("S1-TYPING edit {typed} on the other device: {e:#}");
-                break;
-            }
+            far.edit("note-2", &format!("Typed {typed}"))
+                .await
+                .unwrap_or_else(|e| panic!("edit {typed} on the other device: {e:#}"));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         std::future::pending::<()>().await;
     };
-    let gone_after = tokio::select! {
-        gone = gone => gone,
+    tokio::select! {
+        () = gone => {}
         () = typing => unreachable!("the typing does not end"),
-    };
+    }
+
+    let mut texts = BTreeMap::from([("note-2", "Edited there while away")]);
+    far.edit("note-2", texts["note-2"])
+        .await
+        .expect("the other device edits");
+    if step != Step::GoesBackChanged {
+        texts.insert("note-1", "Edited here while away");
+        near.edit("note-1", texts["note-1"])
+            .await
+            .expect("an edit without a file");
+    }
     let dials_away = exchange(&a, &b, &tree).await;
     let away = (a.held(lines).await, b.held(lines).await);
-    let file_away = !file.exists();
+    let is_away = !file.exists();
     if step == Step::GoesRestartBack {
         let near = if recipients_file { &mut b } else { &mut a };
         near.restart().await;
         near.watcher_reads("two").await;
+        near.quiet().await;
+        near.notice_of_gone(&file, true).await;
+        assert!(!file.exists(), "the start wrote the file again");
     }
+    let near = if recipients_file { &b } else { &a };
+    let far = if recipients_file { &a } else { &b };
+    let text = match step {
+        Step::GoesBackChanged => {
+            texts.insert("note-1", "Changed in the file");
+            text.replacen("* First note", "* Changed in the file", 1)
+        }
+        _ => text,
+    };
     if step != Step::Stays {
         std::fs::write(&file, &text).unwrap();
+        near.notice_of_gone(&file, false).await;
     }
     let dials_back = exchange(&a, &b, &tree).await;
     let back = (a.held(lines).await, b.held(lines).await);
-    a.collect_notices();
-    b.collect_notices();
-
     println!(
-        "S1 {shared:?} file-of={} {step:?} lines={} gone-after={gone_after} | away {file_away}: A {} B {} [{dials_away}] | back: A {} B {} [{dials_back}] | notices A {} B {}",
-        if recipients_file { "B" } else { "A" },
+        "S1 {shared:?} file-of={} {step:?} lines={} | away {is_away}: A {} B {} [{dials_away}] | back: A {} B {} [{dials_back}]",
+        near.name,
         lines.len(),
         away.0.short(),
         away.1.short(),
         back.0.short(),
         back.1.short(),
-        a.raised.len(),
-        b.raised.len(),
     );
-    for device in [&a, &b] {
-        for notice in &device.raised {
-            println!("S1-NOTICE {} {notice}", device.name);
-        }
-        for (path, text) in device.files().into_iter().filter(|_| more == 0) {
-            println!("S1-FILE {} {} {text:?}", device.name, path.display());
-        }
-    }
-    let (far_back, far) = if recipients_file {
-        (&back.0, &a)
-    } else {
-        (&back.1, &b)
-    };
-    if far_back.rows.contains("note-2") {
-        far.edit("note-2", "Edited after")
-            .await
-            .expect("the other device edits");
-        let dials = exchange(&a, &b, &tree).await;
-        let near = if recipients_file { &b } else { &a };
-        let arrived = near.rows().await.get("block:note-2").cloned();
-        println!("S1-AFTER an edit on the other device is here as {arrived:?} [{dials}]");
-    }
     assert!(
         back.0 == whole && back.1 == whole,
         "LINES LOST: A {:?}, B {:?}",
         back.0.short(),
         back.1.short()
+    );
+    assert_eq!(is_away, step != Step::Stays, "Holon wrote the file again");
+    for held in [&away.0, &away.1] {
+        assert!(
+            held.loro == whole.loro && held.rows == whole.rows,
+            "lines go while the file is away: {}",
+            held.short()
+        );
+    }
+    for device in [&a, &b] {
+        let rows = device.rows().await;
+        let files = device.files();
+        for (line, text) in &texts {
+            assert_eq!(
+                rows[&format!("block:{line}")],
+                *text,
+                "{line} on {}",
+                device.name
+            );
+            assert!(
+                files
+                    .values()
+                    .any(|file| file.contains(&format!("* {text}\n"))),
+                "no file of {} holds {text:?}: {files:?}",
+                device.name
+            );
+        }
+    }
+    far.edit("note-2", "Edited there after")
+        .await
+        .expect("the other device edits");
+    exchange(&a, &b, &tree).await;
+    assert_eq!(
+        near.rows().await["block:note-2"],
+        "Edited there after",
+        "the share goes on"
     );
 }
 
@@ -646,6 +732,29 @@ fn run(test: impl Future<Output = ()>) {
         .build()
         .unwrap()
         .block_on(test);
+}
+
+/// The control of [`Step::PageAroundGoes`]: beside a share, a page without one
+/// goes with its file, on this device only.
+#[test]
+fn a_page_without_a_share_goes_with_its_file() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (a, b, _, whole) = devices_with_a_share(&root, Shared::Page, 0).await;
+        b.watcher_reads("one").await;
+        b.quiet().await;
+        std::fs::remove_file(b.vault().join("Watched one.org")).unwrap();
+        let began = Instant::now();
+        let line = "Read by the watcher one".to_string();
+        while b.rows().await.values().any(|text| *text == line) {
+            assert!(began.elapsed() < HANG, "the page stays without its file");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        b.quiet().await;
+        let lines = &Shared::Page.lines(0);
+        assert!(a.held(lines).await == whole && b.held(lines).await == whole);
+    });
 }
 
 /// A person deletes the shared page in Holon on one device while the other
@@ -723,6 +832,337 @@ async fn a_delete_in_holon_stays_here(shared: Shared, recipient_deletes: bool, m
     );
 }
 
+/// What else happens around a file that goes and comes back unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Around {
+    /// It goes while Holon is closed on that device.
+    GoesWhileClosed,
+    /// It went and came back once before, and nobody edited anything.
+    WentBefore,
+    /// The other person gives the page another name while the file is away.
+    Renamed,
+    /// The same, and this device starts again before the file is back.
+    RenamedThenRestart,
+    /// It comes back under another name.
+    BackElsewhere,
+    /// The same, and this device starts again before the file is back.
+    BackElsewhereAfterRestart,
+}
+
+async fn lines_stay_around(shared: Shared, recipients_file: bool, around: Around) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (mut a, mut b, tree, whole) = devices_with_a_share(&root, shared, 0).await;
+    let lines = &shared.lines(0);
+    let (near, far) = if recipients_file {
+        (&mut b, &a)
+    } else {
+        (&mut a, &b)
+    };
+    near.watcher_reads("one").await;
+    near.quiet().await;
+    let (file, text) = near.home_of("note-1");
+    if around == Around::WentBefore {
+        std::fs::remove_file(&file).unwrap();
+        near.notice_of_gone(&file, true).await;
+        std::fs::write(&file, &text).unwrap();
+        near.notice_of_gone(&file, false).await;
+        near.quiet().await;
+    }
+
+    if around == Around::GoesWhileClosed {
+        near.stop().await;
+        std::fs::remove_file(&file).unwrap();
+        near.start().await;
+    } else {
+        std::fs::remove_file(&file).unwrap();
+    }
+    near.notice_of_gone(&file, true).await;
+    far.edit("note-2", "Edited there while away")
+        .await
+        .expect("the other device edits");
+    let renames = matches!(around, Around::Renamed | Around::RenamedThenRestart);
+    if renames {
+        far.edit("notes-page", "Renamed there")
+            .await
+            .expect("the other device renames the page");
+    }
+    exchange(near, far, &tree).await;
+    if matches!(
+        around,
+        Around::RenamedThenRestart | Around::BackElsewhereAfterRestart
+    ) {
+        near.restart().await;
+        near.quiet().await;
+        near.notice_of_gone(&file, true).await;
+    }
+    let holds_a_line = |text: &String| text.contains(":ID: note-1\n");
+    assert!(
+        !near.files().values().any(holds_a_line),
+        "Holon wrote the page a file while its file is away: {:?}",
+        near.files().keys()
+    );
+
+    let back_at = match around {
+        Around::BackElsewhere | Around::BackElsewhereAfterRestart => {
+            file.with_file_name("Put back here.org")
+        }
+        _ => file.clone(),
+    };
+    std::fs::write(&back_at, &text).unwrap();
+    near.notice_of_gone(&file, false).await;
+    exchange(near, far, &tree).await;
+    let (here, there) = (near.held(lines).await, far.held(lines).await);
+    assert!(
+        here == whole && there == whole,
+        "LINES LOST: here {}, there {}",
+        here.short(),
+        there.short()
+    );
+    let (home, now) = near.home_of("note-1");
+    println!(
+        "S4 {shared:?} {around:?}: {} -> {}",
+        file.display(),
+        home.display()
+    );
+    assert!(
+        now.contains("* Edited there while away\n"),
+        "the file holds the edit made meanwhile: {now}"
+    );
+    for device in [&*near, far] {
+        let rows = device.rows().await;
+        assert_eq!(rows["block:note-1"], "First note", "on {}", device.name);
+        assert_eq!(
+            rows["block:note-2"], "Edited there while away",
+            "on {}",
+            device.name
+        );
+        if renames {
+            assert_eq!(rows[PAGE], "Renamed there", "on {}", device.name);
+        }
+    }
+    far.edit("note-2", "Edited there after")
+        .await
+        .expect("the other device edits");
+    exchange(near, far, &tree).await;
+    assert!(
+        near.home_of("note-1").1.contains("* Edited there after\n"),
+        "the share goes on, and into the file"
+    );
+}
+
+macro_rules! arounds {
+    ($($name:ident: $shared:ident, $recipient:literal, $around:ident;)*) => {
+        $(#[test]
+        fn $name() {
+            run(lines_stay_around(Shared::$shared, $recipient, Around::$around));
+        })*
+    };
+}
+
+arounds! {
+    page_of_the_owner_goes_while_closed: Page, false, GoesWhileClosed;
+    page_of_the_recipient_goes_while_closed: Page, true, GoesWhileClosed;
+    block_of_the_owner_goes_while_closed: Block, false, GoesWhileClosed;
+    block_of_the_recipient_goes_while_closed: Block, true, GoesWhileClosed;
+    page_of_the_owner_went_before: Page, false, WentBefore;
+    page_of_the_recipient_went_before: Page, true, WentBefore;
+    block_of_the_recipient_went_before: Block, true, WentBefore;
+    page_of_the_owner_renamed: Page, false, Renamed;
+    page_of_the_recipient_renamed: Page, true, Renamed;
+    page_of_the_owner_renamed_then_restart: Page, false, RenamedThenRestart;
+    page_of_the_recipient_renamed_then_restart: Page, true, RenamedThenRestart;
+    page_of_the_owner_back_elsewhere: Page, false, BackElsewhere;
+    page_of_the_recipient_back_elsewhere: Page, true, BackElsewhere;
+    block_of_the_recipient_back_elsewhere: Block, true, BackElsewhere;
+    page_of_the_recipient_back_elsewhere_after_restart: Page, true, BackElsewhereAfterRestart;
+}
+
+/// The page leaves Holon while its file is away: the notice ends, the other
+/// person keeps each line, and Holon keeps no record of the file.
+async fn page_leaves_while_its_file_is_away(entity: &str, op: &str, restarts: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (a, mut b, tree, whole) = devices_with_a_share(&root, Shared::Page, 0).await;
+    b.watcher_reads("one").await;
+    b.quiet().await;
+    let (file, _) = b.home_of("note-1");
+    assert!(b.records(&file).await, "PRECONDITION: Holon has a record");
+    std::fs::remove_file(&file).unwrap();
+    b.notice_of_gone(&file, true).await;
+    if restarts {
+        b.restart().await;
+        b.notice_of_gone(&file, true).await;
+        assert!(b.records(&file).await, "the record of a shared page stays");
+    }
+    b.op(entity, op, &[("id", PAGE)]).await;
+    b.notice_of_gone(&file, false).await;
+    exchange(&a, &b, &tree).await;
+    let lines = &Shared::Page.lines(0);
+    assert_eq!(
+        a.held(lines).await,
+        whole,
+        "the other person keeps the page"
+    );
+    assert_eq!(b.held(lines).await.short(), "loro 0 rows 0 files 0");
+    b.quiet().await;
+    assert!(!b.records(&file).await, "the record goes with the page");
+    b.restart().await;
+    b.quiet().await;
+    assert!(!b.records(&file).await, "the record came back");
+    assert_eq!(b.held(lines).await.short(), "loro 0 rows 0 files 0");
+}
+
+#[test]
+fn page_deleted_in_holon_while_its_file_is_away() {
+    run(page_leaves_while_its_file_is_away(
+        "block",
+        "delete_subtree",
+        false,
+    ));
+}
+
+#[test]
+fn page_deleted_in_holon_while_its_file_is_away_restart() {
+    run(page_leaves_while_its_file_is_away(
+        "block",
+        "delete_subtree",
+        true,
+    ));
+}
+
+#[test]
+fn share_ends_while_its_file_is_away() {
+    run(page_leaves_while_its_file_is_away("tree", "unshare", false));
+}
+
+#[test]
+fn share_ends_while_its_file_is_away_restart() {
+    run(page_leaves_while_its_file_is_away("tree", "unshare", true));
+}
+
+/// A page above a share stays when its file goes. The share ends while the file
+/// is away: the page keeps its lines and the edits made meanwhile.
+#[test]
+fn share_below_a_page_ends_while_its_file_is_away() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (a, mut b, tree, whole) = devices_with_a_share(&root, Shared::Page, 0).await;
+        b.watcher_reads("one").await;
+        b.quiet().await;
+        let (file, text) = b.home_of("own-inbox");
+        std::fs::remove_file(&file).unwrap();
+        b.notice_of_gone(&file, true).await;
+        b.edit("own-inbox", "Edited while away")
+            .await
+            .expect("an edit of the page");
+        b.op("tree", "unshare", &[("id", PAGE)]).await;
+        exchange(&a, &b, &tree).await;
+        b.quiet().await;
+        let row_of = async |b: &Device| b.rows().await.get(INBOX).cloned();
+        b.restart().await;
+        b.quiet().await;
+        let kept = row_of(&b).await;
+        assert_eq!(kept.as_deref(), Some("Edited while away"), "after a start");
+        if !file.exists() {
+            std::fs::write(&file, &text).unwrap();
+        }
+        b.notice_of_gone(&file, false).await;
+        b.quiet().await;
+        let kept = row_of(&b).await;
+        assert_eq!(kept.as_deref(), Some("Edited while away"), "file back");
+        let now = std::fs::read_to_string(&file).unwrap();
+        assert!(now.contains("* Edited while away\n"), "in the file: {now}");
+        assert_eq!(a.held(&Shared::Page.lines(0)).await, whole);
+    });
+}
+
+/// A new file that is not the page of the missing file is no rename of it.
+#[test]
+fn another_new_file_is_not_the_missing_one() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (a, b, _, whole) = devices_with_a_share(&root, Shared::Page, 0).await;
+        b.watcher_reads("one").await;
+        b.quiet().await;
+        let (file, text) = b.home_of("note-1");
+        std::fs::remove_file(&file).unwrap();
+        b.notice_of_gone(&file, true).await;
+        let new = |name: &str, head: &str| {
+            let text = format!("{head}* New in {name}\n");
+            std::fs::write(file.with_file_name(format!("{name}.org")), text).unwrap();
+        };
+        new("Other id", ":PROPERTIES:\n:ID: other-page\n:END:\n");
+        new("No id", "");
+        b.watcher_reads("two").await;
+        b.quiet().await;
+        let rows = b.rows().await;
+        for name in ["Other id", "No id"] {
+            let line = format!("New in {name}");
+            assert!(
+                rows.values().any(|text| *text == line),
+                "{line} is not read"
+            );
+        }
+        b.notice_of_gone(&file, true).await;
+        assert!(!file.exists(), "Holon wrote the file again");
+        let lines = &Shared::Page.lines(0);
+        let here = b.held(lines).await;
+        assert_eq!((&here.loro, &here.rows), (&whole.loro, &whole.rows));
+        assert_eq!(a.held(lines).await, whole);
+        std::fs::write(&file, &text).unwrap();
+        b.notice_of_gone(&file, false).await;
+        b.quiet().await;
+        assert_eq!(b.held(lines).await, whole);
+    });
+}
+
+/// Holon stops after it noted the first file of a page and before it wrote it:
+/// this file is not gone, and the next start writes it.
+#[cfg(feature = "crash-injection")]
+#[test]
+fn first_file_of_a_share_comes_after_a_stop() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let a = Device::new(&root, "a", "Notes.org", &notes_org(0)).await;
+        let mut b = Device::new(&root, "b", "Inbox.org", INBOX_ORG).await;
+        let asked = [("id", PAGE), ("retention", "none")];
+        let answer = a
+            .op("tree", "share_subtree", &asked)
+            .await
+            .expect("a response");
+        // The answer holds a secret, so no message prints it.
+        let answer: serde_json::Value = serde_json::from_str(&answer).expect("JSON");
+        a.quiet().await;
+        b.quiet().await;
+        holon_filesystem::crash_injection::arm("before_write_back");
+        let ticket = answer["ticket"].as_str().expect("a ticket");
+        let accept = [("parent_id", INBOX), ("ticket", ticket)];
+        b.op("tree", "accept_shared_subtree", &accept).await;
+        let began = Instant::now();
+        while holon_filesystem::crash_injection::armed().is_some() {
+            assert!(
+                began.elapsed() < HANG,
+                "PRECONDITION: the first write starts"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let holds_a_line = |text: &String| text.contains(":ID: note-1\n");
+        b.quiet().await;
+        assert!(
+            !b.files().values().any(holds_a_line),
+            "PRECONDITION: Holon stopped before the first write"
+        );
+        b.restart_unsettled().await;
+        b.quiet().await;
+        let (_, text) = b.home_of("note-1");
+        assert!(text.contains(":ID: note-2\n"), "the whole page: {text}");
+    });
+}
+
 macro_rules! deletes {
     ($($name:ident: $shared:ident, $recipient:literal, $more:literal;)*) => {
         $(#[test]
@@ -742,8 +1182,9 @@ deletes! {
 }
 
 macro_rules! cases {
-    ($($name:ident: $shared:ident, $recipients_file:literal, $step:ident, $more:literal;)*) => {
+    ($($(#[$known_red:meta])? $name:ident: $shared:ident, $recipients_file:literal, $step:ident, $more:literal;)*) => {
         $(#[test]
+        $(#[$known_red])?
         fn $name() {
             check(Shared::$shared, $recipients_file, Step::$step, $more);
         })*
@@ -751,6 +1192,16 @@ macro_rules! cases {
 }
 
 cases! {
+    // `should_panic` marks a known fault: a file of a shared block that is not as
+    // Holon last read it is neither read nor written.
+    page_of_the_owner_goes_back_changed: Page, false, GoesBackChanged, 0;
+    page_of_the_recipient_goes_back_changed: Page, true, GoesBackChanged, 0;
+    #[should_panic(expected = "note-1 on ")]
+    block_of_the_owner_goes_back_changed: Block, false, GoesBackChanged, 0;
+    #[should_panic(expected = "note-1 on ")]
+    block_of_the_recipient_goes_back_changed: Block, true, GoesBackChanged, 0;
+    page_around_a_page_goes: Page, true, PageAroundGoes, 0;
+    page_around_a_block_goes: Block, true, PageAroundGoes, 0;
     page_of_the_owner_goes_with_a_sync_inside: Page, false, GoesWithASyncInside, 0;
     page_of_the_owner_goes_with_a_stop: Page, false, GoesWithAStop, 0;
     page_of_the_recipient_goes_with_a_sync_inside: Page, true, GoesWithASyncInside, 0;
@@ -784,10 +1235,74 @@ cases! {
     page_of_the_recipient_typing: Page, true, GoesWhileTyping, 0;
     page_of_the_owner_typing_300: Page, false, GoesWhileTyping, 300;
     page_of_the_recipient_typing_300: Page, true, GoesWhileTyping, 300;
+    #[should_panic(expected = "no file of a holds")]
     block_of_the_owner_typing_300: Block, false, GoesWhileTyping, 300;
+    #[should_panic(expected = "no file of b holds")]
     block_of_the_recipient_typing_300: Block, true, GoesWhileTyping, 300;
     page_of_the_owner_typing_1000: Page, false, GoesWhileTyping, 1000;
     page_of_the_recipient_typing_1000: Page, true, GoesWhileTyping, 1000;
+    #[should_panic(expected = "no file of a holds")]
     block_of_the_owner_typing_1000: Block, false, GoesWhileTyping, 1000;
+    #[should_panic(expected = "no file of b holds")]
     block_of_the_recipient_typing_1000: Block, true, GoesWhileTyping, 1000;
+}
+
+/// A changed file of a shared block is not read. The line that a person changed
+/// in it stays there, also after a restart, and nobody loses a line in Holon.
+async fn changed_file_of_a_shared_block_keeps_its_line(recipients_file: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (mut a, mut b, tree, whole) = devices_with_a_share(&root, Shared::Block, 0).await;
+    let lines = &Shared::Block.lines(0);
+    let (near, far) = if recipients_file {
+        (&mut b, &a)
+    } else {
+        (&mut a, &b)
+    };
+    near.watcher_reads("one").await;
+    near.quiet().await;
+    let (file, text) = near.home_of("note-1");
+    std::fs::remove_file(&file).unwrap();
+    near.notice_of_gone(&file, true).await;
+    let changed = text.replacen("* First note", "* Changed in the file", 1);
+    std::fs::write(&file, &changed).unwrap();
+    near.notice_of_gone(&file, false).await;
+    far.edit("note-2", "Edited there after")
+        .await
+        .expect("the other device edits");
+    exchange(near, far, &tree).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), changed);
+    near.restart_unsettled().await;
+    near.watcher_reads("two").await;
+    near.quiet().await;
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        changed,
+        "after the restart"
+    );
+    for device in [&*near, far] {
+        let held = device.held(lines).await;
+        assert!(
+            held.loro == whole.loro && held.rows == whole.rows,
+            "LINES LOST on {}: {}",
+            device.name,
+            held.short()
+        );
+        assert_eq!(
+            device.rows().await["block:note-2"],
+            "Edited there after",
+            "on {}",
+            device.name
+        );
+    }
+}
+
+#[test]
+fn changed_file_of_a_shared_block_keeps_its_line_owner() {
+    run(changed_file_of_a_shared_block_keeps_its_line(false));
+}
+
+#[test]
+fn changed_file_of_a_shared_block_keeps_its_line_recipient() {
+    run(changed_file_of_a_shared_block_keeps_its_line(true));
 }
