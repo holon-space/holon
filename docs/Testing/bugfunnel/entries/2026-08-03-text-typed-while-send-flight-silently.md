@@ -3,7 +3,8 @@ id: 2026-08-03-text-typed-while-send-flight-silently
 date: 2026-08-03
 gap: COVERAGE
 secondary: null
-status: OPEN
+model: UNMODELLED
+status: FIXED
 summary: >-
   Text typed WHILE a send is in flight is silently destroyed when the ack
   lands: the `Ok(Ok(Delivery::Proven))` arm in
@@ -37,6 +38,8 @@ the new text survives.
 
 ## Remedy
 
-OPEN 2026-08-03 — diagnosis only. Fix direction: clear the draft only if it
-still equals the submitted text (snapshot-compare at dispatch), keep the
-re-mint unconditional.
+FIXED. At Enter the text leaves the box and goes into the node's `Outbox`, so an
+answer never touches what is typed after it. Test:
+`typed_text_outlives_every_answer` (window test `input_box_windowed`). See
+`2026-12-25-a-refused-chat-message-and-the-next-one-go-out-as-one-text` for the
+other answers.
