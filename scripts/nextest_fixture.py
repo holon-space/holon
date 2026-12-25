@@ -120,27 +120,29 @@ def ran_tests(output):
             for indent, s, t in found if len(indent) + len(s) == 12]
 
 
-# A `cargo` that stands in for nextest: prints $FAKE_DIR/before, blocks until the test writes and closes the fifo
-# $FAKE_DIR/release, then prints $FAKE_DIR/after.
+# A `cargo` that stands in for nextest: prints $FAKE_DIR/before, blocks until the test writes one byte into the
+# fifo $FAKE_DIR/release, then prints $FAKE_DIR/after. A planted fault puts its own code at `first` and `block`.
+READ_ONE_BYTE = 'open(os.path.join(d, "release"), "rb", buffering=0).read(1)'
 FAKE_CARGO = """#!/usr/bin/env python3
-import os, sys
+import os, sys, time
 d = os.environ["FAKE_DIR"]
+{first}
 out = sys.stdout.buffer
 out.write(open(os.path.join(d, "before"), "rb").read())
 out.flush()
-open(os.path.join(d, "release"), "rb").read()
+{block}
 out.write(open(os.path.join(d, "after"), "rb").read())
 out.flush()
 """
 
 
-def fake_cargo(d, before, after):
+def fake_cargo(d, before, after, first="", block=READ_ONE_BYTE):
     """A dir to put first on PATH whose `cargo` prints `before`, blocks on the fifo `d/release`, then prints `after`."""
     (d / "bin").mkdir(parents=True)
     (d / "before").write_bytes(before)
     (d / "after").write_bytes(after)
     os.mkfifo(d / "release")
     cargo = d / "bin" / "cargo"
-    cargo.write_text(FAKE_CARGO)
+    cargo.write_text(FAKE_CARGO.format(first=first, block=block))
     cargo.chmod(0o755)
     return d / "bin"
