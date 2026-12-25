@@ -627,8 +627,9 @@ pub enum SaveExport<'a> {
     /// A snapshot without the history before its frontiers (see
     /// [`LoroDocument::export_compact_snapshot`]).
     CompactSnapshot,
-    /// A snapshot without the history below both this version and the doc's
-    /// own; a full snapshot when that trims nothing new.
+    /// A snapshot cut at the newest op in both this version and the doc's own
+    /// that every later op builds on; a full snapshot when that trims nothing
+    /// new.
     CompactSnapshotBelow(&'a loro::VersionVector),
     UpdatesSince(&'a loro::VersionVector),
 }
