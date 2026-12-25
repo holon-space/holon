@@ -171,7 +171,7 @@ pub(super) fn drawer_toggle_widget(
         .flex_shrink_0()
         .h_full()
         .cursor_col_resize()
-        .hover(|s| s.bg(gpui::rgba(0x00000018)))
+        .hover(|s| s.bg(tc(ctx, |t| t.foreground).opacity(0.09)))
         .on_mouse_down(gpui::MouseButton::Left, move |ev, window, cx| {
             cx.default_global::<SidebarResizeState>().active = Some(SidebarResize {
                 block_id: bid_down.clone(),

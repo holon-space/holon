@@ -11,8 +11,11 @@
 //! not, because a paint pass has no error widget to render.
 
 use holon_api::theme_token::ThemeToken;
+use holon_frontend::theme::BODY_TEXT_CONTRAST_FLOOR;
+use holon_frontend::theme::contrast_ratio;
 
 use super::prelude::*;
+use crate::geometry::hsla_to_rgba8;
 
 /// The active holon theme's `primaryMuted`. `gpui_component`'s theme has no
 /// slot for it, so `apply_holon_theme` (`frontends/gpui/src/lib.rs`) sets it
@@ -80,7 +83,38 @@ pub(crate) fn optional_colour_prop(ctx: &GpuiRenderContext, name: Option<&str>) 
     Some(theme_token_color(ctx, theme_token_from_prop(name)))
 }
 
-/// The packed `0xRRGGBBAA` form the tint blenders operate on (`card`, `board`).
+/// Strongest share of an accent in a tinted ground, in percent.
+const MAX_TINT_PERCENT: u32 = 15;
+
+/// `base` made opaque, with the strongest tint of `accent` on which each of
+/// `texts` still clears [`BODY_TEXT_CONTRAST_FLOOR`]. No tint when a text
+/// misses the floor on `base` itself.
+pub(crate) fn readable_tint(base: Hsla, accent: Hsla, texts: [Hsla; 2]) -> Hsla {
+    let base = base.alpha(1.0);
+    (1..=MAX_TINT_PERCENT)
+        .rev()
+        .map(|percent| base.blend(accent.opacity(percent as f32 / 100.0)))
+        // The screen holds 8 bits per channel, and a translucent text is
+        // blended over those.
+        .map(|ground| crate::rgba8_to_hsla(hsla_to_rgba8(ground)))
+        .find(|ground| {
+            texts.iter().all(|text| {
+                let [text, ground] = [ground.blend(*text), *ground].map(hsla_to_rgba8);
+                contrast_ratio(text, ground) >= BODY_TEXT_CONTRAST_FLOOR
+            })
+        })
+        .unwrap_or(base)
+}
+
+/// Text that clears the body-text floor on `fill`, whatever theme colour that
+/// is.
+pub(crate) fn text_on(fill: Hsla) -> Hsla {
+    crate::rgba8_to_hsla(holon_frontend::theme::muted_on_selection(hsla_to_rgba8(
+        fill,
+    )))
+}
+
+/// The packed `0xRRGGBBAA` form the tint blender of `card` operates on.
 ///
 /// One packing helper rather than the three copies that each kept their own
 /// rounding and their own hardcoded default.

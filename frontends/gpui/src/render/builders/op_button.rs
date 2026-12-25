@@ -409,7 +409,7 @@ fn choice_row(
         .cursor_pointer()
         .text_size(px(13.0))
         .text_color(fg)
-        .hover(|s| s.bg(accent).text_color(gpui::rgb(0xffffff)))
+        .hover(|s| s.bg(accent).text_color(super::theme::text_on(accent)))
         .child(choice.label)
         .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
             let intent = popup_click.update(cx, |p, _cx| {

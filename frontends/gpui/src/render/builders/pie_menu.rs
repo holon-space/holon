@@ -101,7 +101,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
                 .cursor_pointer()
                 .text_xs()
                 .text_color(text_color)
-                .hover(|s| s.bg(accent).text_color(gpui::rgb(0xffffff)))
+                .hover(|s| s.bg(accent).text_color(super::theme::text_on(accent)))
                 .child(abbreviate(&display_name))
                 .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
                     if let Some(intent) = intent_template.clone() {

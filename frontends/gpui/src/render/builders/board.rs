@@ -29,7 +29,6 @@ const CARD_BORDER_RADIUS_PX: f32 = 6.0;
 const CARD_PAD_X_PX: f32 = 12.0;
 const CARD_PAD_Y_PX: f32 = 8.0;
 const CARD_GAP_INNER_PX: f32 = 4.0;
-const CARD_BG: u32 = 0x2A2A27FF;
 
 /// Visual snapshot of a single text child of a `card(...)` view model.
 #[derive(Clone)]
@@ -100,20 +99,6 @@ impl CardOffer {
 
 /// The offers of the persisted cards this render shows, by row id.
 type BoardOffers = std::sync::Arc<HashMap<EntityUri, CardOffer>>;
-
-/// Tint `base` toward `accent` at ~15% blend. Mirrors `card.rs::tint_rgba` so
-/// drag/drop and non-drag card visuals stay aligned.
-fn tint_rgba(accent: u32, base: u32) -> gpui::Hsla {
-    let mix = |shift: u32| -> u32 {
-        let ca = ((accent >> shift) & 0xFF) as f32;
-        let cb = ((base >> shift) & 0xFF) as f32;
-        (ca * 0.15 + cb * 0.85) as u32
-    };
-    let r = mix(24);
-    let g = mix(16);
-    let b = mix(8);
-    gpui::rgba((r << 24) | (g << 16) | (b << 8) | 0xFF).into()
-}
 
 fn extract_lines(card_vm: &ReactiveViewModel) -> Vec<CardLine> {
     card_vm
@@ -396,17 +381,17 @@ pub(super) struct CardColours {
     pub(super) muted_text: gpui::Hsla,
 }
 
+/// The ground starts from the page background, so a card stands off its lane,
+/// which paints the sidebar colour.
 pub(super) fn card_colours(cx: &gpui::App, accent: Option<ThemeToken>) -> CardColours {
     let theme = cx.theme();
-    let named = accent.map(|token| super::theme::token_color(cx, token));
+    let stripe = super::theme::token_color(cx, accent.unwrap_or(ThemeToken::Muted));
+    let (text, muted_text) = (theme.foreground, theme.muted_foreground);
     CardColours {
-        ground: tint_rgba(
-            super::theme::packed(named.unwrap_or(theme.muted_foreground)),
-            CARD_BG,
-        ),
-        stripe: named.unwrap_or(theme.primary),
-        text: theme.foreground,
-        muted_text: theme.muted_foreground,
+        ground: super::theme::readable_tint(theme.background, stripe, [text, muted_text]),
+        stripe,
+        text,
+        muted_text,
     }
 }
 

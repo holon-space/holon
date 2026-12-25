@@ -24,6 +24,10 @@
 //!    `foreground` is the pair the old catch-all conflated, so this is the
 //!    assertion that goes red on the defect rather than on a theme change.
 //!
+//! A board card resolves its colours in a paint callback of its own, over cards
+//! it keeps between frames; the last test judges that it follows a theme
+//! change.
+//!
 //! Run: `cargo nextest run -p holon-gpui --features pbt --test
 //! main text_colour_windowed:: -- --test-threads=1`
 //! ⚠ `--test-threads=1` mandatory (gpui `HeadlessAppContext` is not
@@ -37,20 +41,32 @@
 //!   `color: "primary"` paints body foreground while every headless rung and
 //!   every geometry invariant stays green
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_signals::signal::Mutable;
+use gpui::AppContext as _;
+use gpui::Bounds;
 use gpui::Hsla;
+use gpui::Point;
 use gpui::TestAppContext;
+use gpui::WindowBounds;
+use gpui::WindowOptions;
 use gpui::px;
 use gpui::size;
+use gpui_component::theme::Theme;
+use gpui_component::theme::ThemeMode;
 use holon_api::Value;
 use holon_api::theme_token::ThemeToken;
 use holon_frontend::reactive_view_model::ReactiveViewModel;
 use holon_frontend::theme::Rgba8;
+use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::geometry::hsla_to_rgba8;
+use support::BlockTreeRegistry;
 use support::BoundsSnapshot;
+use support::ReactiveFixtureView;
+use support::TestServices;
 use support::render_fixture_sized;
 
 use crate::support;
@@ -210,4 +226,115 @@ fn accent_and_primary_read_two_different_slots(cx: &mut TestAppContext) {
          In this theme the two slots differ; a mapping that conflates them is the defect this \
          rung exists to catch."
     );
+}
+
+/// A board with one card per accent a card can name, and one without.
+fn board_of_accents() -> Arc<ReactiveViewModel> {
+    let cards = std::iter::once("")
+        .chain(ThemeToken::ALL.map(ThemeToken::as_str))
+        .map(|accent| {
+            let props = HashMap::from([("accent".to_string(), Value::String(accent.to_string()))]);
+            ReactiveViewModel::from_widget("card", props)
+                .with_children(vec![ReactiveViewModel::text(format!("accent {accent:?}"))])
+        })
+        .collect();
+    let lane = ReactiveViewModel::from_widget(
+        "board_lane",
+        HashMap::from([("title".to_string(), Value::String("Todo".to_string()))]),
+    )
+    .with_children(cards);
+    Arc::new(
+        ReactiveViewModel::from_widget(
+            "board",
+            HashMap::from([("gap".to_string(), Value::Float(16.0))]),
+        )
+        .with_children(vec![lane]),
+    )
+}
+
+/// Opens a window with the board under the theme that is active now.
+fn open_board(cx: &mut TestAppContext) -> BoundsRegistry {
+    let bounds = BoundsRegistry::new();
+    let window_size = size(px(900.0), px(1200.0));
+    let view = ReactiveFixtureView::with_services_and_bounds(
+        board_of_accents(),
+        TestServices::with_registry_quiescent(Arc::new(BlockTreeRegistry::new())),
+        window_size,
+        bounds.clone(),
+    );
+    cx.update(|cx| {
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: window_size,
+                })),
+                ..Default::default()
+            },
+            |_window, cx| cx.new(|_cx| view),
+        )
+        .expect("open_window failed");
+    });
+    cx.run_until_parked();
+    bounds
+}
+
+/// Text colour and ground of each painted card, by the card's text.
+fn painted_cards(bounds: &BoundsRegistry) -> BTreeMap<String, (Rgba8, Rgba8)> {
+    bounds.flush();
+    let cards: BTreeMap<_, _> = holon_layout_testing::snapshot::snapshot_from_provider(bounds)
+        .of_type("board_card")
+        .map(|info| {
+            (
+                info.displayed_text
+                    .as_ref()
+                    .expect("a card shows its text")
+                    .to_string(),
+                (
+                    info.painted_fg.expect("a card declares its text colour"),
+                    info.painted_bg.expect("a card declares its ground"),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(cards.len(), ThemeToken::ALL.len() + 1, "{cards:?}");
+    cards
+}
+
+/// An open board repaints its cards in the new theme, each as a board that is
+/// opened under that theme paints it.
+///
+/// Not a drawn property: every accent and both directions of the change are
+/// enumerated, and drawn themes are judged on the same colours in
+/// `render/builders/contrast_tests.rs`.
+#[gpui::test]
+fn an_open_board_follows_a_change_of_the_theme(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    for (before, after) in [
+        (ThemeMode::Light, ThemeMode::Dark),
+        (ThemeMode::Dark, ThemeMode::Light),
+    ] {
+        cx.update(|cx| Theme::change(before, None, cx));
+        let open = open_board(cx);
+        let old = painted_cards(&open);
+
+        cx.update(|cx| {
+            Theme::change(after, None, cx);
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+        let followed = painted_cards(&open);
+        let fresh = painted_cards(&open_board(cx));
+
+        assert_eq!(
+            followed, fresh,
+            "open board against fresh board, {before:?} to {after:?}"
+        );
+        for (card, colours) in &followed {
+            assert_ne!(
+                colours, &old[card],
+                "{card} kept its colours, {before:?} to {after:?}"
+            );
+        }
+    }
 }

@@ -171,7 +171,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
         .py(px(6.0))
         .px(px(8.0))
         .rounded(px(6.0))
-        .hover(|s| s.bg(gpui::rgba(0xffffff08)))
+        .hover(|s| s.bg(tc(ctx, |t| t.foreground).opacity(0.03)))
         .child(label_col)
         .child(tracked_value(ctx, &key, input_el, painted))
 }
@@ -382,7 +382,7 @@ fn build_text_field(
             .border_color(tc(ctx, |t| t.border))
             .text_color(text_color)
             .cursor_pointer()
-            .hover(|s| s.bg(gpui::rgba(0xffffff15)))
+            .hover(|s| s.bg(tc(ctx, |t| t.foreground).opacity(0.08)))
             .child(display.clone())
             .on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
                 let services = services.clone();
