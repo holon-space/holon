@@ -4028,17 +4028,8 @@ impl Vault {
         for (at, (old, by)) in &numbered {
             let mut faults = Vec::new();
             let path = self.path(*at);
-            let mut want = want.remove(&path).expect("the page's file");
+            let want = want.remove(&path).expect("the page's file");
             let disk = found.remove(&path).expect("the page is on disk");
-            // Known fault of main: with Loro the text of a block with such a
-            // space stays Holon's, and the outside change is in one copy.
-            let overruled = self.loro
-                && !old.base
-                && (old.space, *by) == (Space::LastLineOfABlock, ChangedBy::File)
-                && disk == old.read(&old.file(*at));
-            if overruled {
-                want = disk.clone();
-            }
             // The file keeps its space until Holon writes it for another
             // change.
             if old.read(&disk) != want {
@@ -4061,15 +4052,9 @@ impl Vault {
                 faults.push(format!("LINE {line:?}"));
             }
             // Only `Both` has a text of Holon that the file never had.
-            let kept = match (*by == ChangedBy::Both && !old.base, overruled) {
-                (true, _) => Some(("* Line of Holon", "HolonEditOverruled")),
-                (_, true) => Some(("* Line of the file", "FileEditOverruled")),
-                _ => None,
-            };
+            let kept = usize::from(*by == ChangedBy::Both && !old.base);
             let copies = self.conflict_copies(*at).await;
-            if copies.len() != usize::from(kept.is_some())
-                || !kept.is_none_or(|(text, _)| copies[0].contains(text))
-            {
+            if copies.len() != kept || !copies.iter().all(|c| c.contains("* Line of Holon")) {
                 faults.push(format!("COPIES {copies:?}"));
             }
             let page = format!("{}.", page(*at));
@@ -4078,9 +4063,7 @@ impl Vault {
                 !name.expect("a name").starts_with(&page)
             });
             let told = self.conditions(*at);
-            if told.len() != usize::from(kept.is_some())
-                || !kept.is_none_or(|(_, notice)| told[0].contains(notice))
-            {
+            if told.len() != kept || !told.iter().all(|t| t.contains("HolonEditOverruled")) {
                 faults.push(format!("NOTICES {told:?}"));
             }
             if !faults.is_empty() {
