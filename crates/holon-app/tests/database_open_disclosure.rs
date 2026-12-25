@@ -8,6 +8,10 @@ use std::sync::Arc;
 
 use holon::api::BackendEngine;
 use holon_api::Value;
+use holon_conditions::Condition;
+use holon_conditions::ConditionBus;
+use holon_conditions::ConditionChange;
+use holon_conditions::ConditionKind;
 use holon_frontend::FrontendSession;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
@@ -23,6 +27,15 @@ const VAULT_ORG: &str = "\
 :ID: rebuild-probe-child
 :END:
 Some text to edit.
+";
+
+/// Its requirement names a block that nobody has.
+const WAITING_TASK_ORG: &str = "\
+* TODO A task that waits
+:PROPERTIES:
+:ID: rebuild-probe-waiting
+:REQUIRES: rebuild-probe-nobody
+:END:
 ";
 
 const DB_FILE: &str = "rebuild.db";
@@ -111,6 +124,18 @@ async fn create_integration_caches(booted: &Booted) {
         )
         .await
         .unwrap_or_else(|e| panic!("{}: {e:#}", bundled.source_path));
+    }
+}
+
+/// Waits for the notice of [`WAITING_TASK_ORG`]. Its view is made after the
+/// boot, so only the notice says that all views stand.
+async fn wait_for_waiting_notice(booted: &Booted) {
+    let mut notices = booted.injector.resolve::<Arc<ConditionBus>>().subscribe();
+    let is_it = |c: &Condition| c.condition_key().kind == ConditionKind::REQUIRED_TARGET_MISSING;
+    let mut stands = notices.current.iter().any(is_it);
+    while !stands {
+        let change = notices.changes.recv().await.expect("read the bus");
+        stands = matches!(&change, ConditionChange::Raised(c) if is_it(c));
     }
 }
 
@@ -249,10 +274,15 @@ async fn a_database_the_engine_cannot_open_is_moved_aside_and_disclosed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upgrade_builds_the_same_views_as_a_fresh_boot() {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("probe.org"), VAULT_ORG).expect("write the probe vault");
+    std::fs::write(
+        dir.path().join("probe.org"),
+        format!("{VAULT_ORG}{WAITING_TASK_ORG}"),
+    )
+    .expect("write the probe vault");
 
     let fresh_views = {
         let first = boot(dir.path(), DB_FILE).await;
+        wait_for_waiting_notice(&first).await;
         let views = views(&first).await;
         holon_app::shutdown_session(&first.injector)
             .await
@@ -286,6 +316,7 @@ async fn an_upgrade_builds_the_same_views_as_a_fresh_boot() {
     }
 
     let upgraded = boot(dir.path(), LATER_DB_FILE).await;
+    wait_for_waiting_notice(&upgraded).await;
     assert_eq!(
         views(&upgraded).await,
         fresh_views,
