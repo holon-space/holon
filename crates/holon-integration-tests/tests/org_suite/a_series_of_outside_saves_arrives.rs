@@ -167,11 +167,6 @@ async fn save(app: &TestEnvironment, text: &str, by_rename: bool) {
         .expect("replace the page's file");
 }
 
-/// Org writes no space at the end of a line, and no empty line at the end.
-fn trimmed(text: &str) -> Vec<&str> {
-    text.trim_end().lines().map(str::trim_end).collect()
-}
-
 async fn wrong_at_rest(app: &TestEnvironment, page: &Page) -> Vec<String> {
     let mut wrong = Vec::new();
     let file = app
@@ -179,9 +174,19 @@ async fn wrong_at_rest(app: &TestEnvironment, page: &Page) -> Vec<String> {
         .read_to_string(&app.org_file_path(FILE))
         .await
         .expect("read the page's file");
-    if trimmed(&file) != trimmed(&page.org()) {
-        wrong.push(format!("FILE holds {file:?}"));
+    // Holon has nothing of its own to write, so each blank stays too, but for
+    // the blanks at the end of the whole text (#2493).
+    let org = page.org();
+    let lines = org.strip_suffix('\n').expect("a last line");
+    let without_end = format!("{}\n", lines.trim_end_matches([' ', '\t']));
+    if file != org && file != without_end {
+        wrong.push(format!("FILE holds {file:?}, not {org:?}"));
     }
+    let bus = app
+        .injector()
+        .expect("injector")
+        .resolve::<Arc<holon_conditions::ConditionBus>>();
+    wrong.extend(bus.current().iter().map(|c| format!("NOTICE {c:?}")));
     let sql = "SELECT content, marks, properties FROM block_raw WHERE id = 'block:session-block'";
     let rows = app.query_sql(sql).await.expect("read the block");
     let row = format!("{:?}", rows[0]);
