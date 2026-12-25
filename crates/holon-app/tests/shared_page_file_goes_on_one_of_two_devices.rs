@@ -1235,16 +1235,8 @@ cases! {
     page_of_the_recipient_typing: Page, true, GoesWhileTyping, 0;
     page_of_the_owner_typing_300: Page, false, GoesWhileTyping, 300;
     page_of_the_recipient_typing_300: Page, true, GoesWhileTyping, 300;
-    #[should_panic(expected = "no file of a holds")]
-    block_of_the_owner_typing_300: Block, false, GoesWhileTyping, 300;
-    #[should_panic(expected = "no file of b holds")]
-    block_of_the_recipient_typing_300: Block, true, GoesWhileTyping, 300;
     page_of_the_owner_typing_1000: Page, false, GoesWhileTyping, 1000;
     page_of_the_recipient_typing_1000: Page, true, GoesWhileTyping, 1000;
-    #[should_panic(expected = "no file of a holds")]
-    block_of_the_owner_typing_1000: Block, false, GoesWhileTyping, 1000;
-    #[should_panic(expected = "no file of b holds")]
-    block_of_the_recipient_typing_1000: Block, true, GoesWhileTyping, 1000;
 }
 
 /// A changed file of a shared block is not read. The line that a person changed

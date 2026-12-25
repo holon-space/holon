@@ -2881,6 +2881,12 @@ impl FileSyncController {
         }
 
         if self.holds_a_share(&document_uri).await? {
+            // A held file has no projection, so only the home of its page says
+            // that the file moved there.
+            let home = self.doc_home.get(&document_uri).cloned();
+            if let Some(home) = home.filter(|h| h != canonical && self.fs.exists(h.as_path_buf())) {
+                return Box::pin(self.on_file_renamed(path, home.as_path_buf())).await;
+            }
             self.leave_away(canonical);
             return Ok(());
         }

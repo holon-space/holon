@@ -6581,14 +6581,7 @@ async fn another_file_at_the_slot_stops_only_its_page(
     let calls = run.v.disclosures.calls().len();
     run.reopen(false).await?;
     let started = scan(&mut run.controller, &run.v).await;
-    // The boot's sweep cannot write the page file past the slot; a real start
-    // goes on after it.
-    let sweep = "the boot's sweep of pages without a file: ";
-    match (page_on_disk, started) {
-        (true, Ok(_)) => {}
-        (false, Err(e)) if e.starts_with(sweep) && e.contains("is in the way") => {}
-        (_, other) => return Err(format!("premise: the start gives {other:?}")),
-    }
+    started.map_err(|e| format!("premise: the start fails: {e}"))?;
     run.the_start_leaves_the_slot(&before.0[&slot], calls)?;
     let edit = format!(":PROPERTIES:\n:ID: {OTHER_PAGE}\n:END:\n#+TITLE: Other\n* other edit\n");
     std::fs::write(run.other_page_path(), edit).map_err(|e| format!("write Other.org: {e}"))?;
@@ -6637,6 +6630,9 @@ async fn another_file_at_the_slot_stops_only_its_page(
         return Err(format!(
             "the notice stays after the file at the slot is gone: {after:?}"
         ));
+    }
+    if run.v.path.exists() != page_on_disk {
+        return Err("Holon wrote the missing file of a share again".to_string());
     }
     run.store_has(1)
 }
@@ -7134,9 +7130,9 @@ async fn a_held_page_is_deleted(
 }
 
 /// The user renames a held file, and Holon reads the new name before the
-/// removal of the old one, which takes the page out of the store. The file then
-/// has the only copy of its text: no discard takes it, and "keep a copy" has
-/// all of it.
+/// removal of the old one. The page is a share, so it stays in the store. Its
+/// file is there under the new name: no notice says that it is gone, and "keep
+/// a copy" has all of the held text.
 ///
 /// Every case of the input space runs, so there is nothing to draw. The spec
 /// has no rename of a held file: no trace.
@@ -7161,10 +7157,16 @@ fn a_renamed_held_file_keeps_the_only_copy_of_its_text() {
                 let _ = scan(&mut run.controller, &run.v).await?;
             }
             let page = EntityUri::block(DOC_ID);
-            if run.v.store.lock().unwrap().contains_key(&page) {
-                return Err("the page is still in the store".to_string());
+            if !run.v.store.lock().unwrap().contains_key(&page) {
+                return Err("the rename took the page out of the store".to_string());
             }
-            run.discard_is_refused(&held).await?;
+            let calls = run.v.disclosures.calls();
+            if calls
+                .iter()
+                .any(|c| c.starts_with("no file for the share "))
+            {
+                return Err(format!("a notice says that the file is gone: {calls:?}"));
+            }
             let (before, calls) = (run.kept_copies()?, run.v.disclosures.calls().len());
             run.fire_exit(0, Exit::Keep.transition()).await?;
             run.kept_once(&before, calls, &BTreeSet::from([held]))
