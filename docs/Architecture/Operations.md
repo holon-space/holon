@@ -157,7 +157,7 @@ An `Ops` entry stores its inverses; a replay runs the stored operations through 
 
 | Method | Purpose |
 |--------|---------|
-| `push(entry)` | Add an entry to the undo stack, clear the redo stack; the letters of one word typed into one field join one entry |
+| `push(entry)` | Add an entry to the undo stack, clear the redo stack; the letters of one word, typed on where the last ones ended, join one entry |
 | `peek_undo()` / `peek_redo()` | Read the next entry without a move |
 | `commit_undo()` / `commit_redo()` | Move the entry to the other stack after its replay |
 | `drop_undo()` / `drop_redo()` | Remove a stale entry |
