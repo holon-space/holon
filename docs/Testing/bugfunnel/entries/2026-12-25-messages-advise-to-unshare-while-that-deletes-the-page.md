@@ -43,6 +43,9 @@ line of a shared block in its file. The notice in the condition list says
 - The notice says where to edit and that the change is still in the file. The
   others say what stopped and warn before unsharing, with one shared sentence,
   `UNSHARING_DELETES`.
+- The desktop window cuts a notice after 320 characters. So the warning is a
+  line of its own in `NestedShareLoaded` and `DuplicateMount`, and it stands
+  before the reason or the list in the pairing refusal and in `mount_role`.
 - `an_edit_of_a_shared_blocks_place_says_what_to_do` reads the notice after an
   edit of the file. The tests named `*_warns_before_unsharing` and the module
   `ending_a_share_is_warned_of` read the others.
@@ -63,7 +66,9 @@ device. Read by hand: each message, operation description and frontend text.
   errors inside the teardown and the revoke of a peer.
 - The description of the operation `unshare` names what it deletes: the mount,
   the rows and the snapshot. It is no advice.
-- Frontends: no text about ending a share.
+- Frontends: the share dialog shows `BEARER_CAPABILITY_WARNING`. It says that
+  who gets the ticket can read and write "until the share is dropped". It is a
+  statement about access and no advice, so it has no warning.
 - About an account and not a share: the revoke advice in `oauth_bootstrap`.
 
 ## Not repaired here

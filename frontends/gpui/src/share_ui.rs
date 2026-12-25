@@ -3694,4 +3694,87 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("not a String"), "msg={msg}");
     }
+
+    /// A notice about ending a share, with ids as long as the product makes
+    /// them: a share id is a UUID, a mount is `block:` and a UUID, a peer is
+    /// the debug form of a key.
+    fn notice_about_ending_a_share() -> impl proptest::strategy::Strategy<Value = Condition> {
+        use proptest::prelude::*;
+        let uuid = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}";
+        let mount = move || uuid.prop_map(|id| format!("block:{id}"));
+        prop_oneof![
+            (uuid, mount()).prop_map(|(subject, mount)| Condition {
+                subject,
+                reason: ConditionKind::NestedShareLoaded { mount },
+            }),
+            (uuid, "[0-9a-f]{64}").prop_map(|(subject, key)| Condition {
+                subject,
+                reason: ConditionKind::BearerTicketEnrollment {
+                    peer: format!("PublicKey({key})"),
+                },
+            }),
+            (uuid, mount(), prop::collection::vec(mount(), 1..4)).prop_map(
+                |(subject, canonical, duplicates)| Condition {
+                    subject,
+                    reason: ConditionKind::DuplicateMount {
+                        canonical,
+                        duplicates,
+                    },
+                }
+            ),
+        ]
+    }
+
+    fn the_toast_shows_the_warning(notice: Condition) {
+        let mut s = ShareUiState::new();
+        s.apply_degraded(notice);
+        let shown = toast_lines(&s.toasts[0]).join("\n");
+        assert!(
+            shown.contains(holon_conditions::condition_detail::UNSHARING_DELETES),
+            "the toast cuts the warning: {shown}"
+        );
+    }
+
+    const A_SHARE: &str = "0b2f6c1e-3d9a-4d52-9d0e-6f3f5a1f7c11";
+    const A_MOUNT: &str = "block:7c1e0b2f-9a3d-4d52-8d0e-1f7c116f3f5a";
+
+    #[test]
+    fn the_toast_about_a_share_in_two_places_shows_the_warning() {
+        the_toast_shows_the_warning(Condition {
+            subject: A_SHARE.into(),
+            reason: ConditionKind::DuplicateMount {
+                canonical: A_MOUNT.into(),
+                duplicates: vec![A_MOUNT.replace("7c1e", "8d2f")],
+            },
+        });
+    }
+
+    #[test]
+    fn the_toast_about_a_share_inside_a_share_shows_the_warning() {
+        the_toast_shows_the_warning(Condition {
+            subject: A_SHARE.into(),
+            reason: ConditionKind::NestedShareLoaded {
+                mount: A_MOUNT.into(),
+            },
+        });
+    }
+
+    #[test]
+    fn the_toast_about_a_ticket_peer_shows_the_warning() {
+        the_toast_shows_the_warning(Condition {
+            subject: A_SHARE.into(),
+            reason: ConditionKind::BearerTicketEnrollment {
+                peer: format!("PublicKey({})", "a".repeat(64)),
+            },
+        });
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn each_toast_about_ending_a_share_shows_the_warning(
+            notice in notice_about_ending_a_share()
+        ) {
+            the_toast_shows_the_warning(notice);
+        }
+    }
 }

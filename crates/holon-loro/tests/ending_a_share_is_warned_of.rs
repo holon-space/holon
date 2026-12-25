@@ -58,7 +58,9 @@ fn a_share_in_two_places_warns() {
         canonical,
         duplicates,
     };
-    warns(&condition(reason, "s")).unwrap();
+    let message = condition(reason, "s");
+    warns(&message).unwrap();
+    assert!(message.contains("Keep all of them"), "{message}");
 }
 
 proptest! {
