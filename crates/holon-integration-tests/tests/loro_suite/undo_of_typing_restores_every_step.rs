@@ -5,6 +5,8 @@
 //! @pbt kind harness
 //! @pbt covers undo-typing-steps — a typed step dropped as stale because its
 //!   text differs from the stored copy only by the spaces the store removes
+//! @pbt covers undo-step-per-place — one undo that takes back the letters of
+//!   two places of a line
 //! @pbt covers stored-form-by-kind — a text stored in the form of another
 //!   kind than the one its block has after the update
 
@@ -164,7 +166,7 @@ impl Steps {
         if held == before {
             return;
         }
-        let (joins, open) = typed_step(self.open, &before, typed);
+        let (joins, open) = typed_step(self.open.as_ref(), &before, typed);
         if joins {
             *self.texts.last_mut().expect("the open run") = held;
         } else {
@@ -722,4 +724,256 @@ fn each_text_is_stored_by_its_kind_with_loro() {
 #[test]
 fn each_text_is_stored_by_its_kind_without_loro() {
     each_text_is_stored_by_its_kind(Mode::SqlOnly);
+}
+
+/// Letters typed key by key at a place, some of them deleted again and typed
+/// on, then one write at a place of its own.
+#[derive(Debug, Clone)]
+struct Round {
+    typed: String,
+    at: usize,
+    deleted: usize,
+    typed_on: String,
+    then: Then,
+    to: usize,
+}
+
+#[derive(Debug, Clone)]
+enum Then {
+    /// A paste, or keys that share a write.
+    Insert(String),
+    /// Two characters give way to others, as an autocorrection does it.
+    Replace(String),
+}
+
+fn round() -> impl Strategy<Value = Round> {
+    let then = prop_oneof![
+        4 => "[A-Z0-9]{1,8}".prop_map(Then::Insert),
+        1 => "[A-Z0-9]{1,4} [A-Z]{1,3}".prop_map(Then::Insert),
+        1 => "[A-Z0-9]{2,3}".prop_map(Then::Replace),
+    ];
+    let deleted = prop_oneof![2 => Just(0), 1 => 1..4usize];
+    (
+        "[a-z0-9]{1,8}",
+        0..60usize,
+        deleted,
+        "[a-z]{0,2}",
+        then,
+        0..60usize,
+    )
+        .prop_map(|(typed, at, deleted, typed_on, then, to)| Round {
+            typed,
+            at,
+            deleted,
+            typed_on,
+            then,
+            to,
+        })
+}
+
+/// The text after each write of `rounds`, the base first. Every write leaves
+/// more than the base, so the walk meets the base only at its end.
+fn texts_of(base: &str, rounds: &[Round]) -> Vec<String> {
+    let mut texts = vec![base.to_string()];
+    let mut write = |change: &dyn Fn(&mut String)| {
+        let mut text = texts.last().expect("the base").clone();
+        change(&mut text);
+        let len = text.len();
+        texts.push(text);
+        len
+    };
+    let mut len = base.len();
+    for round in rounds {
+        let mut caret = round.at % (len + 1);
+        for key in round.typed.chars() {
+            write(&|t| t.insert(caret, key));
+            caret += 1;
+        }
+        for _ in 0..round.deleted.min(round.typed.len() - 1) {
+            caret -= 1;
+            write(&|t| {
+                t.remove(caret);
+            });
+        }
+        for key in round.typed_on.chars() {
+            write(&|t| t.insert(caret, key));
+            caret += 1;
+        }
+        len = write(&|t| match &round.then {
+            Then::Insert(text) => t.insert_str(round.to % (t.len() + 1), text),
+            Then::Replace(text) => {
+                let at = round.to % (t.len() - 1);
+                t.replace_range(at..at + 2, text);
+            }
+        });
+    }
+    texts
+}
+
+/// Every place where an insert that makes `after` of `before` can start.
+fn insert_starts(before: &str, after: &str) -> Vec<usize> {
+    let Some(added) = after.len().checked_sub(before.len()).filter(|n| *n > 0) else {
+        return Vec::new();
+    };
+    (0..=before.len())
+        .filter(|at| after[..*at] == before[..*at] && after[at + added..] == before[*at..])
+        .collect()
+}
+
+/// Whether one undo may take back both writes: `b -> c` goes on where `a -> b`
+/// ended, or both delete.
+fn may_share_a_step(a: &str, b: &str, c: &str) -> bool {
+    if b.len() < a.len() && c.len() < b.len() {
+        return true;
+    }
+    let behind = insert_starts(b, c);
+    insert_starts(a, b)
+        .iter()
+        .any(|start| behind.contains(&(start + b.len() - a.len())))
+}
+
+fn fixed_rounds() -> Vec<(&'static str, Round)> {
+    let round = |typed: &str, deleted, typed_on: &str, then, to| Round {
+        typed: typed.to_string(),
+        at: 4,
+        deleted,
+        typed_on: typed_on.to_string(),
+        then,
+        to,
+    };
+    let insert = |t: &str| Then::Insert(t.to_string());
+    vec![
+        (
+            "paste in front of the line",
+            round("hello", 0, "", insert("ABC"), 0),
+        ),
+        (
+            "paste in front of the word",
+            round("hello", 0, "", insert("ABC"), 4),
+        ),
+        (
+            "paste behind the word",
+            round("hello", 0, "", insert("ABC"), 9),
+        ),
+        (
+            "click into the word, one key",
+            round("hello", 0, "", insert("X"), 6),
+        ),
+        (
+            "Backspace at the end, typing on",
+            round("hello", 2, "y", insert("X"), 0),
+        ),
+        (
+            "autocorrection adds a letter",
+            round("helo", 0, "", insert("l"), 6),
+        ),
+        (
+            "autocorrection replaces letters",
+            round("teh", 0, "", Then::Replace("he".to_string()), 5),
+        ),
+        (
+            "input method completes the word",
+            round("he", 0, "", insert("llo"), 6),
+        ),
+    ]
+}
+
+impl Rig {
+    async fn check_places(
+        &self,
+        source: bool,
+        base: &str,
+        rounds: &[Round],
+        presses: &[bool],
+        borders: &AtomicUsize,
+    ) -> Result<Vec<String>, TestCaseError> {
+        let kind = if source { "source" } else { "text" };
+        let id = self.new_block(kind, base).await;
+        let texts = texts_of(base, rounds);
+        for pair in texts.windows(2) {
+            self.type_text(&id, &pair[0], &pair[1]).await;
+            prop_assert_eq!(&self.held(&id).await, &pair[1], "typed");
+        }
+        let mut undone: Vec<String> = Vec::new();
+        let redo_all = std::iter::repeat_n(false, texts.len());
+        let undo_all = std::iter::repeat_n(true, texts.len());
+        for undo in presses.iter().copied().chain(redo_all).chain(undo_all) {
+            let now = self.held(&id).await;
+            if undo && now != base {
+                prop_assert_eq!(self.press("undo").await, UndoOutcome::Applied);
+                prop_assert_ne!(&self.held(&id).await, &now, "an undo changes the text");
+                undone.push(now);
+            } else if !undo && let Some(want) = undone.pop() {
+                prop_assert_eq!(self.press("redo").await, UndoOutcome::Applied);
+                prop_assert_eq!(&self.held(&id).await, &want, "redo");
+            }
+        }
+        prop_assert_eq!(&self.held(&id).await, base, "all undone");
+        let seen = undone;
+        prop_assert_eq!(seen.first(), texts.last(), "the redos brought all back");
+        for three in texts.windows(3) {
+            if may_share_a_step(&three[0], &three[1], &three[2]) {
+                continue;
+            }
+            Counts::add(borders, 1);
+            prop_assert!(
+                seen.contains(&three[1]),
+                "one undo took back the writes of two places: {:?} was typed, then {:?}; the undos showed {:?}",
+                three[1],
+                three[2],
+                seen
+            );
+        }
+        Ok(seen)
+    }
+}
+
+fn each_place_has_its_own_step(mode: Mode) {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let rig = rt.block_on(Rig::boot(mode));
+    let borders = AtomicUsize::new(0);
+    let mut failed = Vec::new();
+    for (name, round) in fixed_rounds() {
+        match rt.block_on(rig.check_places(false, "one.", &[round], &[true, false], &borders)) {
+            Ok(seen) => println!("STEPS {mode:?} {name}: {seen:?}"),
+            Err(e) => failed.push(format!("{name}\n    {e}")),
+        }
+    }
+    let case = (
+        any::<bool>(),
+        "[a-z]{1,4}[.]([a-z ]{0,5}[a-z])?",
+        prop::collection::vec(round(), 1..4),
+        prop::collection::vec(any::<bool>(), 0..14),
+    );
+    let drawn = TestRunner::new(Config {
+        cases: 96,
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&case, |(source, base, rounds, presses)| {
+        rt.block_on(rig.check_places(source, &base, &rounds, &presses, &borders))
+            .map(drop)
+    });
+    if let Err(e) = drawn {
+        failed.push(format!("drawn: {e}"));
+    }
+    assert!(
+        failed.is_empty(),
+        "{mode:?}: {} reds:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    let n = borders.load(Ordering::Relaxed);
+    println!("COUNT {mode:?} writes that need a step of their own: {n}");
+    assert!(n > 0, "{mode:?}: no write at another place was drawn");
+}
+
+#[test]
+fn undo_of_typing_keeps_the_letters_of_another_place_with_loro() {
+    each_place_has_its_own_step(Mode::Loro);
+}
+
+#[test]
+fn undo_of_typing_keeps_the_letters_of_another_place_without_loro() {
+    each_place_has_its_own_step(Mode::SqlOnly);
 }

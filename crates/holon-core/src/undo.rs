@@ -507,21 +507,30 @@ fn restored_text(value: &Value) -> Option<String> {
 }
 
 /// The mode of an open coalescing group.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 enum GroupMode {
-    Typing,
+    /// The text that the last insert left and the places where it can have
+    /// ended: after "l" typed in
+    /// "hel", the text alone does not tell which "l" is the new one. Sorted.
+    Typing {
+        text: String,
+        ends: Vec<usize>,
+    },
     Deleting,
 }
 
 /// What an `old -> new` edit means for a run of typing. Keys that waited for
 /// each other come joined in one write, which counts like its keys.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 enum EditDelta {
-    /// Alphanumeric chars inserted at one place.
-    InsertAlnum,
-    /// One non-alphanumeric char inserted, alone or behind alphanumeric ones
-    /// (closes the group).
-    InsertOther,
+    /// Alphanumeric chars inserted at one place, or one other char, alone or
+    /// behind alphanumeric ones, which closes the group. `starts` holds every
+    /// place that gives the same text.
+    Insert {
+        starts: Vec<usize>,
+        added: usize,
+        closes: bool,
+    },
     /// Exactly one char deleted.
     DeleteOne,
     /// Anything else (a replacement, an insert across a word border): not
@@ -529,17 +538,38 @@ enum EditDelta {
     Other,
 }
 
+/// How many characters two texts share from their start and from their end.
+fn common_ends(a: &[char], b: &[char]) -> (usize, usize) {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (prefix, suffix)
+}
+
+/// The `starts` in `now` at which typing goes on that left `last`, with its
+/// caret at one of `ends`. Letters of another writer in front of the caret move
+/// it.
+fn going_on(last: &str, ends: &[usize], now: &str, starts: &[usize]) -> Vec<usize> {
+    let last: Vec<char> = last.chars().collect();
+    let now: Vec<char> = now.chars().collect();
+    let (prefix, suffix) = common_ends(&last, &now);
+    let is_caret = |at: &usize| {
+        let behind = now.len() - at;
+        (*at <= prefix && ends.binary_search(at).is_ok())
+            || (behind <= suffix && ends.binary_search(&(last.len() - behind)).is_ok())
+    };
+    starts.iter().copied().filter(is_caret).collect()
+}
+
 /// Classify the character delta between two strings.
 fn classify_delta(old: &str, new: &str) -> EditDelta {
     let o: Vec<char> = old.chars().collect();
     let n: Vec<char> = new.chars().collect();
-    let prefix = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
-    let suffix = o
-        .iter()
-        .rev()
-        .zip(n.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let (prefix, suffix) = common_ends(&o, &n);
     if prefix + suffix < o.len().min(n.len()) {
         return EditDelta::Other;
     }
@@ -552,19 +582,17 @@ fn classify_delta(old: &str, new: &str) -> EditDelta {
     // "the " typed in front of "tree" reads as "he t" one letter further on,
     // so every place that gives the same text counts.
     let added = n.len() - o.len();
-    (o.len() - suffix..=prefix)
-        .find_map(|at| {
-            let (last, letters) = n[at..at + added].split_last()?;
-            letters
-                .iter()
-                .all(|c| c.is_alphanumeric())
-                .then_some(if last.is_alphanumeric() {
-                    EditDelta::InsertAlnum
-                } else {
-                    EditDelta::InsertOther
-                })
-        })
-        .unwrap_or(EditDelta::Other)
+    let starts: Vec<usize> = (o.len() - suffix..=prefix)
+        .filter(|at| n[*at..at + added - 1].iter().all(|c| c.is_alphanumeric()))
+        .collect();
+    match starts.first() {
+        Some(at) => EditDelta::Insert {
+            closes: !n[at + added - 1].is_alphanumeric(),
+            starts,
+            added,
+        },
+        None => EditDelta::Other,
+    }
 }
 
 /// Grouping state for the top-of-stack open group.
@@ -675,37 +703,56 @@ impl UndoStack {
                 .is_some_and(|top| top.precondition == entry.redo_precondition);
             if let Some(open) = &self.open {
                 if open.key == key && continues {
-                    match (open.mode, delta) {
-                        (GroupMode::Typing, EditDelta::InsertAlnum) => {
-                            return self.coalesce(entry, false);
-                        }
-                        (GroupMode::Typing, EditDelta::InsertOther) => {
-                            // non-alnum char included, then group closes
-                            return self.coalesce(entry, true);
+                    match (&open.mode, &delta) {
+                        (
+                            GroupMode::Typing { text, ends },
+                            EditDelta::Insert {
+                                starts,
+                                added,
+                                closes,
+                            },
+                        ) => {
+                            let ends: Vec<usize> = going_on(text, ends, &old_text, starts)
+                                .iter()
+                                .map(|at| at + added)
+                                .collect();
+                            if !ends.is_empty() {
+                                self.coalesce(entry);
+                                self.open = (!closes).then_some(OpenGroup {
+                                    key,
+                                    mode: GroupMode::Typing {
+                                        text: new_text,
+                                        ends,
+                                    },
+                                });
+                                return;
+                            }
                         }
                         (GroupMode::Deleting, EditDelta::DeleteOne) => {
-                            return self.coalesce(entry, false);
+                            return self.coalesce(entry);
                         }
                         _ => {}
                     }
                 }
             }
             // Start a fresh group (the previous one, if any, is now closed).
-            let group_id = self.fresh_group_id(&mut entry);
-            let (mode, keep_open) = match delta {
-                EditDelta::InsertAlnum => (Some(GroupMode::Typing), true),
-                EditDelta::DeleteOne => (Some(GroupMode::Deleting), true),
+            self.fresh_group_id(&mut entry);
+            let mode = match delta {
+                EditDelta::Insert {
+                    starts,
+                    added,
+                    closes: false,
+                } => Some(GroupMode::Typing {
+                    text: new_text,
+                    ends: starts.iter().map(|at| at + added).collect(),
+                }),
+                EditDelta::DeleteOne => Some(GroupMode::Deleting),
                 // A lone non-alnum insert (or non-coalescible edit) is its own
                 // closed entry.
-                _ => (None, false),
+                _ => None,
             };
-            let _ = group_id;
             self.append(entry);
-            self.open = if keep_open {
-                mode.map(|m| OpenGroup { key, mode: m })
-            } else {
-                None
-            };
+            self.open = mode.map(|mode| OpenGroup { key, mode });
             return;
         }
 
@@ -760,9 +807,8 @@ impl UndoStack {
 
     /// Fold `entry` into the open (top) group: extend ops, advance the forward
     /// precondition; keep the original redo precondition, and the original
-    /// inverse when it restores a whole value. `close` marks the group closed
-    /// afterwards (non-alnum boundary).
-    fn coalesce(&mut self, entry: UndoEntry, close: bool) {
+    /// inverse when it restores a whole value.
+    fn coalesce(&mut self, entry: UndoEntry) {
         let top = self
             .undo
             .last_mut()
@@ -777,9 +823,6 @@ impl UndoStack {
             top_inverses.insert(0, inverse.clone());
         }
         top.precondition = entry.precondition;
-        if close {
-            self.open = None;
-        }
     }
 
     /// Open a composite-undo group. Every User-origin [`push`](Self::push)
@@ -1157,11 +1200,17 @@ mod tests_original {
 
     #[test]
     fn classify_delta_cases() {
-        assert_eq!(classify_delta("ab", "abc"), EditDelta::InsertAlnum);
-        assert_eq!(classify_delta("ab", "ab "), EditDelta::InsertOther);
+        let insert = |starts: &[usize], added, closes| EditDelta::Insert {
+            starts: starts.to_vec(),
+            added,
+            closes,
+        };
+        assert_eq!(classify_delta("ab", "abc"), insert(&[2], 1, false));
+        assert_eq!(classify_delta("ab", "abb"), insert(&[1, 2], 1, false));
+        assert_eq!(classify_delta("ab", "ab "), insert(&[2], 1, true));
         assert_eq!(classify_delta("abc", "ab"), EditDelta::DeleteOne);
         assert_eq!(classify_delta("abc", "axc"), EditDelta::Other);
-        assert_eq!(classify_delta("ab", "abcd"), EditDelta::InsertAlnum);
+        assert_eq!(classify_delta("ab", "abcd"), insert(&[2], 2, false));
         assert_eq!(classify_delta("ab", "abc d"), EditDelta::Other);
     }
 
@@ -1530,6 +1579,55 @@ mod joined_keys {
             ..Config::default()
         })
         .run(&typing(), |case| check(&case))
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+    /// Keys of one word, and the letters of another writer that came in
+    /// before each key, in front of the caret or behind it.
+    fn word_beside_another_writer() -> impl Strategy<Value = (Typed, Vec<(bool, String)>)> {
+        let key = ("[a-c1]", (any::<bool>(), "[a-cZ ]{0,3}"));
+        (
+            "[a-c ]{0,4}",
+            "[a-c ]{0,4}",
+            prop::collection::vec(key, 1..6),
+        )
+            .prop_map(|(front, behind, keys)| {
+                let (writes, others) = keys.into_iter().unzip();
+                let word = Typed {
+                    front,
+                    behind,
+                    writes,
+                };
+                (word, others)
+            })
+    }
+
+    #[test]
+    fn letters_of_another_writer_do_not_split_a_word() {
+        TestRunner::new(Config {
+            cases: 512,
+            failure_persistence: None,
+            ..Config::default()
+        })
+        .run(&word_beside_another_writer(), |(word, others)| {
+            let mut stack = UndoStack::new();
+            let (mut front, mut behind) = (word.front, word.behind);
+            for (key, (in_front, letters)) in word.writes.iter().zip(others) {
+                if in_front {
+                    front.push_str(&letters);
+                } else {
+                    behind.insert_str(0, &letters);
+                }
+                let before = format!("{front}{behind}");
+                front.push_str(key);
+                let mut typed = entry(&before, &format!("{front}{behind}"), true);
+                // With Loro a typed text is checked by the id of its block.
+                typed.precondition = Precondition::default();
+                typed.redo_precondition = Precondition::default();
+                stack.push(typed);
+            }
+            prop_assert_eq!(stack.undo_len(), 1);
+            Ok(())
+        })
         .unwrap_or_else(|e| panic!("{e}"));
     }
 }

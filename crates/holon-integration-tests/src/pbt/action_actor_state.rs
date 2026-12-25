@@ -48,43 +48,82 @@ pub struct ActionActorState {
 }
 
 /// A run of typed edits that one undo takes back.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TypingRun {
-    Typing,
+    /// The text that the last insert left, and every place where it can have
+    /// ended.
+    Typing {
+        text: String,
+        ends: Vec<usize>,
+    },
     Deleting,
 }
 
-/// The grouping rule of `holon_core::undo`: typed letters run together, any
-/// other character joins the run and ends it, deletions run together, and
-/// every other change is a step of its own. Keys joined in one write count
-/// like single keys as long as they stay within one word and its end. Returns
-/// whether `before -> after` joins `open`, and the run that stays open behind
-/// it.
-pub fn typed_step(open: Option<TypingRun>, before: &str, after: &str) -> (bool, Option<TypingRun>) {
-    let added = inserted_within_a_word(before, after);
-    let run = match added {
-        Some(c) if c.is_alphanumeric() => Some(TypingRun::Typing),
-        None if is_one_deletion(before, after) => Some(TypingRun::Deleting),
-        _ => None,
+/// The grouping rule of `holon_core::undo`: letters typed on where the last
+/// ones ended run together, any other character there joins the run and ends
+/// it, deletions run together, and every other change is a step of its own.
+/// Keys joined in one write count like single keys as long as they stay within
+/// one word and its end. Returns whether `before -> after` joins `open`, and
+/// the run that stays open behind it.
+pub fn typed_step(
+    open: Option<&TypingRun>,
+    before: &str,
+    after: &str,
+) -> (bool, Option<TypingRun>) {
+    let Some((starts, typed)) = inserted_within_a_word(before, after) else {
+        let run = is_one_deletion(before, after).then_some(TypingRun::Deleting);
+        return (run.is_some() && open == run.as_ref(), run);
     };
-    let joins = match open {
-        Some(TypingRun::Typing) => added.is_some(),
-        Some(TypingRun::Deleting) => run == open,
-        None => false,
+    let goes_on: Vec<usize> = match open {
+        Some(TypingRun::Typing { text, ends }) => {
+            let carets: Vec<usize> = ends
+                .iter()
+                .flat_map(|end| caret_beside_other_letters(text, *end, before))
+                .collect();
+            starts
+                .iter()
+                .copied()
+                .filter(|at| carets.contains(at))
+                .collect()
+        }
+        _ => Vec::new(),
     };
+    let joins = !goes_on.is_empty();
+    let starts = if joins { goes_on } else { starts };
+    let run = typed
+        .iter()
+        .all(|c| c.is_alphanumeric())
+        .then(|| TypingRun::Typing {
+            text: after.to_string(),
+            ends: starts.iter().map(|at| at + typed.len()).collect(),
+        });
     (joins, run)
 }
 
-/// The last inserted character, when `after` is `before` with letters or
-/// digits, or such and one other character at the end, typed at some place.
-fn inserted_within_a_word(before: &str, after: &str) -> Option<char> {
+/// Where a caret at `end` of `last` stands in `now`, when another writer
+/// changed the text only behind it, or only in front of it.
+fn caret_beside_other_letters(last: &str, end: usize, now: &str) -> Vec<usize> {
+    let front: String = last.chars().take(end).collect();
+    let behind: String = last.chars().skip(end).collect();
+    let changed_behind = now.starts_with(&front).then_some(end);
+    let changed_in_front = now
+        .strip_suffix(behind.as_str())
+        .map(|front| front.chars().count());
+    changed_behind.into_iter().chain(changed_in_front).collect()
+}
+
+/// The typed characters and every place where they can stand, when `after` is
+/// `before` with letters or digits, or such and one other character at the
+/// end, typed at some place.
+fn inserted_within_a_word(before: &str, after: &str) -> Option<(Vec<usize>, Vec<char>)> {
     let (b, a): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
     let added = a.len().checked_sub(b.len()).filter(|n| *n > 0)?;
-    (0..=b.len())
+    let starts: Vec<usize> = (0..=b.len())
         .filter(|at| a[..*at] == b[..*at] && a[at + added..] == b[*at..])
-        .map(|at| &a[at..at + added])
-        .find(|typed| typed[..added - 1].iter().all(|c| c.is_alphanumeric()))
-        .map(|typed| typed[added - 1])
+        .filter(|at| a[*at..at + added - 1].iter().all(|c| c.is_alphanumeric()))
+        .collect();
+    let first = *starts.first()?;
+    Some((starts, a[first..first + added].to_vec()))
 }
 
 /// `DeleteBackward` commits all its backspaces at once, so a deletion of

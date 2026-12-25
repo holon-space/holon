@@ -3744,7 +3744,7 @@ impl ReferenceState {
             return;
         }
         let open = match &self.action.open_run {
-            Some((block, run)) if block == id => Some(*run),
+            Some((block, run)) if block == id => Some(run),
             _ => None,
         };
         let (joins, run) = super::action_actor_state::typed_step(open, &before, text);
