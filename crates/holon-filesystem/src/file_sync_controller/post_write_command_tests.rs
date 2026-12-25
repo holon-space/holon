@@ -8,6 +8,8 @@
 //! command itself writes @pbt overlaps general_e2e_composed_pbt — kept: the
 //! keystone sets no command
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +31,7 @@ use crate::sync_ports::WritebackDisclosure;
 /// Takes the next line of `plan` as its length and exit code. Its lines in
 /// `log` stand in one order with the writes the test puts there.
 const EXAMPLE: &str = r#"
+export LC_ALL=C
 n=$(($(grep -c '^start' log) + 1))
 echo "start $$ $(printf %s "$HOLON_FILES" | tr '\n' ',') $HOLON_FILE" >> log
 set -- $(sed -n "${n}p" plan) 0 0
@@ -177,6 +180,8 @@ fn expected_notices(log: &[String]) -> Vec<String> {
 #[derive(Debug, Clone)]
 struct Write {
     pause_ms: u64,
+    /// The start of the file name; a name need not be UTF-8.
+    name: &'static [u8],
 }
 
 #[derive(Debug, Clone)]
@@ -187,34 +192,38 @@ struct Run {
 
 fn writes() -> impl Strategy<Value = Vec<Write>> {
     prop::collection::vec(
-        prop_oneof![3 => Just(0), 2 => 1..60u64].prop_map(|pause_ms| Write { pause_ms }),
+        (
+            prop_oneof![3 => Just(0), 2 => 1..60u64],
+            prop::sample::select(vec![&b"p"[..], b"caf\xe9", b"caf\xc3\xa9", b"50%25"]),
+        )
+            .prop_map(|(pause_ms, name)| Write { pause_ms, name }),
         1..12,
     )
 }
 
 fn runs() -> impl Strategy<Value = Vec<Run>> {
     prop::collection::vec(
-        (0..80u64, prop_oneof![2 => Just(0), 1 => 1..4i32])
-            .prop_map(|(length_ms, exit)| Run { length_ms, exit }),
+        (0..80u64, 0..3i32).prop_map(|(length_ms, exit)| Run { length_ms, exit }),
         12,
     )
 }
 
-fn append(log: &Path, line: &str) {
+fn append(log: &Path, line: &[u8]) {
     use std::io::Write;
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(log)
-        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+        .and_then(|mut f| f.write_all(&[line, b"\n"].concat()))
         .expect("append to the log");
 }
 
+/// Bytes that are not ASCII stand as `\xNN`.
 fn lines_of(log: &Path) -> Vec<String> {
-    std::fs::read_to_string(log)
-        .expect("read the log")
-        .lines()
-        .map(str::to_string)
+    let log = std::fs::read(log).expect("read the log");
+    let lines = log.split_inclusive(|b| *b == b'\n');
+    lines
+        .map(|l| l.trim_ascii_end().escape_ascii().to_string())
         .collect()
 }
 
@@ -301,8 +310,9 @@ proptest! {
             let mut at_quit = None;
             for (n, write) in writes.iter().enumerate() {
                 tokio::time::sleep(Duration::from_millis(write.pause_ms)).await;
-                let path = PathBuf::from(format!("p{n}.org"));
-                append(&log, &format!("write {}", path.display()));
+                let name = [write.name, format!("{n}.org").as_bytes()].concat();
+                append(&log, &[b"write ", &name[..]].concat());
+                let path = PathBuf::from(OsString::from_vec(name));
                 controller.run_post_write_hook(&path);
                 if n == quit_after {
                     command.finish(QUIT_WAITS).await;
@@ -454,7 +464,7 @@ fn a_quit_that_gives_up_leaves_the_run_alive() {
     let runtime = runtime();
     runtime.block_on(async {
         let (controller, command, _) = vault(root, EXAMPLE);
-        append(&log, "write a.org");
+        append(&log, b"write a.org");
         controller.run_post_write_hook(Path::new("a.org"));
         while lines_of(&log).len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
