@@ -33,6 +33,7 @@ if [ "${1:-}" != --part ]; then
   live_start=$( [ -e "$live_jobs" ] && wc -c < "$live_jobs" || echo 0)
   export SEED=${SEED:-$RANDOM}; echo "drawn cases: SEED=$SEED"
   read -ra parts <<<"${GATE_SELF_TEST_PARTS:-$(sed -n 's/^part_\([a-z0-9_]*\)() {.*/\1/p' "$0" | tr '\n' ' ')}"
+  mkdir "$root/seed"; bash "$0" --part "$root" seed
   printf '%s\n' "${parts[@]}" | xargs -P "${GATE_SELF_TEST_JOBS:-4}" -I{} bash -c '
     s=$SECONDS rc=0; mkdir "$2/$3"; bash "$1" --part "$2" "$3" >"$2/$3.log" 2>&1 || rc=$?
     echo "$rc" >"$2/$3.rc"; echo "part $3: exit $rc, $((SECONDS - s)) s"' _ "$0" "$root" {}
@@ -85,16 +86,30 @@ make_repo() {
 
 combine_in_repo() { (cd "$repo" && FLOW_PR_HEADS="$1" "$combine" 2>"$scratch/combine.err"); }
 
-make_repo clean
-heads="$(lane clean) $(lane left)"
-weave_rc=0; weave_out=$(combine_in_repo "$heads") || weave_rc=$?
+# The clean weave that every part starts from is made once; each part gets a copy.
+if [ "$part" = seed ]; then
+  make_repo clean
+  heads="$(lane clean) $(lane left)"
+  weave_rc=0; weave_out=$(combine_in_repo "$heads") || weave_rc=$?
+  mkdir -p "$integ/target/gate-logs"
+  declare -p heads weave_rc weave_out integ >"$scratch/weave"
+  finished=1; exit
+fi
+. "$root/seed/weave"; seed_integ=$integ
+cp -Rp "$root/seed/clean" "$scratch/clean"
+repo="$scratch/clean" integ="$scratch/clean/.claude/worktrees/_sw_integ"
 cd "$integ"
-mkdir -p target/gate-logs
+
+# The longest part, so it starts first.
+part_nested() {
+section "a gate step's own script that calls its recipe again"
+expect "adds no second call to the just record" python3 "$here/test-just-record-nested.py"
+}
 
 part_weave() {
 section "a clean weave"
 expect "clean weave exits 0 (got $weave_rc)" [ "$weave_rc" = 0 ]
-expect "the last stdout line is the integration dir" [ "$(tail -n1 <<<"$weave_out")" = "$integ" ]
+expect "the last stdout line is the integration dir" [ "$(tail -n1 <<<"$weave_out")" = "$seed_integ" ]
 expect "the integration checkout holds both lanes" [ "$(cat a f)" = $'a\nleft' ]
 expect "target/gate-tip names @-" [ "$(cid @-)" = "$(cat target/gate-tip)" ]
 
@@ -188,7 +203,9 @@ EOF
 done
 cat > "$stubs/df" <<'EOF'
 #!/bin/sh
-printf 'Filesystem 1G-blocks Used Available\nstub 1000 0 %s\n' "${STUB_DF_FREE:-999}"
+# The gate asks in GiB (-g), the real slot script in KiB (-k).
+unit=1; [ "$1" != -k ] || unit=1048576
+printf 'Filesystem blocks Used Available\nstub 1000 0 %s\n' $((${STUB_DF_FREE:-999} * unit))
 EOF
 chmod +x "$stubs"/*
 tip=$(cat target/gate-tip)
@@ -310,7 +327,7 @@ section "the integrate run whose own hold is up before its tracks start"
 # gate-compile takes the hold for the gate's pid, so the tracks start under it in the real wrapper.
 rc=0; in_stubs GATE_HOLD_FIRST=1 "$integrate" g6 "1 2" "$tip" >"$scratch/integrate-own-hold.out" 2>&1 || rc=$?
 expect "exits 0 (got $rc)" [ "$rc" = 0 ]
-[ "$rc" = 0 ] || tail -n 20 "$scratch/integrate-own-hold.out"
+[ "$rc" = 0 ] || { grep FATAL "$scratch/integrate-own-hold.out" || true; tail -n 20 "$scratch/integrate-own-hold.out"; }
 expect "lowers no track of its own" [ -z "$(grep 'this build runs in the background class' "$scratch/integrate-own-hold.out")" ]
 expect "releases the hold" [ ! -e "$marker" ]
 
@@ -1581,9 +1598,15 @@ expect "gate-integrate.sh rerun with edits: before any cargo or just call" [ ! -
 
 }
 
-part_nested() {
-section "a gate step's own script that calls its recipe again"
-expect "adds no second call to the just record" python3 "$here/test-just-record-nested.py"
+part_early_end() {
+section "a self-test with a part that ends early"
+mkdir -p "$scratch/early/scripts" && cp "$here/../justfile" "$scratch/early/" && ln -s "$here"/* "$scratch/early/scripts/"
+rm "$scratch/early/scripts/check-gate-scripts.sh"
+sed 's/^section "a clean weave"$/&; exit 3/' "$here/check-gate-scripts.sh" >"$scratch/early/scripts/check-gate-scripts.sh"
+rc=0; GATE_SELF_TEST_PARTS=weave bash "$scratch/early/scripts/check-gate-scripts.sh" >"$scratch/early.out" 2>&1 || rc=$?
+expect "exits 1 (got $rc)" [ "$rc" = 1 ]
+expect "names the section" grep -qxF "ENDED EARLY in section: a clean weave (exit 3)" "$scratch/early.out"
+expect "counts the part as a failure" grep -qxF "FAIL: part weave ran to its end (exit 1)" "$scratch/early.out"
 }
 
 "part_$part"
