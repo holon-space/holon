@@ -29,7 +29,7 @@ fn an_edit_of_a_shared_blocks_place_says_what_to_do() {
     );
     rt.clone().block_on(async {
         let (file, content) = PageShape::nested().page_file(0);
-        let mut app = TestEnvironmentBuilder::new()
+        let app = TestEnvironmentBuilder::new()
             .with_org_file(file, content)
             .build(rt)
             .await
@@ -84,6 +84,5 @@ fn an_edit_of_a_shared_blocks_place_says_what_to_do() {
         }
         let text = app.org_fs.read_to_string(file).await.expect("read");
         assert!(text.contains(EDIT), "the change is in the file: {text}");
-        app.stop_app().await.expect("stop");
     });
 }
