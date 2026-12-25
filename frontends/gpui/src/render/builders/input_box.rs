@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
+use futures::StreamExt;
 use futures_signals::signal::Mutable;
+use futures_signals::signal::SignalExt;
 use gpui::Entity;
 use gpui::Subscription;
+use gpui::Task;
 use gpui::Window;
+use gpui_component::Sizable;
 use gpui_component::button::Button;
 use gpui_component::input::Enter;
 use gpui_component::input::Input;
@@ -16,28 +20,31 @@ use holon_core::Delivery;
 use holon_frontend::ReactiveViewModel;
 use holon_frontend::operations::OperationIntent;
 use holon_frontend::reactive::BuilderServices;
-use holon_frontend::reactive_view_model::SendState;
+use holon_frontend::reactive_view_model::Outbox;
+use holon_frontend::reactive_view_model::Refusal;
+use holon_frontend::reactive_view_model::SendAnswer;
+use holon_frontend::reactive_view_model::SendStrip;
 use holon_frontend::reactive_view_model::SendStripKind;
+use holon_frontend::reactive_view_model::Unconfirmed;
 
 use super::prelude::*;
 
-/// The compose box. Its authority on what the user has typed is the
-/// ViewModel's `draft` `Mutable`; the `InputState` is the platform text
-/// surface mirroring it, reseeded from the draft whenever this view is
-/// (re)created. Submit dispatches the node's single `OperationWiring` with the
-/// draft bound to `modified_param`, and clears the draft only once that
-/// dispatch has come back `Ok`.
+/// The compose box. The `InputState` is the platform text surface; the node's
+/// `draft` follows it, and seeds it whenever this view is (re)created. Submit
+/// moves the text from the box into the node's `Outbox` and dispatches the
+/// node's single `OperationWiring` with the text bound to `modified_param`. The
+/// answer goes to the `Outbox`, which outlives this view.
 pub struct InputBoxView {
     input: Entity<InputState>,
     bounds: crate::geometry::BoundsRegistry,
     draft: Mutable<String>,
-    send_state: Mutable<SendState>,
-    compose_id: Mutable<ComposeId>,
+    outbox: Mutable<Outbox>,
     wiring: OperationWiring,
     services: Arc<dyn BuilderServices>,
     submit_label: String,
     multiline: bool,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
+    _outbox_task: Task<()>,
 }
 
 impl InputBoxView {
@@ -50,8 +57,7 @@ impl InputBoxView {
         submit_label: String,
         multiline: bool,
         draft: Mutable<String>,
-        send_state: Mutable<SendState>,
-        compose_id: Mutable<ComposeId>,
+        outbox: Mutable<Outbox>,
         wiring: OperationWiring,
         services: Arc<dyn BuilderServices>,
         window: &mut Window,
@@ -68,20 +74,43 @@ impl InputBoxView {
                 .default_value(&seed)
         });
 
-        let subscription = cx.subscribe_in(&input, window, {
-            let draft = draft.clone();
-            move |this, entity, event, window, cx| match event {
-                InputEvent::Change => draft.set(entity.read(cx).value().to_string()),
-                // Reached only in `multiline` mode — the plain-Enter gesture is
-                // captured before `InputState` sees it (see `render`). There,
-                // Enter has already opened a new paragraph and only the
-                // secondary chord sends.
-                InputEvent::PressEnter { secondary } => {
-                    if *secondary {
-                        this.submit(window, cx);
+        // Not `InputEvent::Change`: a composition (dead key, input method)
+        // notifies without that event, and its text is in the box too.
+        let follow = cx.observe(&input, |this, input, cx| {
+            this.draft.set_neq(input.read(cx).value().to_string());
+        });
+        // Reached only in `multiline` mode — the plain-Enter gesture is
+        // captured before `InputState` sees it (see `render`). There, Enter has
+        // already opened a new paragraph and only the secondary chord sends.
+        let press_enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if let InputEvent::PressEnter { secondary: true } = event {
+                this.submit(window, cx);
+            }
+        });
+
+        // The first item is the state the node already has, so a refusal that
+        // came while there was no view is looked at here too.
+        let mut changes = holon_frontend::render_epoch::hand_off(
+            services.ui_watermark(),
+            "compose outbox",
+            outbox.signal_ref(|_| ()).to_stream(),
+        );
+        let outbox_task = cx.spawn_in(window, async move |this, cx| {
+            while changes.next().await.is_some() {
+                let shown = this.update_in(cx, |this, window, cx| {
+                    // `lock_mut` is a change by itself and wakes this loop.
+                    if this.outbox.lock_ref().has_new_refusal() {
+                        let boxed = this.input.read(cx).value();
+                        let returned = this.outbox.lock_mut().return_to_box(&boxed);
+                        if let Some(text) = returned {
+                            this.set_text(&text, window, cx);
+                        }
                     }
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
                 }
-                InputEvent::Focus | InputEvent::Blur => {}
             }
         });
 
@@ -89,41 +118,46 @@ impl InputBoxView {
             input,
             bounds,
             draft,
-            send_state,
-            compose_id,
+            outbox,
             wiring,
             services,
             submit_label,
             multiline,
-            _subscription: subscription,
+            _subscriptions: [follow, press_enter],
+            _outbox_task: outbox_task,
         }
     }
 
-    /// Fire the wired operation with the draft as `modified_param`. Inert on an
-    /// empty draft (nothing to send) and while a send is already in flight —
-    /// the wired op is an irreversible external effect, so two fast Enters must
-    /// not become two messages.
+    /// Replace the whole text of the box, the caret at its end. Unlike
+    /// `InputState::set_value` this is an entry in the undo history, so an undo
+    /// never applies older edits to a text they were not made on.
+    fn set_text(&self, text: &str, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            let all = 0..input.value().encode_utf16().count();
+            input.replace_text_in_range_silent(Some(all), text, window, cx);
+        });
+    }
+
+    /// Fire the wired operation with the text of the box as `modified_param`.
+    /// Inert on an empty box (nothing to send) and while a message is on its
+    /// way.
     fn submit(&self, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        let text = self.draft.get_cloned();
-        if text.is_empty() || *self.send_state.lock_ref() == SendState::InFlight {
+        let boxed = self.input.read(cx).value();
+        let Some(message) = self.outbox.lock_mut().send(&boxed) else {
             return;
-        }
-        self.send_state.set(SendState::InFlight);
+        };
+        self.set_text("", window, cx);
 
         let mut params = self.wiring.descriptor.bound_params.clone();
         params.insert(
             self.wiring.modified_param.clone(),
-            Value::String(text.clone()),
+            Value::String(message.text),
         );
-        // WHICH submission this is. Held by the node, so every dispatch of the
-        // draft currently in the box — a retry after a refusal, an approval
-        // replayed later — carries the same one, while the next thing the user
-        // types carries a new one. Without it the connector's intent key is a
-        // function of the text alone, and a second "yes" is refused as a
-        // duplicate of the first.
+        // Without the id the connector's intent key is a function of the text
+        // alone, and a second "yes" is refused as a duplicate of the first.
         params.insert(
             ComposeId::PARAM.to_string(),
-            Value::String(self.compose_id.lock_ref().as_str().to_string()),
+            Value::String(message.id.as_str().to_string()),
         );
         let intent = OperationIntent::new(
             self.wiring.descriptor.entity_name.clone(),
@@ -131,23 +165,19 @@ impl InputBoxView {
             params,
         );
 
-        // Await the op's result rather than fire-and-forget: whether the draft
-        // may be cleared IS the result. The tokio hop mirrors `EditorView`'s
+        // Await the op's result rather than fire-and-forget: what becomes of
+        // the message IS the result. The tokio hop mirrors `EditorView`'s
         // awaitable dispatches — the op future needs the session's runtime, not
         // gpui's foreground executor.
         let services = self.services.clone();
-        let draft = self.draft.clone();
-        let send_state = self.send_state.clone();
-        let compose_id = self.compose_id.clone();
-        let input = self.input.clone();
+        let outbox = self.outbox.clone();
         let rt = services.runtime_handle();
         let window_handle = window.window_handle();
-        let sent_text = text;
         let run = services.dispatch_intent_awaitable(intent);
         let owed = services
             .ui_watermark()
             .map(|w| w.register_check("compose send result", || true));
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |_, cx| {
             let _owed = owed;
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<Delivery, String>>();
             rt.spawn(async move {
@@ -155,44 +185,28 @@ impl InputBoxView {
                 let _ = tx.send(outcome);
             });
             let detail = match rx.await {
-                // Proven delivery is the ONLY outcome that clears the box.
                 Ok(Ok(Delivery::Proven)) => {
-                    send_state.set(SendState::Idle);
-                    draft.set(String::new());
-                    // The box is empty again, so whatever is typed next is a
-                    // NEW submission — including the same word as last time.
-                    compose_id.set(ComposeId::mint());
-                    let _ = cx.update_window(window_handle, |_, window, cx| {
-                        input.update(cx, |state, cx| state.set_value("", window, cx));
-                    });
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                    outbox.lock_mut().answer(SendAnswer::Proven);
                     return;
                 }
-                // Dispatched but unproven: neither success nor failure. The
-                // strip says so in the provider's own words and offers no
-                // retry — the transport is `retry_safe:false`.
                 // Disclosed by the strip, not by a toast: a toast fades, and
                 // an unproven send stays unproven until the message shows up in
                 // the transcript.
                 Ok(Ok(Delivery::Unproven { detail })) => {
-                    send_state.set(SendState::Unconfirmed {
-                        at: local_clock_time(),
-                        message: sent_text,
-                        detail,
-                    });
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                    outbox
+                        .lock_mut()
+                        .answer(SendAnswer::Unconfirmed(Unconfirmed {
+                            at: local_clock_time(),
+                            detail,
+                        }));
                     return;
                 }
-                // The draft is deliberately left alone on both arms — a user
-                // never loses typed text because the backend said no, or
-                // because the dispatch task vanished.
                 Ok(Err(e)) => e,
                 Err(e) => format!("compose dispatch did not report a result: {e}"),
             };
-            send_state.set(SendState::Failed {
-                message: detail.clone(),
-            });
-            let _ = this.update(cx, |_, cx| cx.notify());
+            outbox.lock_mut().answer(SendAnswer::Refused(Refusal {
+                reason: detail.clone(),
+            }));
             let _ = cx.update_window(window_handle, |_, _window, cx| {
                 crate::share_ui::DegradedToastSink::push(
                     crate::share_ui::DegradedToast {
@@ -213,27 +227,69 @@ impl InputBoxView {
 }
 
 impl InputBoxView {
-    /// The pending-send strip, styled so it cannot be mistaken for a chat
-    /// bubble: it is the compose box's own status line, not a message in the
-    /// transcript. Carries no retry affordance in any state — the transport is
-    /// `retry_safe:false`, so a second dispatch is a second message in a live
-    /// session.
-    fn status_strip(&self) -> Option<AnyElement> {
-        let strip = self.send_state.lock_ref().strip()?;
-        let (border, tint) = match strip.kind {
-            SendStripKind::Sending => (
-                gpui::hsla(0.0, 0.0, 0.5, 0.5),
-                gpui::hsla(0.0, 0.0, 0.5, 0.08),
-            ),
-            SendStripKind::Unconfirmed => (
-                gpui::hsla(0.11, 0.9, 0.5, 0.9),
-                gpui::hsla(0.11, 0.9, 0.5, 0.12),
-            ),
-            SendStripKind::Refused => (
-                gpui::hsla(0.0, 0.75, 0.5, 0.9),
-                gpui::hsla(0.0, 0.75, 0.5, 0.12),
-            ),
+    fn put_back(&self, id: &ComposeId, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let boxed = self.input.read(cx).value();
+        let text = self.outbox.lock_mut().put_back(id, &boxed);
+        if let Some(text) = text {
+            self.set_text(&text, window, cx);
+        }
+        self.keep_typing(window, cx);
+    }
+
+    fn dismiss(&self, id: &ComposeId, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        self.outbox.lock_mut().dismiss(id);
+        self.keep_typing(window, cx);
+    }
+
+    /// The click on a strip took the focus; without this the next letters go
+    /// nowhere.
+    fn keep_typing(&self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// One button of a strip, recorded under `tag` for the tests that click it.
+    fn strip_button(
+        &self,
+        tag: &'static str,
+        label: &'static str,
+        id: &ComposeId,
+        act: fn(&Self, &ComposeId, &mut Window, &mut gpui::Context<Self>),
+        cx: &mut gpui::Context<Self>,
+    ) -> AnyElement {
+        let el_id = format!("{tag}#{}", id.as_str());
+        let id = id.clone();
+        let button = Button::new(gpui::SharedString::from(el_id.clone()))
+            .xsmall()
+            .label(label)
+            .on_click(cx.listener(move |this, _, window, cx| act(this, &id, window, cx)))
+            .into_any_element();
+        crate::geometry::TransparentTracker::new(el_id, tag, self.bounds.clone(), button)
+            .with_displayed_text(label)
+            .into_any_element()
+    }
+
+    /// One strip, styled so it cannot be mistaken for a chat bubble: it is the
+    /// compose box's own status line, not a message in the transcript. It never
+    /// sends by itself — the transport is `retry_safe:false`, so a second
+    /// dispatch is a second message in a live session.
+    fn status_strip(&self, strip: SendStrip, cx: &mut gpui::Context<Self>) -> AnyElement {
+        let (hue, saturation, alpha) = match strip.kind {
+            SendStripKind::Sending => (0.0, 0.0, 0.5),
+            SendStripKind::Unconfirmed => (0.11, 0.9, 0.9),
+            SendStripKind::Refused | SendStripKind::Returned => (0.0, 0.75, 0.9),
         };
+        let tint_alpha = if strip.kind == SendStripKind::Sending {
+            0.08
+        } else {
+            0.12
+        };
+        let put_back = (strip.kind == SendStripKind::Refused)
+            .then(|| self.strip_button("send_put_back", "Put back", &strip.id, Self::put_back, cx));
+        let dismiss = matches!(
+            strip.kind,
+            SendStripKind::Refused | SendStripKind::Unconfirmed
+        )
+        .then(|| self.strip_button("send_dismiss", "Dismiss", &strip.id, Self::dismiss, cx));
         let painted = format!("{}\n{}", strip.headline, strip.detail);
         let el = div()
             .w_full()
@@ -243,28 +299,39 @@ impl InputBoxView {
             .px(px(8.0))
             .py(px(4.0))
             .border_l(px(3.0))
-            .border_color(border)
-            .bg(tint)
-            .child(div().text_xs().child(strip.headline.clone()))
-            .child(div().text_xs().child(strip.detail.clone()))
-            .into_any_element();
-        let seq = self.bounds.next_seq();
-        Some(
-            crate::geometry::TransparentTracker::new(
-                format!("{}#{seq}", strip.kind.widget_type()),
-                strip.kind.widget_type(),
-                self.bounds.clone(),
-                el,
+            .border_color(gpui::hsla(hue, saturation, 0.5, alpha))
+            .bg(gpui::hsla(hue, saturation, 0.5, tint_alpha))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().text_xs().child(strip.headline))
+                    .children(put_back)
+                    .children(dismiss),
             )
-            .with_displayed_text(painted)
-            .into_any_element(),
+            .child(div().text_xs().child(strip.detail))
+            .into_any_element();
+        let tag = strip.kind.widget_type();
+        crate::geometry::TransparentTracker::new(
+            format!("{tag}#{}", strip.id.as_str()),
+            tag,
+            self.bounds.clone(),
+            el,
         )
+        .with_displayed_text(painted)
+        .into_any_element()
     }
 }
 
 impl gpui::Render for InputBoxView {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let strip = self.status_strip();
+        let strips = self.outbox.lock_ref().strips();
+        let strips: Vec<_> = strips
+            .into_iter()
+            .map(|strip| self.status_strip(strip, cx))
+            .collect();
         let mut root = div().w_full().flex().flex_row().items_end().gap(px(6.0));
         // Capture phase: an ancestor of the `InputState` element, so a
         // single-line compose box consumes Enter as SEND before the input can
@@ -280,7 +347,7 @@ impl gpui::Render for InputBoxView {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .children(strip)
+            .children(strips)
             .child(
                 root.child(div().flex_1().child(Input::new(&self.input)))
                     .child(
@@ -314,14 +381,10 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
         .draft
         .clone()
         .expect("input_box node carries a draft buffer");
-    let send_state = node
-        .send_state
+    let outbox = node
+        .outbox
         .clone()
-        .expect("input_box node carries its send state");
-    let compose_id = node
-        .compose_id
-        .clone()
-        .expect("input_box node carries its submission identity");
+        .expect("input_box node carries its outbox");
     let wiring = node
         .operations
         .first()
@@ -352,8 +415,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
                     submit_label,
                     multiline,
                     draft,
-                    send_state,
-                    compose_id,
+                    outbox,
                     wiring,
                     services,
                     window,

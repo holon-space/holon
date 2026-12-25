@@ -105,18 +105,11 @@ holon_macros::widget_builder! {
 
         // The draft tracks NO row. `editable_text` re-derives its content from
         // a column on every CDC write; a compose buffer must survive exactly
-        // that churn, so its authority is this node-owned `Mutable` and the
-        // only thing that empties it is a successful dispatch.
+        // that churn, so its authority is this node-owned `Mutable`.
         ViewModel {
             draft: Some(futures_signals::signal::Mutable::new(String::new())),
-            send_state: Some(futures_signals::signal::Mutable::new(
-                crate::reactive_view_model::SendState::Idle,
-            )),
-            // The empty draft this node starts with IS a submission slot, so
-            // it gets its identity now; the next one is minted when a proven
-            // delivery empties the box again.
-            compose_id: Some(futures_signals::signal::Mutable::new(
-                holon_api::effect_id::ComposeId::mint(),
+            outbox: Some(futures_signals::signal::Mutable::new(
+                crate::reactive_view_model::Outbox::default(),
             )),
             data: ba.ctx.data_mutable(),
             operations,

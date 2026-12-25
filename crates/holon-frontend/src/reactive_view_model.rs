@@ -20,6 +20,7 @@ use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::RowId;
 use holon_api::Value;
+use holon_api::effect_id::ComposeId;
 use holon_api::render_types::OperationWiring;
 use holon_api::render_types::RenderExpr;
 use holon_api::widget_spec::DataRow;
@@ -503,40 +504,186 @@ impl LazyReactiveSlot {
 /// This replaces the old snapshot-based `ReactiveViewModel` +
 /// `ReactiveViewKind` enum. Widget type is determined by the `expr` function
 /// name, not an enum tag.
-/// Where a node's wired operation stands. `Failed` keeps the reason so the
-/// view can surface the provider's own words rather than a generic "failed".
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum SendState {
-    #[default]
-    Idle,
-    InFlight,
+/// One message of a compose box: its text and which SUBMISSION it is. The id
+/// rides into the wired operation's params, where it becomes part of the
+/// connector's intent key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposedMessage {
+    pub id: ComposeId,
+    pub text: String,
+}
+
+/// What the wired operation came back with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendAnswer {
+    Proven,
+    Refused(Refusal),
     /// Dispatched, delivery NOT proven. Distinct from both neighbours on
     /// purpose: calling it success fabricates a message that may never have
     /// arrived, and calling it failure invites the resend a `retry_safe:false`
     /// transport cannot make safe.
-    Unconfirmed {
-        /// When the send happened, so a strip that stays on screen says how
-        /// stale it is.
-        at: String,
-        /// What was sent — the strip's own record, independent of the draft
-        /// the user may keep editing.
-        message: String,
-        /// The provider's wording for why delivery is unproven.
-        detail: String,
-    },
-    Failed {
-        message: String,
-    },
+    Unconfirmed(Unconfirmed),
 }
 
-/// Which of the three send outcomes a strip reports. The view must render
-/// these differently — a user who cannot tell them apart cannot tell a
-/// delivered message from one that may not exist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The provider's own words.
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unconfirmed {
+    /// When the send happened, so a strip that stays on screen says how stale
+    /// it is.
+    pub at: String,
+    /// The provider's wording for why delivery is unproven.
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Kept {
+    Refused(ComposedMessage, Refusal),
+    Unconfirmed(ComposedMessage, Unconfirmed),
+}
+
+impl Kept {
+    fn message(&self) -> &ComposedMessage {
+        match self {
+            Kept::Refused(message, _) | Kept::Unconfirmed(message, _) => message,
+        }
+    }
+}
+
+/// Where the messages of one compose box are once they have left it. Together
+/// with the box it holds every text the person has typed and not seen
+/// delivered or dismissed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outbox {
+    /// Room for one: the wired operation is an irreversible external effect,
+    /// so two fast Enters must not become two messages.
+    on_its_way: Option<ComposedMessage>,
+    /// Refused or not confirmed, oldest first. Only the person takes one out.
+    kept: Vec<Kept>,
+    /// The entry of `kept` whose refusal the box has not looked at yet.
+    just_refused: Option<ComposeId>,
+    /// The refused message whose text is back in the box. Sent again
+    /// unchanged it is the same submission, so it keeps its id.
+    returned: Option<(ComposedMessage, Refusal)>,
+}
+
+impl Outbox {
+    /// Take `text` out of the box and put it on its way; `None` when there is
+    /// nothing to send or another message is on its way.
+    pub fn send(&mut self, text: &str) -> Option<ComposedMessage> {
+        if text.is_empty() || self.on_its_way.is_some() {
+            return None;
+        }
+        self.just_refused = None;
+        let message = match self.returned.take() {
+            Some((message, _)) if message.text == text => message,
+            _ => ComposedMessage {
+                id: ComposeId::mint(),
+                text: text.to_string(),
+            },
+        };
+        self.on_its_way = Some(message.clone());
+        Some(message)
+    }
+
+    pub fn answer(&mut self, answer: SendAnswer) {
+        let message = self
+            .on_its_way
+            .take()
+            .expect("an answer belongs to the message on its way");
+        match answer {
+            SendAnswer::Proven => {}
+            SendAnswer::Refused(refusal) => {
+                self.just_refused = Some(message.id.clone());
+                self.kept.push(Kept::Refused(message, refusal));
+            }
+            SendAnswer::Unconfirmed(unconfirmed) => {
+                self.kept.push(Kept::Unconfirmed(message, unconfirmed));
+            }
+        }
+    }
+
+    pub fn has_new_refusal(&self) -> bool {
+        self.just_refused.is_some()
+    }
+
+    /// The box looks at a new refusal: an empty box gets the text back, a box
+    /// with text leaves it in the strip.
+    pub fn return_to_box(&mut self, boxed: &str) -> Option<String> {
+        let id = self.just_refused.take()?;
+        if !boxed.is_empty() {
+            return None;
+        }
+        self.put_back(&id, boxed)
+    }
+
+    /// The new text of a box that holds `boxed` when the refused message `id`
+    /// goes back into it. `None` when it is no longer kept: a double click acts
+    /// twice on a strip that the screen still shows.
+    pub fn put_back(&mut self, id: &ComposeId, boxed: &str) -> Option<String> {
+        let at = self.kept.iter().position(|kept| kept.message().id == *id)?;
+        let Kept::Refused(message, refusal) = self.kept.remove(at) else {
+            panic!("an unconfirmed message may have arrived and is never put back");
+        };
+        if !boxed.is_empty() {
+            return Some(format!("{}\n{boxed}", message.text));
+        }
+        let text = message.text.clone();
+        self.returned = Some((message, refusal));
+        Some(text)
+    }
+
+    pub fn dismiss(&mut self, id: &ComposeId) {
+        self.kept.retain(|kept| kept.message().id != *id);
+    }
+
+    /// What the box shows above itself, from top to bottom.
+    pub fn strips(&self) -> Vec<SendStrip> {
+        let kept = self.kept.iter().map(|kept| match kept {
+            Kept::Refused(message, refusal) => SendStrip {
+                kind: SendStripKind::Refused,
+                id: message.id.clone(),
+                headline: "not sent".to_string(),
+                detail: format!("{}\n{}", message.text, refusal.reason),
+            },
+            Kept::Unconfirmed(message, unconfirmed) => SendStrip {
+                kind: SendStripKind::Unconfirmed,
+                id: message.id.clone(),
+                headline: format!("sent, not acknowledged — {}", unconfirmed.at),
+                detail: format!("{}\n{}", message.text, unconfirmed.detail),
+            },
+        });
+        let returned = self.returned.iter().map(|(message, refusal)| SendStrip {
+            kind: SendStripKind::Returned,
+            id: message.id.clone(),
+            headline: "not sent".to_string(),
+            detail: refusal.reason.clone(),
+        });
+        let sending = self.on_its_way.iter().map(|message| SendStrip {
+            kind: SendStripKind::Sending,
+            id: message.id.clone(),
+            headline: "sending…".to_string(),
+            detail: message.text.clone(),
+        });
+        kept.chain(returned).chain(sending).collect()
+    }
+}
+
+/// What a strip reports about its message. The view must render these
+/// differently — a user who cannot tell them apart cannot tell a delivered
+/// message from one that may not exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendStripKind {
     Sending,
     Unconfirmed,
+    /// Refused, and the strip is the only place of the text.
     Refused,
+    /// Refused, and the text is back in the box.
+    Returned,
 }
 
 impl SendStripKind {
@@ -547,49 +694,23 @@ impl SendStripKind {
             SendStripKind::Sending => "send_status_sending",
             SendStripKind::Unconfirmed => "send_status_unconfirmed",
             SendStripKind::Refused => "send_status_refused",
+            SendStripKind::Returned => "send_status_returned",
         }
     }
 }
 
-/// The pending-send strip: what a compose box shows above itself about its
-/// last submit. Deliberately not a chat bubble — an unproven message rendered
-/// as one is a fabricated record of a conversation that may not have happened.
+/// One entry of what a compose box shows above itself about its messages.
+/// Deliberately not a chat bubble — an unproven message rendered as one is a
+/// fabricated record of a conversation that may not have happened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendStrip {
     pub kind: SendStripKind,
+    pub id: ComposeId,
     /// Names the state in the user's words.
     pub headline: String,
-    /// The provider's own text, or the message whose delivery is unproven.
-    /// Never paraphrased.
+    /// The message, where the box does not hold it, and the provider's own
+    /// text. Never paraphrased.
     pub detail: String,
-}
-
-impl SendState {
-    /// What to show for this state; `Idle` shows nothing.
-    pub fn strip(&self) -> Option<SendStrip> {
-        match self {
-            SendState::Idle => None,
-            SendState::InFlight => Some(SendStrip {
-                kind: SendStripKind::Sending,
-                headline: "sending…".to_string(),
-                detail: String::new(),
-            }),
-            SendState::Unconfirmed {
-                at,
-                message,
-                detail,
-            } => Some(SendStrip {
-                kind: SendStripKind::Unconfirmed,
-                headline: format!("sent, not acknowledged — {at}"),
-                detail: format!("{message}\n{detail}"),
-            }),
-            SendState::Failed { message } => Some(SendStrip {
-                kind: SendStripKind::Refused,
-                headline: "not sent".to_string(),
-                detail: message.clone(),
-            }),
-        }
-    }
 }
 
 /// The `expand_toggle` node a chevron click acts on, as located by
@@ -667,28 +788,16 @@ pub struct ReactiveViewModel {
     /// content children only while it is `true`.
     pub hovered: Option<Mutable<bool>>,
 
-    /// Ephemeral compose buffer owned by this node (`input_box`). Unlike
-    /// `editable_text`, which re-derives its content from a row column on
-    /// every CDC write, a draft tracks no row: it survives the churn of the
-    /// list beneath it and is cleared only when its wired operation
-    /// dispatches successfully.
+    /// Ephemeral compose buffer owned by this node (`input_box`): the text
+    /// that is in the box. Unlike `editable_text`, which re-derives its content
+    /// from a row column on every CDC write, a draft tracks no row and survives
+    /// the churn of the list beneath it.
     pub draft: Option<Mutable<String>>,
 
-    /// Whether this node's wired operation is in flight (`input_box`). Carried
-    /// across structural rebuilds exactly like `draft`, because a guard that
-    /// resets when the tree is rebuilt does not guard: the operation behind a
-    /// compose box is an irreversible external effect, and a second dispatch
-    /// of it cannot be taken back.
-    pub send_state: Option<Mutable<SendState>>,
-
-    /// Which SUBMISSION this node's compose buffer currently holds
-    /// (`input_box`). It rides into the wired operation's params, where it
-    /// becomes part of the connector's intent key, so "send `yes` again" is a
-    /// different intent from "re-send that `yes`". Re-minted exactly when the
-    /// draft is cleared by a proven delivery — and carried across structural
-    /// rebuilds like `draft` and `send_state`, because a submission identity
-    /// that resets with the tree would let one message be sent twice.
-    pub compose_id: Option<Mutable<holon_api::effect_id::ComposeId>>,
+    /// The messages that have left the compose box (`input_box`). Carried
+    /// across structural rebuilds exactly like `draft`: with a fresh one a
+    /// message on its way could be sent twice, and a refused one would be lost.
+    pub outbox: Option<Mutable<Outbox>>,
 
     /// The live words of a `row_notice()`; its badge shows them, not a prop.
     pub notice: Option<Arc<crate::row_notices::RowNotice>>,
@@ -938,8 +1047,7 @@ impl ReactiveViewModel {
             expanded: self.expanded.clone(),
             hovered: self.hovered.clone(),
             draft: self.draft.clone(),
-            send_state: self.send_state.clone(),
-            compose_id: self.compose_id.clone(),
+            outbox: self.outbox.clone(),
             notice: fresh.notice.clone(),
             operations: fresh.operations.clone(),
             triggers: fresh.triggers.clone(),
@@ -996,8 +1104,7 @@ impl ReactiveViewModel {
                             expanded: old_child.expanded.clone(),
                             hovered: old_child.hovered.clone(),
                             draft: old_child.draft.clone(),
-                            send_state: old_child.send_state.clone(),
-                            compose_id: old_child.compose_id.clone(),
+                            outbox: old_child.outbox.clone(),
                             notice: fresh_child.notice.clone(),
                             operations: fresh_child.operations.clone(),
                             triggers: fresh_child.triggers.clone(),
@@ -1033,7 +1140,7 @@ impl ReactiveViewModel {
 
     /// Whether two same-widget nodes at one position are the same LOGICAL node,
     /// and may therefore hand their state Mutables (`expanded`, `draft`,
-    /// `compose_id`) from old to fresh.
+    /// `outbox`) from old to fresh.
     ///
     /// Position alone cannot answer it: reordering siblings puts a different
     /// section at an index, and carrying state there shows the reader the wrong
@@ -1743,8 +1850,7 @@ impl Default for ReactiveViewModel {
             expanded: None,
             hovered: None,
             draft: None,
-            send_state: None,
-            compose_id: None,
+            outbox: None,
             notice: None,
             operations: vec![],
             triggers: vec![],
