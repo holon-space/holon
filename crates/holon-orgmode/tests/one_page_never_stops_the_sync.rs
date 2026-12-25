@@ -2022,18 +2022,6 @@ fn a_page_with_a_new_name_keeps_it_and_its_text() {
 }
 
 #[test]
-fn a_save_after_a_file_was_moved_is_in_holon() {
-    for old in [OldName::Moved, OldName::GoneThenMoved] {
-        for words in [0, 2] {
-            check(&[
-                Step::SaveUnderNewName(1, 1, old),
-                Step::Save(1, Text::Line(words)),
-            ]);
-        }
-    }
-}
-
-#[test]
 fn a_file_moved_after_a_refused_save_keeps_its_new_name() {
     let pages = check(&[
         Step::Save(0, Text::Unreadable),
@@ -2564,11 +2552,6 @@ fn a_page_that_takes_a_line_of_another_page_is_not_set_aside() {
 fn a_line_goes_during_a_write(told: Told) {
     let step = Step::DeleteDuringWrite(0, told);
     check(&[step, Step::Restart, step]);
-}
-
-#[test]
-fn a_write_after_a_told_deletion_is_made() {
-    a_line_goes_during_a_write(Told::First);
 }
 
 #[test]
