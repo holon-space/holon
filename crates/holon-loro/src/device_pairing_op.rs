@@ -1873,12 +1873,16 @@ mod tests {
     }
 
     #[test]
-    fn the_mounts_refusal_names_every_mount() {
+    fn the_mounts_refusal_names_every_mount_and_warns_before_unsharing() {
         let refusal = PairingRefused::ReceiverHoldsMounts {
             shares: vec!["tree-a".into(), "tree-b".into()],
         };
         let msg = refusal.to_string();
         assert!(msg.contains("tree-a") && msg.contains("tree-b"), "{msg}");
+        assert!(
+            msg.contains("Unsharing deletes") && msg.contains("copy") && !msg.contains("unshare"),
+            "{msg}"
+        );
     }
 
     fn current_thread() -> tokio::runtime::Runtime {
