@@ -539,6 +539,47 @@ async fn take_name(v: &mut Vault) {
     assert!(!notices.is_empty(), "no notice for a page without a file");
 }
 
+/// The first words of the [`Disclosures`] that tell of a loss or a wait. The
+/// page or line they are about comes next.
+const TELLS: [&str; 11] = [
+    "",
+    "stalled ",
+    "refused ",
+    "emptied ",
+    "swap refused ",
+    "held ",
+    "container title refused ",
+    "copy kept ",
+    "lossy ",
+    "put back ",
+    "overruled ",
+];
+
+/// Whether `notice` is about the path or the id `who`, not only lists it.
+fn is_about(notice: &str, who: &str) -> bool {
+    TELLS.iter().any(|told| {
+        let rest = notice.strip_prefix(told).and_then(|n| n.strip_prefix(who));
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([':', ' ']))
+    })
+}
+
+/// A closed list of the forms of a notice, so not a PBT.
+#[test]
+fn a_notice_counts_only_for_the_page_it_is_about() {
+    let (a, b) = ("/v/Old0.org", "/v/Old1.org");
+    let id = "block:20261229T120000";
+    for told in TELLS {
+        assert!(is_about(&format!("{told}{a}"), a), "{told}");
+        assert!(is_about(&format!("{told}{a}: {b} waits"), a), "{told}");
+        assert!(!is_about(&format!("{told}{a}: {b} waits"), b), "{told}");
+        assert!(!is_about(&format!("{told}{id}c"), id), "{told}");
+    }
+    let overrules = format!("{a} overrules [\"{id}\"], kept in {b}");
+    assert!(is_about(&overrules, a));
+    assert!(!is_about(&overrules, b) && !is_about(&overrules, id));
+    assert!(!is_about(&format!("resumed {a}"), a));
+}
+
 /// Each page gets the file that has its text. An edit in Holon that was in no
 /// file is in a copy then.
 async fn start_with_swapped_texts(v: &mut Vault, fs: &Arc<CountedReads>, pages: &mut [Page]) {
@@ -807,7 +848,13 @@ impl Page {
     }
 
     fn is_named_in(&self, notice: &str) -> bool {
-        notice.contains(self.path.to_str().unwrap()) || notice.contains(self.id.id())
+        [
+            self.path.to_str().unwrap(),
+            self.id.as_str(),
+            self.child().as_str(),
+        ]
+        .iter()
+        .any(|who| is_about(notice, who))
     }
 
     /// The pass over all files writes a change of another page while this file
@@ -1055,7 +1102,12 @@ impl Page {
         println!("beside a save: {notices:#?}\n{in_files:#?}");
         let in_holon = v.store.lock().unwrap().values().any(|b| b.content == words);
         let named = in_files.iter().any(|(path, text)| {
-            text.contains(&words) && notices.iter().any(|n| n.contains(path.to_str().unwrap()))
+            let path = path.to_str().unwrap();
+            let kept = format!("kept in {path}");
+            text.contains(&words)
+                && notices
+                    .iter()
+                    .any(|n| is_about(n, path) || n.ends_with(&kept))
         });
         assert!(in_holon || named, "{words:?} is lost: {notes}");
         self.is_page_again(v, before);

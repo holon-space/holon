@@ -3082,12 +3082,24 @@ impl Vault {
         }
     }
 
-    /// The pages that are set aside, when fewer standing notices than pages
-    /// say so.
+    /// The pages that are set aside when a standing notice about one of them
+    /// is missing.
     fn set_aside_unsaid(&self) -> Option<String> {
         let pages = self.idle.writeback_set_aside();
+        if pages.is_empty() {
+            return None;
+        }
+        let files = self.files();
+        let names: Vec<Option<String>> = pages
+            .iter()
+            .map(|(doc, _)| {
+                let file = files.iter().find(|(page, _)| page.as_str() == doc);
+                file.map(|(_, path)| path.file_name().unwrap().to_string_lossy().into_owned())
+            })
+            .collect();
         let said = self.conditions.set_aside_files();
-        (said.len() < pages.len()).then(|| format!("{pages:?} set aside, notices for {said:?}"))
+        lacks_its_notice(&names, &said)
+            .then(|| format!("{pages:?} in {names:?} set aside, notices for {said:?}"))
     }
 
     /// One wait step of the test: fails at once on a rig fault.
@@ -5464,6 +5476,14 @@ struct Overrule {
     as_line: bool,
     /// What Holon did to the block, for a file edit Holon overruled.
     change: Option<holon_conditions::HolonChange>,
+}
+
+/// Whether a page has no notice about its own file. `None` is a page whose id
+/// no file holds: it needs a notice about a file of no other page here.
+fn lacks_its_notice(files: &[Option<String>], said: &BTreeSet<String>) -> bool {
+    let own: BTreeSet<String> = files.iter().flatten().cloned().collect();
+    let without_file = files.iter().filter(|file| file.is_none()).count();
+    !own.is_subset(said) || said.difference(&own).count() < without_file
 }
 
 impl Conditions {
@@ -8352,6 +8372,38 @@ fn a_file_differs_from_the_store_only_while_its_refusal_and_its_notice_stand() {
 /// After the user corrected a refused file, a refusal that stands, a file that
 /// differs and a line that is nowhere are each red. Every subset runs, so there
 /// is nothing to draw.
+/// All sets of two pages and of three notices, so not a PBT.
+#[test]
+fn a_page_set_aside_needs_the_notice_about_itself() {
+    let name = |n: usize| ["Notes.org", "Other.org", "Third.org"][n].to_string();
+    for notices in 0..8usize {
+        let conditions = Conditions::default();
+        for n in (0..3).filter(|n| notices & (1 << n) != 0) {
+            let lists_all = format!(
+                "{}{}: Notes.org, Other.org and Third.org wait",
+                holon_filesystem::writeback_net::SET_ASIDE_NOTICE,
+                name(n)
+            );
+            conditions.writeback_stalled(Path::new(&name(n)), &lists_all);
+        }
+        let said = conditions.set_aside_files();
+        let has = |n: usize| notices & (1 << n) != 0;
+        for (files, noticed) in [
+            (vec![], true),
+            (vec![Some(name(0))], has(0)),
+            (vec![Some(name(0)), Some(name(1))], has(0) && has(1)),
+            (vec![Some(name(0)), None], has(0) && (has(1) || has(2))),
+            (vec![None], notices != 0),
+        ] {
+            assert_eq!(
+                lacks_its_notice(&files, &said),
+                !noticed,
+                "{files:?} {said:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_corrected_file_is_equal_to_the_store_and_keeps_each_line() {
     on_a_fresh_rig_running(|errors| async move {
