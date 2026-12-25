@@ -58,8 +58,6 @@ keystone draws lines without children now, and the reference model has the same
 rule.
 
 ## Known limits
-- With a destination path, the pages on that path are not checked; main has the
-  same gap.
 - After a page was moved away, its old place cannot get a new page of the same
   title with this command, as after a rename (PageIdentityDeterminism.md §5.3).
 - A page that the command made in a document with an own `#+TODO:` ring holds
