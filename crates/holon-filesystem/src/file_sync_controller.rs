@@ -6370,14 +6370,14 @@ impl FileSyncController {
     /// layout, which a page that no file was read into does not have.
     fn text_without_id(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<String> {
         let mut block = block.clone();
-        if block.id == *doc {
-            block.properties.retain(|key, _| !key.starts_with('_'));
-            return self.block_file_text(path, doc, &block);
-        }
-        block.id = EntityUri::block("any");
         let MarkedText { text, marks } = compared(&block);
         block.content = text;
         block.marks = (!marks.is_empty()).then_some(marks);
+        if block.id == *doc {
+            block.properties.retain(|key, _| !key.starts_with('_'));
+        } else {
+            block.id = EntityUri::block("any");
+        }
         self.block_file_text(path, doc, &block)
     }
 
@@ -6585,11 +6585,15 @@ impl FileSyncController {
         let mut base = page_of(&base_text)?;
         let mut text_merge = self.text_merge.as_deref();
         if let Some(landed) = landed.map(page_of).transpose()? {
-            if format.content_differs(&disk, &base) && format.content_differs(&landed, &base) {
-                let from_landed = made_from_landed(&base.content, &landed.content, &disk.content);
-                if !format.content_differs(&disk, &landed) || from_landed == Some(true) {
+            if block_differs(format.as_ref(), &disk, &base)
+                && block_differs(format.as_ref(), &landed, &base)
+            {
+                let [of_base, of_landed, of_disk] =
+                    [&base, &landed, &disk].map(|page| compared(page).text);
+                let from_landed = made_from_landed(&of_base, &of_landed, &of_disk);
+                if !block_differs(format.as_ref(), &disk, &landed) || from_landed == Some(true) {
                     base = landed;
-                } else if from_landed.is_none() && landed.content != base.content {
+                } else if from_landed.is_none() && of_landed != of_base {
                     // A text merge from the wrong one of the two applies
                     // Holon's change twice.
                     text_merge = None;
@@ -15255,7 +15259,7 @@ fn merge_text(
     if disk_form == store_form {
         return Ok(MergedText::Store);
     }
-    let (Some(base), Some(merger)) = (base, merger) else {
+    let (Some(base), Some(merger)) = (base_form, merger) else {
         return Ok(MergedText::Conflict("text"));
     };
     if marked {
@@ -15263,7 +15267,9 @@ fn merge_text(
     }
     Ok(
         match merger
-            .merge_text(&base.text, &disk.text, &store.text)
+            // A blank that only the store dropped would read as its deletion,
+            // and join the word the file adds behind it.
+            .merge_text(&base.text, &disk_form.text, &store.text)
             .context("3-way merge of the file's text with Holon's")?
         {
             TextMergeOutcome::Merged(text) => MergedText::Merged(text.as_str().into()),
@@ -17251,7 +17257,11 @@ mod three_way_merge_tests {
                         assert_eq!(got, MergedText::Store);
                     } else {
                         assert_eq!(matches!(got, MergedText::Conflict(_)), marked, "{got:?}");
-                        assert_eq!(matches!(got, MergedText::Merged(_)), !marked, "{got:?}");
+                        if !marked {
+                            let to_merge =
+                                format!("MERGED({}|{}|{})", base.0, file.0, current.1.text);
+                            assert_eq!(got, MergedText::Merged(to_merge.as_str().into()));
+                        }
                         assert!(matches!(without_merger, MergedText::Conflict(_)));
                         continue;
                     }
