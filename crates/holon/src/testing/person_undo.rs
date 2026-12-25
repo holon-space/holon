@@ -30,12 +30,6 @@ const PARENTS: [&str; 2] = ["block:p1", "block:p2"];
 const TEXTS: [&str; 3] = ["milk run", "phone the bank", "water"];
 const KEYWORDS: [&str; 4] = ["TODO", "DOING", "DONE", "CLOSED"];
 
-/// `UndoStack::push` joins a letter to the open word even when another writer
-/// replaced the text in between, so one undo also takes back that writer's
-/// text. `true` as soon as the stack compares the text; `false` leaves the
-/// fixed case out and gives the model the same fault.
-const OTHER_TEXT_CLOSES_THE_WORD: bool = false;
-
 #[derive(Clone, Debug)]
 pub enum Step {
     /// The person clicks the state toggle once.
@@ -228,11 +222,7 @@ impl Model {
         self.redo.clear();
         let letter = typed.is_some_and(char::is_alphanumeric);
         match self.undo.last_mut() {
-            Some(word)
-                if self.word_open
-                    && typed.is_some()
-                    && (word.after == before || !OTHER_TEXT_CLOSES_THE_WORD) =>
-            {
+            Some(word) if self.word_open && typed.is_some() && word.after == before => {
                 word.after = after;
             }
             _ => self.undo.push(Own {
@@ -562,21 +552,19 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
             examples.push((name, steps.collect()));
         }
     }
-    if OTHER_TEXT_CLOSES_THE_WORD {
-        examples.push((
-            "an agent replaces the text inside a typed word".into(),
-            vec![
-                Step::Type('a'),
-                Step::AgentEdit {
-                    parent: None,
-                    title: Some("water"),
-                    state: None,
-                    note: None,
-                },
-                Step::Type('b'),
-                Step::Undo,
-            ],
-        ));
-    }
+    examples.push((
+        "an agent replaces the text inside a typed word".into(),
+        vec![
+            Step::Type('a'),
+            Step::AgentEdit {
+                parent: None,
+                title: Some("water"),
+                state: None,
+                note: None,
+            },
+            Step::Type('b'),
+            Step::Undo,
+        ],
+    ));
     examples
 }
