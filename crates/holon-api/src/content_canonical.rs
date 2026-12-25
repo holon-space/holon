@@ -12,6 +12,9 @@
 //! from the focused buffer. Keeping one function both call closes that gap for
 //! good.
 
+use crate::MarkedText;
+use crate::canonicalize_marks;
+
 /// Canonicalize a block's `content` exactly as the SQL write path stores it.
 ///
 /// - Trailing whitespace on the whole string is ALWAYS stripped.
@@ -31,6 +34,24 @@ pub fn canonicalize_stored_content(content: &str, is_source: bool) -> String {
     match trimmed_end.split_once('\n') {
         Some((first, rest)) => format!("{}\n{}", first.trim(), rest),
         None => trimmed_end.trim_start().to_string(),
+    }
+}
+
+/// `text` as the store reads it back, the form in which the versions of one
+/// block's text are compared. Never written: the live text keeps the blanks a
+/// person just typed.
+pub fn compared_text(text: &MarkedText, is_source: bool) -> MarkedText {
+    let content = canonicalize_stored_content(&text.text, is_source);
+    let chars = content.chars().count();
+    let mut marks = text.marks.clone();
+    for mark in &mut marks {
+        mark.start = mark.start.min(chars);
+        mark.end = mark.end.min(chars);
+    }
+    canonicalize_marks(&mut marks);
+    MarkedText {
+        text: content,
+        marks,
     }
 }
 
