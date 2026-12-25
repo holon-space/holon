@@ -64,6 +64,7 @@ mod timing_assertion_scanner_pbt;
 mod turn_into_page_under_lag;
 mod two_instance_composed_pbt;
 mod undo_redo_reference_heal;
+mod undo_under_lag;
 mod vault_scale_interaction_latency;
 mod web_arm_keystone;
 mod web_arm_spike;
