@@ -8,9 +8,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use holon_api::InlineMark;
+use holon_api::inline_mark::marks_from_json;
 use holon_filesystem::FileSystem as _;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
+use holon_integration_tests::test_tracing::SpanCollector;
+use holon_integration_tests::test_tracing::begin_test_scope;
 use holon_turso::turso::ConnectOpts;
 use holon_turso::turso::TursoBackend;
 use proptest::prelude::*;
@@ -77,9 +81,17 @@ enum Pause {
 
 #[derive(Clone, Debug)]
 struct Save {
+    /// The bytes of the version before come back, as when another program puts
+    /// an old state of the vault back.
+    back: bool,
     title: Option<Words>,
     drawer: Option<Words>,
     text: Option<Words>,
+    /// The first word of the title and of the text line gets or loses its
+    /// bold, on words that may stand already.
+    bold: [bool; 2],
+    /// Steps to another of the `KEYWORDS`.
+    keyword: usize,
     by_rename: bool,
     /// Before the next save.
     pause: Pause,
@@ -89,13 +101,18 @@ struct Save {
 struct Series {
     /// Holon starts again on the first version before the saves.
     restarted: bool,
-    keyword: bool,
+    /// Of the first version, one of the `KEYWORDS`.
+    keyword: usize,
     first: Words,
     saves: Vec<Save>,
 }
 
+const KEYWORDS: [&str; 3] = ["", "TODO", "DONE"];
+
+#[derive(Clone)]
 struct Page {
-    keyword: &'static str,
+    keyword: usize,
+    bold: [bool; 2],
     title: String,
     stamp: usize,
     prompt: String,
@@ -103,20 +120,36 @@ struct Page {
 }
 
 impl Page {
+    /// The title and the text line as org writes them.
+    fn lines(&self) -> [String; 2] {
+        [(&self.title, self.bold[0]), (&self.text, self.bold[1])].map(|(line, bold)| {
+            if !bold {
+                return line.clone();
+            }
+            let (first, rest) = line.split_once(' ').expect("two words");
+            format!("*{first}* {rest}")
+        })
+    }
+
     fn org(&self) -> String {
-        let Self {
-            keyword,
-            title,
-            stamp,
-            prompt,
-            text,
-        } = self;
+        let Self { stamp, prompt, .. } = self;
+        let keyword = KEYWORDS[self.keyword];
+        let space = if keyword.is_empty() { "" } else { " " };
+        let [title, text] = self.lines();
         format!(
-            "#+ID: session-page\n* {keyword}{title}\n:PROPERTIES:\n:ID: session-block\n\
+            "#+ID: session-page\n* {keyword}{space}{title}\n:PROPERTIES:\n:ID: session-block\n\
              :STATE: working\n:UPDATED-AT: 2026-01-01T00:00:{stamp:02}Z\n\
              :LAST-PROMPT: {prompt}\n:END:\n{text}\n"
         )
     }
+}
+
+/// The words between two stars, in their order.
+fn bold_words(org: &str) -> Vec<&str> {
+    org.split_whitespace()
+        .filter_map(|word| word.strip_prefix('*')?.strip_suffix('*'))
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 async fn save(app: &TestEnvironment, text: &str, by_rename: bool) {
@@ -149,7 +182,7 @@ async fn wrong_at_rest(app: &TestEnvironment, page: &Page) -> Vec<String> {
     if trimmed(&file) != trimmed(&page.org()) {
         wrong.push(format!("FILE holds {file:?}"));
     }
-    let sql = "SELECT content, properties FROM block_raw WHERE id = 'block:session-block'";
+    let sql = "SELECT content, marks, properties FROM block_raw WHERE id = 'block:session-block'";
     let rows = app.query_sql(sql).await.expect("read the block");
     let row = format!("{:?}", rows[0]);
     let content = rows[0]["content"].as_string().expect("text");
@@ -164,6 +197,25 @@ async fn wrong_at_rest(app: &TestEnvironment, page: &Page) -> Vec<String> {
             wrong.push(format!("STORE lacks {:?}: {content:?}", start(line)));
         }
     }
+    let marks = rows[0]["marks"].as_string();
+    let mut marks = marks.map_or(Vec::new(), |m| marks_from_json(m).expect("marks"));
+    marks.retain(|m| m.mark == InlineMark::Bold);
+    marks.sort_by_key(|m| m.start);
+    let chars: Vec<char> = content.chars().collect();
+    let bold: Vec<String> = marks
+        .iter()
+        .map(|m| chars[m.start..m.end].iter().collect())
+        .collect();
+    if bold != bold_words(&page.lines().join(" ")) {
+        wrong.push(format!("STORE has {bold:?} in bold: {row}"));
+    }
+    let holon_api::Value::Object(properties) = &rows[0]["properties"] else {
+        panic!("`properties` is not an object: {row}");
+    };
+    let keyword = properties.get("task_state").and_then(|v| v.as_string());
+    if keyword.unwrap_or_default() != KEYWORDS[page.keyword] {
+        wrong.push(format!("STORE has the keyword {keyword:?}: {row}"));
+    }
     if !row.contains(&format!("00:00:{:02}Z", page.stamp)) {
         wrong.push(format!("STORE lacks the stamp {}: {row}", page.stamp));
     }
@@ -174,12 +226,20 @@ async fn wrong_at_rest(app: &TestEnvironment, page: &Page) -> Vec<String> {
             wrong.push(format!("COPY {copy:?}"));
         }
     }
+    if wrong.iter().any(|w| w.starts_with("COPY")) {
+        let warnings = SpanCollector::global().captured_warnings();
+        let made = warnings
+            .iter()
+            .filter(|w| w.message.contains("conflict_copy"));
+        wrong.extend(made.map(|w| format!("COPY MADE BY {w}")));
+    }
     wrong
 }
 
 async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, series: &Series) -> Vec<String> {
     let mut page = Page {
-        keyword: if series.keyword { "TODO " } else { "" },
+        keyword: series.keyword,
+        bold: [false; 2],
         title: series.first.text("Title", 0),
         stamp: 0,
         prompt: series.first.text("Prompt", 0),
@@ -197,13 +257,12 @@ async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, series: &Series) -> 
         app.settle().await;
     }
     let mut wrong = Vec::new();
+    let mut before = page.clone();
     for (index, step) in series.saves.iter().enumerate() {
         let n = index + 1;
+        let last = page.clone();
         if let Some(words) = step.title {
             page.title = words.text("Title", n);
-            if series.keyword {
-                page.keyword = ["TODO ", "DONE "][n % 2];
-            }
         }
         if let Some(words) = step.drawer {
             page.stamp = n;
@@ -212,6 +271,14 @@ async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, series: &Series) -> 
         if let Some(words) = step.text {
             page.text = words.text("Text", n);
         }
+        page.keyword = (page.keyword + step.keyword) % KEYWORDS.len();
+        for (bold, turn) in page.bold.iter_mut().zip(step.bold) {
+            *bold ^= turn;
+        }
+        if step.back {
+            page = before;
+        }
+        before = last;
         save(&app, &page.org(), step.by_rename).await;
         match step.pause {
             Pause::Rest => {
@@ -236,9 +303,12 @@ async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, series: &Series) -> 
 
 fn whole(words: Words, pause: Pause) -> Save {
     Save {
+        back: false,
         title: Some(words),
         drawer: Some(words),
         text: Some(words),
+        bold: [false; 2],
+        keyword: 0,
         by_rename: true,
         pause,
     }
@@ -250,39 +320,66 @@ fn fixed() -> Vec<Series> {
         for restarted in [false, true] {
             cases.push(Series {
                 restarted,
-                keyword: false,
+                keyword: 0,
                 first: words,
                 saves: vec![whole(words, Pause::Rest); 5],
             });
         }
     }
+    // A page that Holon stopped taking in: the live text ends with a blank, the
+    // row and the file do not.
+    cases.push(Series {
+        restarted: true,
+        keyword: 0,
+        first: Words::Cut,
+        saves: vec![whole(Words::Plain, Pause::Rest)],
+    });
     // One part of the block is cut, and the last save has nothing cut.
     for part in 0..3 {
         let cut = Save {
+            back: false,
             title: Some([Words::Cut, Words::Plain, Words::Plain][part]),
             drawer: Some([Words::Plain, Words::Cut, Words::Plain][part]),
             text: Some([Words::Plain, Words::Plain, Words::Cut][part]),
+            bold: [false; 2],
+            keyword: 0,
             by_rename: true,
             pause: Pause::Rest,
         };
         cases.push(Series {
             restarted: false,
-            keyword: false,
+            keyword: 0,
             first: Words::Plain,
             saves: vec![cut, whole(Words::Plain, Pause::Rest)],
         });
     }
     let save = |title, drawer, text, by_rename, pause| Save {
+        back: false,
         title,
         drawer,
         text,
+        bold: [false; 2],
+        keyword: 0,
         by_rename,
         pause,
     };
     use Words::*;
     cases.push(Series {
+        restarted: false,
+        keyword: 0,
+        first: Plain,
+        saves: vec![
+            whole(Plain, Pause::Rest),
+            whole(Cut, Pause::Rest),
+            Save {
+                back: true,
+                ..save(None, None, None, true, Pause::Rest)
+            },
+        ],
+    });
+    cases.push(Series {
         restarted: true,
-        keyword: false,
+        keyword: 0,
         first: Plain,
         saves: vec![
             whole(Plain, Pause::Rest),
@@ -293,16 +390,19 @@ fn fixed() -> Vec<Series> {
     // Without Loro only a save within Holon's own write meets the blank.
     cases.push(Series {
         restarted: false,
-        keyword: true,
+        keyword: 1,
         first: Cut,
         saves: vec![
-            save(Some(Bold), None, None, false, Pause::Millis(5)),
+            Save {
+                keyword: 1,
+                ..save(Some(Bold), None, None, false, Pause::Millis(5))
+            },
             save(None, Some(Bold), Some(Bold), true, Pause::Rest),
         ],
     });
     cases.push(Series {
         restarted: true,
-        keyword: true,
+        keyword: 1,
         first: Link,
         saves: vec![
             save(None, Some(Tag), Some(Plain), true, Pause::Rest),
@@ -313,27 +413,49 @@ fn fixed() -> Vec<Series> {
     });
     cases.push(Series {
         restarted: false,
-        keyword: true,
+        keyword: 1,
         first: Plain,
         saves: vec![
             save(None, Some(Plain), None, true, Pause::Rest),
             save(Some(Path), Some(Link), Some(Cut), false, Pause::Millis(12)),
             save(None, Some(Plain), None, false, Pause::Millis(12)),
             save(Some(Bold), Some(Cut), Some(Path), false, Pause::Millis(173)),
-            save(Some(Plain), None, None, false, Pause::Millis(207)),
+            Save {
+                keyword: 1,
+                ..save(Some(Plain), None, None, false, Pause::Millis(207))
+            },
+        ],
+    });
+    // Only the marks change, then only the keyword.
+    let at_rest = || save(None, None, None, true, Pause::Rest);
+    cases.push(Series {
+        restarted: false,
+        keyword: 1,
+        first: Plain,
+        saves: vec![
+            Save {
+                bold: [true; 2],
+                ..at_rest()
+            },
+            Save {
+                keyword: 1,
+                ..at_rest()
+            },
         ],
     });
     for millis in [0, 5, 50] {
         cases.push(Series {
             restarted: false,
-            keyword: true,
+            keyword: 1,
             first: Words::Plain,
-            saves: vec![
-                whole(Words::Plain, Pause::Millis(millis)),
-                whole(Words::Plain, Pause::Rest),
-                whole(Words::Plain, Pause::Millis(millis)),
-                whole(Words::Plain, Pause::Rest),
-            ],
+            saves: [(1, Pause::Millis(millis)), (2, Pause::Rest)]
+                .repeat(2)
+                .into_iter()
+                .map(|(keyword, pause)| Save {
+                    keyword,
+                    ..whole(Words::Plain, pause)
+                })
+                .collect(),
         });
     }
     cases
@@ -346,24 +468,36 @@ fn series() -> impl Strategy<Value = Series> {
         (0u64..400).prop_map(Pause::Millis),
         (0u64..20).prop_map(Pause::Millis),
     ];
-    let save = (
-        proptest::option::of(words()),
-        proptest::option::of(words()),
-        proptest::option::of(words()),
-        any::<bool>(),
-        pause,
-    )
-        .prop_map(|(title, drawer, text, by_rename, pause)| Save {
-            title,
+    let words_or_not = || proptest::option::of(words());
+    let bold = || any::<[bool; 2]>();
+    // A third of the saves changes only the marks or only the keyword.
+    let change = prop_oneof![
+        4 => (words_or_not(), words_or_not(), words_or_not(), bold(), 0..3usize),
+        1 => bold().prop_map(|bold| (None, None, None, bold, 0)),
+        1 => (1..3usize).prop_map(|keyword| (None, None, None, [false; 2], keyword)),
+    ];
+    let save = (change, any::<bool>(), pause, proptest::bool::weighted(0.15)).prop_map(
+        |((title, mut drawer, text, bold, keyword), by_rename, pause, back)| {
+            let words = title.or(drawer).or(text);
             // Each save changes something.
-            drawer: drawer.or((title.is_none() && text.is_none()).then_some(Words::Plain)),
-            text,
-            by_rename,
-            pause,
-        });
+            if words.is_none() && bold == [false; 2] && keyword == 0 {
+                drawer = Some(Words::Plain);
+            }
+            Save {
+                back,
+                title,
+                drawer,
+                text,
+                bold,
+                keyword,
+                by_rename,
+                pause,
+            }
+        },
+    );
     (
         any::<bool>(),
-        any::<bool>(),
+        0..KEYWORDS.len(),
         words(),
         proptest::collection::vec(save, 2..=6),
     )
@@ -383,6 +517,7 @@ fn check(loro: bool) {
     cases.extend((0..drawn).map(|_| series().new_tree(&mut runner).expect("a case").current()));
     let mut red = Vec::new();
     for (index, case) in cases.iter().enumerate() {
+        begin_test_scope();
         let wrong = rt.block_on(run(&rt, loro, case));
         let colour = if wrong.is_empty() { "green" } else { "RED" };
         println!("[case] loro {loro} {index} {colour} {case:?}");
@@ -438,7 +573,8 @@ fn a_new_version_reads_a_page_at_rest(loro: bool) {
     for words in WORDS {
         for saved in [false, true] {
             let mut page = Page {
-                keyword: "",
+                keyword: 0,
+                bold: [false; 2],
                 title: words.text("Title", 0),
                 stamp: 0,
                 prompt: words.text("Prompt", 0),

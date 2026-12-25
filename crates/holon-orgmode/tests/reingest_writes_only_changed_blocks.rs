@@ -373,6 +373,18 @@ async fn reingesting_identical_bytes_writes_nothing() {
 }
 
 #[tokio::test]
+async fn a_blank_at_the_end_of_a_text_writes_nothing() {
+    for blank in [" ", "\t", " \t "] {
+        let mut vault = Vault::ingested(&["a", "b"]).await;
+        let text = document(&["a", "b"]);
+        let blanked = text.replace("a body\n", &format!("a body{blank}\n"));
+        assert_ne!(blanked, text);
+        let writes = vault.reingest_text(&blanked).await;
+        assert_eq!(writes, Vec::<String>::new(), "{blank:?} is no edit");
+    }
+}
+
+#[tokio::test]
 async fn reordering_siblings_writes_nothing_and_places_the_new_order() {
     let mut vault = Vault::ingested(&["a", "b", "c"]).await;
     let top = vault.store.parent_of("block:a");

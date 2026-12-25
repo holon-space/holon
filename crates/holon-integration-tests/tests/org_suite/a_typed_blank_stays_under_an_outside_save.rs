@@ -30,17 +30,20 @@ struct Case {
     written: bool,
     /// The save changes the drawer of the typed block, else another block.
     own_drawer: bool,
+    /// The save ends the last line of the typed block with a blank.
+    blank_in_file: bool,
 }
 
 fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for blank in [" ", "\t", "  "] {
-        for bits in 0..8 {
+        for bits in 0..16 {
             cases.push(Case {
                 blank,
                 in_title: bits & 1 != 0,
                 written: bits & 2 != 0,
                 own_drawer: bits & 4 != 0,
+                blank_in_file: bits & 8 != 0,
             });
         }
     }
@@ -110,9 +113,12 @@ fn a_typed_blank_stays_under_an_outside_save() {
                 ("* Other old", "* Other new")
             };
             assert_eq!(before.matches(old).count(), 1, "{before:?}");
-            app.write_org_file(&file(n), &before.replace(old, new))
-                .await
-                .expect("save");
+            let mut text = before.replace(old, new);
+            if case.blank_in_file {
+                assert_eq!(text.matches("\n* Other").count(), 1, "{before:?}");
+                text = text.replace("\n* Other", " \n* Other");
+            }
+            app.write_org_file(&file(n), &text).await.expect("save");
             app.settle().await;
             let mut wrong = Vec::new();
             if cell.current() != live {
