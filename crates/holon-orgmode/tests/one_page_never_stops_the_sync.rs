@@ -385,6 +385,11 @@ struct Page {
     taken_in: usize,
     /// The text the file had after the last start of Holon.
     at_start: String,
+    /// The last new name of the file was reported as [`OldName::Removed`].
+    old_name_removed: bool,
+    /// The start of Holon in which such a new name came with a text that has
+    /// fewer lines than the old file had.
+    cut_in: Option<usize>,
 }
 
 fn page_id(n: usize) -> String {
@@ -704,11 +709,16 @@ impl Page {
 
     async fn save_under_new_name(&mut self, v: &mut Vault, n: usize, w: u8, how: OldName) {
         let old = format!("Old{n}");
-        let name = match self.path.ends_with(format!("{old}.org")) {
-            true => format!("New{n}"),
-            false => old.clone(),
+        let new = format!("New{n}");
+        let name = match self.path.ends_with(format!("{new}.org")) {
+            true => old.clone(),
+            false => new,
         };
+        let lines = self.on_disk.matches("\n* ").count();
         self.on_disk = text(n, Text::Line(w)).replace(&old, &name);
+        self.old_name_removed = how == OldName::Removed;
+        let cut = self.old_name_removed && lines > self.on_disk.matches("\n* ").count();
+        self.cut_in = cut.then(|| self.fs.starts());
         let old = std::mem::replace(&mut self.path, v.path.with_file_name(format!("{name}.org")));
         std::fs::remove_file(&old).unwrap();
         std::fs::write(&self.path, &self.on_disk).unwrap();
@@ -799,7 +809,8 @@ impl Page {
     fn follow_left_file(&mut self, v: &Vault) -> bool {
         let in_holon = v.store.lock().unwrap()[&self.child()].content.clone();
         let line = format!("* {in_holon}\n");
-        let left = self.old_paths.iter().find_map(|path| {
+        let mut others = self.old_paths.iter().filter(|path| **path != self.path);
+        let left = others.find_map(|path| {
             let text = std::fs::read_to_string(path).ok()?;
             text.contains(&line).then(|| (path.clone(), text))
         });
@@ -1551,6 +1562,8 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
             saved_as_line: Vec::new(),
             taken_in: 0,
             at_start: String::new(),
+            old_name_removed: false,
+            cut_in: None,
         };
         page.save(&mut v, n, Text::Line(0)).await;
         pages.push(page);
@@ -1566,6 +1579,9 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
         let starts = fs.starts();
         usual(&what, async {
             match *step {
+                _ if leave_out_known_loss && is_known_red(&v, &fs, &pages, step) => {
+                    println!("left out, see is_known_red");
+                }
                 Step::Save(p, text) => pages[p].save(&mut v, p, text).await,
                 Step::MakeLine(p) if pages[p].is_line => {}
                 Step::MakeLine(p) => pages[p].make_line(&mut v).await,
@@ -1657,6 +1673,26 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
     }
     reads_nothing_again(&mut v, &fs).await;
     pages
+}
+
+/// A start at which one file gives no answer, in one of two states:
+/// - #2422: the title of the page in Holon does not follow the new name of its
+///   file, whose old name was reported as removed.
+/// - #2427: a new name reported like that cut a line out of the file of the
+///   other page since the last start.
+fn is_known_red(v: &Vault, fs: &CountedReads, pages: &[Page], step: &Step) -> bool {
+    let (p, readable, fails) = match *step {
+        Step::SavedWhileClosed(p, text, fails) => (p, matches!(text, Text::Line(_)), fails),
+        Step::EditUnanswered(p, _, Some(fails)) => (p, true, fails),
+        _ => return false,
+    };
+    let title = v.store.lock().unwrap()[&pages[p].id].content.clone();
+    let has_old_title = !pages[p].is_line
+        && pages[p].old_name_removed
+        && !pages[p].path.ends_with(format!("{title}.org"));
+    let other = &pages[1 - p];
+    readable && has_old_title
+        || fails == Answer::NoRead && !other.is_line && other.cut_in == Some(fs.starts())
 }
 
 fn check(steps: &[Step]) -> Vec<Page> {
@@ -2107,6 +2143,56 @@ fn a_save_after_a_save_under_a_new_name_is_in_holon() {
             Step::SaveUnderNewName(1, words, OldName::Moved),
         ] {
             check(&[Step::SaveUnderNewName(1, 1, OldName::Removed), save]);
+        }
+    }
+}
+
+/// Holon started since the user saved the file, and the title of the page does
+/// not follow the new name. The next start makes a second file when the file
+/// gives no answer.
+#[test]
+#[ignore = "known red: #2422"]
+fn a_save_after_a_start_and_a_new_name_is_in_holon() {
+    for before in [Text::Unreadable, Text::Line(1)] {
+        for fails in [Answer::NoStat, Answer::NoRead] {
+            check(&[
+                Step::Save(1, before),
+                Step::Restart,
+                Step::SaveUnderNewName(1, 0, OldName::Removed),
+                Step::SavedWhileClosed(1, Text::Line(2), fails),
+            ]);
+        }
+    }
+}
+
+/// The new name of a page file cuts a line out of it, and at the next start
+/// the file of the other page gives no answer.
+#[test]
+#[ignore = "known red: #2427"]
+fn a_file_with_a_new_name_is_read_at_a_start_without_the_file_of_another_page() {
+    for save in [Text::Unreadable, Text::Line(0)] {
+        check(&[
+            Step::TakeLine(1, 0),
+            Step::SaveUnderNewName(1, 0, OldName::Removed),
+            Step::SavedWhileClosed(0, save, Answer::NoRead),
+        ]);
+    }
+}
+
+/// The page was a line since the start, and its file was saved.
+#[test]
+fn a_file_moved_after_a_save_a_line_and_a_page_keeps_its_line() {
+    for (saved, fails) in [(1, Answer::NoRead), (2, Answer::NoStat)] {
+        for edit in [None, Some(Step::Edit(0, 7))] {
+            let first = Step::SavedWhileClosed(0, Text::Line(saved), fails);
+            let rest = [
+                Step::MakeLine(0),
+                Step::Save(0, Text::Line(0)),
+                Step::MakePage(0),
+                Step::SaveUnderNewName(0, 0, OldName::GoneThenMoved),
+            ];
+            let steps: Vec<Step> = [first].into_iter().chain(edit).chain(rest).collect();
+            check(&steps);
         }
     }
 }
