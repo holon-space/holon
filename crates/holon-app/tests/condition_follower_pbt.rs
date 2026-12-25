@@ -85,6 +85,8 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
     #[test]
     fn the_reader_ends_with_the_set_of_the_bus(
         steps in prop::collection::vec(step(), 0..600),
