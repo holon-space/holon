@@ -1072,9 +1072,23 @@ enum Step {
     Type(String),
     /// Start a composition (dead key, input method) at the end of the box.
     Compose,
+    /// Paste so many short lines at the end of the box.
+    Lines(usize),
+    /// Paste one line of so many letters without a break.
+    LongLine(usize),
+    /// Paste so many lines that each wrap.
+    Paragraphs(usize),
     Delete,
     Enter,
+    /// Send with a click on the button.
+    Click,
+    /// Scroll the only strip to the end of its text and back.
+    Read,
     Answer(Answer),
+    /// Scroll up inside the box and get the answer there.
+    LookUp(Answer),
+    /// The focus is elsewhere when the answer comes.
+    Blurred(Answer),
     /// The view goes away, the send in flight may get its answer without it,
     /// and the box is built again from the node.
     Away(Option<Answer>),
@@ -1098,13 +1112,40 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|chars| Step::Type(chars.into_iter().collect())),
         2 => Just(Step::Type("ok".to_string())),
         2 => Just(Step::Compose),
+        1 => (1..=200usize).prop_map(Step::Lines),
+        1 => (200..=3000usize).prop_map(Step::LongLine),
+        1 => (2..=8usize).prop_map(Step::Paragraphs),
         2 => Just(Step::Delete),
-        6 => Just(Step::Enter),
+        4 => Just(Step::Enter),
+        2 => Just(Step::Click),
+        2 => Just(Step::Read),
         5 => answer().prop_map(Step::Answer),
+        1 => answer().prop_map(Step::LookUp),
+        1 => answer().prop_map(Step::Blurred),
         2 => prop::option::of(answer()).prop_map(Step::Away),
         3 => (0..4usize).prop_map(Step::PutBack),
         1 => (0..4usize).prop_map(Step::Dismiss),
     ]
+}
+
+/// The height of the window, and what the person does in it.
+fn case() -> impl Strategy<Value = (f32, Vec<Step>)> {
+    ((400..=1400u16).prop_map(f32::from), steps())
+}
+
+/// An answer while the person looks at another place than the caret, or while a
+/// composition is open.
+fn elsewhere() -> impl Strategy<Value = Vec<Step>> {
+    let up = (9..=200usize, answer())
+        .prop_map(|(n, answer)| vec![Step::Enter, Step::Lines(n), Step::LookUp(answer)]);
+    let away = answer().prop_map(|answer| vec![Step::Enter, Step::Blurred(answer)]);
+    let composing = Just(vec![
+        Step::Enter,
+        Step::Compose,
+        Step::Answer(Answer::Refused),
+        Step::PutBack(0),
+    ]);
+    prop_oneof![up, away, composing].prop_map(|then| [vec![Step::Type("ok".into())], then].concat())
 }
 
 /// Single steps, and whole sends with one step before the answer.
@@ -1112,7 +1153,11 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     let send = (step(), answer())
         .prop_map(|(during, answer)| vec![Step::Enter, during, Step::Answer(answer)]);
     prop::collection::vec(
-        prop_oneof![2 => step().prop_map(|s| vec![s]), 1 => send],
+        prop_oneof![
+            8 => step().prop_map(|s| vec![s]),
+            4 => send,
+            1 => elsewhere()
+        ],
         6..24,
     )
     .prop_map(|parts| parts.concat())
@@ -1224,6 +1269,29 @@ fn static_examples() -> Vec<(&'static str, Vec<Step>)> {
             "a composition goes out with its message and outlives its view",
             vec![text("A"), Compose, Away(None), Compose, Enter, text("B")],
         ),
+        (
+            "a long message on its way leaves the box in the window",
+            vec![Lines(80), Enter, Read, text("B")],
+        ),
+        (
+            "a long refused message keeps its buttons in sight",
+            vec![
+                Lines(80),
+                Enter,
+                text("B"),
+                Answer(Refused),
+                Read,
+                PutBack(0),
+            ],
+        ),
+        (
+            "a long message that is not confirmed",
+            vec![LongLine(3000), Click, Answer(Unproven), Read, Dismiss(0)],
+        ),
+        (
+            "a message of one long line comes back",
+            vec![LongLine(1500), Enter, Answer(Refused), text("B")],
+        ),
     ]
 }
 
@@ -1258,7 +1326,7 @@ struct Model {
 /// How often the drawn cases reach each situation of interest.
 type Counts = BTreeMap<&'static str, usize>;
 
-const SITUATIONS: [&str; 15] = [
+const SITUATIONS: [&str; 27] = [
     "letters during a send, then proven",
     "letters during a send, then unproven",
     "letters during a send, then refused",
@@ -1274,6 +1342,18 @@ const SITUATIONS: [&str; 15] = [
     "put back with a full box",
     "retry of a refused text",
     "send of an edited refused text",
+    "send with the button",
+    "more than six lines on their way",
+    "more than six lines refused",
+    "more than six lines not confirmed",
+    "a long line without a break in a strip",
+    "a strip in a window under 600 px",
+    "a long strip is read to its end",
+    "more strips than fit",
+    "caret in a text longer than the box",
+    "answer while the caret is scrolled away",
+    "a text comes back while the focus is elsewhere",
+    "put back during a composition",
 ];
 
 impl Model {
@@ -1288,7 +1368,7 @@ impl Model {
     fn type_text(&mut self, text: &str) {
         self.end_composition();
         self.boxed.push_str(text);
-        self.letters.extend(text.chars());
+        self.letters.extend(text.chars().filter(|c| *c != '\n'));
         self.typed_during_send |= self.on_its_way.is_some();
     }
 
@@ -1393,7 +1473,9 @@ impl Model {
             .collect();
         let button = n.checked_rem(refused.len())?;
         let (message, _) = self.kept.remove(refused[button]);
-        self.composing = false;
+        if std::mem::take(&mut self.composing) {
+            count("put back during a composition");
+        }
         if self.boxed.is_empty() {
             count("put back with an empty box");
             self.boxed = message.text.clone();
@@ -1449,7 +1531,7 @@ fn painted(rig: &Rig, wanted: impl Fn(&str) -> bool) -> Vec<holon_frontend::geom
         .map(|(_, info)| info)
         .filter(|info| wanted(&info.widget_type))
         .collect();
-    found.sort_by(|a, b| a.y.total_cmp(&b.y));
+    found.sort_by(|a, b| a.clip.layout.y.total_cmp(&b.clip.layout.y));
     found
 }
 
@@ -1466,11 +1548,55 @@ fn painted_strips(rig: &Rig) -> Vec<(String, String)> {
         .collect()
 }
 
+type Place = holon_frontend::geometry::ElementInfo;
+
+/// Nothing of the element is cut off.
+fn whole(place: &Place) -> bool {
+    place.height + 0.5 >= place.clip.layout.height && place.width + 0.5 >= place.clip.layout.width
+}
+
+fn bottom(place: &Place) -> f32 {
+    place.clip.layout.y + place.clip.layout.height
+}
+
+/// Turn the wheel over the middle of the element.
+fn wheel(vcx: &mut VisualTestContext, rig: &Rig, over: &Place, dy: f32) {
+    let position = gpui::point(
+        px(over.x + over.width / 2.0),
+        px(over.y + over.height / 2.0),
+    );
+    vcx.simulate_mouse_move(position, None, Default::default());
+    vcx.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(dy))),
+        ..Default::default()
+    });
+    settle(vcx, rig);
+}
+
 fn click_button(vcx: &mut VisualTestContext, rig: &Rig, tag: &str, n: usize) -> Result<(), String> {
-    let buttons = painted(rig, |t| t == tag);
-    let info = buttons
-        .get(n)
-        .ok_or_else(|| format!("no `{tag}` button {n}; {} on screen", buttons.len()))?;
+    let find = || {
+        let buttons = painted(rig, |t| t == tag);
+        let found = buttons.get(n).cloned();
+        found.ok_or_else(|| format!("no `{tag}` button {n}; {} on screen", buttons.len()))
+    };
+    let mut info = find()?;
+    if !whole(&info) {
+        let seen = painted(rig, |t| t.starts_with("send_status"))
+            .into_iter()
+            .find(|strip| strip.height > 0.0)
+            .ok_or("no strip is in sight")?;
+        wheel(vcx, rig, &seen, 100_000.0);
+        let text = &painted(rig, |t| t == "input_box_text")[0];
+        // Upwards everything is at its end, so the way down is the distance.
+        let below = bottom(&find()?) - text.clip.layout.y + 12.0;
+        let seen = painted(rig, |t| t.starts_with("send_status")).remove(0);
+        wheel(vcx, rig, &seen, -below.max(0.0));
+        info = find()?;
+        if !whole(&info) {
+            return Err(format!("`{tag}` {n} is out of reach: {:?}", info.clip));
+        }
+    }
     let at = gpui::point(
         px(info.x + info.width / 2.0),
         px(info.y + info.height / 2.0),
@@ -1505,7 +1631,7 @@ fn click_button(vcx: &mut VisualTestContext, rig: &Rig, tag: &str, n: usize) -> 
 
 /// Focus the box with a click on its last line, the caret at its end.
 fn focus_end(vcx: &mut VisualTestContext, rig: &Rig) {
-    let info = painted(rig, |t| t == "input_box").remove(0);
+    let info = painted(rig, |t| t == "input_box_text").remove(0);
     let at = gpui::point(
         px(info.x + info.width / 3.0),
         px(info.y + info.height - 14.0),
@@ -1513,10 +1639,26 @@ fn focus_end(vcx: &mut VisualTestContext, rig: &Rig) {
     vcx.simulate_mouse_move(at, None, Default::default());
     vcx.simulate_click(at, Default::default());
     vcx.run_until_parked();
-    let input = focused_input(vcx);
-    input.update_in(vcx, |state, _, cx| {
-        state.set_cursor_offset(state.value().len(), cx)
-    });
+    to_end(vcx);
+}
+
+fn to_end(vcx: &mut VisualTestContext) {
+    // The input scrolls to the line of the caret first, and only once that is
+    // laid out to its row in the line.
+    for _ in 0..2 {
+        focused_input(vcx).update_in(vcx, |state, _, cx| {
+            state.set_cursor_offset(state.value().len(), cx)
+        });
+        vcx.run_until_parked();
+    }
+}
+
+/// Where the caret was painted.
+fn caret(vcx: &mut VisualTestContext) -> Option<gpui::Bounds<gpui::Pixels>> {
+    focused_input(vcx).read_with(vcx, |state, _| {
+        let at = state.cursor();
+        state.range_to_bounds(&(at..at))
+    })
 }
 
 fn focused_input(vcx: &mut VisualTestContext) -> gpui::Entity<gpui_component::input::InputState> {
@@ -1534,6 +1676,20 @@ fn set_shown(vcx: &mut VisualTestContext, rig: &Rig, shown: bool) {
     });
     vcx.run_until_parked();
     rig.bounds.flush();
+}
+
+fn shown_text(vcx: &mut VisualTestContext) -> String {
+    focused_input(vcx).read_with(vcx, |state, _| state.value().to_string())
+}
+
+fn paste(vcx: &mut VisualTestContext, model: &mut Model, text: String) {
+    model.type_text(&text);
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    vcx.dispatch_action(gpui_component::input::Paste);
+}
+
+fn letters() -> impl Iterator<Item = char> {
+    ('a'..='z').cycle()
 }
 
 /// One step on the model and on the real box. `outcomes` holds the answer of
@@ -1572,6 +1728,16 @@ fn apply(
                 state.replace_and_mark_text_in_range(None, &MARKED.to_string(), None, window, cx)
             });
         }
+        Step::Lines(n) => {
+            let lines: Vec<String> = letters().take(*n).map(String::from).collect();
+            paste(vcx, model, lines.join("\n"));
+        }
+        Step::Paragraphs(n) => {
+            let letters: Vec<char> = letters().take(n * 300).collect();
+            let lines: Vec<String> = letters.chunks(300).map(String::from_iter).collect();
+            paste(vcx, model, lines.join("\n"));
+        }
+        Step::LongLine(n) => paste(vcx, model, letters().take(*n).collect()),
         // An input method takes the backspace of a composition for itself.
         Step::Delete if model.composing => {}
         Step::Delete => {
@@ -1579,13 +1745,80 @@ fn apply(
             vcx.simulate_keystrokes("backspace");
         }
         Step::Enter => {
+            let sent = model.sent.len();
             model.enter(counts);
             press_enter(vcx);
+            settle(vcx, rig);
+            if model.sent.len() > sent {
+                new_strip_in_sight(rig)?;
+            }
         }
+        Step::Click => {
+            let sent = model.sent.len();
+            model.enter(counts);
+            click_button(vcx, rig, "input_box_submit", 0)?;
+            settle(vcx, rig);
+            if model.sent.len() > sent {
+                *counts.entry("send with the button").or_default() += 1;
+                new_strip_in_sight(rig)?;
+            }
+            focus_end(vcx, rig);
+        }
+        Step::Read => read_to_the_end(vcx, rig, counts)?,
         Step::Answer(answer) => {
             if model.on_its_way.is_some() {
                 model.answer(*answer, counts);
                 release(*answer)?;
+            }
+        }
+        Step::LookUp(answer) => {
+            if model.on_its_way.is_some() && !model.boxed.is_empty() {
+                let text = painted(rig, |t| t == "input_box_text").remove(0);
+                let start = caret(vcx);
+                wheel(vcx, rig, &text, 100_000.0);
+                // The box moves when a strip comes or goes, so the place is
+                // the one inside the box.
+                let place = |vcx: &mut VisualTestContext| {
+                    let text = painted(rig, |t| t == "input_box_text").remove(0);
+                    caret(vcx).map(|caret| f32::from(caret.top()) - text.y)
+                };
+                if caret(vcx) != start {
+                    *counts
+                        .entry("answer while the caret is scrolled away")
+                        .or_default() += 1;
+                }
+                let before = place(vcx);
+                model.answer(*answer, counts);
+                release(*answer)?;
+                settle(vcx, rig);
+                settle(vcx, rig);
+                let after = place(vcx);
+                if before != after {
+                    return Err(format!(
+                        "the box scrolled by itself: {before:?} to {after:?}"
+                    ));
+                }
+                to_end(vcx);
+            }
+        }
+        Step::Blurred(answer) => {
+            if model.on_its_way.is_some() {
+                vcx.update(|window, cx| window.blur(cx));
+                settle(vcx, rig);
+                let back = model.boxed.is_empty() && *answer == Answer::Refused;
+                model.answer(*answer, counts);
+                release(*answer)?;
+                settle(vcx, rig);
+                if back {
+                    *counts
+                        .entry("a text comes back while the focus is elsewhere")
+                        .or_default() += 1;
+                }
+                let focused = vcx.update(|window, cx| window.focused(cx));
+                focus_end(vcx, rig);
+                if focused.is_some() {
+                    return Err("the box takes the focus".into());
+                }
             }
         }
         Step::Away(answer) => {
@@ -1619,6 +1852,139 @@ fn apply(
     Ok(())
 }
 
+/// The state line of the message that was just sent.
+fn new_strip_in_sight(rig: &Rig) -> Result<(), String> {
+    let strips = painted(rig, |t| t == "send_status_sending");
+    let strip = strips
+        .first()
+        .ok_or("the message on its way has no strip")?;
+    let layout = strip.clip.layout;
+    if strip.y > layout.y + 0.5 || strip.height + 0.5 < layout.height.min(LINE) {
+        return Err(format!("the new strip is out of sight: {:?}", strip.clip));
+    }
+    Ok(())
+}
+
+fn read_to_the_end(
+    vcx: &mut VisualTestContext,
+    rig: &Rig,
+    counts: &mut Counts,
+) -> Result<(), String> {
+    let texts = painted(rig, |t| t == "send_text");
+    let [text] = &texts[..] else {
+        return Ok(());
+    };
+    if whole(text) {
+        return Ok(());
+    }
+    *counts.entry("a long strip is read to its end").or_default() += 1;
+    wheel(vcx, rig, text, -100_000.0);
+    let end = painted(rig, |t| t == "send_text").remove(0);
+    let wrong = hidden_buttons(rig);
+    wheel(vcx, rig, text, 100_000.0);
+    if (end.y + end.height - bottom(&end)).abs() > 1.0 || end.height < 1.0 {
+        return Err(format!(
+            "the end of the text is out of reach: {:?}",
+            end.clip
+        ));
+    }
+    wrong.map_or(Ok(()), Err)
+}
+
+fn hidden_buttons(rig: &Rig) -> Option<String> {
+    painted(rig, |t| t == "send_put_back" || t == "send_dismiss")
+        .into_iter()
+        .find(|button| !whole(button))
+        .map(|button| {
+            format!(
+                "`{}` is out of sight: {:?}",
+                button.widget_type, button.clip
+            )
+        })
+}
+
+/// The height of one line of the small text in a strip, rounded up.
+const LINE: f32 = 20.0;
+
+/// What is wrong with the places of the box and its strips.
+fn misplaced(
+    vcx: &mut VisualTestContext,
+    rig: &Rig,
+    model: &Model,
+    counts: &mut Counts,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let mut count = |what| *counts.entry(what).or_default() += 1;
+    let window = vcx.update(|window, _| f32::from(window.viewport_size().height));
+    let text = painted(rig, |t| t == "input_box_text").remove(0);
+    let submit = painted(rig, |t| t == "input_box_submit").remove(0);
+    for place in [&text, &submit] {
+        if !whole(place) || place.height < LINE {
+            wrong.push(format!(
+                "`{}` is not whole in the window of {window}: {:?}",
+                place.widget_type, place.clip
+            ));
+        }
+    }
+
+    match caret(vcx) {
+        Some(caret)
+            if f32::from(caret.top()) >= text.y - 1.0
+                && f32::from(caret.bottom()) <= text.y + text.height + 1.0 => {}
+        caret => wrong.push(format!(
+            "the caret is at {caret:?}, the box at {:?}",
+            text.clip
+        )),
+    }
+    if model.boxed.lines().count() > 8 {
+        count("caret in a text longer than the box");
+    }
+
+    let strips = painted(rig, |t| t.starts_with("send_status"));
+    let texts = painted(rig, |t| t == "send_text");
+    let Some(first) = strips.first() else {
+        return wrong;
+    };
+    if window < 600.0 {
+        count("a strip in a window under 600 px");
+    }
+    for (strip, text) in strips.iter().zip(&texts) {
+        let shown = strip.displayed_text.as_deref().expect("a strip has a text");
+        if text.clip.layout.height > 6.0 * LINE {
+            match &*strip.widget_type {
+                "send_status_sending" => count("more than six lines on their way"),
+                "send_status_refused" => count("more than six lines refused"),
+                "send_status_unconfirmed" => count("more than six lines not confirmed"),
+                _ => {}
+            }
+        }
+        if shown.lines().any(|line| line.len() >= 200) {
+            count("a long line without a break in a strip");
+        }
+    }
+    let seen: f32 = strips.iter().map(|strip| strip.height).sum();
+    if seen > window / 3.0 + 1.0 {
+        wrong.push(format!("the strips take {seen} of {window}"));
+    }
+    if strips.iter().any(|strip| !whole(strip)) {
+        count("more strips than fit");
+    }
+    if let ([strip], [text]) = (&strips[..], &texts[..]) {
+        if !whole(strip) {
+            wrong.push(format!("the only strip is cut off: {:?}", first.clip));
+        }
+        wrong.extend(hidden_buttons(rig));
+        if text.height > 6.0 * LINE {
+            wrong.push(format!("the strip shows {} of its text", text.height));
+        }
+        let fits = strip.height - text.height + text.clip.layout.height <= window / 3.0;
+        if text.clip.layout.height <= 6.0 * (LINE - 1.0) && fits && !whole(text) {
+            wrong.push(format!("a short message is cut off: {:?}", text.clip));
+        }
+    }
+    wrong
+}
+
 /// Everything that is wrong with the real box after a step.
 fn violations(
     vcx: &mut VisualTestContext,
@@ -1628,7 +1994,7 @@ fn violations(
 ) -> Vec<String> {
     let mut wrong = Vec::new();
     let boxed = draft(rig).expect("the box has a draft");
-    let on_screen = focused_input(vcx).read_with(vcx, |state, _| state.value().to_string());
+    let on_screen = shown_text(vcx);
     let strips = painted_strips(rig);
     let dispatched = rig.services.dispatched();
     let sent: Vec<String> = dispatched
@@ -1699,8 +2065,15 @@ fn violations(
 }
 
 /// Run one sequence to its end and report every step that went wrong.
-fn run_case(cx: &mut TestAppContext, steps: &[Step], counts: &mut Counts) -> Result<(), String> {
+fn run_case(
+    cx: &mut TestAppContext,
+    height: f32,
+    steps: &[Step],
+    counts: &mut Counts,
+) -> Result<(), String> {
     let (rig, vcx) = mount(cx);
+    vcx.simulate_resize(gpui::size(px(1000.0), px(height)));
+    settle(vcx, &rig);
     rig.services.hold_answers();
     focus_end(vcx, &rig);
     let mut model = Model::default();
@@ -1715,6 +2088,7 @@ fn run_case(cx: &mut TestAppContext, steps: &[Step], counts: &mut Counts) -> Res
                 .err()
                 .into_iter()
                 .chain(violations(vcx, &rig, &model, &outcomes))
+                .chain(misplaced(vcx, &rig, &model, counts))
                 .map(|wrong| format!("  after step {n} {step:?}: {wrong}")),
         );
     }
@@ -1723,6 +2097,7 @@ fn run_case(cx: &mut TestAppContext, steps: &[Step], counts: &mut Counts) -> Res
     if report.is_empty() {
         Ok(())
     } else {
+        report.insert(0, format!("  window height {height}"));
         Err(report.join("\n"))
     }
 }
@@ -1733,12 +2108,13 @@ const DRAWN_CASES: u32 = 256;
 /// and dismisses, and whenever each answer comes: no letter is lost, each
 /// message goes out once with the text that was in the box at Enter, and the
 /// box is touched only by the person or by a text that comes back into an empty
-/// box.
+/// box. However long the
+/// texts are, the box and its caret stay in the window.
 #[gpui::test]
 fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
     let mut failed = Vec::new();
     for (name, steps) in static_examples() {
-        if let Err(report) = run_case(cx, &steps, &mut Counts::new()) {
+        if let Err(report) = run_case(cx, 1080.0, &steps, &mut Counts::new()) {
             failed.push(format!("{name}\n{report}"));
         }
     }
@@ -1751,9 +2127,14 @@ fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
         failure_persistence: None,
         ..Config::default()
     })
-    .run(&steps(), |steps| {
-        run_case(&mut cx.borrow_mut(), &steps, &mut counts.borrow_mut())
-            .map_err(TestCaseError::fail)
+    .run(&case(), |(height, steps)| {
+        run_case(
+            &mut cx.borrow_mut(),
+            height,
+            &steps,
+            &mut counts.borrow_mut(),
+        )
+        .map_err(TestCaseError::fail)
     })
     .unwrap_or_else(|e| panic!("{e}"));
 

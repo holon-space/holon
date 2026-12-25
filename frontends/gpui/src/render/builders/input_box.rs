@@ -247,6 +247,17 @@ impl InputBoxView {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
+    /// `child`, its place recorded under `tag` for the tests that look at it.
+    fn tracked(&self, tag: &'static str, id: &str, child: impl IntoElement) -> AnyElement {
+        crate::geometry::TransparentTracker::new(
+            format!("{tag}#{id}"),
+            tag,
+            self.bounds.clone(),
+            child.into_any_element(),
+        )
+        .into_any_element()
+    }
+
     /// One button of a strip, recorded under `tag` for the tests that click it.
     fn strip_button(
         &self,
@@ -311,7 +322,11 @@ impl InputBoxView {
                     .children(put_back)
                     .children(dismiss),
             )
-            .child(div().text_xs().child(strip.detail))
+            .child(self.tracked(
+                "send_text",
+                strip.id.as_str(),
+                div().text_xs().child(strip.detail),
+            ))
             .into_any_element();
         let tag = strip.kind.widget_type();
         crate::geometry::TransparentTracker::new(
@@ -332,6 +347,12 @@ impl gpui::Render for InputBoxView {
             .into_iter()
             .map(|strip| self.status_strip(strip, cx))
             .collect();
+        let view = cx.entity_id().to_string();
+        let text = self.tracked("input_box_text", &view, Input::new(&self.input));
+        let submit = Button::new("input-box-submit")
+            .label(self.submit_label.clone())
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
+        let submit = self.tracked("input_box_submit", &view, submit);
         let mut root = div().w_full().flex().flex_row().items_end().gap(px(6.0));
         // Capture phase: an ancestor of the `InputState` element, so a
         // single-line compose box consumes Enter as SEND before the input can
@@ -348,14 +369,7 @@ impl gpui::Render for InputBoxView {
             .flex_col()
             .gap(px(4.0))
             .children(strips)
-            .child(
-                root.child(div().flex_1().child(Input::new(&self.input)))
-                    .child(
-                        Button::new("input-box-submit")
-                            .label(self.submit_label.clone())
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    ),
-            )
+            .child(root.child(div().flex_1().child(text)).child(submit))
     }
 }
 
