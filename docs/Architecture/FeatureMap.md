@@ -419,6 +419,8 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `metamorphic-undo-snapshot-missing`
 - `mirror-two-projections-side-by-side`
 - `mirrored-entity-authority-ops-missing`
+- `mount-discard-after-crash-brings-deleted-line-back`
+- `mount-discard-cut-twice-keeps-two-copies`
 - `mount-retitled-in-hold-after-refused-write-stays`
 - `mount-save-after-exchange-loses-holon-change`
 - `multiline-property-create-block-missing-load`
