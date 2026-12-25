@@ -145,6 +145,12 @@ pub enum ConditionKind {
     ///
     /// All-clear: the next write of that file by an exchange.
     MountSwapRefused { cause: String },
+    /// The user's `command` after a file write failed, or runs for very long.
+    /// `cause` says which, and names the exit code and the last line of its
+    /// errors. `subject` is the vault folder.
+    ///
+    /// All-clear: the next run of the command that succeeds.
+    PostWriteCommandFailed { command: String, cause: String },
     /// A crash left Holon's write of an ordinary file open, and each block in
     /// `blocks` was changed by that write and edited since. Holon cannot tell
     /// whether its write landed, so the boot read the file's text of those
@@ -989,6 +995,7 @@ impl ConditionKind {
     pub const REMOVAL_NOT_ACCEPTED: &'static str = "removal-not-accepted";
     pub const REWRITE_FROM_STORE_FAILED: &'static str = "rewrite-from-store-failed";
     pub const MOUNT_SWAP_REFUSED: &'static str = "mount-swap-refused";
+    pub const POST_WRITE_COMMAND_FAILED: &'static str = "post-write-command-failed";
     pub const CRASH_WRITE_AMBIGUOUS: &'static str = "crash-write-ambiguous";
     pub const CONTAINER_TITLE_REFUSED: &'static str = "container-title-refused";
     pub const SHARE_FILE_HELD: &'static str = "share-file-held";
@@ -1098,6 +1105,7 @@ impl ConditionKind {
             Self::RemovalNotAccepted { .. } => Self::REMOVAL_NOT_ACCEPTED,
             Self::RewriteFromStoreFailed { .. } => Self::REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => Self::MOUNT_SWAP_REFUSED,
+            Self::PostWriteCommandFailed { .. } => Self::POST_WRITE_COMMAND_FAILED,
             Self::CrashWriteAmbiguous { .. } => Self::CRASH_WRITE_AMBIGUOUS,
             Self::ContainerTitleRefused { .. } => Self::CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld { .. } => Self::SHARE_FILE_HELD,

@@ -23,6 +23,7 @@ use holon_api::OpOrigin;
 use holon_api::Value;
 use holon_core::storage::types::StorageEntity;
 use holon_frontend::config::HolonConfig;
+use holon_frontend::config::HooksConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
 use holon_loro::LoroBackend;
@@ -43,7 +44,12 @@ struct Booted {
 
 /// One state dir (DB + config) per session, as each build keeps its own DB.
 async fn boot(vault: &Path, state: &Path) -> Booted {
+    boot_with(vault, state, HooksConfig::default()).await
+}
+
+async fn boot_with(vault: &Path, state: &Path, hooks: HooksConfig) -> Booted {
     let holon_config = HolonConfig {
+        hooks,
         db_path: Some(state.join("holon.db")),
         vault: VaultConfig {
             root: Some(vault.to_path_buf()),
@@ -101,6 +107,39 @@ async fn snapshot_holds(vault: &Path, bare_id: &str) -> bool {
 
 fn page_file(vault: &Path) -> String {
     std::fs::read_to_string(vault.join("page.org")).expect("read the page file")
+}
+
+/// Not a property test: the drawn counts, lengths and pauses are in
+/// `post_write_command_tests` of holon-filesystem. This is the way from the
+/// setting to the quit.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_the_command_after_the_last_write() {
+    let vault = tempfile::tempdir().expect("create the vault dir");
+    std::fs::write(vault.path().join("page.org"), VAULT_ORG).expect("write the vault page");
+    let state = tempfile::tempdir().expect("state dir");
+    let log = state.path().join("runs");
+    let command = format!(
+        "sleep 1; cp page.org '{state}/seen'; echo \"$HOLON_FILES\" >> '{log}'",
+        state = state.path().display(),
+        log = log.display()
+    );
+    let hooks = HooksConfig {
+        post_org_write: Some(command),
+    };
+    let session = boot_with(vault.path(), state.path(), hooks).await;
+    create_block(&session.engine, "written-last").await;
+    holon_app::shutdown_session(&session.injector)
+        .await
+        .expect("the session shuts down");
+
+    let runs = std::fs::read_to_string(&log).expect("the command ran before the quit answered");
+    assert!(runs.contains("page.org"), "{runs}");
+    let seen = std::fs::read_to_string(state.path().join("seen")).expect("the copy of the run");
+    assert!(
+        seen.contains(":ID: written-last"),
+        "no whole run after the last write:\n{seen}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

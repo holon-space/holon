@@ -2,7 +2,7 @@
 id: 2026-08-17-post-write-hook-vault-snapshot-contention
 date: 2026-08-17
 gap: ENVIRONMENT
-status: NOTED
+status: FIXED
 summary: >-
   The org-write post_write hook failed 17 times in one session from vault
   VCS snapshot contention, self-resolving every time.
@@ -38,16 +38,11 @@ ENVIRONMENT: this is Martin's own external hook script racing its own tool
 under his personal write cadence — not something the composed keystone's
 generic corpus could reproduce (it doesn't know what `post_write_hook` is
 configured to, and the keystone doesn't drive real wall-clock-paced rapid
-writes against a live jj/git-backed vault). No invariant gap either: nothing
-inside Holon's own state is at risk here — the hook is fire-and-forget by
-design specifically so a failure here cannot corrupt or block the app.
+writes against a live jj/git-backed vault). The user's files are at risk: runs at
+once put older bytes back into them, and Holon reads those as an outside save
+(`2026-12-25-runs-of-the-command-after-a-write-put-older-bytes-back`).
 
 ## Remedy
 
-NOT ACTIONABLE from Holon's side beyond what already exists (loud non-fatal
-warn, no retry-storm, no blocking). Every occurrence in this log
-self-resolved (the hook's own tool rebased past the contention). Recorded
-because 17-in-one-session is a real rate worth having on file if it ever
-needs revisiting — e.g. if the hook script itself should debounce/coalesce
-rapid successive invocations rather than firing one process per write — but
-that would be a change to Martin's own hook script, not to Holon.
+Holon starts the command one run at a time, see
+`2026-12-25-runs-of-the-command-after-a-write-put-older-bytes-back`.
