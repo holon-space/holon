@@ -8,9 +8,12 @@
 //! ```
 //!
 //! `WriteWantsCommand` is one token with the paths of all writes since the
-//! last start. `CommandFree` holds the cause of the standing notice, empty
-//! when the last run succeeded.
+//! last start, percent-encoded because a path need not be UTF-8.
+//! `CommandFree` holds the cause of the standing notice, empty when the last
+//! run succeeded.
 
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::io::Read;
 use std::io::Seek;
 use std::path::Path;
@@ -33,6 +36,10 @@ use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
 use holon_net_shell::Shell;
+use percent_encoding::AsciiSet;
+use percent_encoding::CONTROLS;
+use percent_encoding::percent_decode_str;
+use percent_encoding::percent_encode;
 
 use crate::sync_ports::WritebackDisclosure;
 
@@ -126,7 +133,7 @@ impl PostWriteCommand {
     /// Holon wrote or removed `path`. Returns at once; the command runs on
     /// its own task.
     pub fn wanted(&self, path: &Path) {
-        let path = path.to_str().expect("Holon writes only UTF-8 paths");
+        let path = encoded(path);
         self.0
             .net
             .apply(|exec, now| {
@@ -135,7 +142,7 @@ impl PostWriteCommand {
                     None => Vec::new(),
                 };
                 paths.retain(|p| *p != path);
-                paths.push(path);
+                paths.push(&path);
                 let paths = content(PATHS, paths.join("\n"));
                 exec.write(WANTED, VAULT, paths, now).map(|q| q.requests)
             })
@@ -223,13 +230,14 @@ impl PostWriteCommand {
         // A file and not a pipe: a run that outlives Holon would die of a
         // write to a closed pipe.
         let mut errors = tempfile::tempfile()?;
+        let paths: Vec<OsString> = paths.iter().map(|p| decoded(p)).collect();
         let status = tokio::process::Command::new("sh")
             .arg("-l")
             .arg("-c")
             .arg(&self.0.command)
             .current_dir(&self.0.root)
             .env("HOLON_FILE", paths.last().expect("a run has a write"))
-            .env("HOLON_FILES", paths.join("\n"))
+            .env("HOLON_FILES", paths.join(OsStr::new("\n")))
             .stdout(std::process::Stdio::null())
             .stderr(errors.try_clone()?)
             .status()
@@ -256,6 +264,16 @@ impl PostWriteCommand {
         }
         *notice = cause;
     }
+}
+
+fn encoded(path: &Path) -> String {
+    const ESCAPED: &AsciiSet = &CONTROLS.add(b'%');
+    percent_encode(path.as_os_str().as_encoded_bytes(), ESCAPED).to_string()
+}
+
+fn decoded(path: &str) -> OsString {
+    // SAFETY: the bytes come from `as_encoded_bytes` in `encoded`.
+    unsafe { OsString::from_encoded_bytes_unchecked(percent_decode_str(path).collect()) }
 }
 
 /// `paths`, one per line, in parts of at most [`PATHS_PER_RUN`] bytes.
