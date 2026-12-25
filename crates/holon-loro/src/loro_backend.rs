@@ -35,6 +35,7 @@ use holon_api::repository::NewBlock;
 use holon_api::repository::P2POperations;
 use holon_api::streaming::ChangeNotifications;
 use holon_api::streaming::ChangeSubscribers;
+use holon_conditions::condition_detail::UNSHARING_DELETES;
 use holon_core::consolidator::Seen;
 use holon_core::consolidator::Version;
 use tokio::sync::mpsc;
@@ -3176,8 +3177,8 @@ impl LoroBackend {
     ) -> Result<crate::shared_tree::MountRole, ApiError> {
         info.role.ok_or_else(|| ApiError::InvalidOperation {
             message: format!(
-                "{handle} is a share whose mount records no side of the share, so removing it \
-                 cannot tell leaving it from revoking it — unshare {handle} first"
+                "{handle} is shared, and this device has no record whether it owns the share \
+                 or joined it, so Holon does not remove it. {UNSHARING_DELETES}"
             ),
         })
     }
@@ -3439,10 +3440,9 @@ impl LoroBackend {
         let target = self.resolve_write_target(id).await?;
         if self.target_is_mount(&target)? {
             return Err(ApiError::InvalidOperation {
-                message: format!(
-                    "block {id} is a mount node (a pointer into a shared subtree); mounts are not \
-                     editable content — unshare instead of editing"
-                ),
+                message: "This is the place of a shared block. Edit the block in Holon. A change \
+                          in its file is still in the file."
+                    .to_string(),
             });
         }
         Ok(target)
