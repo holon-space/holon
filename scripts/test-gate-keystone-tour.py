@@ -34,7 +34,10 @@ def tree(root):
     (root / "scripts").symlink_to(REPO / "scripts")
     (root / "justfile").symlink_to(REPO / "justfile")
     (root / "docs/Testing/known-red-evidence").symlink_to(REPO / "docs/Testing/known-red-evidence")
-    (root / "docs/Testing/KeystoneKnownReds.md").symlink_to(REPO / "docs/Testing/KeystoneKnownReds.md")
+    # The drawn logs hold the panics of COLLATERAL_ROW, which is no row of the real registry.
+    registry = (REPO / "docs/Testing/KeystoneKnownReds.md").read_text()
+    assert logs.REGISTRY_HEADER in registry
+    (root / "docs/Testing/KeystoneKnownReds.md").write_text(registry.replace(logs.REGISTRY_HEADER, logs.REGISTRY_HEADER + logs.COLLATERAL_ROW, 1))
     (root / "bin/just").write_text(STUB)
     (root / "bin/just").chmod(0o755)
 

@@ -73,7 +73,9 @@ def run_step(root, script, args, plan):
     for f in logs.iterdir():
         f.unlink()
     env = {**os.environ, "GATE": GATE, "PBT_FEATURES": "pbt", "PLAN": plan, "CARGO_TARGET_DIR": str(root / "target")}
-    env.pop("GATE_STEP_ARGS", None)
+    # The gate that runs this test has its own values of these.
+    for name in ("GATE_STEP_ARGS", "GATE_ONLY_IDS", "GATE_IDS_FILE"):
+        env.pop(name, None)
     if args is not None:
         env["GATE_STEP_ARGS"] = args
     r = subprocess.run(["bash", str(script), "extra-nextest"], cwd=root, env=env, capture_output=True, text=True)

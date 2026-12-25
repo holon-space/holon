@@ -27,6 +27,8 @@ import tempfile
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 CHECK = os.path.join(REPO, "scripts", "check-just-calls-once.py")
 SHIM_DIR = os.path.join(REPO, "scripts", "shims")
+# The shim looks only behind its last place on PATH, and a gate step has it there already.
+OUTER_PATH = [d for d in os.environ["PATH"].split(os.pathsep) if os.path.realpath(d) != os.path.realpath(SHIM_DIR)]
 NO_RECIPE = ["--evaluate", "--dump", "--show", "--list", "--summary", "--variables"]
 RECIPES = ["cargo-free-checks", "gate-arch", "deny", "machete", "gate-compile", "windowed-gate"]
 ARGS = ["", "a", "--flag", "x y"]
@@ -86,7 +88,7 @@ def shim_test():
             f.write('#!/bin/sh\necho "stub $*"\nexit 7\n')
         os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR)
         rec = os.path.join(d, "rec", "just.jsonl")
-        env = {**os.environ, "PATH": os.pathsep.join([SHIM_DIR, os.path.dirname(stub), os.environ["PATH"]])}
+        env = {**os.environ, "PATH": os.pathsep.join([SHIM_DIR, os.path.dirname(stub), *OUTER_PATH])}
         env.pop("HOLON_JUST_RECORD", None)
         env.pop("HOLON_JUST_RECORD_ARMED", None)
         p = subprocess.run(["just", "r", "a b"], env=env, capture_output=True, text=True)
@@ -110,7 +112,7 @@ def tool(path, text):
 
 def run_or_end(argv, path):
     """(exit code, output); the exit code is None when the call still runs after 8 s, then its processes are ended."""
-    env = {**os.environ, "PATH": os.pathsep.join(path + [os.environ["PATH"]])}
+    env = {**os.environ, "PATH": os.pathsep.join(path + OUTER_PATH)}
     p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
         return p.wait(timeout=8), p.stdout.read()

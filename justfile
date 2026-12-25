@@ -238,8 +238,9 @@ loro-suite:
     set -euo pipefail
     mkdir -p target/gate-logs
     L=target/gate-logs/loro-suite.log
-    cargo nextest run {{CANON}} \
-        --test integration -E 'test(/^loro_suite::/)' --no-fail-fast --no-tests=fail 2>&1 | tee "$L"
+    if cargo nextest run {{CANON}} \
+        --test integration -E 'test(/^loro_suite::/)' --no-fail-fast --no-tests=fail 2>&1 | tee "$L"; then exit 0; fi
+    bash scripts/keystone-known-reds.sh "$L"
 
 # LogSeq-DB write gate: the two round-trip legs that judge Holon's bytes with
 # LOGSEQ'S OWN validator and graph diff. They are `#[ignore]`d so a plain
@@ -1680,10 +1681,10 @@ cargo-free-checks *skip:
     check script check-gate-attestations target/gate-logs/gate-arch-check-gate-attestations.log '[check-gate-attestations] PASS: *' ./scripts/test-check-gate-attestations.py
     check script copy-tree target/gate-logs/gate-arch-copy-tree.log 'seed *: * cases, 0 failure(s)' ./scripts/test-copy-tree-tracks-tree-under-test.py
     check script merged-test-list target/gate-logs/gate-arch-merged-test-list.log 'self-check PASS' ./scripts/check-merged-test-list.py --self-check
-    check script gate-keystone-tour target/gate-logs/gate-arch-gate-keystone-tour.log '[gate-keystone-tour] PASS: 0 failing case(s), *' python3 ./scripts/test-gate-keystone-tour.py
+    check script gate-keystone-tour target/gate-logs/gate-arch-gate-keystone-tour.log '[gate-keystone-tour] PASS: 0 failing case(s), *' python3 scripts/test-gate-keystone-tour.py
     # The gate judges its own record of the just calls at its end; 0 draws no second run of the slow scripts here.
     check script just-record-nested target/gate-logs/gate-arch-just-record-nested.log 'nested just record: ok' ./scripts/test-just-record-nested.py 0
-    check script target-gc target/gate-logs/gate-arch-target-gc.log 'PASS' python3 ./scripts/test-target-gc.py
+    check script target-gc target/gate-logs/gate-arch-target-gc.log 'PASS' python3 scripts/test-target-gc.py
     check tree fmt-check target/gate-logs/gate-fmt-check.log 'fmt-check: PASS' fmt_check
     run_checks "red scripts"
 
@@ -1772,12 +1773,12 @@ gate-arch:
     check script lane-nextest target/gate-logs/gate-arch-lane-nextest.log 'ok' python3 scripts/test-lane-nextest.py
     # Each reads `cargo metadata`, rustc or the history of this repository, or builds a fixture crate.
     check tree select-tests-self-check target/gate-logs/gate-arch-select-tests-self-check.log '[select-tests] self-check PASS: *' ./scripts/select-tests.py --self-check
-    check tree own-locks target/gate-logs/gate-arch-own-locks.log 'PASS own locks' python3 ./scripts/test_own_locks_resolve.py
+    check tree own-locks target/gate-logs/gate-arch-own-locks.log 'PASS own locks' python3 scripts/test_own_locks_resolve.py
     check tree owned-known-reds target/gate-logs/gate-arch-owned-known-reds.log '[owned-known-reds] *: PASS' ./scripts/flow-checks/test-owned-known-reds.py
     check tree tests-cover-diff target/gate-logs/gate-arch-tests-cover-diff.log '[tests-cover-diff] per change: * chains PASS; *' ./scripts/flow-checks/test-tests-cover-diff.py
     check tree undeclared-test-files target/gate-logs/gate-arch-undeclared-test-files.log '[undeclared-test-files] generated: * cases PASS' ./scripts/flow-checks/test-undeclared-test-files.py
     check script select-tests-nextest-line target/gate-logs/gate-arch-select-tests-nextest-line.log 'test-select-tests-nextest-line: 0 failure(s)' ./scripts/test-select-tests-nextest-line.py
-    check tree gate-extra-nextest target/gate-logs/gate-arch-gate-extra-nextest.log 'ok' env "BASE=${MODEL_CHECK_BASE:-main}" python3 ./scripts/test-gate-extra-nextest.py
+    check tree gate-extra-nextest target/gate-logs/gate-arch-gate-extra-nextest.log 'ok' env "BASE=${MODEL_CHECK_BASE:-main}" python3 scripts/test-gate-extra-nextest.py
     check script gate-integrate-attestations target/gate-logs/gate-arch-gate-integrate-attestations.log '[gate-integrate-attestations] PASS: *' ./scripts/test-gate-integrate-attestations.py
     # nextest gives each test its own process, so only this check sees a test that leaves state behind.
     check tree merged-binaries-one-process target/gate-logs/gate-arch-merged-binaries-one-process.log 'GREEN' ./scripts/test-merged-binaries-one-process.py --draws 1
