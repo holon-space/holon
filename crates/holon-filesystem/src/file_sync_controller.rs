@@ -9233,7 +9233,9 @@ impl FileSyncController {
             if let Some(old_block) = old_blocks.get(id) {
                 let file_text = marked_text(new_block);
                 let file_changed_text = !same_text(old_block, new_block);
-                if !block_differs(ingest_adapter.as_ref(), old_block, new_block) {
+                if !file_changed_text
+                    && !block_differs(ingest_adapter.as_ref(), old_block, new_block)
+                {
                     continue;
                 }
                 let parent_id = &parents[id];
