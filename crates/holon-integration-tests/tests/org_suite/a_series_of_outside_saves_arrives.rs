@@ -11,6 +11,8 @@ use std::time::Duration;
 use holon_filesystem::FileSystem as _;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
+use holon_turso::turso::ConnectOpts;
+use holon_turso::turso::TursoBackend;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree as _;
 use proptest::test_runner::TestRunner;
@@ -407,4 +409,110 @@ fn loro() {
 #[test]
 fn store() {
     check(false);
+}
+
+/// Runs `sql` on the store of the stopped app and gives the hash that the
+/// page's file row holds then.
+fn recorded_hash(app: &TestEnvironment, sql: Option<String>) -> String {
+    let db = TursoBackend::open_database(app.temp_path().join("test.db")).expect("the store");
+    let store = db.connect(ConnectOpts::new()).expect("connect");
+    if let Some(sql) = sql {
+        store.execute(sql).expect("change the row");
+    }
+    let row = holon_api::EntityUri::file(FILE);
+    let rows = store
+        .prepare(format!("SELECT content_hash FROM file WHERE id = '{row}'"))
+        .and_then(|mut rows| rows.run_collect_rows())
+        .expect("read the row");
+    assert_eq!(rows.len(), 1, "one row for the page's file");
+    rows[0][0].to_string()
+}
+
+/// A start of a build with another renderer version reads each file again.
+/// Nobody edits: it changes no file and makes no copy. Every kind of words
+/// runs, so none is drawn.
+fn a_new_version_reads_a_page_at_rest(loro: bool) {
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    let tag = if loro { "Upstream" } else { "Store" };
+    let mut red = Vec::new();
+    for words in WORDS {
+        for saved in [false, true] {
+            let mut page = Page {
+                keyword: "",
+                title: words.text("Title", 0),
+                stamp: 0,
+                prompt: words.text("Prompt", 0),
+                text: words.text("Text", 0),
+            };
+            let mut builder = TestEnvironmentBuilder::new().with_org_file(FILE, page.org());
+            if !loro {
+                builder = builder.without_loro();
+            }
+            let wrong = rt.block_on(async {
+                let mut app = builder.build(rt.clone()).await.expect("first boot");
+                app.settle().await;
+                if saved {
+                    page.title = words.text("Title", 1);
+                    page.stamp = 1;
+                    page.prompt = words.text("Prompt", 1);
+                    page.text = words.text("Text", 1);
+                    save(&app, &page.org(), true).await;
+                    app.settle().await;
+                }
+                app.stop_app().await.expect("stop");
+                let path = app.org_file_path(FILE);
+                let before = app.org_fs.read_to_string(&path).await.expect("read");
+                let hash = |version: &str| {
+                    holon_filesystem::base_sidecar::BaseSidecars::hash(&format!(
+                        "{version}\0{tag}\0{before}"
+                    ))
+                };
+                let current = hash(holon_filesystem::RENDERER_VERSION);
+                assert_eq!(
+                    recorded_hash(&app, None),
+                    current,
+                    "the page is not at rest"
+                );
+                let row = holon_api::EntityUri::file(FILE);
+                let older = hash("0");
+                recorded_hash(
+                    &app,
+                    Some(format!(
+                        "UPDATE file SET content_hash = '{older}' WHERE id = '{row}'"
+                    )),
+                );
+                app.start_app(true).await.expect("start");
+                app.settle().await;
+                let mut wrong = wrong_at_rest(&app, &page).await;
+                let after = app.org_fs.read_to_string(&path).await.expect("read");
+                if after != before {
+                    wrong.push(format!("FILE changed from {before:?} to {after:?}"));
+                }
+                app.stop_app().await.expect("stop");
+                if recorded_hash(&app, None) == older {
+                    wrong.push("the start did not read the file again".to_string());
+                }
+                let blank = before.lines().any(|line| line.trim_end() != line);
+                println!(
+                    "[case] version: loro {loro} {words:?} saved {saved} blank in file {blank}"
+                );
+                wrong
+            });
+            if !wrong.is_empty() {
+                println!("[case] version RED loro {loro} {words:?} saved {saved}: {wrong:?}");
+                red.push((words, saved));
+            }
+        }
+    }
+    assert!(red.is_empty(), "red: {red:?}");
+}
+
+#[test]
+fn a_new_version_reads_a_page_at_rest_loro() {
+    a_new_version_reads_a_page_at_rest(true);
+}
+
+#[test]
+fn a_new_version_reads_a_page_at_rest_store() {
+    a_new_version_reads_a_page_at_rest(false);
 }
