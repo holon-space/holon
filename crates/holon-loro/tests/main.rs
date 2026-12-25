@@ -5,6 +5,7 @@ mod block_source_boundaries;
 mod compacted_peer_receives_concurrent_edits;
 #[cfg(unix)]
 mod device_key_account_pbt;
+mod ending_a_share_is_warned_of;
 mod field_write_cost;
 mod incremental_reader_agrees_pbt;
 mod layout_create_idempotence;
