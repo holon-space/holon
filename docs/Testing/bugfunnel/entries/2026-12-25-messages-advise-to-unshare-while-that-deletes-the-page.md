@@ -75,4 +75,5 @@ device. Read by hand: each message, operation description and frontend text.
 
 - Unsharing still deletes the page on the device of its owner. Card: holon-work
   #2126.
-- The delete of one of two places of a share still ends the share.
+- The delete of one of two places of a share still ends the share. Card:
+  holon-work #2444.
