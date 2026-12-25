@@ -943,7 +943,8 @@ impl PetriRefState {
         })
     }
 
-    /// An open question or a note in front of a `>` task or at the end of a list.
+    /// An open question or a note in front of a `>` task or at the end of a
+    /// list.
     fn gen_put_beside(&self) -> BoxedStrategy<PetriTransition> {
         let id = format!("beside-{}", self.counter);
         let end = |list: &str| (list.to_string(), self.counter);
