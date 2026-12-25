@@ -7890,6 +7890,10 @@ impl FileSyncController {
         // taken the path since: then its base and hash say nothing here.
         let recorded = self.last_projection_doc.get(&canonical).cloned();
         let row_of_other_page = recorded.as_ref().is_some_and(|doc| *doc != document_uri);
+        // Such a row says that the store was at the bytes of this file, so
+        // Holon has no text that the file never had.
+        let store_was_at_file = recorded.as_ref() == Some(&document_uri)
+            && self.last_projection_hash.contains_key(&canonical);
         // A page that this read made has no text of Holon.
         let page_differs = !doc_was_created
             && ingest_adapter.write_tier() != WriteTier::ReadOnly
@@ -7994,10 +7998,10 @@ impl FileSyncController {
                             path.display()
                         )
                     })?;
-                // Without a base no one can tell whether the user wrote a text
-                // in Holon or took it out of the file. A read-only file has no
-                // renderer to keep it with.
-                if !self.is_read_only_path(path) {
+                // Else no one can tell whether the user wrote a text in Holon
+                // or took it out of the file. A read-only file has no renderer
+                // to keep it with.
+                if !store_was_at_file && !self.is_read_only_path(path) {
                     let page_of_file = page_differs.then_some(&new_parse.document);
                     let (in_store, in_file) = self.texts_of_both(
                         path,

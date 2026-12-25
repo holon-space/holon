@@ -3706,6 +3706,7 @@ enum Space {
     Headline,
     LastLineOfABlock,
     PageText,
+    SourceLine,
 }
 
 /// A page that an older version of Holon left in the vault.
@@ -3725,6 +3726,21 @@ enum ChangedBy {
     Nobody,
     Holon,
     File,
+    /// Holon the line, the file the page's text.
+    Both,
+}
+
+impl ChangedBy {
+    const ALL: [ChangedBy; 4] = [
+        ChangedBy::Nobody,
+        ChangedBy::Holon,
+        ChangedBy::File,
+        ChangedBy::Both,
+    ];
+
+    fn holon(self) -> bool {
+        matches!(self, ChangedBy::Holon | ChangedBy::Both)
+    }
 }
 
 impl OldPage {
@@ -3734,6 +3750,7 @@ impl OldPage {
             Space::Headline,
             Space::LastLineOfABlock,
             Space::PageText,
+            Space::SourceLine,
         ];
         let bits = || [true, false].into_iter();
         spaces.into_iter().flat_map(move |space| {
@@ -3753,13 +3770,34 @@ impl OldPage {
     fn file(self, case: usize) -> String {
         let page = page(case);
         let end = |at: Space| if self.space == at { " " } else { "" };
+        let source = match self.space {
+            Space::SourceLine => {
+                format!("#+BEGIN_SRC python :id {page}-line::src::0\nx = 1 \n#+END_SRC\n")
+            }
+            _ => String::new(),
+        };
         format!(
             ":PROPERTIES:\n:ID: {page}\n:kind: base\n:END:\n#+TITLE: Base title\n#+AUTHOR: me\n\
-             Alpha{}\n* Line{}\n:PROPERTIES:\n:ID: {page}-line\n:END:\nBelow{}\n",
+             Alpha{}\n* Line{}\n:PROPERTIES:\n:ID: {page}-line\n:END:\nBelow{}\n{source}",
             end(Space::PageText),
             end(Space::Headline),
             end(Space::LastLineOfABlock),
         )
+    }
+
+    /// `text` as a read of Holon leaves it: without the space at the end of
+    /// the last text line of a block or of the page.
+    fn read(self, text: &str) -> String {
+        let cut = match self.space {
+            Space::LastLineOfABlock => "Below",
+            Space::PageText => "Alpha",
+            Space::No | Space::Headline | Space::SourceLine => return text.to_string(),
+        };
+        let lines = text.lines().map(|line| match line.starts_with(cut) {
+            true => format!("{}\n", line.trim_end()),
+            false => format!("{line}\n"),
+        });
+        lines.collect()
     }
 }
 
@@ -3844,7 +3882,7 @@ impl Vault {
             for field in lacks {
                 self.clear_as_a_read_does(*at, field).await;
             }
-            if *by == ChangedBy::Holon {
+            if by.holon() {
                 let line = self.row(*at, "line").await.expect("the line").content;
                 let line = line.replacen("Line", "Line of Holon", 1);
                 self.op(
@@ -3866,7 +3904,7 @@ impl Vault {
             assert!(
                 (old.drawer || !holds(org_props::FILE_PROPERTIES))
                     && (old.header_lines || !holds(org_props::HEADER_LINES))
-                    && line.contains("Line of Holon") == (*by == ChangedBy::Holon),
+                    && line.contains("Line of Holon") == by.holon(),
                 "case {at} {old:?} {by:?} is not staged: {line:?} {row:?}"
             );
         }
@@ -3878,7 +3916,6 @@ impl Vault {
         for (at, (old, by)) in &numbered {
             let (path, file) = (self.path(*at), old.file(*at));
             self.save(*at, &file).await;
-            want.insert(path.clone(), file.clone());
             let name = format!("{}.org", page(*at));
             let row = EntityUri::file(&name);
             let mut base = bases.put(&row, &file).await.expect("store the base");
@@ -3886,9 +3923,9 @@ impl Vault {
                 base.clear();
             }
             // A stop with an open change records no hash.
-            let hash = match by {
-                ChangedBy::Holon => String::new(),
-                _ => self.recorded_hash(current - 1, &file),
+            let hash = match by.holon() {
+                true => String::new(),
+                false => self.recorded_hash(current - 1, &file),
             };
             let db = TursoBackend::open_database(self.env.temp_path().join("test.db"));
             let store = db.expect("open the store").connect(ConnectOpts::new());
@@ -3896,16 +3933,25 @@ impl Vault {
                 "UPDATE file SET content_hash = '{hash}', base_hash = '{base}' WHERE id = '{row}'"
             ));
             changed.expect("record the older version");
-            let by = match by {
-                ChangedBy::Nobody => continue,
-                ChangedBy::Holon => "Line of Holon",
-                ChangedBy::File => "Line of the file",
+            let of_holon = |text: &str| text.replacen("* Line", "* Line of Holon", 1);
+            let (saved, wanted) = match by {
+                ChangedBy::Nobody => (file.clone(), file),
+                ChangedBy::Holon => (file.clone(), of_holon(&file)),
+                ChangedBy::File => {
+                    let saved = file.replacen("* Line", "* Line of the file", 1);
+                    (saved.clone(), saved)
+                }
+                ChangedBy::Both => {
+                    let saved = file.replacen("Alpha", "Alpha of the file", 1);
+                    let merged = match old.base {
+                        true => of_holon(&saved),
+                        false => saved.clone(),
+                    };
+                    (saved, merged)
+                }
             };
-            let changed = file.replacen("* Line", &format!("* {by}"), 1);
-            if by == "Line of the file" {
-                self.save(*at, &changed).await;
-            }
-            want.insert(path, changed);
+            self.save(*at, &saved).await;
+            want.insert(path, old.read(&wanted));
         }
 
         self.env.start_app(true).await.expect("the first start");
@@ -3922,7 +3968,7 @@ impl Vault {
             let want = want.expect("the page's file");
             let hash = self.content_hash(*at).await;
             // The hash of a file that this start wrote comes at the stop.
-            let owed = *by == ChangedBy::Holon && hash.is_empty();
+            let owed = by.holon() && hash.is_empty();
             if !owed && hash != self.recorded_hash(current, &want) {
                 faults.push(format!("NOT READ, the row records {hash:?}"));
             }
@@ -3934,17 +3980,25 @@ impl Vault {
             if line.lines().next().map(str::trim_end) != headline.map(str::trim_end) {
                 faults.push(format!("LINE {line:?}"));
             }
+            // Only here Holon has a text that the file never had.
+            let kept = *by == ChangedBy::Both && !old.base;
             let copies = self.conflict_copies(*at).await;
-            if !copies.is_empty() {
+            if copies.len() != usize::from(kept)
+                || !copies.iter().all(|copy| copy.contains("* Line of Holon"))
+            {
                 faults.push(format!("COPIES {copies:?}"));
-                let page = format!("{}.", page(*at));
-                found.retain(|path, _| {
-                    let name = path.file_name().and_then(|n| n.to_str());
-                    !name.expect("a name").starts_with(&page)
-                });
             }
+            let page = format!("{}.", page(*at));
+            found.retain(|path, _| {
+                let name = path.file_name().and_then(|n| n.to_str());
+                !name.expect("a name").starts_with(&page)
+            });
             let told = self.conditions(*at);
-            if !told.is_empty() {
+            if told.len() != usize::from(kept)
+                || !told
+                    .iter()
+                    .all(|notice| notice.contains("HolonEditOverruled"))
+            {
                 faults.push(format!("NOTICES {told:?}"));
             }
             if !faults.is_empty() {
@@ -3973,8 +4027,9 @@ impl Vault {
 }
 
 /// The first start of a new renderer version reads each file again. It changes
-/// no file, copy or notice of a vault at rest, and a change that Holon or the
-/// file got before it is in both, once.
+/// no file, copy or notice of a vault at rest, but for the space at the end of
+/// a last text line. A change that Holon or the file got before it is in both,
+/// once; a text of Holon that cannot be merged is in one copy.
 ///
 /// No draw: the list of page states is short, and all of them run.
 fn a_first_start_of_a_version_leaves_an_old_vault_as_it_is(loro: bool) {
@@ -3984,8 +4039,8 @@ fn a_first_start_of_a_version_leaves_an_old_vault_as_it_is(loro: bool) {
     let rt = Arc::new(builder.build().expect("build runtime"));
     let mut vault = rt.block_on(Vault::boot(rt.clone(), loro));
     let at_rest: Vec<_> = OldPage::all().map(|old| (old, ChangedBy::Nobody)).collect();
-    // Without a base Holon takes the file's text and keeps its own in a copy.
-    let changed: Vec<_> = [ChangedBy::Nobody, ChangedBy::Holon, ChangedBy::File]
+    // Without a base Holon takes the file's text: `Both` shows it.
+    let changed: Vec<_> = ChangedBy::ALL
         .into_iter()
         .flat_map(|by| OldPage::all().map(move |old| (old, by)))
         .filter(|(old, by)| *by != ChangedBy::Holon || old.base)
