@@ -35,8 +35,8 @@ typing paths (#2366).
   its verdict is red for a wrong reason (seen in six hand-authored trials).
 
 ## Remedy
-- The check compares block text in the stored form of the kind of the block, by
-  the function that the SQL write uses. Every other field stays exact.
+- A typing step in the Loro store is checked by the id of its block, not by its
+  text (#2231). Without Loro the step holds the stored form already.
 - A source block accepts a text with an empty list of marks.
 - `undo_of_typing_restores_every_step` types drawn pieces in text and source
   blocks and walks back and forth over every step, with and without Loro, also
