@@ -49,16 +49,18 @@ agent over MCP. For a link, each click on a link with a path does.
 ## Remedy
 FIXED for the erased text. Before the first write, both commands read each page
 of the path that SQL calls missing from the write authority, by the id that the
-path gives it. `check_page_id` (`block_to_page_plan.rs`) answers for the page of
-the title and for the pages of a path:
+path gives it. In `block_to_page_plan.rs`, `check_page_id` answers for the pages
+of a path, and `page_write`, which calls it, for the page of the title:
 
 - The id is free: create the page.
-- The id is held by a page with the title: use it, its content stays.
+- The id is held by a page with the title: a page of the path is used and its
+  content stays; the page of the title is used only when it has no content, else
+  refuse.
 - The id is held by an untitled page without content: give it the title,
   field by field, so that undo keeps the page.
-- The id is held by an untitled page with text, tags, properties or blocks, or
-  by a page that stands elsewhere: refuse. The notice names the page. Nothing was
-  written.
+- The id is held by an untitled page with text, tags, properties or blocks, by a
+  page with another title, or by a page that stands elsewhere: refuse. The notice
+  names the page. Nothing was written.
 
 Tests: `org_suite::turn_into_page_keeps_the_page` draws paths of 0 to 2 pages,
 for both commands, with and without Loro.
