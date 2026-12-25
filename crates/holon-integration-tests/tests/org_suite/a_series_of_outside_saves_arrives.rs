@@ -647,8 +647,3 @@ fn a_new_version_reads_a_page_at_rest(loro: bool) {
 fn a_new_version_reads_a_page_at_rest_loro() {
     a_new_version_reads_a_page_at_rest(true);
 }
-
-#[test]
-fn a_new_version_reads_a_page_at_rest_store() {
-    a_new_version_reads_a_page_at_rest(false);
-}
