@@ -614,3 +614,107 @@ fn a_copied_block_beside_a_list_stays_loro() {
 fn a_copied_block_beside_a_list_stays_sqlonly() {
     a_copied_source_block_beside_a_list_stays(false);
 }
+
+/// A copy of `c` before a source block that has no end.
+#[derive(Debug, Clone, Copy)]
+struct OpenBlock {
+    top: bool,
+    indent: usize,
+    before: &'static str,
+    open: &'static str,
+}
+
+fn open_blocks() -> Vec<OpenBlock> {
+    let mut all = Vec::new();
+    for top in [true, false] {
+        for indent in [0, 2] {
+            for before in ["", "para\n"] {
+                for open in ["#+BEGIN_SRC sh\nnever\n", "#+begin_src\nnever\n"] {
+                    all.push(OpenBlock {
+                        top,
+                        indent,
+                        before,
+                        open,
+                    });
+                }
+            }
+        }
+    }
+    all
+}
+
+impl OpenBlock {
+    fn page(&self, at: usize) -> String {
+        let indent = " ".repeat(self.indent);
+        let c = source(at, "c", "echo c").replace("#+", &format!("{indent}#+"));
+        let lines = [self.before, &c, self.open].concat();
+        let (e, f) = (heading(at, "*", "e"), heading(at, "*", "f"));
+        let id = name(at, "pb");
+        let body = if self.top {
+            [lines, e, f]
+        } else {
+            [e, lines, f]
+        };
+        format!("#+TITLE: {id}\n#+ID: {id}\n{}", body.concat())
+    }
+}
+
+/// Each heading that Holon adds is in the page file, or a notice names the
+/// file as one that Holon does not write. The copy stays in the file.
+fn a_page_is_written_or_named(loro: bool) {
+    with_app(loro, |mut app| async move {
+        let cases = open_blocks();
+        let mut red = Vec::new();
+        for (at, case) in cases.iter().enumerate() {
+            let id = name(at, "pa");
+            let first = [heading(at, "*", "d"), source(at, "c", "echo c")].concat();
+            app.save(at, "pa", &format!("#+TITLE: {id}\n#+ID: {id}\n{first}"))
+                .await;
+            app.save(at, "pb", &case.page(at)).await;
+        }
+        for line in ["x", "y", "z"] {
+            if line == "z" {
+                if let Err(e) = app.rig.stop_app().await {
+                    println!("STOP loro={loro} {}", format!("{e:#}").replace('\n', " "));
+                }
+                app.rig.start_app(true).await.expect("restart");
+                app.rig.settle().await;
+            }
+            for (at, case) in cases.iter().enumerate() {
+                app.holon_writes(at, line).await;
+                let text = app.text(at, "pb").await;
+                let written = text.contains(&heading(at, "**", line));
+                if !text.contains(&format!(":id {}\n", name(at, "c"))) {
+                    red.push(format!(
+                        "{line}, {at} {case:?}: the copy is not in the file"
+                    ));
+                }
+                let file = format!("{}.org", name(at, "pb"));
+                let told: Vec<_> = app
+                    .conditions()
+                    .into_iter()
+                    .filter(|c| c.contains(&file))
+                    .filter(|c| c.contains("is not written") || c.contains("VaultIngestFailed"))
+                    .collect();
+                println!(
+                    "OPEN loro={loro} {line} {at} {case:?} written={written} told={}",
+                    told.len()
+                );
+                if !written && told.is_empty() {
+                    red.push(format!("{line}, {at} {case:?}: not in the file, no notice"));
+                }
+            }
+        }
+        assert!(red.is_empty(), "{} red:\n{}", red.len(), red.join("\n"));
+    });
+}
+
+#[test]
+fn a_page_with_a_copy_before_an_open_block_is_written_or_named_loro() {
+    a_page_is_written_or_named(true);
+}
+
+#[test]
+fn a_page_with_a_copy_before_an_open_block_is_written_or_named_sqlonly() {
+    a_page_is_written_or_named(false);
+}
