@@ -10,7 +10,8 @@ limit 1 and with a limit from 2 to 4. For each run:
   last line is not its verdict line;
 - each log, and its place in the recipe's output, holds that check's whole output and no other's;
 - at most `limit` checks run at the same time, and never two of one row.
-EXAMPLES holds one case per behaviour, two checks that need each other to run, and the check lines that bash can lose.
+EXAMPLES holds one case per behaviour, two checks that need each other to run, two red checks, and the check lines that
+bash can lose.
 A recipe that gets INT, TERM or HUP ends red, and no process of its checks is left.
 """
 import os
@@ -288,6 +289,8 @@ def main():
                    problems(scratch, recipe, [("ash", "meets birch", 0), ("birch", "meets ash", 0)], 2))
             report(f"{recipe}, a row of two checks beside a third one, limit 3",
                    problems(scratch, recipe, [(name, "green", 0.3) for name in NAMES[:3]], 3, NAMES[:2]))
+            report(f"{recipe}, two red checks around a green one, limit 3",
+                   problems(scratch, recipe, [("ash", "exit 1", 0), ("birch", "green", 0), ("cedar", "exit 77", 0)], 3))
             for form in LOST:
                 report(f"{recipe}, `{form.format('check ...')}`", lost_problems(scratch, recipe, form))
         for recipe, how, limit in STOPS:
