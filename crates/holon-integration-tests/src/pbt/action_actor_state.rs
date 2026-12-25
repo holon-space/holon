@@ -47,7 +47,7 @@ pub struct ActionActorState {
     pub open_run: Option<(EntityUri, TypingRun)>,
 }
 
-/// A run of single-character edits that one undo takes back.
+/// A run of typed edits that one undo takes back.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TypingRun {
     Typing,
@@ -56,10 +56,12 @@ pub enum TypingRun {
 
 /// The grouping rule of `holon_core::undo`: typed letters run together, any
 /// other character joins the run and ends it, deletions run together, and
-/// every other change is a step of its own. Returns whether `before -> after`
-/// joins `open`, and the run that stays open behind it.
+/// every other change is a step of its own. Keys joined in one write count
+/// like single keys as long as they stay within one word and its end. Returns
+/// whether `before -> after` joins `open`, and the run that stays open behind
+/// it.
 pub fn typed_step(open: Option<TypingRun>, before: &str, after: &str) -> (bool, Option<TypingRun>) {
-    let added = one_inserted(before, after);
+    let added = inserted_within_a_word(before, after);
     let run = match added {
         Some(c) if c.is_alphanumeric() => Some(TypingRun::Typing),
         None if is_one_deletion(before, after) => Some(TypingRun::Deleting),
@@ -73,13 +75,16 @@ pub fn typed_step(open: Option<TypingRun>, before: &str, after: &str) -> (bool, 
     (joins, run)
 }
 
-fn one_inserted(before: &str, after: &str) -> Option<char> {
-    let (kept, added) = split_at_change(before, after);
-    let mut added = added.chars();
-    match (kept.is_empty(), added.next(), added.next()) {
-        (true, Some(c), None) => Some(c),
-        _ => None,
-    }
+/// The last inserted character, when `after` is `before` with letters or
+/// digits, or such and one other character at the end, typed at some place.
+fn inserted_within_a_word(before: &str, after: &str) -> Option<char> {
+    let (b, a): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
+    let added = a.len().checked_sub(b.len()).filter(|n| *n > 0)?;
+    (0..=b.len())
+        .filter(|at| a[..*at] == b[..*at] && a[at + added..] == b[*at..])
+        .map(|at| &a[at..at + added])
+        .find(|typed| typed[..added - 1].iter().all(|c| c.is_alphanumeric()))
+        .map(|typed| typed[added - 1])
 }
 
 /// `DeleteBackward` commits all its backspaces at once, so a deletion of
