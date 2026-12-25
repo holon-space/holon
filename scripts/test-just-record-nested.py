@@ -18,8 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SHIMS = os.path.join(REPO, "scripts", "shims")
 STEPS = ["gate-arch", "arch-validate", "cargo-free-checks"]
-# Each takes more than 200 s on the machine that runs the self-test. gate-arch runs them itself, and the gate judges
-# the calls in its own record.
+# Each takes more than 200 s on the machine that runs the self-test. gate-arch runs them itself, known-reds-draw-floor
+# only when the diff touches the classifier.
 NOT_DRAWN = {"test-known-reds-draw-floor.py", "test-light-paths-gate.py", "test-merged-binaries-one-process.py",
              "test-select-tests-registry-data.py"}
 
