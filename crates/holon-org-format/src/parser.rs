@@ -513,9 +513,7 @@ pub fn parse_org_file_with(
     };
     document.set_blank_lines(blank_lines);
     document.set_header_keyword_lines(top_section.keyword_lines.clone());
-    if top_section.text_after_source {
-        document.set_property(crate::models::org_props::TEXT_AFTER_SOURCE, "t");
-    }
+    crate::models::store_source_places(&mut document, &top_section.source_places);
     // The pre-first-headline body belongs to the doc-root, stored exactly as a
     // headline stores its own: `title\nbody`. Dropping it here is what let the
     // renderer delete it from disk on every write-back.
@@ -1506,9 +1504,7 @@ fn headline_rows<'t>(
         );
     }
     block.set_keyword_lines(keyword_lines);
-    if section.text_after_source {
-        block.set_property(crate::models::org_props::TEXT_AFTER_SOURCE, "t");
-    }
+    crate::models::store_source_places(&mut block, &section.source_places);
     block.set_blank_lines(crate::models::BlankLines {
         before_body: blank_lines_before_body,
         after: blank_lines_after_headline(headline),
@@ -1863,6 +1859,25 @@ pub(crate) fn names_source_block(node: &orgize::SyntaxNode) -> bool {
             .is_some_and(|next| next.kind() == SyntaxKind::SOURCE_BLOCK)
 }
 
+/// The lines of a source block that decide which text takes it in: its begin
+/// line without arguments, and the lines that end a block or a drawer.
+fn bare_source_block(block: &orgize::SyntaxNode) -> String {
+    let begin = block
+        .children()
+        .find(|n| n.kind() == SyntaxKind::BLOCK_BEGIN)
+        .expect("orgize's source block has a begin line");
+    let from_begin = usize::from(begin.text_range().start() - block.text_range().start());
+    let begin = begin.to_string();
+    let indent = begin.len() - begin.trim_start().len();
+    let text = &block.to_string()[from_begin + begin.len()..];
+    let mut lines = vec![&begin[..indent + "#+BEGIN_SRC".len()]];
+    lines.extend(text.lines().filter(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        line.starts_with("#+end_") || line.starts_with(":end:")
+    }));
+    lines.join("\n") + "\n"
+}
+
 /// A source block of a section, as the file wrote it.
 struct SectionSource {
     block: SourceBlock,
@@ -1885,8 +1900,8 @@ struct SectionContent {
     authored_body: Option<String>,
     keyword_lines: Vec<crate::models::KeywordLine>,
     sources: Vec<SectionSource>,
-    /// Text stands after a source block, where the renderer cannot write it.
-    text_after_source: bool,
+    /// Its source blocks, when text or a keyword line stands after one.
+    source_places: Vec<crate::models::SourcePlace>,
     /// Relative file paths of images found as [[file:...]] links in body text
     image_paths: Vec<String>,
     // ALLOW(fallback): orgize misclassifies SCHEDULED as PARAGRAPH when
@@ -1918,6 +1933,7 @@ impl SectionRead {
 }
 
 /// One line of a section's text, or a keyword line taken out of it.
+#[derive(Clone)]
 enum SectionLine {
     Text(String),
     Keyword(crate::models::KeywordLine),
@@ -1933,7 +1949,7 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
                 body: None,
                 authored_body: None,
                 sources: Vec::new(),
-                text_after_source: false,
+                source_places: Vec::new(),
                 image_paths: Vec::new(),
                 scheduled_fallback: None,
                 deadline_fallback: None,
@@ -2062,9 +2078,9 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
             usize::from(range.end()) - section_start,
         )
     };
-    // (start, end, the keyword line standing there, whether the range is a
-    // source block)
-    let mut ranges_to_remove: Vec<(usize, usize, Option<String>, bool)> = Vec::new();
+    // (start, end, the keyword line standing there, the source block
+    // standing there without its arguments and text)
+    let mut ranges_to_remove: Vec<(usize, usize, Option<String>, Option<String>)> = Vec::new();
     for child in section_syntax.children() {
         match (read, child.kind()) {
             (SectionRead::Headline, SyntaxKind::KEYWORD)
@@ -2073,15 +2089,16 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
                 if crate::comma_escape::is_dynamic_block_delimiter(&child.to_string()) => {}
             (_, SyntaxKind::KEYWORD) if names_source_block(&child) => {
                 let (start, end) = range_of(&child);
-                ranges_to_remove.push((start, end, None, false));
+                ranges_to_remove.push((start, end, None, None));
             }
             (_, SyntaxKind::KEYWORD) => {
                 let (start, end) = range_of(&child);
-                ranges_to_remove.push((start, end, Some(child.to_string()), false));
+                ranges_to_remove.push((start, end, Some(child.to_string()), None));
             }
             (_, SyntaxKind::SOURCE_BLOCK | SyntaxKind::PLANNING | SyntaxKind::PROPERTY_DRAWER) => {
                 let (start, end) = range_of(&child);
-                let source = child.kind() == SyntaxKind::SOURCE_BLOCK;
+                let source =
+                    (child.kind() == SyntaxKind::SOURCE_BLOCK).then(|| bare_source_block(&child));
                 ranges_to_remove.push((start, end, None, source));
             }
             (SectionRead::Headline, SyntaxKind::DRAWER)
@@ -2096,12 +2113,12 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
             {
                 let (start, end) = range_of(&child);
                 let start = blank_before(&child).map_or(start, |blank| range_of(&blank).0);
-                ranges_to_remove.push((start, end, None, false));
+                ranges_to_remove.push((start, end, None, None));
             }
             (_, SyntaxKind::DRAWER) | (SectionRead::Headline, _) => {
                 for keyword in keywords_within(&child) {
                     let (start, end) = range_of(&keyword);
-                    ranges_to_remove.push((start, end, Some(keyword.to_string()), false));
+                    ranges_to_remove.push((start, end, Some(keyword.to_string()), None));
                 }
             }
             (SectionRead::Preamble, _) => {}
@@ -2111,12 +2128,11 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
     // The section's lines in order, each keyword line in its own place.
     let mut lines: Vec<SectionLine> = Vec::new();
     let mut pos = 0usize;
-    let mut after_source = false;
-    let mut text_after_source = false;
+    // The number of `lines` before each source block, and the block.
+    let mut sources_at: Vec<(usize, String)> = Vec::new();
     ranges_to_remove.sort_by_key(|r| r.0);
     for (start, end, keyword, source) in ranges_to_remove {
         if pos < start {
-            text_after_source |= after_source && !section_text[pos..start].trim().is_empty();
             lines.extend(
                 section_text[pos..start]
                     .lines()
@@ -2124,17 +2140,18 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
             );
         }
         match keyword {
-            Some(raw) => lines.push(SectionLine::Keyword(crate::models::KeywordLine {
-                before_line: 0,
-                raw,
-                after_source,
-            })),
-            None => after_source |= source,
+            Some(raw) => {
+                lines.push(SectionLine::Keyword(crate::models::KeywordLine {
+                    before_line: 0,
+                    raw,
+                    after_source: !sources_at.is_empty(),
+                }));
+            }
+            None => sources_at.extend(source.map(|source| (lines.len(), source))),
         }
         pos = end.max(pos);
     }
     if pos < section_text.len() {
-        text_after_source |= after_source && !section_text[pos..].trim().is_empty();
         lines.extend(
             section_text[pos..]
                 .lines()
@@ -2142,6 +2159,29 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
         );
     }
 
+    let count = |lines: &[SectionLine]| {
+        let (body, keyword_lines, _) = assemble_body(lines.to_vec());
+        let text = crate::models::lines_with_text(&body.unwrap_or_default());
+        (text, keyword_lines.len())
+    };
+    // Neighbours that are alike go to the same place.
+    sources_at.dedup();
+    let mut source_places: Vec<_> = sources_at
+        .into_iter()
+        .map(|(at, source)| {
+            let (before, after) = (count(&lines[..at]), count(&lines[at..]));
+            crate::models::SourcePlace {
+                source,
+                before: before.0 + before.1,
+                text_after: if after.0 == 0 { 0 } else { after.0 + after.1 },
+            }
+        })
+        .collect();
+    let keyword_after =
+        |line: &SectionLine| matches!(line, SectionLine::Keyword(keyword) if keyword.after_source);
+    if source_places.iter().all(|place| place.text_after == 0) && !lines.iter().any(keyword_after) {
+        source_places.clear();
+    }
     let (body, keyword_lines, image_paths) = assemble_body(lines);
 
     let authored_body = body
@@ -2153,7 +2193,7 @@ fn extract_section_content(section_opt: Option<Section>, read: SectionRead) -> S
         body: body.map(|text| codec.unescape(&text)),
         authored_body,
         sources,
-        text_after_source,
+        source_places,
         image_paths,
         scheduled_fallback,
         deadline_fallback,

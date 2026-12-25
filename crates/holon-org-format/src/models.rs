@@ -74,8 +74,9 @@ pub mod org_props {
     /// string), present when the renderer would write it with other bytes.
     /// Written back while the block's id and drawer values are unchanged.
     pub const DRAWER_TEXT: &str = "_drawer_text";
-    /// `"t"` on a block whose section had text after a source block child:
-    /// the renderer writes that text before its source blocks.
+    /// The [`super::SourcePlace`]s of a block's source block children as JSON,
+    /// present when the file had text or a keyword line after one. Older builds
+    /// stored `"t"` for text.
     pub const TEXT_AFTER_SOURCE: &str = "_text_after_source";
     /// A headline block's [`super::KeywordLine`]s as a JSON array, present
     /// when its text in the file had any.
@@ -143,6 +144,24 @@ pub struct BlankLines {
     pub after: Vec<String>,
 }
 
+/// Where a source block stood in the text of its section in the file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SourcePlace {
+    /// The lines of the block that decide which text takes it in.
+    pub(crate) source: String,
+    /// The number of text and keyword lines before it.
+    pub(crate) before: usize,
+    /// The number of text and keyword lines after it, 0 without text there.
+    pub(crate) text_after: usize,
+}
+
+pub(crate) fn store_source_places(block: &mut Block, places: &[SourcePlace]) {
+    if !places.is_empty() {
+        let json = serde_json::to_string(places).expect("numbers and texts are JSON");
+        block.set_property(org_props::TEXT_AFTER_SOURCE, json);
+    }
+}
+
 /// A source block's lines around its text as the file wrote them. The
 /// renderer writes them back while the block's head reads as it did.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -169,8 +188,7 @@ pub struct KeywordLine {
     /// Its bytes, with the blank lines before it, its line break and the
     /// blank lines after it.
     pub raw: String,
-    /// It stood after a source block child in the file, where the renderer
-    /// cannot write it.
+    /// It stood after a source block child in the file.
     #[serde(default)]
     pub after_source: bool,
 }
@@ -2225,8 +2243,8 @@ pub(crate) fn render_headline_block(
         .into_iter()
         .filter(|k| writable_keyword_line(k, &block.id, losses))
         .collect();
+    disclose_text_after_source(block, &written_body, &keyword_lines, losses);
     let written_body = with_keyword_lines(&written_body, &keyword_lines);
-    disclose_text_after_source(block, losses);
     if !written_body.is_empty() {
         for line in carrier_or_loss(block.blank_lines(), &block.id, losses).before_body {
             result.push_str(&line);
@@ -2316,47 +2334,94 @@ pub(crate) fn written_text(codec: CommaEscape, text: &str, authored: Option<&str
     }
 }
 
-/// Records a loss when `block`'s file had text after a source block child,
-/// which the renderer writes before its source blocks.
-pub(crate) fn disclose_text_after_source(block: &Block, losses: &mut Vec<RenderLoss>) {
-    if block.get_property(org_props::TEXT_AFTER_SOURCE).is_none() {
+/// Records a loss when a source block child of `block` has more lines of text
+/// on one side than in the file and fewer on the other, or when a keyword line
+/// that stood after it is written before it. Says nothing when no text or
+/// keyword line stood after a source block in the file.
+/// `body` and `keyword_lines` are the block's text as it is written.
+pub(crate) fn disclose_text_after_source(
+    block: &Block,
+    body: &str,
+    keyword_lines: &[KeywordLine],
+    losses: &mut Vec<RenderLoss>,
+) {
+    let place_unknown = |text_after| {
+        vec![SourcePlace {
+            source: "#+BEGIN_SRC\n#+END_SRC\n".to_string(),
+            before: 0,
+            text_after,
+        }]
+    };
+    let places = match block
+        .get_property_str(org_props::TEXT_AFTER_SOURCE)
+        .as_deref()
+    {
+        Some("t") => place_unknown(usize::MAX),
+        None if keyword_lines.iter().any(|line| line.after_source) => place_unknown(0),
+        _ => carrier_or_loss(
+            read_carrier(block, org_props::TEXT_AFTER_SOURCE),
+            &block.id,
+            losses,
+        )
+        .unwrap_or_default(),
+    };
+    if places.is_empty() {
         return;
     }
-    let detail = "text that stood after a source block is written before it".to_string();
-    tracing::warn!(block = %block.id, "org render: {detail}");
-    losses.push(RenderLoss {
-        block: block.id.clone(),
-        detail,
-    });
+    let written = with_keyword_lines(body, keyword_lines);
+    let places_now = places_in(&written, &places);
+    let stay = places_now.last().map_or(0, |(_, after)| *after);
+    let mut details = Vec::new();
+    // Only the numbers of lines are compared, so a line that the user removed
+    // can hide a move.
+    let mut moved = places.iter().zip(&places_now);
+    if moved
+        .clone()
+        .any(|(file, (before, after))| file.text_after > *after && file.before < *before)
+    {
+        details.push("text that stood after a source block is written before it".to_string());
+    }
+    if moved.any(|(file, (before, after))| file.text_after < *after && file.before > *before) {
+        details.push("text that stood before a source block is written after it".to_string());
+    }
+    for (at, line) in keyword_lines.iter().enumerate() {
+        let body_before: Vec<&str> = body.split('\n').take(line.before_line).collect();
+        let before = at + lines_with_text(&body_before.join("\n"));
+        if line.after_source && lines_with_text(&written) - before > stay {
+            details.push(format!(
+                "the keyword line {:?} stood after a source block and is written before it",
+                line.raw.trim()
+            ));
+        }
+    }
+    for detail in details {
+        tracing::warn!(block = %block.id, "org render: {detail}");
+        losses.push(RenderLoss {
+            block: block.id.clone(),
+            detail,
+        });
+    }
 }
 
 /// Whether the renderer writes `keyword_line`: one that is no single keyword
-/// line is left out, and one that stood after a source block child is written
-/// before it; both are recorded in `losses`.
+/// line is left out and recorded in `losses`.
 pub(crate) fn writable_keyword_line(
     keyword_line: &KeywordLine,
     owner: &EntityUri,
     losses: &mut Vec<RenderLoss>,
 ) -> bool {
     let writable = crate::parser::is_keyword_line(&keyword_line.raw);
-    let detail = if !writable {
-        format!(
+    if !writable {
+        let detail = format!(
             "{:?} is no keyword line; it is not written",
             keyword_line.raw
-        )
-    } else if keyword_line.after_source {
-        format!(
-            "the keyword line {:?} stood after a source block and is written before it",
-            keyword_line.raw.trim()
-        )
-    } else {
-        return true;
-    };
-    tracing::warn!(block = %owner, "org render: {detail}");
-    losses.push(RenderLoss {
-        block: owner.clone(),
-        detail,
-    });
+        );
+        tracing::warn!(block = %owner, "org render: {detail}");
+        losses.push(RenderLoss {
+            block: owner.clone(),
+            detail,
+        });
+    }
     writable
 }
 
@@ -2388,7 +2453,7 @@ fn in_body(keyword_lines: &[KeywordLine], body: Option<&str>) -> Vec<KeywordLine
 /// Deliberately generous: emitting a blank line that org did not strictly need
 /// costs one byte of render-vs-disk churn, while omitting a needed one loses a
 /// block. Ambiguous shapes therefore resolve to `true`.
-pub(crate) fn body_needs_list_terminator(body: &str) -> bool {
+fn body_needs_list_terminator(body: &str) -> bool {
     let Some(last) = body.lines().rev().find(|l| !l.trim().is_empty()) else {
         return false;
     };
@@ -2548,13 +2613,114 @@ fn source_block_to_org(
     Ok(result)
 }
 
-/// `source`, the lines of a source block, as they are written after `before`.
-/// Where org would read them as part of a list item, the block's own lines lose
-/// their indent, which ends the list; its text keeps every byte.
-pub(crate) fn source_lines_after(before: &str, source: String) -> String {
-    if !source.starts_with([' ', '\t']) || reads_as_block_after(before, &source) {
-        return source;
+/// The end of a text, from byte `from`, with a source block written into it.
+pub(crate) struct WithSource {
+    pub(crate) from: usize,
+    pub(crate) text: String,
+}
+
+/// The end of `before` with `source`, the lines of a source block, written so
+/// that org reads it as the last block of the section there, and all other text
+/// as it reads it without the block. `after` is the text that follows. `None`
+/// when no place does that.
+///
+/// The place is the end of `before`, else the front of the text there that
+/// takes the block in, such as a `#+BEGIN_SRC` line without an end. The source
+/// blocks behind that text go in front of it too when the order needs it. The
+/// text of a block keeps every byte. Its own lines lose their indent where that
+/// ends a list, and an empty line stands before it where that keeps a `#+NAME:`
+/// line off it.
+pub(crate) fn with_source_block(before: &str, source: &str, after: &str) -> Option<WithSource> {
+    let section_start = before
+        .rmatch_indices('\n')
+        .map(|(at, _)| at + 1)
+        .chain([0])
+        .find(|at| crate::is_headline(before[*at..].lines().next().unwrap_or("")))
+        .unwrap_or(0);
+    let after_end: usize = after
+        .split_inclusive('\n')
+        .take_while(|line| !crate::is_headline(line.trim_end_matches('\n')))
+        .map(str::len)
+        .sum();
+    let after = &after[..after_end];
+    let mut section = before[section_start..].to_string();
+    let mut blocks = vec![source.to_string()];
+    let mut unchanged = section.len();
+    loop {
+        if let Some((at, lines)) = place_for(&section, &blocks, after) {
+            let from = at.min(unchanged);
+            return Some(WithSource {
+                from: section_start + from,
+                text: [&section[from..at], &lines, &section[at..]].concat(),
+            });
+        }
+        let read = SectionReading::of(&section);
+        let last = read.sources.last()?;
+        unchanged = unchanged.min(last.start);
+        blocks.insert(0, section[last.start..last.end].to_string());
+        section.replace_range(last.start..last.end, "");
     }
+}
+
+/// The number of lines before and after each source block of `places` when
+/// Holon writes them, in this order, below `text`.
+fn places_in(text: &str, places: &[SourcePlace]) -> Vec<(usize, usize)> {
+    let mut section = format!("{text}\n");
+    for place in places {
+        match with_source_block(&section, &place.source, "") {
+            Some(end) => section.replace_range(end.from.., &end.text),
+            None => section.push_str(&place.source),
+        }
+    }
+    let all = lines_with_text(text);
+    let (mut before, mut from) = (0, 0);
+    SectionReading::of(&section)
+        .sources
+        .iter()
+        .map(|source| {
+            before += lines_with_text(&section[from..source.start]);
+            from = source.end;
+            (before, all - before)
+        })
+        .collect()
+}
+
+pub(crate) fn lines_with_text(text: &str) -> usize {
+    text.lines().filter(|line| !line.trim().is_empty()).count()
+}
+
+/// Where `blocks`, source blocks that follow each other, go into `section`, and
+/// how they are written there.
+fn place_for(section: &str, blocks: &[String], after: &str) -> Option<(usize, String)> {
+    let without = SectionReading::of(&[section, after].concat());
+    let index = without
+        .sources
+        .partition_point(|source| source.start < section.len());
+    let as_they_are = blocks.concat();
+    let own_lines_at_line_start: String = blocks.iter().map(|b| without_own_indent(b)).collect();
+    let after_an_empty_line = format!("\n{as_they_are}");
+    let at_line_start_after_an_empty_line = format!("\n{own_lines_at_line_start}");
+    let mut at = section.len();
+    loop {
+        let mut taken_in_from = None;
+        for lines in [
+            &as_they_are,
+            &own_lines_at_line_start,
+            &after_an_empty_line,
+            &at_line_start_after_an_empty_line,
+        ] {
+            let read = SectionReading::of(&[&section[..at], lines, &section[at..], after].concat());
+            if read.is_with_sources(&without, index, lines) {
+                return Some((at, lines.clone()));
+            }
+            taken_in_from = read.element_start_before(at);
+        }
+        at = taken_in_from?;
+    }
+}
+
+/// `source` with the indent taken off the lines before and after its text.
+fn without_own_indent(source: &str) -> String {
     let end_line = source.trim_end().rfind('\n').map_or(0, |at| at + 1);
     let mut in_head = true;
     let mut offset = 0;
@@ -2574,26 +2740,98 @@ pub(crate) fn source_lines_after(before: &str, source: String) -> String {
     out
 }
 
-/// Whether org reads a source block of the section itself in `source`, which
-/// stands after `before`.
-fn reads_as_block_after(before: &str, source: &str) -> bool {
-    let section = before
-        .rmatch_indices('\n')
-        .map(|(at, _)| at + 1)
-        .chain([0])
-        .find(|at| crate::is_headline(before[*at..].lines().next().unwrap_or("")))
-        .unwrap_or(0);
-    let before = &before[section..];
-    orgize::Org::parse(format!("{before}{source}"))
-        .document()
-        .syntax()
-        .descendants()
-        .filter(|node| node.kind() == orgize::SyntaxKind::SECTION)
-        .flat_map(|section| section.children())
-        .any(|node| {
-            node.kind() == orgize::SyntaxKind::SOURCE_BLOCK
-                && usize::from(node.text_range().start()) >= before.len()
-        })
+/// A source block with its name line.
+struct SourceRead {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+/// What org reads in the text of one section.
+struct SectionReading {
+    /// Where each element of the section starts.
+    elements: Vec<usize>,
+    sources: Vec<SourceRead>,
+    /// The keyword lines, the planning line and the property drawer.
+    special: Vec<String>,
+    /// The lines with text outside of the source blocks.
+    lines: Vec<String>,
+}
+
+impl SectionReading {
+    fn of(text: &str) -> Self {
+        use orgize::SyntaxKind;
+
+        let org = orgize::Org::parse(text);
+        let document = org.document();
+        let elements: Vec<orgize::SyntaxNode> = document
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::SECTION)
+            .flat_map(|section| section.children())
+            .collect();
+        let mut sources = Vec::new();
+        let mut rest = String::new();
+        let mut rest_from = 0;
+        for block in &elements {
+            if block.kind() != SyntaxKind::SOURCE_BLOCK {
+                continue;
+            }
+            let first = block
+                .prev_sibling()
+                .filter(crate::parser::names_source_block)
+                .unwrap_or_else(|| block.clone());
+            let start = usize::from(first.text_range().start());
+            let end = usize::from(block.text_range().end());
+            sources.push(SourceRead {
+                start,
+                end,
+                text: text[start..end].trim_end().to_string(),
+            });
+            rest.push_str(&text[rest_from..start]);
+            rest_from = end;
+        }
+        rest.push_str(&text[rest_from..]);
+        let special = document
+            .syntax()
+            .descendants()
+            .filter(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::KEYWORD | SyntaxKind::PLANNING | SyntaxKind::PROPERTY_DRAWER
+                ) && !crate::parser::names_source_block(node)
+            })
+            .map(|node| node.to_string().trim().to_string())
+            .collect();
+        Self {
+            elements: elements
+                .iter()
+                .map(|node| usize::from(node.text_range().start()))
+                .collect(),
+            sources,
+            special,
+            lines: rest
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+
+    fn element_start_before(&self, at: usize) -> Option<usize> {
+        let index = self.elements.partition_point(|start| *start < at);
+        Some(self.elements[index.checked_sub(1)?])
+    }
+
+    /// Whether this is `without` with the source blocks of `lines` from number
+    /// `index` on.
+    fn is_with_sources(&self, without: &Self, index: usize, lines: &str) -> bool {
+        let texts =
+            |read: &Self| -> Vec<String> { read.sources.iter().map(|s| s.text.clone()).collect() };
+        let mut wanted = texts(without);
+        wanted.splice(index..index, texts(&Self::of(lines)));
+        self.special == without.special && self.lines == without.lines && texts(self) == wanted
+    }
 }
 
 // Note: We re-export SourceBlock from holon_api to use it directly

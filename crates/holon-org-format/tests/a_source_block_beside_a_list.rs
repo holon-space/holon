@@ -2,8 +2,12 @@
 //! item that Holon added, is written so that it reads back as the same blocks
 //! below the same parents. It is also written that way when one of the source
 //! blocks is a copy that Holon keeps in the file. No line of the text goes out
-//! of the file or to another place in the text, and Holon says so when, and
-//! only when, it moves text to the other side of a source block.
+//! of the file. A notice says when Holon moves text to the other side of a
+//! source block, and no page gets it without a move. The pages have no line and
+//! no source block that the user removed: there the notice can be missing or
+//! false. The same holds for a source block whose text has a line such as
+//! `:END:`; the pages have one only behind an open begin line. With an image,
+//! or an open begin line and two spellings of `SRC`, the notice is not checked.
 //!
 //! @pbt kind property
 

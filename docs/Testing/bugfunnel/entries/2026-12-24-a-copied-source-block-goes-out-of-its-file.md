@@ -9,9 +9,9 @@ summary: >-
   A source block that the user copies into another page, outside a copied
   heading, goes out of that page's file at Holon's next write. When the user
   then cuts the first one, no copy is left. The same write takes the page's own
-  indented source block into a list beside it. Repaired for most places; a copy
-  above a named table or before a block without an end is still lost, and a
-  `#+NAME:` line behind a copy before the first heading can be lost.
+  indented source block into a list beside it. Repaired; a few pages with an
+  image, with an open begin line, with a line that the user removed or with a
+  line such as `:END:` in a source block still move text without a notice.
 ---
 
 ## Bug
@@ -35,14 +35,20 @@ the verifier of this lane, for a copy; the page's own block loses it on main too
 a file holds back into Holon's text of it. It looked for their ids among the
 headlines only, and skipped an id that it did not find.
 
-For the list: a writer kept the indent of the `#+BEGIN_SRC` line, and org reads
-an indented line after a list item as a part of the item. A list ends only at a
-line without indent or after two empty lines. `source_lines_after`
-(`crates/holon-org-format/src/models.rs`) now asks the parser, and takes the
-indent off the block's own lines where they would go into the list. The text of
-the block keeps every byte. The empty line that Holon writes below a list is
-dropped at the end of a file, so a copy there stood directly behind the list:
-`with_source` writes that line.
+The text beside a source block can take it in: a list takes in an indented
+block, a `#+NAME:` line of a table takes the block as its own, and a
+`#+BEGIN_SRC` line without an end takes in all up to the next end line. Both
+writers, the renderer and `with_source` for a copy, wrote the block there without
+a look at what org reads. The next read then found no block, and the data-loss
+guard stopped every later write of the page.
+
+`with_source_block` (`crates/holon-org-format/src/models.rs`) now asks the
+parser. It takes the end of the text where org reads the block there, if needed
+without the indent of the block's own lines or behind an empty line, and else
+the front of the text that takes the block in. The text of the block keeps every
+byte. When no place works for a copy, the write is refused with an error that
+names the block. A notice says when text moved to the other side of a
+source block, except in the cases under "Still open".
 
 ## Missing piece
 - Litmus COVERAGE: no test makes the interaction. The property on
@@ -52,19 +58,22 @@ dropped at the end of a file, so a copy there stood directly behind the list:
 - Model: none. No order of the same events keeps the block.
 
 ## Still open
-A copied source block still leaves the file at Holon's next write, and after the
-cut of the first one its text is in no file and not in the store, when it
-- stands above a table that has a `#+NAME:` line, or
-- stands before a `#+BEGIN_SRC` block that has no end. With the Loro store its
-  lines stay as plain text of the heading, but the block is gone.
+No text is lost in these cases.
 
-Main before this repair loses the copy in the same files. One loss is new with
-this repair: a `#+NAME:` line behind a copy that stands before the first heading
-becomes the name of the copy, and with the Loro store it is gone after the cut
-and a restart. Main keeps that line and loses the copy. The copy goes to the
-end of the heading's own text, and nothing checks that the parser still sees it
-there as a source block: `with_source` does not, and `keep_copies` only asks
-whether the text can be parsed. Card: #2249.
+- An image or keyword line that stands beside a source block can change its
+  place or lose the empty line beside it: #2302.
+- A page with an open `#+BEGIN_SRC` line and source blocks that spell `SRC` in
+  two ways: the open line can move to the other side of a block without a notice.
+- The user removes a text line that stands before a source block, and the same
+  write puts text from behind the block in front of it: no notice says so, and
+  main gives one. The notice compares only the numbers of lines: #2448.
+- The user removes the source block itself: a notice can say that text went in
+  front of a source block, as on main: #2448.
+- A source block, the page's own one or a copy, whose text holds a line such as
+  `:END:` or `#+END_QUOTE`: text can move to the other side of it without a
+  notice, also when Holon only adds a line: #2448.
+- A source block without an `:id` whose text holds an `#+END_SRC` line breaks in
+  two when Holon writes its id: #2429.
 
 ## Remedy
 - Done: `keep_subtrees` places source blocks too, and refuses a write that would
@@ -77,6 +86,7 @@ whether the text can be parsed. Card: #2249.
   nobody edits it. Text behind an indented source block goes in front of it, and
   each later write keeps every byte that is there.
 - `crates/holon-org-format/tests/a_source_block_beside_a_list.rs` draws pages
-  with a list beside an indented source block, the page's own one and a copy.
+  with lists, keyword lines, open blocks and open drawers beside a source block,
+  the page's own one and a copy.
 - Open: the random comparison of the file sync draws copied source blocks: #2203.
-- Open: the places under "Still open": #2249.
+- Open: the places under "Still open".

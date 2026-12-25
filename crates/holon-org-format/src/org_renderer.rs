@@ -18,6 +18,7 @@ use crate::models::LineBreaks;
 use crate::models::OrgBlockExt;
 use crate::models::OrgDocumentExt;
 use crate::models::carrier_or_loss;
+use crate::models::with_source_block;
 use crate::task_keyword::TaskKeywordVocabulary;
 
 /// Refuses org text the parser would not read back: writing it would take
@@ -176,7 +177,7 @@ impl OrgRenderer {
             preamble,
             authored.as_deref(),
         );
-        crate::models::disclose_text_after_source(doc_block, &mut losses);
+        crate::models::disclose_text_after_source(doc_block, &preamble, &header, &mut losses);
         let blank_lines = carrier_or_loss(doc_block.blank_lines(), &doc_block.id, &mut losses);
         for line in &blank_lines.before_body {
             result.push_str(line);
@@ -499,12 +500,6 @@ impl OrgRenderer {
         // assertion in `render_entitys` — free, we are already walking every
         // reachable node.
         visited.insert(block.id.as_str());
-        if block.content_type == ContentType::Source {
-            // source_block_to_org records the loss for an unreadable carrier.
-            let before = block.blank_lines().unwrap_or_default().before_body;
-            end_with_blank_lines(result, &before);
-        }
-
         // Prepare block for org rendering - transfer Loro properties to
         // org_props format
         let mut prepared_block = block.clone();
@@ -513,11 +508,14 @@ impl OrgRenderer {
         // Render via the caller-supplied per-block renderer (canonical
         // `Block::to_org` or the dense token form). Both guarantee a trailing
         // newline.
-        let mut text = render_block(&prepared_block, place.minted_here.as_deref())?;
+        let text = render_block(&prepared_block, place.minted_here.as_deref())?;
         if block.content_type == ContentType::Source {
-            text = crate::models::source_lines_after(result, text);
+            // source_block_to_org records the loss for an unreadable carrier.
+            let blank_before = block.blank_lines().unwrap_or_default().before_body;
+            push_source_block(result, &text, &blank_before);
+        } else {
+            result.push_str(&text);
         }
-        result.push_str(&text);
 
         // render_headline_block records the loss for an unreadable carrier.
         let blank_lines_after = prepared_block.blank_lines().unwrap_or_default().after;
@@ -736,6 +734,25 @@ fn end_with_blank_lines(text: &mut String, blank_lines: &[String]) {
     for i in 0..present.max(blank_lines.len()) {
         text.push_str(blank_lines.get(i).map_or("", String::as_str));
         text.push('\n');
+    }
+}
+
+/// Write `lines`, a source block with `blank_before` before it, behind `text`,
+/// or in front of the end of `text` that would take it in.
+fn push_source_block(text: &mut String, lines: &str, blank_before: &[String]) {
+    let text_end = text.len();
+    end_with_blank_lines(text, blank_before);
+    let mut written = with_source_block(text, lines, "");
+    if written.as_ref().is_some_and(|end| end.from < text.len()) {
+        text.truncate(text_end);
+        written = with_source_block(text, lines, "");
+    }
+    match written {
+        Some(end) => {
+            text.truncate(end.from);
+            text.push_str(&end.text);
+        }
+        None => text.push_str(lines),
     }
 }
 
