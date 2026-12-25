@@ -564,24 +564,31 @@ impl Run {
         files.remove(0)
     }
 
+    /// Holon can move a file between the list and the read, for example after
+    /// a rename of its page. Then the vault is listed again.
     async fn files(&self) -> Vec<(String, String)> {
         let root = self.env.org_root();
-        let mut files = Vec::new();
-        for path in self
-            .env
-            .org_fs
-            .scan_directory(root)
-            .await
-            .expect("list the vault")
-            .files
-        {
-            if path.extension().is_some_and(|ext| ext == "org") {
-                let name = path.strip_prefix(root).expect("a file of the vault");
-                let text = self.env.org_fs.read_to_string(&path).await;
-                files.push((name.display().to_string(), text.expect("read a file")));
+        'listing: loop {
+            let mut files = Vec::new();
+            for path in self
+                .env
+                .org_fs
+                .scan_directory(root)
+                .await
+                .expect("list the vault")
+                .files
+            {
+                if path.extension().is_some_and(|ext| ext == "org") {
+                    let text = match self.env.org_fs.read_to_string(&path).await {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'listing,
+                        read => read.expect("read a file"),
+                    };
+                    let name = path.strip_prefix(root).expect("a file of the vault");
+                    files.push((name.display().to_string(), text));
+                }
             }
+            return files;
         }
-        files
     }
 
     async fn store_titles(&self, page_id: &str) -> Vec<String> {
