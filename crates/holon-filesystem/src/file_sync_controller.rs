@@ -10663,7 +10663,14 @@ impl FileSyncController {
         let why = match self.booted_base_hash.get(canonical) {
             Some(expected) => {
                 let row = EntityUri::file(&rel_path.to_string_lossy());
-                match self.base_sidecars.get(&row, expected).await {
+                let mut base = self.base_sidecars.get(&row, expected).await;
+                // A write that ended stores its text as the base before the row
+                // records it, and a stop can come between.
+                if let (Ok(None), Some(intent)) = (&base, self.undecided_intent(canonical)) {
+                    let hash = crate::base_sidecar::BaseSidecars::hash(intent);
+                    base = self.base_sidecars.get(&row, &hash).await;
+                }
+                match base {
                     Ok(Some(base)) => return base,
                     Ok(None) => Some(
                         "the merge base is missing or does not match the hash its row recorded"
