@@ -6,7 +6,8 @@
 (*                                                                         *)
 (* A text is a set of edits, the user's (U) and Holon's (H), and a flag    *)
 (* `bad`: the adapter refuses it. Users and Holon only add, but the user   *)
-(* may delete an edit of Deletes in the file, and Holon may make it again. *)
+(* may delete an edit of Deletes in the file, Holon may delete an edit of  *)
+(* Drops in the store, and Holon may make a deleted edit again.            *)
 (*                                                                         *)
 (* Design selects what keeps Holon from writing over a refused text:       *)
 (*   "forget" - the write runs and its effect stops; the new Base forgets  *)
@@ -33,6 +34,14 @@
 (* The net knows the store's text as Holon last rendered it. AfterRead:    *)
 (* the text of a read "replaces" that knowledge, or Holon "keeps" the text *)
 (* of the last render although the read changed the store.                 *)
+(* Holon tells of a deletion after it is in the store. A write that would  *)
+(* take an edit out of the file before that is refused. Refusal is what    *)
+(* the refusal leaves:                                                     *)
+(*   "settled" - the mark of the store, which asks for nothing             *)
+(*   "marked"  - the write stays due, but not for the same two texts       *)
+(*   "due"     - the write stays due, but not for the same two texts and   *)
+(*               the same deletions told                                   *)
+(* Not modelled: a deletion in Holon beside a restart.                     *)
 (* Not modelled: a save during Holon's write (ShareFileBase.tla).          *)
 (* Not modelled: a rename of the page, which is a second file path.        *)
 (* Not modelled: a read or a write that never returns.                     *)
@@ -40,7 +49,7 @@
 EXTENDS Naturals
 
 CONSTANTS U, H, MaxCrash, Design, MaxTurns, Line, Stuck, Aside, Kept,
-          Again, Records, LineTried, Deletes, AfterRead
+          Again, Records, LineTried, Deletes, AfterRead, Drops, Refusal
 
 ASSUME U \cap H = {} /\ MaxCrash \in Nat /\ Design \in {"forget", "wait"}
        /\ MaxTurns \in Nat /\ Line \in {"loops", "rests"}
@@ -48,6 +57,8 @@ ASSUME U \cap H = {} /\ MaxCrash \in Nat /\ Design \in {"forget", "wait"}
        /\ Again \in {"asks", "silent"}
        /\ Records \in {"read", "seen"} /\ LineTried \in BOOLEAN
        /\ Deletes \subseteq H /\ AfterRead \in {"replaces", "keeps"}
+       /\ Drops \subseteq H /\ (Drops # {} => MaxCrash = 0)
+       /\ Refusal \in {"settled", "marked", "due"}
 
 VARIABLES
     store,      \* the edits the store holds
@@ -71,12 +82,17 @@ VARIABLES
     other,      \* a change of another page waits for the pass
     saves,      \* the number of saves of the file
     took,       \* the save that Holon read in last
-    kept        \* the text a page set aside keeps, when Kept = "text"
+    kept,       \* the text a page set aside keeps, when Kept = "text"
+    dropped,    \* the edits that Holon deleted
+    untold,     \* those of them that Holon has not told yet
+    grounds,    \* those told since the last write
+    vetoed      \* what the last refused write goes with
 
 file == <<disk, made, undone, deleted, saves, unreported>>
 block == <<page, turns>>
+deletion == <<dropped, untold, grounds>>
 vars == <<store, known, base, mark, good, refused, crashes, seen, unread, tried,
-          other, took, kept, file, block>>
+          other, took, kept, vetoed, deletion, file, block>>
 
 Text(edits) == [edits |-> edits, bad |-> FALSE]
 Mark(kind) == [kind |-> kind, of |-> {}]
@@ -91,9 +107,12 @@ WriteOut == /\ unread = "no" /\ seen = base /\ mark # Render
 ReadInAside == Aside /\ ReadIn /\ Pair \in tried.read
 WriteOutAside == Aside /\ WriteOut /\ Pair \in tried.write
 SetAside == ReadInAside \/ WriteOutAside
+VetoOf(text, edits) == [file |-> text, store |-> edits,
+                        told |-> IF Refusal = "due" THEN grounds ELSE {}]
+WriteVetoed == WriteOut /\ VetoOf(seen, known) \in vetoed
 
 \* The pass has nothing to do for this page.
-Quiet == unread = "no" /\ (ReadIn => ReadInAside) /\ (WriteOut => WriteOutAside)
+Quiet == unread = "no" /\ (ReadIn => ReadInAside) /\ (WriteOut => WriteOutAside \/ WriteVetoed)
 
 Init ==
     /\ store = {} /\ known = {} /\ disk = Text({}) /\ base = Text({}) /\ good = Text({})
@@ -102,38 +121,39 @@ Init ==
     /\ page = TRUE /\ turns = 0 /\ seen = Text({}) /\ unread = "no"
     /\ unreported = FALSE /\ tried = NothingTried /\ other = FALSE
     /\ saves = 0 /\ took = 0 /\ kept = {}
+    /\ dropped = {} /\ untold = {} /\ grounds = {} /\ vetoed = {}
 
 Saved == saves' = saves + 1 /\ unreported' = TRUE
 NetUnchanged == UNCHANGED <<known, base, mark, good, refused, crashes, seen, unread,
-                            tried, other, took, kept>>
+                            tried, other, took, kept, vetoed>>
 
 \* Modelling choice: the user saves the file in an editor, at any time.
 UserSave ==
     \E u \in U \ made, b \in BOOLEAN:
         /\ disk' = [edits |-> disk.edits \cup {u}, bad |-> b]
         /\ made' = made \cup {u}
-        /\ Saved /\ NetUnchanged /\ UNCHANGED <<store, undone, deleted, block>>
+        /\ Saved /\ NetUnchanged /\ UNCHANGED <<store, undone, deleted, deletion, block>>
 
 \* Modelling choice: the user corrects the text Holon cannot read.
 UserCorrect ==
     /\ disk.bad
     /\ disk' = Text(disk.edits)
     /\ Saved /\ NetUnchanged
-    /\ UNCHANGED <<store, made, undone, deleted, block>>
+    /\ UNCHANGED <<store, made, undone, deleted, deletion, block>>
 
 \* Modelling choice: the user puts the old text back, byte-equal.
 UserPutBack ==
     /\ disk.bad
     /\ disk' = good
     /\ undone' = undone \cup (disk.edits \ good.edits)
-    /\ Saved /\ NetUnchanged /\ UNCHANGED <<store, made, deleted, block>>
+    /\ Saved /\ NetUnchanged /\ UNCHANGED <<store, made, deleted, deletion, block>>
 
 \* Modelling choice: the user deletes an edit of Holon in the file, once.
 UserDelete ==
     \E h \in (Deletes \cap disk.edits) \ deleted:
         /\ disk' = [disk EXCEPT !.edits = @ \ {h}]
         /\ deleted' = deleted \cup {h}
-        /\ Saved /\ NetUnchanged /\ UNCHANGED <<store, made, undone, block>>
+        /\ Saved /\ NetUnchanged /\ UNCHANGED <<store, made, undone, deletion, block>>
 
 \* Models: crates/holon-filesystem/src/file_sync_controller/writeback.rs:owe_render
 \* Holon renders the store's text of the page after a change of the store.
@@ -141,20 +161,40 @@ Echo ==
     /\ page /\ Quiet /\ known # store
     /\ known' = store
     /\ UNCHANGED <<store, base, mark, good, refused, crashes, seen, unread,
-                   tried, other, took, kept, file, block>>
+                   tried, other, took, kept, vetoed,
+                   deletion, file, block>>
 
 \* Modelling choice: an edit in Holon, or by a peer.
 HolonEdit ==
     /\ page
     /\ \E h \in H \ store:
         /\ store' = store \cup {h}
-        /\ NetUnchanged /\ UNCHANGED <<file, block>>
+        /\ untold' = untold \ {h} /\ grounds' = grounds \ {h}
+        /\ NetUnchanged /\ UNCHANGED <<dropped, file, block>>
+
+\* Modelling choice: an edit is deleted in Holon, or by a peer, once.
+HolonDelete ==
+    /\ page
+    /\ \E h \in (Drops \cap store) \ dropped:
+        /\ store' = store \ {h}
+        /\ dropped' = dropped \cup {h} /\ untold' = untold \cup {h}
+        /\ NetUnchanged /\ UNCHANGED <<grounds, file, block>>
+
+\* Models: crates/holon-filesystem/src/file_sync_controller/writeback.rs:owe_render
+\* The pass takes the event of a deletion, and renders the store's text.
+Tell ==
+    /\ Quiet
+    /\ \E h \in untold:
+        /\ untold' = untold \ {h} /\ grounds' = grounds \cup {h}
+        /\ known' = store
+        /\ UNCHANGED <<store, base, mark, good, refused, crashes, seen, unread,
+                       tried, other, took, kept, vetoed, dropped, file, block>>
 
 \* Modelling choice: the user makes the page a line of another page.
 MakeLine ==
     /\ page /\ turns < MaxTurns
     /\ page' = FALSE /\ turns' = turns + 1
-    /\ NetUnchanged /\ UNCHANGED <<store, file>>
+    /\ NetUnchanged /\ UNCHANGED <<store, deletion, file>>
 
 \* Modelling choice: the user makes the line a page again; Holon asks for a
 \* read of its file.
@@ -165,7 +205,7 @@ MakePage ==
     /\ mark' = IF Again = "asks" /\ mark.kind # "refused-read"
                THEN Mark("ingested") ELSE mark
     /\ UNCHANGED <<store, known, base, good, refused, crashes, seen, tried,
-                   other, took, kept, file>>
+                   other, took, kept, vetoed, deletion, file>>
 
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:on_file_changed
 \* The pass takes the next change of the file from the watcher.
@@ -173,7 +213,7 @@ Report ==
     /\ unreported /\ Quiet
     /\ unreported' = FALSE /\ unread' = "outside"
     /\ UNCHANGED <<store, known, base, mark, good, refused, crashes, seen, tried,
-                   other, took, kept, disk, made, undone, deleted, saves,
+                   other, took, kept, vetoed, deletion, disk, made, undone, deleted, saves,
                    block>>
 
 \* Models: crates/holon-filesystem/src/file_sync_controller/writeback.rs:read_disk
@@ -184,17 +224,20 @@ ReadDisk ==
     /\ seen' = disk /\ unread' = "no"
     /\ tried' = IF unread = "outside" THEN NothingTried ELSE tried
     /\ UNCHANGED <<store, known, base, mark, good, refused, crashes, other, took,
-                   kept, file, block>>
+                   kept, vetoed,
+                   deletion, file, block>>
 
 \* Modelling choice: another page has a change, and the pass takes it.
 OtherChange ==
     /\ ~other /\ other' = TRUE
     /\ UNCHANGED <<store, known, base, mark, good, refused, crashes, seen, unread,
-                   tried, took, kept, file, block>>
+                   tried, took, kept, vetoed,
+                   deletion, file, block>>
 OtherTaken ==
     /\ other /\ Quiet /\ other' = FALSE
     /\ UNCHANGED <<store, known, base, mark, good, refused, crashes, seen, unread,
-                   tried, took, kept, file, block>>
+                   tried, took, kept, vetoed,
+                   deletion, file, block>>
 
 \* Models: crates/holon-filesystem/src/writeback_net.rs:disk_moved and
 \* crates/holon-filesystem/src/file_sync_controller/writeback.rs:catch_up_ingest
@@ -224,14 +267,16 @@ Ingest ==
                  IN  /\ known' = IF stale THEN disk.edits ELSE known
                      /\ mark' = IF stale THEN Rendered(disk.edits) ELSE held
               /\ took' = saves
-    /\ UNCHANGED <<crashes, unread, other, kept, file, block>>
+    /\ UNCHANGED <<crashes, unread, other, kept, vetoed,
+                   deletion, file, block>>
 
 \* Modelling choice: a page set aside keeps the text of the file, once.
 KeepText ==
     /\ Kept = "text" /\ ReadInAside /\ ~disk.bad /\ kept = {}
     /\ kept' = {[text |-> disk, save |-> saves]}
     /\ UNCHANGED <<store, known, base, mark, good, refused, crashes, seen, unread,
-                   tried, other, took, file, block>>
+                   tried, other, took, vetoed,
+                   deletion, file, block>>
 
 \* Modelling choice: the kept text is read in when the page goes on.
 ReplayKept ==
@@ -241,26 +286,36 @@ ReplayKept ==
         /\ took' = k.save
     /\ kept' = {}
     /\ UNCHANGED <<known, base, mark, good, refused, crashes, seen, unread,
-                   tried, other, file, block>>
+                   tried, other, vetoed,
+                   deletion, file, block>>
 
 \* Models: crates/holon-filesystem/src/writeback_net.rs:store_moved and
 \* crates/holon-filesystem/src/file_sync_controller/writeback.rs:catch_up_write
 Write ==
-    /\ WriteOut /\ ~WriteOutAside
+    /\ WriteOut /\ ~WriteOutAside /\ ~WriteVetoed
     /\ tried' = IF disk # seen THEN [tried EXCEPT !.write = {Pair}] ELSE tried
     /\ CASE disk # seen ->
               /\ unread' = "own"
-              /\ UNCHANGED <<disk, known, base, mark, good, refused, seen>>
+              /\ UNCHANGED <<disk, known, base, mark, good, refused, seen, vetoed,
+                             grounds>>
          [] disk = seen /\ (~page \/ (refused /\ mark.kind = "refused-read")) ->
               /\ known' = store /\ mark' = Rendered(store)
-              /\ UNCHANGED <<disk, base, good, refused, seen, unread>>
+              /\ UNCHANGED <<disk, base, good, refused, seen, unread, vetoed,
+                             grounds>>
+         [] disk = seen /\ page /\ ~(refused /\ mark.kind = "refused-read")
+            /\ disk.edits \cap untold # {} ->
+              /\ known' = store
+              /\ mark' = IF Refusal = "settled" THEN Rendered(store) ELSE mark
+              /\ vetoed' = {VetoOf(seen, store)}
+              /\ UNCHANGED <<disk, base, good, refused, seen, unread, grounds>>
          [] OTHER ->
               /\ known' = store /\ mark' = Rendered(store)
               /\ disk' = Text(store) /\ base' = Text(store)
               /\ good' = Text(store) /\ seen' = Text(store)
-              /\ refused' = FALSE /\ UNCHANGED unread
+              /\ refused' = FALSE /\ grounds' = {} /\ vetoed' = {}
+              /\ UNCHANGED unread
     /\ UNCHANGED <<store, crashes, other, took, kept, made, undone, deleted,
-                   saves, unreported, block>>
+                   saves, unreported, dropped, untold, block>>
 
 \* Models: crates/holon-filesystem/src/file_sync_controller/writeback.rs:record_base
 \* Holon stops and boots. The last good text persists, the notice and the
@@ -272,7 +327,8 @@ Restart ==
     /\ known' = store /\ mark' = Mark("ingested")
     /\ refused' = FALSE
     /\ seen' = good /\ unread' = "outside" /\ tried' = NothingTried
-    /\ UNCHANGED <<store, good, other, took, kept, file, block>>
+    /\ UNCHANGED <<store, good, other, took, kept, vetoed,
+                   deletion, file, block>>
 
 \* Modelling choice: the file waits for the user, or nothing is left to do.
 Rest == UNCHANGED vars
@@ -280,11 +336,11 @@ Rest == UNCHANGED vars
 Next == UserSave \/ UserCorrect \/ UserPutBack \/ HolonEdit \/ Ingest \/ Write
         \/ Restart \/ Rest \/ MakeLine \/ MakePage \/ Report \/ ReadDisk
         \/ OtherChange \/ OtherTaken \/ KeepText \/ ReplayKept
-        \/ UserDelete \/ Echo
+        \/ UserDelete \/ Echo \/ HolonDelete \/ Tell
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Ingest) /\ WF_vars(Write)
         /\ WF_vars(Report) /\ WF_vars(ReadDisk) /\ WF_vars(OtherTaken)
-        /\ WF_vars(Echo)
+        /\ WF_vars(Echo) /\ WF_vars(Tell)
 
 \* Holon never writes over a text it could not read.
 RefusedTextKept == [][(Write /\ disk' # disk) => ~disk.bad]_vars
@@ -330,4 +386,10 @@ NeverBothSides == ~(made # {} /\ crashes = MaxCrash /\ disk = Text(U \cup H))
 \* Witness of WaitingEditWritten: Holon made the edit again that the user
 \* deleted in the file, and it is in the file.
 NeverMadeAgain == ~(deleted # {} /\ deleted \subseteq disk.edits /\ Quiet)
+
+\* An edit goes out of the file only when Holon has told of its deletion.
+OnlyToldTakenOut == [][Write => disk.edits \cap untold \subseteq disk'.edits]_vars
+
+\* Witness of WaitingEditWritten and OnlyToldTakenOut: a write is refused.
+NeverRefusedWrite == vetoed = {}
 ================================================================================

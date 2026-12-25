@@ -345,6 +345,26 @@ WORK_RUNTIME = {
         "NeverMadeAgain": ("INVARIANT", True, "witness of WaitingEditWritten: the edit that was deleted in the file is in "
                             "it again"),
     },
+    "RefusedFile_drop_settled_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a write that is refused because Holon has not told of a deletion "
+                            "yet, and that counts as settled: the file keeps the deleted line"),
+    },
+    "RefusedFile_drop_marked_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a refused write that is due again only for another text: the "
+                            "deletion that Holon tells later changes no text, so the file keeps the line"),
+    },
+    "RefusedFile_drop_due_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "OnlyToldTakenOut": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverRefusedWrite": ("INVARIANT", True, "witness of WaitingEditWritten and OnlyToldTakenOut: a write is refused"),
+    },
     "ShareFileBase_slot_holds": {
         "TypeOK": ("INVARIANT", False, "property"),
         "NoUserEditLost": ("INVARIANT", False, "property"),
