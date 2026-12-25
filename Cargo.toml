@@ -489,8 +489,8 @@ futures-signals = { path = ".cargo/patches/futures-signals" }
 #
 # loro_fractional_index comes from the same fork rev: loro-internal depends on
 # it by path, so patching the registry name makes Holon's crates share it.
-loro = { git = "https://github.com/nightscape/loro.git", rev = "d302b153" }
-loro_fractional_index = { git = "https://github.com/nightscape/loro.git", rev = "d302b153" }
+loro = { git = "https://github.com/nightscape/loro.git", rev = "606fd068" }
+loro_fractional_index = { git = "https://github.com/nightscape/loro.git", rev = "606fd068" }
 
 # Holon wmi fork — narrows `windows` and `windows-core` to one shared major.
 # wmi 0.18.4 requires each as `>=0.59, <0.63`; cargo resolves the two edges
