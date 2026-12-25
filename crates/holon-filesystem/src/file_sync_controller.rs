@@ -14945,7 +14945,9 @@ enum MergedText {
 /// one field, and only text without marks is merged: merged text matches
 /// neither side's marks. `base` is the text both sides last agreed on, never
 /// the store's current text; without it the two must agree. A side that differs
-/// only in the blanks [`compared_text`] drops did not change.
+/// only in the blanks [`compared_text`] drops did not change; such a blank in
+/// the store can be one that a person just typed, so it stays where the merger
+/// can place it.
 fn merge_text(
     base: Option<&MarkedText>,
     disk: &MarkedText,
@@ -14958,8 +14960,27 @@ fn merge_text(
     if base_form.as_ref() == Some(&disk_form) {
         return Ok(MergedText::Store);
     }
-    if base_form.as_ref() == Some(&store_form) || disk == store {
+    if disk == store {
         return Ok(MergedText::Disk);
+    }
+    let marked = [Some(disk), Some(store), base]
+        .iter()
+        .flatten()
+        .any(|t| !t.marks.is_empty());
+    if base_form.as_ref() == Some(&store_form) {
+        let holds_blank = base != Some(store) && store.text != store_form.text;
+        return Ok(match merger.filter(|_| holds_blank && !marked) {
+            // Over the form, so the merger only adds the blanks of the store.
+            // The raw base can end with a blank that the store cut.
+            Some(merger) => match merger
+                .merge_text(&store_form.text, &disk.text, &store.text)
+                .context("merge of the file's text with a blank in Holon's")?
+            {
+                TextMergeOutcome::Merged(text) => MergedText::Merged(text),
+                TextMergeOutcome::TooLarge | TextMergeOutcome::Conflict => MergedText::Disk,
+            },
+            None => MergedText::Disk,
+        });
     }
     // The live text can hold a blank that a person just typed.
     if disk_form == store_form {
@@ -14968,7 +14989,7 @@ fn merge_text(
     let (Some(base), Some(merger)) = (base, merger) else {
         return Ok(MergedText::Conflict("text"));
     };
-    if [base, disk, store].iter().any(|t| !t.marks.is_empty()) {
+    if marked {
         return Ok(MergedText::Conflict("text with its formatting"));
     }
     Ok(
@@ -16871,7 +16892,8 @@ mod three_way_merge_tests {
 
     /// Every way three versions can agree or differ, text and marks: the side
     /// that changed wins, and only two different changes without marks reach
-    /// the merger. A blank at the end is no change, and the store's stays.
+    /// the merger. A blank at the end is no change; the store's goes to the
+    /// merger and is never a conflict.
     #[test]
     fn the_side_that_changed_wins_and_two_changes_merge() {
         let mut texts: Vec<(&str, MarkedText)> = Vec::new();
@@ -16892,14 +16914,30 @@ mod three_way_merge_tests {
                     };
                     let got = merge(Some(&StubMerge as &dyn ThreeWayTextMerge));
                     let without_merger = merge(None);
+                    let marked = [base, file, current].iter().any(|t| !t.1.marks.is_empty());
                     if same(file, base) {
                         assert_eq!(got, MergedText::Store);
+                    } else if same(current, base) && current.1 != base.1 && !marked {
+                        let (on_disk, live) = (&file.1.text, &current.1.text);
+                        let expected = if live == current.0 || live == on_disk {
+                            MergedText::Disk
+                        } else {
+                            MergedText::Merged(format!("MERGED({}|{on_disk}|{live})", base.0))
+                        };
+                        assert_eq!(got, expected);
+                        for merger in [
+                            None,
+                            Some(&TooLargeMerge as &dyn ThreeWayTextMerge),
+                            Some(&ConflictMerge),
+                        ] {
+                            assert_eq!(merge(merger), MergedText::Disk);
+                        }
+                        continue;
                     } else if same(current, base) || current.1 == file.1 {
                         assert_eq!(got, MergedText::Disk);
                     } else if same(current, file) {
                         assert_eq!(got, MergedText::Store);
                     } else {
-                        let marked = [base, file, current].iter().any(|t| !t.1.marks.is_empty());
                         assert_eq!(matches!(got, MergedText::Conflict(_)), marked, "{got:?}");
                         assert_eq!(matches!(got, MergedText::Merged(_)), !marked, "{got:?}");
                         assert!(matches!(without_merger, MergedText::Conflict(_)));

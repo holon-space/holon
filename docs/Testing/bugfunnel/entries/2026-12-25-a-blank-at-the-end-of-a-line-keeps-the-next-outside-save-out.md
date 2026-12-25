@@ -33,16 +33,23 @@ each save.
   forms.
 
 ## Remedy
-FIXED. `compared_text` makes the form in which the store reads a text back. Each
-comparison of the file, the common text, the row and the live text of one block
-uses this form. It is a rule for comparing only: a blank that a person just typed
-stays in the live text.
+FIXED for a text, not for a code block. `compared_text` makes the form in which
+the store reads a text back. Each comparison of the file, the common text, the
+row and the live text of one block uses this form. It is a rule for comparing
+only. When the live text differs from the common text only by such a blank, the
+merger puts the blank into the file's text, because a person can have typed it.
+The file's text goes in whole when the merger cannot: marks in the text, or the
+save changed the same word.
 
 Tests:
 - `org_suite::a_series_of_outside_saves_arrives`: fixed and drawn series of saves
   with and without Loro.
 - `org_suite::a_typed_blank_stays_under_an_outside_save`: the live text and the
   caret of a block that a person types in.
+- `org_suite::a_typed_blank_stays_when_its_block_is_saved`: the save changes the
+  text in which a person types.
+- `org_suite::a_code_block_takes_each_outside_save`: a code block. Its case with
+  Loro is ignored, see the known limits.
 - `a_blank_at_a_texts_end_is_no_change` in holon-orgmode: a stop during the
   write-back, a deleted line, a line without an ID, a mark that org cannot write.
 
@@ -51,3 +58,8 @@ Tests:
   a blank go to the merger with their raw texts and can still be a conflict.
 - A stop after the store took a save and before Holon noted that it came from the
   file: the next different save is a conflict. It needs no blank.
+- With Loro, a code block whose first line ends with a blank still takes in only
+  the first save: the store cuts it as a text. Red in 10 of 12 cases on `main`
+  and in 8 of 12 here. Card: #2482.
+- A blank that a person typed goes when the save changes the word before it, or
+  when the text has marks. No copy is made then.

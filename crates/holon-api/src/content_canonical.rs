@@ -37,9 +37,10 @@ pub fn canonicalize_stored_content(content: &str, is_source: bool) -> String {
     }
 }
 
-/// `text` as the store reads it back, the form in which the versions of one
-/// block's text are compared. Never written: the live text keeps the blanks a
-/// person just typed.
+/// `text` without the blanks that the store cuts from a block of its type, the
+/// form in which the versions of one block's text are compared. With Loro the
+/// store cuts a source block as a text, so its row can differ from this form.
+/// Never written: the live text keeps the blanks a person just typed.
 pub fn compared_text(text: &MarkedText, is_source: bool) -> MarkedText {
     let content = canonicalize_stored_content(&text.text, is_source);
     let chars = content.chars().count();
