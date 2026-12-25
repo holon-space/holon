@@ -146,6 +146,8 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
     #[test]
     fn each_row_has_the_words_of_the_bus(steps in prop::collection::vec(step(), 0..600)) {
         check(&steps);
