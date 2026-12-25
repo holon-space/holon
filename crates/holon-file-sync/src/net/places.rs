@@ -46,10 +46,9 @@ pub const SHOWN: &str = "Shown";
 /// or found equal to), `owes` 1|0, `beside` (of a refused copy: the file that
 /// has the page; "": none), `refused_beside` 1|0 (its waits are for the file
 /// that has the page, not for its lines), `waits` (see [`wait_lines`]), `again` 1|0 (its
-/// waits are from before the first looks of this start), `waits_since` and
-/// `waits_until` (ms awake; "": no line waits for a time): written only after
-/// the save of the records. Only `ended`: the record ended, and the row goes at
-/// once.
+/// waits are from before the first looks of this start), `waits_until` (ms
+/// awake; "": no line waits for a time): written only after the save of the
+/// records. Only `ended`: the record ended, and the row goes at once.
 pub const RECORD: &str = "Record";
 /// `at` (ms awake), of the vault: the last look that found a file gone or with
 /// the text of another page.
@@ -62,6 +61,12 @@ pub const PROOF_OWED: &str = "ProofOwed";
 /// that had no look since. One that nobody can read is in [`NOT_KNOWN`].
 /// `read_comes` 1|0: a look can still give the text of one of them.
 pub const PROOF: &str = "Proof";
+/// `files`, one per line, of the vault: see [`crate::job::Given::silent`].
+/// Absent: none yet. It proves nothing, so it does not wait for [`PROOF`].
+pub const SILENT_FILES: &str = "SilentFiles";
+/// Of the vault, while no known file is left in it (see
+/// [`crate::notice::What::GoneTogether`]): `pending` 1|0.
+pub const NONE_LEFT: &str = "NoneLeft";
 /// `pending` 1|0, per page: it stays without a file. `at`: the file that took
 /// the page with it, while the page still has to leave the store; "": the page
 /// stays.
@@ -110,7 +115,8 @@ pub const STORE_NOW: &str = "StoreNow";
 pub const STORE_SAVED: &str = "StoreSaved";
 /// `page`, `file`, `decided`, `seen`, `since` (ms awake of the last new
 /// stamp), `first_diff` (ms awake, "" = seen is decided), `changed` (ms
-/// awake), `came_off` (wall ms), `look_at`, `look_text` 1|0, `needs_no`,
+/// awake), `tell_at` (ms awake: news is told from then on), `came_off` (wall
+/// ms), `look_at`, `look_text` 1|0, `needs_no`,
 /// `needs_page` (the number of the page whose file has the text of the slot),
 /// `removed` 1|0, `compare` 1|0 (its text was taken in before the start, and
 /// no job compared it with the store since), `old` 1|0 (came off more than a
@@ -328,6 +334,32 @@ pub fn shows_refused(refused_saw: &str, seen: &str) -> bool {
     refused_saw == seen || !refused_saw.starts_with("cut:") && same_text(refused_saw, seen)
 }
 
+/// The text with news that a look read, that no take-in decided, and whose page
+/// is not at the path any more ([`crate::job::Given::read_before`]).
+pub fn read_before(
+    mut row: impl FnMut(&str, &str, &str) -> Option<String>,
+    file: &str,
+) -> Option<String> {
+    let before = row(ON_DISK, file, "before").filter(|before| !before.is_empty())?;
+    let page = row(ON_DISK, file, "before_page")?;
+    // Such a text goes with the record of its page.
+    if row(ON_DISK, file, "before_own")? == "1" && row(RECORD, file, "page")? != page {
+        return None;
+    }
+    let synced = |base: Option<String>| base.is_some_and(|base| at_base(&before, &base));
+    let at_home = (!page.is_empty())
+        .then(|| row(HOME, &page, "file"))
+        .flatten()
+        .filter(|home| !home.is_empty() && home != file)
+        .is_some_and(|home| synced(row(RECORD, &home, "base")));
+    let refused = planted_faults::fault!(
+        "holon-file-sync::a-refused-text-that-was-read-ends-before-a-person-is-told",
+        false,
+        row(RECORD, file, "refused_saw").is_some_and(|saw| shows_refused(&saw, &before))
+    );
+    (!at_home && !synced(row(RECORD, file, "base")) && !refused).then_some(before)
+}
+
 /// A refusal of a text ends when the file shows another one.
 pub fn refusal_counts(refused_saw: &str, seen: &str) -> bool {
     refused_saw.is_empty() || shows_refused(refused_saw, seen)
@@ -335,6 +367,8 @@ pub fn refusal_counts(refused_saw: &str, seen: &str) -> bool {
 
 /// The [`Held::Unreadable`] of a wait in its line.
 const UNREADABLE: &str = "unreadable";
+/// The [`Held::Silent`] of a wait in its line.
+const SILENT: &str = "silent";
 
 /// One line for each wait: the place of the row, the hash that it held
 /// ([`UNREADABLE`], "": none), and its subject.
@@ -346,10 +380,12 @@ pub fn wait_lines(waits: &[Wait]) -> String {
             Row::Slot(slot) => (SLOT, slot.0.as_str()),
             Row::Page(page) => (HOME, page.as_str()),
             Row::FreePath(file) => (FREE_PATH, file.as_str()),
+            Row::NoFile(page) => (NO_FILE, page.as_str()),
         };
         let held = match &wait.held {
             Held::Text(hash) => hex(hash),
             Held::Unreadable => UNREADABLE.into(),
+            Held::Silent => SILENT.into(),
             Held::Nothing => String::new(),
         };
         format!("{place} {held} {subject}")
@@ -363,6 +399,12 @@ const FREE: &str = "free";
 const FREE_PATH: &str = "FreePath";
 /// The same while another file has the path.
 const TAKEN: &str = "taken";
+
+/// The page lost its path to another page, and its file can still be at a path
+/// that nobody read.
+fn replaced_unproven(row: &mut RowOf<'_>, page: &str) -> bool {
+    row(NO_FILE, page, "unproven").as_deref() == Some("1")
+}
 
 type RowOf<'a> = dyn FnMut(&str, &str, &str) -> Option<String> + 'a;
 
@@ -400,6 +442,15 @@ fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, Str
             let look = row(ON_DISK, &subject, "look").unwrap_or_default();
             return (held, format!("{FREE}{look}"));
         }
+        if place == ON_DISK
+            && planted_faults::fault!(
+                "holon-file-sync::a-take-in-does-not-hear-that-the-file-it-waits-for-is-a-placeholder",
+                (row(SILENT_FILES, VAULT, "files").unwrap_or_default().lines()).any(|f| f == subject),
+                false
+            )
+        {
+            return (held, SILENT.into());
+        }
         let now = match place.as_str() {
             ON_DISK => row(ON_DISK, &subject, "seen"),
             RECORD => synced(row, &subject),
@@ -407,6 +458,9 @@ fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, Str
             HOME => row(HOME, &subject, "file")
                 .filter(|home| !home.is_empty())
                 .and_then(|home| synced(row, &home)),
+            NO_FILE => {
+                return (held, if replaced_unproven(row, &subject) { UNREADABLE.into() } else { String::new() });
+            }
             other => panic!("no wait is for {other}"),
         };
         let hash = now.as_deref().and_then(|now| {
@@ -446,7 +500,11 @@ pub fn wait_ended(mut row: impl FnMut(&str, &str, &str) -> Option<String>, file:
     if lines_are_refused(&mut row, file) {
         return false;
     }
-    let rows = waited_rows(&mut row, file, false);
+    let mut rows = waited_rows(&mut row, file, false);
+    // A refused copy has no write, so its wait for a page is one of the take-in.
+    if row(RECORD, file, "beside").is_some_and(|home| !home.is_empty()) {
+        rows.extend(waited_rows(&mut row, file, true));
+    }
     if rows.is_empty() || row(PHASE, VAULT, "phase").as_deref() == Some("start") {
         return false;
     }
@@ -522,6 +580,40 @@ pub fn path_shows(mut row: impl FnMut(&str, &str, &str) -> Option<String>, path:
     .flatten()
     .unwrap_or_default();
     [seen, page, pending, unread].join(";")
+}
+
+/// The file still shows the text that was refused beside `home`.
+pub fn is_refused_copy(
+    mut row: impl FnMut(&str, &str, &str) -> Option<String>,
+    file: &str,
+    home: &str,
+) -> bool {
+    let saw = row(RECORD, file, "refused_saw").unwrap_or_default();
+    planted_faults::fault!(
+        "holon-file-sync::an-open-write-waits-for-ever-beside-a-refused-copy",
+        row(RECORD, file, "beside").as_deref() == Some(home)
+            && !saw.is_empty()
+            && row(ON_DISK, file, "seen").is_some_and(|seen| shows_refused(&saw, &seen)),
+        false
+    )
+}
+
+/// The files that nobody can read and that can be the one of the page: without
+/// a record, or with a record of this page. One with the record of another page
+/// stops nobody.
+pub fn can_be_its_file(
+    mut row: impl FnMut(&str, &str, &str) -> Option<String>,
+    page: &str,
+) -> Vec<String> {
+    let not_read = row(PROOF, VAULT, "not_read").unwrap_or_default();
+    let can_be = |file: &&str| {
+        planted_faults::fault!(
+            "holon-file-sync::a-write-waits-for-an-unreadable-file-of-another-page",
+            row(RECORD, file, "page").is_none_or(|of| of == page),
+            true
+        )
+    };
+    (not_read.lines().filter(can_be)).map(String::from).collect()
 }
 
 pub fn flag(b: bool) -> String {

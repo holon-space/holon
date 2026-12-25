@@ -9,12 +9,18 @@ use holon_file_sync::format::MergeEnd;
 use holon_file_sync::notice::About;
 use holon_file_sync::notice::Notice;
 use holon_file_sync::notice::What;
+use holon_file_sync::record::Overruled;
+use holon_file_sync::record::WhyNoFile;
+use holon_file_sync::types::TextHash;
 
 use super::super::format::NoMerge;
 use super::super::format::WordMerge;
 use super::super::format::is_block_text;
+use super::super::format::OutlineLine;
 use super::super::format::is_org;
+use super::super::format::read_outline;
 use super::super::oracle::word_list;
+use super::super::oracle::words_in;
 use super::judge;
 use super::judge::Seen;
 
@@ -30,6 +36,26 @@ pub struct Line {
     pub id: Option<String>,
     pub depth: usize,
     pub text: String,
+}
+
+pub const BACK_UNSEEN: &str =
+    "UNDOLINE1987: a line that Holon deleted is back in its file before a look saw it gone";
+
+pub const ACT_IN_AN_OLDER_TEXT: &str =
+    "a person changes a file that came back with an older text of its page";
+pub const TAKEN_OUT_BEFORE: &str =
+    "a person took it out of the file before the file went, and the file is back without it";
+
+pub const CARRIED_OLD_WORD: &str = "a person carried a line with a word that Holon had replaced";
+pub const REPLACED: &str =
+    "one side carries a line with the word that the other side replaced in it";
+
+/// What a step brings back and nobody wants, each with its reason.
+type Unwanted = BTreeMap<String, &'static str>;
+
+/// The id and the words.
+fn names_of_line(line: &Line) -> Vec<String> {
+    (line.id.iter().cloned()).chain(word_list(&line.text)).collect()
 }
 
 /// The lines of each page, by its id, of each second file of a page, by
@@ -49,7 +75,7 @@ pub fn new_key(path: &str) -> String {
     format!("{NEW}{path}")
 }
 
-fn is_page(key: &str) -> bool {
+pub fn is_page(key: &str) -> bool {
     !key.starts_with(COPY) && !key.starts_with(NEW)
 }
 
@@ -71,6 +97,13 @@ pub fn blocks_of(lines: &[Line]) -> Vec<PlacedBlock> {
     blocks
 }
 
+/// `is` has each word of the headline `was`, and one more.
+pub fn headline_grew(was: &str, is: &str) -> bool {
+    let is = word_list(is);
+    let was = word_list(was);
+    !was.is_empty() && was.len() < is.len() && was.iter().all(|w| is.contains(w))
+}
+
 /// The id of a line and the place where it stands.
 type Places = BTreeMap<String, Place>;
 
@@ -81,6 +114,29 @@ struct Place {
     above: Vec<String>,
     /// The lines before it with the same parent, the nearest first.
     before: Vec<String>,
+    /// Its number on the page.
+    at: usize,
+}
+
+/// The line with these lines below it.
+fn section(line: &str, text: &str, below: Vec<Line>) -> Vec<Line> {
+    let top = Line {
+        id: Some(line.into()),
+        depth: 0,
+        text: text.into(),
+    };
+    let below = below.into_iter().map(|l| Line {
+        depth: l.depth + 1,
+        ..l
+    });
+    std::iter::once(top).chain(below).collect()
+}
+
+/// The ids of the lines below `top`.
+fn below(lines: &[Line], top: &str) -> BTreeSet<String> {
+    let mut rest = lines.iter().skip_while(|l| l.id.as_deref() != Some(top));
+    let depth = rest.next().map_or(0, |l| l.depth);
+    rest.take_while(|l| l.depth > depth).filter_map(|l| l.id.clone()).collect()
 }
 
 /// Lines without an id have no entry, but they count as parents.
@@ -99,11 +155,62 @@ fn places(view: &View) -> Places {
                     text: line.text.clone(),
                     above: above.clone(),
                     before: siblings.iter().rev().cloned().collect(),
+                    at: n,
                 };
                 out.insert(id.clone(), place);
             }
             siblings.push(name.clone());
             above.push(name);
+        }
+    }
+    out
+}
+
+/// The lines that got another text, with both texts. A line that Holon moves
+/// stands in two files for a while, and the person can type into each of them.
+fn typed_lines(old: &View, new: &View) -> BTreeMap<String, [String; 2]> {
+    let [was, is] = [old, new].map(|view| {
+        let texts = |of_a_page: bool| {
+            let mut texts: BTreeMap<String, BTreeMap<&String, &String>> = BTreeMap::new();
+            for (page, lines) in view.iter().filter(|(key, _)| is_page(key) == of_a_page) {
+                for line in lines {
+                    let id = line.id.iter().cloned();
+                    id.for_each(|id| _ = texts.entry(id).or_default().insert(page, &line.text));
+                }
+            }
+            texts
+        };
+        [texts(true), texts(false)]
+    });
+    // A line that was pasted into a new file stands in no file of a page.
+    let only_in_new_files = |id: &String| !was[0].contains_key(id) && !is[0].contains_key(id);
+    let [was, is] = [&was, &is].map(|[of_a_page, new]| {
+        let mut texts = of_a_page.clone();
+        if planted_faults::fault!(
+            "holon-file-sync::judge-a-text-typed-in-a-new-file-is-not-seen",
+            true,
+            false
+        ) {
+            let new = new.iter().filter(|(id, _)| only_in_new_files(id));
+            texts.extend(new.map(|(id, texts)| (id.clone(), texts.clone())));
+        }
+        texts
+    });
+    let mut out = BTreeMap::new();
+    for (id, was) in was {
+        let Some(is) = is.get(&id) else { continue };
+        let mut on_its_page = (was.iter())
+            .filter_map(|(page, a)| Some([*a, *is.get(page)?]))
+            .peekable();
+        let typed = match on_its_page.peek() {
+            Some(_) => on_its_page.find(|[a, b]| a != b),
+            None => {
+                let last = [&was, is].map(|texts| *texts.last_key_value().unwrap().1);
+                Some(last).filter(|[a, b]| a != b)
+            }
+        };
+        if let Some(texts) = typed {
+            out.insert(id, texts.map(String::clone));
         }
     }
     out
@@ -122,32 +229,46 @@ fn same_place(id: &str, old: &Places, new: &Places) -> bool {
     a.page == b.page && a.above.last() == b.above.last() && nearest(a) == nearest(b)
 }
 
-/// The line is in each of the longest rows of lines of its parent that stand in
-/// the same order in both.
-fn did_not_move(id: &str, old: &Places, new: &Places) -> bool {
-    let parent = |p: &Places, id: &str| p.get(id).map(|p| p.above.last().cloned());
-    let row = |of: &Places, other: &Places| {
-        let mut row = Vec::from_iter(of.keys().filter(|line| {
-            parent(of, line) == parent(of, id) && parent(other, line) == parent(of, id)
-        }));
-        row.sort_by_key(|line| of[*line].before.len());
-        Vec::from_iter(row.into_iter().cloned())
+/// The line has another parent, or another line of its parent stands on its other
+/// side now. One that only came out from below a line that was cut did not move.
+fn has_moved(id: &str, was: &Places, is: &Places) -> bool {
+    let stands = |up: &&String| is.contains_key(*up) || !was.contains_key(*up);
+    let same_parent = |id: &str| {
+        let (a, b) = (was.get(id)?, is.get(id)?);
+        b.above
+            .last()
+            .filter(|up| a.above.iter().rev().find(stands) == Some(*up))
     };
-    fn common(a: &[String], b: &[String]) -> usize {
-        let mut best = vec![vec![0; b.len() + 1]; a.len() + 1];
-        for (i, x) in a.iter().enumerate() {
-            for (j, y) in b.iter().enumerate() {
-                best[i + 1][j + 1] = match x == y {
-                    true => best[i][j] + 1,
-                    false => best[i][j + 1].max(best[i + 1][j]),
-                };
-            }
+    let Some(parent) = same_parent(id) else {
+        return true;
+    };
+    let is_before = |of: &Places, other: &str| of[other].at < of[id].at;
+    is.keys().any(|other| {
+        same_parent(other) == Some(parent) && is_before(was, other) != is_before(is, other)
+    })
+}
+
+/// The line that Holon deleted has moved, or one above it that Holon deleted too.
+fn moved_or_went_along(
+    id: &str,
+    was: &Places,
+    is: &Places,
+    deleted: &dyn Fn(&str) -> bool,
+) -> bool {
+    let mut line = id;
+    while deleted(line) && is.contains_key(line) {
+        if has_moved(line, was, is) {
+            return true;
         }
-        best[a.len()][b.len()]
+        let above = is[line].above.last().expect("the page is above each line");
+        // Of a line that a person copied, `is` has the copy.
+        let is_copy = |up: &Place| up.page != is[line].page || up.at > is[line].at;
+        if is.get(above).is_some_and(is_copy) {
+            return false;
+        }
+        line = above;
     }
-    let (a, b) = (row(old, new), row(new, old));
-    let without = |row: &[String]| Vec::from_iter(row.iter().filter(|line| *line != id).cloned());
-    common(&without(&a), &without(&b)) < common(&a, &b)
+    false
 }
 
 fn other_order(id: &str, old: &Places, new: &Places) -> bool {
@@ -220,11 +341,16 @@ pub struct Token {
     more: usize,
     /// One of the two was removed.
     pub one_went: bool,
-    gone_by: Option<Side>,
+    pub gone_by: Option<Side>,
     /// Only a store that a crash lost had the deletion.
     pub may_return: bool,
+    /// A stop took it out of the store, and no file had it: nobody deleted it.
+    pub lost: bool,
     /// It stood in a file that a person emptied, and Holon asked at the last
-    /// rest. The next text of this file can take it away.
+    /// rest.
+    asked: bool,
+    /// After this question the person removed the file or gave it a text
+    /// without the word.
     pub may_go: bool,
 }
 
@@ -250,6 +376,30 @@ pub struct Texts {
     pub sides: [Option<String>; 2],
 }
 
+/// UNDONEAFTERSTOP1987: a line of `page` with the text that a take-in brought,
+/// as Holon changed it before the record of the file was saved.
+#[derive(Debug, Clone)]
+pub struct Landed {
+    pub page: String,
+    pub text: String,
+    /// The text of the file that was taken in.
+    pub mark: TextHash,
+    /// A stop came before that save.
+    pub stopped: bool,
+}
+
+/// How a person deleted a line that Holon had moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MovedThenDeleted {
+    /// In the old file, while no other file showed it.
+    Alone,
+    BesideTheNewFile,
+    /// The line is a page now, and this page had its own file by then.
+    BesideItsOwnFile,
+    /// The whole old file, while no other file showed the line.
+    WithItsFile,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Ledger {
     pub tokens: BTreeMap<String, Token>,
@@ -258,6 +408,14 @@ pub struct Ledger {
     pub blocks: BTreeMap<String, Vec<PlacedBlock>>,
     /// The value that no file shows, of each line and page that has one.
     pub hidden: BTreeMap<String, String>,
+    /// Each page with a file that is a line of another page now: that page, and
+    /// the text of the line.
+    pub as_lines: BTreeMap<String, (String, String)>,
+    /// The ids that a person pasted into the old file of a line since the last
+    /// rest, by this line, each with the page of the line.
+    pub in_old_files: BTreeMap<String, BTreeMap<String, String>>,
+    /// The pages whose old file a person took away while they were lines.
+    pub old_files_off: BTreeSet<String>,
     /// The vault files that a person made as a copy of a page file.
     pub copies: BTreeSet<String>,
     /// The copies that nobody can tell from the file of the page: both had one
@@ -275,11 +433,28 @@ pub struct Ledger {
     pub adopted: BTreeMap<String, String>,
     /// The pages whose file a person deleted or wrote over.
     pub taken: BTreeSet<String>,
+    /// What the file of such a page showed when the person deleted it.
+    pub taken_lines: BTreeMap<String, Vec<Line>>,
+    /// The lines that Holon changed and that went with the deleted file of their
+    /// page: the refused copies that lacked each of them, with the page.
+    pub not_in_a_refused_copy: BTreeMap<String, BTreeMap<String, String>>,
     /// The paths of the files that a person deleted or wrote over since the
     /// last rest.
     pub gone_paths: BTreeSet<String>,
+    /// The old paths of the copies that a person renamed over the file of their
+    /// page since the last rest.
+    pub put_over_home: BTreeSet<String>,
+    /// The files that got their name while they showed no page id.
+    pub renamed_without_id: BTreeSet<String>,
+    /// The pages that Holon typed into, and then their file got another name
+    /// before it showed the page id (RENAMEDBEFOREIDS1987).
+    pub renamed_before_ids: BTreeSet<String>,
+    /// The last text that Holon read of a file before it read that it is gone.
+    pub read_before_gone: BTreeMap<String, String>,
     /// The process ended once and started again.
     pub started_again: bool,
+    /// It did since the last rest.
+    pub started_since_rest: bool,
     /// The last commits of the records were lost since the last rest.
     pub older_records: bool,
     /// The pages whose file a person deleted before a start that came after
@@ -291,6 +466,15 @@ pub struct Ledger {
     pub vault_gone: bool,
     /// The files that nobody can read now.
     pub unreadable: BTreeSet<String>,
+    /// The paths at which the disk refuses each change now.
+    pub read_only: BTreeSet<String>,
+    /// Those at which it takes them again since the last rest.
+    pub were_read_only: BTreeSet<String>,
+    /// The files whose page had a text since the last rest that the format
+    /// cannot write.
+    pub were_bad: BTreeSet<String>,
+    /// The files about which the user gave an answer since the last rest.
+    pub answered: BTreeSet<String>,
     /// The same sets with those that were in them since the last rest.
     pub were_copies: BTreeSet<String>,
     pub were_unreadable: BTreeSet<String>,
@@ -310,11 +494,26 @@ pub struct Ledger {
     /// file, and that the text that the same person pasted lacks: with the id
     /// of the line and the key of the page that got it. No person removed them.
     pasted_older: BTreeMap<(String, String), BTreeSet<String>>,
+    /// The words that Holon had replaced and that a person pasted with a line
+    /// which still stands in the file of another page: with the id of the line
+    /// and the key of the page that got it.
+    pasted_replaced: BTreeMap<(String, String), BTreeSet<String>>,
+    /// The words that Holon had replaced and that stand again in a pasted line,
+    /// each with the page and the id of the line that stays beside it.
+    pub replaced_beside: BTreeMap<String, (String, String)>,
     /// The words that a stop took out of the store, until the store has them
     /// again.
-    lost_at_a_stop: BTreeSet<String>,
+    pub lost_at_a_stop: BTreeSet<String>,
     /// Each word that a person typed in Holon.
-    typed_in_holon: BTreeSet<String>,
+    pub typed_in_holon: BTreeSet<String>,
+    /// The ids that a person cut after the pasted copy had got its own one.
+    pub cut_beside_copy: BTreeSet<String>,
+    /// The words that were wanted at the last accepted rest: the records with
+    /// them are saved.
+    stood_at_rest: BTreeSet<String>,
+    /// The words that an old text showed in a line, when a person took the line
+    /// out of this text.
+    shown_in_old_text: BTreeMap<String, BTreeSet<String>>,
     /// The calls of this process that never end, with the file of those that
     /// have one.
     pub hung: Vec<Option<String>>,
@@ -323,13 +522,21 @@ pub struct Ledger {
     pub failed: Vec<(Option<String>, String)>,
     /// The files of which a read never ends: the job that waits for it holds
     /// the file, also when another job can read it.
-    pub hung_reads: BTreeSet<String>,
+    /// Each with the text of its page that Holon knew when the read began.
+    pub hung_reads: BTreeMap<String, String>,
+    /// The files whose job waits for a call that never ends. The call can be
+    /// about another file.
+    pub hung_jobs: BTreeSet<String>,
+    /// A person copied the word out of the file of this page.
+    copied_from: BTreeMap<String, String>,
     /// The pages whose slot nobody can look at: that call hangs.
     pub hung_slots: BTreeSet<String>,
     pub hung_listing: bool,
     /// The pages whose file a person put back, with its path, until a take-in
     /// that began after that has ended.
     pub back: BTreeMap<String, String>,
+    /// The pages whose file a person put back since the last accepted rest.
+    pub files_that_came: BTreeSet<String>,
     /// The words of the lines that can have one more copy in one of two orders
     /// (ORDERFREE1987): Holon changed the line or one beside it, or a person
     /// copied it.
@@ -337,6 +544,33 @@ pub struct Ledger {
     /// A page file went while another file could not be read, or the page file
     /// itself can not be read.
     pub gone_beside_unreadable: BTreeSet<String>,
+    /// The files that Holon made while nobody could read the file of the same
+    /// page, each with that file.
+    pub made_beside_unread: BTreeMap<String, String>,
+    /// Since the last rest: what a file had and Holon not, or what a file lost
+    /// and Holon still had, when all files went. Holon can have read it or not.
+    pub went_unread: BTreeSet<String>,
+    /// The words that a look read in the old file of a line and that the store
+    /// lacked as a person took this file away.
+    pub read_in_old_files: BTreeSet<String>,
+    /// Since the last rest: the words of Holon that stood in the file of a line
+    /// as a person carried it with an older text, each with the line.
+    pub landed_words: BTreeMap<String, String>,
+    /// Since the last rest: the words and lines that a person deleted under a new
+    /// name of the file at most 5 s after the write that brought them.
+    pub late_write_back: BTreeSet<String>,
+    /// The lines that Holon emptied as the last sync had them, each with that
+    /// text, see [`Ledger::emptied_as_synced`].
+    pub went_empty: BTreeMap<String, String>,
+    /// Since the last rest: the words of a person that Holon had only read when an
+    /// old window took them off their page, each with this page, and if a look read
+    /// the older text before the store had the word.
+    only_read: BTreeMap<String, (String, bool)>,
+    /// Those that the store had when a look read the older text, with the same mark.
+    pub taken_in_then_older: BTreeMap<String, bool>,
+    /// Since the last rest: the old files of lines that Holon read in one git branch
+    /// and that the next change of the branch took away, by the line.
+    pub read_in_a_branch: BTreeMap<String, Vec<Line>>,
     /// The store merges no two texts, see [`super::NoMerge`].
     pub no_merge: bool,
     /// The files that nobody could read at the last rest, and since.
@@ -349,13 +583,60 @@ pub struct Ledger {
     pub unread_slots: BTreeMap<String, String>,
     /// The lines that a person cut from the file of a page while Holon wrote
     /// it, each with this page: only the slot has the file without them.
-    cut_in_a_slot: Vec<(String, Line)>,
+    pub cut_in_a_slot: Vec<(String, Line)>,
+    /// The ids of all lines that `cut_in_a_slot` ever had.
+    pub deletion_came_off: BTreeSet<String>,
+    /// Each line that a person cut and pasted into the page between two moves
+    /// of Holon that no file had yet, with this page and the last one.
+    pub cut_into_between: BTreeMap<String, [String; 2]>,
+    /// CUTBEFOREOLDFILE1987: each line that a person cut from its new file while
+    /// the file of the page it left still waited for its write, with this page
+    /// and the one of the paste. Also a line that a person cut from its old file
+    /// while the new one waited, with its new page and the one of the paste.
+    pub cut_before_its_old_file: BTreeSet<[String; 3]>,
+    /// DELETEDBEFORETHEOLDFILE1987: the same for a line that a person deleted
+    /// there, with the page it left.
+    pub deleted_before_its_old_file: BTreeSet<[String; 2]>,
+    /// Each line that a person cut from the file of a page while Holon wrote it,
+    /// and changed there after the write had put it back, with this page.
+    pub typed_where_it_was_put_back: BTreeSet<[String; 2]>,
+    /// The lines that were cut while Holon wrote the file, and pasted into the
+    /// old file of a line of the same page, since the last rest.
+    stays_beside_its_paste: BTreeSet<String>,
+    /// Each page that Holon made of a line since the last rest, with the page
+    /// of this line.
+    made_of_a_line: BTreeMap<String, String>,
     /// Each line that left the file of a page since the last rest, with this
     /// page and as it stood there.
     left_file: Vec<(String, Line)>,
+    /// How many words that Holon had replaced came back with a pasted line.
+    pub carried_old_words: u64,
+    /// Words that a person took out of a line before Holon moved it.
+    pub moved_without_a_word: u64,
+    /// Of these, the ids that a read of Holon found gone.
+    seen_gone: BTreeSet<String>,
     /// The lines that a person pasted with another text than the last one of
-    /// their file. No rest ends this: the notice stands on.
+    /// their file.
     pub old_texts: BTreeSet<String>,
+    /// The lines of each page whose file went, as they stood there, when the
+    /// same change shows the line in another file with another text.
+    pub went_with_another_text: Vec<(String, Line)>,
+    /// The pages whose file came since the last rest.
+    file_came: BTreeSet<String>,
+    /// LINEBELOWSTAYS1987, a named limit: the file of a page came and went
+    /// between two rests. Each line that it alone had, with the page whose file
+    /// has the line above it: that one took it along, and it stays there.
+    pub taken_along: BTreeSet<(String, String)>,
+    /// The same, of all rests before: the line still stands there at the end.
+    along_before: BTreeSet<(String, String)>,
+    /// The lines whose notice about an older text stands: it stays over a rest
+    /// and over a start, until the user closes it.
+    told_old_texts: BTreeSet<String>,
+    /// The lines whose older text only an old window brought into a file, each
+    /// with this text and the page where Holon last saw a newer one.
+    window_texts: BTreeMap<String, (String, String)>,
+    /// The kept copies with such a text of a carried line, each with its words.
+    pub window_copies: BTreeMap<String, BTreeSet<String>>,
     /// The lines that stay beside a pasted one with an older text.
     pub stay_beside: BTreeSet<String>,
     touched: BTreeMap<String, [Touch; 2]>,
@@ -369,12 +650,92 @@ pub struct Ledger {
     files_since_rest: Option<[View; 2]>,
     /// The texts of the lines that a side changed since the last rest.
     pub texts: BTreeMap<String, Texts>,
+    /// Since the last rest: the lines of which Holon only took words after
+    /// their take-in landed.
+    landed: BTreeMap<String, Landed>,
+    /// The lines of which Holon only took words, and a stop left the mark of a
+    /// take-in that never landed: each with its page and its last synced text.
+    taken_before: BTreeMap<String, [String; 2]>,
+    /// The lines that a stopped take-in was to change, each with its page and its
+    /// last synced text: the core cannot know who made the text of the store.
+    stopped_lines: BTreeMap<String, [String; 2]>,
+    /// Since the last rest: the lines that Holon emptied, each with the text that
+    /// the store had.
+    emptied_lines: BTreeMap<String, String>,
     /// The pages that each side changed since the last rest, as it left them.
     left: [View; 2],
+    /// The lines of each page as Holon last read or wrote its file.
+    shown_to_holon: View,
+    /// The words that a step brought back and nobody wants, by the reason.
+    pub excused: BTreeMap<&'static str, u64>,
+    /// Pages whose file came back with an older text since the last rest. What
+    /// a person does in it does not say how the lines stand that Holon changed.
+    show_an_old_text: BTreeSet<String>,
+    /// The files that named a line when the user made it a page.
+    pub stood_before_the_page: BTreeSet<String>,
     contested: BTreeSet<String>,
-    /// One side moved it and the other one deleted it.
+    /// See [`Ledger::switch_undoes_moves`].
+    pub undone_moves: BTreeSet<String>,
+    /// See [`Ledger::switch_shows_older`]: the text of the file, and the one of
+    /// the store then.
+    pub older_by_switch: BTreeMap<String, [String; 2]>,
+    /// The page whose file a person deleted beside an older copy since the last
+    /// rest: what Holon knew of this file and the copy lacks.
+    went_beside_copy: BTreeMap<String, BTreeSet<String>>,
+    /// The same, when the person then gave the copy another name or deleted it.
+    replaced_by_copy: BTreeMap<String, BTreeSet<String>>,
+    /// DELETEDINTHECOPY1987: the page whose file a person deleted since the last
+    /// rest: what they had deleted in its copy, which no sync had.
+    deleted_in_copy: BTreeMap<String, BTreeSet<String>>,
+    /// The page whose file a person deleted since the last rest: what the file
+    /// showed.
+    shown_as_deleted: BTreeMap<String, BTreeSet<String>>,
+    /// Of these, what an undo brought back on a page without a file.
+    undone_without_file: BTreeMap<String, BTreeSet<String>>,
+    /// What an undo brought back after a job saw the deletion.
+    pub undone_after_look: BTreeSet<String>,
+    /// What a person took out of a file and nobody put back, and Holon did not
+    /// see in the file since.
+    out_by_person: BTreeSet<String>,
+    /// UNDOBESIDEDELETE1987: each line that an undo brought back beside such a
+    /// deletion that no saved record had, with its page, until the next rest.
+    beside_a_deletion: Vec<(String, Vec<String>)>,
+    /// Those that went.
+    pub went_beside_an_undo: BTreeSet<String>,
+    /// What stays out after an undo that no job saw.
+    pub undone_unseen: BTreeSet<String>,
+    /// The lines with the texts that a crash brought back into the store while
+    /// a file had another text, or no such line. Each one is a reason for one
+    /// kept copy: with its path when it was made.
+    pub older_lines: BTreeMap<(String, String), Option<String>>,
+    /// Their pages, until a file and the page agree.
+    older_pages: BTreeSet<String>,
+    /// The lines that a person deleted in a file since the last rest while
+    /// another file showed them.
+    deleted_in_one_file: BTreeSet<String>,
+    /// Holon had them, and the store that a crash left does not.
+    pub lost_pages: BTreeSet<String>,
+    /// One side moved it and the other one deleted it before a file showed it at
+    /// its new place.
     pub moved_and_deleted: BTreeSet<String>,
-    words: usize,
+    /// The lines that Holon moved, without those that went along below one, and
+    /// that a person deleted in the old file
+    /// after that, since the last rest (MOVEDTHENDELETED1987).
+    pub moved_then_deleted: BTreeMap<String, MovedThenDeleted>,
+    /// The titles of each line whose page had only a copy left, with another name.
+    pub named_by_a_copy: BTreeMap<String, BTreeSet<String>>,
+    /// The words that such a line, and those below it, had when no other file
+    /// showed them, with its old page: they live on with the line.
+    stay_with_the_move: BTreeMap<String, String>,
+    /// Those that another file showed, at all rests: a notice can stay.
+    pub deleted_beside_the_new_file: BTreeSet<String>,
+    /// The titles that a person typed into the files of pages since the last
+    /// rest, while the page still has a file.
+    pub typed_titles: BTreeMap<String, String>,
+    /// Each page that Holon made a line since the last rest: its title, and the
+    /// name that a person gave its file and that no title of Holon replaced.
+    lines_with_a_title: BTreeMap<String, (String, Option<String>)>,
+    pub words: usize,
     names: BTreeMap<String, Names>,
     /// The notices of titles that the judge accepted. They stay until the user
     /// read them.
@@ -383,22 +744,74 @@ pub struct Ledger {
     /// Holon took it off. `true`: when its next file has another name, one
     /// notice tells this one; `false`: the file changed its name since.
     pub put_at: BTreeMap<String, (String, bool)>,
+    /// The deleted pages whose file came back, and nobody could read it before
+    /// Holon did.
+    pub back_unread: BTreeSet<String>,
     /// The lines and pages that the user deleted in Holon, and that a person
     /// put back with a file that shows them, since the last rest.
     pub came_back: BTreeSet<String>,
+    /// The lines that a person cut and pasted at another place, when only the
+    /// lost records knew the cut: the store lacks them as after a deletion in
+    /// Holon (MOVEDORDER1987).
+    pub only_lost_records_knew_the_cut: BTreeSet<String>,
+    /// How many lines that Holon deleted a person moved in one save.
+    pub wanted_by_order: u64,
+    /// The pages, with their lines, that the user deleted in Holon while the
+    /// store lacked a change that the record of the page names.
+    pub deleted_in_an_older_store: BTreeSet<String>,
     pub came_back_before: BTreeSet<String>,
+    /// The lines that the store has at another place or with another text since
+    /// it came back older, since the last rest.
+    pub went_back: BTreeSet<String>,
+    /// The title of each page in a store that came back older, since the last
+    /// rest.
+    pub older_titles: BTreeMap<String, String>,
+    /// The page on which the store had such a line again without its hidden
+    /// value, since the last rest.
+    pub again_on: BTreeMap<String, String>,
+    /// The lines of `came_back` that the store had since then.
+    pub store_had_again: BTreeSet<String>,
     /// The pages that Holon wrote over the file of another page, since the last
     /// rest.
     pub stands_again: BTreeSet<String>,
+    /// The pages whose file a person deleted after the exchange of an open
+    /// write, while a stop kept Holon from the end of it, until a rest at which
+    /// the page has a file.
+    pub gone_after_exchange: BTreeSet<String>,
+    /// The pages that had the notice `Replaced` at the last rest, with what
+    /// their file had shown. A person who changes one of these takes it out.
+    pub told_replaced: BTreeMap<String, BTreeSet<String>>,
+    /// The paths of a page where a person put the file of another one.
+    pub over_another: BTreeSet<String>,
     /// The pages with a file that Holon took off with a text that it had not
     /// read, since the last rest.
     pub came_off: BTreeSet<String>,
+    /// The lines that a person pasted into the file of this page, and that Holon
+    /// took off with that text, until a person changes the file while it shows them.
+    pub pasted_and_off: BTreeSet<(String, String)>,
+    /// The lines that a person deleted in the file from which Holon had moved
+    /// them, while another file showed them.
+    pub deleted_where_it_left: BTreeSet<String>,
     /// The lines that Holon moved in a change that only the lost store had,
     /// each with the page that has it again.
     pub lost_moves: BTreeMap<String, String>,
     /// The same for a line of a file that only the lost store had taken in: the
     /// file of this page still shows it.
     pub lost_new_moves: BTreeMap<String, BTreeSet<String>>,
+    /// Since the last rest a stop came inside a take-in or took the store back,
+    /// so Holon cannot know if a line that a file lacks was ever in its store.
+    pub stopped_in_doubt: bool,
+    /// CUTBACKUNKNOWNEND1987: since the last rest a person cut these lines back
+    /// to their page while the end of the store call that moved them was open.
+    pub back_in_open_call: BTreeSet<String>,
+    /// STOPPEDTAKEIN1987: since the last rest a store call moved or deleted these
+    /// lines and did not answer, so no record names what it did.
+    pub changed_without_an_answer: BTreeSet<String>,
+    /// Each line with a page that has it only in the store that a stop took
+    /// back, since the last rest.
+    pub on_older_page: BTreeSet<(String, String)>,
+    /// Those of them that the files had on another page at the stop.
+    pub moved_off_older_page: BTreeSet<(String, String)>,
     /// The whole text of each file that a person put at the path of another
     /// page just before Holon changed that one. The slot does not say which
     /// words of it are new. With the path and the page of the text.
@@ -406,7 +819,24 @@ pub struct Ledger {
     /// Since the last rest: the page of each such path, and the text that came
     /// off.
     pub written_over: BTreeMap<String, String>,
+    /// Since the last rest: the pages that Holon wrote over the old file of one
+    /// of their lines (LINETAKESOWNPATH1987).
+    pub over_its_line: BTreeSet<String>,
+    /// Pastes that Holon changed or deleted while their file still showed the
+    /// id of the original.
+    changed_pastes: BTreeSet<Paste>,
+    /// Those of them that a person took out of the file, until Holon reads the
+    /// file.
+    pastes_out: BTreeSet<Paste>,
+    /// Each word of an original that a person then put there, with the page.
+    /// The file looks as if nobody touched the paste.
+    pub in_place_of_its_paste: BTreeMap<String, String>,
+    /// Those of them that stood nowhere at a rest.
+    pub went_with_a_paste: BTreeSet<String>,
 }
+
+/// The page, and the id and the text of the original.
+type Paste = (String, String, String);
 
 /// The names of a page and of its file.
 #[derive(Debug, Clone, Default)]
@@ -415,13 +845,48 @@ struct Names {
     was: Option<[String; 2]>,
     /// The last one that each side gave since then.
     given: [Option<String>; 2],
+    /// The earlier ones that a person gave the file since then.
+    passed: BTreeSet<String>,
     /// Those that a crash, or a file that a person took away, made possible.
     also: BTreeSet<String>,
+    /// The earlier titles that Holon gave since then.
+    titled: BTreeSet<String>,
+    /// The title of a page that is newer than the last rest, before the first
+    /// other one.
+    first_title: Option<String>,
+    /// The last name of the file is of an exchange of two names.
+    exchanged: bool,
     /// Holon ran after the first of them.
     heard: bool,
     /// Holon ran between two of them, so it can know one before the other.
     apart: bool,
+    /// The text of an outline had the last title before the file got its name,
+    /// so Holon asks for no other name.
+    unasked: bool,
 }
+
+pub const EMPTIED_BEFORE_IDS: &str =
+    "a person took all lines out of a new file before Holon wrote the ids into it";
+pub const NAME_NOT_SEEN: &str =
+    "a new file is no page, because Holon never saw the page of its path there";
+pub const TITLE_OF_A_SWITCHED_TEXT: &str =
+    "a branch change brings a text with an older title over one that Holon had saved";
+pub const NAMED_AFTER_THE_TITLE: &str =
+    "a person renames a file that shows the last title of Holon already";
+pub const NAME_WAITS_FOR_AN_ANSWER: &str =
+    "the new name of an emptied file waits for the answer to its question";
+
+/// Such a title asks for no new name of the file.
+fn only_spelled(title: &str, base: &str) -> bool {
+    planted_faults::fault!(
+        "holon-file-sync::judge-a-title-in-another-spelling-asks-for-a-file-name",
+        super::names::other_spelling(title, base),
+        false
+    )
+}
+
+pub const NAMED_BESIDE_AN_UNREADABLE_FILE: &str =
+    "a page has its new name at a rest beside the unreadable file of another page";
 
 /// What two new names of one page end in (TWONAMES1987).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,7 +924,7 @@ pub fn is_word(token: &str) -> bool {
     word_list(token) == [token]
 }
 
-fn tokens(view: &View) -> BTreeMap<String, BTreeSet<String>> {
+pub fn tokens(view: &View) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (key, lines) in view {
         let ids = lines.iter().filter_map(|l| l.id.clone());
@@ -478,18 +943,807 @@ impl Ledger {
         format!("w{}", self.words)
     }
 
-    /// A person changed what one side shows from `old` to `new`.
+    /// The one that [`Ledger::new_word`] gives next.
+    pub fn next_word(&self) -> String {
+        format!("w{}", self.words + 1)
+    }
+
+    pub fn words(&self) -> usize {
+        self.words
+    }
+
+    /// Holon changes the store to `new`, and `unsaved` has the lines that it
+    /// has from take-ins without a saved record.
+    pub fn holon_changed_landed_lines(&mut self, unsaved: Vec<(String, Landed)>, new: &View) {
+        for (id, line) in unsaved {
+            self.landed.insert(id, line);
+        }
+        self.taken_before.retain(|id, [page, was]| {
+            let mut lines = new.get(page).into_iter().flatten();
+            lines.any(|l| l.id.as_ref() == Some(id) && has_words_of(was, &l.text))
+        });
+        self.landed.retain(|id, landed| {
+            let lines = new.get(&landed.page).into_iter().flatten();
+            (lines.filter(|l| l.id.as_ref() == Some(id)))
+                .any(|line| has_words_of(&landed.text, &line.text))
+        });
+    }
+
+    /// The marks that the saved records of the pages have at a stop.
+    pub fn take_ins_stopped(&mut self, marks: &BTreeMap<String, TextHash>) {
+        self.landed
+            .retain(|_, line| line.stopped || marks.get(&line.page) == Some(&line.mark));
+        for line in self.landed.values_mut() {
+            line.stopped = true;
+        }
+    }
+
+    /// The stop took the edit of Holon out of this line: the store had it just
+    /// `before`, and the text of the line `after` the stop lacks it.
+    fn taken_by_the_stop(&self, id: &str, before: &View, after: &str) -> bool {
+        let Some(Texts { base, sides: [_, Some(holon)] }) = self.texts.get(id) else {
+            return false;
+        };
+        let has = |text: &str| text == holon || has_edit(text, base, holon);
+        let line = (before.values().flatten()).find(|l| l.id.as_deref() == Some(id));
+        let had = planted_faults::fault!(
+            "holon-file-sync::judge-an-edit-that-had-gone-before-the-stop-went-with-the-store",
+            match line {
+                Some(line) => has(&line.text),
+                // Holon itself made a page of the line or deleted it.
+                None => before.contains_key(id) || self.went_in_holon(id),
+            },
+            true
+        );
+        had && !has(after)
+    }
+
+    /// A stop left `page` with the mark of a take-in: `base` has its lines in
+    /// the last sync, `text` those that were to come in. Gives the number of the
+    /// edits of Holon that went with a store from before the take-in.
+    pub fn stopped_before_a_take_in(
+        &mut self,
+        page: &str,
+        [base, text]: [&BTreeMap<String, String>; 2],
+        [before, saved]: [&View; 2],
+    ) -> u64 {
+        let mut lost = 0;
+        for line in saved.get(page).into_iter().flatten() {
+            let Some(id) = &line.id else { continue };
+            let Some(was) = base.get(id).filter(|was| text.get(id).is_some_and(|t| t != *was))
+            else {
+                continue;
+            };
+            self.stopped_lines.insert(id.clone(), [page.into(), was.clone()]);
+            let taken = self.taken_by_the_stop(id, before, &line.text);
+            if let Some(texts) = self.texts.get_mut(id)
+                && let Some(holon) = &texts.sides[Side::Holon as usize]
+                && taken
+                && planted_faults::fault!(
+                    "holon-file-sync::judge-an-edit-stands-after-a-stop-that-took-its-take-in-too",
+                    line.text == *was && holon != was && text.get(id) != Some(holon),
+                    false
+                )
+            {
+                texts.sides[Side::Holon as usize] = None;
+                lost += 1;
+            }
+            let holon = (self.texts.get(id)).and_then(|t| t.sides[Side::Holon as usize].as_ref());
+            let only_took = planted_faults::fault!(
+                "holon-file-sync::judge-a-word-that-holon-added-before-a-take-in-goes",
+                has_words_of(was, &line.text),
+                true
+            );
+            if holon == Some(&line.text) && line.text != *was && only_took {
+                self.taken_before.insert(id.clone(), [page.into(), was.clone()]);
+            }
+        }
+        lost
+    }
+
+    /// A person carried `lines`, and the files show `now`.
+    pub fn carried_in_open_call(&mut self, lines: &[crate::world::format::OutlineLine], now: &View) {
+        let Some([was, _]) = &self.files_since_rest else { return };
+        let (was, now) = (places(was), places(now));
+        for id in lines.iter().filter_map(|l| l.id.as_ref()) {
+            let page = |of: &BTreeMap<_, Place>| of.get(id).map(|line| line.page.clone());
+            if page(&was).is_some() && page(&was) == page(&now) {
+                self.back_in_open_call.insert(id.clone());
+            }
+        }
+    }
+
+    /// The paste of this line with the text of the last sync may bring back the
+    /// words that Holon took.
+    pub fn undone_before_a_take_in(&self, id: &str, on: &str, file: &str, holon: &str) -> bool {
+        (self.taken_before.get(id))
+            .is_some_and(|[page, was]| page != on && was == file && holon != file)
+    }
+
+    fn holon_emptied(&mut self, old: &View, new: &View) {
+        for line in new.values().flatten() {
+            let Some(id) = &line.id else { continue };
+            if !line.text.is_empty() {
+                self.emptied_lines.remove(id);
+                continue;
+            }
+            let was = (old.values().flatten()).find(|l| l.id.as_ref() == Some(id));
+            if let Some(was) = was.filter(|was| !was.text.is_empty()) {
+                self.emptied_lines.insert(id.clone(), was.text.clone());
+            }
+        }
+    }
+
+    /// Holon emptied the line when the store had the very text of the last sync,
+    /// and the person has that text again: nobody typed a word that Holon did not
+    /// see as it took it.
+    pub fn emptied_as_synced(&self, id: &str) -> Option<&str> {
+        let Texts { base, sides: [Some(file), Some(holon)] } = self.texts.get(id)? else {
+            return None;
+        };
+        let seen = planted_faults::fault!(
+            "holon-file-sync::judge-a-word-that-holon-never-saw-goes-with-an-emptied-line",
+            self.emptied_lines.get(id) == Some(file),
+            true
+        );
+        (holon.is_empty() && file == base && seen).then_some(file)
+    }
+
+    /// [`Ledger::went_empty`] with the lines of now.
+    pub fn all_went_empty(&self, store: &View) -> BTreeMap<String, String> {
+        let mut all = self.went_empty.clone();
+        for line in store.values().flatten().filter(|l| l.text.is_empty()) {
+            let Some(id) = &line.id else { continue };
+            if let Some(text) = self.emptied_as_synced(id) {
+                all.insert(id.clone(), text.into());
+            }
+        }
+        all
+    }
+
+    /// A take-in of this line on another page than `on` stopped: around a change
+    /// of Holon, or the line has the `text` of the last sync again.
+    pub fn stopped_elsewhere(&self, id: &str, on: &str, text: &str) -> bool {
+        let is_back = planted_faults::fault!(
+            "holon-file-sync::judge-a-stopped-take-in-is-no-reason-without-a-change-of-holon",
+            (self.stopped_lines.get(id)).is_some_and(|[page, was]| page != on && was == text),
+            false
+        );
+        is_back
+            || (self.landed.get(id)).is_some_and(|line| line.stopped && line.page != on)
+            || self.taken_before.get(id).is_some_and(|[page, _]| page != on)
+    }
+
+    /// The paste of this line may bring back the words that Holon took.
+    pub fn undone_after_stop(&self, id: &str, on: &str, file: &str, holon: &str) -> bool {
+        (self.landed.get(id)).is_some_and(|line| {
+            planted_faults::fault!(
+                "holon-file-sync::judge-words-that-holon-took-come-back-without-a-stop",
+                line.stopped,
+                true
+            ) && line.page != on
+                && has_words_of(file, holon)
+        })
+    }
+
+    /// A person changed what one side shows from `old` to `new`. What a person
+    /// changes in the old file of a line goes to the page of the line, and that
+    /// file takes no line with it when it goes.
     pub fn did(&mut self, side: Side, old: &View, new: &View) {
-        self.touch(side, old, new);
+        let shown = [old, new].map(tokens);
+        let goes = |name: &String| shown[0].contains_key(name) && !shown[1].contains_key(name);
+        self.landed_words.retain(|word, _| !goes(word));
+        self.late_write_back.retain(|name| !goes(name));
+        let comes = |name: &String| !shown[0].contains_key(name) && shown[1].contains_key(name);
+        self.only_read.retain(|word, _| !comes(word));
+        self.taken_in_then_older.retain(|word, _| !comes(word));
         if side == Side::Outside {
+            self.pasted_and_off.retain(|(id, page)| {
+                // A listing comes here too, and nobody acted in it.
+                let nobody_acted = planted_faults::fault!(
+                    "holon-file-sync::judge-a-listing-shows-a-pasted-line-to-a-person",
+                    old.get(page) == new.get(page),
+                    false
+                );
+                let mut shown = old.get(page).into_iter().flatten();
+                nobody_acted || !shown.any(|l| l.id.as_ref() == Some(id))
+            });
+        }
+        if side == Side::Holon {
+            self.holon_emptied(old, new);
+        }
+        let [was, is] = [old, new].map(tokens);
+        for names in self.told_replaced.values_mut() {
+            names.retain(|name| was.get(name) == is.get(name));
+        }
+        let (mut old, mut new) = (old.clone(), new.clone());
+        if side == Side::Outside {
+            self.typed_titles.retain(|page, _| new.contains_key(page));
+        }
+        let as_lines = match side {
+            Side::Outside => self.as_lines.clone(),
+            Side::Holon => BTreeMap::new(),
+        };
+        for (line, (page, text)) in as_lines {
+            let [was, is] = [&mut old, &mut new].map(|view| view.remove(&line));
+            let (Some(was), Some(is)) = (was, is) else {
+                continue;
+            };
+            let still = is.clone();
+            if was != is {
+                let [mut was, mut is] = [was, is]
+                    .map(|below| View::from([(page.clone(), section(&line, &text, below))]));
+                // A line of the old file can be a page with its own file by now.
+                let pages = was[&page].iter().filter_map(|l| new.get_key_value(l.id.as_ref()?));
+                let pages: View = planted_faults::fault!(
+                    "holon-file-sync::judge-an-old-file-of-a-line-hides-the-files-of-its-pages",
+                    pages.map(|(id, lines)| (id.clone(), lines.clone())).collect(),
+                    View::new()
+                );
+                was.extend(pages.clone());
+                is.extend(pages);
+                self.did_to_pages(side, &was, &is);
+                self.both_left(&page);
+                // The line can be a page again when this text is taken in.
+                if let Some(left) = self.left[side as usize].get_mut(&line) {
+                    planted_faults::fault!(
+                        "holon-file-sync::judge-the-old-file-of-a-line-is-left-as-it-came-back",
+                        left.clone_from(&still),
+                        ()
+                    );
+                } else {
+                    planted_faults::fault!(
+                        "holon-file-sync::judge-an-edit-in-the-old-file-of-a-line-is-not-of-its-page",
+                        self.both_left(&line),
+                        ()
+                    );
+                }
+                let ids = |view: &View| -> BTreeSet<String> {
+                    view[&page].iter().filter_map(|l| l.id.clone()).collect()
+                };
+                let (had, has) = (ids(&was), ids(&is));
+                let pasted = self.in_old_files.entry(line.clone()).or_default();
+                pasted.retain(|id, _| has.contains(id));
+                pasted.extend(has.difference(&had).map(|id| (id.clone(), page.clone())));
+            }
+            self.keep_what_was_pasted(&line, &page, &still, [&mut old, &mut new]);
+        }
+        self.did_to_pages(side, &old, &new);
+    }
+
+    /// A line that a person pasted into the old file of `line` stands on the page
+    /// also when it goes at its first place, until the new file shows it below
+    /// `line`: from then on the old file does not count.
+    fn keep_what_was_pasted(&self, line: &str, page: &str, there: &[Line], views: [&mut View; 2]) {
+        let Some(pasted) = self.in_old_files.get(line) else {
+            return;
+        };
+        let below = views[0].get(page).map_or_else(BTreeSet::new, |lines| below(lines, line));
+        let stands = |l: &&Line| {
+            (l.id.as_ref()).is_some_and(|id| pasted.contains_key(id) && !below.contains(id))
+        };
+        let kept: Vec<Line> = (there.iter().filter(stands))
+            .map(|l| Line { depth: 0, ..l.clone() })
+            .collect();
+        for view in views {
+            if let Some(lines) = view.get_mut(page) {
+                lines.extend(kept.iter().cloned());
+            }
+        }
+    }
+
+    /// Nobody knows from one side alone how the lines of the page stand.
+    pub fn both_left(&mut self, page: &str) {
+        for left in &mut self.left {
+            left.insert(page.into(), Vec::new());
+        }
+    }
+
+    /// What a person took off the page in its file, and Holon still shows there.
+    pub fn off_in_the_file(&self, page: &str, store: &View) -> BTreeSet<String> {
+        if self.taken.contains(page) {
+            return BTreeSet::new();
+        }
+        let shown = store.get(page).map(|lines| View::from([(page.into(), lines.clone())]));
+        let mut off = BTreeSet::from_iter(tokens(&shown.unwrap_or_default()).into_keys());
+        off.retain(|t| (self.tokens.get(t)).is_some_and(|t| t.at.is_empty() && t.gone_in_a_file()));
+        off
+    }
+
+    /// Holon made a line of a page or a page of a line, so what the files
+    /// changed on `from` since the last rest stands on `to` now. That only
+    /// carries the lines: `off`, see [`Self::off_in_the_file`], stays off.
+    pub fn goes_with(&mut self, from: &str, to: &str, off: &BTreeSet<String>) {
+        let named = (self.names.get(from)).is_some_and(|n| n.given[Side::Outside as usize].is_some());
+        if named || self.changed_in_a_file(from) {
+            self.both_left(to);
+        }
+        for token in off {
+            let token = self.tokens.get_mut(token).unwrap();
+            token.at.clear();
+            token.gone_by = Some(Side::Outside);
+        }
+    }
+
+    /// The old file of the line `page` came back with these lines and went again,
+    /// and Holon read nothing of it. Returns how many names it alone brought.
+    pub fn came_and_went_unread(&mut self, page: &str, lines: &[Line]) -> u64 {
+        let mut alone = 0;
+        for name in tokens(&View::from([(page.into(), lines.to_vec())])).into_keys() {
+            let token = self.tokens.get_mut(&name).expect("a file had it");
+            if planted_faults::fault!(
+                "holon-file-sync::judge-an-old-file-that-came-and-went-unread-is-wanted",
+                token.at.iter().eq([page]),
+                false
+            ) {
+                token.at.clear();
+                token.gone_by = Some(Side::Outside);
+                alone += 1;
+            }
+        }
+        alone
+    }
+
+    /// A person took these lines away with the file of their page, and Holon
+    /// carried some of them off and back: each page that shows just these lines
+    /// again keeps none of them. Returns how many such pages had a wanted one.
+    pub fn back_where_the_file_went(&mut self, store: &View) -> u64 {
+        let mut pages = 0;
+        for (page, lines) in self.taken_lines.clone() {
+            if !self.taken.contains(&page) || store.get(&page) != Some(&lines) {
+                continue;
+            }
+            let mut wanted = false;
+            for (token, keys) in tokens(&View::from([(page, lines)])) {
+                let token = self.tokens.get_mut(&token).unwrap();
+                let had = token.at.len();
+                token.at.retain(|key| !keys.contains(key));
+                if token.at.len() < had {
+                    wanted = true;
+                    if token.at.is_empty() {
+                        token.gone_by = Some(Side::Outside);
+                    }
+                }
+            }
+            pages += u64::from(wanted);
+        }
+        pages
+    }
+
+    /// A person deletes the file of `page` with these lines beside `refused`
+    /// copies of it.
+    pub fn went_beside_refused_copies(
+        &mut self,
+        page: &str,
+        lines: &[Line],
+        refused: &BTreeMap<String, Vec<Line>>,
+    ) {
+        for id in lines.iter().filter_map(|line| line.id.as_ref()) {
+            let by_holon = (self.touched.get(id))
+                .is_some_and(|by| by[Side::Holon as usize] != Touch::default());
+            let lacks = |has: &Vec<Line>| has.iter().all(|l| l.id.as_ref() != Some(id));
+            for (copy, _) in refused.iter().filter(|(_, has)| by_holon && lacks(has)) {
+                (self.not_in_a_refused_copy.entry(id.clone()).or_default())
+                    .insert(copy.clone(), page.into());
+            }
+        }
+    }
+
+    /// The person moved this line since the last rest.
+    pub fn moved_in_a_file(&self, line: &str) -> bool {
+        (self.touched.get(line)).is_some_and(|sides| sides[Side::Outside as usize].place)
+    }
+
+    /// This title went: a person took away the file of its page, or gave the
+    /// page another title in Holon. A word that they typed at the line that this
+    /// page was goes with it, unless `shown` has it at its place.
+    pub fn title_went(&mut self, title: &str, side: Side, shown: &[&View]) {
+        if planted_faults::fault!(
+            "holon-file-sync::judge-a-title-that-the-user-replaces-keeps-its-words",
+            false,
+            side == Side::Holon
+        ) {
+            return;
+        }
+        let shown: Vec<_> = shown.iter().map(|view| tokens(view)).collect();
+        for word in word_list(title) {
+            let stands = |key: &String| {
+                (shown.iter()).any(|t| t.get(&word).is_some_and(|keys| keys.contains(key)))
+            };
+            if let Some(token) = self.tokens.get_mut(&word).filter(|t| !t.copied && !t.at.is_empty()) {
+                token.at.retain(stands);
+                if token.at.is_empty() {
+                    token.gone_by = Some(side);
+                }
+            }
+        }
+    }
+
+    /// Holon makes this page with this title a line.
+    pub fn becomes_a_line(&mut self, page: &str, title: &str) {
+        let given = self.names.get(page).map(|names| names.given.clone());
+        let name = match given {
+            Some([name, None]) => name.filter(|name| name != title),
+            _ => None,
+        };
+        (self.lines_with_a_title).insert(page.into(), (title.into(), name));
+    }
+
+    /// OLDTITLEGOES1987: the name that the person gave the file is newer than the
+    /// old title. The number of the titles that went.
+    pub fn old_titles_go(&mut self, store: &View) -> u64 {
+        let mut went = 0;
+        for (page, (title, name)) in std::mem::take(&mut self.lines_with_a_title) {
+            let Some(name) = name else { continue };
+            let has_the_name =
+                (store.values().flatten()).any(|l| l.id.as_ref() == Some(&page) && l.text == name);
+            let typed = (self.touched.get(&page))
+                .is_some_and(|sides| sides[Side::Holon as usize].text);
+            if planted_faults::fault!(
+                "holon-file-sync::judge-the-old-title-of-a-renamed-page-stays-in-its-line",
+                has_the_name && !typed,
+                false
+            ) {
+                self.title_went(&title, Side::Outside, &[store]);
+                went += 1;
+            }
+        }
+        went
+    }
+
+    /// See [`Self::old_files_off`]. A lost store alone had the line: this start
+    /// finds a page without its file, which goes only with a kept copy and a
+    /// notice. Returns how many.
+    pub fn lines_are_pages_again(&mut self, saved: &View, files: &View) -> u64 {
+        let off = std::mem::take(&mut self.old_files_off);
+        let (pages, lines): (BTreeSet<_>, BTreeSet<_>) =
+            off.into_iter().partition(|page| saved.contains_key(page));
+        self.old_files_off = lines;
+        for page in &pages {
+            let was = View::from([(page.clone(), saved[page].clone())]);
+            self.did_to_pages(Side::Outside, &was, &View::new());
+            self.file_went(page);
+            if !files.contains_key(page) {
+                self.off_at_start.extend(was);
+            }
+        }
+        // Only the lost store had moved these lines away from their page.
+        if planted_faults::fault!(
+            "holon-file-sync::judge-a-move-that-only-the-lost-store-had-counts-after-a-stop",
+            true,
+            false
+        ) {
+            let stands = |id: &String| {
+                (pages.iter()).any(|page| saved[page].iter().any(|l| l.id.as_ref() == Some(id)))
+            };
+            self.moved_then_deleted.retain(|id, _| !stands(id));
+        }
+        pages.len() as u64
+    }
+
+    pub fn made_a_page(&mut self, line: &str, of: &str) {
+        self.made_of_a_line.insert(line.into(), of.into());
+    }
+
+    /// The new pages whose folder has either name of a page that a person gave
+    /// another name.
+    pub fn either_folder(&self) -> BTreeSet<String> {
+        let renamed = |of: &String| {
+            (self.names.get(of)).is_some_and(|n| n.given[Side::Outside as usize].is_some())
+        };
+        (self.made_of_a_line.iter())
+            .filter(|(_, of)| renamed(of))
+            .map(|(page, _)| page.clone())
+            .collect()
+    }
+
+    /// See [`Self::stays_beside_its_paste`].
+    pub fn is_beside_its_paste(&self, id: &str) -> bool {
+        let of = |page: &String| {
+            (self.in_old_files.values()).any(|ids| ids.get(id) == Some(page))
+        };
+        let since_the_rest = (self.cut_in_a_slot.iter())
+            .any(|(page, line)| line.id.as_deref() == Some(id) && of(page));
+        self.stays_beside_its_paste.contains(id)
+            || planted_faults::fault!(
+                "holon-file-sync::judge-a-cut-line-is-beside-its-paste-only-at-rest",
+                since_the_rest,
+                false
+            )
+    }
+
+    /// Since the last rest, a person changed the file of the page.
+    pub fn changed_in_a_file(&self, page: &str) -> bool {
+        self.left[Side::Outside as usize].contains_key(page)
+    }
+
+    fn did_to_pages(&mut self, side: Side, old: &View, new: &View) {
+        self.touch(side, old, new);
+        let replaced = self.replaced_by_the_other(side, new).into_iter();
+        let mut unwanted: Unwanted = replaced.map(|name| (name, REPLACED)).collect();
+        if side == Side::Outside {
+            let back = self.back_unseen(new).into_iter();
+            unwanted.extend(back.map(|name| (name, BACK_UNSEEN)));
+        }
+        // It is an act of the person when it stands in one more line.
+        let ids_and_words = |l: &Line| word_list(&l.text).into_iter().chain(l.id.clone());
+        let all = Vec::from_iter(new.values().flatten().flat_map(ids_and_words));
+        unwanted.retain(|name, _| all.iter().filter(|n| *n == name).count() == 1);
+        self.changed(side, old, new, &unwanted);
+    }
+
+    /// A person typed a word of the text into the file of the page, and Holon
+    /// did not have it when its user deleted the page.
+    pub fn has_an_own_word(&self, page: &str, text: &str) -> bool {
+        let wanted = |w: &String| self.tokens.get(w).is_some_and(|t| t.at.contains(page));
+        word_list(text).iter().any(wanted)
+    }
+
+    /// Before a program saves the lines `had` of its old window as `saves`: a
+    /// line that it did not change has a text that no person typed now.
+    pub fn old_window_saves(&mut self, had: &[Line], saves: &[Line]) {
+        for line in had.iter().filter(|l| saves.contains(l)) {
+            let Some(id) = &line.id else { continue };
+            let newer = |l: &Line| l.id == line.id && l.text != line.text;
+            let shown = (self.shown_to_holon.iter()).find(|(_, lines)| lines.iter().any(newer));
+            if let Some((page, _)) = shown {
+                let text = (line.text.clone(), page.clone());
+                self.window_texts.insert(id.clone(), text);
+            }
+        }
+    }
+
+    /// The text of a line that only an old window brought into a file, and that
+    /// the person then carried to another page.
+    pub fn carried_from_a_window(&self, id: &str) -> Option<&str> {
+        let (text, _) = self.window_texts.get(id)?;
+        self.old_texts.contains(id).then_some(text)
+    }
+
+    /// The words of such texts in a kept copy.
+    pub fn window_words_in(&self, copy: &str) -> BTreeSet<String> {
+        let lines = read_outline(copy).map_or_else(|_| Vec::new(), |outline| outline.lines);
+        let of_a_window = |line: &OutlineLine| {
+            let text = line.id.as_ref().and_then(|id| self.carried_from_a_window(id));
+            text == Some(line.text.as_str())
+        };
+        let lines = lines.iter().filter(|line| of_a_window(line));
+        lines.flat_map(|line| word_list(&line.text)).collect()
+    }
+
+    pub fn from_a_window(&self) -> BTreeMap<String, String> {
+        let text = |id: &String| Some((id.clone(), self.carried_from_a_window(id)?.to_string()));
+        self.window_texts.keys().filter_map(text).collect()
+    }
+
+    pub fn holon_typed(&self, word: &str) -> bool {
+        self.typed_in_holon.contains(word)
+    }
+
+    /// The last text of this page that a call of Holon ended with has the word.
+    pub fn holon_read(&self, page: &str, word: &str) -> bool {
+        let lines = self.shown_to_holon.get(page).into_iter().flatten();
+        (lines.into_iter()).any(|line| word_list(&line.text).iter().any(|w| w == word))
+    }
+
+    /// Makes `file` the text that the window knows, where the window takes a word
+    /// away that must live: Holon read or typed it, and this line of the store
+    /// does not have it (READISKEPT1987). A word that the file shows and that the last
+    /// sync or this line of the store has goes. A word of Holon: #2082, from the
+    /// time when its text stands at the path. A word of a person that Holon took
+    /// in: OLDWINDOWOVERPERSON1987. Tells which of the four it met.
+    pub fn before_the_window(
+        &mut self,
+        page: &str,
+        file: &mut Vec<Line>,
+        window: &[Line],
+        synced: &[Line],
+        stored: &[Line],
+    ) -> [bool; 4] {
+        let has = |lines: &[Line], word: &String| {
+            (lines.iter()).any(|l| word_list(&l.text).contains(word))
+        };
+        let mut met = [false; 4];
+        let mut only_read = Vec::new();
+        file.retain_mut(|line| {
+            let of_line = stored.iter().find(|l| l.id == line.id);
+            let mut lives = false;
+            for word in word_list(&line.text) {
+                if has(window, &word) {
+                    continue;
+                }
+                let landed = planted_faults::fault!(
+                    "holon-file-sync::judge-an-old-window-takes-a-word-that-only-another-line-has",
+                    of_line.is_some_and(|l| word_list(&l.text).contains(&word)),
+                    has(stored, &word)
+                );
+                let of_person = planted_faults::fault!(
+                    "holon-file-sync::judge-an-old-window-over-a-person-counts-as-the-limit-of-holon",
+                    !self.holon_typed(&word),
+                    false
+                );
+                if landed && of_person {
+                    met[3] = true;
+                } else if has(synced, &word) {
+                    met[0] = true;
+                } else if landed {
+                    met[1] = true;
+                } else if planted_faults::fault!(
+                    "holon-file-sync::judge-an-old-window-takes-a-word-that-was-only-read",
+                    self.holon_read(page, &word) || self.holon_typed(&word) && has(stored, &word),
+                    false
+                ) {
+                    met[2] = true;
+                    lives = true;
+                    if of_person {
+                        only_read.push((word, (page.to_string(), false)));
+                    }
+                }
+            }
+            if !lives {
+                return true;
+            }
+            let old = window.iter().find(|l| l.id == line.id);
+            old.inspect(|old| line.text.clone_from(&old.text)).is_some()
+        });
+        self.only_read.extend(only_read);
+        met
+    }
+
+    /// TAKENINTHENOLDER1987: a look read this text of the file of `page`. It is the
+    /// newer act of the person for each word that `store` has by now.
+    pub fn file_text_was_read(&mut self, page: &str, lines: &[Line], store: &View) {
+        let has = |lines: &[Line], word: &String| {
+            (lines.iter()).any(|l| word_list(&l.text).contains(word))
+        };
+        let stored = store.get(page).map_or(&[][..], Vec::as_slice);
+        self.only_read.retain(|word, (of, looked)| {
+            if of != page {
+                return true;
+            }
+            if has(lines, word) {
+                return false;
+            }
+            if has(stored, word) {
+                self.taken_in_then_older.insert(word.clone(), *looked);
+                return false;
+            }
+            *looked = true;
+            true
+        });
+    }
+
+    pub fn holon_looked(&mut self, page: &str, lines: Option<Vec<Line>>) {
+        for name in (lines.iter().flatten()).flat_map(names_of_line) {
+            self.out_by_person.remove(&name);
+        }
+        // From now on Holon takes it for the text of the person.
+        let seen = |id: &String, text: &String| {
+            let mut lines = lines.iter().flatten();
+            lines.any(|l| l.id.as_ref() == Some(id) && l.text == *text)
+        };
+        (self.window_texts).retain(|id, (text, home)| *home != page || !seen(id, text));
+        if let Some(shown) = &lines {
+            let gone = |l: &Line| l.id.is_some() && shown.iter().all(|s| s.id != l.id);
+            let left = (self.left_file.iter()).filter(|(of, line)| of == page && gone(line));
+            (self.seen_gone).extend(left.filter_map(|(_, line)| line.id.clone()));
+        }
+        match lines {
+            Some(lines) => _ = self.shown_to_holon.insert(page.into(), lines),
+            None => _ = self.shown_to_holon.remove(page),
+        }
+    }
+
+    /// UNDOLINE1987: what Holon took away from the lines that stand in their
+    /// file as Holon last saw them there. Their return is no act of the person.
+    fn back_unseen(&self, new: &View) -> BTreeSet<String> {
+        let (seen, is) = (places(&self.shown_to_holon), places(new));
+        let as_seen = |page: &String, line: &Line| {
+            let Some(id) = &line.id else { return false };
+            let shown = self.shown_to_holon.get(page).into_iter().flatten();
+            let mut shown = shown.filter(|l| l.id == line.id);
+            shown.next().is_some_and(|l| l.text == line.text)
+                && seen.contains_key(id)
+                && is.contains_key(id)
+                && same_place(id, &seen, &is)
+        };
+        (new.iter())
+            .flat_map(|(page, lines)| lines.iter().map(move |line| (page, line)))
+            .filter(|(page, line)| as_seen(page, line))
+            .flat_map(|(_, line)| word_list(&line.text).into_iter().chain(line.id.clone()))
+            .filter(|name| self.holon_deleted(name) && !self.tokens[name].copied)
+            .collect()
+    }
+
+    /// The words that nobody wants any more and that this side carries with a
+    /// line that it did not edit: the other side gave the line a new text.
+    fn replaced_by_the_other(&self, side: Side, new: &View) -> BTreeSet<String> {
+        let ids = || new.values().flatten().filter_map(|l| l.id.as_ref());
+        let other = [Side::Holon, Side::Outside][side as usize];
+        // The line lives on with the text that this side has.
+        let deleted = |id: &String| {
+            (self.tokens.get(id)).is_some_and(|t| t.at.is_empty() && t.gone_by == Some(other))
+        };
+        let mut out = BTreeSet::new();
+        for line in new.values().flatten() {
+            let Some(id) = line.id.as_ref().filter(|id| !deleted(id)) else {
+                continue;
+            };
+            let Some(Texts { base, sides }) = self.texts.get(id) else {
+                continue;
+            };
+            let [own, Some(other)] = [&sides[side as usize], &sides[1 - side as usize]] else {
+                continue;
+            };
+            // The person cut it with the new text and pasted the old one.
+            let left = |(_, l): &(String, Line)| l.id.as_ref() == Some(id) && l.text != line.text;
+            if self.left_file.iter().any(left) {
+                continue;
+            }
+            if own.is_some() || line.text != *base || ids().filter(|i| *i == id).count() > 1 {
+                continue;
+            }
+            let other = word_list(other);
+            // Limit #2082 takes only words whose records were saved.
+            let saved = |word: &String| {
+                planted_faults::fault!(
+                    "holon-file-sync::judge-a-word-that-no-rest-had-goes-with-a-move",
+                    side == Side::Outside || self.stood_at_rest.contains(word),
+                    true
+                )
+            };
+            let unwanted = |word: &String| {
+                !other.contains(word)
+                    && saved(word)
+                    && (self.tokens.get(word)).is_some_and(|t| t.at.is_empty() && !t.copied)
+            };
+            out.extend(word_list(base).into_iter().filter(unwanted));
+        }
+        out
+    }
+
+    fn changed(&mut self, side: Side, old: &View, new: &View, unwanted: &Unwanted) {
+        let mut stay = BTreeSet::new();
+        if side == Side::Outside {
+            for (page, line) in &self.cut_in_a_slot {
+                let id = line.id.as_ref().expect("a line that Holon knows");
+                let text = |view: &View| {
+                    let line = view.get(page)?.iter().find(|l| l.id.as_ref() == Some(id))?;
+                    Some(line.text.clone())
+                };
+                if let (Some(was), Some(is)) = (text(old), text(new))
+                    && was != is
+                {
+                    let typed = [id.clone(), page.clone()];
+                    self.typed_where_it_was_put_back.insert(typed);
+                }
+            }
+            stay = self.deleted_in_the_old_file(old, new);
             self.lines_left(old, new);
-            let first = || [old.clone(), new.clone()];
-            self.files_since_rest.get_or_insert_with(first)[1] = new.clone();
+            // A listing tells of files that went, also when none did.
+            if planted_faults::fault!(
+                "holon-file-sync::judge-a-listing-is-the-last-save-of-the-person",
+                old != new,
+                true
+            ) {
+                let first = || [old.clone(), new.clone()];
+                self.files_since_rest.get_or_insert_with(first)[1] = new.clone();
+            }
+            self.originals_for_pastes(old, new);
+            self.want_deleted_lines_that_moved(old, new);
         }
         if side == Side::Holon {
             self.may_double.extend(words_near_a_change(old, new));
+            let stands = |id: &String| {
+                new.contains_key(id) || new.values().flatten().any(|l| l.id.as_ref() == Some(id))
+            };
+            self.moved_then_deleted.retain(|id, _| stands(id));
         }
         for page in old.keys().chain(new.keys()).filter(|key| is_page(key)) {
+            let changed = old.get(page) != new.get(page);
+            if changed && side == Side::Outside && self.show_an_old_text.contains(page) {
+                *self.excused.entry(ACT_IN_AN_OLDER_TEXT).or_default() += 1;
+            }
             match new.get(page) {
                 now if now == old.get(page) => {}
                 Some(lines) => _ = self.left[side as usize].insert(page.clone(), lines.clone()),
@@ -505,8 +1759,19 @@ impl Ledger {
                 continue;
             }
             let wanted = self.blocks.entry(page.clone()).or_default();
-            for block in old {
-                wanted.retain(|b| *b != block);
+            for (above, text) in old {
+                // Holon typed a word into the headline since the file showed it.
+                let grew = |b: &PlacedBlock| {
+                    planted_faults::fault!(
+                        "holon-file-sync::judge-a-block-stays-where-its-headline-was-cut",
+                        b.1 == text && headline_grew(&above, &b.0),
+                        false
+                    )
+                };
+                let exact = wanted.iter().position(|b| b.0 == above && b.1 == text);
+                if let Some(at) = exact.or_else(|| wanted.iter().position(grew)) {
+                    wanted.remove(at);
+                }
             }
             wanted.extend(
                 new.into_iter()
@@ -515,19 +1780,45 @@ impl Ledger {
             );
             wanted.sort();
         }
+        let mut answered: BTreeSet<String> = BTreeSet::new();
         if side == Side::Outside {
+            answered.extend(old.keys().filter(|page| !new.contains_key(*page)).cloned());
             for (page, lines) in new
                 .iter()
                 .filter(|(page, lines)| old.get(*page) != Some(*lines))
             {
                 match lines.is_empty() {
                     true => _ = self.emptied.insert(page.clone()),
-                    false => _ = self.emptied.remove(page),
+                    false => {
+                        self.emptied.remove(page);
+                        answered.insert(page.clone());
+                    }
                 }
             }
         }
+        let (old_view, new_view) = (old, new);
+        // Of each word of which a person made a second one.
+        let stand = |tokens: &BTreeMap<String, Token>, view: &View| {
+            let mut stand: BTreeMap<String, usize> = BTreeMap::new();
+            for word in view.values().flatten().flat_map(|l| word_list(&l.text)) {
+                if tokens.get(&word).is_some_and(|token| token.copied) {
+                    *stand.entry(word).or_default() += 1;
+                }
+            }
+            stand
+        };
+        let stood = stand(&self.tokens, old);
+        let stands = stand(&self.tokens, new);
+        let pages: BTreeMap<String, usize> = (stood.keys())
+            .map(|word| (word.clone(), self.tokens[word].pages()))
+            .collect();
         let (old, new) = (tokens(old), tokens(new));
-        for (token, keys) in &old {
+        let off = match side {
+            Side::Holon => self.moved_after_it_was_taken_off(old_view, &old, &new),
+            Side::Outside => BTreeSet::new(),
+        };
+        self.moved_without_a_word += off.len() as u64;
+        for (token, keys) in old.iter().filter(|(token, _)| !off.contains(*token)) {
             let entry = || Token {
                 at: keys.clone(),
                 ..Token::default()
@@ -537,11 +1828,17 @@ impl Ledger {
             for key in keys.difference(&left) {
                 if side == Side::Outside {
                     self.cut.insert((token.clone(), key.clone()));
+                    self.out_by_person.insert(token.clone());
                     if !is_word(token) && token != key {
                         self.news.entry((token.clone(), key.clone())).or_default();
                     }
                 }
-                self.remove(token, key, side);
+                let here = self.tokens[token].at.contains(key);
+                if stay.contains(token) && is_page(key) && !here && !self.tokens[token].copied {
+                    (self.stay_with_the_move).insert(token.clone(), key.clone());
+                    continue;
+                }
+                self.remove(token, key, side, &left);
             }
         }
         if side == Side::Outside {
@@ -559,52 +1856,398 @@ impl Ledger {
             for line in lines {
                 for word in &self.pasted_older.remove(&line).unwrap() {
                     if self.tokens[word].at.contains(&line.1) {
-                        self.remove(word, &line.1, side);
+                        let left = new.get(word).cloned().unwrap_or_default();
+                        self.remove(word, &line.1, side, &left);
                     }
                 }
             }
         }
-        for (token, keys) in &new {
+        if side == Side::Outside {
+            self.cut_after_the_paste(new_view);
+        }
+        for (token, keys) in new.iter().filter(|(token, _)| !off.contains(*token)) {
             let had = old.get(token).cloned().unwrap_or_default();
+            if side == Side::Outside && self.only_carried(token, keys, new_view) {
+                self.carried_old_words += 1;
+                continue;
+            }
+            if side == Side::Outside && is_word(token) {
+                self.pasted_before_the_cut(token, keys.difference(&had), new_view);
+            }
             if side == Side::Holon && is_word(token) && !self.tokens.contains_key(token) {
                 self.typed_in_holon.insert(token.clone());
+            }
+            if side == Side::Outside && !keys.is_subset(&had) {
+                self.out_by_person.remove(token);
+            }
+            // The person cut the line to put it here: one of the two moves holds.
+            if side == Side::Outside
+                && keys.difference(&had).any(|key| is_page(key))
+                && planted_faults::fault!(
+                    "holon-file-sync::judge-a-line-pasted-elsewhere-stays-where-holon-moved-it-too",
+                    true,
+                    false
+                )
+                && let Some(old_page) = self.stay_with_the_move.remove(token)
+            {
+                self.remove(token, &old_page, side, &BTreeSet::new());
             }
             let entry = self.tokens.entry(token.clone()).or_default();
             let gone = entry.at.is_empty() && entry.gone_by == Some(Side::Holon);
             if gone && side == Side::Outside && !is_word(token) {
                 self.came_back.insert(token.clone());
             }
-            entry.at.extend(keys.difference(&had).cloned());
+            match unwanted.get(token) {
+                None if keys.is_subset(&had) => {}
+                None => {
+                    entry.at.extend(keys.difference(&had).cloned());
+                    // The question was not about the word at this place.
+                    entry.may_go = false;
+                }
+                Some(why) if is_word(token) && !keys.is_subset(&had) => {
+                    *self.excused.entry(why).or_default() += 1;
+                }
+                Some(_) => {}
+            }
+        }
+        for (name, token) in self.tokens.iter_mut().filter(|(_, token)| token.asked) {
+            for page in token.at.intersection(&answered) {
+                token.may_go = planted_faults::fault!(
+                    "holon-file-sync::judge-a-word-pasted-elsewhere-goes-with-the-answer",
+                    !new.contains_key(name),
+                    !new.get(name).is_some_and(|keys| keys.contains(page))
+                );
+            }
+        }
+        if side == Side::Holon {
+            // One of two went to the page of the other one: both still stand.
+            for (word, had) in &pages {
+                let token = self.tokens.get_mut(word).expect("a word of the store");
+                if stands.get(word) == stood.get(word) {
+                    token.more += had.saturating_sub(token.pages());
+                }
+            }
         }
     }
 
-    fn remove(&mut self, token: &str, key: &str, side: Side) {
+    /// CARRIEDOLDWORD1987: Holon replaced the word, and the person only carried
+    /// its line, with the text that both sides had seen.
+    fn only_carried(&self, word: &str, keys: &BTreeSet<String>, new: &View) -> bool {
+        let replaced = |t: &Token| t.at.is_empty() && t.gone_by == Some(Side::Holon) && !t.copied;
+        let has = |text: &str| word_list(text).iter().any(|w| w == word);
+        let carried = |line: &Line| {
+            let Some(id) = &line.id else { return false };
+            let cut = |(_, was): &(String, Line)| was.id == line.id && was.text == line.text;
+            let stands = |t: &[Touch; 2]| !t[Side::Holon as usize].gone;
+            self.left_file.iter().any(cut)
+                && self.touched.get(id).is_some_and(stands)
+                && self.texts.get(id).is_some_and(|texts| {
+                    let holon = texts.sides[Side::Holon as usize].as_ref();
+                    texts.base == line.text && holon.is_some_and(|text| !has(text))
+                })
+        };
+        is_word(word)
+            && self.tokens.get(word).is_some_and(replaced)
+            && (keys.iter().flat_map(|key| &new[key]))
+                .filter(|line| has(&line.text))
+                .all(carried)
+    }
+
+    /// The line of a word that Holon replaced comes into the file of `keys` and
+    /// still stands in another one: the person can cut it there later.
+    fn pasted_before_the_cut<'a>(
+        &mut self,
+        word: &str,
+        keys: impl Iterator<Item = &'a String>,
+        new: &View,
+    ) {
+        let replaced = |t: &Token| t.at.is_empty() && t.gone_by == Some(Side::Holon) && !t.copied;
+        if !self.tokens.get(word).is_some_and(replaced) {
+            return;
+        }
+        for key in keys.filter(|key| is_page(key)) {
+            for line in &new[key] {
+                let Some(id) = &line.id else { continue };
+                let elsewhere = (new.iter().filter(|(k, _)| is_page(k) && *k != key))
+                    .any(|(_, lines)| lines.iter().any(|l| l.id.as_ref() == Some(id)));
+                let as_both_saw = self.texts.get(id).is_some_and(|t| t.base == line.text);
+                if elsewhere && as_both_saw && word_list(&line.text).iter().any(|w| w == word) {
+                    let line = (id.clone(), key.clone());
+                    (self.pasted_replaced.entry(line).or_default()).insert(word.into());
+                }
+            }
+        }
+    }
+
+    /// CARRIEDOLDWORD1987 with the paste first: the line has left the other file
+    /// now, so the person only carried the words that Holon had replaced.
+    fn cut_after_the_paste(&mut self, new: &View) {
+        let stands = |id: &String, page: &dyn Fn(&String) -> bool| {
+            (new.iter().filter(|(key, _)| is_page(key) && page(key)))
+                .any(|(_, lines)| lines.iter().any(|l| l.id.as_ref() == Some(id)))
+        };
+        let lines = std::mem::take(&mut self.pasted_replaced);
+        for ((id, key), words) in lines {
+            if stands(&id, &|page| *page != key) {
+                self.pasted_replaced.insert((id, key), words);
+            } else if stands(&id, &|page| *page == key) {
+                for word in &words {
+                    let token = self.tokens.get_mut(word).expect("a word of a file");
+                    self.carried_old_words += u64::from(token.at.remove(&key));
+                    if token.at.is_empty() {
+                        token.gone_by = Some(Side::Holon);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Holon changed `old` to `new` while the files showed `files`.
+    pub fn pastes_changed(&mut self, files: &View, old: &View, new: &View) {
+        let has = |lines: &[Line], id: &Option<String>| lines.iter().any(|l| l.id == *id);
+        for (page, lines) in old {
+            let Some(shown) = files.get(page) else {
+                continue;
+            };
+            let stay = new.get(page).map_or(&[][..], Vec::as_slice);
+            let same = |l: &Line| stay.iter().any(|s| s.id == l.id && s.text == l.text);
+            for line in lines.iter().filter(|l| !same(l) && !has(shown, &l.id)) {
+                let originals = (shown.iter())
+                    .filter(|l| l.text == line.text && l.id.is_some() && !has(lines, &l.id));
+                self.changed_pastes.extend(
+                    originals.map(|l| (page.clone(), l.id.clone().unwrap(), l.text.clone())),
+                );
+            }
+        }
+    }
+
+    fn originals_for_pastes(&mut self, old: &View, new: &View) {
+        let shows = |view: &View, (page, id, _): &Paste| {
+            (view.get(page)).is_some_and(|ls| ls.iter().any(|l| l.id.as_ref() == Some(id)))
+        };
+        for paste in self.changed_pastes.clone() {
+            match (shows(old, &paste), shows(new, &paste)) {
+                (true, false) => _ = self.pastes_out.insert(paste),
+                (false, true) => {
+                    self.changed_pastes.remove(&paste);
+                    let (page, id, text) = &paste;
+                    let same = |l: &Line| l.id.as_ref() == Some(id) && l.text == *text;
+                    if self.pastes_out.remove(&paste) && new[page].iter().any(same) {
+                        let words = word_list(text).into_iter();
+                        (self.in_place_of_its_paste).extend(words.map(|w| (w, page.clone())));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Holon looked at the file of this page.
+    pub fn file_was_read(&mut self, page: &str) {
+        self.pastes_out.retain(|(of, ..)| of != page);
+    }
+
+    /// A program brings `lines` as the whole text of `page`. Holon had put some
+    /// of them back into the file, so [`Self::did`] sees no change of them.
+    /// Returns whether a program had taken one of them out before.
+    pub fn brings_again(&mut self, page: &str, lines: &[Line]) -> bool {
+        let mut again = false;
+        for name in tokens(&View::from([(page.into(), lines.to_vec())])).keys() {
+            let token = self.tokens.get_mut(name).expect("a word of a file");
+            if token.at.is_empty() && token.gone_by == Some(Side::Outside) {
+                token.at.insert(page.into());
+                again = true;
+            }
+        }
+        again
+    }
+
+    /// The words of `off` that a person typed over in these lines go along with
+    /// no line: Holon moved the old text, and the person's one stands.
+    pub fn typed_over_go(&mut self, lines: &View, off: &BTreeSet<String>) {
+        for line in lines.values().flatten() {
+            let texts = line.id.as_ref().and_then(|id| self.texts.get(id));
+            let Some(typed) = texts.and_then(|t| t.sides[Side::Outside as usize].as_ref()) else {
+                continue;
+            };
+            let typed = word_list(typed);
+            for word in word_list(&line.text) {
+                if off.contains(&word) && !typed.contains(&word) {
+                    self.tokens.get_mut(&word).unwrap().at.clear();
+                }
+            }
+        }
+    }
+
+    /// A person edited the line `was` in one file, which has the text `now`. Holon
+    /// moved this line since the last rest, and its new file showed the old words
+    /// too: they went from both. Returns how many.
+    pub fn edited_beside_its_new_place(&mut self, was: &Line, now: &str) -> u64 {
+        let Some(id) = &was.id else { return 0 };
+        let moved = (self.touched.get(id)).is_some_and(|sides| sides[Side::Holon as usize].place);
+        let two = self.tokens.get(id).is_some_and(|line| line.copied);
+        if planted_faults::fault!(
+            "holon-file-sync::judge-a-word-typed-over-at-the-old-place-of-its-line-is-wanted",
+            !moved || two,
+            true
+        ) {
+            return 0;
+        }
+        let now = word_list(now);
+        let mut went = 0;
+        for word in word_list(&was.text).iter().filter(|w| !now.contains(w)) {
+            let token = self.tokens.get_mut(word).expect("a word of a file");
+            if !token.copied && !token.at.is_empty() {
+                token.at.clear();
+                token.gone_by = Some(Side::Outside);
+                went += 1;
+            }
+        }
+        went
+    }
+
+    /// See [`Self::moved_then_deleted`]. Returns the words of the lines that no
+    /// other file showed.
+    fn deleted_in_the_old_file(&mut self, old: &View, new: &View) -> BTreeSet<String> {
+        let mut words = BTreeSet::new();
+        self.moved_then_deleted.retain(|id, how| {
+            *how != MovedThenDeleted::BesideItsOwnFile || !old.contains_key(id) || new.contains_key(id)
+        });
+        let shows = |lines: &[Line], id: &str| lines.iter().any(|l| l.id.as_deref() == Some(id));
+        for (page, was) in old.iter().filter(|(key, _)| is_page(key)) {
+            let is = new.get(page).map_or(&[][..], Vec::as_slice);
+            let mut gone_above = None;
+            let mut unshown = false;
+            for line in was {
+                if gone_above.is_some_and(|depth| line.depth > depth) {
+                    if unshown && line.id.as_ref().is_some_and(|id| !shows(is, id)) {
+                        words.extend(word_list(&line.text));
+                    }
+                    continue;
+                }
+                gone_above = None;
+                let Some(id) = line.id.as_ref().filter(|id| !shows(is, id)) else {
+                    continue;
+                };
+                let moved = (self.touched.get(id)).is_some_and(|t| t[Side::Holon as usize].place);
+                // The stop took the move, so the line stood only here.
+                let moved = moved
+                    && planted_faults::fault!(
+                        "holon-file-sync::judge-a-move-that-a-stop-took-back-still-counts",
+                        self.lost_moves.get(id) != Some(page),
+                        true
+                    );
+                let lives_elsewhere = self.tokens.get(id).is_some_and(|token| {
+                    !token.copied && !token.at.is_empty() && !token.at.contains(page)
+                });
+                if moved && lives_elsewhere {
+                    gone_above = Some(line.depth);
+                    let mut others = new.iter().filter(|(key, _)| is_page(key) && *key != page);
+                    let how = if others.any(|(_, lines)| shows(lines, id)) {
+                        MovedThenDeleted::BesideTheNewFile
+                    } else if planted_faults::fault!(
+                        "holon-file-sync::judge-a-page-with-its-own-file-owes-a-notice-for-its-old-line",
+                        new.contains_key(id),
+                        false
+                    ) {
+                        MovedThenDeleted::BesideItsOwnFile
+                    } else if planted_faults::fault!(
+                        "holon-file-sync::judge-a-deleted-file-owes-a-notice-for-each-moved-line",
+                        !new.contains_key(page),
+                        false
+                    ) {
+                        MovedThenDeleted::WithItsFile
+                    } else {
+                        MovedThenDeleted::Alone
+                    };
+                    unshown = planted_faults::fault!(
+                        "holon-file-sync::judge-the-words-of-a-moved-line-go-with-its-old-file",
+                        !matches!(
+                            how,
+                            MovedThenDeleted::BesideTheNewFile | MovedThenDeleted::BesideItsOwnFile
+                        ),
+                        false
+                    );
+                    if unshown {
+                        words.extend(word_list(&line.text));
+                    }
+                    self.moved_then_deleted.insert(id.clone(), how);
+                } else {
+                    self.moved_then_deleted.remove(id);
+                }
+            }
+            for line in is.iter().filter_map(|l| l.id.as_ref()).filter(|id| !shows(was, id)) {
+                self.moved_then_deleted.remove(line);
+            }
+        }
+        words
+    }
+
+    /// The title that a person typed into the file of a page that is a line now,
+    /// when nobody gave this line another text or name after it.
+    pub fn title_of_line(&self, id: &str) -> Option<&String> {
+        let title = self.typed_titles.get(id)?;
+        let [outside, holon] = &self.names.get(id)?.given;
+        let typed = self.touched.get(id).is_some_and(|sides| sides.iter().any(|t| t.text));
+        (outside.as_ref() == Some(title) && holon.is_none() && !typed).then_some(title)
+    }
+
+    /// `shown`: where this side still has it.
+    fn remove(&mut self, token: &str, key: &str, side: Side, shown: &BTreeSet<String>) {
         let token = self.tokens.get_mut(token).unwrap();
         let was_wanted = !token.at.is_empty();
+        let had_page = token.pages() > 0;
         // The other side moved it, and this one did not see that yet.
-        if !token.at.remove(key) && is_page(key) && !token.copied && token.pages() == 1 {
+        let unseen = planted_faults::fault!(
+            "holon-file-sync::judge-a-moved-line-goes-with-its-old-file",
+            token.at.is_disjoint(shown),
+            true
+        );
+        if !token.at.remove(key) && is_page(key) && !token.copied && token.pages() == 1 && unseen {
             token.at.retain(|key| !is_page(key));
         }
         token.one_went |= token.copied;
-        if token.at.is_empty() && (was_wanted || side == Side::Holon) {
+        if token.at.is_empty() && (was_wanted || token.lost || side == Side::Holon) {
             token.gone_by = Some(side);
             token.may_return = false;
+        } else if planted_faults::fault!(
+            "holon-file-sync::judge-nobody-deleted-a-line-that-a-copy-still-shows",
+            is_page(key) && token.pages() == 0,
+            false
+        ) && planted_faults::fault!(
+            "holon-file-sync::judge-a-line-that-holon-deleted-goes-again-with-its-old-file",
+            had_page,
+            true
+        ) {
+            token.gone_by = Some(side);
         }
     }
 
     fn touch(&mut self, side: Side, old: &View, new: &View) {
-        let (was, is) = (places(old), places(new));
-        for (id, place) in &was {
-            let Some(now) = is.get(id).filter(|now| now.text != place.text) else {
-                continue;
-            };
+        // While Holon moves a line, two files show it: the change is in one.
+        let changed = |page: &String| old.get(page) != new.get(page);
+        let in_changed: BTreeSet<_> = (old.iter())
+            .filter(|(page, _)| is_page(page) && changed(page))
+            .flat_map(|(_, lines)| lines.iter().filter_map(|l| l.id.as_ref()))
+            .collect();
+        let shown = |view: &View| {
+            let (changed, same): (View, View) =
+                (view.clone().into_iter()).partition(|(page, _)| changed(page));
+            let mut shown = places(&same);
+            shown.retain(|id, _| !in_changed.contains(id));
+            shown.extend(places(&changed));
+            shown
+        };
+        let (was, is) = (shown(old), shown(new));
+        let typed = typed_lines(old, new);
+        for (id, [old, now]) in &typed {
             let texts = self.texts.entry(id.clone()).or_default();
             // This side has seen the text of the other one.
-            let seen = texts.sides[1 - side as usize].take_if(|text| *text == place.text);
+            let seen = texts.sides[1 - side as usize].take_if(|text| *text == *old);
             if seen.is_some() || texts.sides == [None, None] {
-                texts.base = place.text.clone();
+                texts.base = old.clone();
             }
-            texts.sides[side as usize] = Some(now.text.clone());
+            texts.sides[side as usize] = Some(now.clone());
         }
         if side == Side::Holon {
             for (id, place) in was.iter().filter(|(id, _)| !is.contains_key(*id)) {
@@ -612,6 +2255,15 @@ impl Ledger {
                 (self.gone_in_holon).extend(words.map(|word| (word, id.clone())));
             }
         }
+        let there = places(new);
+        if side == Side::Holon {
+            let page = |view: &Places, id: &String| view.get(id).map(|p| p.page.clone());
+            let comes = |id: &String| is.contains_key(id) && page(&is, id) != page(&was, id);
+            self.lost_moves.retain(|id, _| !comes(id));
+        }
+        let off = was.keys().filter(|id| !is.contains_key(*id));
+        let off = off.filter(|id| there.contains_key(*id) || new.contains_key(*id));
+        self.deleted_in_one_file.extend(off.cloned());
         let mut mark = |id: &str, set: &dyn Fn(&mut Touch)| {
             set(&mut self.touched.entry(id.into()).or_default()[side as usize])
         };
@@ -625,8 +2277,11 @@ impl Ledger {
         }
         for (id, place) in &was {
             match is.get(id) {
+                None if new.contains_key(id) && !old.contains_key(id) => {
+                    mark(id, &|t| t.place = true)
+                }
                 None => mark(id, &|t| t.gone = true),
-                Some(now) if now.text != place.text => mark(id, &|t| t.text = true),
+                Some(_) if typed.contains_key(id) => mark(id, &|t| t.text = true),
                 Some(_) if same_place(id, &was, &is) => continue,
                 Some(_) => {}
             }
@@ -653,6 +2308,7 @@ impl Ledger {
         }
         for (page, lines) in old.iter().filter(|(key, _)| is_page(key)) {
             match new.get(page) {
+                None if is.contains_key(page) => {}
                 None => mark(page, &|t| t.gone = true),
                 Some(now) if now != lines => {
                     mark(page, &|t| t.below = true);
@@ -684,9 +2340,20 @@ impl Ledger {
 
     /// A person moved the lines of `cut` to another file, with the texts that
     /// `now` has. Returns how many words of `cut` the pasted texts lack: those
-    /// that the store must keep, and those that the store lost at a stop.
-    pub fn moved_with_old_texts(&mut self, cut: &[Line], now: &View) -> [u64; 2] {
-        let mut lacks = [0; 2];
+    /// that the store must keep, those that the store lost at a stop, and those
+    /// of Holon that the old window took (#2082): they stood in `at_paste`, the
+    /// file of the line at the paste, and `synced`, its last sync, lacks them.
+    pub fn moved_with_old_texts(
+        &mut self,
+        cut: &[Line],
+        now: &View,
+        at_paste: &[Line],
+        synced: &[Line],
+    ) -> [u64; 3] {
+        let has = |lines: &[Line], id: &Option<String>, word: &String| {
+            (lines.iter()).any(|l| l.id == *id && word_list(&l.text).contains(word))
+        };
+        let mut lacks = [0; 3];
         for line in cut.iter().filter(|l| l.id.is_some()) {
             for (key, lines) in now.iter().filter(|(key, _)| is_page(key)) {
                 let Some(pasted) = lines.iter().find(|l| l.id == line.id) else {
@@ -696,6 +2363,38 @@ impl Ledger {
                 words.retain(|w| !word_list(&pasted.text).contains(w));
                 lacks[1] += words.intersection(&self.lost_at_a_stop).count() as u64;
                 words.retain(|w| !self.lost_at_a_stop.contains(w));
+                // CARRIEDOLDTEXT1987: Holon replaced it, and nobody typed it again.
+                words.retain(|w| {
+                    let token = &self.tokens[w];
+                    let by_holon = planted_faults::fault!(
+                        "holon-file-sync::judge-a-word-of-a-person-goes-with-a-paste-of-its-line",
+                        token.gone_by == Some(Side::Holon),
+                        true
+                    );
+                    planted_faults::fault!(
+                        "holon-file-sync::judge-a-word-that-holon-replaced-is-wanted-after-a-paste-of-its-line",
+                        !(token.at.is_empty() && by_holon),
+                        true
+                    )
+                });
+                let before = words.clone();
+                words.retain(|w| {
+                    planted_faults::fault!(
+                        "holon-file-sync::judge-a-word-that-landed-is-wanted-after-a-paste-of-an-old-window",
+                        !(self.holon_typed(w)
+                            && planted_faults::fault!(
+                                "holon-file-sync::judge-an-old-window-takes-a-word-that-lands-after-its-paste",
+                                has(at_paste, &line.id, w),
+                                true
+                            )
+                            && !has(synced, &line.id, w)),
+                        true
+                    )
+                });
+                lacks[2] += (before.len() - words.len()) as u64;
+                let id = line.id.as_ref().unwrap();
+                let landed = before.difference(&words).map(|w| (w.clone(), id.clone()));
+                self.landed_words.extend(landed);
                 lacks[0] += words.len() as u64;
                 for word in &words {
                     let token = self.tokens.get_mut(word).expect("a word of a file");
@@ -718,6 +2417,35 @@ impl Ledger {
         }
     }
 
+    /// CUTOFASEENWORD1987: the pasted line is one of its own, so the cut deletes
+    /// this one. `shown` and `now`: its text at the last sync of the file of
+    /// `page` and in the store.
+    pub fn cut_beside_its_copy(&mut self, id: &str, page: &str, shown: &str, now: &str) {
+        let pasted = self.tokens[id].at.iter().any(|key| is_page(key) && key != page);
+        let shown = word_list(shown);
+        if pasted && word_list(now).iter().all(|word| shown.contains(word)) {
+            self.cut_beside_copy.insert(id.into());
+        }
+    }
+
+    /// After each step of Holon.
+    pub fn store_has_again(&mut self, store: impl FnOnce() -> (View, BTreeMap<String, String>)) {
+        if self.came_back.is_empty() {
+            return;
+        }
+        let (store, hidden) = store();
+        let has = tokens(&store);
+        let back = self.came_back.iter().filter(|id| has.contains_key(*id));
+        self.store_had_again.extend(back.cloned());
+        for (page, lines) in store.iter().filter(|(page, _)| self.came_back.contains(*page)) {
+            for id in lines.iter().filter_map(|l| l.id.as_ref()) {
+                if self.came_back.contains(id) && !hidden.contains_key(id) {
+                    self.again_on.insert(id.clone(), page.clone());
+                }
+            }
+        }
+    }
+
     /// The person pasted these lines and did not cut them.
     pub fn second_made(&mut self, lines: &[Line]) {
         let view = View::from([(String::new(), lines.to_vec())]);
@@ -727,18 +2455,49 @@ impl Ledger {
         }
     }
 
+    pub fn copied_out_of(&mut self, page: &str, lines: &[Line]) {
+        let words = lines.iter().flat_map(|line| word_list(&line.text));
+        (self.copied_from).extend(words.map(|word| (word, page.to_string())));
+    }
+
+    /// Holon deleted the page and a person changed its file, so the page comes
+    /// back with the word that the person also copied out of it.
+    fn original_comes_back(&self, word: &str) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-copied-line-does-not-come-back-with-its-page",
+            (self.copied_from.get(word)).is_some_and(|page| {
+                self.contested_now(page) && !self.tokens[word].at.contains(page)
+            }),
+            false
+        )
+    }
+
+    /// How often the word can stand in the store.
+    pub fn times(&self, word: &str) -> usize {
+        self.tokens[word].times() + usize::from(self.original_comes_back(word))
+    }
+
     /// Holon wrote the file of `page` from the text `expected`, and took `off`.
     pub fn cut_while_written(&mut self, page: &str, expected: &[Line], off: &[Line]) {
         let is_cut = |l: &&Line| l.id.is_some() && off.iter().all(|o| o.id != l.id);
         for line in expected.iter().filter(is_cut) {
             self.cut_in_a_slot.push((page.into(), line.clone()));
+            self.deletion_came_off.extend(line.id.clone());
         }
+    }
+
+    /// See [`Ledger::pasted_and_off`].
+    pub fn paste_came_off(&mut self, page: &str, expected: &[Line], off: &[Line]) {
+        let is_new = |l: &&Line| expected.iter().all(|e| e.id != l.id);
+        let pasted = off.iter().filter(is_new).filter_map(|l| l.id.clone());
+        self.pasted_and_off.extend(pasted.map(|id| (id, page.into())));
     }
 
     /// CUTINSLOT1987: such a line stays in its page, and the one that the
     /// person pasted into another file is a line of its own. Returns how many.
     pub fn stays_double(&mut self, store: &View) -> u64 {
         let mut count = 0;
+        let in_old_files = std::mem::take(&mut self.in_old_files);
         for (page, line) in std::mem::take(&mut self.cut_in_a_slot) {
             let id = line.id.as_ref().expect("a line that Holon knows");
             let words = word_list(&line.text);
@@ -751,14 +2510,34 @@ impl Ledger {
                 });
             let other = (store.iter().filter(|(key, _)| **key != page))
                 .any(|(_, lines)| lines.iter().any(|l| l.text == line.text));
-            if !(stays && pasted && other) {
+            // Both places are on this page: the old file is one of its line.
+            let pasted_here = (in_old_files.values()).any(|ids| ids.get(id) == Some(&page));
+            // Holon tells it at once; after its wait the paste can still be the
+            // one place of the line.
+            if stays
+                && planted_faults::fault!(
+                    "holon-file-sync::judge-a-cut-line-beside-its-paste-is-told-only-when-it-is-double",
+                    pasted_here,
+                    false
+                )
+            {
+                self.stays_beside_its_paste.insert(id.clone());
+            }
+            let in_old_file = pasted_here
+                && (store.get(&page).into_iter().flatten())
+                    .any(|l| l.id.as_ref() != Some(id) && l.text == line.text);
+            if !(stays && (pasted && other || in_old_file)) {
                 continue;
             }
             count += 1;
+            if in_old_file {
+                self.stays_beside_its_paste.insert(id.clone());
+            }
             for name in words.iter().chain([id]) {
                 let token = self.tokens.get_mut(name).unwrap();
                 token.at.insert(page.clone());
                 token.copied = true;
+                token.more += usize::from(in_old_file);
             }
             self.may_double.extend(words);
             for left in &mut self.left {
@@ -808,6 +2587,7 @@ impl Ledger {
             &mut self.twins,
             &mut self.unreadable,
             &mut self.new_files,
+            &mut self.renamed_without_id,
         ] {
             let old = std::mem::take(files);
             *files = old.iter().map(|f| new(f).unwrap_or(f).clone()).collect();
@@ -852,12 +2632,131 @@ impl Ledger {
         {
             *must = false;
         }
+        if side == Side::Outside
+            && let Some((_, given)) = self.lines_with_a_title.get_mut(page)
+        {
+            // The rename is the later act.
+            *given = planted_faults::fault!(
+                "holon-file-sync::judge-a-rename-after-the-page-was-a-line-keeps-its-title",
+                Some(name.into()),
+                given.take()
+            );
+        }
         let names = self.names.entry(page.into()).or_default();
-        names.given[side as usize] = Some(name.into());
+        let old = names.given[side as usize].replace(name.into());
+        if side == Side::Outside {
+            names.passed.extend(old);
+            names.exchanged = false;
+        } else {
+            names.titled.extend(old);
+            names.unasked = false;
+        }
         names.apart |= names.heard;
         if side == Side::Holon || is_org() {
             self.touched.entry(page.into()).or_default()[side as usize].text = true;
         }
+    }
+
+    /// The person put another text with this title into the file of the page,
+    /// and Holon had saved the title of the text before it.
+    pub fn title_came_with_a_text(&mut self, page: &str, title: &str) {
+        if planted_faults::fault!(
+            "holon-file-sync::judge-a-switched-text-brings-no-title",
+            false,
+            true
+        ) {
+            return;
+        }
+        let names = self.names.entry(page.into()).or_default();
+        let old = names.given[Side::Holon as usize].replace(title.into());
+        names.titled.extend(old);
+        names.apart = true;
+        names.unasked = true;
+        *self.excused.entry(TITLE_OF_A_SWITCHED_TEXT).or_default() += 1;
+    }
+
+    /// Before a person renames the file of the page, which shows this title.
+    pub fn file_showed(&mut self, page: &str, shown: &str) {
+        let Some(names) = self.names.get_mut(page) else { return };
+        let same = |t: &String| if is_org() { file_name(t) == shown } else { t == shown };
+        let given = names.given[Side::Holon as usize].as_ref();
+        let last = given.or(names.was.as_ref().map(|[_, title]| title));
+        names.unasked |= !is_org() && last.is_some_and(same);
+        let landed = given.is_some_and(same);
+        if landed
+            && planted_faults::fault!(
+                "holon-file-sync::judge-a-title-in-the-file-comes-at-once-with-the-next-name",
+                true,
+                false
+            )
+        {
+            names.heard = true;
+            *self.excused.entry(NAMED_AFTER_THE_TITLE).or_default() += 1;
+        }
+    }
+
+    /// The last title that Holon gave the page.
+    pub fn last_title(&self, page: &str) -> Option<&String> {
+        let names = self.names.get(page)?;
+        let was = names.was.as_ref().map(|[_, title]| title);
+        names.given[Side::Holon as usize].as_ref().or(was)
+    }
+
+    /// Holon asks for no other name of this file: a person gave it the title or
+    /// the name after the last title of Holon.
+    pub fn asks_for_no_name(&self, page: &str) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::judge-each-title-that-gives-no-name-has-a-notice",
+            self.names.get(page).is_some_and(|names| names.unasked),
+            false
+        )
+    }
+
+    /// The person exchanged the name of this file with another one.
+    pub fn name_was_exchanged(&mut self, page: &str) {
+        self.names.entry(page.into()).or_default().exchanged = true;
+    }
+
+    /// EXCHANGEDNAMES1987: the name `file` of an exchange stands, and the page
+    /// lost this title of Holon.
+    pub fn exchange_takes_title(&self, page: &str, file: Option<&str>, title: &str) -> bool {
+        is_org()
+            && self.names.get(page).is_some_and(|names| {
+                let [outside, holon] = &names.given;
+                let of_file = file.is_none_or(|file| outside.as_deref() == Some(file));
+                names.exchanged && of_file && holon.as_deref() == Some(title)
+            })
+    }
+
+    /// Holon gave the page this title for a time since the last rest, so its
+    /// file can have the name.
+    pub fn passed_the_title(&self, page: &str, file: &str) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-title-that-stood-for-a-time-gives-no-file-name",
+            (self.names.get(page)).is_some_and(|n| n.titled.iter().any(|t| file_name(t) == file)),
+            false
+        )
+    }
+
+    /// Before Holon gives the page another title than `title`.
+    pub fn had_the_title(&mut self, page: &str, title: &str) {
+        let names = self.names.entry(page.into()).or_default();
+        let first = names.was.is_none() && names.given[Side::Holon as usize].is_none();
+        if first
+            && planted_faults::fault!(
+                "holon-file-sync::judge-the-first-title-of-a-page-gives-no-file-name",
+                true,
+                false
+            )
+        {
+            names.first_title = Some(title.into());
+        }
+    }
+
+    /// The page began with this title since the last rest.
+    pub fn began_with_the_name(&self, page: &str, file: &str) -> bool {
+        let first = self.names.get(page).and_then(|n| n.first_title.as_deref());
+        first.is_some_and(|title| file_name(title) == file)
     }
 
     /// Holon saved the file of the page under this name: `true` when a person
@@ -924,7 +2823,7 @@ impl Ledger {
                 Some(title) => end(&title, file_name(&title), false),
                 None => end(holon, of_holon, true),
             }
-        } else if of_holon == file_name(base) {
+        } else if of_holon == file_name(base) || only_spelled(of_holon, file_name(base)) {
             end(holon, outside, false)
         } else {
             end(holon, of_holon, true)
@@ -943,7 +2842,7 @@ impl Ledger {
         let [file, title] = names.was.as_ref()?;
         let last = holon.as_ref().unwrap_or(title);
         let lost = outside.as_ref().is_some_and(|name| name != file)
-            && file_name(last) == file
+            && (file_name(last) == file || only_spelled(last, file))
             && last != file
             && last != now;
         lost.then(|| (last.clone(), holon.is_some()))
@@ -956,13 +2855,15 @@ impl Ledger {
             let was = names.was.as_ref().map(|[_, title]| title);
             let had = [holon.as_ref(), was].contains(&Some(title));
             let of_file = (names.was.as_ref()).is_some_and(|[file, _]| file_name(title) == file);
+            let spelled = names.was.as_ref().is_some_and(|[file, _]| only_spelled(title, file));
             is_org()
-                && file_name(title) != title
-                && (had && of_file && outside.is_some()
+                && (file_name(title) != title || spelled)
+                && (had && (of_file || spelled) && outside.is_some()
                     || !names.also.is_empty() && (had || names.also.contains(title)))
         });
         let put_at = self.put_at.get(page).is_some_and(|(name, _)| name == title);
         now || put_at
+            || self.exchange_takes_title(page, None, title)
             || self.title_of_older_records(page, title)
             || self.titles_gone.contains(&(page.into(), title.clone()))
     }
@@ -1035,6 +2936,16 @@ impl Ledger {
         was.is_some_and(|[_, old]| old == title)
     }
 
+    /// The file had this name for a time since the last rest, so Holon can have
+    /// read it there.
+    pub fn passed_the_name(&self, page: &str, title: &str) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-name-that-a-file-had-for-a-time-gives-no-title",
+            is_org() && self.names.get(page).is_some_and(|n| n.passed.contains(title)),
+            false
+        )
+    }
+
     /// Both sides gave the page a name since the last rest.
     pub fn both_named(&self) -> BTreeSet<String> {
         let both = self
@@ -1044,28 +2955,84 @@ impl Ledger {
         both.map(|(page, _)| page.clone()).collect()
     }
 
+    /// The pages that such a file shows, or showed when Holon read it last.
+    fn pages_in_unreadable_files(&self, seen: &Seen) -> BTreeSet<String> {
+        let shows = |path: &String| seen.files.get(path)?.page.as_ref()?.0.clone();
+        let showed = |path: &String| read_outline(seen.known.get(path)?).unwrap().page;
+        (self.unreadable.iter())
+            .flat_map(|path| [shows(path), showed(path)])
+            .flatten()
+            .collect()
+    }
+
     /// After [`Self::accept`]. A file that still waits for the title of its
     /// page can get it at each later time.
     pub fn names_now(&mut self, seen: &Seen) {
+        let unread = self.pages_in_unreadable_files(seen);
+        let settled = |page: &String| {
+            self.unreadable.is_empty()
+                || planted_faults::fault!(
+                    "holon-file-sync::judge-a-name-waits-for-each-file-that-nobody-can-read",
+                    !unread.contains(page) && judge::home(page, seen).is_some(),
+                    false
+                )
+        };
+        let settled: BTreeSet<String> = (self.names.keys().chain(self.put_at.keys()))
+            .chain(seen.titles.keys())
+            .chain(self.titles_gone.iter().map(|(page, _)| page))
+            .filter(|page| settled(page))
+            .cloned()
+            .collect();
         if !self.unreadable.is_empty() {
-            return;
+            let given = |page: &&String| {
+                (self.names.get(*page)).is_some_and(|n| n.given.iter().any(Option::is_some))
+            };
+            let count = settled.iter().filter(given).count() as u64;
+            *self.excused.entry(NAMED_BESIDE_AN_UNREADABLE_FILE).or_default() += count;
         }
-        self.titles_gone = old_titles(seen).collect();
-        self.put_at
-            .retain(|page, _| seen.store.contains_key(page) && judge::home(page, seen).is_none());
-        self.names.retain(|page, _| seen.store.contains_key(page));
-        for (page, [title, _]) in &seen.titles {
+        self.titles_gone.retain(|(page, _)| !settled.contains(page));
+        (self.titles_gone).extend(old_titles(seen).filter(|(page, _)| settled.contains(page)));
+        self.put_at.retain(|page, _| {
+            !settled.contains(page)
+                || seen.store.contains_key(page) && judge::home(page, seen).is_none()
+        });
+        self.names
+            .retain(|page, _| !settled.contains(page) || seen.store.contains_key(page));
+        for (page, [title, _]) in seen.titles.iter().filter(|(page, _)| settled.contains(*page)) {
             let names = self.names.entry(page.clone()).or_default();
             let Some(home) = judge::home(page, seen) else {
                 names.also.extend(names.was.take().into_iter().flatten());
                 names.also.insert(title.clone());
                 continue;
             };
+            let outside = names.given[Side::Outside as usize].take();
+            let waits = outside.filter(|name| {
+                is_org()
+                    && names.given[Side::Holon as usize].is_none()
+                    && name == judge::stem(&home)
+                    && file_name(title) != name
+                    && judge::asks_about_an_emptied_file(&home, seen)
+                    && planted_faults::fault!(
+                        "holon-file-sync::judge-the-name-of-an-emptied-file-ends-with-a-rest",
+                        true,
+                        false
+                    )
+            });
+            *self.excused.entry(NAME_WAITS_FOR_AN_ANSWER).or_default() += u64::from(waits.is_some());
             *names = Names {
                 was: Some([judge::stem(&home).into(), title.clone()]),
+                given: [waits, None],
+                unasked: names.unasked,
                 ..Names::default()
             };
-            if judge::waits_for_its_name(&home, seen) {
+            let refused = is_org()
+                && super::names::takes_no_disk(title)
+                && planted_faults::fault!(
+                    "holon-file-sync::judge-a-long-title-waits-for-no-name-after-a-rest",
+                    judge::tells_no_name(page, &home, seen),
+                    false
+                );
+            if refused || judge::waits_for_its_name(&home, seen) {
                 names.given[Side::Holon as usize] = Some(title.clone());
             }
         }
@@ -1103,6 +3070,39 @@ impl Ledger {
             })
             .find(|(page, lines)| free(page) && of(lines))
             .map(|(page, _)| page.clone())
+            .or_else(|| {
+                let emptied = own_name.is_none() && self.emptied.contains(&key);
+                emptied.then(|| self.page_of_emptied(&key, |page| named(page) == 0, store))?
+            })
+    }
+
+    /// EMPTIEDBEFOREIDS1987: a person took all lines out of a new file after
+    /// Holon read it, so the page that Holon made has words of no file but this.
+    fn page_of_emptied(
+        &self,
+        key: &str,
+        in_no_file: impl Fn(&String) -> bool,
+        store: &View,
+    ) -> Option<String> {
+        if planted_faults::fault!(
+            "holon-file-sync::judge-an-emptied-new-file-never-had-a-page",
+            false,
+            true
+        ) {
+            return None;
+        }
+        let of_another = |word: &String| {
+            let token = self.tokens.get(word);
+            token.is_some_and(|t| t.at.iter().any(|at| at.starts_with(NEW) && at != key))
+        };
+        let of = |lines: &Vec<Line>| {
+            let words = Vec::from_iter(lines.iter().flat_map(|l| word_list(&l.text)));
+            words.iter().any(|w| self.cut.contains(&(w.clone(), key.into())))
+                && !words.iter().any(of_another)
+        };
+        (store.iter())
+            .find(|(page, lines)| !self.tokens.contains_key(*page) && in_no_file(page) && of(lines))
+            .map(|(page, _)| page.clone())
     }
 
     /// See [`Ledger::same_path`].
@@ -1115,6 +3115,21 @@ impl Ledger {
     pub fn both_made(&mut self, page: &str) {
         let sides = self.touched.entry(page.into()).or_default();
         sides[Side::Outside as usize].below = true;
+    }
+
+    /// RENAMEDBEFOREIDS1987: Holon made one more page of the file at its new
+    /// name. The words that this page shows are wanted there, the others stay at
+    /// the page of the old name.
+    pub fn has_a_page_of_its_new_name(&mut self, path: &str, page: &str, store: &View) {
+        let old = self.adopted.insert(path.into(), page.into()).expect("a page of the old name");
+        let shown: BTreeSet<_> = store[page].iter().flat_map(|l| word_list(&l.text)).collect();
+        for (_, token) in self.tokens.iter_mut().filter(|(word, _)| shown.contains(*word)) {
+            if token.at.remove(&old) {
+                token.at.insert(page.into());
+            }
+        }
+        self.tokens.entry(page.into()).or_default().at.insert(page.into());
+        self.taken.insert(old);
     }
 
     /// Holon made this page of the new file. The other new files that name the
@@ -1149,9 +3164,9 @@ impl Ledger {
         token.at.insert(page.into());
     }
 
-    /// Holon wrote `page` over the file `name` of another page. Returns whether
-    /// this file was only a copy. `renamed`: the file of `page` has another
-    /// name now, so nobody replaced it, and the page can keep both names.
+    /// Holon wrote `page` over the file `name` of another page. Returns whether this
+    /// file was only a copy. `renamed`: the file of `page` has another name now,
+    /// so nobody replaced it, and the page can keep both names.
     pub fn stands_again(&mut self, page: &str, name: &str, renamed: bool) -> bool {
         if renamed {
             self.can_be_called(page, [judge::stem(name).to_string()]);
@@ -1162,10 +3177,42 @@ impl Ledger {
         self.copies.remove(name)
     }
 
+    /// Holon moved the file of a page to the path of a copy that it had taken off.
+    /// Returns whether a copy had been there.
+    pub fn holon_moved(&mut self, from: &str, to: &str) -> bool {
+        !self.copies.contains(from)
+            && planted_faults::fault!(
+                "holon-file-sync::judge-a-path-stays-a-copy-after-holon-moved-a-page-there",
+                self.copies.remove(to),
+                false
+            )
+    }
+
+    /// The words that nobody wants but at this copy.
+    pub fn words_only_in(&self, copy: &str, is: impl Fn(&str) -> bool) -> Vec<String> {
+        let key = BTreeSet::from([copy_key(copy)]);
+        let only = |(name, token): &(&String, &Token)| {
+            token.at == key && is_word(name) && is(name)
+        };
+        self.tokens.iter().filter(only).map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Holon took these words away, and the last copy only showed them still.
+    pub fn stay_replaced(&mut self, words: &[String]) {
+        for word in words {
+            let token = self.tokens.get_mut(word).expect("a word of the copy");
+            token.at.clear();
+            token.gone_by = Some(Side::Holon);
+        }
+    }
+
     /// The person took the file of the page away, and only this copy is left:
     /// it gets the page, and no line goes because the copy lacks it
-    /// (OLDCOPY1987, rule c).
-    pub fn only_the_copy_is_left(&mut self, page: &str, copy: &str) {
+    /// (OLDCOPY1987, rule c). `renamed`: what the store has, when the copy has
+    /// the text of the last sync. Then a line that Holon deleted since goes;
+    /// from an older copy it comes back.
+    pub fn only_the_copy_is_left(&mut self, page: &str, copy: &str, renamed: Option<&View>) {
+        let in_store = renamed.map(tokens);
         assert!(self.copies.remove(copy), "{copy} is no copy");
         self.can_be_called(page, [judge::stem(copy).to_string()]);
         self.contested.insert(page.into());
@@ -1175,10 +3222,207 @@ impl Ledger {
         }
         for (name, token) in &mut self.tokens {
             if token.at.remove(&copy_key(copy)) {
-                token.at.insert(page.into());
                 self.contested.insert(name.clone());
+                if in_store.as_ref().is_some_and(|has| !has.contains_key(name)) {
+                    token.gone_by = Some(Side::Holon);
+                    continue;
+                }
+                let deleted = (self.touched.get(name))
+                    .is_some_and(|by| by[Side::Holon as usize].gone)
+                    || planted_faults::fault!(
+                        "holon-file-sync::judge-a-rest-forgets-a-deletion-before-the-last-copy",
+                        token.gone_by == Some(Side::Holon),
+                        false
+                    );
+                let back = planted_faults::fault!(
+                    "holon-file-sync::judge-a-deleted-line-comes-back-from-the-last-copy",
+                    token.at.is_empty() && deleted && !is_word(name),
+                    false
+                );
+                if back {
+                    self.came_back.insert(name.clone());
+                }
+                token.at.insert(page.into());
             }
         }
+    }
+
+    /// Holon took the file of a page off that is a line of `on` now, and only
+    /// this edited copy is left: what it shows goes to the line.
+    pub fn the_copy_of_a_line_is_left(&mut self, on: &str, copy: &str) {
+        assert!(self.copies.remove(copy), "{copy} is no copy");
+        self.both_left(on);
+        for (name, token) in &mut self.tokens {
+            if token.at.remove(&copy_key(copy)) {
+                self.contested.insert(name.clone());
+                token.at.insert(on.into());
+            }
+        }
+    }
+
+    /// `file`: what Holon knew of the deleted file of the page.
+    pub fn went_beside_copy(&mut self, page: &str, file: &[Line], copy: &[Line]) {
+        let [file, copy] =
+            [file, copy].map(|lines| tokens(&View::from([(page.to_string(), lines.to_vec())])));
+        let lacks = file.into_keys().filter(|name| !copy.contains_key(name));
+        self.went_beside_copy.insert(page.into(), lacks.collect());
+    }
+
+    /// The only file of the page has another name, or it went too: what it lacks
+    /// the person deleted with the newer one.
+    pub fn copy_stands_for_the_file(&mut self, page: &str) {
+        if let Some(lacks) = self.went_beside_copy.remove(page) {
+            self.replaced_by_copy.insert(page.into(), lacks);
+        }
+    }
+
+    /// REPLACEDBYCOPY1987.
+    pub fn went_for_a_copy(&self, name: &str) -> bool {
+        let at = &self.tokens[name].at;
+        (self.replaced_by_copy.iter())
+            .any(|(page, lacks)| planted_faults::fault!(
+"holon-file-sync::judge-each-word-goes-for-an-older-copy",
+lacks.contains(name),
+true
+) && at.iter().eq([page]))
+    }
+
+    /// `copied`: the copy when it was made; `copy`: what it shows now.
+    pub fn deleted_in_the_copy(&mut self, page: &str, copied: &[Line], copy: &[Line]) {
+        let [copied, copy] =
+            [copied, copy].map(|lines| tokens(&View::from([(page.to_string(), lines.to_vec())])));
+        let went = copied.into_keys().filter(|name| !copy.contains_key(name));
+        self.deleted_in_copy.insert(page.into(), went.collect());
+    }
+
+    pub fn went_in_the_copy(&self, name: &str) -> bool {
+        let at = &self.tokens[name].at;
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-line-deleted-in-the-copy-of-a-deleted-file-is-lost",
+            (self.deleted_in_copy.iter())
+                .any(|(page, went)| went.contains(name) && at.iter().eq([page])),
+            false
+        )
+    }
+
+    pub fn file_was_deleted(&mut self, page: &str, shown: &[Line]) {
+        let shown = tokens(&View::from([(page.to_string(), shown.to_vec())]));
+        (self.shown_as_deleted).insert(page.into(), shown.into_keys().collect());
+    }
+
+    /// UNDOLINE1987: these lines are back on `page` after a job saw them gone.
+    pub fn undone_after_a_look(&mut self, page: &str, back: &[Line], has_file: bool) {
+        let mut back = tokens(&View::from([(page.to_string(), back.to_vec())]));
+        back.remove(page);
+        self.undone_after_look.extend(back.keys().cloned());
+        if let Some(shown) = self.shown_as_deleted.get(page).filter(|_| !has_file) {
+            let with_it = back.into_keys().filter(|name| shown.contains(name));
+            (self.undone_without_file.entry(page.into()).or_default()).extend(with_it);
+        }
+    }
+
+    /// UNDOBESIDEDELETE1987: these lines are back on `page`. `synced`: the page
+    /// in the saved record; `file`: what its file shows.
+    pub fn undone_beside(&mut self, page: &str, back: &[Line], synced: &[Line], file: &[Line]) {
+        let of = |lines: &[Line]| BTreeSet::from_iter(lines.iter().flat_map(names_of_line));
+        let (synced, file) = (of(synced), of(file));
+        for line in back {
+            let mut names = names_of_line(line);
+            names.retain(|name| {
+                self.out_by_person.contains(name) && synced.contains(name) && !file.contains(name)
+            });
+            if !names.is_empty() {
+                self.beside_a_deletion.push((page.into(), names));
+            }
+        }
+    }
+
+    /// At a rest: such a line went as a whole, or it lives and nothing excuses
+    /// its end any more. Returns how many went and how many live.
+    pub fn end_beside_an_undo(&mut self, store: &View) -> [u64; 2] {
+        let store = tokens(store);
+        let mut count = [0, 0];
+        for (page, names) in std::mem::take(&mut self.beside_a_deletion) {
+            let lives = names.iter().any(|name| store.contains_key(name));
+            count[usize::from(lives)] += 1;
+            for name in names.into_iter().filter(|_| !lives) {
+                let token = self.tokens.get_mut(&name).expect("a token of the store");
+                if token.at.remove(&page) {
+                    token.gone_by = Some(Side::Outside);
+                    self.went_beside_an_undo.insert(name);
+                }
+            }
+        }
+        count
+    }
+
+    /// The file got another name before Holon wrote an id into it, and it has a
+    /// page of its new path now.
+    pub fn went_with_a_name(&self, id: &str, seen: &Seen) -> bool {
+        let at = &self.tokens[id].at;
+        let shown = planted_faults::fault!(
+            "holon-file-sync::judge-each-id-goes-with-a-renamed-new-file",
+            (self.files_since_rest.iter().flatten())
+                .flat_map(|view| view.values().flatten())
+                .any(|line| line.id.as_deref() == Some(id)),
+            false
+        );
+        let is_new_page = |path: &String| {
+            let old = self.adopted.get(path)?;
+            let (now, _) = seen.files.get(path)?.page.as_ref()?;
+            let now = now.as_ref()?;
+            let went = at.iter().eq([old]) && !seen.store.contains_key(old);
+            Some(went && now != old && seen.store.contains_key(now))
+        };
+        !shown && (self.renamed_without_id.iter()).any(|path| is_new_page(path) == Some(true))
+    }
+
+    /// The person deleted the file that still showed it, and the page went.
+    pub fn went_with_its_file(&self, name: &str, seen: &Seen) -> bool {
+        let at = &self.tokens[name].at;
+        (self.undone_without_file.iter()).any(|(page, names)| {
+            planted_faults::fault!(
+"holon-file-sync::judge-each-word-goes-with-a-page-of-an-undo",
+names.contains(name),
+true
+) && at.iter().eq([page]) && !seen.store.contains_key(page)
+        })
+    }
+
+    /// UNDOLINE1987: these lines are back on `page`, and no job saw them gone.
+    /// What the last sync had and a person took out of the file stays out.
+    /// What the person carried to another file is wanted there. Returns how many
+    /// words and ids stay out.
+    pub fn undone_unseen(
+        &mut self,
+        page: &str,
+        back: &[Line],
+        synced: &[Line],
+        files: &View,
+    ) -> u64 {
+        let of = |lines: &[Line]| tokens(&View::from([(page.to_string(), lines.to_vec())]));
+        let file = of(files.get(page).map_or(&[], Vec::as_slice));
+        let synced = of(synced);
+        let mut others = files.clone();
+        others.retain(|key, _| key != page && !key.starts_with(COPY));
+        let others = tokens(&others);
+        let mut stays_out = 0;
+        for name in of(back).keys().filter(|name| *name != page) {
+            if synced.contains_key(name) && !file.contains_key(name) {
+                let token = self.tokens.get_mut(name).expect("a token of the store");
+                if !token.at.remove(page) {
+                    continue;
+                }
+                if let Some(there) = others.get(name) {
+                    token.at.extend(there.iter().cloned());
+                } else {
+                    token.gone_by = Some(Side::Outside);
+                    self.undone_unseen.insert(name.clone());
+                    stays_out += 1;
+                }
+            }
+        }
+        stays_out
     }
 
     /// The file of the page is back before Holon saw that it went. `lines`: of
@@ -1238,12 +3482,47 @@ impl Ledger {
         self.copies.insert(copy.into());
     }
 
+    /// `lost` is what the last save of the store had, `back` what the next start
+    /// finds.
+    pub fn store_went_back(&mut self, lost: &View, back: &View) {
+        let lines = |view: &View| -> BTreeMap<String, (String, String)> {
+            (view.iter())
+                .flat_map(|(page, lines)| lines.iter().map(move |l| (page, l)))
+                .filter_map(|(page, l)| Some((l.id.clone()?, (page.clone(), l.text.clone()))))
+                .collect()
+        };
+        let (lost, back) = (lines(lost), lines(back));
+        let ids = lost.keys().chain(back.keys());
+        self.went_back
+            .extend(ids.filter(|id| lost.get(*id) != back.get(*id)).cloned());
+    }
+
     /// The process ends. `mem` is what the store had, `saved` what the next
     /// start finds, and `files` what the vault has. Returns how many tokens
     /// each excuse takes: words that only the lost store had, and deletions of
-    /// Holon and of a file that only the lost store had.
-    pub fn crash(&mut self, mem: &View, saved: &View, files: &View) -> [u64; 3] {
-        for page in mem.keys().filter(|page| mem.get(*page) != saved.get(*page)) {
+    /// Holon and of a file that only the lost store had. `older`: the next
+    /// start finds a store from before the last save.
+    pub fn crash(&mut self, mem: &View, saved: &View, files: &View, older: bool) -> [u64; 3] {
+        self.shown_to_holon.clear();
+        for (page, line) in saved
+            .iter()
+            .flat_map(|(p, ls)| ls.iter().map(move |l| (p, l)))
+        {
+            let same = |view: &View| {
+                let mut lines = view.values().flatten();
+                lines.any(|l| l.id == line.id && l.text == line.text)
+            };
+            if let Some(id) = line.id.as_ref().filter(|_| !same(mem) && !same(files)) {
+                self.older_lines
+                    .insert((id.clone(), line.text.clone()), None);
+                self.older_pages.insert(page.clone());
+            }
+        }
+        // The files can be newer than a store that looks as Holon left it.
+        let lost = |page: &&String| {
+            mem.get(*page) != saved.get(*page) || (older && mem.get(*page) != files.get(*page))
+        };
+        for page in mem.keys().filter(lost) {
             if self.left[Side::Holon as usize].contains_key(page) {
                 let lines = mem[page].clone();
                 self.left[Side::Outside as usize]
@@ -1251,7 +3530,27 @@ impl Ledger {
                     .or_insert(lines);
             }
         }
-        let pages = saved;
+        self.stopped_in_doubt |= mem != saved;
+        for (page, lines) in saved {
+            let ids = lines.iter().filter_map(|l| l.id.as_ref());
+            let had = |id: &String| {
+                let mut lines = mem.get(page).into_iter().flatten();
+                lines.any(|l| l.id.as_ref() == Some(id))
+            };
+            for id in ids.filter(|id| !had(id)) {
+                let line = (id.clone(), page.clone());
+                let mut shown = (files.iter())
+                    .filter(|(_, lines)| lines.iter().any(|l| l.id.as_ref() == Some(id)))
+                    .peekable();
+                if shown.peek().is_some() && shown.all(|(on, _)| on != page) {
+                    self.moved_off_older_page.insert(line.clone());
+                }
+                self.on_older_page.insert(line);
+            }
+        }
+        self.moved_then_deleted.clear();
+        self.typed_titles.clear();
+        let (pages, pages_before) = (saved, mem);
         let files_have: BTreeSet<_> = files.keys().cloned().collect();
         let [mem, saved, files] = [mem, saved, files].map(tokens);
         for (id, page) in mem.keys().filter(|t| !is_word(t)).filter_map(|id| {
@@ -1283,6 +3582,24 @@ impl Ledger {
                 }
             }
         }
+        let gone = |name: &&String| is_page(name) && !pages.contains_key(*name);
+        self.lost_pages.extend(pages_before.keys().filter(gone).cloned());
+        // The stop took the move, so the deletion was of the line where it stands.
+        for (word, old_page) in std::mem::take(&mut self.stay_with_the_move) {
+            let token = self.tokens.get_mut(&word).expect("a word of a file");
+            let stood = |view: &BTreeMap<String, BTreeSet<String>>| {
+                view.get(&word).is_some_and(|at| at.contains(&old_page))
+            };
+            let moved = planted_faults::fault!(
+                "holon-file-sync::judge-a-move-that-had-gone-before-the-stop-went-with-the-store",
+                !stood(&mem),
+                true
+            );
+            if moved && stood(&saved) && token.pages() > 0 {
+                token.at.retain(|key| !is_page(key));
+                token.gone_by = Some(Side::Outside);
+            }
+        }
         let mut excused = [0; 3];
         for (name, token) in &mut self.tokens {
             let [in_mem, in_saved, in_files] = [&mem, &saved, &files].map(|t| t.contains_key(name));
@@ -1291,10 +3608,18 @@ impl Ledger {
             }
             if crash_loses_unsaved(in_mem, in_saved, in_files) && token.pages() > 0 {
                 token.at.retain(|key| !is_page(key));
+                token.lost = true;
                 excused[0] += 1;
             }
+            // The lost store alone had it that one of two went.
+            if token.copied && in_saved {
+                let mut pages: BTreeSet<_> = token.at.iter().filter(|key| is_page(key)).collect();
+                pages.extend(saved[name].iter().filter(|key| is_page(key)));
+                token.more = (token.more).max(pages.len() - token.pages().max(1));
+            }
             if token.at.is_empty()
-                && crash_brings_back(token.gone_by, in_mem, in_saved)
+                && (crash_brings_back(token.gone_by, in_mem, in_saved)
+                    || (older && token.gone_by == Some(Side::Holon) && !in_mem && in_files))
                 && !token.may_return
             {
                 token.may_return = true;
@@ -1313,11 +3638,40 @@ impl Ledger {
             }
         }
         self.started_again = true;
+        self.started_since_rest = true;
         self.off_at_start = (pages.iter())
             .filter(|(page, _)| self.taken.contains(*page) && !files_have.contains(*page))
             .map(|(page, lines)| (page.clone(), lines.clone()))
             .collect();
         excused
+    }
+
+    /// The store on the disk has a line as both sides had seen it, and the store
+    /// just `before` the stop had the edit of Holon: the stop took it away,
+    /// unless a file shows it. Returns how many
+    /// edits went. A word that a disk had is still wanted, see `crash`.
+    pub fn edits_lost(&mut self, [before, saved]: [&View; 2], files: &View) -> u64 {
+        let shows = |id: &Option<String>, text: &Option<String>| {
+            let mut lines = files.values().flatten();
+            lines.any(|line| line.id == *id && Some(&line.text) == text.as_ref())
+        };
+        let mut lost = 0;
+        for line in saved.values().flatten() {
+            let Some(id) = &line.id else { continue };
+            let taken = self.taken_by_the_stop(id, before, &line.text);
+            let Some(texts) = self.texts.get_mut(id) else { continue };
+            let [file, holon] = [Side::Outside, Side::Holon].map(|side| &texts.sides[side as usize]);
+            let alone = planted_faults::fault!(
+                "holon-file-sync::judge-an-edit-goes-with-the-store-only-beside-one-of-the-file",
+                true,
+                file.is_some()
+            );
+            if taken && alone && texts.base == line.text && !shows(&line.id, holon) {
+                texts.sides[Side::Holon as usize] = None;
+                lost += 1;
+            }
+        }
+        lost
     }
 
     /// A value that `had` lacks went with the lost store. One that an older
@@ -1345,6 +3699,7 @@ impl Ledger {
             };
             pages.flat_map(with).collect()
         };
+        self.pages_went(old, new);
         let (old, new) = (all(old), all(new));
         let is_in = |all: &[(String, Line)], (page, line): &(String, Line)| {
             all.iter().any(|(p, l)| p == page && l.id == line.id)
@@ -1353,10 +3708,51 @@ impl Ledger {
         self.left_file.extend(left.cloned());
         for (_, line) in new.iter().filter(|l| l.1.id.is_some() && !is_in(&old, l)) {
             let mut before = old.iter().chain(&self.left_file);
-            if before.any(|(_, was)| was.id == line.id && was.text != line.text) {
+            let of_a_window = (line.id.as_ref()).and_then(|id| self.window_texts.get(id));
+            if before.any(|(_, was)| was.id == line.id && was.text != line.text)
+                || of_a_window.is_some_and(|(text, _)| *text == line.text)
+            {
                 self.old_texts.insert(line.id.clone().unwrap());
             }
         }
+    }
+
+    /// One change of a person, also one that [`Ledger::did`] gets in parts, such
+    /// as a git switch: which lines of a page without a file went where.
+    pub fn pages_went(&mut self, old: &View, new: &View) {
+        let pages = |view: &View| -> BTreeSet<String> {
+            view.keys().filter(|key| is_page(key)).cloned().collect()
+        };
+        let (had, has) = (pages(old), pages(new));
+        let page_of = |id: &Option<String>| {
+            has.iter().find(|page| id.is_some() && new[*page].iter().any(|l| l.id == *id))
+        };
+        for page in &had - &has {
+            let changed = |was: &&Line| {
+                let mut now = new.values().flatten();
+                was.id.is_some() && now.any(|l| l.id == was.id && l.text != was.text)
+            };
+            let went = old[&page].iter().filter(changed);
+            (self.went_with_another_text).extend(went.map(|l| (page.clone(), l.clone())));
+        }
+        for lines in (&had - &has).intersection(&self.file_came).map(|page| &old[page]) {
+            for (at, top) in lines.iter().enumerate() {
+                let Some(page) = page_of(&top.id) else { continue };
+                let below = lines[at + 1..].iter().take_while(|l| l.depth > top.depth);
+                let along = below.filter(|l| page_of(&l.id).is_none());
+                self.taken_along.extend(planted_faults::fault!(
+                    "holon-file-sync::judge-a-line-that-another-one-took-along-goes",
+                    along.filter_map(|l| Some((l.id.clone()?, page.clone()))).collect(),
+                    Vec::new()
+                ));
+            }
+        }
+        self.file_came.extend(&has - &had);
+    }
+
+    /// [`Ledger::taken_along`] since the start.
+    pub fn ever_taken_along(&self) -> BTreeSet<(String, String)> {
+        &self.taken_along | &self.along_before
     }
 
     /// Since the last rest, a person cut the line from a file, and Holon gave
@@ -1367,6 +3763,18 @@ impl Ledger {
             .iter()
             .any(|(_, line)| line.id.as_deref() == Some(id))
             && self.touched.get(id).is_some_and(typed)
+    }
+
+    /// Since the last rest, a person cut the line from a file that never showed
+    /// a word that Holon had typed into it: `text` is the line in the store.
+    pub fn cut_without_a_word_of_holon(&self, id: &str, text: &str) -> bool {
+        (self.left_file.iter())
+            .filter(|(_, line)| line.id.as_deref() == Some(id))
+            .any(|(_, line)| {
+                let shown = word_list(&line.text);
+                (word_list(text).iter())
+                    .any(|w| self.typed_in_holon.contains(w) && !shown.contains(w))
+            })
     }
 
     /// The same, or Holon changed something below the line: it stays on its
@@ -1408,37 +3816,97 @@ impl Ledger {
     }
 
     /// Holon deleted the line, and the files before and after the changes of the
-    /// person say that only its neighbours moved. One that went along
-    /// with a line above it counts only when Holon deleted that one too.
-    pub fn only_neighbours_moved(&self, id: &str) -> bool {
-        let Some([was, is]) = self.files_since_rest.as_ref() else {
-            return false;
-        };
-        let (was, is) = (places(was), places(is));
+    /// person have it with one text. Whether it moved there, or went along with
+    /// a line above it that Holon deleted too (MOVEDORDER1987).
+    fn deleted_and_moved(&self, id: &str) -> Option<bool> {
         let by_holon =
             |id: &str| (self.touched.get(id)).is_some_and(|sides| sides[Side::Holon as usize].gone);
-        let mut line = id;
-        loop {
-            let (Some(a), Some(b)) = (was.get(line), is.get(line)) else {
-                return false;
-            };
-            if !by_holon(line)
-                || a.text != b.text
-                || a.page != b.page
-                || a.above.last() != b.above.last()
-                || !did_not_move(line, &was, &is)
-            {
-                return false;
+        let [was, is] = self.files_since_rest.as_ref().filter(|_| by_holon(id))?;
+        let (was, is) = (places(was), places(is));
+        let (a, b) = (was.get(id)?, is.get(id)?);
+        let one = a.text == b.text && a.page == b.page;
+        one.then(|| moved_or_went_along(id, &was, &is, &by_holon))
+    }
+
+    pub fn records_went_back(&mut self, store: &View, files: &View) {
+        self.older_records = true;
+        let Some([was, _]) = self.files_since_rest.as_ref() else {
+            return;
+        };
+        let (was, is, store) = (places(was), places(files), places(store));
+        let by_holon =
+            |id: &str| (self.touched.get(id)).is_some_and(|sides| sides[Side::Holon as usize].gone);
+        let was_cut = |id: &str| was.contains_key(id) && !store.contains_key(id) && !by_holon(id);
+        let pasted = |id: &&String| was_cut(id) && moved_or_went_along(id, &was, &is, &was_cut);
+        let pasted = Vec::from_iter(is.keys().filter(pasted).cloned());
+        self.only_lost_records_knew_the_cut.extend(pasted);
+    }
+
+    /// So its deletion holds.
+    pub fn deleted_and_did_not_move(&self, id: &str) -> bool {
+        // An edit of the file keeps a page that Holon deleted, with this line.
+        let page_went = (self.files_since_rest.iter()).any(|[_, is]| {
+            (places(is).get(id)).is_some_and(|line| {
+                (self.touched.get(&line.page))
+                    .is_some_and(|sides| sides[Side::Holon as usize].gone)
+            })
+        });
+        self.deleted_and_moved(id) == Some(false)
+            && !page_went
+            && !planted_faults::fault!(
+                "holon-file-sync::judge-a-line-that-holon-saw-gone-has-only-moved-neighbours",
+                self.seen_gone.contains(id) && !self.seen_gone_with_its_parent(id),
+                false
+            )
+    }
+
+    /// The person cut the line above it, which lives, and it came back below
+    /// that one.
+    pub fn seen_gone_with_its_parent(&self, id: &str) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-line-that-went-and-came-with-its-parent-was-pasted-itself",
+            (self.files_since_rest.iter()).any(|[_, is]| {
+                let above = places(is).get(id).and_then(|line| line.above.last().cloned());
+                above.is_some_and(|up| {
+                    let lives = planted_faults::fault!(
+                        "holon-file-sync::judge-a-line-goes-with-a-parent-that-holon-deleted",
+                        !self.went_in_holon(&up),
+                        true
+                    );
+                    self.seen_gone.contains(&up) && lives
+                })
+            }),
+            false
+        )
+    }
+
+    /// MOVEDORDER1987: Holon deleted a line, and then the person gave it another
+    /// place in one save. They want it, and what went along with it.
+    fn want_deleted_lines_that_moved(&mut self, old: &View, new: &View) {
+        let (was, is) = (places(old), places(new));
+        let deleted = |id: &str| {
+            (self.tokens.get(id)).is_some_and(|t| t.at.is_empty() && t.gone_by == Some(Side::Holon))
+        };
+        let moved =
+            |id: &&String| was.contains_key(*id) && moved_or_went_along(id, &was, &is, &deleted);
+        let wanted = Vec::from_iter(is.keys().filter(moved).cloned());
+        for id in wanted {
+            let place = &is[&id];
+            for name in word_list(&place.text).iter().chain([&id]) {
+                if let Some(token) = self.tokens.get_mut(name)
+                    && token.at.is_empty()
+                    && token.gone_by == Some(Side::Holon)
+                {
+                    token.at.insert(place.page.clone());
+                }
             }
-            line = b.above.last().expect("the page is above each line");
-            if *line == b.page || !by_holon(line) {
-                return true;
-            }
+            self.came_back.insert(id);
+            self.wanted_by_order += 1;
         }
     }
 
-    /// A line with this word that [`Ledger::only_neighbours_moved`] names.
-    pub fn word_beside_a_move(&self, word: &str) -> bool {
+    /// A line with this word that [`Ledger::deleted_and_did_not_move`] names.
+    pub fn word_that_did_not_move(&self, word: &str) -> bool {
         let before = self
             .files_since_rest
             .iter()
@@ -1447,7 +3915,7 @@ impl Ledger {
             word_list(&l.text).iter().any(|w| w == word)
                 && l.id
                     .as_ref()
-                    .is_some_and(|id| self.only_neighbours_moved(id))
+                    .is_some_and(|id| self.deleted_and_did_not_move(id))
         })
     }
 
@@ -1465,23 +3933,103 @@ impl Ledger {
                 continue;
             };
             let words = word_list(&line.text);
+            // Holon can have taken each word of the text that the person carried.
+            let as_cut = |l: &Line| l.text == cut.text && !cut.text.is_empty();
             let is_pasted = |key: &String, l: &Line| {
                 let pasted = word_list(&l.text);
                 let of_the_person =
                     |w: &String| (self.tokens.get(w)).is_some_and(|t| t.at.contains(key));
                 l.text != line.text
-                    && pasted.iter().any(|w| words.contains(w))
-                    && pasted.iter().all(of_the_person)
+                    && (as_cut(l)
+                        || pasted.iter().any(|w| words.contains(w))
+                            && pasted.iter().all(of_the_person))
             };
             let mut others = store.iter().filter(|(key, _)| **key != page);
-            if !others.any(|(key, lines)| lines.iter().any(|l| is_pasted(key, l))) {
+            let Some((at, pasted)) = others.find_map(|(key, lines)| {
+                Some((key, lines.iter().find(|l| is_pasted(key, l))?))
+            }) else {
                 continue;
-            }
+            };
+            if as_cut(pasted) {
+                for word in word_list(&cut.text) {
+                    let token = self.tokens.get_mut(&word).expect("a word of a person");
+                    if token.at.is_empty() && token.gone_by == Some(Side::Holon) {
+                        let stays = (page.clone(), id.clone());
+                        self.replaced_beside.insert(word.clone(), stays);
+                    }
+                    token.at.insert(at.clone());
+                }
+            };
             self.both_stand(&page, &id, words);
             self.stay_beside.insert(id.clone());
             stay.push((page, id));
         }
         stay
+    }
+
+    /// SWITCHBACK1987: a git switch shows a line without a word that the store
+    /// has, and with no word that the store lacks. What a person typed into the
+    /// old file of a line can be on its way into the store: `whole`, the files
+    /// before the switch.
+    pub fn switch_shows_older(&mut self, whole: &View, store: &View, after: &View) {
+        for (page, lines) in after {
+            for line in lines {
+                let Some(id) = &line.id else { continue };
+                let same = |l: &&Line| l.id == line.id;
+                let of_page = || store.get(page).into_iter().flatten().find(same);
+                let held = planted_faults::fault!(
+                    "holon-file-sync::judge-a-line-that-a-git-switch-moves-has-no-older-text",
+                    store.values().flatten().find(same),
+                    of_page()
+                );
+                let old_files = (self.as_lines.iter())
+                    .filter(|(old, (on, _))| on == page && !after.contains_key(*old))
+                    .filter_map(|(old, _)| whole.get(old));
+                let typed = old_files.flatten().find(same).filter(|typed| {
+                    held.is_some_and(|held| {
+                        word_list(&typed.text).len() > word_list(&held.text).len()
+                    })
+                });
+                let held = planted_faults::fault!(
+                    "holon-file-sync::judge-a-word-of-an-old-file-that-a-git-switch-takes-is-not-told",
+                    typed,
+                    None
+                )
+                .or(held);
+                let [old, new] = [Some(line), held].map(|l| l.map(|l| word_list(&l.text)));
+                let (Some(mut old), Some(mut new)) = (old, new) else { continue };
+                old.sort();
+                new.sort();
+                let mut rest = new.iter();
+                if old.len() < new.len() && old.iter().all(|word| rest.any(|w| w == word)) {
+                    let texts = [line.text.clone(), held.unwrap().text.clone()];
+                    self.older_by_switch.insert(id.clone(), texts);
+                } else {
+                    self.older_by_switch.remove(id);
+                }
+            }
+        }
+    }
+
+    /// MOVEUNDONEBYSWITCH1987: Holon moved a line since the last rest, and the
+    /// files that a git switch brings show it on its old page only.
+    pub fn switch_undoes_moves(&mut self, store: &View, before: &View, after: &View) {
+        let has = |view: &View, page: &str, id: &str| {
+            (view.get(page).into_iter().flatten()).any(|l| l.id.as_deref() == Some(id))
+        };
+        let undone = |id: &str| {
+            let here = |view: &View| view.keys().find(|page| has(view, page, id)).cloned();
+            here(store).is_some_and(|home| {
+                has(before, &home, id)
+                    && !has(after, &home, id)
+                    && here(after).is_some_and(|old| is_page(&old))
+            })
+        };
+        let moved = (self.touched.iter())
+            .filter(|(_, sides)| sides[Side::Holon as usize].place)
+            .map(|(id, _)| id.clone());
+        let undone = Vec::from_iter(moved.filter(|id| undone(id)));
+        self.undone_moves.extend(undone);
     }
 
     /// A person moved a line that has no id in the file. Holon can have given
@@ -1546,13 +4094,39 @@ impl Ledger {
         count
     }
 
+    /// A stop lost the last move of the line, and `page`, over which it went, is
+    /// the last one that the store or a file still has it on.
+    pub fn move_was_lost(&mut self, line: &Line, page: &str) {
+        for name in line.id.iter().cloned().chain(word_list(&line.text)) {
+            let Some(token) = self.tokens.get_mut(&name) else {
+                continue;
+            };
+            if !token.copied && token.pages() > 0 {
+                token.at.retain(|key| !is_page(key));
+                token.at.insert(page.into());
+            }
+        }
+        for left in &mut self.left {
+            left.remove(page);
+        }
+    }
+
     pub fn at_rest(&mut self) {
+        let shown = (self.moved_then_deleted.iter())
+            .filter(|(_, how)| {
+                matches!(how, MovedThenDeleted::BesideTheNewFile | MovedThenDeleted::BesideItsOwnFile)
+            });
+        self.deleted_beside_the_new_file.extend(shown.map(|(id, _)| id.clone()));
         self.unreadable_at_rest.clone_from(&self.unreadable);
         let gave_way = Vec::from_iter(self.names.keys().filter(|p| self.name_gave_way(p)).cloned());
         self.contested.extend(gave_way);
+        let moved = |id: &&String| self.deleted_and_moved(id) == Some(true);
+        let moved = Vec::from_iter(self.touched.keys().filter(moved).cloned());
+        self.contested.extend(moved);
         for (id, [a, b]) in self.touched.clone() {
-            if a.meets(b) {
-                if (a.gone && b.place) || (a.place && b.gone) {
+            if self.contested_now(&id) {
+                let on_both = self.deleted_in_one_file.contains(&id);
+                if !on_both && ((a.gone && b.place) || (a.place && b.gone)) {
                     self.moved_and_deleted.insert(id.clone());
                 }
                 self.contested.insert(id);
@@ -1561,37 +4135,177 @@ impl Ledger {
     }
 
     /// The lines of a page that only one side changed since the last rest, when
-    /// the other side did nothing to one of them.
-    pub fn left_by_one_side(&self, page: &str) -> Option<&Vec<Line>> {
+    /// the other side did nothing to one of them. The set: those that it deleted
+    /// in one file while another one showed them.
+    pub fn left_by_one_side(&self, page: &str) -> Option<(&Vec<Line>, BTreeSet<String>)> {
         let [outside, holon] = self.left.each_ref().map(|left| left.get(page));
         let (lines, other) = match (outside, holon) {
+            (Some(_), None)
+                if planted_faults::fault!(
+                    "holon-file-sync::judge-an-act-in-an-older-text-says-how-the-page-stands",
+                    self.show_an_old_text.contains(page),
+                    false
+                ) =>
+            {
+                return None;
+            }
             (Some(lines), None) => (lines, Side::Holon),
             (None, Some(lines)) => (lines, Side::Outside),
             _ => return None,
         };
-        let still = |id: &str| match self.touched.get(id) {
-            Some(sides) => sides[other as usize] == Touch::default(),
-            None => true,
+        let touched = |id: &&str| {
+            (self.touched.get(*id)).is_some_and(|sides| sides[other as usize] != Touch::default())
         };
         let ids = lines.iter().filter_map(|l| l.id.as_deref());
-        ids.chain([page]).all(still).then_some(lines)
+        if touched(&page) {
+            return None;
+        }
+        let touched: BTreeSet<String> = ids.filter(touched).map(Into::into).collect();
+        let beside = planted_faults::fault!(
+            "holon-file-sync::judge-a-page-is-not-checked-beside-a-line-deleted-in-its-old-file",
+            touched.is_subset(&self.deleted_in_one_file),
+            touched.is_empty()
+        );
+        beside.then_some((lines, touched))
+    }
+
+    /// Another page than `page` is to have both lines.
+    pub fn on_another_page_too(&self, a: &str, b: &str, page: &str) -> bool {
+        let [a, b] = [a, b].map(|id| &self.tokens[id].at);
+        a.intersection(b).any(|key| is_page(key) && key != page)
+    }
+
+    /// The user added the line or moved it in Holon since the last rest.
+    pub fn placed_in_holon(&self, id: &str) -> bool {
+        (self.touched.get(id)).is_some_and(|by| by[Side::Holon as usize].place)
+    }
+
+    /// The words that a person took out of a line in its file, before Holon moves
+    /// this line to another page: the move is no wish to have them again. Only words
+    /// that stood at a rest: the records with them are saved. When the whole line
+    /// went, the move wants the line again, and its words with it.
+    fn moved_after_it_was_taken_off(
+        &self,
+        lines: &View,
+        old: &BTreeMap<String, BTreeSet<String>>,
+        new: &BTreeMap<String, BTreeSet<String>>,
+    ) -> BTreeSet<String> {
+        let moves = |(word, keys): &(&String, &BTreeSet<String>)| {
+            let now = new.get(*word);
+            now.is_some_and(|now| keys.is_disjoint(now) && now.len() == keys.len())
+        };
+        let is_off = |id: &String| {
+            (self.tokens.get(id)).is_some_and(|t| t.at.is_empty() && t.gone_in_a_file())
+        };
+        let went_with_its_line = |word: &String| {
+            planted_faults::fault!(
+                "holon-file-sync::judge-a-word-that-went-with-its-line-is-not-wanted-after-a-move",
+                (lines.values().flatten())
+                    .any(|l| l.id.as_ref().is_some_and(is_off) && word_list(&l.text).contains(word)),
+                false
+            )
+        };
+        // The person took out one word and left the second one.
+        let second = |t: &Token| {
+            planted_faults::fault!(
+                "holon-file-sync::judge-a-copied-word-goes-with-a-moved-line",
+                t.copied && !t.one_went,
+                false
+            )
+        };
+        let taken_off = |word: &String| {
+            let token = self.tokens.get(word);
+            is_word(word)
+                && !went_with_its_line(word)
+                && self.stood_at_rest.contains(word)
+                && token.is_some_and(|t| t.at.is_empty() && t.gone_in_a_file() && !second(t))
+        };
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-move-in-holon-wants-a-word-that-a-person-took-off",
+            old.iter().filter(moves).map(|(word, _)| word.clone()).filter(taken_off).collect(),
+            BTreeSet::new()
+        )
+    }
+
+    /// Limit #2082 at a free path: a file with an older text than `last`, the last
+    /// sync of its page, comes back. What only this sync had goes with it, and what
+    /// Holon has that no sync had is still wanted. Returns how many names and blocks go.
+    pub fn older_text_comes_back(
+        &mut self,
+        page: &str,
+        last: &[Line],
+        now_lines: &[Line],
+    ) -> u64 {
+        let of = |lines: &[Line]| tokens(&View::from([(page.to_string(), lines.to_vec())]));
+        let now = of(now_lines);
+        let mut went = 0;
+        for name in of(last).into_keys().filter(|name| !now.contains_key(name)) {
+            let Some(token) = self.tokens.get_mut(&name) else {
+                continue;
+            };
+            if token.at.remove(page) {
+                went += 1;
+                if token.at.is_empty() {
+                    token.gone_by = Some(Side::Outside);
+                }
+            }
+        }
+        let shown = blocks_of(now_lines);
+        let mut gone = blocks_of(last);
+        gone.retain(|(_, text)| shown.iter().all(|(_, is)| is != text));
+        if let Some(wanted) = self.blocks.get_mut(page) {
+            let stood = wanted.len();
+            planted_faults::fault!(
+                "holon-file-sync::judge-an-older-text-at-a-free-path-keeps-the-blocks",
+                wanted.retain(|block| !gone.contains(block)),
+                ()
+            );
+            went += (stood - wanted.len()) as u64;
+        }
+        went
     }
 
     /// The text that came back lacks what Holon changed since: the page is not
     /// as this text shows it, though only a person did something.
     pub fn shows_an_old_text(&mut self, page: &str) {
         self.left[Side::Outside as usize].remove(page);
+        self.show_an_old_text.insert(page.into());
     }
 
-    /// The line as a person left it in the file of this page since the last rest.
-    pub fn left_in_file(&self, page: &str, id: &str) -> Option<&Line> {
-        let lines = self.left[Side::Outside as usize].get(page)?;
-        lines.iter().find(|line| line.id.as_deref() == Some(id))
+    /// Holon deleted the line since the last rest, also when a file shows it again.
+    pub fn line_went_in_holon(&self, id: &str) -> bool {
+        (self.touched.get(id)).is_some_and(|sides| sides[Side::Holon as usize].gone)
     }
 
     /// A person deleted the line or the page in Holon.
     pub fn holon_deleted(&self, name: &str) -> bool {
         (self.tokens.get(name)).is_some_and(|t| t.at.is_empty() && t.gone_by == Some(Side::Holon))
+    }
+
+    /// A notice told that the page lives, so a person took it away after that.
+    pub fn went_after_its_notice(&mut self, page: &str) {
+        self.tokens.get_mut(page).unwrap().gone_by = Some(Side::Outside);
+    }
+
+    /// Nobody wants this page any more, nor what stands only on it.
+    pub fn goes_with_its_page(&mut self, page: &str) {
+        for (name, token) in &mut self.tokens {
+            token.at.remove(page);
+            if name == page {
+                token.at.clear();
+            }
+        }
+    }
+
+    /// The words that an undo alone put into these lines of a file.
+    pub fn undone_in(&self, lines: &[Line]) -> Vec<String> {
+        let words = lines.iter().flat_map(|line| word_list(&line.text));
+        let is_undone = |word: &String| planted_faults::fault!(
+"holon-file-sync::judge-each-word-of-a-file-that-is-back-was-undone",
+self.undone_unseen.contains(word) && self.tokens[word].at.is_empty(),
+true
+);
+        words.filter(is_undone).collect()
     }
 
     /// A person put the file of the page back. What Holon took away from a line
@@ -1621,7 +4335,12 @@ impl Ledger {
             .filter(|name| !known.is_empty() || name != page)
             .filter(|name| self.holon_deleted(name))
             .collect();
-        self.did(Side::Outside, before, after);
+        let undone = self.undone_in(&after[page]);
+        self.touch(Side::Outside, before, after);
+        self.changed(Side::Outside, before, after, &Unwanted::new());
+        for word in undone {
+            self.tokens.get_mut(&word).unwrap().at.clear();
+        }
         let mut stay_away = 0;
         for name in gone {
             let at = &mut self.tokens.get_mut(&name).unwrap().at;
@@ -1629,6 +4348,43 @@ impl Ledger {
             at.clear();
         }
         stay_away
+    }
+
+    /// The page stayed when its file went, and the file is back as `file`. What the
+    /// person had taken out of it before it went, and no look saw, goes now. A line
+    /// that went as a whole stays when Holon has it (`stored`) in another form than
+    /// the last sync (`known`). Returns how many names went.
+    pub fn taken_out_before(
+        &mut self,
+        page: &str,
+        file: &[Line],
+        known: &[Line],
+        stored: &[Line],
+    ) -> u64 {
+        let shows = tokens(&View::from([(page.to_string(), file.to_vec())]));
+        let mut out = 0;
+        for line in known.iter().filter(|line| line.id.is_some()) {
+            if !file.iter().any(|l| l.id == line.id) && !stored.contains(line) {
+                continue;
+            }
+            for name in names_of_line(line) {
+                if shows.contains_key(&name) || planted_faults::fault!(
+"holon-file-sync::judge-a-file-that-is-back-takes-out-each-word-that-it-lacks",
+!self.out_by_person.contains(&name),
+false
+) {
+                    continue;
+                }
+                let token = self.tokens.get_mut(&name).expect("the last sync had it");
+                if token.at.remove(page) {
+                    out += 1;
+                    if token.at.is_empty() {
+                        token.gone_by = Some(Side::Outside);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The lines of the text that comes back, with their words, that the last
@@ -1721,7 +4477,10 @@ impl Ledger {
     }
 
     pub fn contested(&self, id: &str) -> bool {
-        self.contested.contains(id) || self.contested_now(id) || self.name_gave_way(id)
+        self.contested.contains(id)
+            || self.contested_now(id)
+            || self.name_gave_way(id)
+            || self.deleted_and_moved(id) == Some(true)
     }
 
     fn name_gave_way(&self, page: &str) -> bool {
@@ -1729,9 +4488,44 @@ impl Ledger {
             .is_some_and(|names| names.given_way.is_some())
     }
 
+    pub fn line_was_cut_from_old_text(&mut self, id: String, page: &str, text: &str) {
+        let shown = word_list(text).into_iter().collect();
+        self.shown_in_old_text.insert(id.clone(), shown);
+        self.line_was_cut(id, page);
+    }
+
     pub fn line_was_cut(&mut self, id: String, page: &str) {
         self.cut.insert((id.clone(), page.into()));
         self.news.entry((id, page.into())).or_default();
+    }
+
+    /// The text of a kept copy has an older value of a line that a crash
+    /// brought back into the store.
+    pub fn has_an_older_line(&self, at: &str, text: &str) -> bool {
+        (self.older_lines.iter())
+            .any(|(old, copy)| copy.as_deref().is_none_or(|c| c == at) && shows_old(text, old))
+    }
+
+    /// The text has a line that stands at another place in the older store. For
+    /// a line with an older text [`Ledger::has_an_older_line`] decides alone.
+    pub fn has_a_line_that_went_back(&self, text: &str) -> bool {
+        let older_text = |id: &String| self.older_lines.keys().any(|(of, _)| of == id);
+        (self.went_back.iter()).any(|id| !older_text(id) && text.contains(id.as_str()))
+    }
+
+    /// The copy at `at` was made: no later copy has its older lines as a
+    /// reason.
+    pub fn copy_was_made(&mut self, at: &str, text: &str) {
+        for (old, copy) in &mut self.older_lines {
+            if copy.is_none() && shows_old(text, old) {
+                *copy = Some(at.into());
+            }
+        }
+    }
+
+    /// A crash brought a line back into the page that no file has any more.
+    pub fn has_older_lines(&self, page: &str) -> bool {
+        self.older_pages.contains(page)
     }
 
     /// A person took this text out of a file of the page.
@@ -1758,15 +4552,38 @@ impl Ledger {
         };
         let replaced = self.cut.contains(&(id.into(), page.id().into())) && all_typed();
         self.is_news(id, page.id(), about)
-            && (replaced || self.cut_beside_typed_words(text, page.id()))
+            && (replaced
+                || self.cut_beside_typed_words(text, page.id())
+                || self.cut_beside(text, page.id(), |w| {
+                    (self.shown_in_old_text.get(id)).is_some_and(|shown| !shown.contains(w))
+                }))
     }
 
     /// Some words of the line went from the file, and the others were typed in
     /// Holon.
     pub fn cut_beside_typed_words(&self, text: &str, page: &str) -> bool {
+        self.cut_beside(text, page, |w| self.typed_in_holon.contains(w))
+    }
+
+    fn cut_beside(&self, text: &str, page: &str, is_new: impl Fn(&String) -> bool) -> bool {
         let cut = |word: &String| self.cut.contains(&(word.clone(), page.to_string()));
         let (gone, stay): (Vec<_>, Vec<_>) = word_list(text).into_iter().partition(cut);
-        !gone.is_empty() && !stay.is_empty() && stay.iter().all(|w| self.typed_in_holon.contains(w))
+        !gone.is_empty() && !stay.is_empty() && stay.iter().all(is_new)
+    }
+
+    pub fn replaced_is_told(&mut self, notices: &[Notice]) {
+        let told = |page: &String| {
+            notices.iter().any(|n| {
+                matches!((&n.about, &n.what), (About::Page(p), What::NoFile(WhyNoFile::Replaced { .. }))
+                    if p.id() == page)
+            })
+        };
+        let lines = self.taken_lines.iter().filter(|(page, _)| told(page));
+        let names = lines.map(|(page, lines)| {
+            let view = View::from([(page.clone(), lines.clone())]);
+            (page.clone(), tokens(&view).into_keys().collect())
+        });
+        self.told_replaced = names.collect();
     }
 
     pub fn file_went(&mut self, page: &str) {
@@ -1790,6 +4607,11 @@ impl Ledger {
 
     /// What a notice told is no news any more when the notice goes.
     pub fn notices_are(&mut self, now: &[Notice]) {
+        let old_text = |n: &Notice| match (&n.about, &n.what) {
+            (About::Line(line), What::Overruled(Overruled::OldText)) => Some(line.id().into()),
+            _ => None,
+        };
+        self.told_old_texts = now.iter().filter_map(old_text).collect();
         self.news.retain(|(id, _), by| {
             let tells = |n: &Notice| match &n.what {
                 What::LinesStay(lines) => lines.iter().any(|line| line.id() == id),
@@ -1819,16 +4641,32 @@ impl Ledger {
 
     /// Since the last rest.
     pub fn contested_now(&self, id: &str) -> bool {
-        let meets = |[a, b]: &[Touch; 2]| a.meets(*b);
-        self.touched.get(id).is_some_and(meets)
+        self.touched.get(id).is_some_and(|[outside, holon]| {
+            let mut outside = *outside;
+            // The line lives in the other file that showed it.
+            let how = self.moved_then_deleted.get(id);
+            outside.gone &= !matches!(
+                how,
+                Some(MovedThenDeleted::BesideTheNewFile | MovedThenDeleted::BesideItsOwnFile)
+            );
+            holon.meets(outside)
+        })
+    }
+
+    /// The user deleted this line or page in Holon.
+    pub fn went_in_holon(&self, id: &str) -> bool {
+        (self.touched.get(id)).is_some_and(|by| by[Side::Holon as usize].gone)
     }
 
     /// The user deleted a line in Holon that a person had copied.
     pub fn original_went_in_holon(&self, id: &str) -> bool {
         let token = self.tokens.get(id);
-        let touched = self.touched.get(id);
-        token.is_some_and(|t| t.copied && t.one_went)
-            && touched.is_some_and(|by| by[Side::Holon as usize].gone)
+        token.is_some_and(|t| t.copied && t.one_went) && self.went_in_holon(id)
+    }
+
+    /// Nobody did anything to the line itself since the last rest.
+    pub fn is_untouched(&self, id: &str) -> bool {
+        (self.touched.get(id)).is_none_or(|sides| *sides == [Touch::default(); 2])
     }
 
     /// For a notice that comes now: what it tells about can be over.
@@ -1848,6 +4686,23 @@ impl Ledger {
             && (self.left[Side::Outside as usize].keys()).any(|page| text.contains(page.as_str()))
     }
 
+    /// Holon took a line or a word away, and a person saved a file that shows
+    /// it. After a start nobody can tell whether the record is older than that.
+    pub fn copy_at_a_start(&self, text: &str) -> bool {
+        let gone = |(id, sides): (&String, &[Touch; 2])| {
+            sides[Side::Holon as usize].gone && text.contains(id.as_str())
+        };
+        let words = word_list(text);
+        let replaced = |word: &String| {
+            (self.tokens.get(word))
+                .is_some_and(|t| t.at.is_empty() && t.gone_by == Some(Side::Holon))
+        };
+        let saved = (self.files_since_rest.iter()).any(|[was, is]| was != is);
+        self.started_since_rest
+            && saved
+            && (self.touched.iter().any(gone) || words.iter().any(replaced))
+    }
+
     /// A value that went with an excuse is not wanted any more.
     pub fn hidden_now(&mut self, seen: &Seen) {
         let ids = seen.store.values().flatten().filter_map(|l| l.id.as_ref());
@@ -1859,6 +4714,47 @@ impl Ledger {
         }
     }
 
+    /// The disk refuses each change at this path now.
+    pub fn refuses(&self, path: &str) -> bool {
+        self.read_only.contains("") || self.read_only.contains(path)
+    }
+
+    /// Such a file asks no more. A copy with lines ends no question about
+    /// another file of its page.
+    pub fn files_with_lines(&mut self, seen: &Seen) {
+        let pages = || seen.files.values().filter_map(|f| f.page.as_ref());
+        let asks = |page: &String| {
+            planted_faults::fault!(
+                "holon-file-sync::judge-a-copy-with-lines-ends-the-question-about-an-emptied-file",
+                pages().any(|(of, lines)| of.as_ref() == Some(page) && lines.is_empty()),
+                false
+            )
+        };
+        for (page, lines) in pages() {
+            if let Some(page) = page
+                && !lines.is_empty()
+                && !asks(page)
+            {
+                self.emptied.remove(page);
+            }
+        }
+    }
+
+    pub fn all_files_go(&mut self, files: &View, store: &View) {
+        let [files, store] = [files, store].map(tokens);
+        let taken_out = |name: &&String| {
+            let token = self.tokens.get(*name);
+            token.is_some_and(|t| t.at.is_empty() && t.gone_in_a_file())
+        };
+        let unread = files.keys().filter(|name| !store.contains_key(*name));
+        let unread = unread.chain(store.keys().filter(taken_out));
+        self.went_unread.extend(unread.cloned());
+    }
+
+    pub fn is_there_again(&mut self, text: &str) {
+        self.went_unread.retain(|name| !text.contains(name.as_str()));
+    }
+
     /// After a rest that the judge accepts: the next steps begin where the
     /// store has things now. While nobody can read a file, Holon does not know
     /// all of the old steps yet.
@@ -1866,35 +4762,165 @@ impl Ledger {
         if !self.unreadable.is_empty() {
             return;
         }
-        self.touched.clear();
+        self.stood_at_rest = (self.tokens.iter())
+            .filter(|(_, token)| !token.at.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.copied_from.clear();
+        self.older_by_switch.clear();
         self.files_since_rest = None;
+        // While Holon asks about an emptied file, the two sides did not meet.
+        let asks: BTreeSet<&String> = (self.emptied.iter())
+            .filter(|page| store.get(*page).is_some_and(|lines| !lines.is_empty()))
+            .collect();
+        let ids = asks.iter().flat_map(|page| &store[*page]);
+        let open: BTreeSet<&String> = (ids.filter_map(|l| l.id.as_ref()))
+            .chain(asks.iter().copied())
+            .collect();
+        // Their words went with the empty line, which stands.
+        self.went_empty = self.all_went_empty(store);
+        self.landed_words.clear();
+        self.late_write_back.clear();
+        self.only_read.clear();
+        self.read_in_a_branch.clear();
+        let emptied: Vec<(String, String)> = (store.iter())
+            .flat_map(|(page, lines)| lines.iter().map(move |line| (page, line)))
+            .filter(|(_, line)| line.text.is_empty())
+            .filter_map(|(page, line)| Some((page, self.emptied_as_synced(line.id.as_ref()?)?)))
+            .flat_map(|(page, text)| word_list(text).into_iter().map(|w| (page.clone(), w)))
+            .collect();
+        self.touched.retain(|id, _| open.contains(id));
+        self.texts.retain(|id, _| open.contains(id));
+        for left in &mut self.left {
+            left.retain(|page, _| asks.contains(page));
+        }
+        self.deleted_in_one_file.clear();
+        self.stay_with_the_move.clear();
+        self.moved_then_deleted.clear();
+        self.typed_titles.clear();
         self.news.retain(|_, by| by.is_some());
-        self.texts.clear();
+        self.were_read_only.clear();
+        self.were_bad.clear();
+        self.answered.clear();
+        self.landed.clear();
+        self.taken_before.clear();
+        self.emptied_lines.clear();
+        // The notice of such a line stands longer than one rest.
+        self.stopped_lines.retain(|id, [page, was]| {
+            let mut others = store.iter().filter(|(on, _)| *on != page);
+            planted_faults::fault!(
+                "holon-file-sync::judge-a-stopped-take-in-is-forgotten-at-the-next-rest",
+                others.any(|(_, lines)| {
+                    (lines.iter()).any(|l| l.id.as_ref() == Some(id) && l.text == *was)
+                }),
+                false
+            )
+        });
         self.left_file.clear();
+        self.file_came.clear();
+        self.along_before.append(&mut self.taken_along);
+        self.pasted_replaced.clear();
+        self.older_pages.retain(|page| self.taken.contains(page));
+        let told = &self.told_old_texts;
+        self.old_texts.retain(|line| told.contains(line));
+        self.cut_beside_copy.clear();
+        self.stays_beside_its_paste.clear();
+        self.show_an_old_text.clear();
+        self.made_of_a_line.clear();
+        self.seen_gone.clear();
+        self.window_texts.clear();
         self.were_copies.clear();
         self.decided.clear();
         self.only_a_copy.clear();
+        self.went_beside_copy.clear();
+        self.replaced_by_copy.clear();
+        self.shown_as_deleted.clear();
+        self.undone_without_file.clear();
         self.twins.clear();
         self.were_unreadable.clear();
         self.gone_paths.clear();
+        self.put_over_home.clear();
+        self.renamed_without_id.clear();
+        // The question about such a page stands longer than one rest.
+        self.renamed_before_ids.retain(|page| self.taken.contains(page));
+        self.read_before_gone.clear();
         self.same_path.clear();
-        self.came_back_before.append(&mut self.came_back);
+        // The others still wait for a call that hangs.
+        let has = tokens(store);
+        let (back, waiting) = std::mem::take(&mut self.came_back)
+            .into_iter()
+            .partition(|id| has.contains_key(id));
+        let mut back: BTreeSet<String> = back;
+        self.came_back_before.append(&mut back);
+        self.came_back = planted_faults::fault!(
+            "holon-file-sync::judge-a-line-that-waits-over-a-rest-did-not-come-back",
+            waiting,
+            BTreeSet::new()
+        );
+        self.again_on.clear();
+        self.store_had_again.clear();
         self.older_records = false;
+        self.started_since_rest = false;
         self.off_at_start.clear();
         self.back.clear();
+        self.files_that_came.clear();
         self.came_off.clear();
+        let left = &self.left;
+        self.pasted_and_off.retain(|(_, page)| left.iter().any(|left| left.contains_key(page)));
         self.lost_moves.clear();
+        self.went_back.clear();
+        self.older_titles.clear();
         self.lost_new_moves.clear();
+        self.stopped_in_doubt = false;
+        self.back_in_open_call.clear();
+        self.changed_without_an_answer.clear();
+        self.on_older_page.clear();
+        self.moved_off_older_page.clear();
         self.written_over.clear();
+        self.over_its_line.clear();
         // The notice of such a page comes when its slot can be read.
         let unread = &self.unread_slots;
         (self.stands_again).retain(|page| unread.values().any(|of| of == page));
-        self.left = Default::default();
         let mut stands: BTreeMap<String, usize> = BTreeMap::new();
         for word in store.values().flatten().flat_map(|l| word_list(&l.text)) {
             *stands.entry(word).or_default() += 1;
         }
         let store = tokens(store);
+        for name in std::mem::take(&mut self.went_unread) {
+            if !store.contains_key(&name) {
+                self.tokens.get_mut(&name).unwrap().at.clear();
+            }
+        }
+        for word in std::mem::take(&mut self.taken_in_then_older).into_keys() {
+            if !store.contains_key(&word) {
+                self.tokens.get_mut(&word).unwrap().at.clear();
+            }
+        }
+        let went = std::mem::take(&mut self.deleted_in_copy);
+        let went = went.into_iter().flat_map(|(page, names)| names.into_iter().map(move |n| (page.clone(), n)));
+        for (page, name) in went {
+            if !store.contains_key(&name)
+                && self.tokens[&name].at.iter().eq([&page])
+                && planted_faults::fault!(
+                    "holon-file-sync::judge-a-line-deleted-in-the-copy-is-wanted-after-the-rest",
+                    true,
+                    false
+                )
+            {
+                self.tokens.get_mut(&name).unwrap().at.clear();
+            }
+        }
+        for (page, word) in emptied {
+            if !store.contains_key(&word)
+                && planted_faults::fault!(
+                    "holon-file-sync::judge-a-word-of-an-emptied-line-is-wanted-after-the-rest",
+                    true,
+                    false
+                )
+            {
+                self.tokens.get_mut(&word).unwrap().at.remove(&page);
+            }
+        }
         for (name, keys) in &store {
             self.tokens
                 .entry(name.clone())
@@ -1908,7 +4934,8 @@ impl Ledger {
                 .extend(keys.iter().cloned());
         }
         for (name, token) in &mut self.tokens {
-            if !is_word(name) && !store.contains_key(name) {
+            // The judge excused a word that went after the question.
+            if (!is_word(name) || token.may_go) && !store.contains_key(name) {
                 token.at.retain(|key| !is_page(key));
             }
         }
@@ -1916,11 +4943,45 @@ impl Ledger {
             let stands = stands.get(name).copied().unwrap_or_default();
             token.more = stands.saturating_sub(token.pages().max(1));
             token.copied = token.pages() > 1;
-            token.may_go = token.pages() == 1 && token.at.is_subset(&self.emptied);
+            // The next text of an emptied file took it away.
+            if token.may_go && !store.contains_key(name) {
+                token.at.clear();
+                token.gone_by = Some(Side::Outside);
+            }
+            token.asked = token.pages() == 1 && token.at.is_subset(&self.emptied);
+            token.may_go = false;
             token.one_went = false;
         }
         self.taken.retain(|page| store.contains_key(page));
+        self.changed_pastes.clear();
+        self.pastes_out.clear();
+        for word in std::mem::take(&mut self.in_place_of_its_paste).into_keys() {
+            if !store.contains_key(&word) {
+                self.tokens.get_mut(&word).unwrap().at.clear();
+                self.went_with_a_paste.insert(word);
+            }
+        }
     }
+}
+
+/// `text` has each word of `other`, as often.
+fn has_words_of(text: &str, other: &str) -> bool {
+    let words = word_list(text);
+    let count = |words: &[String], word: &String| words.iter().filter(|w| *w == word).count();
+    let others = word_list(other);
+    others.iter().all(|word| count(&words, word) >= count(&others, word))
+}
+
+/// `text` has each change of the words from `base` to `edit`.
+fn has_edit(text: &str, base: &str, edit: &str) -> bool {
+    let [text, base, edit] = [text, base, edit].map(word_list);
+    let count = |words: &[String], word: &String| words.iter().filter(|w| *w == word).count();
+    let mut changed = (base.iter().chain(&edit))
+        .map(|word| [&text, &base, &edit].map(|words| count(words, word)))
+        .filter(|[_, was, is]| was != is)
+        .peekable();
+    changed.peek().is_some()
+        && changed.all(|[now, was, is]| if is > was { now >= is } else { now <= is })
 }
 
 /// A crash can take away what a person typed in Holon when neither the saved
@@ -1934,6 +4995,67 @@ pub fn crash_loses_unsaved(in_mem: bool, in_saved: bool, in_files: bool) -> bool
 /// deleted from one that Holon made and no file has yet, so Holon keeps both.
 pub fn crash_brings_back(gone_by: Option<Side>, in_mem: bool, in_saved: bool) -> bool {
     gone_by.is_some() && !in_mem && in_saved
+}
+
+/// The five facts are the whole input. An edit of the file before the stop
+/// changes nothing: it can come after it as well.
+#[test]
+fn an_edit_of_holon_goes_with_the_store_only_when_no_disk_has_it() {
+    for form in 0..32 {
+        let [edited, by_file, saved, shown, had] = [1, 2, 4, 8, 16].map(|bit| form & bit != 0);
+        let view = |text: &str| {
+            let line = Line {
+                id: Some("l1".into()),
+                depth: 0,
+                text: text.into(),
+            };
+            View::from([("p1".into(), vec![line])])
+        };
+        let holon = edited.then(|| "w1 w8".to_string());
+        let texts = Texts {
+            base: "w1".into(),
+            sides: [by_file.then(|| "w1 w7".into()), holon.clone()],
+        };
+        let mut ledger = Ledger {
+            texts: BTreeMap::from([("l1".into(), texts)]),
+            ..Ledger::default()
+        };
+        let of = |has: bool| view(if has { "w1 w8" } else { "w1" });
+        let gone = edited && had && !saved && !shown;
+        assert_eq!(ledger.edits_lost([&of(had), &of(saved)], &of(shown)), u64::from(gone), "{form}");
+        let left = &ledger.texts["l1"].sides[Side::Holon as usize];
+        assert_eq!(*left, holon.filter(|_| !gone), "{form}");
+    }
+}
+
+/// Holon moved a word away, and then a person took it out of the old file. The
+/// stop makes a deletion of that only when it took the move out of the store.
+#[test]
+fn a_deletion_in_the_old_file_holds_only_when_the_stop_took_the_move() {
+    for form in 0..4 {
+        let [moved, back] = [1, 2].map(|bit| form & bit != 0);
+        let view = |page: &str| {
+            let line = Line {
+                id: Some("l1".into()),
+                depth: 0,
+                text: "w1".into(),
+            };
+            View::from([(page.into(), vec![line])])
+        };
+        let token = Token {
+            at: BTreeSet::from(["p2".into()]),
+            ..Token::default()
+        };
+        let mut ledger = Ledger {
+            tokens: BTreeMap::from([("w1".into(), token)]),
+            stay_with_the_move: BTreeMap::from([("w1".into(), "p1".into())]),
+            ..Ledger::default()
+        };
+        let of = |on_new: bool| view(if on_new { "p2" } else { "p1" });
+        ledger.crash(&of(moved), &of(!back), &View::new(), false);
+        let deleted = ledger.tokens["w1"].at.is_empty();
+        assert_eq!(deleted, moved && back, "{form}");
+    }
 }
 
 /// The two functions have no other input than these.
@@ -1974,4 +5096,9 @@ fn a_hidden_value_goes_with_the_lost_store_only_when_no_older_state_had_it() {
         assert_eq!(ledger.hidden_lost(&had, &files), shown);
         assert_eq!(ledger.hidden, had);
     }
+}
+
+fn shows_old(text: &str, (id, old): &(String, String)) -> bool {
+    let words = words_in(text);
+    text.contains(id.as_str()) && word_list(old).iter().all(|w| words.contains(w))
 }

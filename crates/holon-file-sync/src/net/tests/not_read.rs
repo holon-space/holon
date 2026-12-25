@@ -247,3 +247,81 @@ fn what_is_not_read_in_is_told_once_while_it_stands() {
         )
         .unwrap();
 }
+
+/// Assures that after a start a page whose file went waits for a file that
+/// nobody can read when the record of this file names the page, that a record of
+/// another page holds nothing back, and that the text decides once it is read.
+#[test]
+fn a_page_waits_after_a_start_for_an_unread_file_that_had_it() {
+    let (home, copy) = (shown("A", 1), shown("C", 3));
+    let copy_file = Odd::Closed.path();
+    let other = crate::lines::page_of_file(&copy_file);
+    // The page of the record, and the page that the text names when it is read.
+    for (had, names) in [
+        (page(), None),
+        (page(), Some(page())),
+        (page(), Some(other.clone())),
+        (other.clone(), None),
+    ] {
+        let copy_record = FileRecord {
+            file: copy_file.clone(),
+            page: had.clone(),
+            ..refused(&copy, None)
+        };
+        let mut hand = Hand::start(Loaded {
+            files: vec![record(&home), copy_record],
+            ..Loaded::default()
+        });
+        let readable = Cell::new(false);
+        let end = |_: &Hand, work: &Work, _: u64| {
+            let gone = DiskSeen::Gone(GoneProof {
+                folder: String::new(),
+            });
+            let (disk, names) = match work {
+                Work::Look(at) if *at != copy_file => (gone, None),
+                Work::Look(_) if readable.get() => (
+                    DiskSeen::Text(copy.clone()),
+                    Some(Names::Page(names.clone())),
+                ),
+                Work::Look(_) => (DiskSeen::Unreadable(no()), None),
+                Work::Scan { .. } => {
+                    return Some(End::Scan(Ok(Listing {
+                        files: vec![Listed {
+                            file: copy_file.clone(),
+                            stamp: copy.stamp,
+                            kind: ListedKind::Page,
+                        }],
+                        still: true,
+                        unreadable: Vec::new(),
+                    })));
+                }
+                Work::SaveStore(_) => return Some(End::SaveStore(Ok(ChangeNo(0)))),
+                Work::SaveRecords(_) => return Some(End::SaveRecords(Ok(()))),
+                Work::Job(Job::PageLost(_)) => return None,
+                Work::Job(Job::TakeIn(at)) if *at == file() => {
+                    return Some(End::Job(Box::new(JobEnd {
+                        seen: Some(gone),
+                        after: Some(After::default()),
+                        ..JobEnd::default()
+                    })));
+                }
+                Work::Job(_) => return Some(waits()),
+                other => panic!("{other:?} has no reason to run"),
+            };
+            Some(End::Look { disk, names })
+        };
+        goes_on(&mut hand, 20, end);
+        let case = format!("record of {had:?}, then {names:?}");
+        let stays = |hand: &Hand, stays: bool| {
+            assert_eq!(hand.started(PAGE_LOST) == 0, stays, "{case}\n{}", hand.table());
+        };
+        stays(&hand, had == page());
+        if let Some(names) = &names {
+            readable.set(true);
+            hand.event(Event::FileTouched(copy_file.clone()));
+            let until = hand.clock + 20;
+            goes_on(&mut hand, until, end);
+            stays(&hand, *names == page());
+        }
+    }
+}

@@ -49,6 +49,9 @@ use super::org::read_org;
 use super::org::write_org;
 
 pub const SHOWN: &str = "p";
+/// The two formats refuse a text with this word; the reader of the judge takes
+/// it as a word of its line.
+pub const BROKEN: &str = "broken";
 /// Org shows each field whose key does not begin with `_`.
 pub fn hidden() -> &'static str {
     if is_org() { "_h" } else { "h" }
@@ -193,18 +196,27 @@ pub fn shown_in_part(value: &Value) -> bool {
     shown_part(value).map(Value::String).as_ref() != Some(value)
 }
 
+/// No drawer of an org file can hold this key, and a write tells that loss.
+pub const UNHELD: &str = "un held";
+
 /// The loss of a property that a text has no place for.
 pub fn left_out(block: &EntityUri, key: &str, value: &Value) -> RenderLoss {
     RenderLoss {
         block: block.clone(),
         field: key.into(),
         value: value.to_display_string(),
-        kind: LossKind::NoPlace,
+        kind: match key {
+            UNHELD => LossKind::NoHeadlineDrawerKey,
+            _ => LossKind::NoPlace,
+        },
     }
 }
 
 pub const STATE: &str = "task_state";
 pub const CATEGORY: &str = "task_state_category";
+
+/// An org page that becomes a line keeps its title in the drawer.
+pub const WAS_TITLE: &str = "title";
 
 /// Comes before a property whose name Holon keeps for itself.
 pub const TYPED_NAME: &str = " ?";
@@ -254,7 +266,7 @@ pub struct OutlineLine {
     pub shown: Option<String>,
     pub id: Option<String>,
     /// The properties whose names Holon keeps for itself, as the file calls
-    /// them.
+    /// them. In org also [`WAS_TITLE`].
     pub outside: BTreeMap<String, String>,
 }
 
@@ -460,6 +472,9 @@ impl Format for OutlineFormat {
     }
 
     fn parse(&self, file: &FileKey, text: &str) -> Result<Parsed, Reason> {
+        if text.contains(BROKEN) {
+            return Err(Reason("a broken line".into()));
+        }
         let outline = read_outline(text).map_err(Reason)?;
         let mut without_id = BTreeSet::new();
         let file_tag = short_hash(file.as_str());
@@ -656,11 +671,18 @@ impl Format for OutlineFormat {
         if name.is_empty() {
             return Err(Reason("a page without a title has no path".into()));
         }
+        if planted_faults::fault!(
+            "holon-file-sync::world-a-title-gives-the-name-of-a-hidden-file",
+            name.split('/').any(|part| part.starts_with('.')),
+            false
+        ) {
+            return Err(Reason("no listing shows a name that begins with a dot".into()));
+        }
         FileKey::parse(&format!("{name}.outline")).map_err(|e| Reason(e.to_string()))
     }
 
     fn collision_key(&self, file: &FileKey) -> String {
-        file.as_str().to_lowercase()
+        holon_api::caseless_fold(file.as_str())
     }
 
     fn shipped(&self, _: &PageId) -> Option<Arc<str>> {
@@ -671,7 +693,7 @@ impl Format for OutlineFormat {
 #[path = "char_merge.rs"]
 mod char_merge;
 pub use char_merge::CharMerge;
-use char_merge::Edit;
+pub use char_merge::Edit;
 
 /// Never joins two texts: the store takes one whole text of a line.
 pub struct NoMerge;

@@ -713,7 +713,7 @@ impl Case<'_> {
         }
         self.restarted = true;
         self.expect = None;
-        self.no_base_yet = self.starts_without_base();
+        self.know_the_base();
         if self.typed_holon {
             self.edit_without_base();
         }

@@ -3,11 +3,17 @@
 use holon_api::BlockWriteField;
 use holon_api::EntityUri;
 use holon_api::Value;
+use holon_api::block::Block;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
 use super::*;
 use crate::record::RecordError;
+use crate::store_port::LineNow;
+use crate::store_port::Place;
+use crate::store_port::StoreView;
+use crate::store_port::StoreVersion;
+use crate::store_port::StoredBlock;
 
 #[derive(Debug, Clone)]
 struct Case {
@@ -66,6 +72,7 @@ fn fixed() -> [Case; 5] {
 fn row(name: String, at: i64) -> Hidden {
     Hidden {
         moved_off: Vec::new(),
+        back: false,
         line: EntityUri::block(&name),
         fields: Vec::new(),
         at: WallTime(at),
@@ -92,6 +99,13 @@ fn given(hand: &Hand, kind: &str) -> Lines {
     let effect = &hand.open[hand.position(kind)];
     let given = effect.given.as_ref().expect("a job has its input");
     given.hidden.keys().cloned().collect()
+}
+
+/// The job saves the rows with its mark.
+fn tells(effect: &Effect, rows: &[Hidden]) {
+    let given = effect.given.as_ref().expect("a job has its input");
+    let mut begun = given.begun.lock().expect("no panic");
+    begun.hidden.extend(rows.iter().cloned());
 }
 
 /// The write after a take-in, which finds the file as it is.
@@ -143,6 +157,7 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
     let again: Vec<Hidden> = again
         .map(|line| Hidden {
             moved_off: Vec::new(),
+            back: false,
             line: line.clone(),
             fields: Vec::new(),
             at: WallTime(wall),
@@ -159,7 +174,7 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
     let End::Job(mut end) = synced(&one) else {
         unreachable!("a job ends as one")
     };
-    end.hidden = new.clone();
+    tells(&hand.open[hand.position(TAKE_IN)], &new);
     let after = end.after.as_mut().expect("it ended well");
     let ended = (rows.iter().filter(|h| made.contains(&h.line))).map(|h| RecordChange::EndHidden {
         line: h.line.clone(),
@@ -308,13 +323,8 @@ fn check_late(late: usize, newer: &[(usize, bool)]) -> Result<(), TestCaseError>
                 match job {
                     Job::TakeIn(f) if *f == other => {
                         other_ended.set(true);
-                        let End::Job(end) = saves(&new, of_other(&new)) else {
-                            unreachable!("a job ends as one")
-                        };
-                        End::Job(Box::new(JobEnd {
-                            hidden: again.clone(),
-                            ..*end
-                        }))
+                        tells(effect?, &again);
+                        saves(&new, of_other(&new))
                     }
                     Job::TakeIn(_) => {
                         let End::Job(mut end) = synced(&new) else {
@@ -360,4 +370,128 @@ fn a_late_row_without_values_leaves_the_newer_row_of_its_line() {
             check_late(late, &Vec::from_iter(newer))
         })
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The take-in of a.org saved the row of a line with its mark and never ends.
+/// The take-in of b.org ends a row of this line that is so many ms newer, or
+/// none.
+fn check_told(ended: Option<i64>) {
+    let other = FileKey::parse("b.org").expect("a path");
+    let texts = [1, 2, 3, 4].map(|n| shown(&format!("T{n}"), n));
+    let of_other = |on_disk: &Shown| FileRecord {
+        file: other.clone(),
+        page: PageId::parse("block:b").expect("an id"),
+        ..record(on_disk)
+    };
+    let mut hand = Hand::start(Loaded {
+        files: vec![record(&texts[0]), of_other(&texts[0])],
+        ..Loaded::default()
+    });
+    let told = row("l1".into(), at(1).wall.0);
+    let line = told.line.clone();
+    let of_line = |now: Option<LineNow>| StoreView {
+        pages: Vec::new(),
+        lines: now.map(|now| (line.clone(), now)).into_iter().collect(),
+        version: StoreVersion(String::new()),
+        holds: Vec::new(),
+        older_than_known: false,
+    };
+    let (gone, lives) = (
+        of_line(Some(LineNow::Deleted)),
+        of_line(Some(LineNow::NotReachable(Box::new(StoredBlock {
+            block: Block::new_text(line.clone(), EntityUri::block("c"), "w"),
+            place: Place {
+                parent: EntityUri::block("c"),
+                after: None,
+            },
+        })))),
+    );
+    let shows = Cell::new(0);
+    let (known, ends) = (
+        std::cell::RefCell::new(Vec::new()),
+        std::cell::RefCell::new(Vec::new()),
+    );
+    let end = |hand: &Hand, work: &Work, _: u64| {
+        let on_disk = |f: &FileKey| &texts[if *f == other { shows.get() } else { 1 }];
+        Some(match work {
+            Work::Look(f) => sees_page(sees(Some(on_disk(f)))),
+            Work::Scan { .. } => End::Scan(Ok(Listing {
+                files: [file(), other.clone()]
+                    .map(|file| Listed {
+                        stamp: on_disk(&file).stamp,
+                        file,
+                        kind: ListedKind::Page,
+                    })
+                    .to_vec(),
+                still: true,
+                unreadable: Vec::new(),
+            })),
+            Work::SaveStore(_) => End::SaveStore(Ok(ChangeNo(1))),
+            Work::SaveRecords(changes) => {
+                let of_age = changes.iter().filter_map(|c| match c {
+                    RecordChange::EndHidden { at, .. } => Some(at.0),
+                    _ => None,
+                });
+                ends.borrow_mut().extend(of_age);
+                End::SaveRecords(Ok(()))
+            }
+            Work::Job(Job::TakeIn(f)) if *f == other => {
+                let effect = hand.open.iter().find(|e| std::ptr::eq(&e.work, work));
+                let given = effect?.given.as_ref()?;
+                let unsure = given.unsure.lock().expect("no panic");
+                let of = |view| unsure.hidden(&given.hidden, view).contains_key(&line);
+                known.borrow_mut().push([of(&gone), of(&lives)]);
+                let now = on_disk(f);
+                let mut changes = vec![RecordChange::Record(Arc::new(of_other(now)))];
+                let ended = ended.filter(|_| shows.get() == 1);
+                changes.extend(ended.map(|newer| RecordChange::EndHidden {
+                    line: line.clone(),
+                    at: WallTime(told.at.0 + newer),
+                }));
+                End::Job(Box::new(JobEnd {
+                    seen: Some(DiskSeen::Text(now.clone())),
+                    after: Some(After {
+                        changes,
+                        ..After::default()
+                    }),
+                    ..JobEnd::default()
+                }))
+            }
+            Work::Job(Job::TakeIn(_)) => return None,
+            Work::Job(_) => waits(),
+            other => panic!("{other:?} has no reason to run"),
+        })
+    };
+    goes_on(&mut hand, 2, end);
+    tells(&hand.open[hand.position(TAKE_IN)], std::slice::from_ref(&told));
+    let takes_in = |hand: &mut Hand, seconds: u64| {
+        shows.set(shows.get() + 1);
+        hand.event(Event::FileTouched(other.clone()));
+        goes_on(hand, hand.clock + seconds, end);
+    };
+    takes_in(&mut hand, 20);
+    assert!(hand.running(TAKE_IN).hung, "{}", hand.table());
+    let first = std::mem::take(&mut *known.borrow_mut());
+    assert_eq!(first, [[true, false]], "{ended:?}");
+    takes_in(&mut hand, 5);
+    ends.borrow_mut().clear();
+    let stays = ended.is_none_or(|newer| newer < 0);
+    let second = std::mem::take(&mut *known.borrow_mut());
+    assert_eq!(second, [[stays, false]], "{ended:?}");
+    hand.clock += u64::try_from(SLOT_OLD_WALL_MS / 1_000 + 1).expect("fits");
+    let until = hand.clock + 20;
+    goes_on(&mut hand, until, end);
+    let of_age = std::mem::take(&mut *ends.borrow_mut());
+    assert_eq!(of_age.contains(&told.at.0), stays, "{ended:?}: {of_age:?}");
+    takes_in(&mut hand, 5);
+    let third = std::mem::take(&mut *known.borrow_mut());
+    assert_eq!(third, [[false, false]], "{ended:?}");
+}
+
+// Not a PBT: these are all orders of the two rows.
+#[test]
+fn the_row_of_a_job_that_hangs_is_told_until_it_ends() {
+    for ended in [None, Some(-1), Some(0), Some(1)] {
+        check_told(ended);
+    }
 }

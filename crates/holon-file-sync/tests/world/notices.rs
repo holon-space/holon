@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use holon_file_sync::Event;
+use holon_file_sync::decide::Asked;
 use holon_file_sync::notice::About;
 use holon_file_sync::notice::Answer;
 use holon_file_sync::notice::By;
@@ -34,6 +35,7 @@ use super::editors::HolonOp;
 use super::editors::TextOp;
 use super::editors::page_lines;
 use super::format::Outline;
+use super::format::bad_line_text;
 use super::format::read_outline;
 use super::oracle::check_agree;
 use super::oracle::words_in;
@@ -409,6 +411,9 @@ fn only_the_text_that_the_question_saw_is_put_aside() {
 /// A write that the disk refused has its next try in this time.
 const REFUSED_TRY: Duration = Duration::from_secs(11 * 60);
 
+pub const QUESTION_AFTER_EDITS: &str =
+    "a question stands again after an edit in Holon beside its answer was taken back";
+
 impl Case<'_> {
     /// The reason names a line of the page that the format cannot write.
     fn names_bad_line(&self, cause: &Cause) -> bool {
@@ -489,6 +494,13 @@ impl Case<'_> {
                 Choice::RewriteFromStore | Choice::DiscardFileEdit | Choice::KeepFileCopy
             );
             self.discarded = aside.then(|| self.file_text());
+            if planted_faults::fault!(
+                "holon-file-sync::judge-a-deletion-that-an-answer-took-back-needs-a-notice",
+                aside,
+                false
+            ) {
+                self.sides.sure_gone.clear();
+            }
             if aside && let Some(text) = self.asked_in_half(question.saw.file) {
                 self.world.counts.add(ASKED_TEXT_IN_HALF);
                 self.discarded = Some(text);
@@ -688,6 +700,7 @@ impl Case<'_> {
                 }
                 return Ok(n);
             };
+            self.before_help.push(notices.clone());
             if waited {
                 self.world
                     .counts
@@ -731,6 +744,8 @@ impl Case<'_> {
                 continue;
             }
             let read = read_outline(&text);
+            // The question is about the page then, not about this text.
+            let page_asks = self.page_asks();
             let names = self.names_bad_line(&cause);
             if !cause_fits(&cause, &read, cut, self.never, names) {
                 return Err(format!(
@@ -741,7 +756,14 @@ impl Case<'_> {
                 Cause::Emptied => "refused Emptied",
                 Cause::NoPage(_) => "refused NoPage",
                 Cause::CutInLetter => "refused CutInLetter",
-                _ => "refused DiskRefuses",
+                Cause::DiskRefuses(_) => "refused DiskRefuses",
+                Cause::PathTaken { .. } => "refused PathTaken",
+                Cause::SecondFile { .. } => "refused SecondFile",
+                Cause::CannotWrite(_) => "refused CannotWrite",
+                Cause::NoPath(_) => "refused NoPath",
+                Cause::ShareNotHere => "refused ShareNotHere",
+                Cause::WouldLose { .. } => "refused WouldLose",
+                Cause::SecondNameOfSlot { .. } => "refused SecondNameOfSlot",
             });
             if let Some(asked) = question
                 .as_ref()
@@ -750,7 +772,16 @@ impl Case<'_> {
                 // A read since the answer gave another text: the answer was
                 // late and the same question stands again.
                 let reads = &self.world.page_read_texts[self.reads_at_answer..];
-                if !reads
+                // An edit in Holon put the answer aside, and a second one
+                // brought the page of the question back.
+                let edited = planted_faults::fault!(
+                    "holon-file-sync::judge-an-edit-beside-an-answer-can-bring-its-question-back",
+                    self.answer_beside_edit,
+                    false
+                );
+                if edited {
+                    self.world.counts.add(QUESTION_AFTER_EDITS);
+                } else if !reads
                     .iter()
                     .any(|read| Some(read) != asked.saw.file.as_ref())
                 {
@@ -769,11 +800,15 @@ impl Case<'_> {
             } else if matches!(cause, Cause::DiskRefuses(_)) {
                 self.holon(HolonOp::AddAfter, n as usize, 0);
                 self.expect = None;
-            } else if self.never && odd || question.is_none() && !live {
-                if question.is_none() {
+            } else if self.never && odd || question.is_none() && (!live || page_asks) {
+                if question.is_none() && !live {
                     self.world
                         .counts
                         .add("a refusal of a page that the store lacks");
+                } else if page_asks {
+                    self.world
+                        .counts
+                        .add("a refused text beside the question about its page");
                 }
                 // The text of the file is refused: the user changes it.
                 self.act(&Action::Open { buffer: 0 });
@@ -784,12 +819,16 @@ impl Case<'_> {
                     other: 0,
                 });
                 if !typed {
-                    let mut whole: Vec<&str> = text
-                        .lines()
-                        .filter(|line| {
+                    let bad = format!("* {}", bad_line_text(""));
+                    let rest = Vec::from_iter(text.lines().filter(|l| !l.starts_with(&bad)));
+                    // The lines of a page of the store keep their ids.
+                    let ids_stay = page_asks && read_outline(&rest.join("\n")).is_ok();
+                    let mut whole = match ids_stay {
+                        true => rest,
+                        false => Vec::from_iter(text.lines().filter(|line| {
                             read_outline(line.trim_start()).is_ok() || line.starts_with("#+")
-                        })
-                        .collect();
+                        })),
+                    };
                     // A line can stand too deep once its parent is gone.
                     if read_outline(&whole.join("\n")).is_err() {
                         let mut kept = Vec::new();
@@ -824,6 +863,13 @@ impl Case<'_> {
         Err("a refusal stands after a person helped eight times".into())
     }
 
+    /// The user is asked about the page, which has no file.
+    pub fn page_asks(&self) -> bool {
+        let notices = (self.world.core.as_ref()).map_or(Vec::new(), |core| core.notices());
+        (notices.iter().filter_map(|n| n.question.as_ref()))
+            .any(|q| q.asked == Asked::Page(page_id()))
+    }
+
     /// A closed notice is gone at once (O6: its cause is the user's reading).
     pub fn close(&mut self, at: usize) -> bool {
         let Some(core) = self.world.core.as_ref() else {
@@ -845,9 +891,10 @@ impl Case<'_> {
     /// Only a note that lives by itself ends; a notice with a cause stays until
     /// the cause goes, and no other notice changes.
     pub fn close_notice(&mut self, closed: Notice) {
-        let About::Line(line) = closed.about.clone() else {
-            panic!("{closed:?} is not about a line");
-        };
+        assert!(
+            matches!(closed.about, About::Line(_)),
+            "{closed:?} is not about a line"
+        );
         let ends = matches!(
             closed.what,
             What::PutBack | What::Overruled(_) | What::OldTitle(_) | What::LinesStay(_)
@@ -857,10 +904,14 @@ impl Case<'_> {
         } else {
             "close a line notice with a cause"
         });
+        if let Some(lines) = lines_stay(&closed) {
+            self.stay_closed.extend(lines.iter().cloned());
+            self.sides.told_and_closed(lines);
+        }
         let mut want = self.world.core.as_ref().unwrap().notices();
         want.retain(|n| !(ends && *n == closed));
         self.world.removal.note_closed(&closed);
-        self.world.step(Event::Close(line, closed.what.clone()));
+        self.world.step(Event::Close(closed.about.clone(), closed.what.clone()));
         let now = self.world.core.as_ref().unwrap().notices();
         if now != want {
             self.world.violations.push(format!(

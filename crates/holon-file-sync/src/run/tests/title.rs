@@ -11,7 +11,7 @@ const OTHER_PAGE: &str = "page block:p2\nq {q}";
 
 /// As [`MarkedLines`], and the title of a page is the name of its file. The
 /// place of a line without an id has that name too.
-struct NamedLines;
+pub(super) struct NamedLines;
 
 fn name_of(file: &FileKey) -> &str {
     let name = file.as_str().rsplit('/').next().expect("a name");
@@ -211,6 +211,40 @@ fn a_start_tells_the_title_that_a_take_in_took_before_the_stop() {
     }
 }
 
+/// The store has the title `a`, the last sync had `b`, and the file is `c` now.
+/// Only a title that no take-in brought is one of Holon.
+#[test]
+fn a_title_of_a_take_in_without_an_end_gives_way_to_the_next_name_of_the_file() {
+    for (brought, title) in [(Some("a.org"), Some("c")), (Some("x.org"), None), (None, None)] {
+        let page = |file| {
+            let mut page = NamedLines.parse(&key(file), BASE).expect("a page").blocks[0].clone();
+            page.block.set_page(true);
+            page
+        };
+        let begun = Begun {
+            written: brought.map(page).into_iter().collect(),
+            ..Begun::default()
+        };
+        let world = World {
+            format: &NamedLines,
+            lands: Some(0),
+            other_files: Mutex::new([(key("b.org"), gone())].into()),
+            home: Some(Home {
+                file: key("b.org"),
+                record: Some(Arc::new(record_at("b.org"))),
+            }),
+            ..World::new(text(BASE), &[(p1(), "one\ntwo")])
+        };
+        let mut unsure = world.unsure.lock().expect("no panic");
+        unsure.beside.push(Arc::new(Mutex::new(begun)));
+        drop(unsure);
+        let end = world.run(Job::TakeIn(key("c.org")), None);
+        assert_eq!(titles_written(&world), Vec::from_iter(title), "{brought:?}: {end:?}");
+        let copies = world.copies.lock().expect("no panic").len();
+        assert_eq!(copies, usize::from(title.is_none()), "{brought:?}: {end:?}");
+    }
+}
+
 /// The store has the title `a`, and no record knows the file: its name wins,
 /// and one note tells the title that goes.
 // Example, not a PBT: the drawn runs that lose records have the other inputs;
@@ -235,7 +269,7 @@ fn a_file_without_a_record_keeps_its_name_and_tells_the_title() {
     }
 }
 
-fn old_titles(end: &JobEnd) -> Vec<&str> {
+pub(super) fn old_titles(end: &JobEnd) -> Vec<&str> {
     let changes = &end.after.as_ref().expect("no failure").changes;
     let notes = changes.iter().filter_map(|c| match c {
         RecordChange::Notes(notes) => Some(notes),
@@ -507,5 +541,74 @@ fn a_page_that_stands_again_over_the_file_of_another_one_is_told() {
         assert_eq!(notes, usize::from(told), "{case}: {:?}", plan.notes);
         assert_eq!(plan.notes.len(), notes, "{case}: {:?}", plan.notes);
         assert_eq!(!plan.copies.is_empty(), in_slot == OTHER_PAGE, "{case}");
+    }
+}
+
+/// A take-in of an older text of the file brought the line `n` and the title
+/// `a`, and hangs. The file shows neither of them now.
+// Example, not a PBT: the drawn world has the hang; here is the opposite, a
+// line that Holon changed or a text that is no newer one.
+#[test]
+fn a_line_of_a_take_in_without_an_end_goes_with_the_newer_text() {
+    // `alone`: no other file shows the page. Holon made the line `more`, so the
+    // page is not exactly the older text.
+    for (before, alone, now, goes) in [
+        (Some(0), true, "one\ntwo\nnew", true),
+        (Some(0), true, "one\ntwo\nnew\nmore", true),
+        (Some(0), true, "one\ntwo\nnew word", false),
+        (Some(0), false, "one\ntwo\nnew\nmore", false),
+        (Some(1), true, "one\ntwo\nnew\nmore", false),
+        (None, true, "one\ntwo\nnew\nmore", false),
+    ] {
+        let case = format!("{before:?} alone {alone} {now:?}");
+        let older = format!("{BASE}\nnew {{n}}");
+        let mut written = NamedLines.parse(&key("a.org"), &older).expect("a page").blocks;
+        written.retain(|b| b.block.id == p1() || b.block.id == EntityUri::block("n"));
+        written[0].block.set_page(true);
+        let begun = Begun {
+            written: written.clone(),
+            brought: before.map(|saved| (saved, written)),
+            ..Begun::default()
+        };
+        let mark = Some(TakenText::Known(TextHash::of(&older)));
+        let mut others = BTreeMap::from([(key("b.org"), gone())]);
+        if !alone {
+            others.insert(key("d.org"), text(BASE));
+        }
+        let world = World {
+            format: &NamedLines,
+            lands: Some(0),
+            other_files: Mutex::new(others),
+            home: Some(Home {
+                file: key("b.org"),
+                record: Some(Arc::new(FileRecord {
+                    file: key("b.org"),
+                    ..synced(BASE, mark)
+                })),
+            }),
+            ..World::new(text(BASE), &[(p1(), now)])
+        };
+        let mut unsure = world.unsure.lock().expect("no panic");
+        unsure.beside.push(Arc::new(Mutex::new(begun)));
+        drop(unsure);
+        let mut job = world.job(Job::TakeIn(key("c.org")), None);
+        if !alone {
+            job.given.other_files = [key("d.org")].into();
+        }
+        let end = super::now(job.finish());
+        let applied = world.applied.lock().expect("no panic");
+        let deleted = (applied.iter().flat_map(|change| &change.writes))
+            .any(|w| matches!(w, BlockWrite::Delete(id) if *id == EntityUri::block("n")));
+        assert_eq!(deleted, goes, "{case}: {end:?}");
+        let changes = &end.after.as_ref().expect("no failure").changes;
+        let stays = changes.iter().any(|c| {
+            matches!(c, RecordChange::Notes(notes) if notes.iter().any(|n| {
+                matches!(n, crate::record::LineNote::Lacking { lines, .. } if lines.contains(&EntityUri::block("n")))
+            }))
+        });
+        assert_eq!(stays, !goes, "{case}: {changes:?}");
+        // The title that the take-in brought gives way without a copy.
+        let copies = world.copies.lock().expect("no panic").len();
+        assert_eq!(copies, usize::from(before != Some(0) || !alone), "{case}");
     }
 }

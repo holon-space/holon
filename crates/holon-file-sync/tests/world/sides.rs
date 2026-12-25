@@ -410,9 +410,50 @@ impl Touched {
     }
 }
 
+/// The store at a rest without a file, beside the last text that a file showed.
+#[derive(Debug, Clone)]
+struct Waits {
+    store: Rows,
+    shown: Rows,
+}
+
+impl Waits {
+    fn any(&self) -> bool {
+        self.store.order != self.shown.order
+            || self.title(&self.store)
+            || (0..HEADS.len()).any(|i| self.head(i, &self.store))
+            || (self.store.rows.keys())
+                .any(|id| FIELDS.iter().any(|f| self.value(id, *f, &self.store)))
+    }
+
+    /// No file showed the value that Holon gave this line, and it stands.
+    fn value(&self, id: &EntityUri, field: Field, now: &Rows) -> bool {
+        let of = |rows: &Rows| rows.rows.get(id).map(|row| row.get(field));
+        let waits = of(&self.store);
+        field != Field::Hidden && waits != of(&self.shown) && waits == of(now)
+    }
+
+    fn title(&self, now: &Rows) -> bool {
+        self.store.title != self.shown.title && self.store.title == now.title
+    }
+
+    fn head(&self, i: usize, now: &Rows) -> bool {
+        self.store.heads[i] != self.shown.heads[i] && self.store.heads[i] == now.heads[i]
+    }
+
+    fn file_shows(&mut self, text: &Rows) {
+        self.shown.rows.extend(text.rows.clone());
+        self.shown.order.clone_from(&text.order);
+        self.shown.title.clone_from(&text.title);
+        self.shown.heads.clone_from(&text.heads);
+    }
+}
+
 /// Both sides since the last rest.
 #[derive(Debug, Clone, Default)]
 pub struct Sides {
+    /// What Holon changed at earlier rests and no file has got.
+    waits: Option<Waits>,
     pub holon: Touched,
     pub file: Touched,
     /// At this rest the page is deleted in Holon.
@@ -534,12 +575,25 @@ pub const TWO_KEYS: &str = "org: each side changes another key of the drawer, an
 /// The title waits in a slot whose look hangs, with its notice.
 pub const TITLE_BEHIND_A_HANG: &str = "the title of a program is in a slot whose look hangs";
 
+/// Both sides changed the line since the last text that a file had.
+pub const WAITED_FOR_A_FILE: &str = "a program saves a page without a file, and a change of Holon that no file showed stands";
+
 impl Sides {
     pub fn at_rest(places: Places) -> Self {
         Self {
             places,
             ..Self::default()
         }
+    }
+
+    /// The page rests as `store` without a file; the last sync is `shown`.
+    pub fn without_file(mut self, store: Rows, shown: Rows) -> Self {
+        self.waits = Some(Waits { store, shown });
+        self
+    }
+
+    pub fn holon_waits(&self) -> bool {
+        self.waits.as_ref().is_some_and(Waits::any)
     }
 
     /// Program `by` saved `new` into a slot whose old text was `old`.
@@ -625,6 +679,11 @@ impl Sides {
     pub fn saved(&mut self, replaced: &str, read: &str, new: &str, page: &PageId, slot: bool) {
         // Holon refuses a page without a text, so such a save deletes no line.
         let blank = !slot && new.trim().is_empty();
+        if let (false, false, Some(waits)) = (slot, no_lines(replaced), &mut self.waits)
+            && let Some(text) = Rows::of_text(replaced, page)
+        {
+            waits.file_shows(&text);
+        }
         if !blank {
             self.places.file_did(replaced, new, page);
         }
@@ -797,6 +856,18 @@ impl Sides {
             || self.two_keys()
     }
 
+    /// The person closed the notice that these lines stay.
+    pub fn told_and_closed(&mut self, lines: &BTreeSet<EntityUri>) {
+        let waits = |id: &EntityUri| {
+            planted_faults::fault!(
+                "holon-file-sync::judge-a-closed-notice-did-not-tell-the-deletion",
+                !lines.contains(id),
+                true
+            )
+        };
+        self.sure_gone.retain(|id, _| waits(id));
+    }
+
     /// A line that a save of the page surely deleted and that Holon did not
     /// touch, nor its parent or a line below it, stands at rest in the store
     /// and in the page only with a notice about it. The number of such lines.
@@ -890,6 +961,7 @@ impl Sides {
         excused: &mut Vec<&'static str>,
     ) -> Result<u64, String> {
         let mut judged = 0;
+        let waits = self.waits.as_ref();
         self.check_keywords_of_both(now, copies, excused)?;
         for (id, row) in &now.rows {
             let key = (id.clone(), Field::Text);
@@ -926,6 +998,15 @@ impl Sides {
                     continue;
                 }
                 let Some(row) = now.rows.get(id) else {
+                    let old_text = |texts: &BTreeSet<String>| match field {
+                        Field::Text => value.as_ref().is_some_and(|text| texts.contains(text)),
+                        Field::Parent => true,
+                        _ => value.is_none(),
+                    };
+                    if who == "the file" && self.places.gone_before(id).is_some_and(old_text) {
+                        excused.push(super::places::GONE_WITHOUT_FILE);
+                        continue;
+                    }
                     let copied = |c: &Rows| c.rows.get(id).is_some_and(|r| r.get(*field) == *value);
                     if self.page_deleted && who == "the file" && copies.iter().any(copied) {
                         excused.push(SHOWN_IN_COPY_OF_DELETED);
@@ -936,6 +1017,10 @@ impl Sides {
                     ));
                 };
                 if row.get(*field) != *value {
+                    if who == "the file" && waits.is_some_and(|w| w.value(id, *field, now)) {
+                        excused.push(WAITED_FOR_A_FILE);
+                        continue;
+                    }
                     let red = format!(
                         "{field:?} of {id} was changed by {who} alone to {value:?}, at rest it is {:?}",
                         row.get(*field)
@@ -980,6 +1065,10 @@ impl Sides {
                     }
                     continue;
                 }
+                if who == "the file" && waits.is_some_and(|w| w.head(i, now)) {
+                    excused.push(WAITED_FOR_A_FILE);
+                    continue;
+                }
                 let red = format!(
                     "{name} was changed by {who} alone to {value:?}, at rest it is {:?}",
                     now.heads[i]
@@ -991,6 +1080,10 @@ impl Sides {
             }
             if let (Some(Some(title)), None) = (&own.title, &other.title) {
                 if now.title.as_ref() != Some(title) {
+                    if who == "the file" && waits.is_some_and(|w| w.title(now)) {
+                        excused.push(WAITED_FOR_A_FILE);
+                        continue;
+                    }
                     let red = format!(
                         "the title was changed by {who} alone to {title:?}, at rest it is {:?}",
                         now.title
@@ -1069,6 +1162,37 @@ pub fn changed_since_read(read: &str, text: &str, store: &Rows, page: &PageId) -
     sides.file.change(&read, &text, page, false);
     sides.holon.change(&read, &store, page, false);
     sides.shared()
+}
+
+/// Holon's value stands against an old window only while no file showed it;
+/// an end with neither value is red. One line of a table for each input.
+#[test]
+fn only_a_change_that_no_file_showed_stands_against_an_old_window() {
+    let page = super::case::page_id();
+    let text = |title: &str, word: &str| format!("#+ID: p1\n#+TITLE: {title}\n- {word} <<l1>>\n");
+    let rows = |t: &str| Rows::of_text(t, &page).unwrap();
+    let (old, new, third) = (text("page", "w1"), text("page", "w5"), text("page", "w9"));
+    let (title_new, title_third) = (text("page w5", "w1"), text("page w9", "w1"));
+    for (store, synced, replaced, rest, ok, excuse) in [
+        (&new, &old, "", &new, true, true),
+        (&new, &old, "", &old, true, false),
+        (&new, &old, "", &third, false, false),
+        (&new, &new, "", &new, false, false),
+        (&new, &old, new.as_str(), &new, false, false),
+        (&title_new, &old, "", &title_new, true, true),
+        (&title_new, &old, "", &title_third, false, false),
+        (&title_new, &title_new, "", &title_new, false, false),
+    ] {
+        let places = Places::at_rest(&rows(store));
+        let mut sides = Sides::at_rest(places).without_file(rows(store), rows(synced));
+        assert_eq!(sides.holon_waits(), store != synced, "{store} {synced}");
+        sides.saved(replaced, &old, &old, &page, false);
+        let mut excused = Vec::new();
+        let found = sides.check(&rows(rest), &[], &[], &mut Vec::new(), &mut excused);
+        let case = format!("{store} {synced} {replaced:?} {rest}: {found:?}");
+        assert_eq!(found.is_ok(), ok, "{case}");
+        assert_eq!(excused.contains(&WAITED_FOR_A_FILE), excuse, "{case}");
+    }
 }
 
 /// A red of [`Sides::check`] for a wrong end of each kind; the same end with a
@@ -1206,6 +1330,12 @@ fn a_sure_deletion_that_stands_at_rest_needs_a_notice() {
     again.saved(&without_l2, &without_l2, &all, &page, true);
     assert_eq!(again.check_sure_gone(&back, &back, &[]), Ok(0));
     assert!(again.in_slot.contains(&l2));
+    for closed in ["l1", "l2"] {
+        let mut told = sides.clone();
+        told.told_and_closed(&BTreeSet::from([EntityUri::block(closed)]));
+        let judged = told.check_sure_gone(&back, &back, &[]);
+        assert_eq!(judged.is_err(), closed == "l1", "{closed}");
+    }
     let mut cut = sides.clone();
     cut.page_cut(&all, &without_l2, &page);
     assert_eq!(cut.check_sure_gone(&back, &back, &[]), Ok(0));
@@ -1439,6 +1569,28 @@ pub fn a_blank_page_takes_no_line_and_no_hidden_value_away() {
             sides.saved(&with, &with, &without, &page, false);
             assert_eq!(sides.hidden_gone(&before, &lost), ["w9"], "{blank:?}");
             assert!(sides.places.check(&lost, &page).is_ok(), "{blank:?}");
+        }
+    }
+}
+
+/// Holon deleted a line while the page had no file, and an old window saves it.
+/// Example: unchanged and edited are the whole input space.
+#[test]
+fn a_line_that_holon_deleted_without_a_file_stays_away_only_with_its_old_text() {
+    let page = super::case::page_id();
+    let text = |lines: &str| format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n{lines}");
+    let rows = |text: &str| Rows::of_text(text, &page).unwrap();
+    let (all, left) = (rows(&text("- w2 <<l2>>\n")), rows(&text("")));
+    let mut before = Places::at_rest(&all);
+    before.holon_did(&all, &left);
+    for (saved, good) in [("- w2 <<l2>>\n", true), ("- w2 w9 <<l2>>\n", false)] {
+        let mut sides = Sides::at_rest(Places::at_rest(&left).without_file(&before, &left, &page));
+        sides.file.change(&left, &rows(&text(saved)), &page, false);
+        let mut excused = Vec::new();
+        let judged = sides.check(&left, &[], &[], &mut Vec::new(), &mut excused);
+        assert_eq!(judged.is_ok(), good, "{saved}: {judged:?}");
+        if good {
+            assert!(excused.contains(&super::places::GONE_WITHOUT_FILE));
         }
     }
 }

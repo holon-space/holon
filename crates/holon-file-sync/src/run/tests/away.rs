@@ -536,7 +536,8 @@ fn a_line_deleted_in_the_old_file_of_a_line_goes_only_when_the_newer_file_lacks_
         (LINE, unread.clone(), LINE),
         (LINE, DiskSeen::FolderNotPresent, LINE),
         (without, unread, without),
-        (LINE, gone(), without),
+        // It can have a new name, and then it still has the line.
+        (LINE, gone(), LINE),
     ] {
         newer.push((
             Some(Other {
@@ -574,6 +575,11 @@ fn a_line_deleted_in_the_old_file_of_a_line_goes_only_when_the_newer_file_lacks_
                 .map(|id| EntityUri::block(id))
                 .collect();
             assert_eq!(went, goes, "{case}");
+            if other.as_ref().is_some_and(|o| matches!(o.now, DiskSeen::Gone(_))) {
+                // The end of its record decides, so there is nothing to tell yet.
+                assert_eq!(put_back(&end), [""; 0], "{case}");
+                continue;
+            }
             assert_eq!(put_back(&end), stays, "{case}");
             if goes.is_empty() {
                 let changes = &end.after.as_ref().expect("no failure").changes;
@@ -846,12 +852,55 @@ fn a_line_that_is_a_page_again_leaves_the_other_file_when_its_own_file_has_it() 
     }
 }
 
-/// Holon made the page q a line of the page p1 and wrote the file of p1. The
-/// user deletes lines there before the old file of q is gone.
+/// A person renamed the file of p1, another file took its old path, and Holon
+/// made p1 a line of q. The old name goes without a note, and a title that
+/// Holon gave after the last sync goes with one.
 #[test]
-fn a_line_deleted_in_the_new_file_of_a_line_comes_back_while_the_old_file_shows_it() {
+fn a_renamed_file_of_a_line_tells_only_a_title_of_holon() {
+    const OLD_NAME: &str = "page block:q\nother {z}\na {p1}\n>one {l}\n>two {m}";
+    const MORE_WORDS: &str = "page block:q\nother {z}\na more {p1}\n>one {l}\n>two {m}";
+    const NEW_TITLE: &str = "page block:q\nother {z}\nb {p1}\n>one {l}\n>two {m}";
+    let old_file = FileKey::parse("a.org").expect("a path");
+    let renamed = FileKey::parse("c.org").expect("a path");
+    for (of_q, has_row, told) in [
+        (OLD_NAME, true, None),
+        (MORE_WORDS, true, Some("a more")),
+        (NEW_TITLE, true, Some("b")),
+        (OLD_NAME, false, Some("a")),
+    ] {
+        let mut pages = Pages::new(text(BASE), &[of_q]);
+        pages.world.format = &super::title::NamedLines;
+        pages.world.no_file = has_row.then(|| NoFile {
+            page: p1(),
+            why: WhyNoFile::Replaced {
+                by: EntityUri::block("p2"),
+                at: old_file.clone(),
+            },
+            base: synced(BASE, None).base,
+            base_file: old_file.clone(),
+            lines: BTreeMap::new(),
+            store: None,
+            state: None,
+        });
+        let mut run = pages.world.job(Job::TakeIn(renamed.clone()), None);
+        run.ports.store = &pages;
+        let end = now(run.finish());
+        assert_eq!(
+            super::title::old_titles(&end),
+            Vec::from_iter(told),
+            "{of_q} {has_row}: {end:?}"
+        );
+    }
+}
+
+/// Holon made the page q a line of the page p1 and wrote the file of p1. The
+/// user deletes lines there before the old file of q is gone. Only an edit that
+/// nobody read in the old file brings them back.
+#[test]
+fn a_line_deleted_in_the_new_file_of_a_line_comes_back_only_for_an_edit_in_the_old_file() {
     const NEW: &str = "page block:p1\none {l}\na {q}\n>below {n}\n>>last {k}";
     const OLD: &str = "page block:q\nbelow {n}\n>last {k}";
+    const EDITED: &str = "page block:q\nbelow {n}\n>last more {k}";
     // The same with the names of the two pages exchanged: the job of a test is
     // always one of p1.
     fn exchanged(text: &str) -> &'static str {
@@ -879,11 +928,22 @@ fn a_line_deleted_in_the_new_file_of_a_line_comes_back_while_the_old_file_shows_
         ("page block:p1\none {l}", &["k", "n", "q"]),
         ("page block:p1\na {q}\n>below {n}\n>>last {k}", &[]),
     ] {
+        let edited = Other {
+            base: OLD,
+            now: text(EDITED),
+            waits: None,
+        };
+        let pages = Pages::new(text(saved), &[NEW]);
+        let end = pages.run(Job::TakeIn(file()), &synced(NEW, None), Some(&edited));
+        let mut notes = put_back(&end);
+        notes.sort();
+        assert_eq!(notes, back, "{saved:?} beside an edit");
         for order in orders {
             let case = format!("{saved:?} {order:?}");
             let mut new_file = saved.to_string();
             let mut new_record_now = synced(NEW, None);
             let mut old_file = Some(OLD);
+            let mut store: &'static str = NEW;
             let mut notes = Vec::new();
             for turn in order.into_iter().cycle().take(9) {
                 let base = known(&new_record_now);
@@ -891,7 +951,7 @@ fn a_line_deleted_in_the_new_file_of_a_line_comes_back_while_the_old_file_shows_
                     if old_file.is_none() {
                         continue;
                     }
-                    let pages = Pages::new(text(exchanged(OLD)), &[exchanged(NEW)]);
+                    let pages = Pages::new(text(exchanged(OLD)), &[exchanged(store)]);
                     let other = Other {
                         base: exchanged(&base),
                         now: text(exchanged(&new_file)),
@@ -906,12 +966,6 @@ fn a_line_deleted_in_the_new_file_of_a_line_comes_back_while_the_old_file_shows_
                 if (turn == ReadNew) == (new_file == base) {
                     continue;
                 }
-                let store: &'static str = if back.is_empty() {
-                    "page block:p1\na {q}\n>below {n}\n>>last {k}"
-                } else {
-                    NEW
-                };
-                let store = if turn == ReadNew { NEW } else { store };
                 let pages = Pages::new(text(&new_file), &[store]);
                 let other = old_file.map(|now| Other {
                     base: OLD,
@@ -924,6 +978,9 @@ fn a_line_deleted_in_the_new_file_of_a_line_comes_back_while_the_old_file_shows_
                 };
                 let end = pages.run(job, &new_record_now, other.as_ref());
                 notes.extend(put_back(&end));
+                if turn == ReadNew {
+                    store = saved;
+                }
                 let changes = &end.after.as_ref().expect("no failure").changes;
                 for change in changes {
                     if let RecordChange::Record(record) = change {
@@ -932,15 +989,9 @@ fn a_line_deleted_in_the_new_file_of_a_line_comes_back_while_the_old_file_shows_
                 }
                 new_file = pages.text().expect("the page is there");
             }
-            notes.sort();
-            assert_eq!(notes, back, "{case}");
+            assert!(notes.is_empty(), "{case}: {notes:?}");
             assert_eq!(old_file, None, "{case}");
-            let shows = ids(&new_file);
-            let all = ["q", "n", "k"].map(EntityUri::block);
-            assert!(
-                all.iter().all(|id| shows.contains(id)),
-                "{case}: {new_file}"
-            );
+            assert_eq!(ids(&new_file), ids(saved), "{case}");
             assert!(new_record_now.lines.is_empty(), "{case}");
             assert!(new_record_now.waits.is_empty(), "{case}");
         }
@@ -1227,31 +1278,68 @@ fn a_note_that_a_line_was_put_back_ends_when_the_user_pastes_it() {
 }
 
 /// The user puts a text of another page, with the line `m`, over the file of q.
+/// The file of q can have a new name, so `m` waits until a listing proved that
+/// no file names q.
 #[test]
 fn a_replaced_page_hears_that_its_line_went_to_the_new_page_of_its_file() {
     let of_q = "page block:q\nunder {n}\ntwo {m}";
+    let m = EntityUri::block("m");
     let pages = Pages::new(
         text("page block:p1\none {l}\ntwo {m}"),
         &["page block:p1\none {l}", of_q],
     );
+    let moves_of_m = || {
+        let applied = pages.world.applied.lock().expect("no panic");
+        let writes = applied.iter().flat_map(|c| c.writes.clone());
+        let of_m = writes.filter(|w| match w {
+            BlockWrite::Create { block, .. } => block.block.id == m,
+            BlockWrite::SetField { block, .. }
+            | BlockWrite::Move { block, .. }
+            | BlockWrite::Delete(block) => *block == m,
+        });
+        of_m.collect::<Vec<_>>()
+    };
     let record = FileRecord {
         page: q(),
         ..synced(of_q, None)
     };
     let end = pages.run_with(Job::TakeIn(file()), &record, None);
-    let applied = pages.world.applied.lock().expect("no panic");
-    let m = EntityUri::block("m");
-    let moved = (applied.iter().flat_map(|c| &c.writes)).any(
-        |w| matches!(w, BlockWrite::Move { block, place } if *block == m && place.parent == p1()),
-    );
-    assert!(moved, "{applied:?}");
+    assert_eq!(moves_of_m(), [], "it stands on q");
     let changes = end.after.expect("no failure").changes;
-    let row = changes.iter().find_map(|c| match c {
-        RecordChange::NoFile(row) => Some((&row.page, &row.lines)),
+    let told = |changes: &[RecordChange]| {
+        (changes.iter()).any(|c| matches!(c, RecordChange::Notes(notes) if !notes.is_empty()))
+    };
+    assert!(!told(&changes), "{changes:?}");
+    let own = (changes.iter()).find_map(|c| match c {
+        RecordChange::Record(record) => Some((**record).clone()),
         _ => None,
     });
-    let marks = BTreeMap::from([(m, LineMark::Copy)]);
-    assert_eq!(row, Some((&q(), &marks)));
+    let own = own.expect("p1 has the file");
+    assert!(own.lines.contains_key(&m), "{:?}", own.lines);
+    let row = changes.iter().find_map(|c| match c {
+        RecordChange::NoFile(row) => Some(row.clone()),
+        _ => None,
+    });
+    let row = row.expect("q lost its path");
+    assert_eq!((&row.page, &row.lines), (&q(), &BTreeMap::new()));
+
+    let mut run = pages.world.job(Job::TakeIn(file()), Some(&own));
+    run.ports.store = &pages;
+    run.given.without_file = Arc::new(BTreeMap::from([(q(), row)]));
+    let after = now(run.finish()).after.expect("no failure");
+    let moved = moves_of_m();
+    assert!(
+        matches!(&moved[..], [BlockWrite::Move { place, .. }] if place.parent == p1()),
+        "{moved:?}"
+    );
+    assert!(!told(&after.changes), "{:?}", after.changes);
+    let marks = BTreeMap::from([(m.clone(), LineMark::Copy)]);
+    assert_eq!(after.rows_learn, BTreeMap::from([(q(), marks)]));
+    let own = (after.changes.iter()).find_map(|c| match c {
+        RecordChange::Record(record) => Some(record),
+        _ => None,
+    });
+    assert!(!own.expect("a new sync").lines.contains_key(&m));
 }
 
 /// The user drops lines of a page and orders the others anew, and Holon changed
@@ -1340,6 +1428,62 @@ fn a_line_pasted_into_a_slot_comes_in_when_its_old_page_loses_it() {
             |w| matches!(w, BlockWrite::Create { block, .. } if block.block.id == EntityUri::block("x")),
         );
         assert_eq!(made_now, made, "{case}");
+    }
+}
+
+/// All cases, not drawn ones: what the slot, the store and the old file show,
+/// and whether a person saved the page after the slot.
+#[test]
+fn a_cut_line_that_holon_typed_into_goes_to_the_page_of_its_paste_in_a_slot() {
+    const ALONE: &str = "page block:p1\n1 {l}";
+    const SYNCED: &str = "page block:q\n4 {y}\none {x}";
+    const TYPED: &str = "page block:q\n4 {y}\none more {x}";
+    const PASTED: &str = "page block:p1\n1 {l}\none {x}";
+    const OLDER: &str = "page block:p1\n1 {l}\nold {x}";
+    let cut = || text("page block:q\n4 {y}");
+    let x = EntityUri::block("x");
+    for (name, store, slot, now, saved, moves) in [
+        ("cut and pasted", TYPED, PASTED, cut(), None, true),
+        ("Holon typed nothing", SYNCED, PASTED, cut(), None, false),
+        ("an older text", TYPED, OLDER, cut(), None, false),
+        ("saved without it later", TYPED, PASTED, cut(), Some(2), false),
+        ("back in its old file", TYPED, PASTED, text(SYNCED), None, false),
+        ("no old file", TYPED, PASTED, gone(), None, false),
+    ] {
+        let mut pages = Pages::new(text(ALONE), &[ALONE, store]);
+        pages.world.slot = Some((slot_row(ALONE), slot));
+        let record = FileRecord {
+            saved: saved.map(|modified_ns| Stamp {
+                modified_ns,
+                ..shown(ALONE).stamp
+            }),
+            ..synced(ALONE, None)
+        };
+        let other = Other {
+            base: SYNCED,
+            now,
+            waits: None,
+        };
+        let job = Job::TakeSlot(SlotName("slot".into()));
+        let end = pages.run_beside(job, &record, (q_file(), q()), Some(&other));
+        let writes = writes_of(&pages);
+        let moved = |w: &BlockWrite| {
+            matches!(w, BlockWrite::Move { block, place } if *block == x && place.parent == p1())
+        };
+        assert_eq!(writes.iter().any(moved), moves, "{name}: {writes:?}");
+        let typed_over =
+            |w: &BlockWrite| matches!(w, BlockWrite::SetField { block, .. } if *block == x);
+        // Such a text is no last sync, so it is an edit: it goes over the one of
+        // Holon, which stays in a kept copy.
+        let edited = name == "an older text";
+        assert_eq!(writes.iter().any(typed_over), edited, "{name}: {writes:?}");
+        assert_eq!(end.kept.len(), usize::from(edited), "{name}");
+        let changes = end.after.expect("an end").changes;
+        let told = changes.iter().any(|c| {
+            matches!(c, RecordChange::OtherMarks(other)
+                if other.file == q_file() && other.marks.get(&x) == Some(&LineMark::Copy))
+        });
+        assert_eq!(told, moves, "{name}: {changes:?}");
     }
 }
 
@@ -1502,13 +1646,13 @@ fn writes_of(pages: &Pages) -> Vec<BlockWrite> {
 }
 
 /// The user cut `m` alone from q, and the file of q went with its record. `n`
-/// stood below `m`: it goes only when q has a new file that lacks it.
+/// stood below `m`: it is a line of q, and a new file that lacks it deletes it.
 #[test]
 fn a_line_below_a_pasted_one_goes_when_a_new_file_of_its_page_lacks_it() {
     const OF_Q: &str = "page block:q\ntwo {m}\n>under {n}";
     let n = EntityUri::block("n");
     for (name, new, wanted) in [
-        ("no new file", None, None),
+        ("no new file", None, Some("on q")),
         (
             "it lacks n",
             Some("page block:q\nother {w}"),
@@ -1551,5 +1695,136 @@ fn a_line_below_a_pasted_one_goes_when_a_new_file_of_its_page_lacks_it() {
             _ => None,
         });
         assert_eq!(of_n.next(), wanted, "{name}: {applied:?}");
+    }
+}
+
+/// The user pasted `l` here, and the file of its page is not at its path. While
+/// that file has a record, it can have a new name that no look found yet. All
+/// cases, not drawn ones.
+#[test]
+fn a_pasted_line_waits_until_the_record_of_a_file_that_went_ended() {
+    const OWN: &str = "page block:p1\ntwo {m}";
+    const PASTED: &str = "page block:p1\ntwo {m}\none {l}";
+    const Q: &str = "page block:q\none {l}\n>below {n}\nmore {k}";
+    let other = |now| Other {
+        base: Q,
+        now,
+        waits: None,
+    };
+    for (name, other, waits) in [
+        ("it went", Some(other(gone())), true),
+        (
+            "it was cut there",
+            Some(other(text("page block:q\nmore {k}"))),
+            false,
+        ),
+        (
+            "another page is there",
+            Some(other(text("page block:z\nsix {k}"))),
+            true,
+        ),
+        ("its record ended", None, false),
+    ] {
+        let pages = Pages::new(text(PASTED), &[OWN, Q]);
+        let end = pages.run(Job::TakeIn(file()), &synced(OWN, None), other.as_ref());
+        let applied = pages.world.applied.lock().expect("no panic");
+        let l = EntityUri::block("l");
+        let moved = (applied.iter().flat_map(|c| &c.writes))
+            .any(|w| matches!(w, BlockWrite::Move { block, .. } if *block == l));
+        let changes = &end.after.as_ref().expect("no failure").changes;
+        let own = changes.iter().find_map(|c| match c {
+            RecordChange::Record(record) if record.file == file() => Some(record),
+            _ => None,
+        });
+        let new = own.expect("the text is taken in");
+        assert_eq!(moved, !waits, "{name}: {applied:?}");
+        assert_eq!(new.lines.contains_key(&l), waits, "{name}: {:?}", new.lines);
+        let for_record = new.waits.iter().any(|w| w.row == Row::Record(q_file()));
+        assert_eq!(for_record, waits, "{name}: {:?}", new.waits);
+    }
+}
+
+/// The line `l` with the line `n` below it, in each state of `l`, for each text
+/// of its old file, with and without a file of the page that it is now.
+#[test]
+fn a_save_into_the_old_file_of_a_line_that_is_a_page_now() {
+    const REST: &str = "page block:p1\ntwo {m}";
+    const PAGE: &str = "page block:l\nbelow {n}";
+    let (l_file, l) = (FileKey::parse("l.org").expect("a path"), EntityUri::block("l"));
+    let written = Other {
+        base: PAGE,
+        now: text(PAGE),
+        waits: None,
+    };
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Now {
+        Line,
+        Page,
+        Gone,
+    }
+    for (now, store) in [
+        (Now::Line, vec![BASE]),
+        (Now::Page, vec![REST, PAGE]),
+        (Now::Gone, vec![REST]),
+    ] {
+        for (saved, edited, top) in [
+            (BASE, false, None),
+            ("page block:p1\none {l}\n>new {n}\ntwo {m}", true, None),
+            ("page block:p1\none {l}\ntwo {m}", false, Some("n")),
+            (REST, false, Some("l")),
+        ] {
+            for other in [None, Some(&written)] {
+                let case = format!("{now:?} {saved:?} written: {}", other.is_some());
+                let pages = Pages::new(text(saved), &store);
+                let beside = (l_file.clone(), l.clone());
+                let end = pages.run_beside(Job::TakeIn(file()), &synced(BASE, None), beside, other);
+                let applied = pages.world.applied.lock().expect("no panic");
+                let writes = || applied.iter().flat_map(|c| &c.writes);
+                let deleted: Vec<&str> = (writes())
+                    .filter_map(|w| match w {
+                        BlockWrite::Delete(id) => Some(id.id()),
+                        _ => None,
+                    })
+                    .collect();
+                // An old file that nobody edited brings nothing back.
+                let goes = top.filter(|_| now == Now::Line);
+                assert_eq!(deleted, Vec::from_iter(goes), "{case}");
+                if now == Now::Page {
+                    assert_eq!(put_back(&end), Vec::from_iter(top), "{case}");
+                }
+                let set = writes().any(
+                    |w| matches!(w, BlockWrite::SetField { block, .. } if block.id() == "n"),
+                );
+                assert_eq!(set, edited && now != Now::Gone, "{case}");
+                if !edited && goes.is_none() {
+                    assert_eq!(writes().count(), 0, "{case}");
+                }
+                assert!(end.kept.is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// Holon can make a page of a line between the view of the store and the
+/// change: a line below it is on that page then.
+#[test]
+fn a_deletion_expects_each_line_above_on_its_page() {
+    let pages = Pages::new(text("page block:p1\none {l}\ntwo {m}"), &[BASE]);
+    pages.run(Job::TakeIn(file()), &synced(BASE, None), None);
+    let applied = pages.world.applied.lock().expect("no panic");
+    let expects: Vec<&Expect> = applied.iter().flat_map(|c| &c.expects).map(|(_, e)| e).collect();
+    let l = &lines_of(BASE)[1];
+    for wanted in [
+        Expect::Place {
+            block: l.block.id.clone(),
+            place: l.place.clone(),
+        },
+        Expect::Field {
+            block: l.block.id.clone(),
+            field: holon_api::BlockWriteField::Tags,
+            value: Some(holon_api::Value::Array(Vec::new())),
+        },
+    ] {
+        assert!(expects.contains(&&wanted), "{wanted:?} in {expects:?}");
     }
 }

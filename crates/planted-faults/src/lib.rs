@@ -75,12 +75,36 @@ pub const fn is_fault_name(name: &str) -> bool {
     !after_dash
 }
 
+/// `PLANTED_REACH=<file>`: each thread writes the name of each fault place that it reaches, once.
+#[cfg(feature = "on")]
+fn note(name: &'static str) {
+    static FILE: OnceLock<Option<File>> = OnceLock::new();
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashSet<*const str>> = std::cell::RefCell::default();
+    }
+    let file = FILE.get_or_init(|| {
+        env::var_os("PLANTED_REACH").map(|path| {
+            let file = OpenOptions::new().create(true).append(true).open(path);
+            file.expect("the file PLANTED_REACH opens")
+        })
+    });
+    if let Some(mut file) = file.as_ref()
+        && SEEN
+            .try_with(|seen| seen.borrow_mut().insert(std::ptr::from_ref(name)))
+            .unwrap_or(true)
+    {
+        file.write_all(format!("{name}\n").as_bytes())
+            .expect("the file PLANTED_REACH takes a line");
+    }
+}
+
 /// True when this process runs the mutant of fault `name`.
 ///
 /// # Panics
 /// On the first call, when the two variables do not parse ([`SwitchError`]).
 #[cfg(feature = "on")]
 pub fn armed(name: &'static str) -> bool {
+    note(name);
     static SWITCH: OnceLock<Switch> = OnceLock::new();
     SWITCH
         .get_or_init(|| {

@@ -2,6 +2,8 @@
 
 use super::calls::Kind;
 use super::case::Action;
+use super::case::Odd;
+use super::case::SaveHow;
 use super::disk::Fault;
 use super::editors::HolonOp;
 use super::editors::TextOp;
@@ -113,6 +115,244 @@ fn both_go_beside_two_late_saves() -> Vec<Action> {
     steps
 }
 
+/// A window types over a word that a take-in has just put into the store, and
+/// the page goes and comes back in Holon before the record of that take-in.
+fn replaced_before_the_page_comes_back() -> Vec<Action> {
+    vec![
+        Action::Open { buffer: 0 },
+        Action::Type {
+            buffer: 0,
+            op: TextOp::AddBlock(3),
+            at: 0,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::Rest,
+        Action::Open { buffer: 0 },
+        Action::Type {
+            buffer: 0,
+            op: TextOp::Edit,
+            at: 0,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::ReleaseKind {
+            kind: Kind::Read,
+            fault: Fault::Hang,
+        },
+        Action::Holon {
+            op: HolonOp::Edit,
+            at: 0,
+            other: 0,
+        },
+        Action::Type {
+            buffer: 0,
+            op: TextOp::Edit,
+            at: 13,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::Deliver {
+            at: 0,
+            double: false,
+        },
+        Action::Settle,
+        Action::Type {
+            buffer: 0,
+            op: TextOp::Edit,
+            at: 19,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::Deliver {
+            at: 0,
+            double: false,
+        },
+        Action::Release {
+            at: 0,
+            fault: Fault::None,
+        },
+        Action::Open { buffer: 0 },
+        Action::Type {
+            buffer: 0,
+            op: TextOp::Edit,
+            at: 0,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::ReleaseKind {
+            kind: Kind::Apply,
+            fault: Fault::Late,
+        },
+        Action::EndLate { at: 0 },
+        Action::Odd(Odd::SecondName),
+        Action::Open { buffer: 2 },
+        Action::Type {
+            buffer: 2,
+            op: TextOp::Edit,
+            at: 31,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 2,
+            how: SaveHow::InPlace,
+        },
+        Action::Undo { buffer: 2 },
+        Action::DeletePage,
+        Action::PageBack,
+        Action::DeletePage,
+        Action::PageBack,
+        Action::Rest,
+    ]
+}
+
+/// Holon typed over a word, a window cuts the line and pastes it back, and an
+/// older window saves the old word again.
+fn old_window_over_a_pasted_line() -> Vec<Action> {
+    vec![
+        Action::Open { buffer: 0 },
+        Action::Type {
+            buffer: 0,
+            op: TextOp::SetTask,
+            at: 0,
+            other: 0,
+        },
+        Action::Holon {
+            op: HolonOp::SetTask,
+            at: 0,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::Holon {
+            op: HolonOp::Edit,
+            at: 0,
+            other: 0,
+        },
+        Action::Holon {
+            op: HolonOp::Edit,
+            at: 0,
+            other: 0,
+        },
+        Action::Holon {
+            op: HolonOp::Edit,
+            at: 0,
+            other: 0,
+        },
+        Action::Holon {
+            op: HolonOp::Edit,
+            at: 0,
+            other: 0,
+        },
+        Action::Holon {
+            op: HolonOp::Edit,
+            at: 2,
+            other: 1,
+        },
+        Action::CrashOldRecords { commits: 2 },
+        Action::Release {
+            at: 1,
+            fault: Fault::After,
+        },
+        Action::Open { buffer: 0 },
+        Action::Type {
+            buffer: 0,
+            op: TextOp::CutBlock(2),
+            at: 7,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::Type {
+            buffer: 0,
+            op: TextOp::InsertCut,
+            at: 6,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::Open { buffer: 1 },
+        Action::Holon {
+            op: HolonOp::Append,
+            at: 7,
+            other: 2,
+        },
+        Action::Holon {
+            op: HolonOp::CutLast,
+            at: 7,
+            other: 2,
+        },
+        Action::Release {
+            at: 1,
+            fault: Fault::None,
+        },
+        Action::RunUntil(Kind::Read),
+        Action::FolderGone,
+        Action::Save {
+            buffer: 1,
+            how: SaveHow::InPlace,
+        },
+        Action::Settle,
+        Action::Rest,
+        Action::Sleep { ms: 1000 },
+        Action::Holon {
+            op: HolonOp::Edit,
+            at: 0,
+            other: 0,
+        },
+        Action::RunUntil(Kind::View),
+        Action::Rest,
+        Action::Open { buffer: 2 },
+        Action::Type {
+            buffer: 2,
+            op: TextOp::CutBlock(1),
+            at: 3,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 2,
+            how: SaveHow::InPlace,
+        },
+        Action::Rest,
+        Action::Type {
+            buffer: 2,
+            op: TextOp::InsertCut,
+            at: 0,
+            other: 0,
+        },
+        Action::Save {
+            buffer: 2,
+            how: SaveHow::InPlace,
+        },
+        Action::Save {
+            buffer: 0,
+            how: SaveHow::InPlace,
+        },
+        Action::Rest,
+    ]
+}
+
 pub fn cases() -> Vec<(String, Start, Vec<Action>, Want)> {
     let copied = Want::Stays("a kept copy", tells_copy);
     let mut cases = vec![(
@@ -131,6 +371,18 @@ pub fn cases() -> Vec<(String, Start, Vec<Action>, Want)> {
             copied,
         ));
     }
+    cases.push((
+        "a window types over a word, and the page goes and comes back before the record has the word".into(),
+        Start::Both,
+        replaced_before_the_page_comes_back(),
+        Want::Nothing,
+    ));
+    cases.push((
+        "an old window saves the old word of a line that was cut and pasted back".into(),
+        Start::Both,
+        old_window_over_a_pasted_line(),
+        Want::Nothing,
+    ));
     cases.extend([false, true].map(|copy| {
         (
             format!("the file goes under a write of Holon, kept copy: {copy}"),

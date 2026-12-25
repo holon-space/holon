@@ -191,6 +191,13 @@ impl Layout {
         rows
     }
 
+    /// The line right before this one under the same parent.
+    fn neighbour_before(&self, id: &EntityUri) -> Option<&EntityUri> {
+        let row = self.below(self.parent(id)?.as_ref()?, |_| true);
+        let at = row.iter().position(|line| *line == id)?;
+        at.checked_sub(1).map(|before| row[before])
+    }
+
     /// The lines below `parent` that `keep` takes, in their order.
     fn below(&self, parent: &EntityUri, keep: impl Fn(&EntityUri) -> bool) -> Vec<&EntityUri> {
         let below =
@@ -266,12 +273,16 @@ struct Hand {
     gone: BTreeSet<EntityUri>,
     /// The parent of each line that got another one or is new.
     parents: BTreeMap<EntityUri, EntityUri>,
+    /// The parent of each line that moved, also of one that kept it.
+    moved_below: BTreeMap<EntityUri, EntityUri>,
     /// Each pair whose order changed or that came together, the smaller id
     /// first: whether that one stands before the other. `None`: this side took
     /// the two apart.
     pairs: BTreeMap<(EntityUri, EntityUri), Option<bool>>,
     /// Lines whose place in a text of this side nobody can tell.
     unknown: BTreeSet<EntityUri>,
+    /// For each new line the line behind which this side put it.
+    new_behind: BTreeMap<EntityUri, EntityUri>,
 }
 
 fn pair(a: &EntityUri, b: &EntityUri) -> (EntityUri, EntityUri) {
@@ -298,7 +309,31 @@ impl Hand {
     }
 
     fn change(&mut self, old: &Layout, new: &Layout) {
-        self.moved.extend(moved(old, new).maybe);
+        let moved = moved(old, new);
+        // The older edit went into another file (a slot), so `old` lacks it.
+        for id in &moved.surely {
+            if let Some(Some(parent)) = new.parent(id)
+                && let Some(older) = self.parents.get_mut(id)
+                && planted_faults::fault!(
+                    "holon-file-sync::judge-the-later-move-of-a-line-tells-its-parent",
+                    true,
+                    false
+                )
+            {
+                older.clone_from(parent);
+            }
+        }
+        for (id, _) in new.lines.iter().filter(|(id, _)| !old.has(id)) {
+            if let Some(before) = new.neighbour_before(id) {
+                self.new_behind.insert(id.clone(), before.clone());
+            }
+        }
+        for id in moved.maybe {
+            if let Some(Some(parent)) = new.parent(&id) {
+                self.moved_below.insert(id.clone(), parent.clone());
+            }
+            self.moved.insert(id);
+        }
         for (id, parent) in old.lines.iter().chain(&new.lines) {
             if parent.is_none() {
                 self.unknown.insert(id.clone());
@@ -351,6 +386,10 @@ pub struct Places {
     /// Lines that a person typed over without their ids in a page whose record
     /// ended with its file: the typed text can stand in a new line.
     pub typed_over: BTreeSet<EntityUri>,
+    /// Lines that Holon deleted from a live page while no file could show it:
+    /// an old window that saves one of them unchanged does not bring it back.
+    /// With the texts that each one had.
+    gone_without_file: BTreeMap<EntityUri, BTreeSet<String>>,
     /// Why nobody can say where the lines belong.
     pub not_judged: Option<&'static str>,
 }
@@ -365,8 +404,17 @@ pub const IN_A_RING: &str = "places: pairs left out, in a ring of wishes";
 pub const BESIDE_A_RING: &str = "places: pairs judged beside a ring of wishes";
 pub const UNKNOWN_LINE: &str =
     "places: lines left out, nobody can tell which line a text without ids means";
+pub const GONE_WITHOUT_FILE: &str =
+    "places: lines of an old window left out, Holon deleted them while the page had no file";
 pub const UNDER_EACH_OTHER: &str = "places: lines left out, each side puts one below the other";
 pub const TWO_PARENTS: &str = "places: lines left out, two sides put them below two lines";
+pub const MOVED_IN_ITS_ROW: &str =
+    "places: a line that the file puts below another line stands in the row where Holon moved it";
+pub const BACK_AT_ITS_NEIGHBOUR: &str = "places: a line that the file deleted is back behind its old neighbour, and the file moved the other line";
+pub const NEW_AT_ITS_NEIGHBOUR: &str =
+    "places: a new line of Holon is behind its neighbour, and the file moved the other line";
+pub const DELETED_AFTER_ITS_MOVE: &str =
+    "places: a line that the file moved and then deleted is back at another place";
 
 /// For each node the nodes that it leads to.
 fn reach(next: &[Vec<usize>]) -> Vec<Vec<bool>> {
@@ -393,6 +441,36 @@ impl Places {
             names,
             ..Self::default()
         }
+    }
+
+    /// This page at a rest without its file, after `before`.
+    pub fn without_file(mut self, before: &Self, now: &Rows, page: &PageId) -> Self {
+        let mut names = before.names.clone();
+        learn(&mut names, now);
+        if planted_faults::fault!(
+            "holon-file-sync::judge-a-page-without-its-file-keeps-the-texts-of-its-lines",
+            true,
+            false
+        ) {
+            self.names.clone_from(&names);
+        }
+        self.gone_without_file.clone_from(&before.gone_without_file);
+        for id in before.hands(&names, page).0.gone {
+            let texts = names.iter().filter(|(_, ids)| ids.contains(&id));
+            let texts = texts.map(|(text, _)| text.clone()).collect();
+            self.gone_without_file.insert(id, texts);
+        }
+        self.gone_without_file.retain(|id, _| !now.has(id));
+        self
+    }
+
+    /// The texts that this line had when Holon deleted it without a file.
+    pub fn gone_before(&self, id: &EntityUri) -> Option<&BTreeSet<String>> {
+        planted_faults::fault!(
+            "holon-file-sync::judge-an-old-window-brings-a-line-back-that-no-file-showed-gone",
+            self.gone_without_file.get(id),
+            None
+        )
     }
 
     pub fn holon_did(&mut self, old: &Rows, new: &Rows) {
@@ -502,8 +580,12 @@ impl Places {
         let new = [("Holon", &holon), ("the file", &file)]
             .into_iter()
             .flat_map(|(who, hand)| hand.parents.keys().map(move |id| (id, who)));
+        let gone_before = |id: &EntityUri| self.gone_before(id).is_some();
+        let old = (file.parents.keys()).filter(|id| gone_before(id) && !rest.has(id));
+        counts.insert(GONE_WITHOUT_FILE, old.count() as u64);
         let lost = had.chain(new).find(|(id, _)| {
             let gone = holon.gone.contains(*id)
+                || gone_before(id)
                 || file.gone.contains(*id)
                 || self.typed_over.contains(*id);
             known(id) && !gone && !rest.has(id)
@@ -566,6 +648,18 @@ impl Places {
             let Some(parent) = wishes[i].first().filter(|p| rest.has(p) || *p == page) else {
                 continue;
             };
+            let in_holons_row = there.is_some()
+                && !holon.parents.contains_key(id)
+                && holon.moved_below.get(id) == there.as_ref();
+            let in_holons_row = planted_faults::fault!(
+                "holon-file-sync::judge-a-move-of-holon-in-a-row-is-no-place",
+                in_holons_row,
+                false
+            );
+            if there.as_ref() != Some(parent) && in_holons_row {
+                *counts.entry(MOVED_IN_ITS_ROW).or_default() += 1;
+                continue;
+            }
             if there.as_ref() != Some(parent) {
                 let who = match (
                     holon.parents.contains_key(id),
@@ -616,6 +710,69 @@ impl Places {
         }
     }
 
+    /// The file moved one of the two lines and deleted the other one, which is
+    /// back behind the line that stood before it.
+    fn back_at_its_neighbour(
+        &self,
+        a: &EntityUri,
+        b: &EntityUri,
+        rest: &Layout,
+        file: &Hand,
+    ) -> bool {
+        let start = self.start.as_ref().expect("a start");
+        let back = |moved: &EntityUri, back: &EntityUri| {
+            let before = rest.neighbour_before(back);
+            file.moved.contains(moved)
+                && file.gone.contains(back)
+                && before.is_some()
+                && before == start.neighbour_before(back)
+        };
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-line-that-is-back-keeps-its-order-to-a-moved-one",
+            back(a, b) || back(b, a),
+            false
+        )
+    }
+
+    /// Holon put one of the two lines behind another line, where it stands but
+    /// for lines that the file put there, and the file moved the other one.
+    fn new_at_its_neighbour(
+        &self,
+        a: &EntityUri,
+        b: &EntityUri,
+        rest: &Layout,
+        holon: &Hand,
+        file: &Hand,
+    ) -> bool {
+        // A line that was cut and pasted in two saves has only its new parent.
+        let placed = |id: &EntityUri| {
+            file.moved.contains(id)
+                || planted_faults::fault!(
+                    "holon-file-sync::judge-a-line-that-the-file-cut-and-pasted-was-moved",
+                    file.parents.contains_key(id),
+                    false
+                )
+        };
+        let stands = |new: &EntityUri| {
+            let Some(anchor) = holon.new_behind.get(new) else {
+                return false;
+            };
+            let mut before = rest.neighbour_before(new);
+            while let Some(id) = before.filter(|id| *id != anchor) {
+                if !placed(id) {
+                    return false;
+                }
+                before = rest.neighbour_before(id);
+            }
+            before.is_some()
+        };
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-new-line-keeps-its-place-behind-its-neighbour",
+            placed(a) && stands(b) || placed(b) && stands(a),
+            false
+        )
+    }
+
     fn check_order(
         &self,
         rest: &Layout,
@@ -624,7 +781,8 @@ impl Places {
         known: impl Fn(&EntityUri) -> bool,
         counts: &mut BTreeMap<&'static str, u64>,
     ) -> Result<(), String> {
-        let (mut judged, mut in_a_ring, mut beside) = (0, 0, 0);
+        let (mut judged, mut in_a_ring, mut beside, mut back) = (0, 0, 0, 0);
+        let (mut new, mut deleted) = (0, 0);
         for (parent, row) in rest.rows() {
             let row: Vec<&EntityUri> = row.into_iter().filter(|id| known(id)).collect();
             let mut next = vec![Vec::new(); row.len()];
@@ -632,6 +790,29 @@ impl Places {
             for i in 0..row.len() {
                 for j in i + 1..row.len() {
                     let wishes = self.order(row[i], row[j], holon, file);
+                    if matches!(wishes[..], [(false, "the last rest")])
+                        && self.back_at_its_neighbour(row[i], row[j], rest, file)
+                    {
+                        back += 1;
+                        continue;
+                    }
+                    if matches!(wishes[..], [(false, "Holon")])
+                        && self.new_at_its_neighbour(row[i], row[j], rest, holon, file)
+                    {
+                        new += 1;
+                        continue;
+                    }
+                    let gone = file.gone.contains(row[i]) || file.gone.contains(row[j]);
+                    if matches!(wishes[..], [(false, "the file")])
+                        && planted_faults::fault!(
+                            "holon-file-sync::judge-a-line-that-the-file-deleted-has-no-place-there",
+                            gone,
+                            false
+                        )
+                    {
+                        deleted += 1;
+                        continue;
+                    }
                     for (as_it_stands, _) in &wishes {
                         let (from, to) = if *as_it_stands { (i, j) } else { (j, i) };
                         next[from].push(to);
@@ -663,6 +844,9 @@ impl Places {
             (PAIRS, judged),
             (IN_A_RING, in_a_ring),
             (BESIDE_A_RING, beside),
+            (BACK_AT_ITS_NEIGHBOUR, back),
+            (NEW_AT_ITS_NEIGHBOUR, new),
+            (DELETED_AFTER_ITS_MOVE, deleted),
         ] {
             counts.insert(what, n);
         }
@@ -708,6 +892,44 @@ fn a_row_in_another_order_than_the_side_that_moved_is_red() {
             }
         }
     }
+}
+
+/// The file puts `a` below `b`: at rest it can stand under the page only when
+/// Holon moved this line in its row, and below no third line.
+#[test]
+fn a_line_that_the_file_puts_below_another_stands_in_its_row_only_after_a_move_of_holon() {
+    super::format::use_org(false);
+    let page = super::case::page_id();
+    let rows = |lines: &str| Rows::of_text(&page_of(lines), &page).unwrap();
+    let end = |holon: &str, at_rest: &str| {
+        let mut places = Places::default();
+        places.holon_did(&rows("a b c d"), &rows(holon));
+        places.file_did(&page_of("a b c d"), &page_of("b .a c d"), &page);
+        places.check(&rows(at_rest), &page)
+    };
+    let counts = end("b c d a", "b c d a").unwrap();
+    assert_eq!(counts.get(MOVED_IN_ITS_ROW), Some(&1));
+    assert!(end("b c d a", "b c .a d").is_err());
+    assert!(end("a d b c", "a d b c").is_err());
+}
+
+/// The file changes the order of `a` and `b` and deletes `c`, which comes back:
+/// it can stand before the moved `a` only behind its old neighbour `b`.
+#[test]
+fn a_line_that_is_back_stands_before_a_moved_one_only_behind_its_old_neighbour() {
+    super::format::use_org(false);
+    let page = super::case::page_id();
+    let rows = |lines: &str| Rows::of_text(&page_of(lines), &page).unwrap();
+    let end = |file: &str, at_rest: &str| {
+        let mut places = Places::default();
+        places.file_did(&page_of("a b c d"), &page_of(file), &page);
+        places.check(&rows(at_rest), &page)
+    };
+    let counts = end("b a", "b c a").unwrap();
+    assert_eq!(counts.get(BACK_AT_ITS_NEIGHBOUR), Some(&1));
+    assert_eq!(end("b a", "b a c").unwrap()[BACK_AT_ITS_NEIGHBOUR], 0);
+    assert!(end("b a", "c b a").is_err());
+    assert!(end("b a c", "b c a").is_err());
 }
 
 /// Each edit is told at another moment, so the store or the file of an edit
@@ -903,4 +1125,86 @@ fn only_places_of_holon_that_no_file_had_go_with_the_page() {
     let less = both.without_unwritten(&base, &page).unwrap();
     assert!(less.check(&rows("a b d c"), &page).is_ok());
     assert!(less.check(&base, &page).is_err());
+}
+
+/// The page has no file at a rest, and an old window saves its text later: a
+/// line that Holon had deleted before that rest may stay away, each other line
+/// of the window may not.
+#[test]
+fn only_a_line_that_holon_deleted_without_a_file_may_stay_away_after_an_old_save() {
+    let page = super::case::page_id();
+    let rows = |text: &str| Rows::of_text(&page_of(text), &page).unwrap();
+    for (deleted_before, at_rest, good) in [("c", "a b", true), ("b", "a b", false)] {
+        let all = rows("a b c");
+        let left: Vec<&str> = ["a", "b", "c"]
+            .into_iter()
+            .filter(|line| *line != deleted_before)
+            .collect();
+        let left = rows(&left.join(" "));
+        let mut before = Places::at_rest(&all);
+        before.holon_did(&all, &left);
+        let mut now = Places::at_rest(&left).without_file(&before, &left, &page);
+        now.file_did("", &page_of("a b c"), &page);
+        let judged = now.check(&rows(at_rest), &page);
+        assert_eq!(judged.is_ok(), good, "{deleted_before}: {judged:?}");
+        if let Ok(counts) = judged {
+            assert_eq!(counts[GONE_WITHOUT_FILE], 1);
+        }
+    }
+}
+
+/// A new line of Holon keeps no order to a line that the file moved, only
+/// behind its own neighbour; a line that the file moved and deleted has no
+/// place, only when the file deleted it.
+#[test]
+fn a_new_or_a_deleted_line_leaves_only_its_own_pairs_out() {
+    super::format::use_org(false);
+    let page = super::case::page_id();
+    let rows = |lines: &str| Rows::of_text(&page_of(lines), &page).unwrap();
+    for (holon, files, at_rest, good) in [
+        ("a b n c", vec!["b a c"], "b n a c", true),
+        ("a b n c", vec!["b a c"], "b a n c", true),
+        ("a b n c", vec!["b a c"], "b a c n", false),
+        ("a b n c", vec!["a b c"], "b n a c", false),
+        ("a b n c", vec!["b c", "b c a"], "b n c a", true),
+        ("a b n c", vec!["b c", "b a c"], "b a n c", true),
+        ("a b n c", vec!["b c", "b c a"], "n b c a", false),
+        ("a b c", vec!["b a c", "b c"], "a b c", true),
+        ("a b c", vec!["b a c"], "a b c", false),
+    ] {
+        let mut places = Places::at_rest(&rows("a b c"));
+        places.holon_did(&rows("a b c"), &rows(holon));
+        let mut old = "a b c";
+        for new in files {
+            places.file_did(&page_of(old), &page_of(new), &page);
+            old = new;
+        }
+        let judged = places.check(&rows(at_rest), &page);
+        assert_eq!(
+            judged.is_ok(),
+            good,
+            "{holon}, {old}, {at_rest}: {judged:?}"
+        );
+    }
+}
+
+/// An edit that went into a slot puts a line below another one, and a later
+/// save of the page moves this line in its row: the later place counts.
+#[test]
+fn a_later_move_in_the_page_counts_over_an_older_one_in_a_slot() {
+    super::format::use_org(false);
+    let page = super::case::page_id();
+    let rows = |lines: &str| Rows::of_text(&page_of(lines), &page).unwrap();
+    for (then, at_rest, good) in [
+        ("a b c", "a b c", true),
+        ("a b c", "b c .a", false),
+        ("b c a", "b c .a", true),
+        ("b c a", "b c a", false),
+    ] {
+        let mut places = Places::at_rest(&rows("b c a"));
+        places.file_did(&page_of("b c a"), &page_of("b c .a"), &page);
+        places.file_did(&page_of("b c a"), &page_of(then), &page);
+        let judged = places.check(&rows(at_rest), &page);
+        assert_eq!(judged.is_ok(), good, "{then}, {at_rest}: {judged:?}");
+    }
 }

@@ -196,3 +196,17 @@ fn files_holon_puts_a_block_behind_a_headline_of_the_same_parent() {
         ]
     }));
 }
+
+/// Assures that the text of a new block from before its id ends without a
+/// notice about its slot when the last records are lost.
+#[test]
+fn files_a_block_is_new_and_the_last_records_are_lost() {
+    run((1..=3).flat_map(|commits| {
+        [
+            PutBlock(A, 2, BlockKind::Source),
+            PutBlock(A, 2, BlockKind::Image),
+            Edit(A, Op::Add, 0),
+        ]
+        .map(|step| vec![step, Rest, CrashOldRecords(commits), Rest])
+    }));
+}

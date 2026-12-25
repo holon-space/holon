@@ -60,7 +60,8 @@ pub enum FileChange {
     },
     /// The file gets the name `to`, only when nothing is there, and never over
     /// another file. The pages below it lie in the folder of its own name:
-    /// that folder moves first, when no folder has the new name.
+    /// that folder moves first, when no folder has the new name. Another
+    /// spelling of its own name is no other file.
     Move {
         path: FileKey,
         expect: Shown,
@@ -196,7 +197,8 @@ pub struct KeptCopy {
 #[async_trait]
 pub trait FilePort: Send + Sync {
     /// Text and stamp from one open file. `Gone` only after a listing of its
-    /// folder.
+    /// folder. A path is there only in the spelling that the listing shows:
+    /// each other one (letter case, Unicode form) is `Gone` (ONESPELLING1987).
     async fn read(&self, file: &FileKey) -> DiskSeen;
 
     async fn list(&self, scope: &Scope) -> Result<Listing, ListError>;

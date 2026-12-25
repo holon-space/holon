@@ -320,6 +320,47 @@ fn a_line_that_waits_keeps_its_time_when_the_record_is_saved_again() {
     }
 }
 
+/// One save holds two records with the same line that waits. The record before
+/// it has no line that waits, or another one whose time began at the start.
+#[test]
+fn two_records_in_one_save_give_a_line_that_waits_its_time_from_this_save() {
+    const LEFT: u64 = 10;
+    const NOW: u64 = 4;
+    let on_disk = shown("A block:x", 1);
+    let mark = LineMark::Waits {
+        was: None,
+        left: Some(Duration::from_secs(LEFT)),
+        with_file: false,
+        original: None,
+    };
+    let with_waits = |ids: &[&str]| FileRecord {
+        lines: (ids.iter())
+            .map(|id| (LineId::parse(id).expect("an id"), mark.clone()))
+            .collect(),
+        ..record(&on_disk)
+    };
+    for before in [&[] as &[&str], &["block:y"]] {
+        let mut hand = Hand::start(Loaded {
+            files: vec![with_waits(before)],
+            ..Loaded::default()
+        });
+        goes_on(&mut hand, NOW, |_, work, _| match work {
+            Work::Scan { .. } => Some(listing(&[&on_disk])),
+            Work::Look(_) => Some(sees_page(DiskSeen::Text(on_disk.clone()))),
+            Work::SaveRecords(_) => Some(End::SaveRecords(Ok(()))),
+            Work::SaveStore(_) => Some(End::SaveStore(Ok(ChangeNo(1)))),
+            _ => None,
+        });
+        let now = ms(hand.sync.now.awake);
+        let next = RecordChange::Record(with_waits(&["block:x"]).into());
+        let rows = (hand.sync).apply(vec![next.clone(), next], &BTreeMap::new());
+        let last = rows.iter().rfind(|(place, _, _)| *place == RECORD);
+        let (_, _, c) = last.expect("the row of the record");
+        let left = num(&field(c, "waits_until")) - now;
+        assert_eq!(left, ms(Duration::from_secs(LEFT)), "before: {before:?}");
+    }
+}
+
 /// The record of a.org ended, and b.org has a paste of its line x. Both places
 /// that can name x: the last sync, and the mark of a line that was cut.
 #[test]
@@ -400,6 +441,74 @@ fn a_take_in_hears_of_the_new_file_of_a_page_without_one() {
         let told = given.holders.get(&of_b).is_some_and(|f| f.contains(&new));
         assert_eq!(told, there, "{:?}", given.holders);
     }
+}
+
+/// The new name of a.org lacks x, and b.org has it as a paste that waits.
+/// Example, not a PBT: one lookup.
+#[test]
+fn a_file_with_a_new_name_hears_of_the_pastes_from_its_old_one() {
+    let x = LineId::parse("block:x").expect("an id");
+    let new = FileKey::parse("new.org").expect("a path");
+    let mark = LineMark::Waits {
+        was: None,
+        original: None,
+        left: None,
+        with_file: false,
+    };
+    let record_b = FileRecord {
+        file: FileKey::parse("b.org").expect("a path"),
+        page: PageId::parse("block:b").expect("an id"),
+        lines: BTreeMap::from([(x.clone(), mark)]),
+        ..record(&shown("B", 2))
+    };
+    let paste = Holder::Record(record_b.file.clone());
+    let mut hand = Hand::start(Loaded {
+        files: vec![record(&shown("A block:x", 1)), record_b],
+        ..Loaded::default()
+    });
+    for there in [false, true] {
+        if there {
+            (hand.sync.names).insert(new.clone(), Names::Page(Some(page())));
+        }
+        let given = hand.sync.given(Some(&new), None);
+        let told = given.holders.get(&x).is_some_and(|f| f.contains(&paste));
+        assert_eq!(told, there, "{:?}", given.holders);
+    }
+}
+
+/// The record of the page ended, and the save of its row has not. Example, not
+/// a PBT: one state between two ends.
+#[test]
+fn a_page_whose_row_is_not_saved_yet_has_no_file_for_the_other_jobs() {
+    let of_b = PageId::parse("block:b").expect("an id");
+    let y = LineId::parse("block:y").expect("an id");
+    let row = NoFile {
+        page: of_b.clone(),
+        why: WhyNoFile::Going {
+            at: FileKey::parse("b.org").expect("a path"),
+        },
+        base: record(&shown("B block:y", 2)).base,
+        base_file: FileKey::parse("b.org").expect("a path"),
+        lines: BTreeMap::new(),
+        store: None,
+        state: None,
+    };
+    let mut hand = Hand::start(Loaded {
+        files: vec![record(&shown("A block:x", 1))],
+        ..Loaded::default()
+    });
+    let changes = vec![RecordChange::NoFile(row.clone())];
+    (hand.sync).pending_rows(of_b.as_str(), changes.into(), None);
+    let given = hand.sync.given(Some(&file()), None);
+    assert_eq!(given.without_file.get(&of_b), Some(&row));
+    assert!(given.unread_pages.contains(&of_b));
+    let marked = NoFile {
+        lines: BTreeMap::from([(y, LineMark::Copy)]),
+        ..row
+    };
+    hand.sync.forgot(Vec::new(), vec![marked.clone()]);
+    let given = hand.sync.given(Some(&file()), None);
+    assert_eq!(given.without_file.get(&of_b), Some(&marked));
 }
 
 /// The page a waits for the path of b.org, and its file still shows a line that
@@ -490,4 +599,76 @@ fn a_write_beside_a_taken_path_is_owed_again_when_the_other_file_has_the_line() 
     let writes = settle(&mut hand, &new_b);
     assert_eq!(writes, [b_page.clone(), page()], "{}", hand.table());
     assert!(hand.sync.at_rest(), "{:?}", hand.sync.not_at_rest());
+}
+
+/// The title of a.org asks for the path of b.org. A person touches a.org before
+/// the save of that refusal ends: the next look says if it is still true.
+// Example, not a PBT: the order of the ends is the whole input.
+#[test]
+fn a_taken_path_is_told_after_the_look_that_runs_and_only_when_it_stays_true() {
+    let b_page = PageId::parse("block:b").expect("an id");
+    let of_a = shown("A", 1);
+    let refused = FileRecord {
+        refusal: Some(crate::record::Refusal {
+            cause: crate::record::Cause::PathTaken { by: b_page.clone() },
+            saw: None,
+            names: BTreeSet::new(),
+            page: None,
+        }),
+        ..record(&of_a)
+    };
+    // The page of the file at the look that follows. `None`: nobody touched it.
+    for looked in [None, Some(page()), Some(b_page.clone())] {
+        let mut hand = Hand::start(Loaded {
+            files: vec![record(&of_a)],
+            ..Loaded::default()
+        });
+        let look = |of: &PageId| End::Look {
+            disk: DiskSeen::Text(of_a.clone()),
+            names: Some(Names::Page(Some(of.clone()))),
+        };
+        // Each call ends, and with `jobs` each job too.
+        let settle = |hand: &mut Hand, jobs: bool| {
+            let ends = |e: &Effect| jobs || !matches!(e.work, Work::Job(_));
+            while let Some(at) = hand.open.iter().position(ends) {
+                let effect = hand.open.remove(at);
+                let end = match &effect.work {
+                    Work::Scan { .. } => listing(&[&of_a]),
+                    Work::Look(_) => look(&page()),
+                    Work::SaveRecords(_) => End::SaveRecords(Ok(())),
+                    Work::SaveStore(_) => End::SaveStore(Ok(ChangeNo(1))),
+                    Work::Job(Job::WriteOut(_)) => saves(&of_a, record(&of_a)),
+                    other => panic!("not in this vault: {other:?}"),
+                };
+                hand.event(Event::Ended(effect.id, Ended(end)));
+            }
+        };
+        let told = |hand: &Hand| {
+            let notices = hand.sync.notices().into_iter();
+            notices
+                .filter(|n| matches!(n.what, What::Refused(_)))
+                .count()
+        };
+        settle(&mut hand, true);
+        hand.event(page_changed(1));
+        settle(&mut hand, false);
+        hand.end(WRITE_OUT, saves(&of_a, refused.clone()));
+        if looked.is_some() {
+            hand.event(Event::FileTouched(file()));
+        }
+        hand.end(SAVE_RECORDS, End::SaveRecords(Ok(())));
+        assert!(hand.sync.records[&file()].refusal.is_some(), "{looked:?}");
+        assert_eq!(told(&hand), usize::from(looked.is_none()), "{looked:?}\n{}", hand.table());
+
+        if let Some(now) = &looked {
+            hand.end(LOOK, look(now));
+        }
+        let stays = usize::from(looked != Some(b_page.clone()));
+        assert_eq!(told(&hand), stays, "{looked:?}\n{}", hand.table());
+        if stays == 1 {
+            // A notice that stands does not go for a look.
+            hand.event(Event::FileTouched(file()));
+            assert_eq!(told(&hand), 1, "{looked:?}\n{}", hand.table());
+        }
+    }
 }

@@ -131,6 +131,20 @@ fn on_disk(world: &World) -> DiskSeen {
     world.disk.lock().expect("no panic").clone()
 }
 
+/// The record that a write saved, and whether it tells that the page has its
+/// file again.
+fn record_and_page_put_back(end: &JobEnd) -> (FileRecord, bool) {
+    let put_back = |n: &LineNote| matches!(n, LineNote::PutBack { line, .. } if *line == p1());
+    let after = end.after.as_ref().expect("no failure");
+    match &after.changes[..] {
+        [RecordChange::Record(record)] => ((**record).clone(), false),
+        [RecordChange::Record(record), RecordChange::Notes(notes)] if notes.iter().all(put_back) => {
+            ((**record).clone(), true)
+        }
+        _ => panic!("{end:?}"),
+    }
+}
+
 fn saved(world: &World) -> Vec<RecordChange> {
     std::mem::take(&mut *world.saved.lock().expect("no panic"))
 }
@@ -190,6 +204,7 @@ proptest! {
         count in 1..=3usize,
         edit in edit(),
         store in store(),
+        stood in any::<bool>(),
     ) {
         let lines = &LINES[..count];
         let shows = edited(lines, &edit);
@@ -199,7 +214,8 @@ proptest! {
         let shown_now = page_text(joined(&shows));
         let changed = shows != lines;
         let record = synced(&base, None);
-        let world = without_page(text(&shown_now), store);
+        let mut world = without_page(text(&shown_now), store);
+        world.stood = stood.then(p1).into_iter().collect();
         let write = plan_of(&world, Job::WriteOut(p1()), &record);
         let removal = Act::File(FileChange::Remove {
             path: file(),
@@ -213,16 +229,15 @@ proptest! {
         let take = plan_of(&world, Job::TakeIn(file()), &record);
         let comes_back = match store {
             Store::Damaged | Store::PageNotLoaded => false,
-            // An older store never had the page.
+            // The file can have what this store never had.
             Store::Older => true,
             _ => changed,
         };
         let all: Vec<String> = shows.iter().map(ToString::to_string).collect();
         prop_assert_eq!(made(&take), comes_back.then_some(all));
-        let told = comes_back && store != Store::Older;
+        let told = comes_back && (store != Store::Older || stood);
         prop_assert_eq!(&take.notes, &Vec::from_iter(told.then(life)));
         if matches!(store, Store::Damaged | Store::PageNotLoaded | Store::Older) {
-            let mut world = world;
             world.lands = None;
             let left = to_rest(&world, Some(record));
             prop_assert!(left.is_some());
@@ -333,7 +348,11 @@ proptest! {
         world.pages.insert(p1(), lines);
         let end = world.run(Job::WriteOut(p1()), left.as_ref());
         prop_assert_eq!(on_disk(&world), text(&base));
-        prop_assert_eq!(new_record(&end).open_write, None);
+        let (left, told) = record_and_page_put_back(&end);
+        prop_assert_eq!(left.open_write, None);
+        // An open write of a text makes the deleted file again, which is told.
+        // An open removal wanted the file gone, too.
+        prop_assert_eq!(told, before_the_end && open != 1);
         prop_assert!(end.kept.is_empty());
     }
 
@@ -378,7 +397,9 @@ proptest! {
             world.pages.insert(p1(), lines);
             let end = world.run(Job::WriteOut(p1()), Some(&left));
             prop_assert_eq!(on_disk(&world), text(&base));
-            prop_assert_eq!(new_record(&end).open_write, None);
+            let (left, told) = record_and_page_put_back(&end);
+            prop_assert_eq!(left.open_write, None);
+            prop_assert!(!told);
         } else {
             prop_assert_eq!(to_rest(&world, Some(left)), None);
             prop_assert_eq!(on_disk(&world), gone());
@@ -887,6 +908,7 @@ fn the_record_of_a_deleted_page_ends_only_when_no_other_file_can_have_it() {
                     };
                     let deleted = RecordChange::Hidden(crate::record::Hidden {
                         moved_off: Vec::new(),
+                        back: false,
                         line: EntityUri::block("l"),
                         fields: Vec::new(),
                         at: WallTime(1),
@@ -1019,6 +1041,40 @@ fn a_cut_text_at_the_path_of_a_page_without_a_file_is_asked_about_when_it_stays(
                 refusal.page.is_some(),
                 "without it the user gets no question"
             );
+        }
+    }
+}
+
+// All cases, not drawn ones: whether Holon had deleted the page, whether the
+// first try has no record yet, and whether the file changed in the stop.
+#[test]
+fn a_page_that_a_stopped_take_in_made_again_is_told_after_the_start() {
+    let shown = page_text("one\nadded");
+    let record = |mark| synced(&page_text("one"), mark);
+    let world = without_page(text(&shown), Store::Deleted);
+    let rows = plan_of(&world, Job::TakeIn(file()), &record(None)).marks.hidden;
+    let row = rows.iter().find(|row| row.line == p1());
+    let row = row.expect("the mark says that the page lives again").clone();
+    assert!(row.back && row.fields.is_empty(), "{row:?}");
+
+    let end = world.run(Job::TakeIn(file()), Some(&record(None)));
+    let changes = &end.after.as_ref().unwrap_or_else(|| panic!("{end:?}")).changes;
+    let ends = |c: &RecordChange| matches!(c, RecordChange::EndHidden { line, .. } if *line == p1());
+    assert!(changes.iter().any(ends), "{changes:?}");
+
+    for deleted in [false, true] {
+        for stopped in [false, true] {
+            for later in ["one\nadded", "one\nadded\nlater"] {
+                let mark = stopped.then(|| TakenText::Known(TextHash::of(&shown)));
+                let record = record(mark);
+                let world = World::new(text(&page_text(later)), &[(p1(), "one\nadded")]);
+                let mut job = world.job(Job::TakeIn(file()), Some(&record));
+                let known = deleted.then(|| (p1(), row.clone()));
+                job.given.hidden = Arc::new(known.into_iter().collect());
+                let plan = now(job.read()).expect("a plan").plan;
+                let case = format!("deleted {deleted}, stopped {stopped}, {later:?}: {plan:?}");
+                assert_eq!(plan.notes.contains(&life()), deleted && stopped, "{case}");
+            }
         }
     }
 }

@@ -36,6 +36,7 @@ use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
+use super::format::BROKEN;
 use super::format::IMAGE;
 use super::format::Outline;
 use super::format::OutlineFormat;
@@ -45,6 +46,7 @@ use super::files::fields::Headline;
 use super::files::fields::is_planning;
 use super::files::fields::with_fields;
 use super::format::SHOWN;
+use super::format::WAS_TITLE;
 use super::format::SOURCE;
 use super::format::TOP;
 use super::format::TYPED_NAME;
@@ -90,6 +92,9 @@ impl Format for OrgFormat {
     }
 
     fn parse(&self, file: &FileKey, text: &str) -> Result<Parsed, Reason> {
+        if text.contains(BROKEN) {
+            return Err(Reason("a broken line".into()));
+        }
         let read = parse_org_lines(
             &disk_path(file),
             text,
@@ -196,7 +201,7 @@ impl Format for OrgFormat {
     }
 
     fn collision_key(&self, file: &FileKey) -> String {
-        file.as_str().to_lowercase()
+        holon_api::caseless_fold(file.as_str())
     }
 
     fn shipped(&self, _: &PageId) -> Option<Arc<str>> {
@@ -338,6 +343,10 @@ pub fn read_org_file(text: &str) -> Result<OrgFile, String> {
         if lines.next_if(|(_, l)| *l == ":PROPERTIES:").is_some() {
             loop {
                 let (n, raw) = lines.next().ok_or("a drawer without :END:")?;
+                if let Some(title) = raw.strip_prefix(":title: ") {
+                    line.outside.insert(WAS_TITLE.into(), title.into());
+                    continue;
+                }
                 let slot = match raw {
                     ":END:" => break,
                     _ if raw.starts_with(":ID: ") => &mut line.id,
@@ -418,6 +427,7 @@ pub fn write_org_file(file: &OrgFile) -> String {
         let outside: String = line
             .outside
             .iter()
+            .filter(|(name, _)| *name != WAS_TITLE)
             .map(|(name, value)| format!("{TYPED_NAME}{name}={value}"))
             .collect();
         let mut parts = line.text.split('\n').peekable();
@@ -430,12 +440,14 @@ pub fn write_org_file(file: &OrgFile) -> String {
             out.push_str(&format!("{planning}\n"));
         }
         let second: String = parts.map(|l| format!("{l}\n")).collect();
-        if line.id.is_none() && line.shown.is_none() {
+        let title = line.outside.get(WAS_TITLE);
+        let (id, shown) = (line.id.as_ref(), line.shown.as_ref());
+        if id.is_none() && shown.is_none() && title.is_none() {
             out.push_str(&second);
             continue;
         }
         out.push_str(":PROPERTIES:\n");
-        for (key, value) in [("ID", &line.id), (SHOWN, &line.shown)] {
+        for (key, value) in [("ID", id), (SHOWN, shown), (WAS_TITLE, title)] {
             if let Some(value) = value {
                 out.push_str(&format!(":{key}: {value}\n"));
             }

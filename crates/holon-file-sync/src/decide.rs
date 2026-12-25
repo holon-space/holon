@@ -18,10 +18,15 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use hidden::is_live;
 pub use hidden::proofs_wanted;
+pub(crate) use homes::record_of_going;
 use holon_api::BlockWriteField;
+use holon_api::LossKind;
+use holon_api::RenderLoss;
 use homes::conclude_home;
 use homes::home_plan;
+pub(crate) use homes::holon_took_off;
 #[cfg(test)]
 pub(crate) use moved::on_the_whole_page;
 use name::NameCase;
@@ -32,12 +37,14 @@ pub(crate) use second::record_now;
 use take::answer_case;
 use take::conclude_take;
 pub(crate) use take::known_text;
+pub(crate) use take::new_text;
 use take::last_text;
 use take::refused;
 pub(crate) use take::refused_slot;
 use take::shown_alone;
 use take::shown_blocks;
 pub(crate) use take::slot_lost_id;
+pub(crate) use take::synced_text;
 use take::take_plan;
 use write::conclude_write;
 use write::files_of_lines;
@@ -49,9 +56,11 @@ use write::rewrite_case;
 pub(crate) use write::row_of_slot;
 #[cfg(test)]
 pub(crate) use write::slot_holds;
+pub(crate) use write::slot_was_read;
 pub(crate) use write::slot_row;
 use write::unless_renamed;
 use write::write_case;
+use write::made_again;
 use write::write_plan;
 
 use crate::file_port::DiskSeen;
@@ -74,6 +83,7 @@ use crate::record::LineMark;
 use crate::record::LineNote;
 use crate::record::NewId;
 use crate::record::NoFile;
+use crate::record::OtherMarks;
 use crate::record::Owed;
 use crate::record::RecordChange;
 use crate::record::Refusal;
@@ -145,6 +155,8 @@ pub struct Facts<'a> {
     pub page_saved: Option<Stamp>,
     /// See [`crate::job::Given`].
     pub removed: &'a BTreeSet<PageId>,
+    /// See [`crate::job::Given`].
+    pub stood: &'a BTreeSet<PageId>,
     /// The record from before the job: without the mark "is being taken in"
     /// that the job saved for itself, which can name a text that never reached
     /// the store. For the [`conclude`] of a write: the record with the open
@@ -153,14 +165,23 @@ pub struct Facts<'a> {
     /// See [`crate::job::Given`], as for the next two.
     pub no_file: Option<&'a NoFile>,
     /// See [`crate::job::Given`].
+    pub unread_pages: &'a BTreeSet<PageId>,
+    /// See [`crate::job::Given`].
+    pub silent: &'a BTreeSet<FileKey>,
+    /// The page whose path the page of this job takes with this decision.
+    pub replaces: Option<&'a NoFile>,
+    /// See [`second::Place::older_than`].
+    pub older_than: Option<&'a FileRecord>,
+    /// See [`crate::job::Given`].
     pub unwanted: &'a BTreeMap<PageId, (Stamp, TextHash)>,
     pub without_file: &'a BTreeMap<PageId, NoFile>,
     pub home: Option<&'a Home>,
     pub alone: bool,
     /// See [`crate::job::Given::look_named`].
     pub look_named: Option<&'a PageId>,
-    /// See [`crate::job::Given`], as for the next five.
+    /// See [`crate::job::Given`], as for the next six.
     pub holders: &'a BTreeMap<LineId, BTreeSet<Row>>,
+    pub unsaved: &'a BTreeMap<FileKey, PageId>,
     pub records: &'a BTreeMap<FileKey, Arc<FileRecord>>,
     pub holder_slots: &'a [SlotRow],
     pub other_files: &'a [FileKey],
@@ -171,6 +192,12 @@ pub struct Facts<'a> {
     pub hidden: &'a BTreeMap<LineId, Hidden>,
     /// The answers to [`proofs_wanted`]: `true` for a line that Holon deleted.
     pub proven: &'a BTreeMap<LineId, bool>,
+    /// See [`crate::job::Unsure::written`].
+    pub written: &'a [StoredBlock],
+    /// See [`crate::job::Unsure::brought`].
+    pub brought: &'a [StoredBlock],
+    /// See [`crate::job::Given`].
+    pub gone_together: Option<&'a PageId>,
     /// When the job began. A decision reads no clock.
     pub now: WallTime,
     /// For the [`conclude`] of a take-in that changed the store: a view read
@@ -180,15 +207,24 @@ pub struct Facts<'a> {
     /// [`line_as_page`].
     pub line_of: Option<&'a PageId>,
     pub others: &'a BTreeMap<FileKey, Other>,
+    /// `disk` is a text that was read before. The path does not show it now: the
+    /// file is gone, or it has another text.
+    pub text_went: bool,
     pub notes: &'a [LineNote],
     pub phase: Phase,
     /// With the page that this job itself saw.
     pub begun: &'a Begun,
     /// See [`crate::job::Given`].
     pub cut_before: Option<(Stamp, TextHash)>,
+    /// See [`crate::job::Given`].
+    pub tail_before: Option<crate::job::TailBefore>,
     pub took_off: TookOff,
     /// See [`crate::job::Given`].
     pub first_look: bool,
+    /// See [`crate::job::Given`].
+    pub came_back: bool,
+    /// See [`crate::job::Given`].
+    pub came_after_it: bool,
     pub format: &'a dyn Format,
     pub merge: &'a dyn Merge,
     /// Why the file cannot get the name of its page in this job.
@@ -198,7 +234,7 @@ pub struct Facts<'a> {
 
 /// What the take-ins of a file did whose end no record tells. Only the memory
 /// has it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Begun {
     /// The store took the text that the mark "is being taken in" names.
     pub landed: bool,
@@ -208,10 +244,21 @@ pub struct Begun {
     pub made: BTreeSet<LineId>,
     /// The lines that the store changes delete.
     pub deleted: BTreeSet<LineId>,
+    /// [`Marks::written`] of the store changes.
+    pub written: Vec<StoredBlock>,
+    /// The same of a take-in of a file, with the time of the last text that it
+    /// took in (ns since 1970). `None` for the text of a slot.
+    pub brought: Option<(i128, Vec<StoredBlock>)>,
+    /// The rows that the job saved with its marks and that no save ended. Only
+    /// the copy in [`crate::job::Given`] has them.
+    pub hidden: Vec<Hidden>,
     /// [`Marks::old_title`] of the last store change.
     pub old_title: Option<String>,
     /// The store had this page while the file showed this text.
     pub beside: Option<(PageId, TextHash)>,
+    /// The file whose record the last store change goes by, when the page gets
+    /// this file in its place.
+    pub home: Option<FileKey>,
 }
 
 /// The exchange of the open write took the text from before it off the page.
@@ -256,6 +303,10 @@ pub struct Plan {
     pub marks: Marks,
     /// All notes, over all files, after the job.
     pub notes: Vec<LineNote>,
+    /// The lines that the file and the page changed alike since the last sync;
+    /// the page itself for its whole text, or as it is a page again. The file
+    /// is read before the store, so it can have lost them since.
+    pub met: BTreeSet<LineId>,
 }
 
 /// Never the store and a file in one plan.
@@ -270,6 +321,8 @@ pub enum Act {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Marks {
+    /// See [`crate::job::TailBefore`].
+    pub tail_waits: Option<(Stamp, TextHash)>,
     pub lines: BTreeMap<LineId, LineMark>,
     pub new_ids: Vec<NewId>,
     /// [`SlotRow::back`] of each slot of the page for which it changes.
@@ -292,11 +345,11 @@ pub struct Marks {
     /// place.
     pub takes_over: Option<FileKey>,
     /// Saved before the store changes: other files that name a line which goes.
-    pub forget: Vec<FileRecord>,
+    pub forget: Vec<OtherMarks>,
     /// The same for the pages without a file.
     pub forget_rows: Vec<NoFile>,
     /// Saved with the new record of this file.
-    pub others: Vec<FileRecord>,
+    pub others: Vec<OtherMarks>,
     /// [`After::rows_learn`].
     pub rows_learn: BTreeMap<PageId, BTreeMap<LineId, LineMark>>,
     pub no_file: Option<NoFile>,
@@ -310,12 +363,14 @@ pub struct Marks {
     pub name_goes: Option<LineNote>,
     /// Saved before the act. One without values replaces an older row.
     pub hidden: Vec<Hidden>,
-    /// Each with the time of the row that ends.
-    pub end_hidden: Vec<(LineId, WallTime)>,
+    /// The rows of the lines that live again.
+    pub lives_again: Vec<Hidden>,
     /// Each gets a row without values in the save of the record.
     pub gone_in_holon: Vec<LineId>,
     /// The lines that the store change deletes.
     pub deleted: BTreeSet<LineId>,
+    /// The lines that the store change makes or edits, as the file shows them.
+    pub written: Vec<StoredBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -346,6 +401,9 @@ pub struct After {
     pub over: BTreeMap<LineId, i128>,
     /// The page of the record was deleted in Holon: the last sync of its file.
     pub unwanted: Option<(PageId, (Stamp, TextHash))>,
+    /// The file holds the text of the page now, without these values: only the
+    /// losses that a write tells. `None`: it does not hold that text.
+    pub not_held: Option<Vec<RenderLoss>>,
 }
 
 /// What the job must see before the first [`decide`].
@@ -478,15 +536,50 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
         return Decision::More(needs);
     }
     let is_take = takes_in(job);
+    let mut where_only = asked_where(job, facts);
+    for line in needs.store.lines.iter().map(|l| &l.line) {
+        where_only.remove(line);
+    }
+    if !where_only.is_empty() {
+        for line in new_line_asks(job, facts) {
+            where_only.remove(&line);
+        }
+    }
     if is_take {
-        needs.store.pages.extend(moved::other_pages(facts.view));
+        (needs.store.pages).extend(moved::other_pages(facts.view, &where_only));
+    }
+    let under = matches!(job, Job::WriteOut(_))
+        .then(|| {
+            let view = &moved::seen_from_own_page(facts.view);
+            write::page_under_its_line(&Facts { view, ..*facts })
+        })
+        .flatten();
+    let lacks_under = under.is_some() && facts.view.pages.len() == 1;
+    needs.store.pages.extend(under);
+    // With a synced record or a slot `wants` asks for it.
+    let is_asked = planted_faults::fault!(
+        "holon-file-sync::a-refused-copy-does-not-ask-whether-its-page-is-a-line",
+        facts.record.is_some_and(|r| !r.only_refused()),
+        facts.record.is_some()
+    );
+    if facts.slot.is_none()
+        && !is_asked
+        && let Some(line) = absent_page_of(job, facts)
+    {
+        needs.store.lines.push(WantedLine {
+            line,
+            in_base: false,
+        });
     }
     // First the page of an old file is taken out of the page that has it as a
     // line; what is left there is another page.
     let as_page = line_as_page(job, facts);
     let facts = &with_line(facts, as_page.as_ref());
     let asked: BTreeSet<LineId> = needs.store.lines.iter().map(|l| l.line.clone()).collect();
-    for line in new_line_asks(job, facts) {
+    for line in new_line_asks(job, facts)
+        .into_iter()
+        .chain(where_only.clone())
+    {
         if !asked.contains(&line) {
             needs.store.lines.push(WantedLine {
                 line,
@@ -499,7 +592,8 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
         .lines
         .iter()
         .any(|l| !facts.view.lines.contains_key(&l.line))
-        || is_take && moved::lacks_a_page(facts.view)
+        || is_take && moved::lacks_a_page(facts.view, &where_only)
+        || lacks_under
     {
         return Decision::More(needs);
     }
@@ -598,10 +692,13 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
         let page = &needs.store.pages[0];
         plan.marks.end_no_file = gets_page && facts.no_file.is_some_and(|row| row.page == *page);
     }
+    if gets_page && matches!(job, Job::WriteOut(_) | Job::TakeIn(_)) {
+        plan.notes.extend(made_again(&plan, facts));
+    }
     hidden::add(&mut plan, job, facts);
     if let Some(place) = place {
         // The record that this one takes over ends.
-        let stays = |r: &FileRecord| {
+        let stays = |r: &OtherMarks| {
             planted_faults::fault!(
                 "holon-file-sync::a-record-that-ends-is-saved-with-the-marks-of-another-file",
                 place.takes_over.as_ref() != Some(&r.file),
@@ -617,9 +714,12 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
             if let Some(at) = rows.iter().position(|r| r.page == row.page) {
                 row.lines = rows.remove(at).lines;
                 // Until this job ends, the page still has its record.
-                plan.marks.forget.push(FileRecord {
-                    lines: row.lines.clone(),
-                    ..before.expect("a file with a page has a record").clone()
+                let before = before.expect("a file with a page has a record");
+                plan.marks.forget.push(OtherMarks {
+                    file: before.file.clone(),
+                    page: before.page.clone(),
+                    marks: row.lines.clone(),
+                    first_at: None,
                 });
             }
         }
@@ -704,6 +804,25 @@ fn take_plan_once(job: &Job, facts: &Facts<'_>) -> Plan {
     take_plan(job, facts)
 }
 
+/// The first look after a start, and somebody saved the file after its last sync:
+/// the record can be older than what Holon knew.
+fn saved_after_the_record(facts: &Facts<'_>, shown: &Shown) -> bool {
+    // A file with a new name was synced under its old one.
+    let of_home = facts.home.and_then(|home| home.record.as_deref());
+    let synced = |r: &FileRecord| {
+        matches!(&r.base, Base::Known { stamp, .. } if *stamp == Some(shown.stamp))
+    };
+    // The write landed, and a stop came before its record.
+    let is_own_write = planted_faults::fault!(
+        "holon-file-sync::the-text-of-an-open-write-counts-as-a-save-of-a-person",
+        (facts.record.and_then(|r| r.open_write.as_ref()))
+            .and_then(take::new_text)
+            .is_some_and(|text| *text == shown.text),
+        false
+    );
+    facts.first_look && !is_own_write && !facts.record.into_iter().chain(of_home).any(synced)
+}
+
 /// The copy without which a whole page or a whole file does not go: at the
 /// first look after a start no record proves that the user wants it away.
 fn at_first_look(facts: &Facts<'_>, copy: KeptCopy) -> Option<KeptCopy> {
@@ -730,11 +849,30 @@ pub(crate) fn base_has(record: &FileRecord, text: &str, format: &dyn Format) -> 
     ) else {
         return false;
     };
+    let text = old_blocks(file, page, &parsed, &base.blocks);
+    let held = |text: &[StoredBlock]| !lines::has_other_value(text, &[&base.blocks]);
     parsed.page.as_ref() == Some(page)
-        && !lines::has_other_value(
-            &old_blocks(file, page, &parsed, &base.blocks),
-            &[&base.blocks],
-        )
+        && (held(&text)
+            || planted_faults::fault!(
+                "holon-file-sync::a-text-from-before-its-ids-is-not-the-one-of-the-last-sync",
+                with_written_ids(file, page, &text, format).is_some_and(|text| held(&text)),
+                false
+            ))
+}
+
+/// The lines as the file shows them once Holon wrote their ids, which can
+/// change the form of a line. `None`: more than an id would change.
+fn with_written_ids(
+    file: &FileKey,
+    page: &PageId,
+    blocks: &[StoredBlock],
+    format: &dyn Format,
+) -> Option<Vec<StoredBlock>> {
+    let rendered = format.render(file, blocks).ok()?;
+    let only_ids = (rendered.losses.iter()).all(|l| l.kind == LossKind::IdAdded);
+    only_ids
+        .then(|| shown_blocks(format, file, page, blocks).ok())
+        .flatten()
 }
 
 fn page_id(view: &PageView) -> Option<&PageId> {
@@ -758,11 +896,27 @@ fn absent_page_of(job: &Job, facts: &Facts<'_>) -> Option<PageId> {
         Job::Answer(Asked::File(_), answer) => !rewrites(answer),
         _ => false,
     };
-    let page = match facts.slot {
-        Some(slot) => &slot.page,
-        None => &facts.record?.page,
+    if !takes || !matches!(facts.view.pages[0], PageView::Absent) {
+        return None;
+    }
+    match (facts.slot, facts.record) {
+        (Some(slot), _) => Some(slot.page.clone()),
+        (None, Some(record)) => Some(record.page.clone()),
+        (None, None) => planted_faults::fault!(
+            "holon-file-sync::an-old-file-of-a-line-that-comes-back-without-a-record-waits-for-ever",
+            named_page(job, facts),
+            None
+        ),
+    }
+}
+
+/// The page that the text of a file names. A git switch can bring the old file
+/// of a line back after its record ended.
+fn named_page(job: &Job, facts: &Facts<'_>) -> Option<PageId> {
+    let (Job::TakeIn(file) | Job::Answer(Asked::File(file), _)) = job else {
+        return None;
     };
-    (takes && matches!(facts.view.pages[0], PageView::Absent)).then(|| page.clone())
+    facts.format.parse(file, &shown(facts.disk)?.text).ok()?.page
 }
 
 /// The page on which the page of an old file is a line now.
@@ -807,10 +961,23 @@ fn line_as_page(job: &Job, facts: &Facts<'_>) -> Option<(PageId, StoreView)> {
     let rest = moves::without(&lines::Side::new(blocks), &inside);
     let (below_line, below_rest): (Vec<PageBelow>, Vec<PageBelow>) =
         (below.iter().cloned()).partition(|p| inside.contains(&p.place.parent));
+    let mut above_line = above.clone();
+    let mut lines_above: Vec<_> = std::iter::successors(blocks.iter().find(|b| b.block.id == line), |b| {
+        blocks.iter().find(|up| up.block.id == b.place.parent)
+    })
+    .skip(1)
+    .map(|b| b.block.clone())
+    .collect();
+    lines_above.reverse();
+    planted_faults::fault!(
+        "holon-file-sync::the-old-file-of-a-line-does-not-know-the-lines-above-it",
+        above_line.extend(lines_above),
+        drop(lines_above)
+    );
     let as_page = PageView::Loaded {
         doc: doc.clone(),
         mount: None,
-        above: above.clone(),
+        above: above_line,
         blocks: section,
         below: below_line,
     };
@@ -856,8 +1023,11 @@ fn newer_file_has(line: &LineId, facts: &Facts<'_>) -> bool {
     };
     let other = facts.others.get(&record.file);
     let has = |blocks: &[StoredBlock]| blocks.iter().any(|b| b.block.id == *line);
-    match &other.expect("decide asked for this file").now {
-        DiskSeen::Text(shown) => {
+    let now = &other.expect("decide asked for this file").now;
+    let parsed = shown(now).and_then(|s| facts.format.parse(&record.file, &s.text).ok());
+    let replaced = moved::other_page_now(record, parsed.as_ref()).is_some();
+    match now {
+        DiskSeen::Text(shown) if !replaced => {
             base_and_text(record, &shown.text, facts).is_none_or(|(_, text)| has(&text))
         }
         DiskSeen::Gone(_) => false,
@@ -876,6 +1046,8 @@ fn newer_file_has(line: &LineId, facts: &Facts<'_>) -> bool {
 fn placed<'a>(facts: &Facts<'a>, place: Option<&'a Place>) -> Facts<'a> {
     Facts {
         record: place.map_or(facts.record, |p| p.record.as_ref()),
+        replaces: place.and_then(|p| p.replaced.as_ref()),
+        older_than: place.and_then(|p| p.older_than.as_ref()),
         ..*facts
     }
 }
@@ -896,8 +1068,7 @@ fn other_ends(marks: &Marks, saved: &FileRecord) -> Vec<RecordChange> {
     }
     // Nothing moved when the store refused the text.
     if saved.refusal.is_none() {
-        let others = marks.others.iter().cloned().map(Arc::new);
-        changes.extend(others.map(RecordChange::Record));
+        changes.extend(marks.others.iter().cloned().map(RecordChange::OtherMarks));
     }
     changes
 }
@@ -935,23 +1106,42 @@ pub fn conclude(job: &Job, mut plan: Plan, end: ActEnd, facts: &Facts<'_>) -> Af
         ..*facts
     };
     // The end of a write compares its plan with one that has no such rows.
-    let end_hidden = std::mem::take(&mut plan.marks.end_hidden);
+    let back = std::mem::take(&mut plan.marks.lives_again);
     let gone_in_holon = std::mem::take(&mut plan.marks.gone_in_holon);
     let marks = plan.marks.clone();
+    let told = hidden::told_pages(&plan, facts);
     let as_planned = !matches!(end, ActEnd::Store(Ok(Applied::Never(_))));
     let mut after = conclude_job(job, plan, end, facts);
     if as_planned && !after.changes.is_empty() {
-        let ends = end_hidden.into_iter();
-        let ends = ends.map(|(line, at)| RecordChange::EndHidden { line, at });
+        let back = back.into_iter().map(|row| {
+            planted_faults::fault!(
+                "holon-file-sync::the-hidden-values-of-a-line-end-as-soon-as-it-lives-again",
+                RecordChange::Hidden(row.clone()),
+                RecordChange::EndHidden {
+                    line: row.line.clone(),
+                    at: row.at,
+                }
+            )
+        });
         let gone = gone_in_holon.into_iter().map(|line| {
             RecordChange::Hidden(Hidden {
                 line,
                 fields: Vec::new(),
                 moved_off: Vec::new(),
+                back: false,
                 at: facts.now,
             })
         });
-        after.changes.extend(ends.chain(gone));
+        after.changes.extend(back.chain(gone));
+        let taken_in = after.changes.iter().find_map(|c| match c {
+            RecordChange::Record(r) if r.being_taken_in.is_none() => Some(r.page.clone()),
+            _ => None,
+        });
+        let told = told.into_iter().filter(|row| Some(&row.line) == taken_in.as_ref());
+        after.changes.extend(told.map(|row| RecordChange::EndHidden {
+            line: row.line,
+            at: row.at,
+        }));
     }
     if let Job::TakeIn(_) | Job::Answer(Asked::File(_), _) = job {
         let saved = after.changes.iter().find_map(|c| match c {
@@ -970,6 +1160,16 @@ pub fn conclude(job: &Job, mut plan: Plan, end: ActEnd, facts: &Facts<'_>) -> Af
             }
             after.rows_learn = learn;
         }
+    }
+    // Else the take-in of the old file puts a line back that this slot took.
+    if let Job::TakeSlot(_) = job
+        && !after.changes.is_empty()
+    {
+        after.changes.extend(planted_faults::fault!(
+            "holon-file-sync::the-old-file-does-not-hear-of-a-line-that-a-slot-took",
+            marks.others.into_iter().map(RecordChange::OtherMarks).collect(),
+            Vec::new()
+        ));
     }
     let store = planted_faults::fault!(
         "holon-file-sync::a-record-names-a-version-of-the-store-that-is-not-on-the-disk",
@@ -1288,6 +1488,19 @@ fn ids_now(
     (now, base.blocks, base.new_ids)
 }
 
+/// The lines of the old text of a slot: the text can lack one that is gone or
+/// lives on another page. Only where they live is asked: a page that nobody can
+/// read holds no slot back.
+fn asked_where(job: &Job, facts: &Facts<'_>) -> BTreeSet<LineId> {
+    let slot = facts.slot.filter(|_| matches!(job, Job::TakeSlot(_)));
+    let old = planted_faults::fault!(
+        "holon-file-sync::a-slot-does-not-ask-where-a-pasted-line-is-that-its-text-lacks",
+        slot.and_then(|slot| known_text(&slot.old)),
+        None
+    );
+    old.map(|old| facts.format.ids_in(&old)).unwrap_or_default()
+}
+
 /// The ids that the new lines of a take-in were checked against.
 fn new_line_asks(job: &Job, facts: &Facts<'_>) -> Vec<LineId> {
     let file = match job {
@@ -1338,6 +1551,7 @@ fn nothing(facts: &Facts<'_>) -> Plan {
         act: Act::Nothing,
         marks: facts.record.map(marks_of).unwrap_or_default(),
         notes: facts.notes.to_vec(),
+        met: BTreeSet::new(),
     }
 }
 
@@ -1408,6 +1622,11 @@ fn absent_page<'a>(facts: &Facts<'a>) -> Option<&'a LineNow> {
         (StorePage::Absent, Some(LineNow::Here(_))) => {
             panic!("the store view has the page {page}, and says that it is absent")
         }
+        (StorePage::Absent, Some(LineNow::Deleted))
+            if facts.slot.is_none() && facts.record.is_some_and(FileRecord::only_refused) =>
+        {
+            None
+        }
         (StorePage::Absent, line) => line,
         _ => None,
     }
@@ -1436,7 +1655,7 @@ fn render(format: &dyn Format, file: &FileKey, blocks: &[StoredBlock]) -> Result
     format.render(file, blocks).map(|r| r.text.into())
 }
 
-fn page_hash(facts: &Facts<'_>, file: &FileKey) -> Option<TextHash> {
+pub(crate) fn page_hash(facts: &Facts<'_>, file: &FileKey) -> Option<TextHash> {
     match store_page(facts.view) {
         // A page that cannot be rendered is told apart by the reason.
         StorePage::Here { blocks, .. } => Some(match render(facts.format, file, blocks) {
@@ -1484,6 +1703,50 @@ pub(crate) fn answer_is_late(answer: &Answer, facts: &Facts<'_>) -> bool {
             !asked || matches!(facts.disk, DiskSeen::Gone(_)),
             true
         )
+}
+
+/// The job carries the answer out, so the `texts` that were read before it end.
+/// Adds a copy of each one with a word that is in no copy and not in the store.
+pub(crate) fn answer_ends_texts(
+    job: &Job,
+    texts: &[Shown],
+    copies: &mut Vec<KeptCopy>,
+    facts: &Facts<'_>,
+) -> bool {
+    let (Job::Answer(Asked::File(file), answer), Some(record)) = (job, facts.record) else {
+        return false;
+    };
+    let view = moved::seen_from_own_page(facts.view);
+    let facts = &Facts {
+        view: &view,
+        ..*facts
+    };
+    if answer_case(answer, facts).is_none() {
+        return false;
+    }
+    let page = shown_page(facts, file, &record.page);
+    for text in texts.iter().map(|read| &read.text) {
+        let is_news = facts.format.parse(file, text).map_or(true, |parsed| {
+            !parsed.without_id.is_empty() || lines::has_other_value(&parsed.blocks, &[&page])
+        });
+        let in_copy = |copy: &KeptCopy| {
+            let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+            lines.all(|line| copy.text.lines().any(|kept| kept == line))
+        };
+        if planted_faults::fault!(
+            "holon-file-sync::an-answer-ends-a-text-that-was-read-without-a-copy",
+            is_news && !copies.iter().any(in_copy),
+            false
+        ) {
+            copies.push(KeptCopy {
+                beside: Some(file.clone()),
+                page: record.page.clone(),
+                text: text.clone(),
+                lost: Vec::new(),
+            });
+        }
+    }
+    true
 }
 
 /// The refused text is decided again on the page of now, which can take it. If

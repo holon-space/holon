@@ -66,6 +66,28 @@ pub struct Shown {
     pub stamp: Stamp,
 }
 
+impl Shown {
+    /// `read` was at this path before. It stays when this text is older: the time
+    /// of the save gives the order.
+    pub fn ends(&self, read: &Shown) -> bool {
+        self.text == read.text || self.is_later_than(read)
+    }
+
+    pub fn is_later_than(&self, read: &Shown) -> bool {
+        read.stamp == self.stamp || read.stamp.modified_ns < self.stamp.modified_ns
+    }
+
+    /// A look read this text in the middle of the save of `whole`. When the two
+    /// name different pages, only the id was cut and no word is lost.
+    pub(crate) fn is_first_part_of(&self, whole: &Shown) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::the-first-part-of-a-save-that-was-read-makes-a-page",
+            whole.text.starts_with(&*self.text),
+            false
+        )
+    }
+}
+
 /// Milliseconds since 1970, UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WallTime(pub i64);

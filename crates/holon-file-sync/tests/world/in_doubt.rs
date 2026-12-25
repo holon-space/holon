@@ -7,6 +7,11 @@
 //! is known as the word of a program: the text of the file stands, and that
 //! value goes to a kept copy.
 //!
+//! The store shows just the marked text: the take-in landed, and nobody changed
+//! the page since. The save is an edit over that text then: its values stand.
+//! When the take-in of the save has no known end too, two texts are in doubt,
+//! and nobody can tell again.
+//!
 //! While the store has the version of the saved record, the marked text did not
 //! land. The save is an edit like each other then: a line that it cuts goes.
 
@@ -19,12 +24,15 @@ use holon_file_sync::record::Base;
 use holon_file_sync::record::TakenText;
 
 use super::case::page_id;
+use super::driver::Doubt;
 use super::driver::World;
 use super::notices::lines_stay;
 use super::oracle::words_in;
 use super::sides::Rows;
 
 type Value = (String, Option<String>);
+
+pub const LANDED: &str = "a save over the text of a stopped take-in stands";
 
 #[derive(Debug, Clone)]
 pub struct InDoubt {
@@ -38,11 +46,36 @@ pub struct InDoubt {
     only_there: BTreeSet<EntityUri>,
     /// The lines that the save cuts while the store lacks the marked text.
     cut: BTreeSet<EntityUri>,
+    /// The store shows the marked text.
+    landed: bool,
+    /// What holds when the take-in of this save has no known end too.
+    two_in_doubt: Option<Box<InDoubt>>,
 }
 
 impl InDoubt {
     /// The program saves `text` over the page. `None`: nothing is in doubt.
     pub fn of(world: &World, text: &str) -> Option<Self> {
+        let mut doubt = Self::with(world, text, true)?;
+        if doubt.landed {
+            doubt.two_in_doubt = Self::with(world, text, false).map(Box::new);
+        }
+        Some(doubt)
+    }
+
+    /// The doubt at the rest: `known` says which text was taken in.
+    pub fn at_rest(self, known: bool) -> Self {
+        let known = planted_faults::fault!(
+            "holon-file-sync::judge-two-takes-in-doubt-count-as-one",
+            known,
+            true
+        );
+        match self.two_in_doubt {
+            Some(two) if !known => *two,
+            _ => self,
+        }
+    }
+
+    fn with(world: &World, text: &str, one_known: bool) -> Option<Self> {
         let record = world
             .records
             .disk
@@ -73,6 +106,10 @@ impl InDoubt {
             })
             .map(|rows| rows.values())
             .collect();
+        let landed = one_known
+            && record.open_write.is_none()
+            && matches!(&world.in_doubt, Some(Doubt::Known(taken))
+                if Rows::of_text(taken, &page).is_some_and(|taken| taken.values() == store));
         let mut doubt = InDoubt {
             text: text.to_string(),
             stands: BTreeMap::new(),
@@ -82,9 +119,12 @@ impl InDoubt {
                 .cloned()
                 .collect(),
             cut: BTreeSet::new(),
+            landed,
+            two_in_doubt: None,
         };
         for id in file.keys().chain(store.keys()) {
-            let (old, here, there) = (base.get(id), file.get(id), store.get(id));
+            let (here, there) = (file.get(id), store.get(id));
+            let old = if landed { there } else { base.get(id) };
             let value = match (here, there) {
                 (Some(here), Some(there)) => {
                     let of_file =
@@ -155,6 +195,9 @@ impl InDoubt {
     pub fn check(&self, now: &Rows, in_copies: &BTreeSet<String>) -> Result<&'static str, String> {
         let now = now.values();
         let mut judged = "a save after a stop in a take-in judged";
+        if self.landed {
+            judged = LANDED;
+        }
         if !self.cut.is_empty() {
             judged = "a cut after a take-in that did not land holds";
             if let Some(id) = self.cut.iter().find(|id| now.contains_key(id)) {

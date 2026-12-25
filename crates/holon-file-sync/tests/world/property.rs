@@ -126,6 +126,8 @@ pub enum Want {
     Stays(&'static str, fn(&Notice) -> bool),
     /// The one notice at the last rest.
     Only(&'static str, fn(&Notice) -> bool),
+    /// These stood together each time before a person helped a refusal.
+    BeforeHelp(&'static str, fn(&[Notice]) -> bool),
 }
 
 fn fault() -> impl Strategy<Value = Fault> {
@@ -453,6 +455,62 @@ fn after_a_start_an_old_save_takes_the_title_only_when_the_record_had_it() {
             assert_eq!(count, excused, "records end {records:?}, org {org}");
         }
     }
+}
+
+/// Assures that the rows of a file that Holon made come, though nobody edits
+/// it: also when the process ends after the file came, before its record.
+// Example, not a PBT: the two ways in which a first text becomes the base.
+#[test]
+fn the_first_write_of_a_file_brings_its_rows() {
+    let shown = Action::Holon {
+        op: HolonOp::SetShown,
+        at: 0,
+        other: 0,
+    };
+    let stop = [
+        Action::RunUntil(Kind::Change),
+        Action::ReleaseKind {
+            kind: Kind::Change,
+            fault: Fault::None,
+        },
+        Action::Crash { back: 0 },
+    ];
+    for then in [&[][..], &stop[..]] {
+        for org in [false, true] {
+            let steps = [&[Action::AtOnce, shown.clone()], then].concat();
+            let mut end = (String::new(), None);
+            run_watched(org, Start::PageOnly, &steps, &mut |case| {
+                let file = case.world.disk.text(FILE).unwrap_or_default();
+                end = (file.to_string(), case.world.followed.clone());
+            })
+            .unwrap_or_else(|e| panic!("{steps:?}, org {org}: {e}"));
+            let (file, followed) = end;
+            assert!(format().follows(&file_key(), &file).rows, "{file}");
+            assert_eq!(followed, Some(file), "{steps:?}, org {org}");
+        }
+    }
+}
+
+/// Assures that a random red copied with `Maybe` steps takes the turns of the
+/// help that the draw took: the ticks are the same.
+#[test]
+fn a_maybe_step_takes_as_many_ticks_as_the_step() {
+    const EDIT: Action = Action::Holon {
+        op: HolonOp::Edit,
+        at: 0,
+        other: 0,
+    };
+    let ticks = |steps: &[Action]| {
+        let mut ticks = Vec::new();
+        run_watched(false, Start::Both, steps, &mut |case| {
+            ticks.push(case.ledger.tick);
+        })
+        .unwrap_or_else(|e| panic!("{steps:?}: {e}"));
+        ticks
+    };
+    let plain = ticks(&[EDIT, EDIT, Action::Rest]);
+    let maybe = ticks(&[Action::Maybe(&EDIT), Action::Maybe(&EDIT), Action::Rest]);
+    assert_eq!(maybe, plain);
 }
 
 /// Assures that a whole save of a text that an answer put aside is still
@@ -828,6 +886,28 @@ fn grown() -> impl Strategy<Value = Vec<Action>> {
     })
 }
 
+/// A world without a judge, before its first start. Without `second` the file
+/// of the page is the only one of the vault.
+pub fn with_world(org: bool, start: Start, second: bool, run: impl FnOnce(&mut World<'_>)) {
+    use_org(org);
+    let (disk, store) = first_state(start, &mut Ledger::default());
+    let hub = Hub::default();
+    let sim = SimPorts { hub: hub.clone() };
+    let ports = Ports {
+        files: &sim,
+        store: &sim,
+        records: &sim,
+        follow: &sim,
+        format: format(),
+        merge: &MERGE,
+    };
+    let mut world = World::new(ports, hub, disk, store, file_key());
+    if second {
+        world.add_second();
+    }
+    run(&mut world);
+}
+
 /// `org`: the file is an org file. `strict`: a step that finds nothing to do is
 /// a fault of the case.
 pub fn run_case(
@@ -888,6 +968,7 @@ fn run_steps(
     world.recorded = record.is_some();
     world.removal.file_named = record.is_some();
     world.records.disk.files.extend(record);
+    world.add_second();
     if start == Start::NotesLost {
         world.records.disk.notes_lost = Some(Reason("the notes file is damaged".into()));
         world.records.disk.damaged = super::case::damaged_rows(2);
@@ -912,6 +993,7 @@ fn run_steps(
         failed: BTreeSet::new(),
         fault_notices: Vec::new(),
         notices_at_rest: Vec::new(),
+        before_help: Vec::new(),
         expect: None,
         hidden_before,
         plain: BTreeMap::new(),
@@ -963,6 +1045,8 @@ fn run_steps(
         older_only: BTreeMap::new(),
         older_values: BTreeMap::new(),
         older_extra: BTreeMap::new(),
+        saved_without_base: None,
+        stay_closed: BTreeSet::new(),
         doubt: None,
         cut_state: None,
         given_up: BTreeSet::new(),
@@ -994,7 +1078,7 @@ fn run_steps(
     case.world.start();
     let mut seen: Vec<Notice> = Vec::new();
     let at_once = matches!(actions.first(), Some(Action::AtOnce));
-    case.no_base_yet = case.starts_without_base();
+    case.know_the_base();
     if start == Start::Upgraded {
         // Its record says that nobody knows the end of the last take-in.
         case.world.in_doubt = Some(super::driver::Doubt::Known(case.file_text()));
@@ -1064,12 +1148,19 @@ fn run_steps(
             seen.extend(case.notices_at_rest.iter().cloned());
         }
         watch(&case);
+        if case.world.new_empty_page {
+            assert!(
+                !strict || todo.is_empty(),
+                "steps behind the end of the case: {todo:?}"
+            );
+            break;
+        }
     }
-    if result.is_ok() && !waits_for_join {
+    if result.is_ok() && !waits_for_join && !case.world.new_empty_page {
         result = case.rest();
         seen.extend(case.notices_at_rest.iter().cloned());
     }
-    if result.is_ok() && !waits_for_join {
+    if result.is_ok() && !waits_for_join && !case.world.new_empty_page {
         result = case.slots_end();
     }
     watch(&case);
@@ -1092,6 +1183,12 @@ fn run_steps(
             Want::Only(what, has) if last.len() != 1 || !last.iter().all(has) => Err(format!(
                 "the one notice {what} is not all that stands at the last rest: {last:?}"
             )),
+            Want::BeforeHelp(what, has)
+                if case.before_help.is_empty() || !case.before_help.iter().all(|n| has(n)) =>
+            {
+                Err(format!("not {what} before each help: {:?}", case.before_help))
+            }
+            Want::BeforeHelp(..) => Ok(()),
             Want::Has(..) | Want::Lacks(..) | Want::Ends(..) | Want::Stays(..) | Want::Only(..) => {
                 Ok(())
             }
@@ -1135,11 +1232,16 @@ fn run_steps(
         .entry(super::oracle::LATE_WORD_BACK.into())
         .or_default() += case.ledger.late_word_back;
     *all.0.entry(super::oracle::ID_TAKEN_OFF.into()).or_default() += case.ledger.id_taken_off;
+    if !case.quality.is_empty() {
+        QUALITY_STEPS.set(case.world.last_steps());
+    }
     result.map(|()| case.quality)
 }
 
 thread_local! {
     static PANIC_AT: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The steps of the last case of this thread that broke a quality rule.
+    static QUALITY_STEPS: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// The edit that makes what this one takes away.
@@ -1313,13 +1415,41 @@ fn not_in_org(step: &Action) -> Option<&'static str> {
         // A place in the outline text of a page.
         "PartEnds",
         "PartBytes",
-        // The line stands two times until the first one goes.
-        "CopyBlock",
         "TypedName",
         "OnlyOutline",
     ]
     .into_iter()
     .find(|word| step.contains(word))
+}
+
+/// Org, the start with its first steps, no exchange of names, at once, the
+/// other steps.
+type Drawn = (bool, (Start, Vec<Action>), bool, bool, Vec<Action>);
+
+fn random_case() -> impl Strategy<Value = Drawn> {
+    (
+        prop::bool::weighted(0.33),
+        first_steps(),
+        prop::bool::weighted(0.2),
+        prop::bool::weighted(0.33),
+        prop::collection::vec(
+            prop_oneof![
+                13 => action().prop_map(|step| vec![step]),
+                1 => prop_oneof![6 => block_steps(), 2 => cut_steps(), 1 => keyword_steps()],
+            ],
+            1..52,
+        )
+        .prop_map(|parts| parts.concat()),
+    )
+}
+
+fn random_config(seed: u64, runner_at: usize) -> Config {
+    Config {
+        failure_persistence: None,
+        max_shrink_iters: 300,
+        rng_seed: RngSeed::Fixed(seed + runner_at as u64),
+        ..Config::default()
+    }
 }
 
 /// In how many random cases each count came up, and how often in all.
@@ -1537,29 +1667,11 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
     // Per word of `not_in_org`, beside the number of the steps that stayed.
     let org_steps: Mutex<BTreeMap<&str, u64>> = Mutex::default();
     let random = |runner_at: usize| {
-        let mut runner = TestRunner::new(Config {
-            failure_persistence: None,
-            max_shrink_iters: 300,
-            rng_seed: RngSeed::Fixed(seed + runner_at as u64),
-            ..Config::default()
-        });
+        let mut runner = TestRunner::new(random_config(seed, runner_at));
         let failed = Cell::new(false);
         runner
             .run(
-                &(
-                    prop::bool::weighted(0.33),
-                    first_steps(),
-                    prop::bool::weighted(0.2),
-                    prop::bool::weighted(0.33),
-                    prop::collection::vec(
-                        prop_oneof![
-                            13 => action().prop_map(|step| vec![step]),
-                            1 => prop_oneof![6 => block_steps(), 2 => cut_steps(), 1 => keyword_steps()],
-                        ],
-                        1..52,
-                    )
-                    .prop_map(|parts| parts.concat()),
-                ),
+                &random_case(),
                 |(org, (start, first), no_swap, at_once, actions)| {
                     let at_once = at_once.then_some(Action::AtOnce).into_iter().collect();
                     let mut steps = [at_once, first, actions].concat();
@@ -1626,7 +1738,11 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
             let at = next.fetch_add(1, Ordering::Relaxed);
             if let Some(((name, start, steps, want), no_swap, org)) = pieces.get(at) {
                 let result = run_checked(*org, *start, *no_swap, steps, *want, true)
-                    .and_then(|found| quality::check_named(name, *org, &found));
+                    .and_then(|found| {
+                        let steps = QUALITY_STEPS.take();
+                        quality::check_named(name, *org, &found)
+                            .map_err(|e| format!("{e}\n{steps}"))
+                    });
                 LAST_COUNTS.with_borrow(|case| {
                     let mut least = least_cases.lock().unwrap();
                     for what in case.keys().filter(|what| {
@@ -1742,19 +1858,20 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::page_deleted::STOP_NO_BASE,
         super::rest::MADE_BEFORE_THE_START,
         super::rest::CUT_LINE_NAMED,
+        super::rest::BACK_WITHOUT_BASE,
         super::rest::SIDES_WITHOUT_RECORDS,
         super::came::ANSWER_WITHOUT_ID,
         super::came::PAGE_IS_BACK,
         super::came::QUESTION_ENDED,
         super::case::OVER_BEFORE_ID,
         super::case::BACK_AS_WITHOUT_FILE,
+        super::case::RETYPED,
         super::page_deleted::BOTH_DELETED,
         super::page_deleted::BACK_UNSEEN,
         super::page_deleted::SIGHT_LOST,
         super::page_deleted::TYPED_OVER_UNREAD,
         super::page_deleted::LINE_GOES_WITH_FILE,
         super::page_deleted::ANSWERED_TEXT_GOES,
-        super::page_deleted::ROWS_GO_WITH_PAGE,
         super::page_deleted::BAD_LINE_WITHOUT_FILE,
         super::sides::OLD_KEYWORD,
         super::page_deleted::SEEN_NOT_SAVED,
@@ -1774,6 +1891,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "event lost",
         "gone_held_back",
         "emptied before the first take-in, held back",
+        super::driver::NEW_EMPTY_PAGE,
         "a line that was put back stands beside its copy",
         "no-swap page off",
         "no-swap first part",
@@ -1835,6 +1953,9 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         "a page is damaged before the job of an answer ends",
         "a deleted line of an older store is put back",
         "another text after a take-in in doubt",
+        super::in_doubt::LANDED,
+        places::GONE_WITHOUT_FILE,
+        super::excused::COPY_AT_A_START,
         "stop without an old text",
         "stop before the first take-in, without an old text",
         "stop before the first listing, no file yet",
@@ -1908,6 +2029,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::rest::TYPED_IN_COPY,
         super::rest::BARE_OVER,
         super::rest::OLD_WINDOW_NO_ID,
+        super::rest::OLD_WINDOW_NAMED,
         super::rest::TYPED_OVER_IN_A_NEW_LINE,
         super::ends::BACK_BESIDE_NEW_LINE,
         super::rest::NO_TITLE_LINE,
@@ -1927,6 +2049,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::sides::SHOWN_SYNCED_OVER_SLOT,
         super::sides::KEYWORD_SYNCED_OVER_SLOT,
         super::sides::TITLE_BEHIND_A_HANG,
+        super::sides::WAITED_FOR_A_FILE,
         super::rest::ANSWERS_WAIT,
         super::rest::IN_A_NEW_LINE,
         super::case::BARE_CHANGED_BY_BOTH,
@@ -1935,6 +2058,7 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::case::NEW_LINE_BELOW_A_DELETED,
         super::case::COPY_TAKES_THE_ID,
         super::oracle::OLD_TYPING,
+        super::oracle::OLD_WINDOW,
         super::oracle::OWN_WRITE_DELETED,
         super::oracle::LATE_WORD_BACK,
         super::oracle::ID_TAKEN_OFF,
@@ -1969,6 +2093,8 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         super::case::UNREAD_SAVE_GOES,
         super::case::OTHER_WORD_EMPTIED,
         super::case::OLD_TEXT_IS_OPEN_BASE,
+        super::case::PUT_BACK_UNSEEN,
+        super::case::TEXT_OF_OLDER_RECORD,
         super::notices::ASKED_TEXT_IN_HALF,
         super::notices::QUESTION_AGAIN,
         super::rest::HUNG_SLOT_TAKEN_LATE,
@@ -2111,4 +2237,292 @@ fn no_typed_word_is_lost_and_both_sides_agree_at_rest() {
         ));
     }
     assert!(red.is_empty(), "{} red:\n{}", red.len(), red.join("\n\n"));
+}
+
+/// The rule that a red message names, with a placeholder for each id, word and
+/// number, and without the contents of lists. A name in it has a digit.
+pub fn cause_key(red: &str) -> String {
+    let mut rest = red.lines().next().expect("a red has a message");
+    let mut key = String::new();
+    let mut quoted = false;
+    while let Some(c) = rest.chars().next() {
+        let is_name = |c: char| c.is_alphanumeric() || "-_./:".contains(c);
+        let name = &rest[..rest.find(|c| !is_name(c)).unwrap_or(rest.len())];
+        let name = name.trim_end_matches([':', '.']);
+        if !name.is_empty() {
+            rest = &rest[name.len()..];
+            let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+            let shown = if let Some((file, _)) = name.split_once(".rs:") {
+                format!("{file}.rs")
+            } else if !name.contains(|c: char| c.is_ascii_digit())
+                || key.is_empty() && name.strip_prefix('O').is_some_and(digits)
+            {
+                name.to_string()
+            } else if name.strip_prefix('w').is_some_and(digits) {
+                "<word>".into()
+            } else if name.starts_with(|c: char| c.is_ascii_digit()) {
+                "<n>".into()
+            } else {
+                "<id>".into()
+            };
+            // A text of several words is one.
+            if shown.starts_with('<') && key.ends_with(&format!("{shown} ")) {
+                key.pop();
+            } else {
+                key += &shown;
+            }
+            continue;
+        }
+        // The braces of a struct follow its name; a set has none.
+        let before = key.trim_end().rsplit(|c: char| !c.is_alphanumeric()).next();
+        let of_a_set = c == '{' && !before.unwrap().starts_with(char::is_uppercase);
+        if !quoted && (c == '[' || of_a_set) {
+            key += if c == '[' { "[..]" } else { "{..}" };
+            rest = &rest[end_of_list(rest)..];
+            continue;
+        }
+        if c == '\\' {
+            let escaped = rest.chars().take(2).map(char::len_utf8).sum();
+            key += &rest[..escaped];
+            rest = &rest[escaped..];
+            continue;
+        }
+        quoted ^= c == '"';
+        key.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    key
+}
+
+/// Behind the bracket that closes the first one; a cut text ends open.
+pub fn end_of_list(text: &str) -> usize {
+    let (mut open, mut quoted, mut escaped) = (0, false, false);
+    for (at, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            '[' | '{' if !quoted => open += 1,
+            ']' | '}' if !quoted => {
+                open -= 1;
+                if open == 0 {
+                    return at + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+fn can_be_a_loss(key: &str) -> bool {
+    key.starts_with("O1:")
+        || key.starts_with("O9:")
+        || [
+            "did not arrive",
+            "is lost",
+            "no kept copy",
+            "it is gone",
+            "was changed by",
+        ]
+        .iter()
+        .any(|part| key.contains(part))
+}
+
+/// Messages of the judge, each of another rule or with another notice.
+const REDS: [fn(u32, bool) -> String; 9] = [
+    |n, _| {
+        format!(
+            "O9: w{n} of an old buffer, typed in block:l{n} that Holon changed, is in no kept copy: [Notice {{ about: File(FileKey(\"page.kept-ae0{n}.outline\")) }}]"
+        )
+    },
+    |n, more| {
+        let gone = if more { "w3, w4" } else { "" };
+        format!(
+            "O1: w{n} (Holon) is lost: in store false, in file false; typed over it and gone {{{gone}}}; notices []"
+        )
+    },
+    |n, _| {
+        format!(
+            "O1: w{n} (Editor) is lost: in store false, in file false; typed over it and gone {{}}; notices []"
+        )
+    },
+    |_, _| "an edit in the file did not arrive".into(),
+    |n, more| {
+        let failed = if more {
+            "\"the look at the slot failed\""
+        } else {
+            ""
+        };
+        format!(
+            "O4: a notice came without its cause (failed: {{{failed}}}): Notice {{ about: Vault, what: TextWaitsInSlot(SlotName(\".holon/slots/s{n}\")), question: None }}"
+        )
+    },
+    |n, _| {
+        format!(
+            "O4: a notice came without its cause (failed: {{}}): Notice {{ about: Line(EntityUri(\"block:l{n}\")), what: PutBack, question: None }}"
+        )
+    },
+    |n, more| {
+        let more = if more { " l7 line-0a" } else { "" };
+        format!(
+            "PLACES: Holon put line-bf{n} before u{n}, and at rest the row below p1 is [l1 u{n}{more}]"
+        )
+    },
+    |n, more| {
+        let text = if more { "w5 w6" } else { "w5" };
+        format!(
+            "Text of block:line-1d{n} was changed by the file alone to Some(\"{text}\"), at rest it is Some(\"w{n}\")"
+        )
+    },
+    |n, _| {
+        format!(
+            "panic at crates/holon-file-sync/tests/world/driver.rs:{n}:9: no rest after {n} steps, because of Some(\"TakeIn of page.outline runs\"); notices Some([])"
+        )
+    },
+];
+
+proptest! {
+    /// Assures that the harvest puts two reds into one group only when they
+    /// break the same rule, whatever ids, words, counts and lists they name.
+    #[test]
+    fn a_cause_key_is_the_rule_without_its_names(
+        (a, n, more) in (0..REDS.len(), 0..5000_u32, any::<bool>()),
+        (b, m, longer) in (0..REDS.len(), 0..5000_u32, any::<bool>()),
+    ) {
+        let first = cause_key(&format!("{}\n0ns Due", REDS[a](n, more)));
+        let same = cause_key(&format!("{}\n1s Due", REDS[a](m, longer)));
+        let other = cause_key(&REDS[b](m, longer));
+        prop_assert_eq!(&first, &same);
+        prop_assert_eq!(first == other, a == b, "{} and {}", first, other);
+    }
+}
+
+/// The judgement of the property about one drawn case, and its steps.
+fn harvest_one((org, (start, first), no_swap, at_once, actions): Drawn) -> (usize, Option<String>) {
+    let at_once = at_once.then_some(Action::AtOnce).into_iter().collect();
+    let mut steps = [at_once, first, actions].concat();
+    steps.retain(|step| if org { fits_org(step) } else { !only_org(step) });
+    (steps.len(), run_drawn(org, start, no_swap, &steps).err())
+}
+
+/// The red cases of one cause.
+struct Cause {
+    count: usize,
+    /// The steps, the runner and the number of the smallest case.
+    least: (usize, usize, usize),
+}
+
+/// The property stops each of its runners at the first red. This goes on, so
+/// one run shows every cause that its cases have: the same cases for the same
+/// `RANDOM_SEED` and `PROPTEST_CASES`.
+#[test]
+#[ignore = "a measurement: it collects the causes of all red random cases"]
+fn harvest_of_all_causes() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        PANIC_AT.set(info.location().map(ToString::to_string).unwrap_or_default());
+    }));
+    let seed = random_seed();
+    let cases = RUNNERS * Config::default().cases as usize;
+    println!("SEEDS {seed} to {}", seed + RUNNERS as u64 - 1);
+    let causes: Mutex<BTreeMap<String, Cause>> = Mutex::default();
+    let in_threads = |jobs: usize, job: &(dyn Fn(usize) + Sync)| {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        if at >= jobs {
+                            return;
+                        }
+                        job(at);
+                    }
+                });
+            }
+        });
+    };
+    let begin = Instant::now();
+    in_threads(RUNNERS, &|runner_at| {
+        let nth = Cell::new(0);
+        TestRunner::new(random_config(seed, runner_at))
+            .run(&random_case(), |drawn| {
+                let this = nth.replace(nth.get() + 1);
+                if let (steps, Some(red)) = harvest_one(drawn) {
+                    let mut causes = causes.lock().unwrap();
+                    let least = (steps, runner_at, this);
+                    let cause = causes
+                        .entry(cause_key(&red))
+                        .or_insert(Cause { count: 0, least });
+                    cause.count += 1;
+                    cause.least = cause.least.min(least);
+                }
+                Ok(())
+            })
+            .unwrap();
+    });
+    let drawn_time = begin.elapsed();
+    let mut causes: Vec<_> = causes.into_inner().unwrap().into_iter().collect();
+    causes.sort_by_key(|(key, cause)| (!can_be_a_loss(key), std::cmp::Reverse(cause.count)));
+    let red: usize = causes.iter().map(|(_, cause)| cause.count).sum();
+    let table = || {
+        println!("HARVEST | group | loss | cases | steps of the smallest | cause");
+        for (at, (key, Cause { count, least })) in causes.iter().enumerate() {
+            let loss = if can_be_a_loss(key) { "loss" } else { "-" };
+            println!(
+                "HARVEST | {} | {loss} | {count} | {} | {key}",
+                at + 1,
+                least.0
+            );
+        }
+        println!(
+            "HARVEST {cases} drawn cases, {red} red, {} causes, {:.1} causes per 1000 cases",
+            causes.len(),
+            causes.len() as f64 * 1000.0 / cases as f64
+        );
+    };
+    // Also before the slow part, for a run that its time limit stops.
+    table();
+    let smaller: Vec<OnceLock<String>> = causes.iter().map(|_| OnceLock::new()).collect();
+    in_threads(causes.len(), &|at| {
+        let (key, cause) = &causes[at];
+        let (_, runner_at, wanted) = cause.least;
+        let nth = Cell::new(0);
+        let end = TestRunner::new(Config {
+            cases: wanted as u32 + 1,
+            max_shrink_time: 20_000,
+            ..random_config(seed, runner_at)
+        })
+        .run(&random_case(), |drawn| {
+            // The runner draws the cases before the wanted one again.
+            if nth.replace(nth.get() + 1) < wanted {
+                return Ok(());
+            }
+            let org = drawn.0;
+            match harvest_one(drawn).1 {
+                Some(red) if cause_key(&red) == *key => {
+                    Err(TestCaseError::fail(format!("org {org}: {red}")))
+                }
+                _ => Ok(()),
+            }
+        });
+        let shown = match end {
+            Err(e) => format!("random cases: {e}"),
+            Ok(()) => "NOT RED AGAIN: the same case ended in another way".into(),
+        };
+        smaller[at].set(shown).unwrap();
+    });
+    std::panic::set_hook(hook);
+    for (at, ((key, _), shown)) in causes.iter().zip(smaller).enumerate() {
+        println!("HARVEST GROUP {}: {key}", at + 1);
+        println!("{}\n", shown.into_inner().unwrap());
+    }
+    table();
+    println!(
+        "HARVEST {:.1} s for the drawn cases, {:.1} s with the smaller ones, {THREADS} threads",
+        drawn_time.as_secs_f64(),
+        begin.elapsed().as_secs_f64()
+    );
+    assert!(red == 0, "{red} red cases of {} causes", causes.len());
 }

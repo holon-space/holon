@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub use def::file_sync_net;
+use holon_api::RenderLoss;
 use holon_api::Value;
 use holon_net::exec::AttemptId;
 use holon_net::exec::Content;
@@ -45,12 +46,15 @@ use crate::format::Format;
 use crate::job::Given;
 use crate::job::Homes;
 use crate::job::Names;
+use crate::job::SlotsOfPages;
 use crate::job::Unsure;
+use crate::notice::About;
 use crate::notice::Answer;
 use crate::notice::What;
 use crate::record::Base;
 use crate::record::Cause;
 use crate::record::FileRecord;
+use crate::record::GoneTogether;
 use crate::record::Hidden;
 use crate::record::Holds;
 use crate::record::KeptRow;
@@ -68,6 +72,7 @@ use crate::record::TakenText;
 use crate::record::WhyNoFile;
 use crate::run::Ended;
 use crate::store_port::StoreDoc;
+use crate::store_port::StoredBlock;
 use crate::types::Awake;
 use crate::types::ChangeNo;
 use crate::types::FileKey;
@@ -75,6 +80,7 @@ use crate::types::LineId;
 use crate::types::PageId;
 use crate::types::Phase;
 use crate::types::Reason;
+use crate::types::Shown;
 use crate::types::Stamp;
 use crate::types::TextHash;
 use crate::types::WallTime;
@@ -111,10 +117,10 @@ pub enum Event {
         pages: Vec<PageId>,
     },
     Answer(Asked, Answer),
-    /// The user read this notice about this line. It ends only a note that
-    /// lives by itself (`PutBack`, `Overruled`, `OldTitle`, `LinesStay`); a
+    /// The user read this notice. It ends only one that lives by itself
+    /// (`PutBack`, `Overruled`, `OldTitle`, `LinesStay`, `FolderEmptied`); a
     /// notice with a standing cause stays until its cause goes.
-    Close(LineId, What),
+    Close(About, What),
     Ended(EffectId, Ended),
     /// The time of [`FileSync::next_due`] came.
     Due,
@@ -175,6 +181,9 @@ struct Running {
     look: Option<String>,
     /// The files that something else looked at since the start.
     looked: BTreeSet<FileKey>,
+    /// The newest text of each page that something else read at a path since the
+    /// start: when it was written.
+    read_since: BTreeMap<(FileKey, Option<PageId>), i128>,
     /// The notes that a job started with.
     given_notes: Arc<[LineNote]>,
     /// ms awake.
@@ -204,9 +213,10 @@ struct Running {
     /// What other jobs found out about lines since the start of this one, which
     /// hangs: its own record does not know it.
     learned: BTreeMap<LineId, LineMark>,
-    /// The records and slots of the jobs that hung and ended while this one
-    /// runs, each with the record that the memory had before.
-    ended_late: BTreeMap<Holder, Option<Arc<FileRecord>>>,
+    /// The records and slots of the jobs that hung and ended while this one runs.
+    ended_late: BTreeSet<Holder>,
+    /// The store told a change since the start of this job.
+    store_changed: bool,
 }
 
 impl Running {
@@ -278,6 +288,8 @@ struct Pending {
     again: BTreeSet<String>,
     /// See [`Unsure::deleted`].
     deleted: BTreeSet<LineId>,
+    /// See [`Unsure::written`].
+    written: Vec<StoredBlock>,
 }
 
 impl From<Vec<RecordChange>> for Pending {
@@ -304,6 +316,14 @@ fn newest_record<'a>(
     })
 }
 
+fn files_of_records(changes: &[RecordChange]) -> Vec<FileKey> {
+    let files = changes.iter().filter_map(|change| match change {
+        RecordChange::Record(r) => Some(r.file.clone()),
+        _ => None,
+    });
+    files.collect()
+}
+
 impl Pending {
     /// A save that did not end well and the changes that came after its start.
     fn with_later(mut self, later: Option<Self>) -> Self {
@@ -321,6 +341,7 @@ impl Pending {
             self.notes |= later.notes;
             self.again.extend(later.again);
             self.deleted.extend(later.deleted);
+            self.written.extend(later.written);
         }
         self.changes
             .retain(|c| !matches!(c, RecordChange::Notes(_)));
@@ -355,20 +376,40 @@ struct Told {
     /// The kept copies of what went at the first look after the start, each
     /// with its page.
     gone_at_start: BTreeMap<FileKey, PageId>,
+    /// The pages that went with their files while Holon ran, each with its last
+    /// path.
+    went_pages: BTreeMap<PageId, FileKey>,
     lost_slots: Vec<LostSlot>,
-    /// Pages whose file has another page now. A file that is not read yet can
-    /// be theirs, so the user is not told of them yet.
-    replaced_unproven: BTreeSet<PageId>,
+    /// Pages whose file has another page now, and lost pages whose new file went
+    /// again. A file that is not read yet can be theirs, so the user is not told
+    /// of them yet.
+    loss_unproven: BTreeSet<PageId>,
+    /// Files with a refusal that the last run saved.
+    refused_before: BTreeSet<FileKey>,
+    /// Files that the last listing showed with another stamp than the last text
+    /// that was read there.
+    other_text: BTreeSet<FileKey>,
     /// The last look or listing found no such file, and no event told of it
     /// since.
     went: BTreeSet<FileKey>,
     /// A job read a text of the file that a look during this job did not find.
-    /// Only the next look says which one is newer. The value is what that look saw.
+    /// Only the next look says which one is newer. The value is what that look
+    /// saw, or empty when it did not end yet.
     two_texts: BTreeMap<FileKey, String>,
     notes_lost: Option<Reason>,
     damaged: Vec<Reason>,
     /// The block with a value that nobody can read, by its page.
     damaged_pages: BTreeMap<PageId, (LineId, Reason)>,
+    /// See [`crate::decide::After::not_held`]; no page has an empty list. After
+    /// a start the first write of each page fills it again.
+    not_held: BTreeMap<PageId, Vec<RenderLoss>>,
+}
+
+/// The record brings a refusal of its path that the one before did not have.
+fn is_newly_refused_a_path(before: Option<&FileRecord>, record: &FileRecord) -> bool {
+    let cause = |record: &FileRecord| record.refusal.as_ref().map(|r| r.cause.clone());
+    let now = cause(record);
+    matches!(now, Some(crate::record::Cause::PathTaken { .. })) && now != before.and_then(cause)
 }
 
 pub struct FileSync {
@@ -376,8 +417,13 @@ pub struct FileSync {
     now: Now,
     watching: bool,
     records: BTreeMap<FileKey, Arc<FileRecord>>,
+    /// Ms awake, of each record whose lines wait for a time. One save can hold
+    /// two records of a file, so the net has the row of an older one.
+    waits_since: BTreeMap<FileKey, i64>,
     /// See [`Given::homes`].
     homes: Homes,
+    /// See [`Given::slots_of_pages`].
+    slots_of_pages: SlotsOfPages,
     slots: BTreeMap<SlotName, SlotRow>,
     slots_of: BTreeMap<PageId, BTreeSet<SlotName>>,
     /// ms awake.
@@ -388,6 +434,14 @@ pub struct FileSync {
     no_file: Arc<BTreeMap<PageId, NoFile>>,
     /// See [`Given::hidden`].
     hidden: Arc<BTreeMap<LineId, Hidden>>,
+    /// As the last save has it, or will have it.
+    gone_together: GoneTogether,
+    /// The page files that the last listing beside a known file found. A file
+    /// that came into an emptied vault is none of them.
+    known_files: BTreeSet<FileKey>,
+    /// The page files and placeholders of the last listing that read each
+    /// folder.
+    listing: BTreeSet<FileKey>,
     /// The saved rows of the kept copies.
     lost_in_copies: BTreeMap<FileKey, KeptRow>,
     /// Only for the ids in a text.
@@ -407,11 +461,20 @@ pub struct FileSync {
     tried: BTreeMap<FileKey, TakenText>,
     /// See [`Begun`]. Until the next record of the file.
     begun: BTreeMap<FileKey, Begun>,
-    /// The last write that the disk refused for good (ms awake).
-    disk_refused: BTreeMap<FileKey, i64>,
+    /// The first and the last of the writes that the disk refused for good, one
+    /// after the other (ms awake).
+    disk_refused: BTreeMap<FileKey, (i64, i64)>,
+    /// The pages whose file can show a line that the store could not place. No
+    /// event names them when it can: their view stays the same.
+    line_out_of_reach: BTreeSet<PageId>,
     /// When a listing last ended the waits of the pages without a file (ms
     /// awake).
     homeless_tried: Option<i64>,
+    /// The pages that such a listing tried and that got no file since, and when
+    /// the newest of them was tried first (ms awake).
+    homeless_since: (BTreeSet<String>, i64),
+    /// Since when a look at such a file fails with the same reason, in ms awake.
+    unreadable_since: BTreeMap<FileKey, i64>,
     /// The pages without a file that wait for the next listing that tries them,
     /// each with the `homeless_tried` of when its wait began.
     homeless: BTreeMap<String, Option<i64>>,
@@ -420,6 +483,11 @@ pub struct FileSync {
     /// The cut text on which the last take-in waited, and since when (ms
     /// awake).
     cut_waits: BTreeMap<FileKey, (Stamp, TextHash, i64)>,
+    /// The pages whose last take-in waited for their last lines.
+    tail_waits: BTreeMap<FileKey, ends::TailWait>,
+    /// The last text with news of each page that a read found at a path, and each
+    /// text without a page id, oldest first. A restart forgets them.
+    texts_read: BTreeMap<FileKey, Vec<TextRead>>,
     /// How many jobs in a row left the text of the slot to an older one in
     /// another slot.
     slot_turns: BTreeMap<SlotName, u32>,
@@ -467,6 +535,22 @@ pub struct FileSync {
     last_names: BTreeMap<FileKey, (Names, BTreeSet<LineId>)>,
     /// The stamp of the last text of each file that is gone or a placeholder.
     last_stamps: BTreeMap<FileKey, String>,
+    /// The files that came to a path where Holon had seen none, each with its
+    /// page and the [`PAGE_NOW`] of it at that look: a deletion after it is
+    /// newer. A placeholder counts as its file; `None`: its path was not free.
+    came_back: BTreeMap<FileKey, (PageId, Option<String>)>,
+    /// The pages that the last job saw deleted in the store.
+    absent: BTreeSet<PageId>,
+    /// The pages that the store lacked, or whose file Holon took off its path,
+    /// as their record ended. shortcut: a restart forgets them, so a file
+    /// without an id that comes after it brings the page back with a notice.
+    /// Upgrade: save them.
+    taken_off: BTreeSet<PageId>,
+    /// The files of `came_back` that came after the deletion of their page, each
+    /// with the time (ms) from which that counts: an event after it still tells
+    /// of that deletion. 0: the page was in `absent` when they came. Else no job
+    /// had seen the deletion, and its event can come until then.
+    came_after_it: BTreeMap<FileKey, i64>,
     /// The lines that each row names: a file in its last text, a record in its
     /// base, its open write, its refused text and its marks, a slot in its old
     /// text and in the one that no job decided.
@@ -477,6 +561,10 @@ pub struct FileSync {
     // shortcut: only the memory has it, so a stop before the slot is decided
     // leaves a told copy; a row on the disk when that copy is not wanted.
     unwanted: Arc<BTreeMap<PageId, (Stamp, TextHash)>>,
+    /// See [`Given::stood`].
+    stood: Arc<BTreeSet<PageId>>,
+    /// The pages of [`Self::stood`] whose files came into the emptied vault.
+    new_in_emptied: BTreeSet<PageId>,
     /// The last text of each slot.
     slot_texts: BTreeMap<SlotName, (TextHash, BTreeSet<LineId>)>,
     /// ms awake.
@@ -589,6 +677,53 @@ fn second_home(record: &FileRecord) -> Option<&FileKey> {
     }
 }
 
+fn is_removal(record: &FileRecord) -> bool {
+    let open = record.open_write.as_ref();
+    open.is_some_and(|w| matches!(w.change, crate::file_port::FileChange::Remove { .. }))
+}
+
+/// See [`crate::job::Given::read_before`]. It ends when a job decides on it
+/// (`read_before` of its end), when a later text of its page is known
+/// (`older_texts_end`), or when a record has it as the last sync. So a job that
+/// gets it may leave it undecided only while it waits for another file.
+#[derive(Clone)]
+struct TextRead {
+    shown: Shown,
+    /// It ends in the middle of a letter.
+    cut: bool,
+    page: Option<PageId>,
+    /// It was the page of the record of the path; then the text goes with that
+    /// record.
+    own: bool,
+    /// The record of the path at the read, when `own`: what the person changed.
+    record: Option<Arc<FileRecord>>,
+    /// Holon wrote the page after the read, or an older text came to the path:
+    /// the path does not show the text any more, and `record` has no last sync.
+    over: bool,
+    /// Its refusal is told: each read or listing that ends now began after that.
+    told: bool,
+    /// The user answered a question about the file after the read.
+    answered: bool,
+}
+
+impl TextRead {
+    fn seen(&self) -> String {
+        match self.cut {
+            true => places::seen(&DiskSeen::CutInLetter(self.shown.clone())),
+            false => text_seen(&self.shown.text),
+        }
+    }
+}
+
+/// `record` is of a write of Holon that ended after the read.
+fn is_written_over(read: &TextRead, record: &FileRecord) -> bool {
+    record.written_by_holon().is_some_and(|stamp| {
+        read.page.as_ref() == Some(&record.page)
+            && read.shown.stamp.modified_ns < stamp.modified_ns
+            && read.record.as_ref().is_some_and(|old| old.base != record.base)
+    })
+}
+
 /// The row of a slot that an open write names, made from the write alone.
 fn row_of_open_write(record: &FileRecord, now: Now, format: &dyn Format) -> Option<SlotRow> {
     crate::decide::slot_row(record, now.wall, Duration::ZERO, format)
@@ -634,7 +769,9 @@ impl FileSync {
             now,
             watching: true,
             records: BTreeMap::new(),
+            waits_since: BTreeMap::new(),
             homes: Homes::default(),
+            slots_of_pages: SlotsOfPages::default(),
             slots: BTreeMap::new(),
             slots_of: BTreeMap::new(),
             started: ms(now.awake),
@@ -651,6 +788,15 @@ impl FileSync {
                     .map(|h| (h.line.clone(), h))
                     .collect(),
             ),
+            known_files: (loaded.files.iter())
+                .filter(|r| {
+                    let together = &loaded.gone_together;
+                    !together.none_left || together.pages.contains_key(&r.page)
+                })
+                .map(|r| r.file.clone())
+                .collect(),
+            gone_together: loaded.gone_together,
+            listing: BTreeSet::new(),
             lost_in_copies: (loaded.kept.into_iter())
                 .map(|row| (row.at.clone(), row))
                 .collect(),
@@ -661,10 +807,15 @@ impl FileSync {
             asked_paths: BTreeMap::new(),
             marked: BTreeMap::new(),
             disk_refused: BTreeMap::new(),
+            line_out_of_reach: BTreeSet::new(),
             homeless_tried: None,
+            homeless_since: Default::default(),
+            unreadable_since: BTreeMap::new(),
             homeless: BTreeMap::new(),
             slow: BTreeMap::new(),
             cut_waits: BTreeMap::new(),
+            tail_waits: BTreeMap::new(),
+            texts_read: BTreeMap::new(),
             slot_turns: BTreeMap::new(),
             no_record_names: BTreeSet::new(),
             gone_beside: BTreeMap::new(),
@@ -686,9 +837,15 @@ impl FileSync {
             sync_conflicts: BTreeSet::new(),
             last_names: BTreeMap::new(),
             last_stamps: BTreeMap::new(),
+            came_back: BTreeMap::new(),
+            absent: BTreeSet::new(),
+            taken_off: BTreeSet::new(),
+            came_after_it: BTreeMap::new(),
             named_in: BTreeMap::new(),
             holders: BTreeMap::new(),
             unwanted: Arc::default(),
+            stood: Arc::default(),
+            new_in_emptied: BTreeSet::new(),
             slot_texts: BTreeMap::new(),
             tried: BTreeMap::new(),
             begun: BTreeMap::new(),
@@ -698,6 +855,10 @@ impl FileSync {
                 lost_slots: loaded.lost_slots,
                 notes_lost: loaded.notes_lost,
                 damaged: loaded.damaged,
+                refused_before: (loaded.files.iter())
+                    .filter(|record| record.refusal.is_some())
+                    .map(|record| record.file.clone())
+                    .collect(),
                 ..Told::default()
             },
         };
@@ -710,20 +871,31 @@ impl FileSync {
         );
         sync.put_store_doc(&mut requests, &StoreDoc::Global);
         sync.put_home_waits(&mut requests, false);
-        sync.told.replaced_unproven = (sync.no_file.values())
-            .filter(|row| matches!(row.why, WhyNoFile::Replaced { .. }))
+        sync.told.loss_unproven = (sync.no_file.values())
+            .filter(|row| {
+                matches!(row.why, WhyNoFile::Replaced { .. })
+                    || planted_faults::fault!(
+                        "holon-file-sync::a-lost-page-is-told-at-the-start-before-a-listing",
+                        row.why == WhyNoFile::GoneWithNews,
+                        false
+                    )
+            })
             .map(|row| row.page.clone())
             .collect();
         let mut without = Vec::new();
         for row in sync.no_file.values() {
-            without.push(no_file_row(&row.page, Some(row)));
+            without.push(no_file_row(&row.page, Some(row), true));
             let page = row.page.as_str().to_string();
             without.push((HOME, page, content([("file", String::new())])));
+        }
+        if sync.gone_together.none_left {
+            let none_left = content([("pending", flag(true))]);
+            without.push((NONE_LEFT, VAULT.into(), none_left));
         }
         // What the last run saw of the disk proves nothing now.
         let copies = loaded.files.iter().any(|r| second_home(r).is_some());
         if copies
-            || !sync.told.replaced_unproven.is_empty()
+            || !sync.told.loss_unproven.is_empty()
             || sync.no_file.values().any(|row| going(row).is_some())
         {
             without.extend(planted_faults::fault!(
@@ -734,6 +906,8 @@ impl FileSync {
                         ("at", PROOF_MS.to_string()),
                         ("unread", flag(false)),
                         ("read_comes", flag(false)),
+                        ("soon", flag(false)),
+                        ("not_read", String::new()),
                     ];
                     vec![
                         (LAST_LEFT, VAULT.into(), content([("at", "0".into())])),
@@ -744,9 +918,14 @@ impl FileSync {
         }
         sync.put_rows(&mut requests, without);
         sync.not_compared = (loaded.files.iter().map(|r| r.page.clone()))
-            .chain(sync.no_file.keys().cloned())
+            .chain(planted_faults::fault!(
+                "holon-file-sync::a-page-whose-file-went-shortly-before-a-stop-goes-without-a-copy",
+                sync.no_file.keys().cloned().collect(),
+                Vec::new()
+            ))
             .collect();
         let mut missing_rows: Vec<SlotRow> = Vec::new();
+        let mut free = Vec::new();
         let second = second_records(&loaded.files);
         for mut record in loaded.files {
             planted_faults::fault!(
@@ -754,9 +933,20 @@ impl FileSync {
                 (),
                 record.base = Base::None
             );
-            if let Some(row) = row_of_open_write(&record, now, format)
-                && !loaded.slots.iter().any(|s| s.name == row.name)
-            {
+            let row = row_of_open_write(&record, now, format)
+                .filter(|row| !loaded.slots.iter().any(|s| s.name == row.name));
+            // A removal is saved together with the row of its slot, and the end
+            // that a free path gives it is saved without one.
+            let was_free = planted_faults::fault!(
+                "holon-file-sync::a-start-forgets-that-the-path-of-a-deleted-page-was-free",
+                row.as_ref().is_some_and(|row| {
+                    is_removal(&record) && !sync.told.lost_slots.iter().any(|s| s.name == row.name)
+                }),
+                false
+            );
+            if was_free {
+                free.push((record.file.clone(), record.page.clone()));
+            } else if let Some(row) = row {
                 sync.told.lost_slots.retain(|slot| slot.name != row.name);
                 missing_rows.push(row);
             }
@@ -798,6 +988,10 @@ impl FileSync {
         }
         sync.put(&mut requests, SCAN_OWED, VAULT, Content::new());
         let effects = sync.finish(requests);
+        for (file, page) in free {
+            let no = sync.page_no(&page);
+            sync.came_back.insert(file, (page, no));
+        }
         (sync, effects)
     }
 
@@ -854,11 +1048,33 @@ impl FileSync {
             .collect()
     }
 
+    /// The path of each text that a read found and that waits for its take-in:
+    /// none at rest.
+    pub fn texts_waiting(&self) -> impl Iterator<Item = &FileKey> {
+        (self.texts_read.iter()).flat_map(move |(file, texts)| {
+            let seen = self.text_of(ON_DISK, file.as_str(), "seen");
+            let waits = move |read: &&TextRead| {
+                let text = read.seen();
+                !self.is_refused(file, &text) || seen.as_ref() != Some(&text)
+            };
+            texts.iter().filter(waits).map(move |_| file)
+        })
+    }
+
     /// The only way in. The clocks never go back.
     pub fn step(&mut self, event: Event, now: Now) -> Vec<Effect> {
         assert!(now.awake >= self.now.awake, "the awake clock went back");
         self.now = now;
         let mut requests = Vec::new();
+        let news = matches!(event, Event::FileTouched(_) | Event::StoreChanged { .. });
+        if planted_faults::fault!(
+            "holon-file-sync::each-change-puts-the-proof-of-a-deletion-off",
+            false,
+            news && self.token(PROOF_OWED, VAULT).is_some()
+        ) {
+            let at = content([("at", ms(now.awake).to_string())]);
+            self.put(&mut requests, LAST_LEFT, VAULT, at);
+        }
         match event {
             Event::FileTouched(file) => {
                 self.told.went.remove(&file);
@@ -869,7 +1085,15 @@ impl FileSync {
                     let rows = self.scan_by(at).into_iter().collect();
                     self.put_rows(&mut requests, rows);
                 }
-                self.put(&mut requests, FILE_HINT, file.as_str(), Content::new())
+                // A look that a listing or a job asked for stays theirs.
+                let asked = planted_faults::fault!(
+                    "holon-file-sync::a-touch-takes-the-look-of-a-listing",
+                    (self.token(FILE_HINT, file.as_str()))
+                        .is_some_and(|hint| hint.get("touch") != Some(&Value::String("1".into()))),
+                    false
+                );
+                let hint = content([("touch", if asked { "" } else { "1" }.to_string())]);
+                self.put(&mut requests, FILE_HINT, file.as_str(), hint)
             }
             Event::WatchLost => {
                 self.scan_asked = Some(EffectId(self.next_id));
@@ -903,11 +1127,77 @@ impl FileSync {
                     &subject,
                     content([("no", no.to_string())]),
                 );
+                for run in self.running.values_mut() {
+                    run.store_changed = true;
+                }
+                let waiting = planted_faults::fault!(
+                    "holon-file-sync::a-line-out-of-reach-is-not-looked-at-after-a-change-of-the-store",
+                    self.line_out_of_reach.clone(),
+                    BTreeSet::new()
+                );
+                for page in waiting.iter().filter(|page| !pages.contains(page)) {
+                    self.bump_page(&mut requests, page.as_str(), false);
+                }
+                // A line that the write of another page waits for can leave the
+                // store, and no file of these pages tells it.
+                let waiting: Vec<_> = (self.records.values())
+                    .filter(|r| {
+                        planted_faults::fault!(
+                            "holon-file-sync::a-line-that-a-write-waits-for-leaves-the-store-unheard",
+                            !pages.contains(&r.page)
+                                && (r.waits.iter())
+                                    .any(|w| matches!(&w.row, Holder::Page(p) if pages.contains(p))),
+                            false
+                        )
+                    })
+                    .map(|r| {
+                        let news = self.came_since(&r.file, &r.page);
+                        (r.file.clone(), r.page.clone(), news)
+                    })
+                    .collect();
+                let late: Vec<_> = (self.came_after_it.keys())
+                    .filter(|file| self.came_after_it(file))
+                    .filter_map(|file| Some((file, self.came_back.get(file)?)))
+                    .filter(|(file, (page, _))| {
+                        pages.contains(page) && self.came_since(file, page)
+                    })
+                    .map(|(file, (page, _))| (file.clone(), page.clone()))
+                    .collect();
                 for page in pages {
                     self.bump_page(&mut requests, page.as_str(), !from_device);
                 }
+                for (file, page) in late {
+                    planted_faults::fault!(
+                        "holon-file-sync::the-late-event-of-a-deletion-makes-a-file-that-came-back-an-old-one",
+                        {
+                            let no = self.page_no(&page);
+                            self.came_back.insert(file, (page, no));
+                        },
+                        ()
+                    );
+                }
+                for (file, page, news) in waiting {
+                    self.bump_page(&mut requests, page.as_str(), false);
+                    if planted_faults::fault!(
+                        "holon-file-sync::a-line-of-another-page-makes-a-file-that-came-back-an-old-one",
+                        news,
+                        false
+                    ) {
+                        let no = self.page_no(&page);
+                        self.came_back.insert(file, (page, no));
+                    }
+                }
             }
             Event::FeedRestarted { pages } => {
+                Arc::make_mut(&mut self.stood).extend(pages.iter().cloned());
+                self.came_into_emptied();
+                // The page of an open removal was deleted before its path was
+                // free, so a list without it tells no newer deletion.
+                let deleted: Vec<_> = (self.records.values())
+                    .filter(|r| is_removal(r) && !pages.contains(&r.page))
+                    .filter(|r| self.came_since(&r.file, &r.page))
+                    .map(|r| (r.file.clone(), r.page.clone()))
+                    .collect();
                 // A known page that is not in the list can be gone; its job
                 // sees that.
                 let known = self.exec.tokens().subjects(PAGE_NOW);
@@ -928,6 +1218,10 @@ impl FileSync {
                 for page in &pages {
                     self.bump_page(&mut requests, page, false);
                 }
+                for (file, page) in deleted {
+                    let no = self.page_no(&page);
+                    self.came_back.insert(file, (page, no));
+                }
                 // So can a change of the store that no event told.
                 if planted_faults::fault!(
                     "holon-file-sync::a-restart-of-the-feed-asks-for-no-save-of-the-store",
@@ -939,6 +1233,10 @@ impl FileSync {
             }
             Event::Answer(Asked::Page(page), _) if !self.asks_about(&page) => {}
             Event::Answer(asked, answer) => {
+                if let Asked::File(file) = &asked {
+                    let texts = self.texts_read.get_mut(file).into_iter().flatten();
+                    texts.for_each(|read| read.answered = true);
+                }
                 let answers = self.answers.entry(asked.clone()).or_default();
                 if !answers.contains(&answer) {
                     answers.push_back(answer);
@@ -959,7 +1257,16 @@ impl FileSync {
                     );
                 }
             }
-            Event::Close(line, what) => {
+            Event::Close(About::File(folder), What::FolderEmptied { pages }) => {
+                if planted_faults::fault!(
+                    "holon-file-sync::a-folder-notice-cannot-be-closed",
+                    true,
+                    false
+                ) {
+                    self.close_emptied_folder(&folder, pages);
+                }
+            }
+            Event::Close(About::Line(line), what) => {
                 let read = (&line, what);
                 self.notes_next.retain(|note| {
                     planted_faults::fault!(
@@ -975,6 +1282,8 @@ impl FileSync {
                 let rows = self.pending_rows(NOTES, notes, None);
                 self.put_rows(&mut requests, rows);
             }
+            // Its cause stands.
+            Event::Close(..) => {}
             Event::Ended(id, Ended(end)) => {
                 let run = self
                     .running
@@ -1022,6 +1331,9 @@ impl FileSync {
                     )
                 });
                 self.told.gone_at_start = gone;
+                let mut went = std::mem::take(&mut self.told.went_pages);
+                went.retain(|page, _| !self.rests_with_its_file(page));
+                self.told.went_pages = went;
                 if !self.first_look_runs() {
                     self.told.kept_without_reason.clear();
                 }
@@ -1052,7 +1364,9 @@ impl FileSync {
     }
 
     fn finish(&mut self, mut requests: Vec<EffectRequest>) -> Vec<Effect> {
-        self.replaced_pages_are_proven();
+        let rows = self.texts_read_rows();
+        self.put_rows(&mut requests, rows);
+        self.losses_are_proven(&mut requests);
         self.hang_due(&mut requests);
         self.late_answers_go(&mut requests);
         if self.can_be_home.is_empty() {
@@ -1078,7 +1392,10 @@ impl FileSync {
             conditions.is_empty(),
             "the file sync net refused something: {conditions:?}"
         );
-        self.effects(requests)
+        let effects = self.effects(requests);
+        // Only now each job of this step counts as running.
+        self.refused_texts_told();
+        effects
     }
 
     /// The last time that the guards of the subject saw.
@@ -1155,43 +1472,131 @@ impl FileSync {
             && self.text_of(PROOF, VAULT, "unread").as_deref() == Some("0")
     }
 
-    /// Once told, such a page stays told when another file goes.
-    fn replaced_pages_are_proven(&mut self) {
-        if self.told.replaced_unproven.is_empty() {
+    fn was_replaced(&self, page: &PageId) -> bool {
+        (self.no_file.get(page)).is_some_and(|row| matches!(row.why, WhyNoFile::Replaced { .. }))
+    }
+
+    /// Once told, a replaced page stays told when another file goes.
+    fn losses_are_proven(&mut self, requests: &mut Vec<EffectRequest>) {
+        if self.told.loss_unproven.is_empty() {
             return;
         }
         let proven = self.gone_is_proven();
-        let named = |page: &PageId| self.shown.get(page).is_some_and(|files| !files.is_empty());
+        // A text that does not parse gives the page no file.
+        let is_page = |file: &FileKey| {
+            planted_faults::fault!(
+                "holon-file-sync::a-damaged-file-holds-back-the-question-about-a-lost-page",
+                !matches!(self.names.get(file), Some(Names::Damaged(_))),
+                true
+            )
+        };
+        let named =
+            |page: &PageId| self.shown.get(page).is_some_and(|files| files.iter().any(is_page));
         // The job ends the row of a page that the store lost.
         let decided = |page: &PageId| {
             planted_faults::fault!(
                 "holon-file-sync::a-replaced-page-is-told-before-the-store-was-asked-for-it",
-                self.token(WAITED_LOST, page.as_str()).is_some_and(|c| {
-                    field(&c, "until").is_empty()
-                        && num(&field(&c, "page_no")) == self.num_of_page(page.as_str())
-                }),
+                !self.was_replaced(page)
+                    || self.token(WAITED_LOST, page.as_str()).is_some_and(|c| {
+                        field(&c, "until").is_empty()
+                            && num(&field(&c, "page_no")) == self.num_of_page(page.as_str())
+                    }),
                 true
             )
         };
-        let unproven = (self.told.replaced_unproven.iter())
+        let unproven = (self.told.loss_unproven.iter())
             .filter(|page| self.no_file.contains_key(*page))
-            .filter(|page| !proven || named(page) || !decided(page))
             .cloned()
+            .filter(|page| !proven || named(page) || !decided(page))
             .collect();
-        self.told.replaced_unproven = unproven;
+        self.told.loss_unproven = unproven;
+        let mut read = self.unread_pages();
+        // A file that names the page can have the lines below one that moves.
+        read.retain(|page| proven && self.shown.get(page).is_none_or(BTreeSet::is_empty));
+        for page in read {
+            let (place, subject, row) = no_file_row(&page, self.no_file.get(&page), false);
+            self.put(requests, place, &subject, row);
+        }
     }
 
-    /// The user is asked about a page only while no file names it: such a file
-    /// has its own notice.
+    /// The replaced pages whose file can still be at a path that nobody read.
+    fn unread_pages(&self) -> BTreeSet<PageId> {
+        (self.no_file.keys())
+            .filter(|page| self.is_unread_page(page))
+            .cloned()
+            .collect()
+    }
+
+    /// Also the pages whose new row is not saved yet: no listing proved those.
+    fn unread_or_unsaved(&self) -> BTreeSet<PageId> {
+        let is_new = |(page, row): &(&PageId, &NoFile)| {
+            (self.no_file.get(*page)).is_none_or(|old| old.why != row.why)
+        };
+        let new = planted_faults::fault!(
+            "holon-file-sync::a-replaced-page-counts-as-read-until-its-row-is-saved",
+            self.unsaved_rows(),
+            BTreeMap::new()
+        );
+        let new = new.into_iter().filter(is_new).map(|(page, _)| page.clone());
+        self.unread_pages().into_iter().chain(new).collect()
+    }
+
+    fn is_unread_page(&self, page: &PageId) -> bool {
+        self.text_of(NO_FILE, page.as_str(), "unproven").as_deref() == Some("1")
+    }
+
+    /// The user is asked about a page only while no file names it. A text that
+    /// does not parse gives the page no file: it has its own notice.
     fn asks_about(&self, page: &PageId) -> bool {
         let row = self.no_file.get(page);
+        let is_page = |file: &FileKey| {
+            planted_faults::fault!(
+                "holon-file-sync::a-refused-text-ends-the-question-about-its-page",
+                !matches!(self.names.get(file), Some(Names::Damaged(_))),
+                true
+            )
+        };
         let named = planted_faults::fault!(
             "holon-file-sync::a-page-is-asked-about-while-a-file-names-it",
             self.home_of(page.as_str()).is_some()
-                || self.shown.get(page).is_some_and(|files| !files.is_empty()),
+                || (self.shown.get(page)).is_some_and(|files| files.iter().any(is_page)),
             false
         );
-        row.is_some_and(|row| row.state.is_some()) && !named
+        row.is_some_and(|row| row.state.is_some()) && !named && !self.unread_file_can_have(page)
+    }
+
+    /// The last look at a file found the page there, and its take-in comes. A
+    /// kept copy and a text that does not parse give the page no file.
+    fn a_look_found(&self, page: &PageId) -> bool {
+        self.shown.get(page).is_some_and(|files| {
+            (files.iter()).any(|file| {
+                !matches!(self.names.get(file), Some(Names::Damaged(_)))
+                    && !self.told.kept.contains_key(file)
+            })
+        })
+    }
+
+    /// NOFILEUNREAD1987. An unread file with a record can have only the page of
+    /// that record, until another file shows that page or its text changed.
+    fn unread_file_can_have(&self, page: &PageId) -> bool {
+        let elsewhere = |file: &FileKey, of: &PageId| {
+            (self.shown.get(of)).is_some_and(|files| files.iter().any(|other| other != file))
+        };
+        planted_faults::fault!(
+            "holon-file-sync::a-page-is-asked-about-while-a-file-that-nobody-can-read-can-have-it",
+            self.phase() == Phase::Start
+                || !self.told.folders.is_empty()
+                || (self.told.unreadable.keys()).any(|file| {
+                    (self.records.get(file))
+                        .is_none_or(|r| r.page == *page || elsewhere(file, &r.page))
+                        || planted_faults::fault!(
+                            "holon-file-sync::an-unread-file-with-another-text-keeps-its-old-page",
+                            self.told.other_text.contains(file),
+                            false
+                        )
+                }),
+            false
+        )
     }
 
     /// The question of these answers ended before a job could carry them out.
@@ -1241,6 +1646,7 @@ impl FileSync {
         ) {
             self.homeless.remove(page);
         }
+        self.homeless_since.0.remove(page);
     }
 
     fn wait_for_times(&mut self, place: &str, subject: &str, c: &Content) {
@@ -1477,6 +1883,47 @@ impl FileSync {
             })
     }
 
+    /// The rows of the saves that did not end, the newest of each page. The
+    /// record of such a page has left the memory already.
+    fn unsaved_rows(&self) -> BTreeMap<&PageId, &NoFile> {
+        let mut rows = BTreeMap::new();
+        for change in (self.saving.values().chain(self.pending.values())).flat_map(|s| &s.changes) {
+            match change {
+                RecordChange::NoFile(row) => _ = rows.insert(&row.page, row),
+                RecordChange::EndNoFile(page) => _ = rows.remove(page),
+                _ => {}
+            }
+        }
+        planted_faults::fault!(
+            "holon-file-sync::a-page-has-neither-a-record-nor-a-row-until-its-row-is-saved",
+            rows,
+            BTreeMap::new()
+        )
+    }
+
+    /// `of`: the record of the job. The page that its file had before is not in
+    /// the answer when a save that did not end yet gives it another file.
+    fn without_file(&self, of: Option<&FileRecord>) -> Arc<BTreeMap<PageId, NoFile>> {
+        let mut all = self.no_file.clone();
+        for (page, row) in self.unsaved_rows() {
+            Arc::make_mut(&mut all).insert(page.clone(), row.clone());
+        }
+        let found = all.values().find(|row| {
+            let replaced = matches!(&row.why, WhyNoFile::Replaced { by, at }
+                if of.is_some_and(|of| of.page == *by && of.file == *at));
+            replaced && self.unsaved_no_file(&row.page) == Some(false)
+        });
+        let found = planted_faults::fault!(
+            "holon-file-sync::a-page-goes-over-the-old-file-of-its-line-though-its-own-file-was-found",
+            found.map(|row| row.page.clone()),
+            None
+        );
+        if let Some(page) = found {
+            Arc::make_mut(&mut all).remove(&page);
+        }
+        all
+    }
+
     fn no_file_is_unsaved(&self, page: &PageId) -> bool {
         self.unsaved_no_file(page) == Some(true)
     }
@@ -1510,8 +1957,17 @@ impl FileSync {
         let Some(before) = self.records.remove(file) else {
             return rows;
         };
+        self.waits_since.remove(file);
         self.page_leaves(&before);
-        self.names_lines(Holder::Record(file.clone()), BTreeSet::new());
+        if is_removal(&before) || self.absent.contains(&before.page) {
+            self.taken_off.insert(before.page.clone());
+        }
+        if self.known_files.remove(file) {
+            self.known_files.extend(next.cloned());
+        }
+        rows.extend(self.together_ends(page));
+        self.loss_ends(&before.page);
+        self.record_names(file);
         rows.extend(self.home_ends(file, page, next));
         if planted_faults::fault!(
             "holon-file-sync::the-net-goes-on-with-the-record-of-a-removed-file",
@@ -1522,6 +1978,28 @@ impl FileSync {
             rows.push((RECORD, file.as_str().to_string(), ended));
         }
         rows
+    }
+
+    /// The text that was read at `file` is not in the copy `next`, so it still
+    /// goes to the page. The same file under a new name has a newer text.
+    fn copy_gets_the_page(&mut self, file: &FileKey, next: &FileRecord) {
+        let inode = match &next.base {
+            Base::Known { stamp, .. } => stamp.map(|stamp| stamp.inode),
+            _ => None,
+        };
+        let texts = self.texts_read.get_mut(file).into_iter().flatten();
+        for read in texts.filter(|read| read.page.as_ref() == Some(&next.page)) {
+            let renamed = planted_faults::fault!(
+                "holon-file-sync::a-text-that-was-read-stays-when-its-file-is-renamed-and-edited",
+                inode == Some(read.shown.stamp.inode),
+                false
+            );
+            planted_faults::fault!(
+                "holon-file-sync::a-text-that-was-read-goes-when-an-older-copy-gets-its-page",
+                read.own &= renamed,
+                ()
+            );
+        }
     }
 
     fn home_ends(&self, file: &FileKey, page: &PageId, next: Option<&FileKey>) -> Option<Row> {
@@ -1604,6 +2082,17 @@ impl FileSync {
             let rows = self.holders.entry(line.clone()).or_default();
             rows.insert(holder.clone());
         }
+        if let Holder::OnDisk(file) = &holder {
+            for run in self.running.values() {
+                let mut unsure = run.unsure.lock().expect("no panic holds it");
+                for line in lines.difference(&before) {
+                    (unsure.shown.entry(line.clone()).or_default()).insert(file.clone());
+                }
+                if let Some(record) = self.records.get(file) {
+                    unsure.shown_records.insert(file.clone(), record.clone());
+                }
+            }
+        }
         if !lines.is_empty() {
             self.named_in.insert(holder, lines);
         }
@@ -1633,18 +2122,86 @@ impl FileSync {
         lines
     }
 
+    /// A record names its lines from the moment that its save waits, and the
+    /// one before it until that save landed: after a crash each of the two can
+    /// be the record of the file.
+    fn record_names(&mut self, file: &FileKey) {
+        let saves = self.saving.values().chain(self.pending.values());
+        let changes = (saves.filter(|save| save.of.contains(file.as_str())))
+            .flat_map(|save| &save.changes);
+        let unsaved = changes.filter_map(|change| match change {
+            RecordChange::Record(r) if r.file == *file => Some(r),
+            _ => None,
+        });
+        let unsaved = planted_faults::fault!(
+            "holon-file-sync::a-record-that-waits-for-its-save-names-no-line",
+            Vec::from_iter(unsaved),
+            Vec::new()
+        );
+        let mut lines = BTreeSet::new();
+        for record in self.records.get(file).into_iter().chain(unsaved) {
+            lines.extend(self.lines_of_record(record));
+            // The page can be a line of another one now.
+            lines.insert(record.page.clone());
+        }
+        self.names_lines(Holder::Record(file.clone()), lines);
+    }
+
     fn record_in(&mut self, record: Arc<FileRecord>) {
-        let mut lines = self.lines_of_record(&record);
-        // The page can be a line of another one now.
-        lines.insert(record.page.clone());
-        self.names_lines(Holder::Record(record.file.clone()), lines);
+        let base = places::base(&record.base);
+        for (file, texts) in &mut self.texts_read {
+            texts.retain(|read| {
+                *file != record.file && read.page.as_ref() != Some(&record.page)
+                    || !at_base(&read.seen(), &base)
+            });
+            for read in texts.iter_mut().filter(|read| read.own && *file == record.file) {
+                planted_faults::fault!(
+                    "holon-file-sync::a-text-that-was-read-ends-when-holon-writes-over-it",
+                    read.over |= is_written_over(read, &record),
+                    ()
+                );
+            }
+        }
+        let since = planted_faults::fault!(
+            "holon-file-sync::the-memory-does-not-know-since-when-lines-wait",
+            self.lines_wait_since(&record),
+            None
+        );
+        let since = planted_faults::fault!(
+            "holon-file-sync::lines-that-start-to-wait-get-the-time-of-the-lines-before-them",
+            since,
+            since.map(|since| *(self.waits_since.get(&record.file)).unwrap_or(&since))
+        );
+        match since {
+            Some(since) => self.waits_since.insert(record.file.clone(), since),
+            None => self.waits_since.remove(&record.file),
+        };
         let before = self.records.insert(record.file.clone(), record.clone());
-        if let Some(before) = before {
-            self.page_leaves(&before);
+        if planted_faults::fault!(
+            "holon-file-sync::a-taken-path-is-told-while-a-look-at-its-file-runs",
+            is_newly_refused_a_path(before.as_deref(), &record) && self.look_comes(&record.file),
+            false
+        ) {
+            self.told.two_texts.entry(record.file.clone()).or_default();
+        }
+        self.record_names(&record.file);
+        if let Some(before) = &before {
+            self.page_leaves(before);
         }
         if !record.only_refused() {
             let mut homes = self.homes.lock().expect("no panic holds it");
             homes.insert(record.page.clone(), record);
+        }
+        if let Some(before) = before {
+            self.loss_ends(&before.page);
+        }
+    }
+
+    /// A page without a file has no text that lacks a value.
+    fn loss_ends(&mut self, page: &PageId) {
+        let homes = self.homes.lock().expect("no panic holds it");
+        if !homes.contains_key(page) {
+            self.told.not_held.remove(page);
         }
     }
 
@@ -1657,6 +2214,15 @@ impl FileSync {
         {
             homes.remove(&record.page);
         }
+    }
+
+    /// The record of another file, for the page that the text of `file` names.
+    fn record_at_old_name(&self, file: &FileKey) -> Option<&FileRecord> {
+        let Some(Names::Page(Some(page))) = self.names.get(file) else {
+            return None;
+        };
+        let home = file_key(&self.home_of(page.as_str())?);
+        (home != *file).then(|| self.records.get(&home))?.map(|r| &**r)
     }
 
     /// What the other files and slots have of the lines of this job.
@@ -1692,7 +2258,27 @@ impl FileSync {
         let without_file = (without_file.into_iter())
             .flat_map(|_| self.no_file.keys())
             .filter(|page| self.holders.contains_key(page));
-        let lines = lines.chain(&of_row).chain(without_file);
+        // A new name of the file of a page: its text lacks a line that was cut.
+        let of_home: BTreeSet<LineId> = planted_faults::fault!(
+            "holon-file-sync::a-job-does-not-hear-of-the-pastes-of-a-page-whose-file-has-a-new-name",
+            file.and_then(|file| self.record_at_old_name(file)),
+            None
+        )
+        .into_iter()
+        .flat_map(|record| self.lines_of_record(record))
+        .filter(|line| self.holders.contains_key(line))
+        .collect();
+        // The last look found another text at the path, or no file.
+        let of_read: BTreeSet<LineId> = planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-read-does-not-hear-of-the-files-with-its-lines",
+            given.read_before.as_ref(),
+            None
+        )
+        .into_iter()
+        .flat_map(|read| self.format.ids_in(&read.text))
+        .filter(|line| self.holders.contains_key(line))
+        .collect();
+        let lines = lines.chain(&of_row).chain(without_file).chain(&of_home).chain(&of_read);
         let holders: BTreeMap<LineId, BTreeSet<Holder>> = lines
             .map(|line| {
                 (
@@ -1707,7 +2293,9 @@ impl FileSync {
                 Some((f.clone(), self.records.get(f)?.clone()))
             }
             Holder::Slot(_) => None,
-            Holder::Page(_) | Holder::FreePath(_) => unreachable!("{row:?} is no text"),
+            Holder::Page(_) | Holder::FreePath(_) | Holder::NoFile(_) => {
+                unreachable!("{row:?} is no text")
+            }
         });
         let mut records: BTreeMap<_, _> = records.collect();
         let waits = given.record.iter().flat_map(|r| &r.waits);
@@ -1721,8 +2309,13 @@ impl FileSync {
         let saves = self.pending.values().chain(self.saving.values());
         given.unsure = Arc::new(Mutex::new(Unsure {
             stopped: self.marked.keys().cloned().collect(),
-            deleted: saves.flat_map(|save| save.deleted.clone()).collect(),
+            deleted: (saves.clone())
+                .flat_map(|save| save.deleted.clone())
+                .collect(),
+            written: saves.flat_map(|save| save.written.clone()).collect(),
             beside: Vec::new(),
+            shown: BTreeMap::new(),
+            shown_records: BTreeMap::new(),
         }));
         planted_faults::fault!(
             "holon-file-sync::a-job-does-not-hear-of-a-take-in-that-has-not-ended",
@@ -1734,6 +2327,11 @@ impl FileSync {
             ()
         );
         given.records = Arc::new(records);
+        let unsaved = rows.iter().filter_map(|row| match row {
+            Holder::Record(f) => Some((f.clone(), self.unsaved_record(f)?.page.clone())),
+            _ => None,
+        });
+        given.unsaved = Arc::new(unsaved.collect());
         let mut names: BTreeSet<&SlotName> = (rows.iter())
             .filter_map(|row| match row {
                 Holder::Slot(name) => Some(name),
@@ -1789,7 +2387,16 @@ impl FileSync {
         )
     }
 
+    /// Before the record of the write that took the slot off: a job that reads
+    /// this record must find the text that came off.
+    fn jobs_hear_of_slot(&self, row: &SlotRow) {
+        let mut slots = self.slots_of_pages.lock().expect("no panic holds it");
+        let of_page = slots.entry(row.page.clone()).or_default();
+        of_page.insert(row.name.clone(), row.clone());
+    }
+
     fn slot_in(&mut self, row: SlotRow) {
+        self.jobs_hear_of_slot(&row);
         self.slots_of
             .entry(row.page.clone())
             .or_default()
@@ -1816,6 +2423,11 @@ impl FileSync {
             .get_mut(&row.page)
             .expect("each slot is in the list of its page")
             .remove(name);
+        let mut slots = self.slots_of_pages.lock().expect("no panic holds it");
+        (slots.get_mut(&row.page))
+            .expect("a job hears of each slot")
+            .remove(name);
+        drop(slots);
         Some(row)
     }
 
@@ -1899,6 +2511,14 @@ impl FileSync {
             ("page", record.page.as_str().to_string()),
             ("base", places::base(&record.base)),
             ("open", flag(record.open_write.is_some())),
+            ("removes", flag(is_removal(record))),
+            (
+                "removes",
+                flag(matches!(
+                    &record.open_write,
+                    Some(open) if matches!(open.change, FileChange::Remove { .. })
+                )),
+            ),
             (
                 "open_slot",
                 record
@@ -1952,22 +2572,35 @@ impl FileSync {
         }
     }
 
+    /// `None`: no line of the record waits for a time.
+    fn lines_wait_since(&self, record: &FileRecord) -> Option<i64> {
+        let waits = lines_wait(record);
+        if waits.is_empty() {
+            return None;
+        }
+        let same = (self.records.get(&record.file)).is_some_and(|old| lines_wait(old) == waits);
+        let goes_on = planted_faults::fault!(
+            "holon-file-sync::a-save-of-the-record-starts-the-time-of-its-lines-anew",
+            same,
+            false
+        );
+        Some(if goes_on {
+            self.waits_since[&record.file]
+        } else {
+            ms(self.now.awake)
+        })
+    }
+
     /// The rows of a record that is on the disk now.
     fn record_rows(&self, record: &FileRecord, taken: &str, refused_page: &str) -> Vec<Row> {
         let file = record.file.as_str().to_string();
         let page = record.page.as_str().to_string();
-        let waits = lines_wait(record);
-        let since = waits.values().min().map(|left| {
-            let same = (self.records.get(&record.file)).filter(|old| lines_wait(old) == waits);
-            let since = planted_faults::fault!(
-                "holon-file-sync::a-save-of-the-record-starts-the-time-of-its-lines-anew",
-                same.and_then(|_| self.num_of(RECORD, &file, "waits_since")),
-                None
-            );
-            let since = since.unwrap_or_else(|| ms(self.now.awake));
-            (since.to_string(), (since + ms(*left)).to_string())
-        });
-        let (since, until) = since.unwrap_or_default();
+        let until = self
+            .lines_wait_since(record)
+            .map_or_else(String::new, |since| {
+                let left = lines_wait(record).into_values().min();
+                (since + ms(left.expect("a line waits"))).to_string()
+            });
         let before = !record.waits.is_empty() && self.phase() == Phase::Start;
         let mut rows = vec![(
             RECORD,
@@ -1977,7 +2610,6 @@ impl FileSync {
                 [
                     ("again", flag(before)),
                     ("refused_alone", flag(false)),
-                    ("waits_since", since),
                     ("waits_until", until),
                 ],
             ),
@@ -2050,6 +2682,7 @@ impl FileSync {
 
     fn slot_content(&self, row: &SlotRow, old: Option<Content>) -> Content {
         let now = ms(self.now.awake).to_string();
+        let old_decided = old.as_ref().map(|old| field(old, "decided"));
         // Only a start makes the first row of a slot that was taken in.
         let compare = planted_faults::fault!(
             "holon-file-sync::a-slot-that-was-taken-in-is-not-compared-at-a-start",
@@ -2062,6 +2695,7 @@ impl FileSync {
                 ("since", now.clone()),
                 ("first_diff", now.clone()),
                 ("changed", now.clone()),
+                ("tell_at", (ms(self.now.awake) + SLOT_TOLD_MS).to_string()),
                 ("look_at", now.clone()),
                 ("look_text", flag(false)),
                 ("needs_no", "0".into()),
@@ -2083,9 +2717,16 @@ impl FileSync {
             field(&base, "removed"),
             flag(false)
         );
+        // Another text was stored: the one in the slot waits since it came.
+        let tell_at = if old_decided.is_some_and(|old| old != decided(row)) {
+            (num(&field(&base, "since")) + SLOT_TOLD_MS).to_string()
+        } else {
+            field(&base, "tell_at")
+        };
         with(
             base,
             [
+                ("tell_at", tell_at),
                 ("page", row.page.as_str().to_string()),
                 ("file", row.file.as_str().to_string()),
                 ("decided", decided(row)),
@@ -2178,10 +2819,12 @@ impl FileSync {
         };
         new.of.insert(key.to_string());
         new.needs.insert(doc.clone(), no);
-        let goes_over = (new.changes.iter()).any(|c| matches!(c, RecordChange::Record(_)));
+        let records = files_of_records(&new.changes);
+        let goes_over = !records.is_empty();
         for change in &new.changes {
             new.of.extend(match change {
                 RecordChange::Record(r) => Some(r.file.as_str().to_string()),
+                RecordChange::OtherMarks(other) => Some(other.file.as_str().to_string()),
                 RecordChange::End { file, page } => {
                     let held = self.unsaved_record(file);
                     assert!(
@@ -2237,6 +2880,9 @@ impl FileSync {
         let rows = all.of.iter().map(|of| (UNSAVED, of.clone(), row.clone()));
         let rows = rows.collect();
         self.pending.insert(into, all);
+        for file in &records {
+            self.record_names(file);
+        }
         rows
     }
 
@@ -2355,7 +3001,8 @@ impl FileSync {
             }
             TAKE_IN => {
                 let file = file_key(&subject);
-                let given = self.given_for_text(&file, &request.input);
+                let read = self.read_before(&file);
+                let given = self.given_for_text(&file, &request.input, read);
                 (Work::Job(Job::TakeIn(file)), Some(given))
             }
             WRITE_OUT => {
@@ -2389,7 +3036,10 @@ impl FileSync {
                 let goes = home.is_some() || given.no_file.as_ref().and_then(going).is_some();
                 assert!(
                     !goes || self.listed_since_last_left(),
-                    "{subject} goes, and the last file went after the listing"
+                    "{subject} goes, and the last file went after the listing: {:?} {:?} {:?}",
+                    self.token(LAST_LEFT, VAULT),
+                    self.token(PROOF, VAULT),
+                    self.token(PROOF_OWED, VAULT)
                 );
                 (Work::Job(Job::PageLost(page)), Some(given))
             }
@@ -2417,7 +3067,14 @@ impl FileSync {
                     Asked::Page(page_id(&subject))
                 };
                 let given = match &asked {
-                    Asked::File(file) => self.given_for_text(file, &request.input),
+                    Asked::File(file) => Given {
+                        texts_answered: planted_faults::fault!(
+                            "holon-file-sync::a-text-that-was-read-before-an-answer-comes-in-after-it",
+                            self.texts_answered(file),
+                            Vec::new()
+                        ),
+                        ..self.given_for_text(file, &request.input, None)
+                    },
                     Asked::Page(page) => {
                         let asked_path = self.asked_paths.get(page).cloned();
                         let mut given = Given {
@@ -2480,6 +3137,7 @@ impl FileSync {
                 key,
                 look,
                 looked: BTreeSet::new(),
+                read_since: BTreeMap::new(),
                 input: request.input,
                 work: work.clone(),
                 given_notes: given
@@ -2509,7 +3167,8 @@ impl FileSync {
                     .as_ref()
                     .and_then(|g| g.record.as_ref()?.being_taken_in),
                 learned: BTreeMap::new(),
-                ended_late: BTreeMap::new(),
+                ended_late: BTreeSet::new(),
+                store_changed: false,
             },
         );
         Effect { id, work, given }
@@ -2547,7 +3206,9 @@ impl FileSync {
         slots.retain(|row| slot.as_ref().is_none_or(|own| own.name != row.name));
         let other_save = slot.as_ref().and_then(|own| self.other_save(own, &slots));
         let first_look = page.is_some_and(|page| self.not_compared.contains(page));
+        let came_back = file.is_some_and(|f| self.came_back(f));
         let own_slot = slot.as_ref().map(|own| own.name.clone());
+        let without_file = self.without_file(record.as_deref());
         let page_saved = (slot.as_ref().and(record.as_deref())).and_then(|r| self.page_saved(r));
         let mut given = Given {
             page_saved,
@@ -2560,24 +3221,47 @@ impl FileSync {
             } else {
                 BTreeSet::new()
             }),
+            stood: self.stood.clone(),
+            unread_pages: Arc::new(self.unread_or_unsaved()),
+            silent: Arc::new(
+                (self.text_of(SILENT_FILES, VAULT, "files").unwrap_or_default().lines())
+                    .map(file_key)
+                    .collect(),
+            ),
             no_file: None,
             unwanted: self.unwanted.clone(),
-            without_file: self.no_file.clone(),
+            without_file,
             home: None,
+            read_before: None,
+            read_record: None,
+            read_is_over: false,
+            read_is_cut: false,
+            read_at_old_home: false,
+            texts_answered: Vec::new(),
             look_named: None,
             look_without_id: false,
             alone: false,
             holders: Arc::default(),
             records: Arc::default(),
+            unsaved: Arc::default(),
             unsure: Arc::default(),
             homes: self.homes.clone(),
+            slots_of_pages: self.slots_of_pages.clone(),
             holder_slots: Arc::default(),
             other_files: Arc::default(),
+            home_was_there: false,
             in_unread_slot: false,
             path_owner: asked_path.as_ref().and_then(|path| self.path_owner(path)),
             asked_path,
             waited: self.waited(file),
             hidden: self.hidden.clone(),
+            gone_together: file
+                .filter(|f| {
+                    let page = self.records.get(f).map(|r| &r.page);
+                    page.is_some_and(|page| self.gone_together.pages.contains_key(page))
+                        || self.page_removed_at(f).is_some()
+                })
+                .map(|f| self.new_page(f)),
             other_save,
             notes: planted_faults::fault!(
                 "holon-file-sync::a-closed-note-is-given-to-a-job-until-its-close-is-saved",
@@ -2595,12 +3279,17 @@ impl FileSync {
             phase: self.phase(),
             now: self.now,
             first_look,
+            came_back,
+            came_after_it: file.is_some_and(|f| self.came_after_it(f)),
             was_page_for: self.was_page_for(file),
             marked: file.and_then(|f| self.marked.get(f).copied()),
             cut_before: file
                 .and_then(|f| self.cut_waits.get(f))
                 .filter(|(_, _, since)| ms(self.now.awake) - since >= ends::RETRY_MS)
                 .map(|(stamp, hash, _)| (*stamp, *hash)),
+            tail_before: file
+                .and_then(|f| self.tail_waits.get(f))
+                .and_then(|wait| wait.before(ms(self.now.awake))),
             begun: Arc::new(Mutex::new(
                 file.and_then(|f| self.begun.get(f).cloned())
                     .unwrap_or_default(),
@@ -2613,15 +3302,66 @@ impl FileSync {
         given
     }
 
+    /// See [`Given::read_before`].
+    fn read_before(&self, file: &FileKey) -> Option<TextRead> {
+        let first = self.text_of(ON_DISK, file.as_str(), "before");
+        let first = first.filter(|text| !text.is_empty());
+        (self.texts_read.get(file)?.iter())
+            .find(|read| (first.as_ref()).is_none_or(|text| read.seen() == *text))
+            .cloned()
+    }
+
+    /// See [`Given::texts_answered`]. The text of another page still goes there.
+    fn texts_answered(&self, file: &FileKey) -> Vec<Shown> {
+        let page = self.records.get(file).map(|r| &r.page);
+        (self.texts_read.get(file).into_iter().flatten())
+            .filter(|read| read.answered && (read.page.is_none() || read.page.as_ref() == page))
+            .map(|read| read.shown.clone())
+            .collect()
+    }
+
     /// The memory for a job that can give the file the page that its text
     /// names.
-    fn given_for_text(&self, file: &FileKey, input: &Content) -> Given {
-        let mut given = self.given(Some(file), None);
-        let look_named = match self.names.get(file) {
+    fn given_for_text(
+        &self,
+        file: &FileKey,
+        input: &Content,
+        read_before: Option<TextRead>,
+    ) -> Given {
+        let read_over = read_before.as_ref().filter(|read| read.over);
+        let read_is_over = read_over.is_some();
+        let read_is_cut = read_before.as_ref().is_some_and(|read| read.cut);
+        // A copy can have the page now: then the path has no record to go on with.
+        let of_path = read_over.filter(|read| {
+            planted_faults::fault!(
+                "holon-file-sync::a-text-of-an-old-home-is-compared-with-the-record-of-its-path",
+                read.own,
+                true
+            )
+        });
+        let read_record = of_path.and_then(|read| read.record.clone());
+        // A text of a file that was never the one of the page has no record.
+        let read_at_old_home =
+            (read_before.as_ref()).is_some_and(|read| !read.own && read.record.is_some());
+        let (read_before, read_page) = read_before.map(|read| (read.shown, read.page)).unzip();
+        let mut given = Given {
+            read_before,
+            read_record,
+            read_is_over,
+            read_is_cut,
+            read_at_old_home,
+            ..self.given(Some(file), None)
+        };
+        // The job is about the page of the text that it takes in.
+        let names = match read_page {
+            Some(page) => Some(Names::Page(page)),
+            None => self.names.get(file).cloned(),
+        };
+        let look_named = match &names {
             Some(Names::Page(Some(page))) => Some(page.clone()),
             _ => None,
         };
-        given.look_without_id = matches!(self.names.get(file), Some(Names::Page(None)));
+        given.look_without_id = matches!(names, Some(Names::Page(None)));
         if given.record.is_none() && look_named.is_none() {
             let page = self.new_page(file);
             if page != crate::lines::page_of_file(file) {
@@ -2633,6 +3373,11 @@ impl FileSync {
             .clone()
             .or_else(|| Some(given.record.as_ref()?.page.clone()))
         else {
+            planted_faults::fault!(
+                "holon-file-sync::a-text-that-was-read-without-an-id-does-not-hear-of-the-files-with-its-lines",
+                self.give_holders(Some(file), None, &mut given),
+                ()
+            );
             return given;
         };
         // A copy waits for the file that it was refused beside, also after the
@@ -2644,8 +3389,22 @@ impl FileSync {
             .map(|home| file_key(&home))
             .filter(|home| home != file)
             .or_else(|| beside.cloned());
+        let is_refused = |f: &FileKey| self.records.get(f).is_some_and(|r| r.only_refused());
+        let other_files = planted_faults::fault!(
+            "holon-file-sync::an-untouched-copy-takes-the-page-of-a-file-with-a-new-name",
+            (self.shown.get(&page).into_iter().flatten())
+                .filter(|f| *f != file && Some(*f) != home.as_ref() && !is_refused(f))
+                .cloned()
+                .collect(),
+            Arc::default()
+        );
+        let home_was_there = (home.as_ref())
+            .and_then(|home| self.text_of(ON_DISK, home.as_str(), "seen"))
+            .is_some_and(|seen| seen != "gone");
         let mut given = Given {
+            home_was_there,
             no_file: self.no_file.get(&page).cloned(),
+            other_files,
             home: home.map(|file| Home {
                 record: self.records.get(&file).cloned(),
                 file,
@@ -2653,6 +3412,13 @@ impl FileSync {
             look_named,
             alone: field(input, "alone") == "1",
             slots: self.slots_of_page(&page).into(),
+            // A file with a new name has no record that names its page.
+            first_look: given.first_look
+                || planted_faults::fault!(
+                    "holon-file-sync::a-file-with-a-new-name-is-no-first-look-at-its-page",
+                    self.not_compared.contains(&page),
+                    false
+                ),
             ..given
         };
         planted_faults::fault!(
@@ -2675,10 +3441,34 @@ impl FileSync {
             "holon-file-sync::a-new-file-at-the-path-of-a-renamed-one-gets-its-page",
             (self.home_of(page.as_str())).is_some_and(|home| home != file.as_str()),
             false
-        ) {
+        ) || self.gone_together.pages.contains_key(&page)
+            || self.page_removed_at(file) == Some(&page)
+            || planted_faults::fault!(
+                "holon-file-sync::a-later-file-at-the-path-of-a-removed-page-is-that-page",
+                self.taken_off.contains(&page),
+                false
+            )
+        {
             page = crate::lines::page_after(&page);
         }
         page
+    }
+
+    /// The deleted page whose file Holon took off this path before the file that
+    /// is there now came. The removal stays open until a listing.
+    fn page_removed_at(&self, file: &FileKey) -> Option<&PageId> {
+        let record = self.records.get(file)?;
+        planted_faults::fault!(
+            "holon-file-sync::a-new-file-at-the-path-of-a-removed-page-is-that-page",
+            is_removal(record)
+                && planted_faults::fault!(
+                    "holon-file-sync::a-text-that-lost-its-id-beside-a-removal-is-a-new-page",
+                    self.came_after_it(file),
+                    true
+                ),
+            false
+        )
+        .then_some(&record.page)
     }
 
     /// The one that came off first at the front.
@@ -2779,11 +3569,9 @@ impl FileSync {
 
     /// See [`Given::waited`].
     fn waited(&self, file: Option<&FileKey>) -> Duration {
-        let since = file
-            .and_then(|f| self.text_of(RECORD, f.as_str(), "waits_since"))
-            .filter(|since| !since.is_empty());
+        let since = file.and_then(|f| self.waits_since.get(f));
         since.map_or(Duration::ZERO, |since| {
-            let ms = ms(self.now.awake) - num(&since);
+            let ms = ms(self.now.awake) - since;
             Duration::from_millis(u64::try_from(ms).expect("the awake clock never goes back"))
         })
     }
@@ -2820,6 +3608,7 @@ fn times_of(place: &str, c: &Content) -> Vec<i64> {
             at("changed") + SLOT_KEPT_MS,
             at("since") + SLOT_QUIET_MS,
             at("first_diff") + SLOT_LATEST_MS,
+            at("tell_at"),
         ],
         _ => Vec::new(),
     }
@@ -2834,13 +3623,15 @@ fn going(row: &NoFile) -> Option<&FileKey> {
 }
 
 /// `None`: the page has a file again, or the store lost it.
-fn no_file_row(page: &PageId, now: Option<&NoFile>) -> Row {
+/// `unproven`: the file of a replaced page can be at a path that nobody read.
+fn no_file_row(page: &PageId, now: Option<&NoFile>, unproven: bool) -> Row {
     let at = now.and_then(going).map_or("", FileKey::as_str);
     let replaced = now.is_some_and(|row| matches!(row.why, WhyNoFile::Replaced { .. }));
     let c = content([
         ("pending", flag(now.is_some())),
         ("at", at.into()),
         ("replaced", flag(replaced)),
+        ("unproven", flag(replaced && unproven)),
     ]);
     (NO_FILE, page.as_str().to_string(), c)
 }
@@ -2931,6 +3722,7 @@ mod tests {
     use crate::types::Shown;
 
     mod answers;
+    mod gone_slot;
     mod hidden;
     mod lost_id;
     mod moves;
@@ -2939,6 +3731,8 @@ mod tests {
     mod proof;
     mod queues;
     mod removal;
+    mod settles;
+    mod told;
 
     /// [`Hand::event`] says which page the text names.
     fn sees_page(disk: DiskSeen) -> End {
@@ -2955,8 +3749,14 @@ mod tests {
         fn writes(&self, _: &FileKey) -> bool {
             unreachable!("the net asks only for ids")
         }
-        fn parse(&self, _: &FileKey, _: &str) -> Result<crate::format::Parsed, Reason> {
-            Err(Reason("no page in these texts".into()))
+        fn parse(&self, _: &FileKey, text: &str) -> Result<crate::format::Parsed, Reason> {
+            let page = text.strip_prefix("page ").ok_or(Reason("no page".into()))?;
+            Ok(crate::format::Parsed {
+                page: Some(PageId::parse(page).expect("an id")),
+                blocks: Vec::new(),
+                without_id: BTreeSet::new(),
+                seconds: BTreeMap::new(),
+            })
         }
         fn render(
             &self,
@@ -3041,14 +3841,35 @@ mod tests {
         }
 
         fn take(&mut self, effects: Vec<Effect>) {
+            let (second, effects): (Vec<_>, Vec<_>) = (effects.into_iter())
+                .partition(|effect| is_of_second(&self.sync.running[&effect.id]));
             for effect in effects {
                 let kind = self.sync.running[&effect.id].transition.to_string();
                 *self.starts.entry(kind).or_default() += 1;
                 self.open.push(effect);
             }
+            for effect in second {
+                let end = second_ends(&effect.work);
+                self.event(Event::Ended(effect.id, Ended(end)));
+            }
         }
 
         fn event(&mut self, mut event: Event) {
+            if let Event::Ended(id, Ended(End::Scan(Ok(listing)))) = &mut event
+                && let Some(Work::Scan { scope, .. }) =
+                    self.sync.running.get(id).map(|run| &run.work)
+                && self.sync.records.contains_key(&second_file())
+                && match scope {
+                    Scope::Vault => true,
+                    Scope::Folders(folders) => folders.iter().any(String::is_empty),
+                }
+            {
+                listing.files.push(Listed {
+                    file: second_file(),
+                    stamp: second_text().stamp,
+                    kind: ListedKind::Page,
+                });
+            }
             self.name_the_page(&mut event);
             if let Event::Ended(id, Ended(End::SlotText(disk))) = &event
                 && let Some(text) = crate::decide::shown(disk)
@@ -3076,7 +3897,13 @@ mod tests {
                     slow.entry(line).or_default().insert(holder.clone());
                 }
             };
-            for (file, r) in &sync.records {
+            let saves = sync.saving.values().chain(sync.pending.values());
+            let unsaved = saves.flat_map(|save| &save.changes);
+            let unsaved = unsaved.filter_map(|change| match change {
+                RecordChange::Record(r) => Some((&r.file, r)),
+                _ => None,
+            });
+            for (file, r) in sync.records.iter().chain(unsaved) {
                 let mut texts = Vec::from_iter(text_of(&r.base));
                 if let Some(FileChange::New { text, .. } | FileChange::Exchange { text, .. }) =
                     r.open_write.as_ref().map(|open| &open.change)
@@ -3087,6 +3914,9 @@ mod tests {
                 let ids = refused.chain(r.lines.keys()).chain([&r.page]);
                 names(Holder::Record(file.clone()), &texts, ids.collect());
             }
+            let heard = sync.slots_of_pages.lock().expect("no panic");
+            let heard = heard.values().flatten().map(|(name, row)| (name.clone(), row.clone()));
+            assert_eq!(heard.collect::<BTreeMap<_, _>>(), sync.slots, "{}", self.table());
             for (name, slot) in &sync.slots {
                 let news = self.slot_texts.get(name).map(|text| &**text);
                 let news = news.filter(|text| TextHash::of(text) != slot.decided.1);
@@ -3189,6 +4019,46 @@ mod tests {
         }
     }
 
+    fn second_file() -> FileKey {
+        file_key("stays.org")
+    }
+
+    fn second_text() -> Shown {
+        // Without a word: a test counts the lines that it names.
+        shown(" ", 99)
+    }
+
+    /// With a second known file, so the vault is not empty when the files of the
+    /// test go. It never changes: [`Hand`] lists it and answers each call about
+    /// it at once.
+    fn beside_a_second(loaded: Loaded) -> Loaded {
+        let second = FileRecord {
+            file: second_file(),
+            page: PageId::parse("block:stays").expect("an id"),
+            ..record(&second_text())
+        };
+        let files = loaded.files.into_iter().chain([second]).collect();
+        Loaded { files, ..loaded }
+    }
+
+    fn is_of_second(run: &Running) -> bool {
+        run.key == second_file().as_str() || run.subject == "block:stays"
+    }
+
+    fn second_ends(work: &Work) -> End {
+        let seen = DiskSeen::Text(second_text());
+        match work {
+            Work::Look(_) => sees_page(seen),
+            Work::Job(_) => End::Job(Box::new(JobEnd {
+                seen: Some(seen),
+                path: Some(second_file()),
+                after: Some(After::default()),
+                ..JobEnd::default()
+            })),
+            other => unreachable!("the second file never changes: {other:?}"),
+        }
+    }
+
     fn text_of(base: &Base) -> Option<&str> {
         match base {
             Base::Known { text, .. } => Some(text),
@@ -3268,9 +4138,11 @@ mod tests {
             changed: None,
             back: Default::default(),
             pasted: Default::default(),
+            copies: BTreeSet::new(),
             store: None,
             was_page_for: Duration::ZERO,
             holds: Holds::Own,
+            read: None,
         }
     }
 
@@ -3328,6 +4200,437 @@ mod tests {
                 assert_eq!(now, mark, "before {before:?}, {how:?}");
             }
         }
+    }
+
+    // Example, not a PBT: all orders of the ends are the whole input.
+    #[test]
+    fn a_text_that_was_read_is_taken_in_before_what_came_to_its_path() {
+        let read = shown("B", 2);
+        let other = PageId::parse("block:other").expect("an id");
+        let gone = || DiskSeen::Gone(crate::file_port::GoneProof { folder: "".into() });
+        for (now, page) in [
+            (gone(), None),
+            (
+                DiskSeen::Text(shown("C", 3)),
+                Some(Names::Page(Some(other))),
+            ),
+            (DiskSeen::Text(shown("C", 3)), Some(Names::Page(None))),
+        ] {
+            for looks_first in [true, false] {
+                let case = format!("{now:?}, {page:?}, the look first: {looks_first}");
+                let mut hand = Hand::start(Loaded {
+                    files: vec![record(&shown("A", 1))],
+                    ..Loaded::default()
+                });
+                let look = || End::Look {
+                    disk: now.clone(),
+                    names: page.clone(),
+                };
+                hand.end(LOOK, sees_page(DiskSeen::Text(read.clone())));
+                if looks_first {
+                    // No take-in starts before the first listing ended.
+                    hand.event(Event::FileTouched(file()));
+                    hand.end(LOOK, look());
+                }
+                hand.end(SCAN, listing(&[&read]));
+                let mut taken = false;
+                for _ in 0..20 {
+                    let Some(effect) = hand.open.first() else {
+                        hand.clock += 1;
+                        hand.event(Event::Due);
+                        continue;
+                    };
+                    let call = hand.sync.running[&effect.id].transition.to_string();
+                    let end = match call.as_str() {
+                        LOOK => look(),
+                        SCAN | PROVE_SCAN => listing(&[]),
+                        SAVE_STORE => End::SaveStore(Ok(ChangeNo(2))),
+                        SAVE_RECORDS => End::SaveRecords(Ok(())),
+                        TAKE_IN => {
+                            let given = effect.given.as_ref().expect("a job");
+                            let before = given.read_before.as_ref() == Some(&read);
+                            assert_eq!(before, !taken, "{case}");
+                            taken = true;
+                            let before = takes_in_before(&file(), given, &now, page.as_ref());
+                            End::Job(Box::new(before.unwrap_or_else(|| JobEnd {
+                                seen: Some(now.clone()),
+                                names: shown_names(&now, page.as_ref()),
+                                after: Some(After::default()),
+                                ..JobEnd::default()
+                            })))
+                        }
+                        PAGE_LOST => {
+                            assert!(taken, "{case}: the page goes before its text is taken in");
+                            break;
+                        }
+                        other => panic!("{case}: {other} runs"),
+                    };
+                    hand.end(&call, end);
+                }
+                assert!(taken, "{case}\n{}", hand.table());
+            }
+        }
+    }
+
+    // Example, not a PBT: what shows Holon the refused text after its notice is the
+    // whole input.
+    #[test]
+    fn a_refused_text_ends_when_a_look_from_after_its_notice_finds_it() {
+        let read = shown("B", 2);
+        let gone = || DiskSeen::Gone(crate::file_port::GoneProof { folder: "".into() });
+        let all_ends = |hand: &mut Hand, job: &dyn Fn() -> End| {
+            for _ in 0..20 {
+                let calls = (hand.open.iter()).map(|e| hand.sync.running[&e.id].transition.to_string());
+                let Some(call) = calls.into_iter().find(|call| call != SCAN) else {
+                    return;
+                };
+                let end = match call.as_str() {
+                    SAVE_STORE => End::SaveStore(Ok(ChangeNo(1))),
+                    SAVE_RECORDS => End::SaveRecords(Ok(())),
+                    LOOK | PROVE_SCAN => panic!("{call} runs"),
+                    _ => job(),
+                };
+                hand.end(&call, end);
+            }
+            panic!("jobs without end
+{}", hand.table());
+        };
+        let touched = |hand: &mut Hand, disk: DiskSeen| {
+            hand.event(Event::FileTouched(file()));
+            hand.end(LOOK, sees_page(disk));
+        };
+        for (case, copied) in [
+            ("nothing", true),
+            ("a listing from before the notice", true),
+            ("a look", false),
+            ("a listing", false),
+            ("a listing and a look", false),
+        ] {
+            let mut hand = Hand::start(Loaded {
+                files: vec![record(&shown("A", 1))],
+                ..Loaded::default()
+            });
+            hand.end(LOOK, sees_page(DiskSeen::Text(shown("A", 1))));
+            hand.end(SCAN, listing(&[&shown("A", 1)]));
+            let synced = || saves(&shown("A", 1), record(&shown("A", 1)));
+            all_ends(&mut hand, &synced);
+            let lists = |hand: &mut Hand| {
+                hand.clock += 1000;
+                hand.event(Event::Due);
+                assert_eq!(&*hand.running(SCAN).transition, SCAN, "{case}");
+            };
+            if case == "a listing from before the notice" {
+                lists(&mut hand);
+            }
+            touched(&mut hand, DiskSeen::Text(read.clone()));
+            let refusal = Some(crate::record::Refusal {
+                cause: crate::record::Cause::NoPage(Reason("the store refuses it".into())),
+                saw: Some(TextHash::of("B")),
+                names: Default::default(),
+                page: None,
+            });
+            let refused = FileRecord {
+                refusal,
+                ..record(&shown("A", 1))
+            };
+            let refused = || saves(&read, refused.clone());
+            hand.end(TAKE_IN, refused());
+            all_ends(&mut hand, &refused);
+            assert!(hand.sync.at_rest(), "{case}: {:?}", hand.sync.not_at_rest());
+            assert_eq!(hand.sync.notices().len(), 1, "{case}");
+            if case.starts_with("a listing and") || case == "a listing" {
+                lists(&mut hand);
+            }
+            if case.starts_with("a listing") {
+                hand.end(SCAN, listing(&[&read]));
+            }
+            if case.ends_with("a look") {
+                touched(&mut hand, DiskSeen::Text(read.clone()));
+            }
+            assert!(hand.sync.at_rest(), "{case}: {:?}", hand.sync.not_at_rest());
+            touched(&mut hand, gone());
+            let is_waiting = hand.sync.texts_waiting().count() > 0;
+            assert_eq!(is_waiting, copied, "{case}\n{}", hand.table());
+        }
+    }
+
+    /// Ends each call but [`TAKE_IN`] well. The file of [`file`] shows `on_disk`.
+    fn ends_well(hand: &Hand, call: &str, now: &DiskSeen, on_disk: &[&Shown]) -> End {
+        match call {
+            LOOK => End::Look {
+                disk: now.clone(),
+                names: None,
+            },
+            SCAN | PROVE_SCAN => listing(on_disk),
+            SAVE_STORE => End::SaveStore(Ok(ChangeNo(2))),
+            SAVE_RECORDS => End::SaveRecords(Ok(())),
+            other => panic!("{other} runs\n{}", hand.table()),
+        }
+    }
+
+    // Example, not a PBT: no look beside the job, an older text and a newer one
+    // are the whole input.
+    #[test]
+    fn a_job_brings_back_the_text_that_it_read_only_over_an_older_look() {
+        let gone = || DiskSeen::Gone(crate::file_port::GoneProof { folder: "".into() });
+        let (first, of_job) = (shown("X", 2), shown("B", 4));
+        for (looked, waits) in [
+            (None, &of_job),
+            (Some(shown("C", 3)), &of_job),
+            (Some(shown("D", 5)), &shown("D", 5)),
+        ] {
+            let mut hand = Hand::start(Loaded {
+                files: vec![record(&shown("A", 1))],
+                ..Loaded::default()
+            });
+            hand.end(LOOK, sees_page(DiskSeen::Text(first.clone())));
+            hand.end(SCAN, listing(&[&first]));
+            hand.position(TAKE_IN);
+            for disk in looked.iter().cloned().map(DiskSeen::Text).chain([gone()]) {
+                hand.event(Event::FileTouched(file()));
+                hand.end(LOOK, sees_page(disk));
+            }
+            let names = Names::Page(Some(page()));
+            let end = JobEnd {
+                path: Some(file()),
+                seen: Some(gone()),
+                reads: vec![(file(), of_job.clone())],
+                names: [(TextHash::of(&of_job.text), names)].into(),
+                after: Some(After::default()),
+                ..JobEnd::default()
+            };
+            hand.end(TAKE_IN, End::Job(Box::new(end)));
+            let mut taken = None;
+            for _ in 0..20 {
+                let Some(effect) = hand.open.first() else {
+                    hand.clock += 1;
+                    hand.event(Event::Due);
+                    continue;
+                };
+                let call = hand.sync.running[&effect.id].transition.to_string();
+                if call == TAKE_IN {
+                    taken = effect.given.as_ref().expect("a job").read_before.clone();
+                    break;
+                }
+                let end = ends_well(&hand, &call, &gone(), &[]);
+                hand.end(&call, end);
+            }
+            assert_eq!(taken.as_ref(), Some(waits), "{looked:?}\n{}", hand.table());
+        }
+    }
+
+    // All pairs, not a PBT: what the look and the job saw is the whole input.
+    #[test]
+    fn a_look_beside_a_job_that_read_the_same_file_stands_until_a_new_look() {
+        let other = file_key("b.org");
+        let other_page = PageId::parse("block:b").expect("an id");
+        let disks = [
+            DiskSeen::Text(shown("D", 4)),
+            DiskSeen::Text(shown("E", 5)),
+            DiskSeen::Gone(crate::file_port::GoneProof { folder: "".into() }),
+        ];
+        for (l, looked) in disks.iter().enumerate() {
+            for (j, of_job) in disks.iter().enumerate() {
+                let mut hand = Hand::start(beside_a_second(Loaded {
+                    files: vec![
+                        record(&shown("A", 1)),
+                        FileRecord {
+                            file: other.clone(),
+                            page: other_page.clone(),
+                            ..record(&shown("D", 4))
+                        },
+                    ],
+                    ..Loaded::default()
+                }));
+                for _ in 0..2 {
+                    let text = match hand.running(LOOK).key == other.as_str() {
+                        true => shown("D", 4),
+                        false => shown("X", 2),
+                    };
+                    hand.end(LOOK, sees_page(DiskSeen::Text(text)));
+                }
+                let mut scan = listing(&[&shown("X", 2)]);
+                if let End::Scan(Ok(listing)) = &mut scan {
+                    listing.files.push(Listed {
+                        file: other.clone(),
+                        stamp: shown("D", 4).stamp,
+                        kind: ListedKind::Page,
+                    });
+                }
+                hand.end(SCAN, scan);
+                // Writes and take-ins of the start go in turns.
+                let checked = JobEnd {
+                    path: Some(other.clone()),
+                    seen: Some(DiskSeen::Text(shown("D", 4))),
+                    after: Some(After::default()),
+                    ..JobEnd::default()
+                };
+                hand.end(WRITE_OUT, End::Job(Box::new(checked)));
+                assert_eq!(hand.running(TAKE_IN).key, file().as_str());
+                hand.event(Event::FileTouched(other.clone()));
+                assert_eq!(hand.running(LOOK).key, other.as_str());
+                hand.end(LOOK, sees_page(looked.clone()));
+                let seen = |hand: &Hand| hand.sync.text_of(ON_DISK, other.as_str(), "seen");
+                let (row, looks) = (seen(&hand), hand.started(LOOK));
+                let names = Names::Page(Some(other_page.clone()));
+                let end = JobEnd {
+                    path: Some(file()),
+                    seen: Some(DiskSeen::Text(shown("X", 2))),
+                    names: shown_names(of_job, Some(&names)),
+                    after: Some(After {
+                        seen: vec![(other.clone(), of_job.clone())],
+                        ..After::default()
+                    }),
+                    ..JobEnd::default()
+                };
+                hand.end(TAKE_IN, End::Job(Box::new(end)));
+                let again = usize::from(l != j);
+                assert_eq!(
+                    (seen(&hand), hand.started(LOOK) - looks),
+                    (row, again),
+                    "the look saw {looked:?}, the job {of_job:?}\n{}",
+                    hand.table()
+                );
+            }
+        }
+    }
+
+    // Example, not a PBT: one order of the ends is the whole input.
+    #[test]
+    fn a_text_without_an_id_that_only_a_job_read_waits_for_a_listing() {
+        let new = file_key("new.org");
+        let read = shown("N", 3);
+        let gone = || DiskSeen::Gone(crate::file_port::GoneProof { folder: "".into() });
+        let first = shown("X", 2);
+        let on_disk = DiskSeen::Text(first.clone());
+        let mut hand = Hand::start(Loaded {
+            files: vec![record(&shown("A", 1))],
+            ..Loaded::default()
+        });
+        hand.end(LOOK, sees_page(on_disk.clone()));
+        hand.end(SCAN, listing(&[&first]));
+        hand.position(TAKE_IN);
+        hand.event(Event::FileTouched(new.clone()));
+        hand.end(LOOK, sees_page(gone()));
+        let end = JobEnd {
+            path: Some(file()),
+            seen: Some(on_disk.clone()),
+            reads: vec![(new.clone(), read.clone())],
+            names: [
+                (TextHash::of(&read.text), Names::Page(None)),
+                (TextHash::of(&first.text), Names::Page(Some(page()))),
+            ]
+            .into(),
+            after: Some(After {
+                changes: vec![RecordChange::Record(Arc::new(record(&first)))],
+                ..After::default()
+            }),
+            ..JobEnd::default()
+        };
+        hand.end(TAKE_IN, End::Job(Box::new(end)));
+        let mut listed = false;
+        for _ in 0..40 {
+            let is_take_in = |e: &&Effect| &*hand.sync.running[&e.id].transition == TAKE_IN;
+            let Some(effect) = hand.open.iter().find(is_take_in).or(hand.open.first()) else {
+                hand.clock += 1;
+                hand.event(Event::Due);
+                continue;
+            };
+            let run = &hand.sync.running[&effect.id];
+            let (call, key) = (run.transition.to_string(), run.key.clone());
+            if call == TAKE_IN {
+                assert_eq!(key, new.as_str(), "{}", hand.table());
+                let given = effect.given.as_ref().expect("a job");
+                assert_eq!(given.read_before.as_ref(), Some(&read));
+                assert!(listed, "no listing looked for the file\n{}", hand.table());
+                return;
+            }
+            let now = if key == new.as_str() { gone() } else { on_disk.clone() };
+            let end = match call.as_str() {
+                WRITE_OUT => End::Job(Box::new(JobEnd {
+                    after: Some(After::default()),
+                    ..JobEnd::default()
+                })),
+                _ => ends_well(&hand, &call, &now, &[&first]),
+            };
+            hand.end(&call, end);
+            // Another listing can miss a file in the middle of a rename.
+            listed |= call == PROVE_SCAN;
+        }
+        panic!("the text waits for ever\n{}", hand.table());
+    }
+
+    /// As the core: a take-in decides the text from before when the path does
+    /// not show its page any more ([`Given::read_before`]).
+    fn takes_in_before(
+        file: &FileKey,
+        given: &Given,
+        now: &DiskSeen,
+        names: Option<&Names>,
+    ) -> Option<JobEnd> {
+        let read = given.read_before.as_ref()?;
+        let named = given.look_named.as_ref();
+        let of_record = given.record.as_ref().map(|old| &old.page);
+        let page = (named.or(of_record).cloned())
+            .unwrap_or_else(|| crate::lines::page_of_file(file));
+        let other = match now {
+            DiskSeen::Gone(_) => true,
+            DiskSeen::Text(now) => {
+                given.read_is_over
+                    && ((given.record.as_deref().and_then(FileRecord::written_by_holon)) == Some(now.stamp)
+                        || !now.ends(read))
+                    || matches!(names, Some(Names::Page(now_named))
+                        if now_named.as_ref() != named || named.is_none() && now.text != read.text)
+            }
+            _ => false,
+        };
+        let taken = || FileRecord {
+            file: file.clone(),
+            page: page.clone(),
+            owes: (given.record.iter())
+                .filter(|old| old.page == page)
+                .flat_map(|old| old.owes.clone())
+                .collect(),
+            ..match (&given.read_record, &given.record) {
+                (Some(_), Some(now)) => FileRecord::clone(now),
+                _ => record(read),
+            }
+        };
+        other.then(|| JobEnd {
+            path: Some(file.clone()),
+            seen: Some(now.clone()),
+            read_before: Some(TextHash::of(&read.text)),
+            names: shown_names(now, names),
+            after: Some(After {
+                changes: vec![RecordChange::Record(Arc::new(taken()))],
+                ..After::default()
+            }),
+            ..JobEnd::default()
+        })
+    }
+
+    /// The take-in of a text from before of a damaged page without a record: the
+    /// file is gone, so the text stays in a kept copy.
+    fn keeps_copy(read: &Shown) -> End {
+        End::Job(Box::new(JobEnd {
+            seen: Some(DiskSeen::Gone(crate::file_port::GoneProof {
+                folder: String::new(),
+            })),
+            read_before: Some(TextHash::of(&read.text)),
+            kept: vec![KeptRow {
+                at: file_key("kept.org"),
+                lost: Vec::new(),
+                saved: WallTime(1),
+            }],
+            after: Some(After::default()),
+            ..JobEnd::default()
+        }))
+    }
+
+    fn shown_names(disk: &DiskSeen, names: Option<&Names>) -> BTreeMap<TextHash, Names> {
+        let text = crate::decide::shown(disk);
+        let named = text.zip(names);
+        BTreeMap::from_iter(named.map(|(s, names)| (TextHash::of(&s.text), names.clone())))
     }
 
     // Example, not a PBT: the order of three names against their times is the
@@ -3492,10 +4795,12 @@ mod tests {
                 }),
                 ..record(&shown("A", 1))
             };
-            let hand = Hand::start(Loaded {
+            let mut hand = Hand::start(Loaded {
                 files: vec![refused],
                 ..Loaded::default()
             });
+            // A loaded refusal is told only after a look at its file.
+            hand.end(LOOK, sees_page(DiskSeen::Text(shown("B", 2))));
             let notices = hand.sync.notices();
             let refusal = notices
                 .iter()
@@ -3820,9 +5125,11 @@ mod tests {
             changed: None,
             back: Default::default(),
             pasted: Default::default(),
+            copies: BTreeSet::new(),
             store: None,
             was_page_for: Duration::ZERO,
             holds: Holds::Own,
+            read: None,
         };
         let on_disk = shown("A", 1);
         let mut hand = Hand::start(Loaded {
@@ -4021,9 +5328,11 @@ mod tests {
             changed: None,
             back: Default::default(),
             pasted: Default::default(),
+            copies: BTreeSet::new(),
             store: None,
             was_page_for: Duration::ZERO,
             holds: Holds::Own,
+            read: None,
         };
         let known = || Loaded {
             files: vec![record(&old)],
@@ -4267,7 +5576,8 @@ mod tests {
                 );
                 assert_eq!(
                     told(&hand),
-                    known || folder_unreadable,
+                    // The text that was read still waits for the take-in.
+                    known || folder_unreadable || kind == TAKE_IN,
                     "{case}: {:?}",
                     hand.sync.notices()
                 );
@@ -4504,6 +5814,66 @@ mod tests {
                 }
             }
             assert_eq!(hand.started(TAKE_IN), 1, "{in_time}\n{}", hand.table());
+        }
+    }
+
+    // Example, not a PBT: whether the slot has the text is the whole input.
+    #[test]
+    fn a_text_that_was_read_does_not_hold_back_the_open_write_that_took_it_off() {
+        let expected = shown("A", 1);
+        let read = shown("B", 2);
+        let opened = FileRecord {
+            open_write: Some(crate::record::OpenWrite {
+                change: FileChange::Exchange {
+                    path: file(),
+                    expect: expected.clone(),
+                    text: "C".into(),
+                },
+                lines: BTreeSet::new(),
+                slot: SlotName("s2".into()),
+            }),
+            ..record(&expected)
+        };
+        let gone = || {
+            sees_page(DiskSeen::Gone(crate::file_port::GoneProof {
+                folder: String::new(),
+            }))
+        };
+        for in_slot in [true, false] {
+            let mut hand = Hand::start(Loaded {
+                files: vec![opened.clone()],
+                slots: vec![row_of_open_write(&opened, at(0), &Words).expect("it is open")],
+                ..Loaded::default()
+            });
+            hand.event(Event::FeedRestarted {
+                pages: vec![page()],
+            });
+            hand.event(page_changed(1));
+            hand.end(LOOK, sees_page(DiskSeen::Text(read.clone())));
+            hand.event(Event::FileTouched(file()));
+            hand.end(LOOK, gone());
+            for _ in 0..10 {
+                while let Some(call) = (hand.open.iter())
+                    .find(|e| !matches!(e.work, Work::Job(_)))
+                    .map(|e| hand.sync.running[&e.id].transition.to_string())
+                {
+                    let end = match call.as_str() {
+                        LOOK => gone(),
+                        LOOK_SLOT if in_slot => End::LookSlot(SlotSeen::Stamp(read.stamp)),
+                        LOOK_SLOT => End::LookSlot(SlotSeen::Empty),
+                        SCAN | PROVE_SCAN => listing(&[]),
+                        SAVE_STORE => End::SaveStore(Ok(ChangeNo(1))),
+                        SAVE_RECORDS => End::SaveRecords(Ok(())),
+                        other => panic!("{other} runs"),
+                    };
+                    hand.end(&call, end);
+                }
+                hand.clock += 1;
+                hand.event(Event::Due);
+            }
+            let started = [WRITE_OUT, TAKE_IN].map(|job| hand.started(job));
+            let wanted = if in_slot { [1, 0] } else { [0, 1] };
+            assert_eq!(started, wanted, "{in_slot}\n{}", hand.table());
         }
     }
 
@@ -4827,6 +6197,56 @@ mod tests {
 
     // Example, not a PBT: the texts and the ends of a first try are the whole
     // input.
+    /// Example based: the time runs alone, and the only choice is which call
+    /// fails. The files world has the slots and pages that wait.
+    #[test]
+    fn a_call_that_fails_again_and_again_is_made_less_and_less() {
+        let text = shown("A", 1);
+        let no = || Reason("no".into());
+        let is_open = |hand: &Hand, kind: &str| {
+            let mut open = hand.open.iter();
+            open.any(|e| &*hand.sync.running[&e.id].transition == kind)
+        };
+        for kind in [LOOK, TAKE_IN] {
+            let fails = |hand: &mut Hand| {
+                for _ in 0..20 {
+                    if is_open(hand, SCAN) {
+                        hand.end(SCAN, listing(&[&text]));
+                    } else if is_open(hand, LOOK) {
+                        let sees = if kind == LOOK {
+                            DiskSeen::Unreadable(no())
+                        } else {
+                            DiskSeen::Text(text.clone())
+                        };
+                        hand.end(LOOK, sees_page(sees));
+                    } else if is_open(hand, TAKE_IN) {
+                        let end = JobEnd {
+                            failed: Some(no()),
+                            ..JobEnd::default()
+                        };
+                        hand.end(TAKE_IN, End::Job(Box::new(end)));
+                    }
+                }
+            };
+            let mut hand = Hand::start(Loaded::default());
+            fails(&mut hand);
+            let mut at = Vec::new();
+            for second in 1..=1_500 {
+                let before = hand.started(kind);
+                hand.clock += 1;
+                hand.event(Event::Due);
+                fails(&mut hand);
+                if hand.started(kind) > before {
+                    at.push(second);
+                }
+            }
+            assert_eq!(at[..3], [5, 15, 35], "{kind}\n{}", hand.table());
+            assert!((8..=16).contains(&at.len()), "{kind}: {at:?}");
+            let gaps = at.windows(2).map(|two| two[1] - two[0]);
+            assert!(gaps.max() <= Some(300), "{kind}: {at:?}");
+        }
+    }
+
     #[test]
     fn a_first_take_in_or_a_first_write_that_failed_is_owed() {
         let failed = || JobEnd {
@@ -5938,7 +7358,7 @@ mod tests {
                 _ => None,
             };
             for id in ["block:l1", "block:l2"] {
-                hand.event(Event::Close(line(id), What::Overruled(overruled)));
+                hand.event(Event::Close(About::Line(line(id)), What::Overruled(overruled)));
                 goes_on(&mut hand, 10, end);
             }
             goes_on(&mut hand, 300, end);
@@ -5984,7 +7404,7 @@ mod tests {
                 ..Loaded::default()
             });
             let close = |hand: &mut Hand, no| {
-                hand.event(Event::Close(line(no), What::Overruled(overruled)))
+                hand.event(Event::Close(About::Line(line(no)), What::Overruled(overruled)))
             };
             if other {
                 hand.end(LOOK, sees_page(DiskSeen::Text(new.clone())));
@@ -6651,6 +8071,90 @@ mod tests {
         );
     }
 
+    // Example, not a PBT: who asked for the look, and what it can have missed,
+    // are the whole input.
+    #[test]
+    fn a_file_that_is_still_gone_is_taken_in_again_only_after_news() {
+        let on_disk = shown("A", 1);
+        let gone = || DiskSeen::Gone(crate::file_port::GoneProof { folder: "".into() });
+        let touched = |hand: &mut Hand, disk: DiskSeen| {
+            hand.event(Event::FileTouched(file()));
+            hand.end(LOOK, sees_page(disk));
+        };
+        let end_jobs = |hand: &mut Hand| {
+            for _ in 0..10 {
+                // A lost page stays open: its real end ends the record too.
+                let kind = [TAKE_IN, WRITE_OUT].into_iter().find(|kind| {
+                    (hand.open.iter()).any(|e| &*hand.sync.running[&e.id].transition == *kind)
+                });
+                let Some(kind) = kind else { break };
+                let end = JobEnd {
+                    seen: Some(gone()),
+                    after: Some(After::default()),
+                    ..JobEnd::default()
+                };
+                hand.end(kind, End::Job(Box::new(end)));
+            }
+        };
+        for (case, wanted) in [
+            ("touched during the job", 1),
+            ("touched after the job", 1),
+            ("a text came and went", 2),
+            ("listed", 2),
+            ("listed between two touches", 2),
+        ] {
+            let mut hand = Hand::start(beside_a_second(Loaded {
+                files: vec![record(&on_disk)],
+                ..Loaded::default()
+            }));
+            hand.end(LOOK, sees_page(DiskSeen::Text(on_disk.clone())));
+            hand.end(SCAN, listing(&[&on_disk]));
+            // Writes and take-ins of the start go in turns.
+            let checked = JobEnd {
+                path: Some(file()),
+                seen: Some(DiskSeen::Text(on_disk.clone())),
+                after: Some(After::default()),
+                ..JobEnd::default()
+            };
+            hand.end(WRITE_OUT, End::Job(Box::new(checked)));
+            touched(&mut hand, gone());
+            assert_eq!(hand.started(TAKE_IN), 1, "{case}\n{}", hand.table());
+            match case {
+                "touched during the job" => touched(&mut hand, gone()),
+                "a text came and went" => {
+                    touched(&mut hand, DiskSeen::Text(shown("B", 2)));
+                    touched(&mut hand, gone());
+                }
+                _ => {}
+            }
+            end_jobs(&mut hand);
+            if case == "touched after the job" {
+                touched(&mut hand, gone());
+            }
+            if case.starts_with("listed") {
+                hand.clock += 2;
+                hand.event(Event::Due);
+                let between = case == "listed between two touches";
+                if between {
+                    hand.event(Event::FileTouched(file()));
+                }
+                hand.end(PROVE_SCAN, listing(&[]));
+                if between {
+                    hand.event(Event::FileTouched(file()));
+                    hand.end(LOOK, sees_page(gone()));
+                }
+                hand.end(LOOK, sees_page(gone()));
+            }
+            end_jobs(&mut hand);
+            assert_eq!(
+                (hand.started(TAKE_IN), hand.sync.text_of(ON_DISK, file().as_str(), "seen")),
+                (wanted, Some("gone".into())),
+                "{case}\n{}",
+                hand.table()
+            );
+        }
+    }
+
     // Example, not a PBT: the two reasons for a listing are the whole input.
     #[test]
     fn a_listing_that_can_find_a_change_is_owed() {
@@ -6678,8 +8182,12 @@ mod tests {
             base: record(&shown("B newer", 3)).base,
             ..old.clone()
         };
-        let mut marked = old.clone();
-        (marked.lines).insert(cut.clone(), crate::record::LineMark::Copy);
+        let marks = crate::record::OtherMarks {
+            file: old.file.clone(),
+            page: old.page.clone(),
+            marks: BTreeMap::from([(cut.clone(), LineMark::Copy)]),
+            first_at: None,
+        };
         for now in [Some(&old), Some(&newer), None] {
             for [before_the_change, with_the_record, fails, refused] in [
                 [true, false, true, false],
@@ -6733,18 +8241,18 @@ mod tests {
                         hand.sync.names_lines(record, BTreeSet::new());
                     }
                 }
-                if before_the_change {
-                    disk.insert(marked.file.clone(), marked.clone());
+                if before_the_change && let Some(row) = disk.get_mut(&old.file) {
+                    row.learn(&marks);
                 }
                 let mut changes = vec![RecordChange::Record(Arc::new(record(&text)))];
                 if with_the_record {
-                    changes.push(RecordChange::Record(Arc::new(marked.clone())));
+                    changes.push(RecordChange::OtherMarks(marks.clone()));
                 }
                 let end = JobEnd {
                     seen: Some(DiskSeen::Text(text.clone())),
-                    forgot: Vec::from_iter((before_the_change && !refused).then(|| marked.clone())),
+                    forgot: Vec::from_iter((before_the_change && !refused).then(|| marks.clone())),
                     take_back: BTreeMap::from_iter(
-                        refused.then(|| (marked.file.clone(), marked.page.clone())),
+                        refused.then(|| (marks.file.clone(), marks.page.clone())),
                     ),
                     failed: fails.then(|| Reason("the store refuses".into())),
                     after: (!fails).then(|| After {
@@ -6778,9 +8286,9 @@ mod tests {
                     now.map(|r| &r.base)
                 );
                 let memory = hand.sync.records.get(&old.file).map(|r| (**r).clone());
-                let of_wished = if refused { &old } else { &marked };
+                let of_wished = if refused { &old.lines } else { &marks.marks };
                 let wished = now.map(|now| FileRecord {
-                    lines: of_wished.lines.clone(),
+                    lines: of_wished.clone(),
                     ..now.clone()
                 });
                 assert_eq!(memory, wished, "the memory: {case}");
@@ -6824,9 +8332,11 @@ mod tests {
                 no_file: Vec::from_iter(has_row.then(|| row.clone())),
                 ..Loaded::default()
             });
-            let marked = FileRecord {
-                lines: mark(&cut),
-                ..of_page.clone()
+            let marked = crate::record::OtherMarks {
+                file: of_page.file.clone(),
+                page: of_page.page.clone(),
+                marks: mark(&cut),
+                first_at: None,
             };
             let marked_row = NoFile {
                 lines: mark(&cut),
@@ -6836,7 +8346,7 @@ mod tests {
             let mut after = After::default();
             if saved {
                 let rows = Vec::from_iter(had_row.then(|| marked_row.clone()));
-                hand.sync.forgot(records, rows, None);
+                hand.sync.forgot(records, rows);
                 let of_row = hand.sync.no_file.get(&of_page.page).map(|r| &r.lines);
                 let of_record = hand.sync.records.get(&of_page.file).map(|r| &r.lines);
                 assert_eq!(of_row, has_row.then_some(&both), "{case}");
@@ -6854,8 +8364,8 @@ mod tests {
             let wished = Vec::from_iter(has_row.then_some(&both));
             assert_eq!(of_row.collect::<Vec<_>>(), wished, "{case}");
             // A record that is still there learns its marks by itself.
-            let wished = Vec::from_iter((had_row && !has_row).then_some(&both));
-            let of_record = given_back.iter().map(|r| &r.lines);
+            let wished = Vec::from_iter((had_row && !has_row).then(|| mark(&cut)));
+            let of_record = given_back.iter().map(|r| r.marks.clone());
             assert_eq!(of_record.collect::<Vec<_>>(), wished, "{case}");
         }
     }
@@ -6943,7 +8453,12 @@ mod tests {
             ..record(on_disk)
         };
         let old = of_b(&shown("B", 2), &["back"]);
-        let marked = of_b(&shown("B", 2), &["back", "cut"]);
+        let marks = crate::record::OtherMarks {
+            file: b.clone(),
+            page: old.page.clone(),
+            marks: copies(&["cut"]),
+            first_at: None,
+        };
         // The late job read that the line `back` is in the file again.
         let taken = of_b(&newer, &[]);
         let opened = FileRecord {
@@ -6982,10 +8497,12 @@ mod tests {
                             unreachable!("found by its kind")
                         };
                         for change in saved {
-                            if let RecordChange::Record(r) = change
-                                && r.file == b
-                            {
-                                *disk = (**r).clone();
+                            match change {
+                                RecordChange::Record(r) if r.file == b => *disk = (**r).clone(),
+                                RecordChange::OtherMarks(other) if other.file == b => {
+                                    disk.learn(other);
+                                }
+                                _ => {}
                             }
                         }
                         hand.end(SAVE_RECORDS, End::SaveRecords(Ok(())));
@@ -7046,7 +8563,7 @@ mod tests {
                     save(&mut hand, &mut disk);
                 }
                 if other.told_before {
-                    disk = marked.clone();
+                    disk.learn(&marks);
                 }
                 let of_a = FileRecord {
                     lines: copies(if other.copy { &["cut"] } else { &[] }),
@@ -7054,11 +8571,11 @@ mod tests {
                 };
                 let mut changes = vec![RecordChange::Record(Arc::new(of_a))];
                 if other.told_with {
-                    changes.push(RecordChange::Record(Arc::new(marked.clone())));
+                    changes.push(RecordChange::OtherMarks(marks.clone()));
                 }
                 let end = JobEnd {
                     seen: Some(DiskSeen::Text(text.clone())),
-                    forgot: Vec::from_iter(other.told_before.then(|| marked.clone())),
+                    forgot: Vec::from_iter(other.told_before.then(|| marks.clone())),
                     failed: (other.fails).then(|| Reason("the store refuses".into())),
                     after: (!other.fails).then(|| After {
                         changes,
@@ -7069,6 +8586,12 @@ mod tests {
                 end_job(&mut hand, file().as_str(), end);
                 save(&mut hand, &mut disk);
                 if when == LateEnd::After {
+                    // A stop now leaves this record.
+                    let told = other.told_before || other.told_with;
+                    let is = disk.lines.contains_key(&LineId::block("cut"));
+                    if is != told {
+                        wrong.push(format!("a stop beside the late job: {}: {disk:?}", other.case));
+                    }
                     late_end(&mut hand, &mut disk);
                 }
                 save(&mut hand, &mut disk);
@@ -7085,6 +8608,108 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    // Example, not a PBT: whether b.org had a record before is the whole input.
+    // The save of its new record runs until the take-in of a.org has ended.
+    #[test]
+    fn a_take_in_marks_its_lines_in_a_record_whose_save_runs() {
+        let b = FileKey::parse("b.org").expect("a path");
+        let of_b = |on_disk: &Shown| FileRecord {
+            file: b.clone(),
+            page: PageId::parse("block:b").expect("an id"),
+            ..record(on_disk)
+        };
+        let old = FileRecord {
+            // The job of a.org marks the line again: it stands in the newer text.
+            lines: BTreeMap::from([(LineId::block("x"), LineMark::Copy)]),
+            ..of_b(&shown("B", 2))
+        };
+        let newer = of_b(&shown("B x", 3));
+        let (a_old, a_cut) = (record(&shown("A x", 1)), record(&shown("A", 4)));
+        let x = LineId::block("x");
+        for had in [true, false] {
+            let mut files = vec![a_old.clone()];
+            files.extend(had.then(|| old.clone()));
+            let mut hand = Hand::start(Loaded {
+                files,
+                ..Loaded::default()
+            });
+            let end_job = |hand: &mut Hand, key: &str, end: JobEnd| {
+                let mut open = hand.open.iter();
+                let at = open.position(|e| {
+                    matches!(e.work, Work::Job(_)) && hand.sync.running[&e.id].key == key
+                });
+                let id = hand.open.remove(at.expect("the job runs")).id;
+                hand.event(Event::Ended(id, Ended(End::Job(Box::new(end)))));
+            };
+            let on_disk = [a_old.clone(), newer.clone()];
+            until_runs(&mut hand, TAKE_IN, "b.org", &on_disk, None);
+            let takes = |record: &FileRecord| JobEnd {
+                seen: Some(DiskSeen::Text(Shown {
+                    text: text_of(&record.base).expect("a text").into(),
+                    stamp: shown("", if record.file == b { 3 } else { 4 }).stamp,
+                })),
+                after: Some(After {
+                    changes: vec![RecordChange::Record(Arc::new(record.clone()))],
+                    ..After::default()
+                }),
+                ..JobEnd::default()
+            };
+            end_job(&mut hand, "b.org", takes(&newer));
+            let of_newer = |e: &Effect| match &e.work {
+                Work::SaveRecords(changes) => newest_record(changes, &b).is_some(),
+                _ => false,
+            };
+            // One save runs at a time, and the one of a.org can be the first.
+            while !hand.open.iter().any(of_newer) {
+                hand.end(SAVE_RECORDS, End::SaveRecords(Ok(())));
+            }
+            let at = hand.open.iter().position(of_newer).expect("the save of b");
+            let held = hand.open.remove(at);
+
+            hand.event(Event::FileTouched(file()));
+            let on_disk = [a_cut.clone(), newer.clone()];
+            until_runs(&mut hand, TAKE_IN, "a.org", &on_disk, None);
+            assert_eq!(hand.sync.records.contains_key(&b), had, "{}", hand.table());
+            let mut open = hand.open.iter();
+            let given =
+                open.find(|e| e.given.is_some() && hand.sync.running[&e.id].key == "a.org");
+            let given = given.and_then(|e| e.given.as_ref()).expect("a job");
+            let rows = given.holders.get(&x);
+            assert!(
+                rows.is_some_and(|rows| rows.contains(&Holder::Record(b.clone()))),
+                "had {had}: {rows:?}"
+            );
+            assert_eq!(given.unsaved.get(&b), Some(&newer.page), "had {had}");
+
+            let marks = crate::record::OtherMarks {
+                file: b.clone(),
+                page: newer.page.clone(),
+                marks: BTreeMap::from([(x.clone(), LineMark::Copy)]),
+                first_at: None,
+            };
+            let end = JobEnd {
+                forgot: vec![marks],
+                ..takes(&a_cut)
+            };
+            end_job(&mut hand, "a.org", end);
+            hand.open.insert(0, held);
+            let mut disk = had.then(|| old.clone());
+            while (hand.open.iter()).any(|e| matches!(e.work, Work::SaveRecords(_))) {
+                let Work::SaveRecords(saved) = &hand.running(SAVE_RECORDS).work else {
+                    unreachable!("found by its kind")
+                };
+                disk = newest_record(saved, &b).map(|r| (**r).clone()).or(disk);
+                hand.end(SAVE_RECORDS, End::SaveRecords(Ok(())));
+            }
+            let wished = FileRecord {
+                lines: BTreeMap::from([(x.clone(), LineMark::Copy)]),
+                ..newer.clone()
+            };
+            assert_eq!(*hand.sync.records[&b], wished, "the memory, had {had}");
+            assert_eq!(disk.as_ref(), Some(&wished), "the disk, had {had}");
+        }
     }
 
     // Example, not a PBT: which of the two jobs takes in a slot is the whole
@@ -7921,7 +9546,7 @@ mod tests {
         looks(&mut hand, &DiskSeen::Text(on_disk.clone()));
         while hand.started(TAKE_IN) == 0 {
             hand.clock += 1;
-            assert!(hand.clock < 800, "{}", hand.table());
+            assert!(hand.clock <= 1_001, "{}", hand.table());
             hand.event(Event::Due);
             looks(&mut hand, &DiskSeen::Text(on_disk.clone()));
         }
@@ -8819,7 +10444,7 @@ mod tests {
                     hand.end(LOOK, sees_page(DiskSeen::Text(new.clone())));
                     hand.end(SCAN, listing(&[&new]));
                     let close = |hand: &mut Hand, what: &What| {
-                        hand.event(Event::Close(line.clone(), what.clone()));
+                        hand.event(Event::Close(About::Line(line.clone()), what.clone()));
                     };
                     if close_first {
                         close(&mut hand, read_what);
@@ -8866,6 +10491,63 @@ mod tests {
                     assert_eq!(saved, Some(Vec::new()), "{case}");
                 }
             }
+        }
+    }
+
+    // Example, not a PBT: what a slot can hold while its write hangs is a closed
+    // list.
+    #[test]
+    fn a_text_in_the_slot_of_a_write_that_hangs_is_told_when_a_person_wrote_it() {
+        let (old, own, saved) = (shown("A", 1), shown("C", 3), shown("D", 4));
+        let slot = SlotName("s1".into());
+        let opened = FileRecord {
+            open_write: Some(crate::record::OpenWrite {
+                change: FileChange::Exchange {
+                    path: file(),
+                    expect: old.clone(),
+                    text: "C".into(),
+                },
+                lines: BTreeSet::new(),
+                slot: slot.clone(),
+            }),
+            ..record(&old)
+        };
+        for (first, then) in [(None, &saved), (None, &old), (Some(&own), &saved), (Some(&own), &old)] {
+            let mut hand = Hand::start(Loaded {
+                files: vec![record(&old)],
+                ..Loaded::default()
+            });
+            hand.end(SCAN, listing(&[&old]));
+            hand.event(page_changed(1));
+            hand.end(SAVE_STORE, End::SaveStore(Ok(ChangeNo(1))));
+            hand.end(LOOK, sees_page(DiskSeen::Text(old.clone())));
+            let given = hand.open[hand.position(WRITE_OUT)].given.clone();
+            let given = given.expect("a job");
+            *given.opened.lock().expect("no panic") = Some(opened.clone());
+            hangs(&mut hand, WRITE_OUT);
+            let told = |hand: &Hand| {
+                let what = What::TextWaitsInSlot(slot.clone());
+                hand.sync.notices().iter().any(|n| n.what == what)
+            };
+            let look = |hand: &mut Hand, text: Option<&Shown>| {
+                let work = hand.open[hand.position(LOOK_SLOT)].work.clone();
+                let reads = matches!(work, Work::LookSlot { text: true, .. });
+                let end = match text {
+                    None => End::LookSlot(SlotSeen::Empty),
+                    Some(text) if reads => End::SlotText(DiskSeen::Text(text.clone())),
+                    Some(text) => End::LookSlot(SlotSeen::Stamp(text.stamp)),
+                };
+                hand.end(LOOK_SLOT, end);
+            };
+            look(&mut hand, first);
+            assert!(!told(&hand), "{first:?}: the exchange did not land\n{}", hand.table());
+            while hand.open.iter().all(|e| !matches!(e.work, Work::LookSlot { .. })) {
+                hand.clock += 1;
+                assert!(hand.clock < 60, "{first:?}: no other look\n{}", hand.table());
+                hand.event(Event::Due);
+            }
+            look(&mut hand, Some(then));
+            assert_eq!(told(&hand), *then == saved, "{first:?} {then:?}\n{}", hand.table());
         }
     }
 
@@ -10119,7 +11801,7 @@ mod tests {
                     hand.event(page_changed(1));
                 }
                 let end = |on_disk: Option<Shown>| {
-                    move |_: &Hand, work: &Work, _: u64| {
+                    move |hand: &Hand, work: &Work, _: u64| {
                         Some(match (work, &on_disk) {
                             (Work::Scan { .. }, None) => proves_nothing(&[]),
                             (Work::Scan { .. }, Some(shown)) => proves_nothing(&[shown]),
@@ -10133,6 +11815,15 @@ mod tests {
                             }
                             (Work::SaveStore(_), _) => End::SaveStore(Ok(ChangeNo(2))),
                             (Work::SaveRecords(_), _) => End::SaveRecords(Ok(())),
+                            (Work::Job(Job::TakeIn(file)), _) => {
+                                let effect = hand.open.iter().find(|e| e.work == *work);
+                                let given = effect.and_then(|e| e.given.as_ref());
+                                let gone = DiskSeen::Gone(crate::file_port::GoneProof {
+                                    folder: String::new(),
+                                });
+                                takes_in_before(file, given.expect("a job"), &gone, None)
+                                    .map_or_else(nothing, |end| End::Job(Box::new(end)))
+                            }
                             (Work::Job(_), _) => nothing(),
                             _ => panic!("{work:?} runs"),
                         })
@@ -10234,6 +11925,87 @@ mod tests {
         assert_eq!(looks.take(), [1_962]);
     }
 
+    // All cases, not drawn ones: when the store tells the change is the whole
+    // input.
+    #[test]
+    fn a_page_with_a_line_out_of_reach_is_looked_at_after_a_change_of_another_page() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Told {
+            Never,
+            BesideTheJob,
+            AfterTheJob,
+        }
+        let other = |no| Event::StoreChanged {
+            doc: StoreDoc::Global,
+            no: ChangeNo(no),
+            pages: vec![PageId::parse("block:z").expect("an id")],
+            from_device: false,
+        };
+        let text = shown("A", 1);
+        for line_out_of_reach in [false, true] {
+            for told in [Told::Never, Told::BesideTheJob, Told::AfterTheJob] {
+                let mut hand = Hand::start(Loaded {
+                    files: vec![record(&text)],
+                    ..Loaded::default()
+                });
+                let drive = |hand: &mut Hand, line_out_of_reach: bool, mut beside: bool| {
+                    let mut writes = 0;
+                    while !hand.open.is_empty() {
+                        assert!(writes < 10, "{}", hand.table());
+                        let run = &hand.sync.running[&hand.open[0].id];
+                        let kind = run.transition.to_string();
+                        let of_file = kind == WRITE_OUT && run.key == file().as_str();
+                        writes += usize::from(of_file);
+                        if of_file && std::mem::take(&mut beside) {
+                            hand.event(other(2));
+                        }
+                        let effect = hand.open.remove(0);
+                        let end = match kind.as_str() {
+                            SCAN | PROVE_SCAN => listing(&[&text]),
+                            LOOK => sees_page(DiskSeen::Text(text.clone())),
+                            SAVE_STORE => End::SaveStore(Ok(ChangeNo(2))),
+                            SAVE_RECORDS => End::SaveRecords(Ok(())),
+                            WRITE_OUT if of_file => End::Job(Box::new(JobEnd {
+                                page_seen: Some(crate::job::PageSeen {
+                                    page: page(),
+                                    absent: false,
+                                    damaged: None,
+                                }),
+                                line_out_of_reach,
+                                seen: Some(DiskSeen::Text(text.clone())),
+                                after: Some(After::default()),
+                                ..JobEnd::default()
+                            })),
+                            WRITE_OUT | TAKE_IN => End::Job(Box::new(JobEnd {
+                                after: Some(After::default()),
+                                ..JobEnd::default()
+                            })),
+                            other => panic!("{other} runs\n{}", hand.table()),
+                        };
+                        hand.event(Event::Ended(effect.id, Ended(end)));
+                    }
+                    writes
+                };
+                // The job beside the change is the first one that finds the line.
+                drive(&mut hand, false, false);
+                hand.event(page_changed(1));
+                let beside = told == Told::BesideTheJob;
+                let mut writes = drive(&mut hand, line_out_of_reach, beside);
+                if told == Told::AfterTheJob {
+                    hand.event(other(2));
+                    writes += drive(&mut hand, line_out_of_reach, false);
+                }
+                let again = line_out_of_reach && told != Told::Never;
+                assert_eq!(
+                    writes,
+                    1 + usize::from(again),
+                    "out of reach {line_out_of_reach}, told {told:?}\n{}",
+                    hand.table()
+                );
+            }
+        }
+    }
+
     // All cases, not drawn ones: what happens to the file of the damaged page
     // is the whole input.
     #[test]
@@ -10262,9 +12034,27 @@ mod tests {
                         disk: &BTreeMap<FileKey, Option<Shown>>,
                         take_in: Option<&dyn Fn(&Shown) -> End>| {
                 let mut written = Vec::new();
+                let before = |hand: &Hand, e: &Effect| {
+                    let given = e.given.as_ref()?;
+                    let read = given.read_before.clone()?;
+                    let file = key(&hand.sync.running[&e.id].subject);
+                    let now = disk[&file].clone().map_or_else(
+                        || {
+                            DiskSeen::Gone(crate::file_port::GoneProof {
+                                folder: String::new(),
+                            })
+                        },
+                        DiskSeen::Text,
+                    );
+                    takes_in_before(&file, given, &now, hand.sync.names.get(&file))?;
+                    Some(read)
+                };
                 while let Some(at) = hand.open.iter().position(|e| {
-                    take_in.is_some() || &*hand.sync.running[&e.id].transition != TAKE_IN
+                    take_in.is_some()
+                        || before(hand, e).is_some()
+                        || &*hand.sync.running[&e.id].transition != TAKE_IN
                 }) {
+                    let read = before(hand, &hand.open[at]);
                     let effect = hand.open.remove(at);
                     let run = &hand.sync.running[&effect.id];
                     let gone = || {
@@ -10299,6 +12089,10 @@ mod tests {
                                 after: Some(After::default()),
                                 ..JobEnd::default()
                             }))
+                        }
+                        TAKE_IN if read.is_some() => {
+                            assert_eq!(written, [""; 0], "{case}: a write before the text");
+                            keeps_copy(&read.expect("just seen"))
                         }
                         TAKE_IN => {
                             let text = disk[&key(&run.subject)].as_ref().expect("a text");
@@ -10362,13 +12156,15 @@ mod tests {
                 changed(&mut hand, "block:a");
             }
             let first = ends(&mut hand, &disk, None);
-            // The file that went can have been at the path of the page b, so a
-            // listing tries all pages without a file.
+            // The text that was read is taken in first, so the page a is
+            // written only after the listing. The file that went can have been
+            // at the path of the page b, so a listing tries all pages without
+            // a file.
             check(
                 "the change",
                 first,
                 match case {
-                    "gone" => &["block:a", "block:a", "block:b"],
+                    "gone" => &["block:a", "block:b"],
                     "two files" => &["block:b"],
                     _ => &[],
                 },
@@ -10861,7 +12657,7 @@ mod tests {
 
     // Example, not a PBT: if the page has a file is the whole input.
     #[test]
-    fn a_write_that_the_disk_refused_is_tried_once_more_after_each_good_listing() {
+    fn a_write_that_the_disk_refused_is_tried_again_after_a_good_listing() {
         let old = shown("A", 1);
         for on_disk in [None, Some(&old)] {
             let mut hand = refused_by_the_disk(on_disk);
@@ -10878,21 +12674,17 @@ mod tests {
             hand.end(SCAN, End::Scan(failed));
             assert_eq!(hand.started(WRITE_OUT), 1, "{on_disk:?}\n{}", hand.table());
             for (tries, good) in [(2, false), (3, true)] {
-                while hand.started(SCAN) <= tries {
-                    assert!(hand.clock < 800, "{}", hand.table());
+                while hand.started(WRITE_OUT) < tries {
+                    assert!(hand.clock < 1_200, "{on_disk:?}\n{}", hand.table());
                     hand.clock += 1;
                     hand.event(Event::Due);
+                    if runs(&hand, SCAN) {
+                        hand.end(SCAN, listing(&Vec::from_iter(on_disk)));
+                        if on_disk.is_none() {
+                            hand.end(LOOK, sees_page(sees(None)));
+                        }
+                    }
                 }
-                hand.end(SCAN, listing(&Vec::from_iter(on_disk)));
-                if on_disk.is_none() {
-                    hand.end(LOOK, sees_page(sees(None)));
-                }
-                assert_eq!(
-                    hand.started(WRITE_OUT),
-                    tries,
-                    "{on_disk:?}\n{}",
-                    hand.table()
-                );
                 assert_eq!(hand.sync.notices().len(), 1, "{:?}", hand.sync.notices());
                 hand.end(
                     WRITE_OUT,
@@ -10916,7 +12708,7 @@ mod tests {
     // Example, not a PBT: if the page has a file, and when another path is
     // touched, are the whole input.
     #[test]
-    fn a_write_that_the_disk_refuses_is_tried_at_most_once_in_a_minute() {
+    fn a_write_that_the_disk_refuses_is_tried_less_and_less() {
         let old = shown("A", 1);
         for (on_disk, by_the_try) in [
             (None, true),
@@ -10925,10 +12717,11 @@ mod tests {
             (Some(&old), false),
         ] {
             let mut hand = refused_by_the_disk(on_disk);
+            hand.event(Event::Watching(false));
             let mut tries = vec![hand.clock];
             let other = || Event::FileTouched(FileKey::parse("b.org").expect("a path"));
             hand.event(other());
-            while hand.clock < 600 {
+            while hand.clock < 1_200 {
                 hand.clock += 1;
                 hand.event(Event::Due);
                 if !by_the_try {
@@ -10951,8 +12744,13 @@ mod tests {
                 }
             }
             let case = format!("{on_disk:?}, {by_the_try}: {tries:?}");
-            assert!(tries.windows(2).all(|t| t[1] - t[0] >= 60), "{case}");
-            assert!(tries.len() > if by_the_try { 1 } else { 8 }, "{case}");
+            // Without a watcher the next listing comes after a minute.
+            let late = if by_the_try { 61 } else { 5 };
+            for t in tries.windows(2) {
+                let gap = (t[0] - tries[0] + 60).min(300);
+                assert!((gap..=gap + late).contains(&(t[1] - t[0])), "{case}");
+            }
+            assert!(tries.len() >= 5, "{case}");
         }
     }
 
@@ -11900,9 +13698,10 @@ mod tests {
     // Not a PBT: the only input is the second of the listing, and each one
     // runs.
     #[test]
-    fn a_page_without_a_file_that_a_listing_skips_is_tried_at_the_end_of_the_minute() {
+    fn a_page_without_a_file_that_a_listing_skips_is_tried_at_the_end_of_its_wait() {
         for skipped_after in 1..=50 {
             let mut hand = pages_without_a_file(1);
+            hand.event(Event::Watching(true));
             let mut tried_at = Vec::new();
             for second in 0..5 {
                 one_second(&mut hand, second == 0, &mut tried_at);
@@ -11911,7 +13710,7 @@ mod tests {
                 panic!("the minute began before a page waited: {tried_at:?}");
             };
             let mut listed_at = Vec::new();
-            while hand.clock < first + 250 {
+            while hand.clock < first + 1_030 {
                 let scans = hand.started(SCAN);
                 let touch = hand.clock == first + 4 + skipped_after;
                 one_second(&mut hand, touch, &mut tried_at);
@@ -11919,15 +13718,15 @@ mod tests {
                     listed_at.push(hand.clock);
                 }
             }
-            let minutes = [60, 120, 180, 240].map(|s| first + s);
+            let waits_end = [60, 180, 420, 720, 1_020].map(|s| first + s);
             assert_eq!(
                 tried_at[1..],
-                minutes,
+                waits_end,
                 "skipped after {skipped_after} s, listings at {listed_at:?}"
             );
             assert_eq!(
                 listed_at[1..],
-                minutes,
+                waits_end,
                 "skipped after {skipped_after} s: {listed_at:?}"
             );
         }
@@ -11935,7 +13734,7 @@ mod tests {
 
     // Not a PBT: how the first write misses its path is the whole input.
     #[test]
-    fn a_page_without_a_file_is_tried_each_minute_and_is_no_rest() {
+    fn a_page_without_a_file_is_tried_less_and_less_and_at_once_after_news() {
         let gone = DiskSeen::Gone(crate::file_port::GoneProof {
             folder: String::new(),
         });
@@ -11961,7 +13760,7 @@ mod tests {
             hand.end(WRITE_OUT, miss(&first));
             let mut last = hand.clock;
             let began = hand.clock;
-            while hand.clock < began + 200 {
+            while hand.clock < began + 700 {
                 assert!(!hand.sync.at_rest(), "{case}: rests at {}", hand.clock);
                 disk_for_one_second(&mut hand, false);
                 while hand.open.iter().any(|e| matches!(e.work, Work::Job(_))) {
@@ -11969,21 +13768,89 @@ mod tests {
                     hand.end(WRITE_OUT, miss(&first));
                 }
                 assert!(
-                    hand.clock - last < 60,
+                    hand.clock - last <= 301,
                     "{case}: no try from {last} to {}\n{}",
                     hand.clock,
                     hand.table()
                 );
             }
+            hand.event(Event::StoreChanged {
+                doc: StoreDoc::Global,
+                no: ChangeNo(2),
+                pages: vec![PageId::parse("block:p0").expect("an id")],
+                from_device: false,
+            });
+            if runs(&hand, SAVE_STORE) {
+                hand.end(SAVE_STORE, End::SaveStore(Ok(ChangeNo(2))));
+            }
+            assert!(runs(&hand, WRITE_OUT), "{case}: no try after news\n{}", hand.table());
+        }
+    }
+
+    // Example, not a PBT: whose page the only file shows is the whole input. No
+    // feed names the page b, as for a page that is newer than the last start.
+    #[test]
+    fn a_page_without_a_file_that_is_back_proves_that_the_vault_is_not_emptied() {
+        for shows in ["block:b", "block:new"] {
+            let row = NoFile {
+                page: PageId::parse("block:b").expect("an id"),
+                why: WhyNoFile::GoneWithNews,
+                base: Base::None,
+                lines: Default::default(),
+                base_file: file_key("b.org"),
+                store: None,
+                state: None,
+            };
+            let mut hand = Hand::start(Loaded {
+                files: vec![record(&shown("A", 1))],
+                no_file: vec![row],
+                ..Loaded::default()
+            });
+            let (at, text) = (file_key("c.org"), shown("C", 2));
+            for _ in 0..20 {
+                for kind in [SCAN, PROVE_SCAN] {
+                    if runs(&hand, kind) {
+                        let files = vec![Listed {
+                            file: at.clone(),
+                            stamp: text.stamp,
+                            kind: ListedKind::Page,
+                        }];
+                        let (still, unreadable) = (true, Vec::new());
+                        hand.end(kind, End::Scan(Ok(Listing { files, still, unreadable })));
+                    }
+                }
+                while runs(&hand, LOOK) {
+                    let end = if hand.running(LOOK).key == at.as_str() {
+                        End::Look {
+                            disk: DiskSeen::Text(text.clone()),
+                            names: Some(Names::Page(Some(PageId::parse(shows).expect("an id")))),
+                        }
+                    } else {
+                        let folder = String::new();
+                        sees_page(DiskSeen::Gone(crate::file_port::GoneProof { folder }))
+                    };
+                    hand.end(LOOK, end);
+                }
+                hand.clock += 1;
+                hand.event(Event::Due);
+            }
+            let told = |n: &Notice| matches!(n.what, What::GoneTogether { .. });
+            assert_eq!(
+                hand.sync.notices().iter().any(told),
+                shows == "block:new",
+                "{shows}: {:?}\n{}",
+                hand.sync.notices(),
+                hand.table()
+            );
         }
     }
 
     fn a_synced_file(owner: &Shown, no_file: Vec<NoFile>) -> Hand {
-        let mut hand = Hand::start(Loaded {
+        let mut hand = Hand::start(beside_a_second(Loaded {
             files: vec![record(owner)],
             no_file,
             ..Loaded::default()
-        });
+        }));
         hand.end(LOOK, sees_page(DiskSeen::Text(owner.clone())));
         hand.end(SCAN, listing(&[owner]));
         if runs(&hand, PAGE_LOST) {
@@ -12302,7 +14169,7 @@ mod tests {
                 );
                 assert_eq!(told(&hand), 1, "{:?}", hand.sync.notices());
             }
-            assert!(looks > 30, "{looks} looks");
+            assert!((4..=6).contains(&looks), "{looks} looks");
             let before = looks;
             while looks == before {
                 second(&mut hand, &then, &mut looks);
@@ -12554,6 +14421,8 @@ mod tests {
 
         hand.event(Event::FileTouched(named.clone()));
         hand.end(LOOK, sees_page(gone()));
+        assert!(!runs(&hand, WRITE_OUT), "{}", hand.table());
+        hand.end(TAKE_IN, keeps_copy(&text));
         hand.end(WRITE_OUT, finds(&foreign));
         assert!(
             !hand
@@ -12753,7 +14622,7 @@ mod tests {
         });
         let told = hand.sync.notices();
         assert_eq!(told.len(), 1, "{told:?}");
-        hand.event(Event::Close(line, What::Overruled(what)));
+        hand.event(Event::Close(About::Line(line), What::Overruled(what)));
         assert_eq!(hand.sync.notices(), []);
         hand.end(LOOK, sees_page(DiskSeen::Text(new.clone())));
         hand.end(SCAN, listing(&[&new]));

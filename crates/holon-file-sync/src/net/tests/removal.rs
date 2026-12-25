@@ -208,10 +208,10 @@ impl World {
             ..record(&on_disk)
         };
         let mut world = Self {
-            hand: Hand::start(Loaded {
+            hand: Hand::start(beside_a_second(Loaded {
                 files: vec![synced.clone()],
                 ..Loaded::default()
-            }),
+            })),
             moves: false,
             disk: BTreeMap::from([(file(), on_disk.clone())]),
             saved: BTreeMap::from([(file(), synced.clone())]),
@@ -274,10 +274,10 @@ impl World {
             })
             .collect();
         let mut world = Self {
-            hand: Hand::start(Loaded {
+            hand: Hand::start(beside_a_second(Loaded {
                 files: saved.values().cloned().collect(),
                 ..Loaded::default()
-            }),
+            })),
             moves: true,
             disk,
             saved,
@@ -583,7 +583,16 @@ impl World {
 
     fn take_in_moved(&mut self, file: &FileKey, known: &Given) -> JobEnd {
         let given = known.record.as_deref();
-        let Some(on_disk) = self.disk.get(file).cloned() else {
+        let names = (self.disk.get(file)).map(|s| Names::Page(Some(page_of(&s.text))));
+        let before = takes_in_before(file, known, &self.at(file), names.as_ref());
+        let read = known.read_before.clone().filter(|_| before.is_some());
+        // Holon wrote the page after the read, so its record stays.
+        let over = before.filter(|_| known.read_record.is_some());
+        if let (Some(end), Some(read)) = (over, &read) {
+            return self.comes_into_holon(file, read, None, end);
+        }
+        let read_before = read.as_ref().map(|read| TextHash::of(&read.text));
+        let Some(on_disk) = read.or_else(|| self.disk.get(file).cloned()) else {
             let refused = given.filter(|r| r.only_refused());
             let ends = refused.map(|r| RecordChange::End {
                 file: file.clone(),
@@ -633,7 +642,10 @@ impl World {
             let replaced = self.replaced(had, &page, file);
             let mut changes = vec![RecordChange::Record(Arc::new(refused))];
             changes.extend(replaced);
-            return self.job_end_at(file, changes);
+            return JobEnd {
+                read_before,
+                ..self.job_end_at(file, changes)
+            };
         }
         let mut changes = vec![RecordChange::Record(Arc::new(taken))];
         changes.extend(other.map(|r| RecordChange::End {
@@ -644,7 +656,23 @@ impl World {
         if sync.no_file.contains_key(&page) {
             changes.push(RecordChange::EndNoFile(page.clone()));
         }
-        let mut end = self.job_end_at(file, changes);
+        let end = JobEnd {
+            read_before,
+            ..self.job_end_at(file, changes)
+        };
+        self.comes_into_holon(file, &on_disk, from, end)
+    }
+
+    /// `from`: the change of the store with which the text came at its old path.
+    fn comes_into_holon(
+        &mut self,
+        file: &FileKey,
+        on_disk: &Shown,
+        from: Option<(StoreDoc, i64)>,
+        mut end: JobEnd,
+    ) -> JobEnd {
+        let page = page_of(&on_disk.text);
+        let hash = TextHash::of(&on_disk.text);
         if self.in_holon[&page] != *on_disk.text {
             self.in_holon.insert(page.clone(), on_disk.text.to_string());
             self.store_changed(&page);
@@ -1004,11 +1032,11 @@ impl World {
                 );
             }
         }
-        self.hand = Hand::start(Loaded {
+        self.hand = Hand::start(beside_a_second(Loaded {
             files: self.saved.values().cloned().collect(),
             no_file: self.no_file.values().cloned().collect(),
             ..Loaded::default()
-        });
+        }));
         self.landed.clear();
         self.started.clear();
         self.came_with.clear();
@@ -1108,6 +1136,7 @@ impl World {
         let sync = &self.hand.sync;
         let table = || self.hand.table();
         let in_memory: BTreeMap<_, _> = (sync.records.iter())
+            .filter(|(file, _)| **file != second_file())
             .map(|(file, r)| (file.clone(), (**r).clone()))
             .collect();
         assert_eq!(in_memory, self.saved, "{}", table());
@@ -1581,6 +1610,18 @@ fn a_page_that_gets_another_file_leaves_the_old_one_in_the_same_save() {
             true,
             &[Move(0, 1), LookEnds, LookEnds, JobEnds, SaveEnds(true)],
         ),
+        // The text that a look read at the other path is a second file.
+        case(
+            true,
+            &[
+                Write(1),
+                Move(1, 0),
+                LookEnds,
+                LookEnds,
+                Move(0, 1),
+                Write(1),
+            ],
+        ),
     ]);
     for case in cases {
         println!("{case:?}");
@@ -1623,10 +1664,10 @@ fn a_start_with_two_records_of_one_page_ends_one_of_them() {
                     world.disk.insert(to.clone(), on_disk);
                 }
                 world.saved.insert(to, second);
-                world.hand = Hand::start(Loaded {
+                world.hand = Hand::start(beside_a_second(Loaded {
                     files: world.saved.values().cloned().collect(),
                     ..Loaded::default()
-                });
+                }));
                 if stop {
                     world.does(SaveEnds(true));
                     world.does(Crash);

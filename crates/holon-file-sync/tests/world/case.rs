@@ -10,18 +10,23 @@ use holon_api::EntityUri;
 use holon_api::Value;
 use holon_file_sync::Event;
 use holon_file_sync::FileSync;
+use holon_file_sync::file_port::FileChange;
+use holon_file_sync::file_port::SlotName;
 use holon_file_sync::notice::Notice;
 use holon_file_sync::notice::Question;
 use holon_file_sync::record::Base;
 use holon_file_sync::record::FileRecord;
 use holon_file_sync::record::Loaded;
 use holon_file_sync::record::NoFile;
+use holon_file_sync::record::OpenWrite;
 use holon_file_sync::record::WhyNoFile;
 use holon_file_sync::store_port::Applied;
 use holon_file_sync::store_port::BlockWrite;
 use holon_file_sync::store_port::StoredBlock;
 use holon_file_sync::types::FileKey;
 use holon_file_sync::types::Reason;
+use holon_file_sync::types::Shown;
+use holon_file_sync::types::Stamp;
 use holon_file_sync::types::TextHash;
 
 use super::calls::Call;
@@ -84,6 +89,9 @@ pub const FILE: &str = "page.outline";
 pub const BUFFERS: usize = 3;
 pub const OVER_BEFORE_ID: &str =
     "Holon brings a line back that a person typed over before it had an id";
+/// Known limit (RETYPED1987).
+pub const RETYPED: &str =
+    "Holon types a word again that the last sync has and that a person took out of the file";
 pub const BACK_AS_WITHOUT_FILE: &str =
     "Holon brings a line back as the last sync of a page without a file has it";
 const BARE_ONLY_IN_PAGE: &str =
@@ -253,8 +261,9 @@ pub enum Action {
     Late {
         buffer: usize,
     },
-    /// The user deletes the file while a write of Holon is open, or while the
-    /// page is deleted in Holon.
+    /// The user deletes the file while a write of Holon is open, while the page
+    /// is deleted in Holon, or while Holon asks about the page: then its path
+    /// holds a text that Holon refuses.
     DeleteFile,
     Deliver {
         at: usize,
@@ -418,6 +427,8 @@ pub struct Case<'a> {
     /// without a fault (O6).
     pub fault_notices: Vec<Notice>,
     pub notices_at_rest: Vec<Notice>,
+    /// What stood each time before a person helped a refusal.
+    pub before_help: Vec<Vec<Notice>>,
     pub expect: Option<Expect>,
     /// The half saves beside which a program wrote into a file that came off.
     pub late_slot: [bool; BUFFERS],
@@ -439,14 +450,20 @@ pub struct Case<'a> {
     /// The program whose first half was the last one, and the page before all
     /// first halves that stand open.
     pub emptied: (usize, String),
-    /// Text and shown field of the lines that an older store has and the saved
-    /// base lacks, until the first good take-in.
+    /// Text and shown field of the lines that the store has at its start and the
+    /// saved base lacks, until the first good take-in: with an older store or
+    /// without a base.
     pub older_only: BTreeMap<EntityUri, (String, Option<String>)>,
     /// Text and shown field of all lines that an older store had at its start,
     /// until the first good take-in.
     pub older_values: BTreeMap<EntityUri, (String, Option<String>)>,
     /// The ones of `older_only` that the last saved page lacks: they come back.
     pub older_extra: BTreeMap<EntityUri, (String, Option<String>)>,
+    /// The last saved text, when no take-in was done since a start without a
+    /// base.
+    pub saved_without_base: Option<String>,
+    /// The lines of each LinesStay that the person closed since the last rest.
+    pub stay_closed: BTreeSet<EntityUri>,
     /// The texts of the last line of the trace that shows them.
     pub shown_texts: String,
     pub hidden_before: BTreeMap<EntityUri, Value>,
@@ -1154,7 +1171,7 @@ fn a_half_writes_over_a_line_brought_back_only_when_its_program_had_read_it() {
 
 /// The last sync of the page in the saved records, and whether only the row of
 /// a page without a file has it.
-fn base_of_page<'a>(saved: &'a Loaded, file: &FileKey) -> (Option<&'a Base>, bool) {
+pub fn base_of_page<'a>(saved: &'a Loaded, file: &FileKey) -> (Option<&'a Base>, bool) {
     if let Some(record) = saved.files.iter().find(|r| r.file == *file) {
         return (Some(&record.base), false);
     }
@@ -1188,6 +1205,48 @@ fn the_row_of_a_page_without_a_file_has_its_last_sync() {
         let (base, no_file) = base_of_page(&saved, &file);
         assert_eq!((base.is_some(), no_file), (found, found), "{page:?}");
     }
+}
+
+/// The text of an exchange that the saved record still has as open, when the
+/// file of before stands in its slot: the page showed this text.
+fn landed_text(open: &OpenWrite, in_slot: impl Fn(&str) -> bool) -> Option<&str> {
+    let FileChange::Exchange { text, .. } = &open.change else {
+        return None;
+    };
+    planted_faults::fault!(
+        "holon-file-sync::judge-a-landed-write-is-no-last-sync-for-an-undo",
+        in_slot(&open.slot.0),
+        false
+    )
+    .then_some(&**text)
+}
+
+/// Without the file of before in its slot, nobody saw the text of the write.
+#[test]
+fn an_open_write_is_a_last_sync_only_when_it_landed() {
+    let path = FileKey::parse(FILE).unwrap();
+    let expect = Shown {
+        text: "old".into(),
+        stamp: Stamp {
+            modified_ns: 1,
+            size: 3,
+            inode: 1,
+        },
+    };
+    let write = |change| OpenWrite {
+        change,
+        lines: BTreeSet::new(),
+        slot: SlotName("s1".into()),
+    };
+    let exchange = write(FileChange::Exchange {
+        path: path.clone(),
+        expect: expect.clone(),
+        text: "new".into(),
+    });
+    let remove = write(FileChange::Remove { path, expect });
+    assert_eq!(landed_text(&exchange, |slot| slot == "s1"), Some("new"));
+    assert_eq!(landed_text(&exchange, |_| false), None);
+    assert_eq!(landed_text(&remove, |_| true), None);
 }
 
 /// Holon brings back line `id` as the base of the saved record has it, and no
@@ -1249,7 +1308,12 @@ fn a_bring_back_as_synced_keeps_the_removal_of_a_program() {
         if after {
             ledger.excuse([word.clone()], Why::Removed);
         }
-        ledger.back(&BTreeSet::from([word.clone()]), as_synced, &BTreeSet::new());
+        ledger.back(
+            &BTreeSet::from([word.clone()]),
+            as_synced,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
         if again {
             ledger.holon_deleted([word.clone()]);
         }
@@ -1296,7 +1360,12 @@ fn a_bring_back_as_synced_keeps_the_removal_of_a_program() {
             assert_eq!(excused, told && !saw, "saw {saw}, told {told}");
         }
         ledger.holon_deleted([word.clone()]);
-        ledger.back(&BTreeSet::from([word.clone()]), as_synced, &BTreeSet::new());
+        ledger.back(
+            &BTreeSet::from([word.clone()]),
+            as_synced,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
         let case = format!(
             "saw {saw}, slot {slot}, puts back {puts_back}, told {told}, as synced {as_synced}"
         );
@@ -1363,6 +1432,16 @@ fn lines_not_in(
     extra
 }
 
+/// See [`Case::saved_without_base`].
+fn save_without_base(
+    no_base_yet: Option<&'static str>,
+    world: &World,
+    text: &str,
+) -> Option<String> {
+    let no_base = no_base_yet == Some(NO_BASE) && !world.first_taken && !world.read_first;
+    no_base.then(|| text.to_string())
+}
+
 impl Case<'_> {
     /// The page that a save of `buffer` goes over, and the text that never came
     /// into it: another program emptied the page and has not written yet.
@@ -1386,6 +1465,7 @@ impl Case<'_> {
             true => BTreeMap::new(),
             false => lines_not_in(&self.older_only, text),
         };
+        self.saved_without_base = save_without_base(self.no_base_yet, &self.world, text);
         self.expect = text_lines(text)
             .ok()
             .filter(|_| !self.late_in_slot)
@@ -1580,11 +1660,17 @@ impl Case<'_> {
             .into_iter()
             .filter(|w| self.ledger.words.get(w).is_some_and(|w| w.pending))
             .collect::<Vec<_>>();
-        // Over a text without lines the core compares with the last sync. A page
-        // off its path has no text to save over.
+        // Over a text without lines, and where a person deleted the file, the
+        // core compares with the last sync. A page that a write took off its
+        // path has no text to save over.
         let synced = self.world.synced_text();
         let there = self.world.disk.text(FILE).is_some();
-        let old = synced.filter(|_| !slot && there && super::sides::refused(&before));
+        let deleted = planted_faults::fault!(
+            "holon-file-sync::world-a-save-where-a-file-was-deleted-is-compared-with-no-text",
+            !there && self.person_deleted.is_some(),
+            false
+        );
+        let old = synced.filter(|_| !slot && (deleted || there && super::sides::refused(&before)));
         let old = old.unwrap_or(&before).to_string();
         let over = self
             .ledger
@@ -1616,6 +1702,16 @@ impl Case<'_> {
                 slot_reads: &self.world.slot_reads,
             },
         );
+        let looks = self.world.page_looks;
+        let unseen = || self.page_saves.iter().filter(|s| s.looks == looks);
+        if let Some(first) = unseen().next().filter(|_| !slot) {
+            let saves: Vec<u64> = unseen().map(|s| s.by).collect();
+            let seen = &first.texts[0];
+            let n = (self.ledger).put_back_unseen(seen, &saves, &replaced, &buf.opened, &buf.text);
+            if n > 0 {
+                self.world.counts.add(PUT_BACK_UNSEEN);
+            }
+        }
         if !slot {
             let mut unread = words_in(&replaced);
             unread.retain(|w| !words_in(&buf.text).contains(w));
@@ -1882,6 +1978,26 @@ impl Case<'_> {
         } else {
             "a page that only the file had, before its first good take-in"
         })
+    }
+
+    /// At a start of the process. Without a base nobody knows that a line of the
+    /// store stood in the file, so its deletion there is no deletion.
+    pub fn know_the_base(&mut self) {
+        self.no_base_yet = self.starts_without_base();
+        if self.world.read_first {
+            self.saved_without_base = None;
+        }
+        let no_base = planted_faults::fault!(
+            "holon-file-sync::judge-a-file-without-a-base-deletes-a-line",
+            self.no_base_yet == Some(NO_BASE),
+            false
+        );
+        if no_base {
+            self.older_only = Rows::of_store(&self.world.store, &page_id()).values();
+        } else {
+            let base = self.saved_base();
+            super::rest::not_in_base(&mut self.older_only, &base);
+        }
     }
 
     /// Before the first take-in of the page nobody knows what an edit changed.
@@ -2266,6 +2382,7 @@ impl Case<'_> {
             .map(Expect::File);
         if !slot && !self.world.first_taken {
             self.older_extra = lines_not_in(&self.older_only, &buf.read);
+            self.saved_without_base = save_without_base(self.no_base_yet, &self.world, &buf.read);
         }
         self.missed |= slot;
         self.world.half_saved = false;
@@ -2444,7 +2561,16 @@ impl Case<'_> {
             }
             Action::Maybe(step) => {
                 self.act(step);
-                true
+                // The step saw the file. Another look is one more tick, and
+                // help() takes another turn than in the draw.
+                if planted_faults::fault!(
+                    "holon-file-sync::world-a-maybe-step-takes-two-turns",
+                    false,
+                    true
+                ) {
+                    self.see_file();
+                }
+                return true;
             }
             Action::Holon { op, at, other } => self.holon(op, at, other),
             Action::DeletePage => self.delete_page(),
@@ -2598,6 +2724,11 @@ impl Case<'_> {
                         .add("a save after a late write into a slot");
                 }
                 self.expect_file(&text);
+                let unchanged = self.buffers[buffer].as_ref().unwrap().opened == text;
+                if unchanged && self.world.start_base_again(&text) {
+                    self.world.counts.add(TEXT_OF_OLDER_RECORD);
+                    self.expect = None;
+                }
                 let buf = self.buffers[buffer].as_mut().unwrap();
                 self.doubt = InDoubt::of(&self.world, &text);
                 self.before_half[buffer] = file;
@@ -2749,7 +2880,7 @@ impl Case<'_> {
                     .hub
                     .any_open(|c| matches!(c, Call::Change(change, _) if *change.path() == file));
                 let page_gone = self.world.page_is_deleted();
-                let did = (open || page_gone)
+                let did = (open || page_gone || self.page_asks())
                     && !self.world.disk.folder_gone
                     && self.world.disk.text(FILE).is_some();
                 if did {
@@ -2906,6 +3037,7 @@ impl Case<'_> {
                     self.world.violations.push(e);
                 } else if !self.missed
                     && !self.slow
+                    && !self.world.new_empty_page
                     && let Err(e) = self.check_cut()
                 {
                     self.world.violations.push(e);
@@ -3196,11 +3328,27 @@ impl Case<'_> {
         }
         let w = &mut self.world;
         if op == HolonOp::FirstText {
-            self.ledger.back(
-                &after.difference(&before).cloned().collect(),
-                false,
-                &w.slot_reads,
-            );
+            let [BlockWrite::SetField { block: id, .. }] = &writes[..] else {
+                unreachable!("one line gets its first text: {writes:?}")
+            };
+            let base = match base_of_page(&w.records.disk, &w.file).0 {
+                Some(Base::Known { text, .. }) => Rows::of_text(text, &page_id()),
+                _ => None,
+            };
+            let file = (w.disk.text(FILE)).and_then(|text| Rows::of_text(text, &page_id()));
+            let as_synced = file.is_some_and(|file| !file.ids().any(|line| line == id))
+                && back_as_synced(w.write_without(id), base.as_ref(), &new, id);
+            let words: BTreeSet<String> = after.difference(&before).cloned().collect();
+            if as_synced {
+                let back = new.text_of(id).to_string();
+                w.as_synced.insert(id.clone(), (words.clone(), back));
+            }
+            let shown = words_in(w.disk.text(FILE).unwrap_or_default());
+            self.ledger.back(&words, as_synced, &w.slot_reads, &shown);
+            let away = |word: &String| self.ledger.words[word].excused == Some(Why::Removed);
+            if words.iter().any(away) {
+                w.counts.add(RETYPED);
+            }
         }
         let gone = old.gone_in(&new);
         deleted_over(&mut self.deleted_over, &self.over_shown, gone, &writes);
@@ -3299,8 +3447,9 @@ impl Case<'_> {
         let words: BTreeSet<String> = super::oracle::block_words(&block.block)
             .into_iter()
             .collect();
+        let shown = words_in(w.disk.text(FILE).unwrap_or_default());
         if block.block.is_page() {
-            self.ledger.back(&words, false, &w.slot_reads);
+            self.ledger.back(&words, false, &w.slot_reads, &shown);
             return;
         }
         for twice in words.intersection(before) {
@@ -3325,8 +3474,13 @@ impl Case<'_> {
         }
         let id = &block.block.id;
         let (base, no_file) = base_of_page(&w.records.disk, &w.file);
-        let base = match base {
-            Some(Base::Known { text, .. }) => Rows::of_text(text, &page_id()),
+        let record = w.records.disk.files.iter().find(|r| r.file == w.file);
+        let landed = record
+            .and_then(|r| r.open_write.as_ref())
+            .and_then(|open| landed_text(open, |slot| w.disk.text(slot).is_some()));
+        let base = match (landed, base) {
+            (Some(text), _) => Rows::of_text(text, &page_id()),
+            (None, Some(Base::Known { text, .. })) => Rows::of_text(text, &page_id()),
             _ => None,
         };
         let as_synced = back_as_synced(w.write_without(id), base.as_ref(), new, id);
@@ -3341,7 +3495,7 @@ impl Case<'_> {
             let back = new.text_of(id).to_string();
             w.as_synced.insert(id.clone(), (words.clone(), back));
         }
-        self.ledger.back(&words, as_synced, &w.slot_reads);
+        self.ledger.back(&words, as_synced, &w.slot_reads, &shown);
         let old = |w: &String| self.ledger.words[w].excused == Some(Why::OldBuffer);
         if words.iter().any(old) {
             w.counts.add(OLD_WINDOW_BACK);
@@ -3427,6 +3581,12 @@ impl Case<'_> {
         judged.then(|| Expect::Holon(store_full(&self.world.store, &page_id())))
     }
 }
+
+pub const PUT_BACK_UNSEEN: &str =
+    "a program puts back a word that was away, before Holon looks at the page without it";
+
+pub const TEXT_OF_OLDER_RECORD: &str =
+    "an unchanged old text is saved that a record from before a crash has as its base";
 
 pub const OLD_TEXT_IS_OPEN_BASE: &str = "a second half writes the unchanged text that is the base of an open write, over a deletion of Holon";
 

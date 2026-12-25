@@ -2,6 +2,7 @@
 //! it.
 
 use super::*;
+use crate::decide::slot_was_read;
 use crate::record::WhyNoFile;
 
 fn gone() -> DiskSeen {
@@ -300,4 +301,150 @@ fn a_page_whose_new_path_is_taken_meanwhile_loses_the_name_with_a_note() {
         assert_eq!(hand.sync.path_owner(&path), Some(owner), "{path:?}");
         assert_eq!(hand.sync.notes_next, vec![note; notes], "{path:?}");
     }
+}
+
+// All cases, not drawn ones: how long the looks at the slot take after a stop
+// is the whole input. Holon stopped before it saved that the file of `page`
+// came off the path of the second page. A listing can end before the slot is
+// read.
+#[test]
+fn after_a_stop_a_slot_tells_that_holon_took_the_file_that_went_with_all() {
+    let text = format!("page {}", page().as_str());
+    let in_slot = shown(&text, 9);
+    for late in [0, 1, 3] {
+        let mut loaded = beside_a_slot(Holds::Own);
+        let slot = loaded.slots[0].name.clone();
+        loaded.files[1].open_write = Some(crate::record::OpenWrite {
+            change: FileChange::Remove {
+                path: second_file(),
+                expect: shown("C", 3),
+            },
+            lines: BTreeSet::new(),
+            slot,
+        });
+        let mut hand = Hand::start(loaded);
+        let together =
+            |n: &crate::notice::Notice| matches!(n.what, crate::notice::What::GoneTogether { .. });
+        let end = |hand: &Hand, work: &Work, seconds: u64| {
+            let told = hand.sync.notices();
+            assert!(!told.iter().any(together), "{late}, {work:?}: {told:?}");
+            match work {
+                Work::LookSlot { .. } if seconds < late => None,
+                Work::LookSlot { text: true, .. } => {
+                    Some(End::SlotText(DiskSeen::Text(in_slot.clone())))
+                }
+                Work::Job(Job::TakeSlot(_)) => {
+                    let given = hand.open[hand.position(TAKE_SLOT)].given.clone();
+                    let row = given
+                        .and_then(|given| given.slot)
+                        .expect("a slot job has its slot");
+                    let mut read = slot_was_read(row, &in_slot, hand.sync.format);
+                    read.decided = (in_slot.stamp, TextHash::of(&in_slot.text));
+                    Some(End::Job(Box::new(JobEnd {
+                        after: Some(After {
+                            changes: vec![RecordChange::Slot(read)],
+                            ..After::default()
+                        }),
+                        ..JobEnd::default()
+                    })))
+                }
+                Work::LookSlot { .. } => Some(End::LookSlot(SlotSeen::Stamp(in_slot.stamp))),
+                Work::Scan { .. } => Some(End::Scan(Ok(Listing {
+                    files: Vec::new(),
+                    still: true,
+                    unreadable: Vec::new(),
+                }))),
+                Work::Look(_) => Some(sees_page(gone())),
+                _ => with_the_second_file(work, false).or_else(|| Some(waits())),
+            }
+        };
+        goes_on(&mut hand, 12, end);
+        let told = hand.sync.notices();
+        assert!(
+            !told.iter().any(together),
+            "{late}: {told:?}\n{}",
+            hand.table()
+        );
+        assert!(
+            hand.sync.text_of(PROOF, VAULT, "at").is_some(),
+            "{late}: no listing proved"
+        );
+    }
+}
+
+// Example, not a PBT: the order of the ends is the whole input. The write of
+// `page` took the file of the second page off its path and hangs, and the
+// listing finds no file.
+#[test]
+fn a_late_end_of_a_write_says_whose_file_did_not_go_with_all() {
+    let mut loaded = beside_a_slot(Holds::Own);
+    loaded.slots.clear();
+    let mut hand = Hand::start(loaded);
+    hand.event(page_changed(1));
+    let there = |_: &Hand, work: &Work, _: u64| match work {
+        Work::Job(Job::WriteOut(_)) => None,
+        Work::SaveStore(_) => Some(End::SaveStore(Ok(ChangeNo(1)))),
+        _ => with_the_second_file(work, true).or_else(|| Some(waits())),
+    };
+    goes_on(&mut hand, 3, there);
+    assert!(!hand.running(WRITE_OUT).hung, "{}", hand.table());
+    let empty = |_: &Hand, work: &Work, _: u64| match work {
+        Work::Job(Job::WriteOut(_)) => None,
+        Work::Scan { .. } => Some(End::Scan(Ok(Listing {
+            files: Vec::new(),
+            still: true,
+            unreadable: Vec::new(),
+        }))),
+        Work::Look(_) => Some(sees_page(gone())),
+        _ => with_the_second_file(work, false).or_else(|| Some(waits())),
+    };
+    hand.event(Event::FileTouched(second_file()));
+    goes_on(&mut hand, 20, empty);
+    let named = |hand: &Hand| {
+        (hand.sync.notices().iter()).any(|n| {
+            matches!(&n.what, crate::notice::What::GoneTogether { files, .. } if files.contains(&second_file()))
+        })
+    };
+    assert!(named(&hand), "{:?}\n{}", hand.sync.notices(), hand.table());
+    let before = hand.started(PAGE_LOST);
+    let off = shown("C", 3);
+    let read = (off.stamp, TextHash::of(&off.text));
+    let end = End::Job(Box::new(JobEnd {
+        opened_slot: Some(SlotRow {
+            holds: Holds::Other(second_page()),
+            read: Some(read),
+            ..slot_row("s", 5)
+        }),
+        seen: Some(gone()),
+        after: Some(After::default()),
+        ..JobEnd::default()
+    }));
+    hand.end(WRITE_OUT, end);
+    assert!(!named(&hand), "{:?}\n{}", hand.sync.notices(), hand.table());
+    let looks = |hand: &Hand, work: &Work, _: u64| match work {
+        Work::LookSlot { text: true, .. } => Some(End::SlotText(DiskSeen::Text(off.clone()))),
+        Work::LookSlot { .. } => Some(End::LookSlot(SlotSeen::Stamp(off.stamp))),
+        Work::Job(Job::TakeSlot(_)) => {
+            let given = hand.open[hand.position(TAKE_SLOT)].given.clone();
+            let row = given.and_then(|given| given.slot);
+            let row = SlotRow {
+                decided: read,
+                ..row.expect("a slot job has its slot")
+            };
+            Some(End::Job(Box::new(JobEnd {
+                after: Some(After {
+                    changes: vec![RecordChange::Slot(row)],
+                    ..After::default()
+                }),
+                ..JobEnd::default()
+            })))
+        }
+        _ => empty(hand, work, 0),
+    };
+    goes_on(&mut hand, 30, looks);
+    assert!(
+        hand.started(PAGE_LOST) > before,
+        "no file comes back\n{}",
+        hand.table()
+    );
 }

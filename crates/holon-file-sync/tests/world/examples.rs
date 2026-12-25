@@ -763,6 +763,76 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
             Want::Nothing,
         ),
         (
+            "Holon deletes a line, its write ends Before, a program saves the file without the line, Holon brings the line back",
+            Start::Both,
+            vec![
+                OPEN,
+                holon(HolonOp::Delete, 1),
+                RunUntil(Kind::Change),
+                ReleaseKind {
+                    kind: Kind::Change,
+                    fault: Fault::Before,
+                },
+                typed(TextOp::Delete, 1),
+                SAVE,
+                holon(HolonOp::BringBack, 0),
+                Rest,
+            ],
+            Want::Nothing,
+        ),
+        (
+            "Holon deletes a line, its write ends Before, a program saves the file without the line, the line stays deleted",
+            Start::Both,
+            vec![
+                OPEN,
+                holon(HolonOp::Delete, 1),
+                RunUntil(Kind::Change),
+                ReleaseKind {
+                    kind: Kind::Change,
+                    fault: Fault::Before,
+                },
+                typed(TextOp::Delete, 1),
+                SAVE,
+                Rest,
+            ],
+            Want::Nothing,
+        ),
+        (
+            "Holon deletes a line, its write ends Never, a program saves the file without the line, Holon brings the line back",
+            Start::Both,
+            vec![
+                OPEN,
+                holon(HolonOp::Delete, 1),
+                RunUntil(Kind::Change),
+                ReleaseKind {
+                    kind: Kind::Change,
+                    fault: Fault::Never,
+                },
+                typed(TextOp::Delete, 1),
+                SAVE,
+                holon(HolonOp::BringBack, 0),
+                Rest,
+            ],
+            Want::Nothing,
+        ),
+        (
+            "Holon deletes a line, its write ends Never, a program saves the file without the line, the line stays deleted",
+            Start::Both,
+            vec![
+                OPEN,
+                holon(HolonOp::Delete, 1),
+                RunUntil(Kind::Change),
+                ReleaseKind {
+                    kind: Kind::Change,
+                    fault: Fault::Never,
+                },
+                typed(TextOp::Delete, 1),
+                SAVE,
+                Rest,
+            ],
+            Want::Nothing,
+        ),
+        (
             "a line comes back while the folder is gone, and only its deletion is still saved",
             Start::FileOnly,
             vec![
@@ -1075,7 +1145,7 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
                 holon(HolonOp::Delete, 1),
                 Rest,
             ],
-            Want::Lacks("KeptCopy", |n| matches!(n.what, What::KeptCopy { .. })),
+            Want::Has("KeptCopy", |n| matches!(n.what, What::KeptCopy { .. })),
         ),
         (
             "Holon edits a line between a take-in that landed and its view, and a stop before the save of the store",
@@ -1094,7 +1164,7 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
                 holon(HolonOp::Edit, 1),
                 Rest,
             ],
-            Want::Lacks("KeptCopy", |n| matches!(n.what, What::KeptCopy { .. })),
+            Want::Has("KeptCopy", |n| matches!(n.what, What::KeptCopy { .. })),
         ),
         (
             "Holon edits a line between a take-in that landed and its view, and a stop after the record",
@@ -1606,6 +1676,56 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
             Want::Nothing,
         ),
         (
+            "a late word goes into a slot before its later look hangs",
+            Start::FileOnly,
+            vec![
+                Odd(super::case::Odd::SecondName),
+                Rest,
+                Open { buffer: 0 },
+                holon(HolonOp::Edit, 0),
+                RunUntil(Kind::LookAtSlot),
+                Type {
+                    buffer: 0,
+                    op: TextOp::Edit,
+                    at: 1,
+                    other: 0,
+                },
+                Late { buffer: 0 },
+                Advance { ms: 1_100 },
+                ReleaseKind {
+                    kind: Kind::LookAtSlot,
+                    fault: Fault::Hang,
+                },
+                Rest,
+            ],
+            Want::Nothing,
+        ),
+        (
+            "a late word goes into a slot whose later look hangs",
+            Start::FileOnly,
+            vec![
+                Odd(super::case::Odd::SecondName),
+                Rest,
+                Open { buffer: 0 },
+                holon(HolonOp::Edit, 0),
+                RunUntil(Kind::LookAtSlot),
+                Advance { ms: 1_100 },
+                ReleaseKind {
+                    kind: Kind::LookAtSlot,
+                    fault: Fault::Hang,
+                },
+                Type {
+                    buffer: 0,
+                    op: TextOp::Edit,
+                    at: 1,
+                    other: 0,
+                },
+                Late { buffer: 0 },
+                Rest,
+            ],
+            Want::Nothing,
+        ),
+        (
             "a later look at a slot hangs",
             Start::FileOnly,
             vec![
@@ -1955,7 +2075,7 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
                 SAVE,
                 Rest,
             ],
-            Want::Lacks("KeptCopy", |n| matches!(n.what, What::KeptCopy { .. })),
+            Want::Has("KeptCopy", |n| matches!(n.what, What::KeptCopy { .. })),
         ),
         (
             "the first look fails beside a page that a program has open, and it saves its old text",
@@ -4651,8 +4771,6 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
         (
             "the disk cuts the typed word of a save, and a later answer puts aside the cut text",
             Start::Both,
-            // A step in `Maybe` counts two times for the turn of the help, so
-            // their number is a multiple of three.
             vec![
                 AtOnce,
                 Maybe(&DeleteFile),
@@ -4757,11 +4875,32 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
             Want::Nothing,
         ),
         (
+            "a look at a slot hangs after a read of the slot failed, with one call more before it",
+            Start::Both,
+            hung_look_then_late_save(true, true),
+            Want::Nothing,
+        ),
+        (
+            "a look at the slot of a write-out hangs, and an old window saves into the slot after it",
+            Start::Both,
+            hung_look_then_late_save(false, false),
+            Want::Nothing,
+        ),
+        (
+            "a look at the slot of a write-out hangs, with one call more before it",
+            Start::Both,
+            hung_look_then_late_save(false, true),
+            Want::Nothing,
+        ),
+        (
             "a look at a slot hangs after a read of the slot failed, and the slot is taken in after the rest",
             Start::Both,
             [
                 fault_of(Kind::ReadSlot, Fault::Before),
                 vec![
+                    Rest,
+                    OPEN,
+                    holon(HolonOp::Edit, 0),
                     Rest,
                     typed(TextOp::Append, 1),
                     Late { buffer: 0 },
@@ -5410,7 +5549,8 @@ pub fn older_records() -> Vec<(String, Start, Vec<Action>, Want)> {
                     SAVE,
                 ],
                 match commits {
-                    1 => Want::Nothing,
+                    // The mark of the take-in says whose word the store has.
+                    1 | 2 => Want::Nothing,
                     _ => Want::Has("a kept copy", |n| matches!(n.what, What::KeptCopy { .. })),
                 },
             ),
@@ -5499,4 +5639,39 @@ pub fn older_records() -> Vec<(String, Start, Vec<Action>, Want)> {
         }
     }
     cases
+}
+
+/// A look at a slot hangs, and an old window saves into a slot after it. An odd
+/// call hangs until the process ends, an even one ends at the rest: `one_more`
+/// call before gives the other of the two.
+fn hung_look_then_late_save(read_failed: bool, one_more: bool) -> Vec<Action> {
+    let listing = if one_more {
+        vec![Action::WatchLost, Action::Settle]
+    } else {
+        vec![]
+    };
+    let (first, at) = if read_failed {
+        let hang = Action::ReleaseKind {
+            kind: Kind::LookAtSlot,
+            fault: Fault::Hang,
+        };
+        let steps = [
+            fault_of(Kind::ReadSlot, Fault::Before),
+            vec![Action::Open { buffer: 2 }, hang],
+        ];
+        (steps.concat(), 2)
+    } else {
+        let open = vec![Action::Open { buffer: 2 }];
+        ([open, fault_of(Kind::LookAtSlot, Fault::Hang)].concat(), 1)
+    };
+    let save = vec![
+        Action::Type {
+            buffer: 2,
+            op: TextOp::Edit,
+            at,
+            other: 0,
+        },
+        Action::Late { buffer: 2 },
+    ];
+    [listing, first, save].concat()
 }

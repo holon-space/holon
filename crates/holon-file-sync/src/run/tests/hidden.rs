@@ -24,11 +24,16 @@ struct Kept {
     records: Mutex<BTreeMap<FileKey, FileRecord>>,
     rows: Mutex<BTreeMap<LineId, Hidden>>,
     notes: Mutex<Vec<LineNote>>,
+    /// The values that the text of a kept copy lacks.
+    lost: Mutex<Vec<RenderLoss>>,
     /// The app stops after so many changes; the next ones never end.
     left: Mutex<usize>,
     /// The next store changes find that the store moved.
     stale: Mutex<usize>,
 }
+
+/// The text of the lines l1 to l3.
+const NAMES: [&str; 3] = ["one", "two", "three"];
 
 fn key(name: &str) -> FileKey {
     FileKey::parse(name).expect("a path")
@@ -155,6 +160,7 @@ impl Kept {
             version: Mutex::new(1),
             rows: Mutex::default(),
             notes: Mutex::default(),
+            lost: Mutex::default(),
             left: Mutex::new(usize::MAX),
             stale: Mutex::new(0),
         }
@@ -280,6 +286,10 @@ impl RecordPort for Kept {
                 RecordChange::Record(new) => {
                     records.insert(new.file.clone(), (**new).clone());
                 }
+                RecordChange::OtherMarks(other) => {
+                    let record = records.get_mut(&other.file);
+                    record.expect("the file has its record").learn(other);
+                }
                 RecordChange::Mark { file, text, .. } => {
                     let record = records.get_mut(file).expect("the file has its record");
                     record.being_taken_in = Some(*text);
@@ -287,8 +297,10 @@ impl RecordPort for Kept {
                 RecordChange::Notes(notes) => {
                     *self.notes.lock().expect("no panic") = notes.clone();
                 }
-                // Its values are judged in run.rs.
-                RecordChange::Kept(_) => {}
+                RecordChange::Kept(row) => {
+                    let mut lost = self.lost.lock().expect("no panic");
+                    lost.extend(row.lost.iter().cloned());
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -301,6 +313,8 @@ impl StorePort for Kept {
     async fn view(&self, wants: &Wants) -> Result<StoreView, EndNotKnown> {
         let store = self.store.lock().expect("no panic").clone();
         let version = *self.version.lock().expect("no panic");
+        let known = wants.known.as_ref();
+        let older = known.is_some_and(|v| v.0.parse::<u64>().expect("a number") > version);
         let pages = pages(&store);
         let on = |id: &LineId| {
             let mut all = (pages.iter()).flat_map(|p| p.iter().map(|b| (&p[0].block.id, b)));
@@ -312,7 +326,7 @@ impl StorePort for Kept {
                 page: page.clone(),
                 block: Box::new(b.clone()),
             },
-            None if in_base => LineNow::Deleted,
+            None if in_base && !older => LineNow::Deleted,
             None => LineNow::NotHeld,
         };
         let page = |id: &PageId| {
@@ -333,7 +347,7 @@ impl StorePort for Kept {
             pages: wants.pages.iter().map(page).collect(),
             version: StoreVersion(version.to_string()),
             holds: vec![(StoreDoc::Global, ChangeNo(version))],
-            older_than_known: false,
+            older_than_known: older,
         })
     }
 
@@ -462,6 +476,8 @@ enum Back {
     Below,
     /// With another shown part of `p` in each line that came back.
     NewValue,
+    /// With one more word in each line that came back.
+    NewText,
     /// Holon undoes the deletion, and the file gets a new line.
     Undo,
 }
@@ -472,6 +488,8 @@ struct Case {
     /// The lines that the first save lacks.
     cut: Vec<usize>,
     back: Back,
+    /// The format cannot write the values of `p` any more.
+    refused: bool,
     stops: [usize; 2],
     stale: usize,
 }
@@ -487,14 +505,17 @@ fn case() -> impl Strategy<Value = Case> {
             Just(Back::Same),
             Just(Back::Below),
             Just(Back::NewValue),
+            Just(Back::NewText),
             Just(Back::Undo)
         ],
+        any::<bool>(),
         [stop(), stop()],
         0..5usize,
     )
-        .prop_map(|(lines, cut, back, stops, stale)| Case {
+        .prop_map(|(lines, cut, back, refused, stops, stale)| Case {
             lines,
             cut,
+            refused: refused && matches!(back, Back::NewValue),
             back,
             stops,
             stale,
@@ -503,13 +524,29 @@ fn case() -> impl Strategy<Value = Case> {
 
 /// All values in each line, with each way back and each stop.
 fn fixed() -> Vec<Case> {
-    let mut out = Vec::new();
-    for back in [Back::Same, Back::Below, Back::NewValue, Back::Undo] {
+    // A copy of the whole file also has the lines that nobody cut.
+    let mut out = vec![Case {
+        lines: vec![vec![], vec![], values()],
+        cut: vec![3],
+        back: Back::NewValue,
+        refused: true,
+        stops: [usize::MAX; 2],
+        stale: 0,
+    }];
+    for (back, refused) in [
+        (Back::Same, false),
+        (Back::Below, false),
+        (Back::NewValue, false),
+        (Back::NewValue, true),
+        (Back::NewText, false),
+        (Back::Undo, false),
+    ] {
         for stop in [0, 1, 2, 3, usize::MAX] {
             out.push(Case {
                 lines: vec![values(); 3],
                 cut: vec![1, 2, 3],
                 back: back.clone(),
+                refused,
                 stops: [stop, stop],
                 stale: if stop == 2 { 4 } else { 0 },
             });
@@ -545,6 +582,17 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
         let has = kept.rows.lock().expect("no panic").contains_key(id);
         prop_assert_eq!(has, hides, "the row of {}", id);
     }
+    let mut whole_p = "a~b";
+    if case.refused {
+        whole_p = "bad";
+        for row in kept.rows.lock().expect("no panic").values_mut() {
+            for (field, value) in &mut row.fields {
+                if field.as_str() == "p" {
+                    *value = Value::String(whole_p.into());
+                }
+            }
+        }
+    }
     let again: Vec<String> = match case.back {
         Back::Same => lines.iter().map(ToString::to_string).collect(),
         Back::Below => {
@@ -557,6 +605,12 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
                     format!("{} p=new {{{id}", line.trim_end_matches(" p=a"))
                 }
                 _ => lines[n].to_string(),
+            })
+            .collect(),
+        Back::NewText => (0..lines.len())
+            .map(|n| match is_cut(&n) {
+                true => lines[n].replacen(NAMES[n - 1], &format!("{} more", NAMES[n - 1]), 1),
+                false => lines[n].to_string(),
             })
             .collect(),
         Back::Undo => {
@@ -577,12 +631,163 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
             line.insert("p".into(), Value::String("new".into()));
         }
     }
+    if let Back::NewText = case.back {
+        for n in &case.cut {
+            let line = want.get_mut(&ids[n - 1]).expect("one of the lines");
+            let text = format!("{} more", NAMES[n - 1]);
+            let bare = lines::fields(&Block::new_text(ids[n - 1].clone(), p1(), text));
+            line.retain(|key, _| !lines::TEXT.contains(&key.as_str()));
+            line.extend(
+                bare.into_iter()
+                    .filter(|(key, _)| lines::TEXT.contains(&key.as_str())),
+            );
+        }
+    }
+    let copies = kept.files.copies.lock().expect("no panic").clone();
+    let lost = kept.lost.lock().expect("no panic").clone();
+    let mut any_replaced = false;
+    for n in 1..=ids.len() {
+        let has = |names: &[&str]| {
+            case.lines[n - 1]
+                .iter()
+                .any(|(name, _)| names.contains(name))
+        };
+        let replaced = is_cut(&n)
+            && match case.back {
+                Back::NewValue => has(&["p"]),
+                Back::NewText => has(&lines::TEXT),
+                Back::Same | Back::Below | Back::Undo => false,
+            };
+        let old = flat(lines[n]);
+        let in_copy = copies
+            .iter()
+            .any(|text| text.lines().any(|line| line == old));
+        let named = |loss: &RenderLoss| loss.block == ids[n - 1];
+        any_replaced |= replaced;
+        // A copy can be the whole text of the file, also with the other lines.
+        let told = lost.iter().any(named) || in_copy && replaced;
+        prop_assert_eq!(
+            told,
+            replaced,
+            "the copy of {}: {:?} {:?}",
+            ids[n - 1],
+            copies,
+            lost
+        );
+        if replaced && let Back::NewValue = case.back {
+            let whole =
+                |loss: &RenderLoss| named(loss) && loss.field == "p" && loss.value == whole_p;
+            prop_assert!(
+                lost.iter().any(whole),
+                "{} lost {}: {:?}",
+                ids[n - 1],
+                whole_p,
+                lost
+            );
+        }
+    }
+    prop_assert_eq!(!copies.is_empty(), any_replaced, "{:?}", copies);
     let mut now = kept.fields();
     now.remove(&EntityUri::block("l9"));
     prop_assert_eq!(now, want);
     let rows = kept.rows.lock().expect("no panic");
-    prop_assert!(rows.is_empty(), "rows of live lines: {:?}", rows);
+    let live = rows.values().all(|row| row.back);
+    prop_assert!(live, "rows of live lines: {:?}", rows);
     Ok(())
+}
+
+/// What happens after the cut line `l3` came back with its values.
+#[derive(Debug, Clone)]
+enum Later {
+    /// The store is again the one from before the line came back.
+    PowerCut,
+    /// The line gets these values in Holon, and is cut and pasted again.
+    Values(Vec<(&'static str, Value)>),
+    /// Holon deletes the line, the file loses it, and it is pasted again.
+    Deleted,
+}
+
+fn check_later(values: &[(&'static str, Value)], later: &Later) -> Result<(), TestCaseError> {
+    let l3 = EntityUri::block("l3");
+    let life = LineNote::Overruled {
+        line: l3.clone(),
+        what: Overruled::Life,
+    };
+    let kept = Kept::new(&[Vec::new(), Vec::new(), values.to_vec()]);
+    let without = |text: &str| -> String {
+        let lines = text.lines().filter(|line| !line.contains("{l3}"));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let whole = usize::MAX;
+    let (before, text) = (kept.fields(), kept.text());
+    kept.take_in(&file(), &without(&text), whole)?;
+    let old_store = kept.store.lock().expect("no panic").clone();
+    let old_version = *kept.version.lock().expect("no panic");
+    kept.take_in(&file(), &text, whole)?;
+    prop_assert_eq!(&kept.fields(), &before, "the first time");
+
+    let mut want = before[&l3].clone();
+    let mut deleted = false;
+    match later {
+        Later::PowerCut => {
+            *kept.store.lock().expect("no panic") = old_store;
+            *kept.version.lock().expect("no panic") = old_version;
+            kept.take_in(&file(), &format!("{text}\nmore {{l9}}"), whole)?;
+        }
+        Later::Values(new) => {
+            {
+                let mut store = kept.store.lock().expect("no panic");
+                let line = store.iter_mut().find(|b| b.block.id == l3);
+                let block = &mut line.expect("it lives").block;
+                *block = Block::new_text(l3.clone(), p1(), "three");
+                for (name, value) in new {
+                    set(block, name, value);
+                }
+                *kept.version.lock().expect("no panic") += 1;
+            }
+            want = kept.fields()[&l3].clone();
+            let text = kept.text();
+            kept.take_in(&file(), &text, whole)?;
+            kept.take_in(&file(), &without(&text), whole)?;
+            kept.take_in(&file(), &text, whole)?;
+        }
+        Later::Deleted => {
+            cut(&mut kept.store.lock().expect("no panic"), &l3);
+            *kept.version.lock().expect("no panic") += 1;
+            kept.take_in(&file(), &without(&text), whole)?;
+            kept.take_in(&file(), &text, whole)?;
+            let shown = MarkedLines.parse(&file(), &text).expect("a page").blocks;
+            let shown = shown.iter().find(|b| b.block.id == l3);
+            want = lines::fields(&shown.expect("the file has it").block);
+            deleted = true;
+        }
+    }
+    prop_assert_eq!(&kept.fields()[&l3], &want);
+    let notes = kept.notes.lock().expect("no panic");
+    prop_assert_eq!(notes.contains(&life), deleted, "{:?}", notes);
+    Ok(())
+}
+
+#[test]
+fn a_line_that_lives_again_has_its_last_values_after_a_power_cut_or_a_second_cut() {
+    let all = values();
+    for later in [
+        Later::PowerCut,
+        Later::Values(Vec::new()),
+        Later::Values(vec![("plain", Value::String("y".into()))]),
+        Later::Deleted,
+    ] {
+        check_later(&all, &later).unwrap_or_else(|e| panic!("{later:?}: {e}"));
+    }
+    let some = || subsequence(all.clone(), 0..=all.len());
+    let later = prop_oneof![
+        Just(Later::PowerCut),
+        some().prop_map(Later::Values),
+        Just(Later::Deleted)
+    ];
+    TestRunner::default()
+        .run(&(some(), later), |(values, later)| check_later(&values, &later))
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -629,6 +834,7 @@ fn a_line_that_holon_deleted_comes_back_with_one_note_beside_notes_of_other_line
         }
         let row = Hidden {
             moved_off: Vec::new(),
+            back: false,
             line: l2.clone(),
             fields: Vec::new(),
             at: WallTime(1),
@@ -733,7 +939,8 @@ fn check_carried(case: &Carried) -> Result<(), TestCaseError> {
     }
     prop_assert_eq!(kept.fields(), before);
     let rows = kept.rows.lock().expect("no panic");
-    prop_assert!(rows.is_empty(), "rows of live lines: {:?}", rows);
+    let live = rows.values().all(|row| row.back);
+    prop_assert!(live, "rows of live lines: {:?}", rows);
     Ok(())
 }
 

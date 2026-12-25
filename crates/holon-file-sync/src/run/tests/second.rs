@@ -299,8 +299,14 @@ fn check(
             row: Row::Record(home()),
             held: old_record.synced().into(),
         };
-        let waits = if matches!(old, Old::NotReadable | Old::NotKnown) {
+        let next_home = Wait {
+            row: Row::Page(p1()),
+            held: Held::Nothing,
+        };
+        let waits = if old == Old::NotReadable {
             vec![on_disk]
+        } else if old == Old::NotKnown {
+            vec![on_disk, next_home]
         } else {
             vec![on_disk, its_record]
         };
@@ -624,7 +630,8 @@ fn a_copy_that_lacks_a_line_and_is_edited_takes_the_page_without_its_loss() {
     assert_eq!(copies(&plan), [BASE]);
 }
 
-/// So the net may not ask again before one of the two rows of the waits changes.
+/// So the net may not ask again before one of the two rows of the waits
+/// changes.
 #[test]
 fn a_copy_that_is_alone_stays_refused_beside_a_damaged_text_at_its_home() {
     for own in [LESS, "page block:p1\nanother one {l}"] {
@@ -677,6 +684,7 @@ fn a_refused_copy_waits_on_the_home_of_now_and_on_what_its_job_saw() {
                 Row::Record(file) => (known.iter().flatten().find(|r| r.file == *file))
                     .and_then(|r| r.synced())
                     .into(),
+                Row::Page(page) if now_third.is_none() && *page == p1() => Held::Nothing,
                 other => panic!("{case}: {other:?}"),
             };
             let mut copy = second_with(LESS);
@@ -684,9 +692,16 @@ fn a_refused_copy_waits_on_the_home_of_now_and_on_what_its_job_saw() {
                 let world = World {
                     format: &MarkedLines,
                     lands: Some(0),
-                    home: its.clone().map(|record| Home {
-                        file: third.clone(),
-                        record: Some(Arc::new(record)),
+                    // As the net gives it: without a third file the old home.
+                    home: Some(match its.clone() {
+                        Some(record) => Home {
+                            file: third.clone(),
+                            record: Some(Arc::new(record)),
+                        },
+                        None => Home {
+                            file: home(),
+                            record: old.clone().map(Arc::new),
+                        },
                     }),
                     other_files: Mutex::new(disk.clone()),
                     ..World::new(text(LESS), &[(p1(), "one\ntwo")])
@@ -703,6 +718,8 @@ fn a_refused_copy_waits_on_the_home_of_now_and_on_what_its_job_saw() {
                 let cause = new.refusal.as_ref().map(|r| &r.cause);
                 assert_eq!(cause, Some(&Cause::SecondFile { home: named }), "{case}");
                 assert!(!new.waits.is_empty(), "{case}");
+                let for_page = new.waits.iter().any(|w| w.row == Row::Page(p1()));
+                assert_eq!(for_page, now_third.is_none(), "{case}: {:?}", new.waits);
                 for wait in &new.waits {
                     assert_eq!(wait.held, held(&wait.row), "{case}: {wait:?}");
                 }
@@ -720,11 +737,11 @@ fn an_open_write_on_a_free_path_makes_the_file_again_only_with_a_proof() {
         ..shown(BASE).stamp
     };
     let slots = [
-        (SlotSeen::Stamp(shown(BASE).stamp), true),
-        (SlotSeen::SecondName(shown(BASE).stamp), true),
-        (SlotSeen::Stamp(moved), false),
-        (SlotSeen::Empty, false),
-        (SlotSeen::Unreadable(Reason("in use".into())), false),
+        SlotSeen::Stamp(shown(BASE).stamp),
+        SlotSeen::SecondName(shown(BASE).stamp),
+        SlotSeen::Stamp(moved),
+        SlotSeen::Empty,
+        SlotSeen::Unreadable(Reason("in use".into())),
     ];
     let new = FileChange::New {
         path: file(),
@@ -734,12 +751,8 @@ fn an_open_write_on_a_free_path_makes_the_file_again_only_with_a_proof() {
         path: file(),
         expect: shown(BASE),
     };
-    for (in_slot, has_old) in slots {
-        for (change, takes_off) in [
-            (open_at(file()).change, true),
-            (new.clone(), false),
-            (remove.clone(), true),
-        ] {
+    for in_slot in slots {
+        for change in [open_at(file()).change, new.clone(), remove.clone()] {
             for base in [synced(BASE, None).base, Base::None] {
                 for alone in [false, true] {
                     let case = format!("{in_slot:?} {change:?} {base:?} {alone}");
@@ -758,10 +771,9 @@ fn an_open_write_on_a_free_path_makes_the_file_again_only_with_a_proof() {
                         ..World::new(gone(), &[(p1(), "one\ntwo\nthree")])
                     };
                     let end = world.run(Job::WriteOut(p1()), Some(&record));
-                    let makes = alone || takes_off && has_old;
                     let file_now = shown_text(&world.disk.lock().expect("no panic"));
-                    assert_eq!(file_now.is_some(), makes, "{case}");
-                    assert_eq!(changes(&end).is_empty(), !makes, "{case}");
+                    assert_eq!(file_now.is_some(), alone, "{case}");
+                    assert_eq!(changes(&end).is_empty(), !alone, "{case}");
                 }
             }
         }
@@ -817,57 +829,15 @@ fn a_rename_marks_the_record_whose_base_it_uses() {
 }
 
 /// The file of p2, which Holon had not written since the line `m` went to p1,
-/// gets the text of p1 without `m`.
+/// gets the text of p1 without `m`. PATHISNOPAGE1987: the file of p2 can be at
+/// another path and show `m`, so no job deletes it before a listing. The job
+/// after that is `a_page_without_a_file_forgets_a_line_that_its_new_file_deletes`.
 #[test]
-fn a_replaced_page_forgets_a_line_that_the_same_take_in_deletes() {
+fn a_line_stays_while_the_page_that_lost_its_path_can_still_show_it() {
     let of_p2 = record_at(file(), p2(), "page block:p2\nq {q}\ntwo {m}");
-    let forgets = BTreeMap::from([(EntityUri::block("m"), LineMark::Copy)]);
-    let marked = FileRecord {
-        lines: forgets.clone(),
-        ..of_p2.clone()
-    };
-    for lost in [false, true] {
-        let world = World {
-            format: &MarkedLines,
-            lands: Some(0),
-            apply_is_lost: lost,
-            home: Some(Home {
-                file: home(),
-                record: Some(Arc::new(record_at(home(), p1(), BASE))),
-            }),
-            other_files: Mutex::new([(home(), gone())].into()),
-            ..World::new(text(LESS), &[(p1(), "one\ntwo")])
-        };
-        let end = world.run(Job::TakeIn(file()), Some(&of_p2));
-        let applied = world.applied.lock().expect("no panic");
-        let mut writes = applied.iter().flat_map(|c| &c.writes);
-        assert!(
-            writes.any(|w| *w == BlockWrite::Delete(EntityUri::block("m"))),
-            "{applied:?}"
-        );
-        // The mark of the text comes after the record, else it is gone.
-        let mark = |file| RecordChange::Mark {
-            file,
-            text: TakenText::Known(TextHash::of(LESS)),
-            old_title: None,
-        };
-        let wanted = [
-            RecordChange::Record(Arc::new(marked.clone())),
-            mark(file()),
-            mark(home()),
-        ];
-        assert_eq!(world.saved.lock().expect("no panic")[..], wanted, "{lost}");
-        assert_eq!(end.forgot, [marked.clone()], "{lost}");
-        if !lost {
-            let row = changes(&end).iter().find_map(|c| match c {
-                RecordChange::NoFile(row) => Some((&row.page, &row.lines)),
-                _ => None,
-            });
-            assert_eq!(row, Some((&p2(), &forgets)));
-        }
-    }
-    let refuses = World {
+    let world = World {
         format: &MarkedLines,
+        lands: Some(0),
         home: Some(Home {
             file: home(),
             record: Some(Arc::new(record_at(home(), p1(), BASE))),
@@ -875,9 +845,22 @@ fn a_replaced_page_forgets_a_line_that_the_same_take_in_deletes() {
         other_files: Mutex::new([(home(), gone())].into()),
         ..World::new(text(LESS), &[(p1(), "one\ntwo")])
     };
-    let end = refuses.run(Job::TakeIn(file()), Some(&of_p2));
+    let end = world.run(Job::TakeIn(file()), Some(&of_p2));
+    let applied = world.applied.lock().expect("no panic");
+    let mut writes = applied.iter().flat_map(|c| &c.writes);
+    assert!(
+        !writes.any(|w| *w == BlockWrite::Delete(EntityUri::block("m"))),
+        "{applied:?}"
+    );
     assert_eq!(end.forgot, []);
-    assert_eq!(end.take_back, BTreeMap::from([(file(), p2())]));
+    let [new] = records(changes(&end))[..] else {
+        panic!("{end:?}")
+    };
+    let waits = Wait {
+        row: Row::NoFile(p2()),
+        held: Held::Unreadable,
+    };
+    assert!(new.waits.contains(&waits), "{new:?}");
 }
 
 // Example, not a PBT: how the store change ends is the whole input.
@@ -958,9 +941,10 @@ fn a_job_ends_without_a_change_when_its_file_changes_in_each_round() {
     }
 }
 
-/// The store has the edit, and only the marks say so.
+/// The store has the edit, and only the marks say so. The file has the last word
+/// of the person, and an edit in Holon since the stop is kept.
 #[test]
-fn an_edit_that_is_undone_after_a_stop_in_a_rename_is_kept() {
+fn an_edit_that_is_undone_after_a_stop_in_a_rename_goes_from_the_page() {
     for own in [None, Some(record_at(file(), p2(), OTHER_PAGE))] {
         let old = record_at(home(), p1(), BASE);
         let world = |now_in_file, old: &FileRecord, page| World {
@@ -990,11 +974,22 @@ fn an_edit_that_is_undone_after_a_stop_in_a_rename_is_kept() {
                 }
             }
         }
-        let after = world(BASE, &old, "one\nother");
-        let plan = now(after.job(Job::TakeIn(file()), own.as_ref()).read())
-            .expect("a plan")
-            .plan;
-        assert_eq!(copies(&plan), [BASE], "{own:?}: {plan:?}");
+        for (page, kept) in [("one\nother", false), ("one\nthird", true)] {
+            let after = world(BASE, &old, page);
+            let plan = now(after.job(Job::TakeIn(file()), own.as_ref()).read())
+                .expect("a plan")
+                .plan;
+            assert_eq!(!copies(&plan).is_empty(), kept, "{own:?}: {plan:?}");
+            let Act::Store(change) = &plan.act else {
+                assert!(kept, "{own:?}: {plan:?}");
+                continue;
+            };
+            let two = Some(holon_api::Value::String("two".into()));
+            let undone = |w: &BlockWrite| {
+                matches!(w, BlockWrite::SetField { field: BlockWriteField::Content, value, .. } if *value == two)
+            };
+            assert!(change.writes.iter().any(undone), "{own:?}: {plan:?}");
+        }
     }
 }
 
@@ -1295,4 +1290,166 @@ fn a_text_of_another_page_than_the_look_changes_nothing() {
         }
     }
     assert!(changed > 0, "no job changed the store");
+}
+
+/// When the person takes the line out of the file and gives it to Holon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GivenAt {
+    View,
+    Lock,
+    /// The job reads a slot: the file lost the line before that.
+    Slot,
+}
+
+/// The last sync has `two`. The job reads the file, then the line goes from the
+/// file and Holon gets the same line. `next` is the look after that.
+fn given_to_holon(job: Job, at: GivenAt, file_text: &'static str, left: &str, given: &'static str) {
+    let case = format!("{job:?} {at:?} {file_text:?} {given:?}");
+    let before = "one\ntwo";
+    let typed = Some((text(left), given));
+    let mut world = World {
+        format: &MarkedLines,
+        lands: Some(0),
+        ..World::new(text(file_text), &[(p1(), before)])
+    };
+    match at {
+        GivenAt::View => world.typed = Mutex::new(typed.into_iter().collect()),
+        GivenAt::Lock => {
+            world.stale = Mutex::new(STALE_TRIES);
+            world.typed_at_lock = Mutex::new(typed);
+        }
+        GivenAt::Slot => {
+            world.slot = Some((slot_row(BASE), file_text));
+            world.person_types(typed);
+        }
+    }
+    let last = record_at(file(), p1(), BASE);
+    let end = world.run(job, Some(&last));
+    assert_eq!(end.failed, None, "{case}");
+    assert!(world.page_now.lock().expect("no panic").is_some(), "{case}");
+    let after = end.after.as_ref().map(|after| records(&after.changes));
+    let known = match after.as_deref() {
+        Some([.., new]) => (*new).clone(),
+        _ => last,
+    };
+    let write = end.opened.as_ref().and_then(|r| r.open_write.as_ref());
+    let on_disk = match write.map(|write| &write.change) {
+        Some(FileChange::Exchange { text, .. }) => &**text,
+        _ => left,
+    };
+    let next = World {
+        format: &MarkedLines,
+        lands: Some(0),
+        ..World::new(text(on_disk), &[(p1(), given)])
+    };
+    let next_end = next.run(Job::TakeIn(file()), Some(&known));
+    let applied = [&world, &next].map(|w| w.applied.lock().expect("no panic").clone());
+    let landed = match at {
+        GivenAt::View | GivenAt::Slot => &applied[..],
+        // The store refused the first ones.
+        GivenAt::Lock => &[applied[0][STALE_TRIES..].to_vec(), applied[1].clone()],
+    };
+    let went = (landed.iter().flatten().flat_map(|change| &change.writes))
+        .any(|write| matches!(write, BlockWrite::Delete(id) if *id != p1()));
+    let word = given.lines().last().expect("a line");
+    let kept = [&world, &next]
+        .iter()
+        .any(|w| (w.copies.lock().expect("no panic").iter()).any(|copy| copy.contains(word)));
+    assert!(!went || kept, "{case}: {end:?} then {next_end:?}");
+}
+
+/// The file is read before the store, so a line that is equal in both can have
+/// gone from the file before Holon got it.
+fn given_while_the_job_waits(job: Job, at: GivenAt) {
+    let added = "page block:p1\none {l}\ntwo {m}\nthree {n}";
+    given_to_holon(job.clone(), at, EDITED, LESS, "one\nother");
+    given_to_holon(job, at, added, BASE, "one\ntwo\nthree");
+}
+
+#[test]
+fn a_word_that_goes_from_the_file_to_holon_during_a_take_in_stands() {
+    given_while_the_job_waits(Job::TakeIn(file()), GivenAt::View);
+}
+
+#[test]
+fn a_word_that_goes_from_the_file_to_holon_during_a_write_stands() {
+    given_while_the_job_waits(Job::WriteOut(p1()), GivenAt::View);
+}
+
+#[test]
+fn a_word_that_goes_from_the_file_to_holon_beside_its_slot_stands() {
+    given_while_the_job_waits(Job::TakeSlot(SlotName("slot".into())), GivenAt::Slot);
+}
+
+#[test]
+fn a_word_that_goes_from_the_file_to_holon_before_the_lock_stands() {
+    given_to_holon(
+        Job::TakeIn(file()),
+        GivenAt::Lock,
+        EDITED,
+        LESS,
+        "one\nother",
+    );
+    let both = "page block:p1\nnew {l}\nother {m}";
+    let left = "page block:p1\nnew {l}";
+    given_to_holon(Job::TakeIn(file()), GivenAt::Lock, both, left, "one\nother");
+}
+
+/// The second look is for the one job that finds the lines equal: the next one
+/// reads the file once.
+#[test]
+fn a_file_that_does_not_change_is_read_two_times_only_when_its_lines_became_equal() {
+    for job in [Job::TakeIn(file()), Job::WriteOut(p1())] {
+        let world = World {
+            format: &MarkedLines,
+            lands: Some(0),
+            ..World::new(text(EDITED), &[(p1(), "one\nother")])
+        };
+        let last = record_at(file(), p1(), BASE);
+        let end = world.run(job.clone(), Some(&last));
+        let [new] = records(changes(&end))[..] else {
+            panic!("{job:?}: {end:?}")
+        };
+        assert_eq!(known_text(&new.base).as_deref(), Some(EDITED), "{job:?}");
+        assert_eq!(*world.own_reads.lock().expect("no panic"), 2, "{job:?}");
+        let again = world.run(job.clone(), Some(new));
+        assert!(again.failed.is_none(), "{job:?}: {again:?}");
+        assert_eq!(*world.own_reads.lock().expect("no panic"), 3, "{job:?}");
+    }
+}
+
+/// The page has each text of the file as soon as the job read it, and the file
+/// has the next one then.
+#[test]
+fn a_job_ends_without_a_change_when_the_page_follows_its_file_in_each_round() {
+    let file_text = |n: usize| [EDITED, "page block:p1\none {l}\nthird {m}"][n % 2];
+    let page_text = |n: usize| ["one\nother", "one\nthird"][n % 2];
+    for changes_seen in 0..=READ_ROUNDS {
+        let typed = (0..changes_seen).map(|n| (text(file_text(n + 1)), page_text(n)));
+        let last = (text(file_text(changes_seen)), page_text(changes_seen));
+        let world = World {
+            format: &MarkedLines,
+            lands: Some(0),
+            typed: Mutex::new(typed.chain([last]).collect()),
+            ..World::new(text(EDITED), &[(p1(), "one\ntwo")])
+        };
+        let record = record_at(file(), p1(), BASE);
+        let end = world.run(Job::TakeIn(file()), Some(&record));
+        let reads = *world.own_reads.lock().expect("no panic");
+        if changes_seen == READ_ROUNDS {
+            assert!(end.failed.is_some() && end.after.is_none(), "{end:?}");
+            assert_eq!(world.calls.lock().expect("no panic")[..], [""; 0]);
+            assert_eq!(reads, 2 * READ_ROUNDS);
+            continue;
+        }
+        let [new] = records(changes(&end))[..] else {
+            panic!("{changes_seen}: {end:?}")
+        };
+        assert_eq!(
+            known_text(&new.base).as_deref(),
+            Some(file_text(changes_seen)),
+            "{changes_seen}"
+        );
+        assert_eq!(reads, 2 * (changes_seen + 1), "{changes_seen}");
+    }
 }

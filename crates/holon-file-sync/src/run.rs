@@ -2,6 +2,7 @@
 //! and the tests both call [`carry_out`], so neither has a copy of a job.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -25,6 +26,7 @@ use crate::decide::Needs;
 use crate::decide::Other;
 use crate::decide::Plan;
 use crate::decide::TookOff;
+use crate::decide::answer_ends_texts;
 use crate::decide::answer_is_late;
 #[cfg(not(test))]
 use crate::decide::conclude;
@@ -42,6 +44,7 @@ use crate::decide::row_of_slot;
 use crate::decide::shown;
 use crate::decide::slot_lost_id;
 use crate::decide::slot_row;
+use crate::decide::slot_was_read;
 use crate::decide::takes_in;
 use crate::file_port::DiskSeen;
 use crate::file_port::Failure;
@@ -49,8 +52,10 @@ use crate::file_port::FileChange;
 use crate::file_port::FileEnd;
 use crate::file_port::FilePort;
 use crate::file_port::KeptCopy;
+use crate::file_port::Scope;
 use crate::file_port::SlotName;
 use crate::file_port::SlotSeen;
+use crate::lines;
 use crate::format::Format;
 use crate::format::Merge;
 use crate::job::End;
@@ -67,8 +72,11 @@ use crate::record::FileRecord;
 use crate::record::FollowPort;
 use crate::record::Hidden;
 use crate::record::KeptRow;
+use crate::record::LineMark;
 use crate::record::LineNote;
 use crate::record::NoFile;
+use crate::record::Row;
+use crate::record::OtherMarks;
 use crate::record::Overruled;
 use crate::record::RecordChange;
 use crate::record::RecordPort;
@@ -86,13 +94,13 @@ use crate::store_port::StoreDoc;
 use crate::store_port::StorePort;
 use crate::store_port::StoreVersion;
 use crate::store_port::StoreView;
+use crate::store_port::StoredBlock;
 use crate::store_port::Wants;
 use crate::types::ChangeNo;
 use crate::types::FileKey;
 use crate::types::LineId;
 use crate::types::PageId;
 use crate::types::Reason;
-#[cfg(test)]
 use crate::types::Shown;
 use crate::types::Stamp;
 use crate::types::TextHash;
@@ -185,8 +193,23 @@ struct JobRun<'p> {
     marked_title: Option<String>,
     /// See [`Facts::proven`].
     proven: BTreeMap<LineId, bool>,
+    /// See [`Facts::written`].
+    written: Vec<StoredBlock>,
+    /// See [`Facts::brought`].
+    brought: Vec<StoredBlock>,
+    /// See [`crate::job::Unsure::hidden`].
+    hidden: Arc<BTreeMap<LineId, Hidden>>,
+    /// Only the rows that a save has really written.
+    saved_hidden: Vec<Hidden>,
+    /// The lines of [`Plan::met`] after which the file still had its text.
+    looked: BTreeSet<LineId>,
     /// The marks of the store change that the store has, or can have.
     changed: Option<Marks>,
+    /// The take-in of another file brings the page of this text as a line: the
+    /// net starts this job again after a time.
+    line_comes: bool,
+    /// The end of the record at a path that the titles do not give any more.
+    left_path: Option<RecordChange>,
 }
 
 /// What `decide` gave under the lock, with the view it saw.
@@ -225,6 +248,19 @@ fn named_by(
     }
     let unsure = given.unsure.lock().expect("no panic holds it");
     records.retain(|record| !unsure.stopped.contains(&record.file));
+    drop(unsure);
+    // Its file got the text of another page before the line could come in.
+    if planted_faults::fault!(
+        "holon-file-sync::a-line-that-holon-deleted-from-a-replaced-page-comes-back-without-a-note",
+        true,
+        false
+    ) {
+        let rows = given.without_file.values();
+        let replaced = rows.filter(|row| matches!(row.why, WhyNoFile::Replaced { .. }));
+        records.extend(replaced.map(|row| {
+            Arc::new(crate::decide::record_of_going(row, &row.base_file))
+        }));
+    }
     records
 }
 
@@ -269,6 +305,7 @@ impl<'p> JobRun<'p> {
         Self {
             marked_title,
             own_record: given.record.clone(),
+            hidden: given.hidden.clone(),
             begun,
             job,
             given,
@@ -280,7 +317,13 @@ impl<'p> JobRun<'p> {
             others: BTreeMap::new(),
             name_refused: None,
             proven: BTreeMap::new(),
+            written: Vec::new(),
+            brought: Vec::new(),
+            saved_hidden: Vec::new(),
+            looked: BTreeSet::new(),
             changed: None,
+            line_comes: false,
+            left_path: None,
         }
     }
 
@@ -289,14 +332,17 @@ impl<'p> JobRun<'p> {
             Ok(mut after) => {
                 // The version in the record of a first write is on the disk,
                 // and the net does not know it.
-                if self.given.record != self.own_record && !after.changes.is_empty() {
+                if self.given.read_record.is_some() && self.end.read_before.is_some() {
+                    self.keep_the_sync(&mut after);
+                } else if self.given.record != self.own_record && !after.changes.is_empty() {
                     after.store.get_or_insert((StoreDoc::Global, ChangeNo(0)));
                 }
+                after.changes.extend(self.left_path.take());
                 let others = std::mem::take(&mut self.others);
                 (after.seen).extend(others.into_iter().map(|(file, other)| (file, other.now)));
                 self.end.after = Some(after);
             }
-            Err(_) if self.end.asks_path.is_some() => {}
+            Err(_) if self.end.asks_path.is_some() || self.line_comes => {}
             Err(reason) => self.end.failed = Some(reason),
         }
         self.take_marks_back();
@@ -305,10 +351,13 @@ impl<'p> JobRun<'p> {
             (file.expect("the job read the file at this path"), disk)
         });
         let others = self.end.after.iter().flat_map(|after| &after.seen);
+        let reads = self.end.reads.iter().map(|(file, shown)| (file, shown));
         self.end.names = own
             .chain(others.map(|(file, disk)| (file, disk)))
-            .filter_map(|(file, disk)| {
-                let text = &shown(disk)?.text;
+            .filter_map(|(file, disk)| Some((file, shown(disk)?)))
+            .chain(reads)
+            .filter_map(|(file, shown)| {
+                let text = &shown.text;
                 let names = names_of(self.ports.format, file, text);
                 Some((TextHash::of(text), names))
             })
@@ -341,6 +390,8 @@ impl<'p> JobRun<'p> {
                 return;
             }
         };
+        self.end.line_out_of_reach = (view.lines.values())
+            .any(|line| matches!(line, LineNow::NotLoaded | LineNow::NotReachable(_)));
         self.end.page_seen = Some(PageSeen {
             page: page.clone(),
             absent: matches!(seen, PageView::Absent),
@@ -361,7 +412,11 @@ impl<'p> JobRun<'p> {
     }
 
     fn not_begun(&self) {
-        *self.given.begun.lock().expect("no panic holds it") = self.begun.clone();
+        let mut begun = self.given.begun.lock().expect("no panic holds it");
+        *begun = Begun {
+            hidden: std::mem::take(&mut begun.hidden),
+            ..self.begun.clone()
+        };
     }
 
     /// Before each call that changes something: after the time limit the texts
@@ -380,13 +435,14 @@ impl<'p> JobRun<'p> {
 
     async fn run(&mut self) -> Result<After, Reason> {
         let mut tries = 0;
+        let mut rounds = 0;
         loop {
             let Read {
                 disk,
                 path,
                 needs,
                 view,
-                plan,
+                mut plan,
             } = self.read().await?;
             self.end.slot_moved = self.newer_than_other_slot(&disk);
             if self.end.slot_moved.is_some() {
@@ -403,7 +459,46 @@ impl<'p> JobRun<'p> {
                     _ => Ok(After::default()),
                 };
             }
+            self.end.home_went = self.home_that_went(&plan);
+            if let Some((home, _)) = &self.end.home_went {
+                return Err(Reason(format!("{} went a moment ago", home.as_str())));
+            }
             let act = plan.act.clone();
+            if let Act::Store(_) = &act
+                && let Some((page, comes)) = planted_faults::fault!(
+                    "holon-file-sync::a-text-of-a-file-that-went-makes-a-page-beside-its-line",
+                    self.page_is_line_in_file(&disk, &view),
+                    None
+                )
+            {
+                if planted_faults::fault!(
+                    "holon-file-sync::a-text-that-was-read-waits-for-a-line-that-never-comes",
+                    comes,
+                    true
+                ) {
+                    self.line_comes = true;
+                    return Err(Reason("the page of the text comes as a line".to_string()));
+                }
+                if self.other_file_shows_all(&disk, &page) {
+                    // Decided: without this the text starts its take-in for ever.
+                    return Ok(planted_faults::fault!(
+                        "holon-file-sync::a-text-that-was-read-waits-for-ever-beside-a-file-that-shows-it",
+                        After {
+                            store: Some((StoreDoc::Global, ChangeNo(0))),
+                            ..After::default()
+                        },
+                        After::default()
+                    ));
+                }
+                let copy = KeptCopy {
+                    beside: path,
+                    page,
+                    text: shown(&disk).expect("it names a page").text.clone(),
+                    lost: Vec::new(),
+                };
+                self.keep(&[copy]).await?;
+                return Ok(After::default());
+            }
             if let Act::File(change) = &act
                 && Some(change.path()) != path.as_ref()
             {
@@ -417,7 +512,24 @@ impl<'p> JobRun<'p> {
                     "the title of the page changes all the time".to_string(),
                 ));
             }
+            plan.copies.extend(planted_faults::fault!(
+                "holon-file-sync::a-text-that-was-read-waits-for-a-damaged-page-without-its-record",
+                self.new_text_of_damaged_page(&disk, &view, &plan),
+                None
+            ));
+            plan.copies.extend(self.text_of_old_home(&disk, &plan));
+            if let Some(refusal) = &plan.marks.refusal {
+                let copy = self.refused_text_that_went(&disk, &refusal.cause, refusal.saw, &needs);
+                plan.copies.extend(copy);
+            }
+            let ended = self.texts_that_end(&disk, &view, &mut plan);
             self.keep(&plan.copies).await?;
+            self.end.texts_ended = ended;
+            if self.second_file_went(&plan) {
+                plan.marks.refusal = None;
+                plan.marks.waits.clear();
+                plan.marks.ends = true;
+            }
             match act {
                 Act::Nothing => {
                     let refusal = plan.marks.refusal.clone();
@@ -458,6 +570,9 @@ impl<'p> JobRun<'p> {
                     return self.owe_removal(plan, &disk, &view).await;
                 }
                 Act::Store(change) => {
+                    if self.hears_of_pastes(&plan.marks.deleted) {
+                        continue;
+                    }
                     let marks = plan.marks.clone();
                     let late = planted_faults::fault!(
                         "holon-file-sync::the-values-of-a-deleted-line-are-saved-after-the-store-change",
@@ -474,7 +589,7 @@ impl<'p> JobRun<'p> {
                     };
                     self.mark(&disk, &first).await?;
                     self.applying(Some(taken_text(&disk)));
-                    begins(&self.given, &change, &plan);
+                    begins(&self.given, &change, &plan, &disk);
                     self.go_on()?;
                     let applied = self.ports.store.apply(change).await;
                     if matches!(applied, Ok(Applied::Stale(_) | Applied::Never(_))) {
@@ -499,10 +614,65 @@ impl<'p> JobRun<'p> {
                     ) {
                         return Ok(After::default());
                     }
-                    return self.under_lock(disk, needs).await;
+                    if let Some(after) = self.under_lock(disk, needs).await? {
+                        return Ok(after);
+                    }
+                    rounds += 1;
+                    if rounds == READ_ROUNDS {
+                        return Err(Reason("the file changes all the time".to_string()));
+                    }
                 }
             }
         }
+    }
+
+    /// A listing has to say first if a placeholder stands for it.
+    fn home_that_went(&self, plan: &Plan) -> Option<(FileKey, DiskSeen)> {
+        let home = (plan.marks.takes_over.as_ref()).filter(|_| {
+            matches!(self.job, Job::TakeIn(_))
+                && planted_faults::fault!(
+                    "holon-file-sync::a-copy-takes-the-page-of-a-file-that-went-since-its-last-look",
+                    self.given.home_was_there,
+                    false
+                )
+        })?;
+        let now = &self.others.get(home)?.now;
+        matches!(now, DiskSeen::Gone(_)).then(|| (home.clone(), now.clone()))
+    }
+
+    /// Whether a look found one of these lines in a file that this job does not
+    /// know of. From now on the job knows it.
+    fn hears_of_pastes(&mut self, deleted: &BTreeSet<LineId>) -> bool {
+        let own = self.given.record.as_ref().map(|r| r.file.clone());
+        let unsure = self.given.unsure.lock().expect("no panic holds it");
+        let mut new = Vec::new();
+        for line in deleted {
+            for file in unsure.shown.get(line).into_iter().flatten() {
+                let row = Row::OnDisk(file.clone());
+                let known = (self.given.holders.get(line)).is_some_and(|rows| rows.contains(&row));
+                if !known && own.as_ref() != Some(file) {
+                    let record = unsure.shown_records.get(file).cloned();
+                    new.push((line.clone(), row, file.clone(), record));
+                }
+            }
+        }
+        drop(unsure);
+        if planted_faults::fault!(
+            "holon-file-sync::a-line-goes-that-a-look-found-in-another-file-since-the-start-of-the-job",
+            new.is_empty(),
+            true
+        ) {
+            return false;
+        }
+        for (line, row, file, record) in new {
+            let holders = Arc::make_mut(&mut self.given.holders);
+            holders.entry(line).or_default().insert(row);
+            if let Some(record) = record {
+                let records = Arc::make_mut(&mut self.given.records);
+                records.entry(file).or_insert(record);
+            }
+        }
+        true
     }
 
     /// The text names another page than the last look, and the net told the job
@@ -515,6 +685,10 @@ impl<'p> JobRun<'p> {
             return false;
         };
         let names = |text: &str| names_of(self.ports.format, file, text);
+        // The cut can be in the id.
+        if self.cut_that_went().is_some() {
+            return false;
+        }
         let page = match names(&text.text) {
             Names::Page(Some(page)) => page,
             Names::Page(None) => {
@@ -581,8 +755,9 @@ impl<'p> JobRun<'p> {
         Err(Reason("the file changes all the time".to_string()))
     }
 
-    /// `None`: the file changed while other files were read.
+    /// `None`: the file changed while other files or the store were read.
     async fn read_once(&mut self) -> Result<Option<Read>, Reason> {
+        self.leave_refused_path().await?;
         let mut record = self.given.record.clone();
         planted_faults::fault!(
             "holon-file-sync::a-changed-file-is-decided-with-an-old-text-of-another-file",
@@ -602,14 +777,26 @@ impl<'p> JobRun<'p> {
             };
             self.given.record = record.clone();
         }
+        if self.given.read_record.is_some() {
+            record = planted_faults::fault!(
+                "holon-file-sync::a-text-that-holon-wrote-over-is-compared-with-the-new-text",
+                (self.given.read_record.clone()).filter(|_| self.end.read_before.is_some()),
+                None
+            )
+            .or_else(|| self.own_record.clone());
+            self.given.record = record.clone();
+        }
         if path.is_some() {
-            self.end.seen = Some(disk.clone());
+            if self.end.read_before.is_none() {
+                self.end.seen = Some(disk.clone());
+            }
             self.end.path = path.clone();
         }
         self.end.slot_unread = match (&self.job, &disk) {
             (Job::TakeSlot(_), DiskSeen::Unreadable(reason)) => Some(reason.clone()),
             _ => None,
         };
+        self.end.slot_gone = matches!((&self.job, &disk), (Job::TakeSlot(_), DiskSeen::Gone(_)));
         let mut view = StoreView {
             pages: Vec::new(),
             lines: BTreeMap::new(),
@@ -619,12 +806,26 @@ impl<'p> JobRun<'p> {
         };
         let mut needs = Needs::default();
         loop {
+            // After the answer of the store: it can have them by then.
+            self.written = written_beside(&self.given);
+            self.brought = brought_beside(&self.given, &disk);
+            self.hidden = hidden_beside(&self.given, &view);
             let more = match decide(&self.job, &self.facts(&disk, record.as_deref(), &view)) {
                 Decision::More(more) => more,
                 Decision::Plan(plan) => {
                     if self.prove(&plan, &disk, &view, &needs).await? {
                         continue;
                     }
+                    self.looked.clear();
+                    if planted_faults::fault!(
+                        "holon-file-sync::a-line-that-both-sides-changed-alike-is-synced-without-a-second-look",
+                        true,
+                        false
+                    ) && !self.still_shows(&plan, &disk).await?
+                    {
+                        return Ok(None);
+                    }
+                    self.end.tail_waits = plan.marks.tail_waits;
                     return Ok(Some(Read {
                         disk,
                         path,
@@ -637,7 +838,7 @@ impl<'p> JobRun<'p> {
             assert_ne!(more, needs, "the facts lack what was asked for");
             if !more.files.is_empty() {
                 for file in &more.files {
-                    let now = self.ports.files.read(file).await;
+                    let now = self.look(file).await;
                     let home = self.given.home.as_ref().filter(|h| h.file == *file);
                     let record = (home.and_then(|h| h.record.as_ref()))
                         .or_else(|| self.given.records.get(file))
@@ -651,8 +852,8 @@ impl<'p> JobRun<'p> {
                 ) {
                     // A line that goes from the one to the other can be in none
                     // of the texts of the first look.
-                    for (file, other) in &self.others {
-                        if self.ports.files.read(file).await != other.now {
+                    for file in &more.files {
+                        if self.look(file).await != self.others[file].now {
                             return Ok(None);
                         }
                     }
@@ -672,6 +873,13 @@ impl<'p> JobRun<'p> {
             needs = more;
             let fresh = self.ports.store.view(&needs.store).await.map_err(unknown)?;
             self.saw(&needs.store.pages[0], &fresh);
+            for (page, seen) in needs.store.pages.iter().zip(&fresh.pages) {
+                if matches!(seen, PageView::Loaded { .. } | PageView::Absent) {
+                    self.end.unread.remove(page);
+                } else {
+                    self.end.unread.insert(page.clone());
+                }
+            }
             if matches!(fresh.pages[0], PageView::Loaded { .. }) {
                 self.beside(&needs.store.pages[0], &disk);
             }
@@ -695,6 +903,26 @@ impl<'p> JobRun<'p> {
         }
     }
 
+    /// A line that the file lost after the read would go from the store as an
+    /// old one, though the user gave it to Holon after that.
+    async fn still_shows(&mut self, plan: &Plan, disk: &DiskSeen) -> Result<bool, Reason> {
+        if plan.met.is_subset(&self.looked) {
+            return Ok(true);
+        }
+        let record = self.given.record.clone();
+        let had_gone = self.end.read_before.is_some();
+        let same_text = self.read_own(&record).await?.0 == *disk;
+        // `read_own` gives the text that was read before for a file that went.
+        let shows = same_text
+            && planted_faults::fault!(
+                "holon-file-sync::a-file-that-went-since-the-plan-still-shows-its-text",
+                self.end.read_before.is_some() == had_gone,
+                true
+            );
+        self.looked.extend(plan.met.iter().cloned());
+        Ok(shows)
+    }
+
     /// `true`: the store told more about the lines of `plan`, so it is made
     /// again.
     async fn prove(
@@ -708,7 +936,7 @@ impl<'p> JobRun<'p> {
             let facts = self.facts(disk, self.given.record.as_deref(), view);
             let records = named_by(&self.given, plan, disk, self.ports.format);
             let records = records.iter().map(|record| &**record);
-            proofs_wanted(plan, &facts, &needs.store.pages, records)
+            proofs_wanted(&self.job, plan, &facts, &needs.store.pages, records)
         };
         for (_, wants) in &wants {
             let seen = self.ports.store.view(wants).await.map_err(unknown)?;
@@ -739,7 +967,7 @@ impl<'p> JobRun<'p> {
             return;
         }
         let homes = self.given.homes.lock().expect("no panic holds it");
-        let new: Vec<_> = (other_pages(view).iter())
+        let new: Vec<_> = (other_pages(view, &Default::default()).iter())
             .filter(|page| {
                 !self
                     .given
@@ -754,6 +982,307 @@ impl<'p> JobRun<'p> {
             let records = Arc::make_mut(&mut self.given.records);
             records.extend(new.into_iter().map(|r| (r.file.clone(), r)));
         }
+        self.hear_of_slots(view);
+    }
+
+    /// A text that came off a page that lost its line since the start of the job
+    /// tells an old text of this line from an edit.
+    fn hear_of_slots(&mut self, view: &StoreView) {
+        let slots = self.given.slots_of_pages.lock().expect("no panic holds it");
+        let new: Vec<SlotRow> = (other_pages(view, &Default::default()).iter())
+            .filter_map(|page| slots.get(page))
+            .flat_map(|of_page| of_page.values())
+            .filter(|row| self.given.holder_slots.iter().all(|known| known.name != row.name))
+            .cloned()
+            .collect();
+        drop(slots);
+        if planted_faults::fault!(
+            "holon-file-sync::a-take-in-does-not-hear-of-the-slots-of-a-page-that-lost-its-line",
+            new.is_empty(),
+            true
+        ) {
+            return;
+        }
+        let mut rows = [&self.given.holder_slots[..], &new].concat();
+        rows.sort_by_key(|row| row.came_off.0);
+        self.given.holder_slots = rows.into();
+    }
+
+    /// The text that was taken in is older than the write of Holon that made the
+    /// record, so the text of that write stays the last common one.
+    fn keep_the_sync(&self, after: &mut After) {
+        let own = self.own_record.as_ref().expect("Holon wrote the file");
+        for change in &mut after.changes {
+            let RecordChange::Record(next) = change else { continue };
+            if next.file != own.file || next.page != own.page {
+                continue;
+            }
+            *next = planted_faults::fault!(
+                "holon-file-sync::a-text-that-holon-wrote-over-is-the-next-last-sync",
+                Arc::new(FileRecord {
+                    refusal: next.refusal.clone(),
+                    waits: next.waits.clone(),
+                    owes: next.owes.clone(),
+                    ..FileRecord::clone(own)
+                }),
+                next.clone()
+            );
+        }
+    }
+
+    async fn look(&mut self, file: &FileKey) -> DiskSeen {
+        let disk = self.ports.files.read(file).await;
+        if let DiskSeen::Text(shown) = &disk {
+            self.end.reads.push((file.clone(), shown.clone()));
+        }
+        disk
+    }
+
+    /// The job decided on a text that it read before, and the second file of the
+    /// page is gone now: there is nothing to refuse.
+    fn second_file_went(&self, plan: &Plan) -> bool {
+        let gone = planted_faults::fault!(
+            "holon-file-sync::a-second-file-that-is-still-there-is-not-told",
+            self.end.read_before.is_some() && matches!(self.end.seen, Some(DiskSeen::Gone(_))),
+            true
+        );
+        matches!(self.job, Job::TakeIn(_))
+            && self.own_record.as_ref().is_none_or(|r| r.only_refused())
+            && matches!(&plan.marks.refusal, Some(r) if matches!(r.cause, Cause::SecondFile { .. }))
+            && planted_faults::fault!(
+                "holon-file-sync::a-second-file-that-went-before-its-take-in-is-told",
+                gone,
+                false
+            )
+    }
+
+    /// The path does not show the text any more, no record holds it, and nobody
+    /// knows when its page can be read again. A second file of the page goes
+    /// with its words.
+    fn new_text_of_damaged_page(
+        &self,
+        disk: &DiskSeen,
+        view: &StoreView,
+        plan: &Plan,
+    ) -> Option<KeptCopy> {
+        self.end.read_before.as_ref()?;
+        let refusal = plan.marks.refusal.as_ref();
+        if planted_faults::fault!(
+            "holon-file-sync::a-second-file-of-a-damaged-page-that-goes-is-kept",
+            refusal.is_some_and(|r| matches!(r.cause, Cause::SecondFile { .. })),
+            false
+        ) {
+            return None;
+        }
+        let (Job::TakeIn(file), Some(shown)) = (&self.job, shown(disk)) else {
+            return None;
+        };
+        let PageView::Damaged { .. } = view.pages.first()? else {
+            return None;
+        };
+        let Names::Page(Some(page)) = names_of(self.ports.format, file, &shown.text) else {
+            return None;
+        };
+        let known = |r: &Arc<FileRecord>| r.page == page && !r.only_refused();
+        (!self.own_record.as_ref().is_some_and(known)).then(|| KeptCopy {
+            beside: Some(file.clone()),
+            page,
+            text: shown.text.clone(),
+            lost: Vec::new(),
+        })
+    }
+
+    /// See [`JobEnd::texts_ended`]. Adds the kept copies that these texts need.
+    fn texts_that_end(&self, disk: &DiskSeen, view: &StoreView, plan: &mut Plan) -> Vec<Shown> {
+        let facts = self.facts(disk, self.given.record.as_deref(), view);
+        let texts = &self.given.texts_answered;
+        if !answer_ends_texts(&self.job, texts, &mut plan.copies, &facts) {
+            return Vec::new();
+        }
+        texts.clone()
+    }
+
+    /// A copy got the page after the read, and the file went before its text was
+    /// taken in. No file and no page has the words that the copy lacks.
+    fn text_of_old_home(&self, disk: &DiskSeen, plan: &Plan) -> Option<KeptCopy> {
+        self.end.read_before.as_ref()?;
+        let (Job::TakeIn(file), Some(shown)) = (&self.job, shown(disk)) else {
+            return None;
+        };
+        let refusal = plan.marks.refusal.as_ref()?;
+        let Cause::SecondFile { home } = &refusal.cause else {
+            return None;
+        };
+        let there = self.others.get(home).and_then(|other| self::shown(&other.now));
+        let lacks = |line: &str| there.is_none_or(|s| s.text.lines().all(|l| l != line));
+        let is_news = planted_faults::fault!(
+            "holon-file-sync::a-text-that-the-copy-with-its-page-shows-is-kept",
+            shown.text.lines().any(lacks)
+                && planted_faults::fault!(
+                    "holon-file-sync::a-text-is-kept-though-its-copy-has-each-word-in-the-same-line",
+                    !there.is_some_and(|s| self.has_each_word(file, &s.text, &shown.text)),
+                    true
+                ),
+            true
+        );
+        let is_kept = planted_faults::fault!(
+            "holon-file-sync::the-text-of-a-file-goes-when-a-copy-got-its-page",
+            self.given.read_at_old_home && is_news,
+            false
+        );
+        let Names::Page(Some(page)) = names_of(self.ports.format, file, &shown.text) else {
+            return None;
+        };
+        is_kept.then(|| KeptCopy {
+            beside: Some(file.clone()),
+            page,
+            text: shown.text.clone(),
+            lost: Vec::new(),
+        })
+    }
+
+    /// `copy` has each line of `text` with its words and values, and can have
+    /// more.
+    fn has_each_word(&self, file: &FileKey, copy: &str, text: &str) -> bool {
+        let format = self.ports.format;
+        let (Ok(copy), Ok(text)) = (format.parse(file, copy), format.parse(file, text)) else {
+            return false;
+        };
+        let has = |line: &StoredBlock| {
+            (copy.blocks.iter().filter(|b| b.block.id == line.block.id)).any(|b| {
+                planted_faults::fault!(
+                    "holon-file-sync::a-text-goes-when-its-copy-has-the-line-without-its-word",
+                    crate::moves::has_all_of(b, line, &|name| format.is_layout(name)),
+                    true
+                )
+            })
+        };
+        text.without_id.is_empty() && text.blocks.iter().all(has)
+    }
+
+    /// The path does not show the refused text any more, and the record of the
+    /// refusal has only its hash. A second file of the page goes with its words.
+    fn refused_text_that_went(
+        &self,
+        disk: &DiskSeen,
+        cause: &Cause,
+        saw: Option<TextHash>,
+        needs: &Needs,
+    ) -> Option<KeptCopy> {
+        self.end.read_before.as_ref()?;
+        let (Job::TakeIn(file), Some(shown)) = (&self.job, shown(disk)) else {
+            return None;
+        };
+        if matches!(cause, Cause::SecondFile { .. }) || saw != Some(TextHash::of(&shown.text)) {
+            return None;
+        }
+        let synced = self.own_record.as_ref().and_then(|r| crate::decide::synced_text(r));
+        let is_synced = |line: &str| {
+            (synced.as_ref()).is_some_and(|text| text.lines().any(|old| old == line))
+        };
+        let is_kept = planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-read-goes-when-it-is-refused-after-its-file-went",
+            (shown.text.lines()).any(|line| !line.trim().is_empty() && !is_synced(line)),
+            false
+        );
+        is_kept.then(|| KeptCopy {
+            beside: Some(file.clone()),
+            page: needs.store.pages[0].clone(),
+            text: shown.text.clone(),
+            lost: Vec::new(),
+        })
+    }
+
+    /// Another file shows each line of this text with the same words and values.
+    fn other_file_shows_all(&self, disk: &DiskSeen, page: &PageId) -> bool {
+        let (Job::TakeIn(own), Some(text)) = (&self.job, shown(disk)) else {
+            return false;
+        };
+        let Ok(parsed) = self.ports.format.parse(own, &text.text) else {
+            return false;
+        };
+        planted_faults::fault!(
+            "holon-file-sync::the-words-of-a-file-that-went-beside-its-line-go-without-a-copy",
+            parsed.without_id.is_empty()
+                && self.others.iter().any(|(at, other)| {
+                    let there = shown(&other.now)
+                        .and_then(|now| self.ports.format.parse(at, &now.text).ok());
+                    there.is_some_and(|there| {
+                        there.blocks.iter().any(|b| b.block.id == *page)
+                            && (parsed.blocks.iter().filter(|b| b.block.id != *page))
+                                .all(|b| there.blocks.iter().any(|t| t.block == b.block))
+                    })
+                }),
+            true
+        )
+    }
+
+    /// The page of a text of a file that went, when the store does not have it as
+    /// a page and another file shows it as a line. `true`: the take-in of that file can
+    /// still bring the line. A file that cannot be read brings none, and one
+    /// that waits itself can wait for this text.
+    fn page_is_line_in_file(&self, disk: &DiskSeen, view: &StoreView) -> Option<(PageId, bool)> {
+        let (Job::TakeIn(file), Some(DiskSeen::Gone(_)), Some(_), None, Some(PageView::Absent)) = (
+            &self.job,
+            &self.end.seen,
+            &self.end.read_before,
+            &self.own_record,
+            view.pages.first(),
+        ) else {
+            return None;
+        };
+        let Names::Page(Some(page)) = names_of(self.ports.format, file, &shown(disk)?.text) else {
+            return None;
+        };
+        let line = page.clone();
+        let is_line = matches!(
+            view.lines.get(&line),
+            Some(LineNow::Here(_) | LineNow::Elsewhere { .. })
+        );
+        let comes = |(at, other): (&FileKey, &Other)| match shown(&other.now) {
+            Some(now) => {
+                let shows = match self.ports.format.parse(at, &now.text) {
+                    Ok(parsed) => {
+                        parsed.page.as_ref() != Some(&page)
+                            && parsed.blocks.iter().any(|b| b.block.id == line)
+                    }
+                    Err(_) => self.ports.format.ids_in(&now.text).contains(&line),
+                };
+                let is_decided = other.record.as_ref().is_some_and(|record| {
+                    // With an open save `record` is the one before it.
+                    let is_synced = known_text(&record.base)
+                        .is_some_and(|base| *base == *now.text)
+                        && planted_faults::fault!(
+                            "holon-file-sync::a-file-with-an-open-save-is-decided",
+                            !self.given.unsaved.contains_key(at),
+                            true
+                        );
+                    let waits = planted_faults::fault!(
+                        "holon-file-sync::a-text-that-was-read-waits-for-a-file-that-waits",
+                        matches!(record.lines.get(&line), Some(LineMark::Waits { .. })),
+                        false
+                    );
+                    is_synced
+                        || waits
+                        || (record.refusal.as_ref())
+                            .is_some_and(|r| r.saw.is_none_or(|saw| saw == TextHash::of(&now.text)))
+                });
+                shows.then_some(!is_decided)
+            }
+            None => (!matches!(other.now, DiskSeen::Gone(_))
+                && (self.given.holders.get(&line))
+                    .is_some_and(|rows| rows.contains(&Row::OnDisk(at.clone()))))
+            .then_some(false),
+        };
+        let comes = self.others.iter().filter_map(comes).reduce(|a, b| a || b)?;
+        // The text can have a word for a line of the store, so it only waits.
+        let waits = comes
+            && planted_faults::fault!(
+                "holon-file-sync::a-text-of-a-file-that-went-makes-a-page-of-a-line-of-the-store",
+                true,
+                false
+            );
+        (!is_line || waits).then_some((page, comes))
     }
 
     /// The file that the job is about, and its path.
@@ -761,9 +1290,27 @@ impl<'p> JobRun<'p> {
         &mut self,
         record: &Option<Arc<FileRecord>>,
     ) -> Result<(DiskSeen, Option<FileKey>), Reason> {
-        Ok(match &self.job {
-            Job::TakeIn(file) | Job::Answer(Asked::File(file), _) => {
-                (self.ports.files.read(file).await, Some(file.clone()))
+        Ok(match &self.job.clone() {
+            Job::TakeIn(file) => {
+                let now = self.look(file).await;
+                // `seen` is what the last try of this job found there.
+                if planted_faults::fault!(
+                    "holon-file-sync::a-file-that-came-back-while-its-take-in-read-it-is-no-news",
+                    matches!(self.end.seen, Some(DiskSeen::Gone(_))) && shown(&now).is_some(),
+                    false
+                ) {
+                    self.given.came_back = true;
+                }
+                let before = self.text_read_before(file, &now);
+                self.end.read_before = before
+                    .as_ref()
+                    .and_then(shown)
+                    .map(|s| TextHash::of(&s.text));
+                self.end.seen = Some(now.clone());
+                (before.unwrap_or(now), Some(file.clone()))
+            }
+            Job::Answer(Asked::File(file), _) => {
+                (self.look(file).await, Some(file.clone()))
             }
             Job::TakeSlot(slot) => (self.ports.files.read_slot(slot).await, None),
             Job::WriteOut(page) | Job::PageLost(page) | Job::Answer(Asked::Page(page), _) => {
@@ -776,7 +1323,7 @@ impl<'p> JobRun<'p> {
                     _ => self.page_path(&page.clone()).await?,
                 };
                 match &path {
-                    Some(file) => (self.ports.files.read(file).await, path),
+                    Some(file) => (self.look(file).await, path),
                     // `decide` refuses or waits for such a page without a look
                     // at the disk.
                     None => (
@@ -786,6 +1333,48 @@ impl<'p> JobRun<'p> {
                 }
             }
         })
+    }
+
+    /// The text to take in first, when `now` is no text of its page.
+    fn text_read_before(&self, file: &FileKey, now: &DiskSeen) -> Option<DiskSeen> {
+        let before = self.given.read_before.as_ref()?;
+        let page_of = |text: &str| match names_of(self.ports.format, file, text) {
+            Names::Page(named) => Ok(named),
+            Names::Damaged(damage) => Err(damage),
+        };
+        // The net knows the page of a text that does not tell it.
+        let page = match page_of(&before.text) {
+            Ok(page) if !self.given.read_is_cut => page,
+            _ => self.given.look_named.clone(),
+        };
+        let other = match now {
+            DiskSeen::Gone(_) => true,
+            DiskSeen::Text(now) | DiskSeen::CutInLetter(now) => {
+                let written = self.own_record.as_deref().and_then(FileRecord::written_by_holon);
+                self.given.read_is_over
+                    && (written == Some(now.stamp)
+                        || planted_faults::fault!(
+                            "holon-file-sync::a-text-that-was-read-is-not-taken-in-beside-an-older-one",
+                            !now.ends(before),
+                            false
+                        ))
+                    || page_of(&now.text).is_ok_and(|named| {
+                        named != page && !before.is_first_part_of(now)
+                            || page.is_none() && now.text != before.text
+                    })
+            }
+            DiskSeen::Unreadable(_) | DiskSeen::FolderNotPresent => false,
+        };
+        other.then(|| match self.given.read_is_cut {
+            true => DiskSeen::CutInLetter(before.clone()),
+            false => DiskSeen::Text(before.clone()),
+        })
+    }
+
+    /// No program completes the letter of a cut text that is not at its path.
+    fn cut_that_went(&self) -> Option<(Stamp, TextHash)> {
+        let hash = self.end.read_before.filter(|_| self.given.read_is_cut)?;
+        Some((self.given.read_before.as_ref()?.stamp, hash))
     }
 
     /// The row of the slot is saved before the exchange, so only the file in
@@ -832,6 +1421,33 @@ impl<'p> JobRun<'p> {
                 TookOff::No
             }
         )
+    }
+
+    /// The disk made no file at the path of this record, so the file of the page
+    /// goes where its titles are now.
+    /// shortcut: titles that give no path keep the old record and its notice.
+    async fn leave_refused_path(&mut self) -> Result<(), Reason> {
+        let (Job::WriteOut(page), Some(record)) = (self.job.clone(), self.given.record.clone())
+        else {
+            return Ok(());
+        };
+        if !record.no_file_came() {
+            return Ok(());
+        }
+        let path = self.page_path(&page).await?;
+        if planted_faults::fault!(
+            "holon-file-sync::a-page-that-the-disk-refused-keeps-the-path-of-its-old-titles",
+            path.is_some_and(|path| path != record.file),
+            false
+        ) {
+            self.left_path = Some(RecordChange::End {
+                file: record.file.clone(),
+                page: record.page.clone(),
+            });
+            self.given.record = None;
+            self.own_record = None;
+        }
+        Ok(())
     }
 
     /// The path of a page without a record, from its titles.
@@ -900,32 +1516,50 @@ impl<'p> JobRun<'p> {
             slots: &self.given.slots,
             page_saved: self.given.page_saved,
             removed: &self.given.removed,
+            stood: &self.given.stood,
             record,
             no_file: self.given.no_file.as_ref(),
+            unread_pages: &self.given.unread_pages,
+            silent: &self.given.silent,
+            replaces: None,
+            older_than: None,
             unwanted: &self.given.unwanted,
             without_file: &self.given.without_file,
             home: self.given.home.as_ref(),
             alone: self.given.alone,
             look_named: self.given.look_named.as_ref(),
             holders: &self.given.holders,
+            unsaved: &self.given.unsaved,
             records: &self.given.records,
             holder_slots: &self.given.holder_slots,
             other_files: &self.given.other_files,
             in_unread_slot: self.given.in_unread_slot,
             path_owner: self.given.path_owner.as_ref(),
             waited: self.given.waited,
-            hidden: &self.given.hidden,
+            hidden: &self.hidden,
             proven: &self.proven,
+            written: &self.written,
+            brought: &self.brought,
+            gone_together: self.given.gone_together.as_ref(),
             now: self.given.now.wall,
             view,
             line_of: None,
             others: &self.others,
+            text_went: self.end.read_before.is_some(),
             notes: &self.given.notes,
             phase: self.given.phase,
             begun: &self.begun,
-            cut_before: self.given.cut_before,
+            cut_before: planted_faults::fault!(
+                "holon-file-sync::a-cut-text-that-went-waits-for-its-letter",
+                self.cut_that_went(),
+                None
+            )
+            .or(self.given.cut_before),
+            tail_before: self.given.tail_before,
             took_off: self.took_off,
             first_look: self.given.first_look,
+            came_back: self.given.came_back,
+            came_after_it: self.given.came_after_it,
             format: self.ports.format,
             merge: self.ports.merge,
             name_refused: self.name_refused.as_ref(),
@@ -969,19 +1603,38 @@ impl<'p> JobRun<'p> {
             None
         );
         let mark = self.mark_rows(disk, takes_over, old_title);
+        // With the mark this file can be the side that deleted them, and a job
+        // that hangs tells nothing at its end.
+        let tells_gone = planted_faults::fault!(
+            "holon-file-sync::a-take-in-that-stops-forgets-what-holon-deleted-before-it",
+            mark.is_some(),
+            false
+        );
+        let gone: Vec<Hidden> = (marks.gone_in_holon.iter())
+            .filter(|_| tells_gone)
+            .filter(|line| !self.saved_hidden.iter().any(|row| row.line == **line))
+            .map(|line| Hidden {
+                line: line.clone(),
+                fields: Vec::new(),
+                moved_off: Vec::new(),
+                back: false,
+                at: self.given.now.wall,
+            })
+            .collect();
         let rows = marks.hidden.iter();
         let hidden: Vec<Hidden> = rows
             .filter(|row| {
                 planted_faults::fault!(
                     "holon-file-sync::the-values-of-a-deleted-line-are-never-saved",
-                    !self.end.hidden.contains(row),
+                    !self.saved_hidden.contains(row),
                     false
                 )
             })
             .cloned()
+            .chain(gone)
             .collect();
         let forget = marks.forget.iter();
-        let forget: Vec<FileRecord> = forget
+        let forget: Vec<OtherMarks> = forget
             .filter(|r| !self.end.forgot.contains(r))
             .cloned()
             .collect();
@@ -995,17 +1648,24 @@ impl<'p> JobRun<'p> {
             return Ok(());
         }
         let (text, marks) = mark.unzip();
-        // First the records: one can be of this file, and the mark stays on it.
-        let mut changes: Vec<RecordChange> = (forget.iter().cloned())
-            .map(|r| RecordChange::Record(Arc::new(r)))
-            .collect();
-        changes.extend(marks.unwrap_or_default());
+        let mut changes: Vec<RecordChange> = marks.unwrap_or_default();
         changes.extend(hidden.iter().cloned().map(RecordChange::Hidden));
         changes.extend(planted_faults::fault!(
             "holon-file-sync::the-values-that-a-copy-lacks-are-not-saved",
             Vec::from_iter(self.losses.iter().cloned().map(RecordChange::Kept)),
             Vec::new()
         ));
+        changes.extend((forget.iter().cloned()).map(|other| {
+            planted_faults::fault!(
+                "holon-file-sync::a-job-saves-the-old-record-of-another-file-with-its-marks",
+                RecordChange::OtherMarks(other.clone()),
+                {
+                    let mut old = FileRecord::clone(&self.given.records[&other.file]);
+                    old.learn(&other);
+                    RecordChange::Record(Arc::new(old))
+                }
+            )
+        }));
         changes.extend(forget_rows.iter().cloned().map(RecordChange::NoFile));
         self.go_on()?;
         // Also after a save that failed: it can be on the disk.
@@ -1018,10 +1678,19 @@ impl<'p> JobRun<'p> {
                     self.marked_title = Some(title.clone());
                 }
                 let newer = |old: &Hidden| hidden.iter().any(|h| h.line == old.line);
-                self.end.hidden.retain(|old| !newer(old));
-                self.end.hidden.extend(hidden);
+                self.saved_hidden.retain(|old| !newer(old));
+                let mut begun = self.given.begun.lock().expect("no panic holds it");
+                begun.hidden.retain(|old| !newer(old));
+                begun.hidden.extend(hidden.iter().cloned());
+                drop(begun);
+                self.saved_hidden.extend(hidden);
                 self.losses.clear();
-                let marked = |old: &FileRecord| forget.iter().any(|r| r.file == old.file);
+                let marked = |old: &OtherMarks| {
+                    let same = |r: &OtherMarks| {
+                        r.file == old.file && r.first_at.is_some() == old.first_at.is_some()
+                    };
+                    forget.iter().any(same)
+                };
                 self.end.forgot.retain(|old| !marked(old));
                 self.end.forgot.extend(forget);
                 let marked = |old: &NoFile| forget_rows.iter().any(|r| r.page == old.page);
@@ -1173,12 +1842,35 @@ impl<'p> JobRun<'p> {
         {
             return Err(Reason(format!("the page {page} cannot go: {refusal}")));
         }
+        if let Ok(Applied::Never(refusal)) = &applied {
+            let cause = Cause::NoPage(Reason(refusal.to_string()));
+            let saw = shown(disk).map(|s| TextHash::of(&s.text));
+            let copy = self.refused_text_that_went(disk, &cause, saw, needs);
+            self.keep(copy.as_slice()).await?;
+        }
         if let Ok(Applied::Done(_)) = &applied {
-            self.begun.landed = true;
             let begun = self.given.begun.lock().expect("no panic holds it").clone();
+            self.begun.landed = true;
             self.begun.brings_back = begun.brings_back;
             self.begun.made = begun.made;
             self.begun.old_title = begun.old_title;
+            self.begun.home = planted_faults::fault!(
+                "holon-file-sync::a-take-in-that-hangs-after-its-store-change-marks-only-the-new-name",
+                begun.home,
+                None
+            );
+            // The record of this job is not saved yet.
+            self.begun.deleted = planted_faults::fault!(
+                "holon-file-sync::a-landed-deletion-is-not-told-to-the-jobs-beside-it",
+                begun.deleted,
+                std::mem::take(&mut self.begun.deleted)
+            );
+            self.begun.written = planted_faults::fault!(
+                "holon-file-sync::a-landed-text-is-not-told-to-the-jobs-beside-it",
+                begun.written,
+                std::mem::take(&mut self.begun.written)
+            );
+            self.begun.brought = begun.brought;
             self.beside(&needs.store.pages[0], disk);
         }
         let in_doubt = match &applied {
@@ -1189,7 +1881,7 @@ impl<'p> JobRun<'p> {
             Err(_) => {
                 matches!(plan.act, Act::Store(_))
                     && plan.copies.iter().all(|c| self.kept.contains(c))
-                    && (plan.marks.hidden.iter()).all(|h| self.end.hidden.contains(h))
+                    && (plan.marks.hidden.iter()).all(|h| self.saved_hidden.contains(h))
             }
         };
         self.end.apply_in_doubt = text_hash(disk).filter(|_| in_doubt);
@@ -1216,7 +1908,12 @@ impl<'p> JobRun<'p> {
     /// The store reads, decides and applies in one piece. A plan that needs a
     /// copy that is not kept yet, or a line that the view lacks, gives no
     /// change: the copy is saved, or the needs grow, then the next call.
-    async fn under_lock(&mut self, disk: DiskSeen, mut needs: Needs) -> Result<After, Reason> {
+    /// `None`: the file changed while the store decided.
+    async fn under_lock(
+        &mut self,
+        disk: DiskSeen,
+        mut needs: Needs,
+    ) -> Result<Option<After>, Reason> {
         for _ in 0..STALE_TRIES {
             let decided: Arc<Mutex<Option<Locked>>> = Arc::default();
             let decide_now: DecideUnderLock = {
@@ -1226,47 +1923,65 @@ impl<'p> JobRun<'p> {
                 let kept = self.kept.clone();
                 let forgot = self.end.forgot.clone();
                 let forgot_rows = self.end.forgot_rows.clone();
-                let rows = self.end.hidden.clone();
+                let rows = self.saved_hidden.clone();
                 let took_off = self.took_off;
+                let text_went = self.end.read_before.is_some();
                 let others = self.others.clone();
                 let begun = self.begun.clone();
                 let proven = self.proven.clone();
                 let pages = needs.store.pages.clone();
                 let decided = decided.clone();
+                let looked = self.looked.clone();
                 let (format, merge) = (self.ports.format, self.ports.merge);
                 Box::new(move |view: &StoreView| {
+                    let written = written_beside(&given);
+                    let brought = brought_beside(&given, &disk);
+                    let hidden = hidden_beside(&given, view);
                     let facts = Facts {
                         disk: &disk,
                         slot: given.slot.as_ref(),
                         slots: &given.slots,
                         page_saved: given.page_saved,
                         removed: &given.removed,
+                        stood: &given.stood,
                         record: given.record.as_deref(),
                         no_file: given.no_file.as_ref(),
+                        unread_pages: &given.unread_pages,
+                        silent: &given.silent,
+                        replaces: None,
+                        older_than: None,
                         unwanted: &given.unwanted,
                         without_file: &given.without_file,
                         home: given.home.as_ref(),
                         alone: given.alone,
                         look_named: given.look_named.as_ref(),
                         holders: &given.holders,
+                        unsaved: &given.unsaved,
                         records: &given.records,
                         holder_slots: &given.holder_slots,
                         other_files: &given.other_files,
                         in_unread_slot: given.in_unread_slot,
                         path_owner: given.path_owner.as_ref(),
                         waited: given.waited,
-                        hidden: &given.hidden,
+                        hidden: &hidden,
                         proven: &proven,
+                        written: &written,
+                        brought: &brought,
+                        gone_together: given.gone_together.as_ref(),
                         now: given.now.wall,
                         view,
                         line_of: None,
                         others: &others,
+                        text_went,
                         notes: &given.notes,
                         phase: given.phase,
                         begun: &begun,
                         cut_before: given.cut_before,
+                        tail_before: given.tail_before,
                         took_off,
                         first_look: given.first_look,
+                        came_back: given.came_back,
+                        came_after_it: given.came_after_it,
                         format,
                         merge,
                         name_refused: None,
@@ -1276,17 +1991,22 @@ impl<'p> JobRun<'p> {
                         Decision::Plan(plan) => {
                             let records = named_by(&given, &plan, &disk, format);
                             let records = records.iter().map(|record| &**record);
-                            let asks = proofs_wanted(&plan, &facts, &pages, records);
+                            let asks = proofs_wanted(&job, &plan, &facts, &pages, records);
                             let change = match &plan.act {
                                 Act::Store(change)
                                     if asks.is_empty()
+                                        && planted_faults::fault!(
+                                            "holon-file-sync::a-line-that-both-sides-changed-alike-is-synced-under-the-lock-without-a-second-look",
+                                            plan.met.is_subset(&looked),
+                                            true
+                                        )
                                         && plan.copies.iter().all(|c| kept.contains(c))
                                         && plan.marks.forget.iter().all(|r| forgot.contains(r))
                                         && (plan.marks.forget_rows.iter())
                                             .all(|r| forgot_rows.contains(r))
                                         && plan.marks.hidden.iter().all(|h| rows.contains(h)) =>
                                 {
-                                    begins(&given, change, &plan);
+                                    begins(&given, change, &plan, &disk);
                                     Some(change.clone())
                                 }
                                 _ => None,
@@ -1318,6 +2038,22 @@ impl<'p> JobRun<'p> {
                     applied.expect_err("the store applies only what decide gave"),
                 ));
             };
+            if let (Locked::Plan(plan, _), Ok(None)) = (&decided, &applied)
+                && planted_faults::fault!(
+                    "holon-file-sync::a-line-that-both-sides-changed-alike-is-synced-under-the-lock-without-a-second-look",
+                    true,
+                    false
+                )
+                && !self.still_shows(plan, &disk).await?
+            {
+                return planted_faults::fault!(
+                    "holon-file-sync::a-file-that-changed-while-the-store-decided-is-told-as-a-failure",
+                    Ok(None),
+                    Err(Reason(
+                        "the file changed while the store decided".to_string(),
+                    ))
+                );
+            }
             match (decided, applied) {
                 (Locked::More(more), Ok(None)) => {
                     if !more.files.is_empty() {
@@ -1340,18 +2076,19 @@ impl<'p> JobRun<'p> {
                     Act::Nothing => {
                         self.saw(&needs.store.pages[0], &view);
                         self.keep(&plan.copies).await?;
-                        return self.without_act(*plan, &disk, &view).await;
+                        return self.without_act(*plan, &disk, &view).await.map(Some);
                     }
                     Act::OweRemoval => {
                         self.saw(&needs.store.pages[0], &view);
-                        return self.owe_removal(*plan, &disk, &view).await;
+                        return self.owe_removal(*plan, &disk, &view).await.map(Some);
                     }
                     Act::File(_) => unreachable!("a job that changes the store changes no file"),
                 },
                 (Locked::Plan(plan, view), applied) => {
                     self.saw(&needs.store.pages[0], &view);
                     let applied = applied.map(|a| a.expect("the store gave the change of decide"));
-                    return self.applied(*plan, applied, &disk, &needs, &view).await;
+                    let after = self.applied(*plan, applied, &disk, &needs, &view).await;
+                    return after.map(Some);
                 }
             }
         }
@@ -1418,9 +2155,21 @@ impl<'p> JobRun<'p> {
         let read_before = self.end.seen.take();
         let ended = self.ports.files.change(change, &slot).await;
         match &ended {
-            FileEnd::Changed { came_off, .. } => self.end.came_off = came_off.clone(),
+            FileEnd::Changed { came_off, .. } => self.it_came_off(came_off.as_ref()),
             FileEnd::NotNew => {
                 self.no_move(&slot).await?;
+                if planted_faults::fault!(
+                    "holon-file-sync::a-name-that-the-disk-spells-in-another-way-is-tried-again-at-once",
+                    true,
+                    false
+                ) && let Some(there) = self.other_spelling(to, path).await?
+                {
+                    let named = shown(&self.ports.files.read(&there).await)
+                        .and_then(|s| self.ports.format.parse(&there, &s.text).ok())
+                        .and_then(|parsed| parsed.page);
+                    let by = named.unwrap_or_else(|| lines::page_of_file(&there));
+                    self.name_refused = Some((Cause::PathTaken { by }, Some(there)));
+                }
                 return Ok(None);
             }
             FileEnd::NotStarted(failure) => {
@@ -1450,7 +2199,7 @@ impl<'p> JobRun<'p> {
         let facts = self.facts(disk, self.given.record.as_deref(), view);
         let after = conclude(&self.job, plan, ActEnd::File(ended), &facts);
         for file in [path, to] {
-            let now = self.ports.files.read(file).await;
+            let now = self.look(file).await;
             self.others
                 .insert(file.clone(), Other { record: None, now });
         }
@@ -1471,6 +2220,19 @@ impl<'p> JobRun<'p> {
         Ok(())
     }
 
+    /// The other file that has the name `to` in another spelling.
+    async fn other_spelling(
+        &self,
+        to: &FileKey,
+        own: &FileKey,
+    ) -> Result<Option<FileKey>, Reason> {
+        let key = |file: &FileKey| self.ports.format.collision_key(file);
+        let scope = Scope::Folders(vec![to.folder().to_string()]);
+        let there = (self.ports.files.list(&scope).await).map_err(|e| Reason(format!("{e:?}")))?;
+        Ok((there.files.into_iter().map(|listed| listed.file))
+            .find(|file| file != own && file != to && key(file) == key(to)))
+    }
+
     /// Store on the disk, slot, open write with its row, then the first step
     /// on the disk: a stop between any two loses no text.
     async fn write(
@@ -1484,6 +2246,11 @@ impl<'p> JobRun<'p> {
             (Some(PageView::Loaded { doc, .. }), _) => Some(doc),
             // The view of a deleted page names no document but this one.
             (_, FileChange::Remove { .. }) => Some(&StoreDoc::Global),
+            // The page that has the absent one as a line.
+            (Some(PageView::Absent), FileChange::Exchange { .. }) => match view.pages.get(1) {
+                Some(PageView::Loaded { doc, .. }) => Some(doc),
+                page => unreachable!("an exchange beside {page:?}"),
+            },
             // Its text is the one of an open write, not of the store.
             (Some(PageView::Absent), _) => None,
             (page, _) => unreachable!("a write of {page:?}"),
@@ -1531,10 +2298,17 @@ impl<'p> JobRun<'p> {
         self.go_on()?;
         let slot = match self.ports.files.free_slot(change.path()).await {
             Ok(slot) => slot,
-            Err(Failure::Now(reason)) => return Err(reason),
-            Err(Failure::Never(reason)) => {
+            Err(failure) => {
                 let facts = self.facts(disk, self.given.record.as_deref(), view);
-                return Ok(not_opened(&plan, &facts, reason));
+                let after = not_opened(&self.job, &plan, &facts, &failure);
+                return match (after, failure) {
+                    (Some(after), Failure::Now(reason)) => {
+                        self.end.failed = Some(reason);
+                        Ok(after)
+                    }
+                    (Some(after), Failure::Never(_)) => Ok(after),
+                    (None, Failure::Now(reason) | Failure::Never(reason)) => Err(reason),
+                };
             }
         };
         let opened = opened(
@@ -1567,7 +2341,7 @@ impl<'p> JobRun<'p> {
         let mut ended = self.ports.files.change(&change, &slot).await;
         match &ended {
             FileEnd::Changed { came_off, now } => {
-                self.end.came_off = came_off.clone();
+                self.it_came_off(came_off.as_ref());
                 self.end.seen = planted_faults::fault!(
                     "holon-file-sync::f60-an-open-now-gives-the-look-from-before-the-exchange",
                     now.clone(),
@@ -1583,6 +2357,32 @@ impl<'p> JobRun<'p> {
             }
             FileEnd::NotNew | FileEnd::NotKnown(_) => {}
         }
+        // A person saved the text that the write expected once more after the
+        // last read, so it is decided again whether that save chose a word.
+        // shortcut: a stop before this copy loses it; a row of the slot that
+        // names the word would keep it.
+        if let (
+            FileEnd::Changed {
+                came_off: Some(off),
+                ..
+            },
+            FileChange::Exchange { expect, .. },
+        ) = (&ended, &change)
+            && off.text == expect.text
+            && planted_faults::fault!(
+                "holon-file-sync::a-save-of-the-same-text-just-before-the-exchange-chooses-no-word",
+                off.stamp != expect.stamp,
+                false
+            )
+        {
+            let off = DiskSeen::Text(off.clone());
+            let facts = self.facts(&off, self.given.record.as_deref(), view);
+            if let Decision::Plan(again) = decide(&self.job, &facts) {
+                self.keep(&again.copies).await?;
+            }
+        }
+        self.end.found_no_file =
+            ended == FileEnd::NotNew && matches!(change, FileChange::Exchange { .. });
         if ended == FileEnd::NotNew
             && planted_faults::fault!(
                 "holon-file-sync::a-write-that-meets-a-hidden-file-is-tried-each-second",
@@ -1590,7 +2390,7 @@ impl<'p> JobRun<'p> {
                 false
             )
         {
-            let look = self.ports.files.read(change.path()).await;
+            let look = self.look(change.path()).await;
             if matches!(look, DiskSeen::Gone(_))
                 && planted_faults::fault!(
                     "holon-file-sync::an-exchange-that-finds-no-file-meets-a-hidden-one",
@@ -1599,9 +2399,24 @@ impl<'p> JobRun<'p> {
                 )
             {
                 // No later look brings the text of this file either.
-                ended = FileEnd::NotStarted(Failure::Never(Reason(
-                    "another file is at this path, and Holon cannot read it".to_string(),
-                )));
+                let path = change.path();
+                let spelled = match planted_faults::fault!(
+                    "holon-file-sync::a-file-in-another-spelling-is-told-as-one-that-holon-cannot-read",
+                    true,
+                    false
+                ) {
+                    true => self.other_spelling(path, path).await?,
+                    false => None,
+                };
+                let why = match spelled {
+                    Some(there) => format!(
+                        "another file is at this path, with the same name in another \
+                         spelling ({}), and this disk does not hold both",
+                        there.as_str()
+                    ),
+                    None => "another file is at this path, and Holon cannot read it".to_string(),
+                };
+                ended = FileEnd::NotStarted(Failure::Never(Reason(why)));
             }
             self.end.seen = Some(look);
         }
@@ -1616,6 +2431,14 @@ impl<'p> JobRun<'p> {
         }
         let facts = self.facts(disk, Some(&opened), view);
         Ok(conclude(&self.job, plan, ActEnd::File(ended), &facts))
+    }
+
+    fn it_came_off(&mut self, came_off: Option<&crate::types::Shown>) {
+        self.end.came_off = came_off.cloned();
+        if let Some(shown) = came_off {
+            let row = self.end.opened_slot.take();
+            self.end.opened_slot = row.map(|row| slot_was_read(row, shown, self.ports.format));
+        }
     }
 
     /// With the record of its new file the page has a file again.
@@ -1642,6 +2465,7 @@ impl<'p> JobRun<'p> {
         let mut changes = vec![RecordChange::Record(Arc::new(opened.clone()))];
         changes.extend(row.clone().map(RecordChange::Slot));
         changes.extend(self.row_ends());
+        changes.extend(self.left_path.clone());
         let stop = match self.ports.records.save(&changes).await {
             Ok(()) => before_change.then(|| self.go_on().err()).flatten(),
             Err(error)
@@ -1682,8 +2506,23 @@ fn names_of(format: &dyn Format, file: &FileKey, text: &str) -> Names {
     }
 }
 
+fn written_beside(given: &Given) -> Vec<StoredBlock> {
+    let unsure = given.unsure.lock().expect("no panic holds it");
+    unsure.written()
+}
+
+fn brought_beside(given: &Given, disk: &DiskSeen) -> Vec<StoredBlock> {
+    let unsure = given.unsure.lock().expect("no panic holds it");
+    shown(disk).map_or_else(Vec::new, |text| unsure.brought(text))
+}
+
+fn hidden_beside(given: &Given, view: &StoreView) -> Arc<BTreeMap<LineId, Hidden>> {
+    let unsure = given.unsure.lock().expect("no panic holds it");
+    unsure.hidden(&given.hidden, view)
+}
+
 /// Before the store change: a job that hangs in it says no more.
-fn begins(given: &Given, change: &StoreChange, plan: &Plan) {
+fn begins(given: &Given, change: &StoreChange, plan: &Plan, disk: &DiskSeen) {
     let life = |line: &LineId| {
         plan.notes.contains(&LineNote::Overruled {
             line: line.clone(),
@@ -1693,6 +2532,12 @@ fn begins(given: &Given, change: &StoreChange, plan: &Plan) {
     let mut begun = given.begun.lock().expect("no panic holds it");
     begun.landed = false;
     begun.deleted.extend(plan.marks.deleted.iter().cloned());
+    begun.written.extend(plan.marks.written.iter().cloned());
+    if let Some(text) = shown(disk).filter(|_| given.slot.is_none()) {
+        let (saved, blocks) = begun.brought.get_or_insert_default();
+        *saved = text.stamp.modified_ns;
+        blocks.extend(plan.marks.written.iter().cloned());
+    }
     begun
         .made
         .extend(change.writes.iter().filter_map(|w| match w {
@@ -1700,6 +2545,7 @@ fn begins(given: &Given, change: &StoreChange, plan: &Plan) {
             _ => None,
         }));
     begun.old_title = plan.marks.old_title.clone();
+    begun.home = plan.marks.takes_over.clone();
     begun.brings_back = change
         .writes
         .iter()
@@ -1721,6 +2567,7 @@ fn unknown(error: EndNotKnown) -> Reason {
 
 #[cfg(test)]
 mod tests {
+    use crate::record::LineMark;
     use std::collections::BTreeSet;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
@@ -1788,6 +2635,7 @@ mod tests {
     mod carried;
     mod hidden;
     mod homes;
+    mod lists;
     mod moves;
     mod removal;
     mod second;
@@ -1839,6 +2687,7 @@ mod tests {
             place: Place { parent, after },
         };
         let mut out = vec![block(page, EntityUri::block("root"), None, "a")];
+        out[0].block.set_page(true);
         let mut above = vec![(page.clone(), None)];
         for (id, line) in ('l'..).zip(text.lines()) {
             let id = EntityUri::block(&id.to_string());
@@ -1940,10 +2789,16 @@ mod tests {
             .and_then(|(line, value)| Some((line.rsplit_once(' ')?, value)));
         if let Some(((line, name), value)) = named {
             stored.block.content = line.to_string();
-            stored
-                .block
-                .properties
-                .insert(name.into(), holon_api::Value::String(value.to_string()));
+            let ids = || value.split(',').map(EntityUri::block).collect();
+            match name {
+                "requires" => stored.block.requires = ids(),
+                "advice_suppressed" => stored.block.advice_suppressed = ids(),
+                "contributes_to" => stored.block.contributes_to = ids(),
+                _ => {
+                    let value = holon_api::Value::String(value.to_string());
+                    stored.block.properties.insert(name.into(), value);
+                }
+            }
         }
         stored
     }
@@ -2214,14 +3069,18 @@ mod tests {
         slots: Vec<SlotRow>,
         /// The pages that have a slot and no file.
         removed: BTreeSet<PageId>,
+        /// See [`Given::stood`].
+        stood: BTreeSet<PageId>,
         /// See [`Given::unwanted`].
         unwanted: BTreeMap<PageId, (Stamp, TextHash)>,
         other_save: Option<i128>,
         /// The disk makes no slot.
-        no_slot: bool,
+        no_slot: Option<Failure>,
         in_slot: SlotSeen,
         /// The slot of the job, and the text in it.
         slot: Option<(SlotRow, &'static str)>,
+        /// Nothing is in that slot any more.
+        slot_went: bool,
         /// See [`Given::in_unread_slot`].
         in_unread_slot: bool,
         /// When that text was saved.
@@ -2265,6 +3124,17 @@ mod tests {
         /// At the end of each read of another file: what the file of the job
         /// and the other one are then.
         then: Mutex<VecDeque<(DiskSeen, DiskSeen)>>,
+        /// What the file and the lines of the page are from the first view of
+        /// the store after each read of the file on.
+        typed: Mutex<VecDeque<(DiskSeen, &'static str)>>,
+        /// The same, from the call that decides under the lock on.
+        typed_at_lock: Mutex<Option<(DiskSeen, &'static str)>>,
+        /// No view came since the last read of the file.
+        was_read: AtomicBool,
+        /// The lines of the page after such a change.
+        page_now: Mutex<Option<&'static str>>,
+        /// How often the file was read.
+        own_reads: Mutex<usize>,
         home: Option<Home>,
         alone: bool,
         /// The document of the page.
@@ -2290,6 +3160,13 @@ mod tests {
             };
             if hangs {
                 std::future::pending::<()>().await;
+            }
+        }
+
+        fn person_types(&self, now: Option<(DiskSeen, &'static str)>) {
+            if let Some((disk, page)) = now {
+                *self.disk.lock().expect("no panic") = disk;
+                *self.page_now.lock().expect("no panic") = Some(page);
             }
         }
 
@@ -2345,6 +3222,8 @@ mod tests {
                 }
                 return seen;
             }
+            self.was_read.store(true, Ordering::SeqCst);
+            *self.own_reads.lock().expect("no panic") += 1;
             self.disk.lock().expect("no panic").clone()
         }
 
@@ -2419,10 +3298,10 @@ mod tests {
 
         async fn free_slot(&self, _: &FileKey) -> Result<SlotName, Failure> {
             self.changes_something("slot");
-            if self.no_slot {
-                return Err(Failure::Never(Reason("no right".into())));
+            match &self.no_slot {
+                Some(failure) => Err(failure.clone()),
+                None => Ok(SlotName("slot".into())),
             }
-            Ok(SlotName("slot".into()))
         }
 
         async fn look_at_slot(&self, _: &SlotName) -> SlotSeen {
@@ -2430,6 +3309,9 @@ mod tests {
         }
 
         async fn read_slot(&self, _: &SlotName) -> DiskSeen {
+            if self.slot_went {
+                return gone();
+            }
             let mut shown = shown(self.slot.as_ref().expect("a slot").1);
             shown.stamp.modified_ns = self.slot_saved;
             DiskSeen::Text(shown)
@@ -2466,11 +3348,15 @@ mod tests {
                 let mut unsure = self.unsure.lock().expect("no panic");
                 unsure.beside.push(Arc::new(Mutex::new(begun)));
             }
+            if self.was_read.swap(false, Ordering::SeqCst) {
+                self.person_types(self.typed.lock().expect("no panic").pop_front());
+            }
             let changes = *self.changes.lock().expect("no panic");
+            let page_now = *self.page_now.lock().expect("no panic");
             let held = wants
                 .pages
                 .iter()
-                .find_map(|p| Some((p, *self.pages.get(p)?)));
+                .find_map(|p| Some((p, page_now.or(self.pages.get(p).copied())?)));
             let went = *self.page_went.lock().expect("no panic");
             let held = held.filter(|_| !self.damaged && !went);
             Ok(StoreView {
@@ -2500,10 +3386,10 @@ mod tests {
                         let now = held.map_or(gone, |(page, lines)| {
                             let mut held = blocks(page, lines).into_iter().map(with_p);
                             held.find(|b| b.block.id == l.line).map_or(
-                                if l.in_base && !self.older {
-                                    LineNow::Deleted
-                                } else {
-                                    LineNow::NotHeld
+                                match self.lacking {
+                                    Some(lacking) if l.in_base => lacking(&l.line),
+                                    _ if l.in_base && !self.older => LineNow::Deleted,
+                                    _ => LineNow::NotHeld,
                                 },
                                 |b| LineNow::Here(Box::new(b)),
                             )
@@ -2553,10 +3439,15 @@ mod tests {
 
         async fn apply_decided(
             &self,
-            _: &Wants,
-            _: DecideUnderLock,
+            wants: &Wants,
+            decide: DecideUnderLock,
         ) -> Result<Option<Applied>, EndNotKnown> {
-            unimplemented!()
+            self.person_types(self.typed_at_lock.lock().expect("no panic").take());
+            let view = self.view(wants).await?;
+            match decide(&view) {
+                Some(change) => self.apply(change).await.map(Some),
+                None => Ok(None),
+            }
         }
 
         async fn save(&self, _: &StoreDoc) -> Result<ChangeNo, Reason> {
@@ -2618,10 +3509,12 @@ mod tests {
                 records_fail: false,
                 slots: Vec::new(),
                 removed: BTreeSet::new(),
+                stood: BTreeSet::new(),
                 unwanted: BTreeMap::new(),
                 other_save: None,
-                no_slot: false,
+                no_slot: None,
                 in_slot: SlotSeen::Empty,
+                slot_went: false,
                 slot: None,
                 in_unread_slot: false,
                 slot_saved: shown("").stamp.modified_ns,
@@ -2645,6 +3538,11 @@ mod tests {
                 no_file: None,
                 other_files: Mutex::default(),
                 then: Mutex::default(),
+                typed: Mutex::default(),
+                typed_at_lock: Mutex::default(),
+                was_read: AtomicBool::new(false),
+                page_now: Mutex::default(),
+                own_reads: Mutex::default(),
                 home: None,
                 alone: false,
                 doc: StoreDoc::Global,
@@ -2715,15 +3613,26 @@ mod tests {
                 slots: self.slots.clone().into(),
                 page_saved: record.and_then(|r| r.saved),
                 removed: Arc::new(self.removed.clone()),
+                stood: Arc::new(self.stood.clone()),
                 unwanted: Arc::new(self.unwanted.clone()),
                 no_file: self.no_file.clone(),
                 without_file: Arc::default(),
+                unread_pages: Arc::default(),
+                silent: Arc::default(),
                 home: self.home.clone(),
                 alone: self.alone,
+                read_before: None,
+                read_record: None,
+                read_is_over: false,
+                read_is_cut: false,
+                read_at_old_home: false,
+                texts_answered: Vec::new(),
                 look_named,
                 look_without_id,
                 homes: Default::default(),
+                slots_of_pages: Default::default(),
                 holders: Arc::default(),
+                unsaved: Arc::default(),
                 records: Arc::default(),
                 unsure: self.unsure.clone(),
                 holder_slots: (self.slot.iter())
@@ -2736,15 +3645,19 @@ mod tests {
                     .filter(|_| matches!(job, Job::TakeSlot(_)))
                     .cloned()
                     .collect(),
+                home_was_there: false,
                 in_unread_slot: self.in_unread_slot,
                 path_owner: self.path_owner.clone(),
                 asked_path: self.asked_path.lock().expect("no panic").clone(),
                 waited: Duration::ZERO,
                 hidden: Arc::default(),
+                gone_together: None,
                 other_save: self.other_save,
                 notes: Arc::default(),
                 phase: Phase::Running,
                 first_look: false,
+                came_back: false,
+                came_after_it: false,
                 now: Now {
                     awake: Duration::ZERO,
                     wall: WallTime(1),
@@ -2752,6 +3665,7 @@ mod tests {
                 was_page_for: Duration::ZERO,
                 marked: record.and_then(|r| r.being_taken_in),
                 cut_before,
+                tail_before: Some(crate::job::TailBefore::Long),
                 begun: self.begun.clone(),
                 gave_up: self.gave_up.clone(),
                 applying: Arc::default(),
@@ -2875,7 +3789,13 @@ mod tests {
                             expected,
                             "base {b:?}, file {f:?}, store {s:?}, mark {mark:?}, changed {changed}"
                         );
-                        let back = f.is_none() && b.is_some() && s.is_some() && act.is_empty();
+                        // Only the store has it: the text in doubt can have
+                        // brought it.
+                        let brought = b.is_none() && doubt;
+                        let back = f.is_none()
+                            && (b.is_some() || brought)
+                            && s.is_some()
+                            && act.is_empty();
                         let m = EntityUri::block("m");
                         let told: Vec<_> = (plan.notes.iter())
                             .filter_map(|n| match n {
@@ -3018,6 +3938,33 @@ mod tests {
         }
     }
 
+    // Example, not a PBT: the end of the store change is the whole input. Its
+    // save reads this list after the end, and jobs beside it read it before.
+    #[test]
+    fn a_take_in_tells_which_line_it_deleted_until_its_save() {
+        let line = EntityUri::block("m");
+        for (lands, tells) in [(Some(0), true), (None, false)] {
+            let world = World {
+                format: &MarkedLines,
+                lands,
+                ..World::new(text("page block:p1\nstays {l}"), &[(p1(), "stays\none")])
+            };
+            let end = world.run(
+                Job::TakeIn(file()),
+                Some(&synced("page block:p1\nstays {l}\none {m}", None)),
+            );
+            let applied = world.applied.lock().expect("no panic").clone();
+            let deletes = BlockWrite::Delete(line.clone());
+            assert!(
+                applied.iter().any(|c| c.writes.contains(&deletes)),
+                "{applied:?} {end:?}"
+            );
+            let begun = world.begun.lock().expect("no panic").clone();
+            assert_eq!(begun.deleted.contains(&line), tells, "{begun:?} {end:?}");
+            assert_eq!(begun.landed, tells, "{begun:?} {end:?}");
+        }
+    }
+
     // Example, not a PBT: the record that a first write leaves when it stops
     // before its first step is the whole input. A program made the file
     // meanwhile, with or without the name of the page.
@@ -3154,7 +4101,7 @@ mod tests {
             folder: String::new(),
         });
         let world = World {
-            no_slot: true,
+            no_slot: Some(Failure::Never(Reason("no right".into()))),
             ..World::new(gone, &[(p1(), "1")])
         };
         let mut record = None;
@@ -3382,6 +4329,27 @@ mod tests {
             }
         }
         assert_eq!(kept, 2);
+    }
+
+    // All cases, not drawn ones: only which words the slot lacks counts.
+    #[test]
+    fn a_slot_names_a_line_only_when_a_word_of_it_goes() {
+        let page = |words: &str| format!("page block:p1\n{words}");
+        for (words, names) in [("5", true), ("7", true), ("5 6 7", false), ("5 6", false)] {
+            let world = World {
+                slot: Some((slot_row("page block:p1\n5 6"), page(words).leak())),
+                ..World::new(text("page block:p1\n5 6"), &[(p1(), "5 6")])
+            };
+            let job = Job::TakeSlot(SlotName("slot".into()));
+            let record = synced("page block:p1\n5 6", None);
+            let plan = now(world.job(job, Some(&record)).read())
+                .expect("a plan")
+                .plan;
+            let over = Vec::from_iter(plan.marks.over.keys().cloned());
+            let named = if names { vec![EntityUri::block("l")] } else { vec![] };
+            assert_eq!(over, named, "{words}: {plan:?}");
+            assert_eq!(writes(&plan).is_empty(), words == "5 6", "{words}");
+        }
     }
 
     /// Holon wrote 7 over the 2 that the slot holds. The person saves 2 in the
@@ -3677,7 +4645,8 @@ mod tests {
     }
 
     /// The choices of the question that this record makes the net ask.
-    fn choices(record: FileRecord) -> Vec<Choice> {
+    /// After a look at the file: a loaded refusal is told only then.
+    fn choices(disk: &DiskSeen, record: FileRecord) -> Vec<Choice> {
         let loaded = Loaded {
             files: vec![record],
             ..Loaded::default()
@@ -3686,7 +4655,20 @@ mod tests {
             awake: Duration::ZERO,
             wall: WallTime(0),
         };
-        asked(&FileSync::start(loaded, &MarkedLines, start).0)
+        let (mut sync, effects) = FileSync::start(loaded, &MarkedLines, start);
+        let look = effects.iter().find(|e| matches!(e.work, Work::Look(_)));
+        let names = match disk {
+            DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown) => {
+                Some(names_of(&MarkedLines, &file(), &shown.text))
+            }
+            _ => None,
+        };
+        let seen = End::Look {
+            disk: disk.clone(),
+            names,
+        };
+        sync.step(Event::Ended(look.expect("a look").id, Ended(seen)), start);
+        asked(&sync)
     }
 
     fn asked(sync: &FileSync) -> Vec<Choice> {
@@ -3720,7 +4702,7 @@ mod tests {
                 let written = new_record(&end);
                 let cause = written.refusal.as_ref().map(|r| &r.cause);
                 assert!(names(cause, line), "write, {held:?}: {end:?}");
-                assert_eq!(choices(written), [], "write, {held:?}: {end:?}");
+                assert_eq!(choices(&text(&synced_with(base)), written), [], "write, {held:?}: {end:?}");
 
                 let gone = World::new(
                     DiskSeen::Gone(GoneProof {
@@ -3738,11 +4720,11 @@ mod tests {
                 let refused = new_record(&garbled.run(Job::TakeIn(file()), Some(&record)));
                 let cause = refused.refusal.as_ref().map(|r| &r.cause);
                 assert!(matches!(cause, Some(Cause::NoPage(_))), "{refused:?}");
-                assert_eq!(choices(refused.clone()), [Choice::RewriteFromStore]);
+                assert_eq!(choices(&text("garbled"), refused.clone()), [Choice::RewriteFromStore]);
                 let answered = new_record(&garbled.run(rewrite(&refused), Some(&refused)));
                 let cause = answered.refusal.as_ref().map(|r| &r.cause);
                 assert!(names(cause, line), "rewrite, {held:?}: {answered:?}");
-                assert_eq!(choices(answered), [], "rewrite, {held:?}");
+                assert_eq!(choices(&text("garbled"), answered), [], "rewrite, {held:?}");
             }
 
             let world = |disk: &str| World {
@@ -3757,7 +4739,7 @@ mod tests {
             let taken = new_record(&conflict.run(Job::TakeIn(file()), Some(&not_known)));
             let cause = taken.refusal.as_ref().map(|r| &r.cause);
             assert!(names(cause, line), "take-in: {taken:?}");
-            assert_eq!(choices(taken), [], "take-in");
+            assert_eq!(choices(&text(&synced_with(edited)), taken), [], "take-in");
 
             let emptied = world("page block:p1\n");
             let refused = new_record(&emptied.run(Job::TakeIn(file()), Some(&not_known)));
@@ -3771,7 +4753,7 @@ mod tests {
             let answered = new_record(&emptied.run(Job::Answer(about, accept), Some(&refused)));
             let cause = answered.refusal.as_ref().map(|r| &r.cause);
             assert!(names(cause, line), "removal: {answered:?}");
-            assert_eq!(choices(answered), [], "removal");
+            assert_eq!(choices(&text("page block:p1\n"), answered), [], "removal");
 
             // A slot has no refusal: its text stays there, and a copy is kept.
             let row = slot_row(&synced_with(base));
@@ -3795,7 +4777,7 @@ mod tests {
         let refused = new_record(&world.run(Job::TakeIn(file()), Some(&record)));
         let cause = refused.refusal.as_ref().map(|r| &r.cause);
         assert!(matches!(cause, Some(Cause::NoPage(_))), "{refused:?}");
-        assert_eq!(choices(refused), [Choice::RewriteFromStore]);
+        assert_eq!(choices(&text("page block:p1\nnew"), refused), [Choice::RewriteFromStore]);
     }
 
     // All cases, not drawn ones: the input is a few closed lists. The next job
@@ -3957,7 +4939,7 @@ mod tests {
                             (None, _) => true,
                             (Some(Cause::CannotWrite(_)), Some(line)) => names(cause, line),
                             (Some(Cause::CannotWrite(_)), None) => false,
-                            (Some(_), _) => !choices(now.clone()).is_empty(),
+                            (Some(_), _) => !choices(disk, now.clone()).is_empty(),
                         };
                         if !right {
                             wrong.push(format!("{case}: {cause:?}"));
@@ -4808,6 +5790,65 @@ mod tests {
         }
     }
 
+    // Example, not a PBT: each answer about each place of the read word is the
+    // whole input.
+    #[test]
+    fn an_answer_ends_the_texts_before_it_and_keeps_each_new_word() {
+        const READ: &str = "page block:p1\nread";
+        const OLD: &str = "page block:p1\nold";
+        for (refused, read, news) in [
+            ("garbled", READ, true),
+            ("page block:p1\nread\ngarbled", READ, true),
+            ("garbled", OLD, false),
+        ] {
+            let world = World::new(text(refused), &[(p1(), "old")]);
+            let saw = |page| Versions {
+                file: Some(TextHash::of(refused)),
+                page,
+            };
+            let record = FileRecord {
+                refusal: Some(crate::record::Refusal {
+                    cause: Cause::NoPage(Reason("no page".into())),
+                    saw: saw(None).file,
+                    names: Default::default(),
+                    page: None,
+                }),
+                ..synced(OLD, None)
+            };
+            let texts = |choice, saw| {
+                let answer = Answer {
+                    choice,
+                    saw,
+                    by: By::User,
+                };
+                let job = Job::Answer(Asked::File(file()), answer);
+                let mut job = world.job(job, Some(&record));
+                job.given.texts_answered = vec![shown(read)];
+                let mut now = now(job.read()).expect("a plan");
+                let facts = job.facts(&now.disk, job.given.record.as_deref(), &now.view);
+                let page = crate::decide::page_hash(&facts, &file());
+                let ended = job.texts_that_end(&now.disk, &now.view, &mut now.plan);
+                let copies: Vec<String> =
+                    copies(&now.plan).into_iter().map(str::to_string).collect();
+                (page, ended, copies)
+            };
+            for choice in [
+                Choice::AcceptRemoval,
+                Choice::RewriteFromStore,
+                Choice::DiscardFileEdit,
+            ] {
+                let case = format!("{choice:?}, {refused:?}, {read:?}");
+                let (page, ended, copies) = texts(choice, saw(None));
+                assert_eq!(ended, [], "late, {case}");
+                assert!(!copies.iter().any(|c| c == read), "late, {case}: {copies:?}");
+                let (_, ended, copies) = texts(choice, saw(page));
+                assert_eq!(ended, [shown(read)], "{case}");
+                let holds = copies.iter().filter(|c| c.contains("read")).count();
+                assert_eq!(holds, usize::from(news), "{case}: {copies:?}");
+            }
+        }
+    }
+
     fn writes(plan: &Plan) -> &[BlockWrite] {
         match &plan.act {
             Act::Store(change) => &change.writes,
@@ -4828,6 +5869,25 @@ mod tests {
             },
             lines: Default::default(),
             slot: SlotName("slot".into()),
+        }
+    }
+
+    // Example, not a PBT: the slot is gone or there.
+    #[test]
+    fn a_take_in_tells_that_its_slot_is_gone() {
+        const SYNCED: &str = "page block:p1\n5";
+        for slot_went in [true, false] {
+            let world = World {
+                slot: Some((slot_row(SYNCED), SYNCED)),
+                slot_went,
+                ..World::new(text(SYNCED), &[(p1(), "5")])
+            };
+            let end = world.run(
+                Job::TakeSlot(SlotName("slot".into())),
+                Some(&synced(SYNCED, None)),
+            );
+            assert_eq!(end.slot_gone, slot_went);
+            assert_eq!(world.applied.lock().expect("no panic").len(), 0);
         }
     }
 
@@ -4875,7 +5935,10 @@ mod tests {
                         let case = format!(
                             "open {open}, older {older}, {held:?}, {on_disk:?}: {answer:?}"
                         );
-                        let expected: Vec<&str> = std::iter::once(on_disk)
+                        // A file without lines has nothing to keep.
+                        let expected: Vec<&str> = (on_disk != "page block:p1\n")
+                            .then_some(on_disk)
+                            .into_iter()
                             .chain(lost.then_some(SYNC))
                             .collect();
                         assert_eq!(copies(&answer), expected, "{case}");
@@ -4943,9 +6006,11 @@ mod tests {
             changed: None,
             back: Default::default(),
             pasted: Default::default(),
+            copies: BTreeSet::new(),
             store: None,
             was_page_for: Duration::ZERO,
             holds: Holds::Own,
+            read: None,
         };
         let taken_off = shown("").stamp;
         for (l, m) in [("4", "2"), ("4", "9"), ("6", "9"), ("6", "2")] {
@@ -5515,9 +6580,11 @@ mod tests {
             changed: None,
             back: Default::default(),
             pasted: Default::default(),
+            copies: BTreeSet::new(),
             store: None,
             was_page_for: Duration::ZERO,
             holds: Holds::Own,
+            read: None,
         }
     }
 
@@ -6315,6 +7382,137 @@ mod tests {
         }
     }
 
+    // All cases, not drawn ones: how the write ended without a change, which
+    // lines Holon took off the page, what came between, and what else the user
+    // did in the file.
+    #[test]
+    fn a_line_that_a_failed_write_left_in_the_file_is_not_cut_when_it_is_gone_there() {
+        const LINES: [&str; 3] = ["1 {l}", "2 {m}", "3 {n}"];
+        const ALL: &str = "1\n2\n3";
+        let page = |lines: &[&str]| format!("page block:p1\n{}", lines.join("\n"));
+        let sync = page(&LINES);
+        let world = |disk: &str, store: &'static str| World {
+            format: &MarkedLines,
+            lands: Some(0),
+            ..World::new(text(disk), &[(p1(), store)])
+        };
+        let not_out = |record: &FileRecord| -> Vec<LineId> {
+            (record.lines.iter())
+                .filter(|(_, mark)| **mark == LineMark::NotOut)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let deleted = |disk: &str, store: &'static str, record: &FileRecord| -> Vec<LineId> {
+            let world = world(disk, store);
+            let plan = now(world.job(Job::TakeIn(file()), Some(record)).read())
+                .expect("a plan")
+                .plan;
+            (writes(&plan).iter())
+                .filter_map(|w| match w {
+                    BlockWrite::Delete(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (left, store) in [(1, "1"), (2, "1\n2")] {
+            let gone: Vec<LineId> = ["l", "m", "n"][left..]
+                .iter()
+                .map(|id| EntityUri::block(id))
+                .collect();
+            let known = synced(&sync, None);
+            let emptied = new_record(&world(&page(&[]), store).run(Job::TakeIn(file()), Some(&known)));
+            let no = || Reason("no right".into());
+            for (no_slot, rewrites) in [
+                (None, false),
+                (Some(Failure::Never(no())), false),
+                (Some(Failure::Now(no())), false),
+                (Some(Failure::Never(no())), true),
+                (Some(Failure::Now(no())), true),
+            ] {
+                let (job, before, disk) = match rewrites {
+                    true => (rewrite(&emptied), &emptied, page(&[])),
+                    false => (Job::WriteOut(p1()), &known, sync.clone()),
+                };
+                let failed = World {
+                    not_new: no_slot.is_none().then(|| text(&sync)),
+                    no_slot: no_slot.clone(),
+                    ..world(&disk, store)
+                };
+                let end = failed.run(job, Some(before));
+                let record = new_record(&end);
+                let case = format!("{store:?}, {no_slot:?}, rewrites {rewrites}: {record:?}");
+                assert_eq!(record.open_write, None, "{case}");
+                assert_eq!(not_out(&record), gone, "{case}");
+                let edited = page(&["5 {l}", LINES[1], LINES[2]]);
+                let before_undo = new_record(&world(&edited, store).run(Job::TakeIn(file()), Some(&record)));
+                assert_eq!(not_out(&before_undo), gone, "{case}, {before_undo:?}");
+                // Another write that does not start: the user cut the lines before it.
+                let cut = page(&LINES[..left]);
+                let raced = World {
+                    not_new: Some(text(&cut)),
+                    ..world(&sync, "9\n2\n3")
+                };
+                let raced = new_record(&raced.run(Job::WriteOut(p1()), Some(&record)));
+                assert_eq!(deleted(&cut, "9\n2\n3", &raced), [], "{case}, {raced:?}");
+                for record in [&record, &before_undo] {
+                    for first in ["1 {l}", "5 {l}", "7\n5 {l}"] {
+                        let lines = [&[first], &LINES[1..left]].concat();
+                        assert_eq!(deleted(&page(&lines), ALL, record), [], "{first:?}, {case}");
+                    }
+                }
+
+                // The mark ends when the line is on the page and in the file.
+                let written = new_record(&world(&sync, ALL).run(Job::WriteOut(p1()), Some(&record)));
+                let taken = new_record(&world(&edited, ALL).run(Job::TakeIn(file()), Some(&record)));
+                for later in [written, taken] {
+                    assert_eq!(not_out(&later), [], "{case}, {later:?}");
+                    assert_eq!(deleted(&page(&LINES[..left]), ALL, &later), gone, "{case}, {later:?}");
+                }
+            }
+        }
+    }
+
+    // All cases, not drawn ones: what the store says about the line m, which
+    // only the open write has, and if the last sync has it too.
+    #[test]
+    fn a_write_that_makes_the_file_again_has_the_line_that_only_the_open_write_has() {
+        let short = "page block:p1\n1 {l}";
+        let long = "page block:p1\n1 {l}\n2 {m}";
+        let says: [(fn(&LineId) -> LineNow, bool); 3] = [
+            (|_| LineNow::Deleted, false),
+            (|_| LineNow::NotLoaded, true),
+            (
+                |_| LineNow::NotReachable(Box::new(blocks(&p1(), "1\n2")[2].clone())),
+                true,
+            ),
+        ];
+        for (base, (lacking, stays)) in [short, long].into_iter().flat_map(|b| says.map(|s| (b, s))) {
+            let open = FileRecord {
+                open_write: Some(exchange(base, long)),
+                ..synced(base, None)
+            };
+            let world = World {
+                format: &MarkedLines,
+                lacking: Some(lacking),
+                alone: true,
+                ..World::new(
+                    DiskSeen::Gone(GoneProof {
+                        folder: String::new(),
+                    }),
+                    &[(p1(), "1")],
+                )
+            };
+            let end = world.run(Job::WriteOut(p1()), Some(&open));
+            let disk = world.disk.lock().expect("no panic").clone();
+            let written = crate::decide::shown(&disk)
+                .unwrap_or_else(|| panic!("no file, {base:?}, stays {stays}: {end:?}"))
+                .text
+                .to_string();
+            assert_eq!(written, if stays { long } else { short }, "{base:?}, {end:?}");
+            assert!(world.copies.lock().expect("no panic").is_empty(), "{base:?}, {end:?}");
+        }
+    }
+
     // All cases, not drawn ones: what the open write does to the line m, what
     // Holon and the file have in this line now, an edit of another line in the
     // file, and if the text from before the write came off the page.
@@ -6721,7 +7919,7 @@ mod tests {
         let answer = plan(rewrite(&record), &record);
         assert_eq!(
             copies(&answer),
-            ["page block:p1\n", "page block:p1\n1 {l}\n1 {m}"],
+            ["page block:p1\n1 {l}\n1 {m}"],
             "{answer:?}"
         );
     }

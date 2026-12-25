@@ -5,6 +5,7 @@ use super::*;
 use crate::moves::tests as table;
 use crate::moves::tests::Pages;
 use crate::moves::tests::Text;
+use crate::record::LineMark;
 use crate::record::Row;
 use crate::record::Wait;
 
@@ -120,7 +121,7 @@ impl table::World {
     }
 
     fn slot_rows(&self) -> Vec<SlotRow> {
-        let rows = self.slots.iter().enumerate().map(|(n, text)| {
+        let rows = self.slots.iter().enumerate().map(|(n, (text, copies))| {
             let f = self.pages.iter().position(|p| *p == text[0].block.id);
             let f = f.expect("a page of the table");
             let text = page_text(f, text);
@@ -132,10 +133,12 @@ impl table::World {
                 old: Base::Known { text, stamp: None },
                 new_ids: Vec::new(),
                 holds: crate::record::Holds::Own,
+                read: None,
                 came_off: WallTime(n as i64),
                 changed: None,
                 back: BTreeSet::new(),
                 pasted: BTreeSet::new(),
+                copies: copies.clone(),
                 store: None,
                 was_page_for: Duration::ZERO,
             }
@@ -158,7 +161,7 @@ impl table::World {
                 names(text, Row::Record(self.keys[g].clone()));
             }
         }
-        for (text, row) in self.slots.iter().zip(&slots) {
+        for ((text, _), row) in self.slots.iter().zip(&slots) {
             names(text, Row::Slot(row.name.clone()));
         }
         for (d, key) in self.disks.iter().zip(&self.keys) {
@@ -168,6 +171,12 @@ impl table::World {
         }
         let record = self.record_of(f);
         Given {
+            read_before: None,
+            read_record: None,
+            read_is_over: false,
+            read_is_cut: false,
+            read_at_old_home: false,
+            texts_answered: Vec::new(),
             marked: record.being_taken_in,
             record: Some(Arc::new(record)),
             slot: None,
@@ -176,21 +185,30 @@ impl table::World {
                 .cloned()
                 .collect(),
             removed: Arc::default(),
+            stood: Arc::default(),
             no_file: None,
             without_file: Arc::default(),
+            unread_pages: Arc::default(),
+            silent: Arc::default(),
             home: None,
             look_named: None,
             look_without_id: false,
             alone: false,
             homes: Default::default(),
+            slots_of_pages: Default::default(),
             unwanted: Arc::default(),
+            gone_together: None,
             unsure: Arc::default(),
             other_files: Arc::default(),
+            home_was_there: false,
             in_unread_slot: false,
             asked_path: None,
             first_look: false,
+            came_back: false,
+            came_after_it: false,
             page_saved: None,
             holders: Arc::new(holders),
+            unsaved: Arc::default(),
             records: Arc::new(
                 (0..3)
                     .map(|g| (self.keys[g].clone(), Arc::new(self.record_of(g))))
@@ -210,6 +228,7 @@ impl table::World {
             },
             was_page_for: Duration::ZERO,
             cut_before: None,
+            tail_before: None,
             gave_up: Arc::default(),
             applying: Arc::default(),
             first_write: None,
@@ -263,6 +282,10 @@ impl table::World {
 
     fn run_job(&mut self, f: usize, job: Job, beside: Option<Pages>, stops: bool) {
         let given = self.given(f);
+        self.run_given(f, job, given, beside, stops);
+    }
+
+    fn run_given(&mut self, f: usize, job: Job, given: Given, beside: Option<Pages>, stops: bool) {
         let around = Around {
             world: Mutex::new(self),
             beside: Mutex::new(beside),
@@ -310,7 +333,8 @@ impl FilePort for Around<'_> {
         let page = world.disks[f].text[0].clone();
         let old = std::mem::replace(&mut world.disks[f].text, page_blocks(f, text, &page));
         world.disks[f].refused = false;
-        world.slots.push(old);
+        let copies = crate::moves::waiting_copies(&world.disks[f].marks);
+        world.slots.push((old, copies));
         FileEnd::Changed {
             came_off: Some(expect.clone()),
             now: Some(DiskSeen::Text(Shown {
@@ -443,6 +467,7 @@ impl StorePort for Around<'_> {
         world.deleted.extend(ids);
         let store = world.store.clone();
         (world.deleted).retain(|id| table::find(&store, id).is_none());
+        (world.deleted_by_holon).retain(|id| table::find(&store, id).is_none());
         world.changes += 1;
         Ok(Applied::Done(ChangeNo(world.changes)))
     }
@@ -479,6 +504,12 @@ impl RecordPort for Around<'_> {
                     world.disks[f].rest.taken = Some(*text);
                 }
                 RecordChange::Record(record) => world.save_record(record),
+                RecordChange::OtherMarks(other) => {
+                    let f = world.number(&other.file);
+                    let mut record = world.record_of(f);
+                    record.learn(other);
+                    world.disks[f].marks = record.lines;
+                }
                 RecordChange::Notes(notes) => {
                     let told = notes.iter().map(table::told);
                     world.told.extend(told);
@@ -696,6 +727,52 @@ fn a_line_cut_from_its_new_file_goes_back_to_the_old_one_that_shows_it() {
     }
 }
 
+/// Holon typed into a line of A and wrote A. The user cuts x from A and pastes it
+/// into B, whose take-in hears of A at its start, or only when the store names
+/// A: the end is the same. The text that came off A is an old one, and the word
+/// of Holon stands with a note; another text without this word is no old one, so
+/// a copy has it; an edit of a line that Holon left as it was goes in. Not
+/// drawn: the job has no other input here.
+#[test]
+fn a_pasted_text_is_old_or_an_edit_also_when_the_job_hears_late_of_its_page() {
+    for late in [false, true] {
+        for (typed, rest, pasted, end, is_old, is_told) in [
+            ("x=new y", "y", "x=one", "x=new", true, true),
+            ("x=new y", "y", "x=new", "x=new", false, false),
+            ("x=new y", "y", "x=other", "x=new", false, true),
+            ("x=one y=new", "y=new", "x=other", "x=other", false, false),
+        ] {
+            let name = format!("{typed}, {pasted}, late: {late}");
+            let mut world = table::World::new(["x=one y", "z", ""]);
+            world.holon([typed, "z", ""]);
+            world.run_job(0, Job::WriteOut(world.pages[0].clone()), None, false);
+            world.save(0, rest, false);
+            world.save(1, &format!("z {pasted}"), false);
+            let mut given = world.given(1);
+            if late {
+                given.holders = Arc::default();
+                let records = std::mem::take(&mut given.records);
+                let homes = records.values().map(|r| (r.page.clone(), r.clone()));
+                given.homes = Arc::new(Mutex::new(homes.collect()));
+                let slots = std::mem::take(&mut given.holder_slots);
+                assert_eq!(slots.len(), 1, "{name}");
+                let slots = slots.iter().map(|row| {
+                    let of_page = BTreeMap::from([(row.name.clone(), row.clone())]);
+                    (row.page.clone(), of_page)
+                });
+                given.slots_of_pages = Arc::new(Mutex::new(slots.collect()));
+            }
+            let job = Job::TakeIn(world.keys[1].clone());
+            world.run_given(1, job, given, None, false);
+            let (ends, notes) = world.seen();
+            assert_eq!(ends, [rest, &format!("z {end}"), ""], "{name}");
+            assert_eq!(notes.contains("note old text x"), is_old, "{name}: {notes:?}");
+            let told = |n: &String| n.starts_with("note") || n.starts_with("a copy");
+            assert_eq!(notes.iter().any(told), is_told, "{name}: {notes:?}");
+        }
+    }
+}
+
 /// The user moves x from A to B, and back before Holon writes A: then A has the
 /// text of its last sync again. Not drawn: only the order of the files is open.
 #[test]
@@ -726,4 +803,105 @@ fn a_line_that_the_user_moves_back_stands_there_without_a_note() {
             assert_eq!(page_text(f, &disk.text), page, "{name}");
         }
     }
+}
+
+/// Holon moved x from B to A. The user cuts x and y from B, and then x from A,
+/// whose take-in starts before the new record of B is saved. Holon stops, and
+/// the user takes the cut of y back. Not drawn: the save of B lands before the
+/// take-in of A tells B of x, or not, and both run.
+#[test]
+fn the_marks_for_another_file_leave_its_saved_record_as_it_is() {
+    for landed in [false, true] {
+        let mut world = table::World::new(["a", "x=one y=two z", ""]);
+        let [take_a, take_b] = [0, 1].map(|f| Job::TakeIn(world.keys[f].clone()));
+        let [write_a, write_b] = [0, 1].map(|f| Job::WriteOut(world.pages[f].clone()));
+        world.holon(["a x=one", "y=two z", ""]);
+        world.run_job(0, write_a, None, false);
+        let old = world.record_of(1);
+        world.save(1, "z", false);
+        let cut = TextHash::of(&world.text_now(1));
+        world.run_job(1, take_b.clone(), None, false);
+        assert!(table::find(&world.store, &LineId::block("y")).is_none());
+        let newer = world.record_of(1);
+
+        world.save_record(&old);
+        world.save(0, "a", false);
+        let given = world.given(0);
+        let on_disk = if landed {
+            newer
+        } else {
+            FileRecord {
+                being_taken_in: Some(TakenText::Known(cut)),
+                ..old
+            }
+        };
+        world.save_record(&on_disk);
+        world.stops_before_change = true;
+        world.run_given(0, take_a, given, None, true);
+        world.stops_before_change = false;
+        let told = world.record_of(1);
+        assert_eq!(told.lines.get(&LineId::block("x")), Some(&LineMark::Copy));
+
+        world.save(1, "y=two z=new", false);
+        world.run_job(1, take_b, None, false);
+        world.run_job(1, write_b, None, false);
+        let (_, also) = world.seen();
+        let text = world.text_now(1);
+        assert!(
+            text.contains("two") || also.iter().any(|a| a.contains(" y")),
+            "landed {landed}: y went without a word: {text:?}, {also:?}"
+        );
+        let same = FileRecord {
+            lines: on_disk.lines.clone(),
+            ..told
+        };
+        assert_eq!(same, on_disk, "landed {landed}");
+    }
+}
+
+/// The user moved x from A to B, and Holon moved it back to A. The user cuts it
+/// from both files; the take-in of A deletes it. Holon's user undoes both, and
+/// then B is read. Not drawn: the save of the last sync of B that has x landed
+/// before the take-in of A, or lands after it, and both run.
+#[test]
+fn a_line_that_holon_brings_back_is_not_cut_by_a_record_that_was_not_saved() {
+    let mut wrong = Vec::new();
+    let x = LineId::block("x");
+    for saved in [true, false] {
+        let mut world = table::World::new(["x=one a", "b", ""]);
+        let [take_a, take_b] = [0, 1].map(|f| Job::TakeIn(world.keys[f].clone()));
+        let write_a = Job::WriteOut(world.pages[0].clone());
+        let before = world.record_of(1);
+        world.save(0, "a", false);
+        world.save(1, "b x=one", false);
+        world.run_job(1, take_b.clone(), None, false);
+        world.run_job(0, take_a.clone(), None, false);
+        let mut newer = world.record_of(1);
+        world.holon(["a x=one", "b", ""]);
+        world.run_job(0, write_a, None, false);
+        world.save(1, "b", false);
+        world.save(0, "a", false);
+        world.save_record(if saved { &newer } else { &before });
+        let mut given = world.given(0);
+        if !saved {
+            let holders = Arc::make_mut(&mut given.holders);
+            let rows = holders.entry(x.clone()).or_default();
+            rows.insert(Row::Record(newer.file.clone()));
+            given.unsaved =
+                Arc::new(BTreeMap::from([(newer.file.clone(), newer.page.clone())]));
+        }
+        world.run_given(0, take_a, given, None, false);
+        assert!(table::find(&world.store, &x).is_none(), "saved {saved}");
+        if !saved {
+            // The net puts the marks into the record that waits.
+            newer.learn_marks(&world.record_of(1).lines);
+            world.save_record(&newer);
+        }
+        world.holon(["a", "b x=one", ""]);
+        world.run_job(1, take_b, None, false);
+        if table::find(&world.store, &x).is_none() {
+            wrong.push(format!("saved {saved}: x went, {:?}", world.seen()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

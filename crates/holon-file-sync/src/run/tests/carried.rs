@@ -4,13 +4,20 @@
 //! place of drawn ones.
 
 use super::*;
+use crate::record::Held;
 use crate::record::Hidden;
+use crate::record::NoFile;
+use crate::record::Row;
+use crate::record::Wait;
+use crate::record::WhyNoFile;
+use crate::record::LineMark;
 use crate::store_port::BlockWrite;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Named {
     ByAnotherFile,
-    /// The file was the one of the other page before.
+    /// The file was the one of the other page before. The line waits until a
+    /// listing proves that this page has no file at another path.
     ByTheOldRecordOfThisFile,
     /// The other file is a second one of this page.
     ByASecondFile,
@@ -47,6 +54,10 @@ struct Case {
     /// A job deleted the line and saved its values.
     has_row: bool,
     other_job: OtherJob,
+    /// This file had the line as a copy that waited.
+    waited_here: bool,
+    /// The other file has the line only as a copy that waits.
+    copy_there: bool,
 }
 
 fn cases() -> Vec<Case> {
@@ -71,14 +82,25 @@ fn cases() -> Vec<Case> {
                             OtherJob::DeletesNow,
                             OtherJob::DeletesAnotherLineNow,
                         ] {
-                            out.push(Case {
-                                named,
-                                stopped,
-                                went_back,
-                                has_version,
-                                has_row,
-                                other_job,
-                            });
+                            for (waited_here, copy_there) in
+                                [(false, false), (true, false), (false, true), (true, true)]
+                            {
+                                if named == Named::ByTheOldRecordOfThisFile
+                                    && (waited_here || copy_there)
+                                {
+                                    continue;
+                                }
+                                out.push(Case {
+                                    named,
+                                    stopped,
+                                    went_back,
+                                    has_version,
+                                    has_row,
+                                    other_job,
+                                    waited_here,
+                                    copy_there,
+                                });
+                            }
                         }
                     }
                 }
@@ -91,6 +113,15 @@ fn cases() -> Vec<Case> {
 #[test]
 fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_proof() {
     let m = EntityUri::block("m");
+    let copy = |is: bool| {
+        let waits = LineMark::Waits {
+            was: None,
+            left: None,
+            with_file: false,
+            original: None,
+        };
+        BTreeMap::from_iter(is.then(|| (m.clone(), waits)))
+    };
     let mut asked = 0;
     let mut proven = 0;
     for case in cases() {
@@ -105,6 +136,7 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
             },
             file: FileKey::parse(other_file).expect("a path"),
             store: case.has_version.then(|| StoreVersion("1".into())),
+            lines: copy(case.copy_there),
             ..synced(
                 match case.named {
                     Named::Nowhere => "page block:p2\nq {q}",
@@ -113,9 +145,17 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
                 case.stopped.then_some(TakenText::NotKnown),
             )
         };
-        let own = (case.named != Named::ByTheOldRecordOfThisFile)
-            .then(|| synced("page block:p1\none {l}", None));
-        let record = own.as_ref().unwrap_or(&other);
+        let replaced = case.named == Named::ByTheOldRecordOfThisFile;
+        let own = FileRecord {
+            lines: copy(case.waited_here),
+            ..synced(
+                match case.waited_here {
+                    true => "page block:p1\none {l}\ntwo {m}",
+                    false => "page block:p1\none {l}",
+                },
+                None,
+            )
+        };
         let world = World {
             format: &MarkedLines,
             older: case.went_back,
@@ -135,7 +175,18 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
                 _ => {}
             }
         }
-        let mut job = world.job(Job::TakeIn(file()), Some(record));
+        if replaced {
+            let mut first = world.job(Job::TakeIn(file()), Some(&other));
+            let read = now(first.read_once()).expect("a plan").expect("one text");
+            assert_eq!(read.plan.act, Act::Nothing, "{case:?}");
+            assert_eq!(read.plan.notes, [], "{case:?}");
+            let waits = Wait {
+                row: Row::NoFile(other.page.clone()),
+                held: Held::Unreadable,
+            };
+            assert_eq!(read.plan.marks.waits, [waits], "{case:?}");
+        }
+        let mut job = world.job(Job::TakeIn(file()), Some(&own));
         let late = matches!(
             case.named,
             Named::ByAnotherFileAfterTheLook | Named::ByAFileThatTheNetLeftOut
@@ -143,7 +194,22 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
         if late {
             let mut homes = job.given.homes.lock().expect("no panic");
             homes.insert(other.page.clone(), Arc::new(other));
-        } else if own.is_some() {
+        } else if replaced {
+            let certain = !case.stopped && case.other_job != OtherJob::Stopped;
+            let row = NoFile {
+                page: other.page.clone(),
+                why: WhyNoFile::Replaced {
+                    by: p1(),
+                    at: file(),
+                },
+                base: other.base.clone(),
+                base_file: file(),
+                lines: BTreeMap::new(),
+                store: crate::record::version_of_row(other.store.clone(), certain),
+                state: None,
+            };
+            job.given.without_file = Arc::new(BTreeMap::from([(other.page.clone(), row)]));
+        } else {
             job.given.records = Arc::new(BTreeMap::from([(other.file.clone(), Arc::new(other))]));
         }
         if !matches!(case.named, Named::ByAnotherFileAfterTheLook) {
@@ -152,6 +218,7 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
         if case.has_row {
             let row = Hidden {
                 moved_off: Vec::new(),
+                back: false,
                 line: m.clone(),
                 fields: vec![],
                 at: job.given.now.wall,
@@ -175,6 +242,7 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
         ) && case.has_version
             && !case.stopped
             && !case.has_row
+            && !case.copy_there
             && case.other_job != OtherJob::Stopped;
         assert_eq!(job.proven.contains_key(&m), asks, "{case:?}");
         let proof = asks
@@ -192,5 +260,5 @@ fn a_line_that_holon_deleted_from_another_page_comes_in_with_a_note_only_with_a_
         asked += usize::from(asks);
         proven += usize::from(proof);
     }
-    assert_eq!((asked, proven), (24, 6), "second views, proofs");
+    assert_eq!((asked, proven), (40, 10), "second views, proofs");
 }

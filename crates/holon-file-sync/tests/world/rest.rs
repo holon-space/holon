@@ -304,6 +304,7 @@ pub const BARE_OVER: &str =
     "a word of a line without an id goes from the page under a program that never read it (#2082)";
 pub const TYPED_OVER_IN_A_NEW_LINE: &str =
     "Holon types over the word of a line without its id, which it took in with a new line";
+pub const OLD_WINDOW_NAMED: &str = "O4 excused: an old window saved a word that Holon had typed over (OLDWINDOWWORD1987)";
 pub const OLD_WINDOW_NO_ID: &str = "an old window without the id of a line saves over a word that Holon had taken in (OLDWINDOWNOID1987)";
 pub const NO_TITLE_LINE: &str =
     "a program takes the title line away, the page has no title of its own";
@@ -337,8 +338,88 @@ fn is_older_value(saved: &Line, now: &Line, older: Option<&String>) -> bool {
 }
 
 /// Without the lines that the saved base has.
-fn not_in_base<T>(older: &mut BTreeMap<EntityUri, T>, base: &Rows) {
+pub fn not_in_base<T>(older: &mut BTreeMap<EntityUri, T>, base: &Rows) {
     older.retain(|id, _| !base.has(id));
+}
+
+pub const BACK_WITHOUT_BASE: &str =
+    "lines that a file without a base lacked are back, and one LinesStay names them";
+
+/// `lacks`: the lines of the store that `saved`, a text without a base, lacks.
+/// They stand at rest only with one LinesStay that names all of them, and it
+/// names no line that the text has or that did not come back. `true`: there are
+/// such lines.
+fn told_without_base(
+    lacks: &BTreeSet<EntityUri>,
+    saved: &Rows,
+    at_rest: &Rows,
+    deleted: impl Fn(&EntityUri) -> bool,
+    notices: &[Notice],
+) -> Result<bool, String> {
+    let told = Vec::from_iter(
+        (notices.iter())
+            .filter(|n| n.about == About::Line(page_id()))
+            .filter_map(super::notices::lines_stay),
+    );
+    if let Some(id) = (told.iter().copied().flatten())
+        .find(|id| saved.has(id) || !at_rest.has(id) && !deleted(id))
+    {
+        return Err(format!(
+            "without a base: a notice names {id}, which did not come back: {notices:?}"
+        ));
+    }
+    let back = BTreeSet::from_iter(lacks.iter().filter(|id| at_rest.has(id)).cloned());
+    if !back.is_empty() && !told.iter().any(|lines| back.is_subset(lines)) {
+        return Err(format!(
+            "without a base: the lines {back:?} are back, and no one notice names them all: {notices:?}"
+        ));
+    }
+    Ok(!back.is_empty())
+}
+
+// All cases, not drawn ones: each set of lines that the text lacks against each
+// set of lines that the notice names.
+#[test]
+fn a_line_is_back_without_a_base_only_with_one_notice_that_names_it() {
+    let ids = ["l1", "l2", "l3"].map(EntityUri::block);
+    let some = |bits: usize| -> BTreeSet<EntityUri> {
+        let picked = ids.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1);
+        picked.map(|(_, id)| id.clone()).collect()
+    };
+    let rows = |has: &BTreeSet<EntityUri>| {
+        let lines = has.iter().map(|id| format!("- w{0} <<{0}>>\n", id.id()));
+        let text = format!("#+ID: p1\n#+TITLE: page\n{}", String::from_iter(lines));
+        Rows::of_text(&text, &page_id()).unwrap()
+    };
+    let stay = |lines: BTreeSet<EntityUri>| Notice {
+        about: About::Line(page_id()),
+        what: What::LinesStay(lines),
+        question: None,
+    };
+    let all = rows(&some(7));
+    for lacks in 0..8 {
+        let saved = rows(&some(7 & !lacks));
+        let judge = |at_rest: &Rows, told: &[Notice]| {
+            told_without_base(&some(lacks), &saved, at_rest, |_| false, told)
+        };
+        assert_eq!(judge(&all, &[]).is_ok(), lacks == 0, "{lacks}, no notice");
+        for named in 1..8 {
+            let end = judge(&all, &[stay(some(named))]);
+            assert_eq!(
+                end.is_ok(),
+                named == lacks,
+                "{lacks}, named {named}: {end:?}"
+            );
+        }
+        if lacks != 0 {
+            assert!(
+                judge(&saved, &[stay(some(lacks))]).is_err(),
+                "{lacks} is not back"
+            );
+        }
+    }
+    let one_each = [stay(some(1)), stay(some(2))];
+    assert!(told_without_base(&some(3), &rows(&some(4)), &all, |_| false, &one_each).is_err());
 }
 
 #[test]
@@ -783,6 +864,9 @@ impl Case<'_> {
         let homeless =
             self.world.store.mem.is_live(&page_id()) && self.world.disk.inode_of(FILE).is_none();
         self.settle()?;
+        if self.world.new_empty_page {
+            return Ok(());
+        }
         let slow = self.slow || self.missed;
         let mut from = from;
         if slow {
@@ -790,6 +874,9 @@ impl Case<'_> {
             self.world.pass(SLOTS_END);
             from = self.world.now.awake;
             self.settle()?;
+            if self.world.new_empty_page {
+                return Ok(());
+            }
         }
         let took = self.world.now.awake.saturating_sub(from);
         let homeless = if homeless {
@@ -866,14 +953,6 @@ impl Case<'_> {
                 .filter(|w| !here.contains(w) && !words_in(&text).contains(w)),
             Why::Removed,
         );
-        let live = self.world.store.mem.is_live(&page);
-        let owed = self.world.rows_owed.is_some();
-        if super::no_file::rows_go_with_page(live, owed) {
-            self.world.rows_owed = None;
-            self.world
-                .counts
-                .add(super::page_deleted::ROWS_GO_WITH_PAGE);
-        }
         if self.faults == 0
             && !was_restarted
             && let Some((_, owed)) = &self.world.rows_owed
@@ -1027,10 +1106,15 @@ impl Case<'_> {
                     .add("a typed word of a text that an answer put aside is kept");
             }
         }
-        let one_side = !(self.typed_holon && self.typed_file);
+        let one_side = !((self.typed_holon || self.sides.holon_waits()) && self.typed_file);
         let older_back = self.older_put_back();
         let world = &mut self.world;
         let doubt = world.in_doubt.take();
+        let two_ended = std::mem::take(&mut world.two_in_doubt);
+        let one_known = match &doubt {
+            Some(doubt) => *doubt != super::driver::Doubt::NotKnown,
+            None => !two_ended,
+        };
         let doubt = std::mem::take(&mut world.doubt_used)
             || doubt.is_some_and(|d| d.of_another(world.taken_in.as_ref()));
         if doubt {
@@ -1107,6 +1191,16 @@ impl Case<'_> {
             Some(Expect::File(expect)) => {
                 let now = store_lines(&self.world.store, &page);
                 let extra = std::mem::take(&mut self.older_extra);
+                if let Some(saved) = self.saved_without_base.take() {
+                    let lacks = extra.keys().filter(|id| !self.stay_closed.contains(*id));
+                    let saved = Rows::of_text(&saved, &page).unwrap_or_default();
+                    let at_rest = Rows::of_store(&self.world.store, &page);
+                    let deleted = |id: &EntityUri| self.world.store.mem.deleted.contains_key(id);
+                    let lacks = lacks.cloned().collect();
+                    if told_without_base(&lacks, &saved, &at_rest, deleted, &notices)? {
+                        self.world.counts.add(BACK_WITHOUT_BASE);
+                    }
+                }
                 if !extra.is_empty() {
                     let there = Rows::of_store(&self.world.store, &page).values();
                     let lost = extra
@@ -1142,6 +1236,13 @@ impl Case<'_> {
                     self.world.counts.add(OLDER_VALUE);
                 } else if now != expect && self.old_line_beside(&expect, &now) {
                     self.world.counts.add(CHANGED_TWICE);
+                } else if now != expect && {
+                    let rows = Rows::of_store(&self.world.store, &page);
+                    let words = |id: &EntityUri| (id.clone(), words_in(rows.text_of(id)));
+                    let store: Vec<_> = rows.ids().map(words).collect();
+                    (self.ledger).only_overrules_a_window(&expect, &now, &store, &notices)
+                } {
+                    self.world.counts.add(super::oracle::OLD_WINDOW);
                 } else if now != expect {
                     return Err(format!(
                         "an edit in the file did not arrive\nexpected {expect:?}\nat rest  {now:?}\ndeleted against an edit of an older store {older_back:?}, notices {notices:?}"
@@ -1254,7 +1355,7 @@ impl Case<'_> {
         }
         // A record without a mark ended the doubt before the core read the
         // save: it is judged as each other save.
-        let after_doubt = self.doubt.take().filter(|_| doubt);
+        let after_doubt = (self.doubt.take().filter(|_| doubt)).map(|d| d.at_rest(one_known));
         if let Some(doubt) = after_doubt.as_ref().filter(|_| one_side) {
             let lines = Rows::of_store(&self.world.store, &page);
             let judged = doubt.check(
@@ -1266,7 +1367,22 @@ impl Case<'_> {
                 self.world.counts.add(MADE_BEFORE_THE_START);
             }
         }
-        let next = Sides::at_rest(Places::at_rest(&now));
+        let mut places = Places::at_rest(&now);
+        if self.world.disk.text(FILE).is_none() && self.world.store.mem.is_live(&page_id()) {
+            places = places.without_file(&self.sides.places, &now, &page_id());
+        }
+        let mut next = Sides::at_rest(places);
+        let no_file = self.world.store.mem.is_live(&page) && self.world.disk.text(FILE).is_none();
+        if planted_faults::fault!(
+            "holon-file-sync::world-a-page-without-a-file-has-no-edit-that-waits",
+            no_file,
+            false
+        ) && let (Some(Base::Known { text, .. }), _) =
+            super::case::base_of_page(&self.world.records.disk, &self.world.file)
+            && let Some(synced) = Rows::of_text(text, &page)
+        {
+            next = next.without_file(now.clone(), synced);
+        }
         let mut sides = std::mem::replace(&mut self.sides, next);
         sides.page_deleted = self.world.page_is_deleted();
         self.file_deleted.extend(sides.file.gone.iter().cloned());
@@ -1633,6 +1749,11 @@ impl Case<'_> {
                         .counts
                         .add("O4 excused: a new line in a text whose Apply had no known end");
                 }
+                None if matches!(&n.about, About::Line(id)
+                    if now.has(id) && self.ledger.names_an_old_window(n, words_in(now.text_of(id)), &words_in(&file_text))) =>
+                {
+                    self.world.counts.add(OLD_WINDOW_NAMED);
+                }
                 None if n.what == What::Overruled(Overruled::Life)
                     && matches!(&n.about, About::Line(id) if now.has(id)
                         && self.world.unsaved.again.contains(id)) =>
@@ -1728,6 +1849,16 @@ impl Case<'_> {
                     let why = super::page_deleted::BACK_AFTER_START;
                     self.world.counts.add(format!("O4 excused: {why}"));
                 }
+                None if matches!(&n.what, What::KeptCopy { at, .. }
+                    if super::excused::copy_at_a_start(
+                        self.restarted,
+                        self.page_saves.iter().map(|s| &*s.texts[2]),
+                        self.world.disk.text(at.as_str()),
+                        &self.file_text(),
+                    )) =>
+                {
+                    self.world.counts.add(super::excused::COPY_AT_A_START);
+                }
                 None if matches!(n.what, What::KeptCopy { .. })
                     && let Some(why) = self
                         .copy_allowed
@@ -1786,6 +1917,8 @@ impl Case<'_> {
         self.copy_allowed = None;
         self.start_decided.clear();
         (self.no_old_text, self.no_base_yet) = (None, None);
+        self.saved_without_base = None;
+        self.stay_closed.clear();
         self.moved_early.clear();
         self.world.early.clear();
         self.old_buffer_conflict = false;

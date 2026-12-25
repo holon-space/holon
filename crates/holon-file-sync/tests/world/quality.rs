@@ -118,6 +118,11 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             &[NeedlessNotice, ValueInCopy],
         ),
         (
+            "an old window saves the old word of a line that was cut and pasted back",
+            Both,
+            &[NeedlessNotice, ValueInCopy],
+        ),
+        (
             "a garbled save between two late halves keeps the later slot word in a copy",
             Both,
             &[NeedlessNotice],
@@ -183,6 +188,11 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             &[ValueInCopy],
         ),
         (
+            "an old window changes the order of two lines and lacks a third one that Holon changed",
+            Both,
+            &[ValueInCopy],
+        ),
+        (
             "Holon deletes a line of a marked text after a stop, and the old text is no page",
             Org,
             &[NeedlessNotice],
@@ -207,10 +217,28 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             Both,
             &[EarlierWord],
         ),
+        // BRANCHBACK1987: a word that the last sync and the page show stays in
+        // the page. The program that saved the page did not touch that line, and
+        // its text is the same as that of a person who took the word back.
         (
-            "a person takes a word back in the page while a slot with it writes the store",
+            "a late write into a slot, then a save of the page",
             Both,
-            &[EarlierWord],
+            &[NeedlessNotice],
+        ),
+        (
+            "a late write into a slot between the halves of another save",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the first look at a slot hangs, a program saves into the slot, and the user saves the page",
+            Both,
+            &[NeedlessNotice],
+        ),
+        (
+            "the page is cut in a letter, and the slot of another program waits with a word",
+            Both,
+            &[NeedlessNotice],
         ),
         (
             "another program saves the page as it is while a slot writes the store",
@@ -262,26 +290,6 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
             &[NeedlessNotice],
         ),
         (
-            "a stop before the record of a take-in, then the user takes the edit back",
-            Both,
-            &[NeedlessNotice],
-        ),
-        (
-            "a person takes a word back in the page while a slot with it writes the store, and a stop after the copy",
-            Both,
-            &[EarlierWord],
-        ),
-        (
-            "another program saves the page as it is while a slot writes the store, and a stop after the copy",
-            Both,
-            &[NeedlessNotice],
-        ),
-        (
-            "a stop before the record of a take-in, then the user types the line again",
-            Both,
-            &[NeedlessNotice],
-        ),
-        (
             "an old buffer takes the title of Holon back beside a refused text",
             Org,
             &[NeedlessNotice],
@@ -309,31 +317,6 @@ pub fn named(name: &str, org: bool) -> BTreeSet<Quality> {
         ),
         (
             "the records lose 1 commits: an outside edit after a write",
-            Both,
-            &[NeedlessNotice],
-        ),
-        (
-            "the records lose 2 commits: an outside edit after a write",
-            Both,
-            &[NeedlessNotice],
-        ),
-        (
-            "the records lose 3 commits: an outside edit after a write",
-            Both,
-            &[NeedlessNotice],
-        ),
-        (
-            "the records lose 2 commits: an outside edit after a take-in",
-            Both,
-            &[NeedlessNotice],
-        ),
-        (
-            "the records lose 2 commits: the file goes back to its older text",
-            Both,
-            &[NeedlessNotice],
-        ),
-        (
-            "the records lose 3 commits: the file goes back to its older text",
             Both,
             &[NeedlessNotice],
         ),

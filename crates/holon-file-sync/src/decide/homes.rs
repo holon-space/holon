@@ -36,7 +36,7 @@ use super::take::saved_at;
 use super::write::conclude_write;
 use super::write::ended;
 use super::write::new_record;
-use super::write::note_of_page_ends;
+use super::write::notes_of_page_end;
 use super::write::write_case;
 use super::write::write_plan;
 use crate::file_port::DiskSeen;
@@ -100,7 +100,11 @@ pub(super) fn home_plan(job: &Job, facts: &Facts<'_>) -> Plan {
     };
     match job {
         Job::PageLost(_) => match facts.record {
-            Some(record) => file_gone(record, &here, facts),
+            Some(record) => planted_faults::fault!(
+                "holon-file-sync::the-page-goes-before-its-record-ends",
+                file_gone(record, &here, facts),
+                page_goes_first(record, &here, facts)
+            ),
             None => page_goes(&here, facts),
         },
         Job::Answer(Asked::Page(_), answer) => answered(answer, &here, facts),
@@ -181,8 +185,13 @@ fn file_gone(record: &FileRecord, here: &Here<'_>, facts: &Facts<'_>) -> Plan {
         !matches!(facts.disk, DiskSeen::Gone(_)),
         false
     );
+    let together = planted_faults::fault!(
+        "holon-file-sync::the-pages-go-when-all-files-went-together",
+        facts.gone_together.is_some(),
+        false
+    );
     // No sync had the file, so its absence says nothing about the page.
-    if there || matches!(record.base, Base::None) {
+    if there || together || matches!(record.base, Base::None) {
         return plan;
     }
     if let Some(slot) = taken_off_by_holon(&record.page, &record.base, facts) {
@@ -304,11 +313,12 @@ fn page_goes(here: &Here<'_>, facts: &Facts<'_>) -> Plan {
 }
 
 /// What the record of the file `at` knew of the page as it ended.
-fn record_of_going(row: &NoFile, at: &FileKey) -> FileRecord {
+pub(crate) fn record_of_going(row: &NoFile, at: &FileKey) -> FileRecord {
     FileRecord {
         base: row.base.clone(),
         lines: row.lines.clone(),
         store: row.store.clone(),
+        being_taken_in: row.doubt(),
         ..new_record(at, row.page.clone())
     }
 }
@@ -353,23 +363,26 @@ fn row<'a>(facts: &Facts<'a>) -> &'a NoFile {
 /// A person gave the file of the page the name of another file, and a write of
 /// Holon took it off there (OPENOVER1987): the page gets a file again.
 fn taken_off_by_holon<'a>(page: &PageId, base: &Base, facts: &Facts<'a>) -> Option<&'a SlotRow> {
+    let slots = facts.holder_slots.iter();
+    planted_faults::fault!(
+        "holon-file-sync::a-page-goes-when-holon-took-its-file-off-another-path",
+        (slots.filter(|slot| holon_took_off(slot, page, base))).max_by_key(|slot| slot.came_off.0),
+        None
+    )
+}
+
+/// The slot has the file of the page, which stood at the path of another one.
+pub(crate) fn holon_took_off(slot: &SlotRow, page: &PageId, base: &Base) -> bool {
     let (synced, stamp) = match base {
         Base::Known { text, stamp } => (Some(TextHash::of(text)), stamp.as_ref()),
         Base::None | Base::NotKnown(_) => (None, None),
     };
-    let is_its_file = |slot: &&SlotRow| {
-        let (seen, text) = &slot.decided;
-        // A copy with the text of the last sync goes with its page.
-        let copy = synced == Some(*text) && stamp.is_some_and(|s| s.inode != seen.inode);
-        // The page can have a new file since.
-        let before = stamp.is_some_and(|s| slot.came_off < saved_at(s));
-        slot.holds == Holds::Other(page.clone()) && !copy && !before
-    };
-    planted_faults::fault!(
-        "holon-file-sync::a-page-goes-when-holon-took-its-file-off-another-path",
-        (facts.holder_slots.iter().filter(is_its_file)).max_by_key(|slot| slot.came_off.0),
-        None
-    )
+    let (seen, text) = slot.read.as_ref().unwrap_or(&slot.decided);
+    // A copy with the text of the last sync goes with its page.
+    let copy = synced == Some(*text) && stamp.is_some_and(|s| s.inode != seen.inode);
+    // The page can have a new file since.
+    let before = stamp.is_some_and(|s| slot.came_off < saved_at(s));
+    slot.holds == Holds::Other(page.clone()) && !copy && !before
 }
 
 /// The path that decides where a page gets its next file, until it was read.
@@ -514,12 +527,27 @@ fn has_news(record: &FileRecord, facts: &Facts<'_>) -> bool {
         values
     };
     let base = lines::Side::new(&base);
+    // A line whose parent left the page stands below the next one up.
+    let parent_now = |old: &StoredBlock| {
+        let mut up = old.place.parent.clone();
+        while planted_faults::fault!(
+            "holon-file-sync::a-line-is-news-when-the-one-above-it-left-the-page",
+            now.iter().all(|b| b.block.id != up),
+            false
+        ) {
+            let Some(above) = base.by_id.get(&up) else {
+                break;
+            };
+            up = above.place.parent.clone();
+        }
+        up
+    };
     planted_faults::fault!(
         "holon-file-sync::a-page-with-a-text-that-no-file-had-goes-with-its-file",
         now.iter().any(|b| {
             base.by_id.get(&b.block.id).is_none_or(|old| {
                 values(old) != values(b)
-                    || b.block.id != *page && old.place.parent != b.place.parent
+                    || b.block.id != *page && parent_now(old) != b.place.parent
             })
         }),
         false
@@ -693,8 +721,9 @@ pub(super) fn conclude_home(plan: Plan, end: ActEnd, facts: &Facts<'_>) -> After
     if plan.marks.end_no_file {
         let page = &row(facts).page;
         changes.push(RecordChange::EndNoFile(page.clone()));
-        if matches!(plan.act, Act::Store(_)) {
-            changes.extend(note_of_page_ends(page, facts));
+        if matches!(plan.act, Act::Store(_)) || matches!(store_page(facts.view), StorePage::Absent)
+        {
+            changes.extend(notes_of_page_end(page, facts));
         }
     }
     After {
@@ -702,5 +731,20 @@ pub(super) fn conclude_home(plan: Plan, end: ActEnd, facts: &Facts<'_>) -> After
         name_goes: plan.marks.name_goes,
         store,
         ..After::default()
+    }
+}
+
+/// For the planted fault in [`page_change`]: the record stays.
+fn page_goes_first(record: &FileRecord, here: &Here<'_>, facts: &Facts<'_>) -> Plan {
+    let plan = file_gone(record, here, facts);
+    match &plan.marks.no_file {
+        Some(row) if matches!(row.why, WhyNoFile::Going { .. }) => page_goes(
+            here,
+            &Facts {
+                no_file: Some(row),
+                ..*facts
+            },
+        ),
+        _ => plan,
     }
 }

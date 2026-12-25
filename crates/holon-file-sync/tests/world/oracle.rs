@@ -11,6 +11,7 @@ use holon_api::block::Block;
 use holon_file_sync::notice::About;
 use holon_file_sync::notice::Notice;
 use holon_file_sync::notice::What;
+use holon_file_sync::record::Overruled;
 use holon_file_sync::types::PageId;
 use holon_org_format::org_props;
 
@@ -44,6 +45,8 @@ pub const ID_TAKEN_OFF: &str =
     "a program takes only the id off a line with an old word, and Holon typed over the word";
 
 pub const OWN_WRITE_DELETED: &str = "a program saves its old typing one more time, Holon deleted the line, and the write that the start found open had the word";
+
+pub const OLD_WINDOW: &str = "a window that never read Holon's later word saved the old one again, and a notice names the line";
 
 pub const IN_QUESTION: &str =
     "only the last sync has it, and the user is asked about the missing file";
@@ -91,6 +94,8 @@ enum Happened {
         as_synced: bool,
         /// The core read none of the words typed over it from a slot.
         unread: bool,
+        /// See [`Word::replaced_in_page`].
+        replaced: bool,
     },
     /// A write without its line came into the file after a bring-back as the
     /// last sync has the line.
@@ -130,6 +135,9 @@ pub struct Word {
     /// The excuse holds only while these words stand: another program saved
     /// the word again without typing it.
     pub kept_over: BTreeSet<String>,
+    /// Holon had typed over it when a window saved it again as it opened it:
+    /// the ids of its lines there, and the words that the window read.
+    old_window: Option<(BTreeSet<String>, BTreeSet<String>)>,
     /// What the state follows from, each with the number of its save.
     log: Vec<(u64, Happened)>,
 }
@@ -195,16 +203,48 @@ impl Word {
                 (self.back, self.by_editor) = (true, false);
                 (self.typed_over, self.deleted) = (false, false);
             }
-            Happened::Back { .. } => {
+            Happened::Back { replaced, .. } => {
                 let removed = self.removed_by_a_program(true);
                 // A crash before the save takes it away like each word of
                 // Holon.
                 (self.pending, self.excused, self.side) = (false, removed, Side::Holon);
                 (self.back, self.by_editor) = (true, false);
                 (self.typed_over, self.deleted) = (false, false);
-                (self.taken_by, self.kept_over) = (None, BTreeSet::new());
+                self.taken_by.take_if(|_| !replaced);
+                self.kept_over = BTreeSet::new();
             }
         }
+    }
+
+    /// A person who saw it typed other words over it in the page, and `file`
+    /// still shows them: a page that Holon brings back does not ask for it.
+    fn replaced_in_page(&self, file: &BTreeSet<String>) -> bool {
+        let shown = |(_, _, over, slot): &(u64, usize, BTreeSet<String>, bool)| {
+            !slot && !over.is_empty() && over.is_subset(file)
+        };
+        self.taken_by.as_ref().is_some_and(shown)
+            && self.removed_by_a_program(false) == Some(Why::Removed)
+    }
+
+    /// OLDWINDOWWORD1987: a window that never read the later word of Holon
+    /// saved this one again, the later word stands on both sides, and a notice
+    /// about the line says so.
+    fn overruled_old(
+        &self,
+        notices: &[Notice],
+        lines: &[(EntityUri, BTreeSet<String>)],
+        in_file: &BTreeSet<String>,
+    ) -> bool {
+        let Some((ids, read)) = &self.old_window else {
+            return false;
+        };
+        let what = What::Overruled(Overruled::OldText);
+        let told = |id: &EntityUri| {
+            (notices.iter()).any(|n| n.what == what && n.about == About::Line(id.clone()))
+        };
+        lines.iter().any(|(id, now)| {
+            ids.contains(id.id()) && told(id) && !now.is_subset(read) && now.is_subset(in_file)
+        })
     }
 
     /// A program whose person saw the word took it out of the file, and no save
@@ -221,7 +261,7 @@ impl Word {
                     Happened::Back {
                         as_synced: true,
                         ..
-                    }
+                    } | Happened::Back { replaced: true, .. }
                 ),
             );
             match h {
@@ -236,7 +276,9 @@ impl Word {
                 | Happened::SavedAsOpened(..)
                 | Happened::SyncedEnded
                 | Happened::Back {
-                    as_synced: false, ..
+                    as_synced: false,
+                    replaced: false,
+                    ..
                 } => None,
                 Happened::Gone(_)
                 | Happened::Back { .. }
@@ -376,6 +418,12 @@ impl Saver<'_> {
 /// The words of a line, text and shown field.
 fn line_words(line: &super::format::OutlineLine) -> BTreeSet<String> {
     words_of_line(&line.text, line.shown.as_deref())
+}
+
+fn ids_with(word: &str, text: &str) -> BTreeSet<String> {
+    let lines = read_outline(text).map(|o| o.lines).unwrap_or_default();
+    let with = lines.into_iter().filter(|l| line_words(l).contains(word));
+    with.filter_map(|l| l.id).collect()
 }
 
 /// Each line of `saved` with `word` has an id, and has no word that the line
@@ -654,6 +702,7 @@ impl Ledger {
                 deleted: false,
                 taken_by: None,
                 kept_over: BTreeSet::new(),
+                old_window: None,
                 log: Vec::new(),
             },
         );
@@ -800,12 +849,15 @@ impl Ledger {
                 {
                     self.id_taken_off += 1;
                 } else if as_opened(word, opened, saved_text) {
+                    w.old_window =
+                        (w.typed_over).then(|| (ids_with(word, saved_text), held.clone()));
                     let unread = (w.taken_by.as_ref()).is_some_and(|t| t.2.is_disjoint(slot_reads));
                     w.add(self.by, Happened::SavedAsOpened(program, unread));
                     let own = w.taken_by.as_ref().is_some_and(|t| t.1 == program);
                     self.late_word_back += u64::from(own && !w.kept_over.is_empty());
                 } else {
                     // The person puts back a word that somebody took away.
+                    w.old_window = None;
                     w.add(self.by, Happened::PutBack);
                 }
             }
@@ -833,6 +885,43 @@ impl Ledger {
             let w = self.words.get_mut(word).expect("a typed word");
             w.add(self.by, Happened::TakenBy(program, over, slot));
         }
+    }
+
+    /// The page had `seen` when the core read it last, then the `saves` took
+    /// words out, and the save of now puts them back on the same lines: the
+    /// core sees no change, so a word that was away before them stays away.
+    /// How many of these words there are.
+    pub fn put_back_unseen(
+        &mut self,
+        seen: &str,
+        saves: &[u64],
+        file: &str,
+        opened: &str,
+        saved: &str,
+    ) -> usize {
+        let mut back = words_in(saved);
+        back.retain(|w| !words_in(file).contains(w) && carried(w, seen, opened, saved));
+        let mut n = 0;
+        for word in back {
+            let Some(w) = self.words.get_mut(&word) else {
+                continue;
+            };
+            let mut before = w.clone();
+            for save in saves.iter().chain([&self.by]) {
+                before.take_back(*save);
+            }
+            let away = planted_faults::fault!(
+                "holon-file-sync::judge-a-word-put-back-before-a-look-is-typed-again",
+                before.excused.is_some(),
+                false
+            );
+            if away {
+                before.add(self.by, Happened::Carried);
+                *w = before;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// A person takes words out of a text that `shown` had and that they read:
@@ -961,17 +1050,32 @@ impl Ledger {
     }
 
     /// A person brought back a line with these words. `as_synced`: see
-    /// [`Happened::Back`]; the core read `slot_reads` from slots so far.
+    /// [`Happened::Back`]; the core read `slot_reads` from slots so far, and
+    /// the page shows the words `file`.
     pub fn back(
         &mut self,
         words: &BTreeSet<String>,
         as_synced: bool,
         slot_reads: &BTreeSet<String>,
+        file: &BTreeSet<String>,
     ) {
         for word in words {
             let w = self.words.get_mut(word).expect("a typed word");
             let unread = (w.taken_by.as_ref()).is_some_and(|t| t.2.is_disjoint(slot_reads));
-            w.add(self.by, Happened::Back { as_synced, unread });
+            let replaced = planted_faults::fault!(
+                "holon-file-sync::the-judge-asks-for-a-replaced-word-when-the-page-comes-back",
+                !as_synced && w.replaced_in_page(file),
+                false
+            );
+            w.old_window = None;
+            w.add(
+                self.by,
+                Happened::Back {
+                    as_synced,
+                    unread,
+                    replaced,
+                },
+            );
             self.back_after_old_window += u64::from(w.excused == Some(Why::OldBuffer));
         }
     }
@@ -1054,6 +1158,52 @@ impl Ledger {
             quality.push((Quality::TwoTimes, red));
         }
         Ok(())
+    }
+
+    /// OLDWINDOWWORD1987: the notice says that `now`, the text of its line in
+    /// Holon and in the file, stands over an old word that a window saved.
+    pub fn names_an_old_window(
+        &self,
+        notice: &Notice,
+        now: BTreeSet<String>,
+        in_file: &BTreeSet<String>,
+    ) -> bool {
+        let About::Line(id) = &notice.about else {
+            return false;
+        };
+        let lines = [(id.clone(), now)];
+        planted_faults::fault!(
+            "holon-file-sync::the-judge-has-no-reason-for-the-notice-of-an-old-window",
+            (self.words.values())
+                .any(|w| w.overruled_old(std::slice::from_ref(notice), &lines, in_file)),
+            false
+        )
+    }
+
+    /// OLDWINDOWWORD1987: the store differs from the saved text only in lines
+    /// where an old window saved words again that Holon had typed over.
+    pub fn only_overrules_a_window(
+        &self,
+        saved: &[Line],
+        now: &[Line],
+        store: &[(EntityUri, BTreeSet<String>)],
+        notices: &[Notice],
+    ) -> bool {
+        let in_file: BTreeSet<String> = now.iter().flat_map(|(_, text, _)| words_in(text)).collect();
+        let overruled = |((depth, old, field), (depth_now, new, field_now)): (&Line, &Line)| {
+            let new = words_in(new);
+            let lines: Vec<_> = store.iter().filter(|(_, words)| *words == new).cloned().collect();
+            let mut gone = words_in(old).into_iter().filter(|w| !new.contains(w)).peekable();
+            (depth, field) == (depth_now, field_now)
+                && gone.peek().is_some()
+                && gone.all(|w| self.words[&w].overruled_old(notices, &lines, &in_file))
+        };
+        planted_faults::fault!(
+            "holon-file-sync::the-judge-asks-for-the-old-word-of-an-old-window",
+            saved.len() == now.len()
+                && (saved.iter().zip(now)).all(|both| both.0 == both.1 || overruled(both)),
+            false
+        )
     }
 
     /// O1 at rest: each word that nobody took away is in the store and in the
@@ -1417,6 +1567,102 @@ fn a_program_that_saves_its_old_typing_again_puts_no_word_back() {
     }
 }
 
+/// A window saves the old word of a line again: the store can keep its own word
+/// only when Holon typed over the old one, the window did not read the later
+/// word, the notice names the line, and no other line differs.
+#[test]
+fn a_line_differs_from_the_text_of_an_old_window_only_with_its_notice() {
+    let none = BTreeSet::new();
+    for form in 0..16 {
+        let [by_holon, unread, alone, told] = [1, 2, 4, 8].map(|bit| form & bit != 0);
+        let mut ledger = Ledger::default();
+        let old = ledger.type_word(Side::Editor, false);
+        let now = ledger.type_word(Side::Holon, false);
+        let other = ledger.type_word(Side::Editor, false);
+        ledger.entered([&old, &now, &other]);
+        if by_holon {
+            ledger.holon_typed_over([old.clone()]);
+        }
+        let text = |word: &str| format!("#+ID: p1\n#+TITLE: page\n- {word} <<l1>>\n");
+        let read = text(&if unread {
+            old.clone()
+        } else {
+            format!("{old} {now}")
+        });
+        let saver = Saver {
+            opened: &read,
+            opened_at: 9,
+            ..Saver::nobody()
+        };
+        ledger.save_begins();
+        ledger.editor_saves("", "", &read, &text(&old), &none, &saver);
+        let line = |word: &str| (0, word.to_string(), None);
+        let saved = [line(&old), line(&other)];
+        let stands = [line(&now), line(if alone { &other } else { "" })];
+        let store = [
+            (EntityUri::block("l1"), words_in(&now)),
+            (EntityUri::block("l2"), words_in(&stands[1].1)),
+        ];
+        let notice = Notice {
+            about: About::Line(EntityUri::block("l1")),
+            what: What::Overruled(Overruled::OldText),
+            question: None,
+        };
+        let notices = Vec::from_iter(told.then_some(notice));
+        let right = ledger.only_overrules_a_window(&saved, &stands, &store, &notices);
+        assert_eq!(right, form == 15, "form {form}");
+        let in_file = words_in(&if alone { text(&now) } else { text(&old) });
+        let named = (notices.first())
+            .is_some_and(|n| ledger.names_an_old_window(n, words_in(&now), &in_file));
+        assert_eq!(named, form == 15, "the notice alone, form {form}");
+    }
+}
+
+/// A page comes back in Holon with a word that a program had replaced, and the
+/// last sync does not have it yet: the word stays away only when the person
+/// saw it, typed other words over it in the page, the file has them, and nobody
+/// typed it in Holon after that.
+#[test]
+fn a_page_that_comes_back_does_not_ask_for_a_replaced_word() {
+    let none = BTreeSet::new();
+    for form in 0..32 {
+        let [saw, typed, page, shown, again] = [1, 2, 4, 8, 16].map(|bit| form & bit != 0);
+        let mut ledger = Ledger::default();
+        let old = ledger.type_word(Side::Editor, false);
+        let now = ledger.type_word(Side::Editor, false);
+        ledger.entered([&old]);
+        let text = |word: &str| format!("#+ID: p1\n#+TITLE: page\n- {word} <<l1>>\n");
+        let read = if saw { text(&old) } else { text("") };
+        let saver = Saver {
+            opened: &read,
+            slot: !page,
+            ..Saver::nobody()
+        };
+        let saved = text(if typed { &now } else { "" });
+        ledger.save_begins();
+        ledger.editor_saves(&text(&old), &text(&old), &read, &saved, &none, &saver);
+        ledger.by = 0;
+        let file = if shown {
+            words_in(&saved)
+        } else {
+            none.clone()
+        };
+        if again {
+            ledger.entered([&old]);
+        }
+        // The page goes and comes back two times.
+        for _ in 0..2 {
+            ledger.holon_deleted([old.clone()]);
+            // The core read the words of the slot.
+            let read = BTreeSet::from([now.clone()]);
+            ledger.back(&BTreeSet::from([old.clone()]), false, &read, &file);
+            ledger.entered([&old]);
+        }
+        let excused = ledger.words[&old].excused.is_some();
+        assert_eq!(excused, form == 15, "form {form}");
+    }
+}
+
 /// The word stays away only when Holon deleted its line in the store, the
 /// program typed it after its open, it was in the last save, and the write that
 /// the start found open had it. The 32 forms are the whole input space.
@@ -1614,7 +1860,12 @@ fn a_word_saved_again_as_opened_stays_away_only_while_the_word_over_it_stands() 
             // For a bring-back these two bits say: as the last sync has the
             // line, and a write without the line lands after it.
             let (as_synced, lands) = (read, typed);
-            ledger.back(&BTreeSet::from([old.clone()]), as_synced, &read_slots);
+            ledger.back(
+                &BTreeSet::from([old.clone()]),
+                as_synced,
+                &read_slots,
+                &none,
+            );
             if lands {
                 ledger.synced_ended([old.clone()]);
             }
@@ -1630,6 +1881,46 @@ fn a_word_saved_again_as_opened_stays_away_only_while_the_word_over_it_stands() 
             false => read && !typed && stands && (other || slot && unread),
         };
         assert_eq!(away, want, "form {form}");
+    }
+}
+
+/// Holon typed over w1 or not; a save takes it off the page, and the next one
+/// puts it back, on its line or on another one. Without a look between them it
+/// stays away only as it was before, on its own line.
+#[test]
+fn a_word_put_back_before_a_look_is_away_only_as_before() {
+    let text = |line: &str| format!("#+ID: p1\n#+TITLE: page\n- a <<l1>>\n{line}");
+    for form in 0..8 {
+        let [over, same, with_id] = [1, 2, 4].map(|bit| form & bit != 0);
+        let mut ledger = Ledger::default();
+        ledger.saw_file("");
+        let word = ledger.type_word(Side::Editor, false);
+        ledger.entered([&word]);
+        if over {
+            ledger.holon_typed_over([word.clone()]);
+        }
+        let id = if with_id { " <<l3>>" } else { "" };
+        let seen = text(&format!("- {word}{id}\n"));
+        let cut = text("");
+        let back = match same {
+            true => seen.clone(),
+            false => text(&format!("- {word} <<l4>>\n")),
+        };
+        let none = BTreeSet::new();
+        let saver = Saver {
+            opened_at: ledger.tick + 1,
+            ..Saver::nobody()
+        };
+        ledger.save_begins();
+        let first = ledger.by;
+        ledger.editor_saves(&seen, "", &seen, &cut, &none, &saver);
+        ledger.save_begins();
+        ledger.editor_saves(&cut, "", &back, &back, &none, &saver);
+        assert!(ledger.words[&word].excused.is_none(), "form {form}");
+        let n = ledger.put_back_unseen(&seen, &[first], &cut, &seen, &back);
+        assert_eq!(n, usize::from(over && same), "form {form}");
+        let away = ledger.words[&word].away(|_| false);
+        assert_eq!(away, over && same, "form {form}");
     }
 }
 

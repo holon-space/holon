@@ -105,8 +105,17 @@ pub(super) fn name_case(facts: &Facts<'_>) -> NameCase {
         return NameCase::Stays;
     };
     let key = |file: &FileKey| facts.format.collision_key(file);
-    if !waits && same_name(facts.format, &title, &base.blocks[0].block.title())
-        || key(&to) == key(&record.file)
+    if !waits
+        && planted_faults::fault!(
+            "holon-file-sync::a-title-in-another-spelling-gives-the-file-a-new-name",
+            same_name(facts.format, &title, &base.blocks[0].block.title()),
+            title == base.blocks[0].block.title()
+        )
+        || planted_faults::fault!(
+            "holon-file-sync::a-title-in-another-spelling-gives-the-file-a-new-name",
+            key(&to) == key(&record.file),
+            to == record.file
+        )
         || planted_faults::fault!(
             "holon-file-sync::a-new-title-leaves-the-name-of-the-file",
             false,
@@ -135,9 +144,11 @@ pub(super) fn name_case(facts: &Facts<'_>) -> NameCase {
 }
 
 /// The refusal beside a text that was written or stands in the file, and the
-/// `waits` of its record with the one for its name.
+/// `waits` of its record with the one for its name. `text`: the last sync, see
+/// [`refused_name`]. The file can keep a line that the page has no more.
 pub(super) fn name_refusal(
     facts: &Facts<'_>,
+    text: &str,
     mut waits: Vec<Wait>,
 ) -> (Option<Refusal>, Vec<Wait>) {
     waits.retain(|wait| !matches!(wait.row, Row::FreePath(_)));
@@ -152,7 +163,11 @@ pub(super) fn name_refusal(
         cause,
         saw: None,
         names: Default::default(),
-        page: facts.record.and_then(|r| super::page_hash(facts, &r.file)),
+        page: planted_faults::fault!(
+            "holon-file-sync::a-refused-name-is-forgotten-beside-a-line-that-the-file-keeps",
+            Some(TextHash::of(text)),
+            facts.record.and_then(|r| super::page_hash(facts, &r.file))
+        ),
     };
     (Some(refusal), waits)
 }
@@ -222,7 +237,14 @@ pub(super) fn outside_name_gives_way(file: &FileKey, parsed: &Parsed, facts: &Fa
     else {
         return false;
     };
-    let base = known_text(&record.base).and_then(|text| facts.format.parse(old, &text).ok());
+    let last_sync = known_text(&record.base).or_else(|| {
+        planted_faults::fault!(
+            "holon-file-sync::a-refused-file-that-gets-its-page-takes-the-title-of-holon-away",
+            facts.older_than.and_then(|older| known_text(&older.base)),
+            None
+        )
+    });
+    let base = last_sync.and_then(|text| facts.format.parse(old, &text).ok());
     let title = blocks[0].block.title();
     *doc == StoreDoc::Global
         && base.is_some_and(|base| {
@@ -233,10 +255,23 @@ pub(super) fn outside_name_gives_way(file: &FileKey, parsed: &Parsed, facts: &Fa
             .is_none_or(|to| facts.format.collision_key(&to) == facts.format.collision_key(file))
 }
 
+/// The person made this copy of the old file of a line, and changed no title in
+/// it: the name of a copy is no title.
+pub(super) fn copy_has_no_title(file: &FileKey, parsed: &Parsed, facts: &Facts<'_>) -> bool {
+    let text = (facts.older_than).and_then(|last| known_text(&last.base));
+    let last = text.and_then(|text| facts.format.parse(file, &text).ok());
+    facts.line_of.is_some()
+        && facts.record.is_some_and(|r| r.base_file.is_none())
+        && last.is_some_and(|last| last.blocks[0].block.title() == parsed.blocks[0].block.title())
+}
+
 /// The titles of a renamed file, when its path gives them.
 pub(super) struct PathTitles {
-    /// False without a record: nobody knows which side gave its name last.
+    /// False without a last sync of the page: nobody knows which side gave its
+    /// name last.
     known: bool,
+    /// The record has the text of the last sync.
+    has_base: bool,
     base: String,
     file: String,
     store: String,
@@ -250,12 +285,32 @@ impl PathTitles {
         text: &str,
         facts: &Facts<'_>,
     ) -> Option<Self> {
-        let StorePage::Here { blocks, .. } = store_page(facts.view) else {
+        let StorePage::Here { doc, blocks, .. } = store_page(facts.view) else {
             return None;
         };
         let store = blocks[0].block.title();
-        let known = facts.record.is_some();
+        // Holon gave no title after the last sync of a page that became a line.
+        let of_row = || {
+            let row = facts.no_file.filter(|row| row.page == blocks[0].block.id)?;
+            let last = facts.format.parse(&row.base_file, &known_text(&row.base)?).ok()?;
+            Some(same_name(facts.format, &store, &last.blocks[0].block.title()))
+        };
+        let known = facts.record.is_some()
+            || planted_faults::fault!(
+                "holon-file-sync::a-renamed-file-of-a-page-that-became-a-line-tells-its-old-title",
+                of_row() == Some(true),
+                false
+            );
+        // The store has its title from a file whose take-in has no saved end.
+        let of_file = planted_faults::fault!(
+            "holon-file-sync::a-title-that-a-take-in-without-an-end-brought-counts-as-typed-in-holon",
+            *doc == StoreDoc::Global
+                && (facts.written.iter())
+                    .any(|b| b.block.id == blocks[0].block.id && b.block.title() == store),
+            false
+        );
         let old = match facts.record {
+            Some(record) if of_file => record.base_file.as_ref().unwrap_or(file).clone(),
             Some(record) => record.base_file.clone()?,
             None => planted_faults::fault!(
                 "holon-file-sync::a-file-without-a-record-goes-back-to-the-title-of-its-page",
@@ -265,8 +320,15 @@ impl PathTitles {
         };
         let base = facts.format.parse(&old, text).ok()?.blocks[0].block.title();
         let file = parsed.blocks[0].block.title();
+        let has_base = facts.record.is_some_and(|r| known_text(&r.base).is_some());
+        // No text of the last sync tells that Holon gave this title later.
+        if known && !has_base && !same_name(facts.format, &store, &base) {
+            return None;
+        }
+        let base = if of_file { store.clone() } else { base };
         (base != file).then_some(Self {
             known,
+            has_base,
             base,
             file,
             store,
@@ -313,7 +375,7 @@ impl PathTitles {
     /// The page as `line`, with the title that goes with a note and so needs no
     /// kept copy.
     pub(super) fn told_page(&self, line: &StoredBlock) -> Option<Vec<StoredBlock>> {
-        (!self.known).then(|| {
+        (!self.has_base).then(|| {
             let mut page = vec![line.clone()];
             set_title(&mut page, &self.store);
             page

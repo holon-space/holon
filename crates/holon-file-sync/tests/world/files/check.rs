@@ -34,6 +34,15 @@ fn quiet_panics() {
 pub const WAITS: &str = "WAITS FOR THE JOIN";
 const KNOWN_ORDER: &str = "KNOWN: ORDER (BLOCKORDER1987)";
 
+/// A panic of the case is its result.
+pub fn silent<T>(case: impl FnOnce() -> T) -> std::thread::Result<T> {
+    quiet_panics();
+    IN_A_CASE.set(true);
+    let end = catch_unwind(AssertUnwindSafe(case));
+    IN_A_CASE.set(false);
+    end
+}
+
 #[derive(Debug, Clone)]
 pub struct Case {
     pub org: bool,
@@ -51,21 +60,10 @@ pub struct Red {
     pub trace: Vec<String>,
 }
 
-/// A new page whose path holds a file that nobody can read is tried again and
-/// again.
-pub const UNREADABLE_PATH: &str = "PATHTAKEN1987: a new page on an unreadable path";
-const UNREADABLE_PATH_TOLD: &str = r#"WriteWaits(Reason("no permission"))"#;
-
 /// The card of the core that a red waits for. Such reds are counted, and the
 /// case goes on.
-pub fn waits_for((rule, why): &(u8, String)) -> Option<&'static str> {
-    if *rule == judge::CAME && why.contains("NoFile(Replaced") {
-        Some("REPLACEDNOTICE1987")
-    } else if [judge::CAME, 7].contains(rule) && why.contains(UNREADABLE_PATH_TOLD) {
-        Some(UNREADABLE_PATH)
-    } else {
-        None
-    }
+pub fn waits_for(_: &(u8, String)) -> Option<&'static str> {
+    None
 }
 
 fn class_of(broken: &Broken) -> String {
@@ -76,10 +74,13 @@ fn class_of(broken: &Broken) -> String {
     format!("RULES {rules:?}")
 }
 
+/// Not compared; the end of each order is judged.
+pub const TYPED_IN_ONE: &str = "a person could type a word in one of the two orders only";
+
 /// How the ends of two orders of one case were compared.
 #[derive(Debug, Clone, Default)]
 pub struct Compared {
-    full: u64,
+    pub full: u64,
     words: u64,
     not: u64,
     /// The differences that ORDERFREE1987 permits.
@@ -87,6 +88,15 @@ pub struct Compared {
 }
 
 impl Compared {
+    /// Whether each of these reasons came in at most a quarter of the
+    /// comparisons.
+    pub fn seldom_excused(&self) -> bool {
+        let all = self.full + self.words + self.times(judge::OTHER_ACTS);
+        [judge::OTHER_ACTS, judge::OTHER_FOLDER, judge::OTHER_MOMENT]
+            .iter()
+            .all(|what| 4 * self.times(what) <= all)
+    }
+
     pub fn times(&self, what: &str) -> u64 {
         self.but.get(what).copied().unwrap_or(0)
     }
@@ -103,6 +113,8 @@ pub struct Stats {
     /// What the steps did, and what stands at the ends.
     pub done: BTreeMap<String, u64>,
     pub excused: BTreeMap<String, u64>,
+    /// The end of the trace of the last run.
+    pub last_trace: Vec<String>,
     /// Of each class the count and the case with the fewest steps.
     pub reds: BTreeMap<String, (u64, Case, Red)>,
 }
@@ -137,6 +149,8 @@ fn ends(seen: &Seen) -> impl Iterator<Item = String> {
     let names = ["a.outline", "b.outline"];
     let at_home = names.iter().filter(|n| seen.files.contains_key(**n));
     let ends = [
+        ("END one kept copy", seen.kept.len() == 1),
+        ("END more kept copies", seen.kept.len() > 1),
         ("END a page went", !there("p1") || !there("p2")),
         (
             "END a line is on another page",
@@ -163,12 +177,9 @@ fn ends(seen: &Seen) -> impl Iterator<Item = String> {
 
 impl Stats {
     pub fn run(&mut self, case: &Case, order: &[usize]) -> Result<Seen, Red> {
-        quiet_panics();
         let mut files = Files::new(case.org, order);
         files.merges(case.merges);
-        IN_A_CASE.set(true);
-        let end = catch_unwind(AssertUnwindSafe(|| files.run(&case.steps)));
-        IN_A_CASE.set(false);
+        let end = silent(|| files.run(&case.steps));
         self.runs += 1;
         add(&mut self.done, std::mem::take(&mut files.done));
         let excused = std::mem::take(&mut files.excused);
@@ -184,9 +195,10 @@ impl Stats {
             };
             self.red(1, case.clone(), red);
         }
+        let last = files.trace.len().saturating_sub(700);
+        self.last_trace = files.trace[last..].to_vec();
         let red = |class: String, why: String| {
-            let last = files.trace.len().saturating_sub(700);
-            let mut trace = files.trace[last..].to_vec();
+            let mut trace = self.last_trace.clone();
             for name in files.disk.names.keys() {
                 trace.push(format!("AT THE END {name}: {:?}", files.disk.text(name)));
             }
@@ -228,31 +240,52 @@ impl Stats {
                 step,
                 Step::Lose
                     | Step::Hang
+                    | Step::HangLanding
                     | Step::HangEnds(_)
                     | Step::Crash(_)
                     | Step::CrashOldRecords(_)
             )
         };
         let full = self.compared.full;
-        let at_once = !(case.steps.iter()).any(|s| matches!(s, Step::Go(_) | Step::Wait(_)));
+        let at_once = !(case.steps.iter()).any(|s| {
+            matches!(
+                s,
+                Step::Go(_) | Step::Wait(_) | Step::Types(_) | Step::SaveAgain { .. }
+            )
+        });
         self.at_once.0 += u64::from(at_once);
         let compares = !case.steps.iter().any(no_two_alike);
-        let mut first: Option<Seen> = None;
+        let mut first: Option<(Seen, u64)> = None;
         for order in &case.orders {
+            let before = self.typed_nothing();
             let seen = self.run(case, order)?;
-            let Some(first) = &first else {
-                first = Some(seen);
+            let typed_nothing = self.typed_nothing() - before;
+            let Some((first, of_first)) = &first else {
+                first = Some((seen, typed_nothing));
                 continue;
             };
             if !compares {
                 self.compared.not += 1;
                 continue;
             }
+            // The line was not in the store at that moment of one order, so the
+            // person did not do the same in both.
+            if planted_faults::fault!(
+                "holon-file-sync::judge-orders-with-another-typed-word-are-compared",
+                typed_nothing != *of_first,
+                false
+            ) {
+                *(self.compared.but).entry(TYPED_IN_ONE.into()).or_default() += 1;
+                continue;
+            }
             match judge::same_end(first, &seen) {
                 Ok(Same::Words) => self.compared.words += 1,
                 Ok(Same::All) => self.compared.full += 1,
                 Ok(Same::But(what)) => {
-                    self.compared.full += 1;
+                    if what == judge::OTHER_MOMENT {
+                        println!("OTHER_MOMENT came in {case:?}");
+                    }
+                    self.compared.full += u64::from(what != judge::OTHER_ACTS);
                     *self.compared.but.entry(what.into()).or_default() += 1;
                 }
                 Err(why) => {
@@ -263,6 +296,7 @@ impl Stats {
                             .into_iter()
                             .flat_map(|order| {
                                 let mut files = Files::new(case.org, order);
+                                files.merges(case.merges);
                                 let end = files.run(&case.steps);
                                 assert!(end.is_ok(), "it was green before");
                                 files.trace.insert(0, format!("ORDER {order:?}"));
@@ -316,6 +350,10 @@ impl Stats {
         for (_, (count, case, red)) in other.reds {
             self.red(count, case, red);
         }
+    }
+
+    fn typed_nothing(&self) -> u64 {
+        self.done.get("Typed did nothing").copied().unwrap_or(0)
     }
 
     /// Prints the counts. Red when a case is.

@@ -68,7 +68,8 @@ pub trait Format: Send + Sync {
     fn is_layout(&self, property: &str) -> bool;
 
     /// The path of the file of a page: the titles of the pages above it from
-    /// the top, then its own.
+    /// the top, then its own. `Err` also for a name that begins with a dot: no
+    /// listing shows its file.
     fn page_file(&self, titles: &[&str]) -> Result<FileKey, Reason>;
 
     /// Two paths that are the same file on some disk have the same key.

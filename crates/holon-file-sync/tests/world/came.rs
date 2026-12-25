@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use holon_api::EntityUri;
 use holon_file_sync::decide::Asked;
+use holon_file_sync::decide::Job;
 use holon_file_sync::file_port::DiskSeen;
 use holon_file_sync::file_port::Failure;
 use holon_file_sync::file_port::FileEnd;
@@ -14,6 +15,7 @@ use holon_file_sync::file_port::ListError;
 use holon_file_sync::file_port::SlotEnd;
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::file_port::SlotSeen;
+use holon_file_sync::net::EffectId;
 use holon_file_sync::notice::About;
 use holon_file_sync::notice::Answer;
 use holon_file_sync::notice::By;
@@ -30,6 +32,7 @@ use super::calls::Reply;
 use super::case::Case;
 use super::case::page_id;
 use super::driver::World;
+use super::driver::job_name;
 use super::format::read_outline;
 use super::notices::cause_fits;
 use super::sides::Rows;
@@ -47,14 +50,22 @@ pub struct Came {
     /// The questions about a page without its file that came while the page had
     /// a change that no file has.
     asked_with_news: Vec<Notice>,
+    /// The refusals to write a line that came with their cause, each with the
+    /// number of starts then.
+    unwritable: BTreeMap<String, u64>,
     /// The texts that the page had, and if they were cut in a letter.
     texts: BTreeSet<(String, bool)>,
     /// The reasons of the calls that failed.
     failures: BTreeSet<String>,
     /// Each call of this process, with its begin.
     asked: BTreeMap<u64, (Holds, Duration)>,
+    /// The jobs that run, with the name that a notice gives them, and since when.
+    jobs: BTreeMap<EffectId, (&'static str, Duration)>,
     /// Held by a call that failed or did not come back in time.
     held: BTreeSet<Holds>,
+    /// The slots with another text than the one that their saved row decided,
+    /// and since when.
+    not_stored: BTreeMap<SlotName, Duration>,
     /// The slots whose last read that ended failed.
     read_failed: BTreeSet<SlotName>,
     folder_gone: bool,
@@ -76,6 +87,7 @@ pub struct Came {
     troubled: bool,
 }
 
+pub const TITLE_ONLY_IN_SLOT: &str = "a slot without its row is told, and it has another title";
 const NO_FOLDER: &str = "the folder of the vault is not there";
 
 /// Reasons that no port gives: the core names what itself could not do.
@@ -165,6 +177,9 @@ fn limit_of(why: &str) -> Duration {
     })
 }
 
+/// SLOTTOLD1987: a text in a slot is told when it is not stored for so long.
+const TOLD_AFTER: Duration = Duration::from_secs(10);
+
 const SHORTEST_LIMIT: Duration = Duration::from_secs(10);
 
 fn stood(time: Duration) -> &'static str {
@@ -177,8 +192,46 @@ fn stood(time: Duration) -> &'static str {
 }
 
 impl Came {
+    pub fn clock_starts_again(&mut self) {
+        self.not_stored.clear();
+    }
+
     pub fn asked(&mut self, id: u64, holds: Holds, now: Duration) {
         self.asked.entry(id).or_insert((holds, now));
+    }
+
+    pub fn job_began(&mut self, id: EffectId, job: &Job, now: Duration) {
+        let name = match job {
+            Job::Answer(..) => "GiveAnswer",
+            _ => job_name(job),
+        };
+        self.jobs.insert(id, (name, now));
+    }
+
+    pub fn job_ended(&mut self, id: EffectId) {
+        self.jobs.remove(&id);
+    }
+
+    /// Several calls, each in its time, can take a job over its limit.
+    fn job_hangs(&self, why: &str, now: Duration) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::judge-only-one-long-call-makes-a-job-hang",
+            (self.jobs.values()).any(|(name, since)| {
+                why.strip_suffix(" hangs") == Some(*name) && now - *since >= SHORTEST_LIMIT
+            }),
+            false
+        )
+    }
+
+    /// The folder can be back before the core gets the end of the call that
+    /// did not find it.
+    fn found_no_folder(&self) -> bool {
+        let told = planted_faults::fault!(
+            "holon-file-sync::judge-the-folder-was-there-when-it-is-back",
+            self.failures.contains(NO_FOLDER),
+            false
+        );
+        self.folder_gone || told
     }
 
     /// The call failed, or it did not come back in time.
@@ -237,10 +290,13 @@ impl Came {
         let mut last = std::mem::take(self);
         self.standing = std::mem::take(&mut last.standing);
         self.troubled = last.troubled;
+        self.unwritable = std::mem::take(&mut last.unwritable);
         self.asked = std::mem::take(&mut last.asked);
+        self.jobs = std::mem::take(&mut last.jobs);
         self.second_name = std::mem::take(&mut last.second_name);
         self.deleted = std::mem::take(&mut last.deleted);
         self.read_failed = std::mem::take(&mut last.read_failed);
+        self.not_stored = std::mem::take(&mut last.not_stored);
         last
     }
 
@@ -303,6 +359,7 @@ impl Came {
         self.held.clear();
         self.read_failed.clear();
         self.asked.clear();
+        self.jobs.clear();
         self.second_name.clear();
         self.deleted.clear();
         self.back_since_start.clear();
@@ -310,8 +367,9 @@ impl Came {
     }
 
     /// `open`: how long the oldest call without an end is open.
-    fn has_failed(&self, why: &str, open: Duration) -> bool {
+    fn has_failed(&self, why: &str, open: Duration, now: Duration) -> bool {
         self.failures.iter().any(|failure| why.contains(failure))
+            || self.job_hangs(why, now)
             || why.ends_with(" hangs") && open >= limit_of(why)
             || self.damaged && why.contains(DAMAGE)
             || OF_THE_CORE.iter().any(|own| why.contains(own))
@@ -369,6 +427,17 @@ impl World<'_> {
             self.came.holds(id);
         }
         self.came.troubled |= self.came.trouble();
+        let rows = self.records.disk.slots.iter();
+        let not_stored = rows.filter(|row| {
+            (self.disk.text(&row.name.0)).is_some_and(|text| TextHash::of(text) != row.decided.1)
+        });
+        let since = |name: &SlotName| self.came.not_stored.get(name).copied();
+        self.came.not_stored = not_stored
+            .map(|row| {
+                let since = since(&row.name).unwrap_or(self.now.awake);
+                (row.name.clone(), since)
+            })
+            .collect();
         let deleted: BTreeSet<_> = self.store.mem.deleted.keys().cloned().collect();
         let before = std::mem::replace(&mut self.came.deleted, deleted);
         let back: Vec<_> = before.difference(&self.came.deleted).cloned().collect();
@@ -385,7 +454,7 @@ impl World<'_> {
             }
             self.came.standing.insert(key(n), since);
             let caused = match &n.what {
-                What::VaultNotThere => self.came.folder_gone,
+                What::VaultNotThere => self.came.found_no_folder(),
                 // The rows that a start could not read.
                 What::CannotRead(_) if n.about == About::Vault => true,
                 What::WriteWaits(why) if self.came.lost_its_id(&why.0) => {
@@ -393,13 +462,20 @@ impl World<'_> {
                     true
                 }
                 What::CannotRead(why) | What::WriteWaits(why) | What::RecordNotSaved(why) => {
-                    self.came.has_failed(&why.0, oldest)
+                    self.came.has_failed(&why.0, oldest, self.now.awake)
                 }
                 What::TextWaitsInSlot(slot) => {
                     let by = if self.records.lost_slot_rows.contains(slot) {
                         Some("a lost row")
                     } else if self.row_is_lost(slot) {
+                        if self.has_another_title(slot) {
+                            self.counts.add(TITLE_ONLY_IN_SLOT);
+                        }
                         Some("a row of the lost commits")
+                    } else if (self.came.not_stored.get(slot))
+                        .is_some_and(|since| self.now.awake - *since >= TOLD_AFTER)
+                    {
+                        Some("its time")
                     } else {
                         self.came.holds_slot(slot)
                     };
@@ -418,7 +494,7 @@ impl World<'_> {
                 }
                 What::Refused(Cause::NoPath(_)) if self.disk.inode_of(file).is_some() => true,
                 What::Refused(Cause::DiskRefuses(why))
-                    if self.came.has_failed(&why.0, oldest)
+                    if self.came.has_failed(&why.0, oldest, self.now.awake)
                         || why.0.contains(OTHER_FILE) && self.disk.inode_of(file).is_some() =>
                 {
                     true
@@ -441,6 +517,18 @@ impl World<'_> {
                         && ids.iter().any(|id| format!("{cause:?}").contains(id))
                     {
                         self.counts.add("a notice came with its cause");
+                        self.came.unwritable.insert(key(n), self.starts);
+                        continue;
+                    }
+                    // The record tells it at a start, before the core reads
+                    // the page.
+                    if planted_faults::fault!(
+                        "holon-file-sync::judge-a-start-tells-the-refusal-of-its-record",
+                        (self.came.unwritable.get(&key(n))).is_some_and(|at| *at < self.starts),
+                        false
+                    ) {
+                        self.came.unwritable.remove(&key(n));
+                        self.counts.add(TOLD_FROM_RECORD);
                         continue;
                     }
                     if matches!(n.what, What::NoFile(WhyNoFile::GoneWithNews))
@@ -548,6 +636,9 @@ pub const QUESTION_ENDED: &str =
 const OTHER_FILE: &str = "another file is at this path";
 
 const NAME_OF_LAST_LOOK: &str = "a second name is told that the last look at the slot found";
+
+pub const TOLD_FROM_RECORD: &str =
+    "a start tells the refusal of its record, and the page has no such line now";
 
 pub const CAME_AND_WENT: &str = "a notice came and went before the rest";
 
@@ -685,6 +776,39 @@ mod tests {
         };
         came.looked(1, &Reply::ReadSlot(DiskSeen::Text(good)), |_| None);
         assert!(came.holds_slot(&slot("s1")).is_none());
+    }
+
+    /// The kind of the job, its age and a job that ended.
+    #[test]
+    fn a_job_hangs_after_its_limit_also_without_one_long_call() {
+        let page = || Job::WriteOut(page_id());
+        let short = Duration::from_secs(5);
+        let after = |why, began, ended| {
+            let mut came = Came::default();
+            came.job_began(EffectId(1), &page(), Duration::from_secs(began));
+            if ended {
+                came.job_ended(EffectId(1));
+            }
+            came.over_rest();
+            came.has_failed(why, short, Duration::from_secs(15))
+        };
+        assert!(after("WriteOut hangs", 5, false));
+        assert!(!after("WriteOut hangs", 6, false));
+        assert!(!after("WriteOut hangs", 5, true));
+        assert!(!after("GiveAnswer hangs", 5, false));
+    }
+
+    #[test]
+    fn the_folder_was_gone_only_when_a_step_or_a_call_found_it_so() {
+        let found = |seen: DiskSeen| {
+            let mut came = Came::default();
+            came.asked(1, Holds::Page, Duration::ZERO);
+            came.failed(1, &Reply::Read(seen));
+            came.found_no_folder()
+        };
+        let why = holon_file_sync::types::Reason("no".into());
+        assert!(found(DiskSeen::FolderNotPresent));
+        assert!(!found(DiskSeen::Unreadable(why)));
     }
 
     #[test]

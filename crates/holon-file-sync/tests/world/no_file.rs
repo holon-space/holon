@@ -83,11 +83,6 @@ pub fn bad_line_needs_no_refusal(file_there: bool, asked: bool) -> bool {
     !file_there && asked
 }
 
-/// The rows of a take-in are owed no more when their page is gone.
-pub fn rows_go_with_page(live: bool, owed: bool) -> bool {
-    !live && owed
-}
-
 fn typed(op: TextOp, at: usize) -> Action {
     Action::Type {
         buffer: 0,
@@ -171,18 +166,6 @@ fn a_bad_line_needs_no_refusal_only_when_the_user_is_asked_about_a_missing_file(
     ] {
         let got = bad_line_needs_no_refusal(there, asked);
         assert_eq!(got, not_needed, "{there} {asked}");
-    }
-}
-
-#[test]
-fn rows_go_only_with_a_page_that_is_gone() {
-    for (live, owed, go) in [
-        (false, true, true),
-        (false, false, false),
-        (true, true, false),
-        (true, false, false),
-    ] {
-        assert_eq!(rows_go_with_page(live, owed), go, "{live} {owed}");
     }
 }
 

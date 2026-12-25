@@ -116,7 +116,6 @@ pub const LINE_GOES_WITH_FILE: &str =
     "a person deletes the file with a line that the store does not have";
 pub const ANSWERED_TEXT_GOES: &str =
     "a person deletes the file with a text that an answer put aside";
-pub const ROWS_GO_WITH_PAGE: &str = "a page goes before the rows of its take-in were taken";
 pub const BAD_LINE_WITHOUT_FILE: &str =
     "a line that the format cannot write, on a page that is asked about without its file";
 pub const SEEN_NOT_SAVED: &str =
@@ -400,8 +399,7 @@ impl RemovalSeen {
             no_note: self.never_named
                 || self.taken.as_ref().is_some_and(Taken::is_new_file)
                 || self.nothing_at_start
-                || self.unknown
-                || self.at_deletion.note_lost,
+                || self.unknown,
         }
     }
 }
@@ -691,9 +689,11 @@ fn slot_row(name: &str, page: EntityUri) -> SlotRow {
         changed: None,
         back: BTreeSet::new(),
         pasted: BTreeSet::new(),
+        copies: BTreeSet::new(),
         store: None,
         was_page_for: Duration::ZERO,
         holds: Holds::Own,
+        read: None,
     }
 }
 
@@ -1533,7 +1533,6 @@ fn saves_beside_removal() -> Vec<Example> {
 fn last_sync_saved() -> Vec<Example> {
     use Action::DeletePage;
     use Action::Rest;
-    let gone = || Action::Extra(Extra::PageGone);
     let swap = || {
         let op = TextOp::MoveBlock {
             n: 1,
@@ -1541,13 +1540,12 @@ fn last_sync_saved() -> Vec<Example> {
         };
         typed(0, op, 0)
     };
-    let quiet = Want::Lacks("of any kind", |_| true);
     let lives = Want::Only("that the page lives on", page_lives_on);
     let no_list = || Action::ReleaseKind {
         kind: Kind::List,
         fault: Fault::Before,
     };
-    let case = |proven: bool, opened: Vec<Action>, saves: Vec<Action>, stays: bool| {
+    let case = |proven: bool, opened: Vec<Action>, saves: Vec<Action>| {
         let mut steps = vec![open(0), typed(0, TextOp::AddBlock(3), 0), save(0)];
         steps.push(Rest);
         steps.extend(opened);
@@ -1555,14 +1553,11 @@ fn last_sync_saved() -> Vec<Example> {
         steps.push(if proven { Rest } else { no_list() });
         steps.extend(saves);
         steps.push(Rest);
-        steps.push(match stays {
-            true => gone(),
-            false => Action::Extra(Extra::PageIs(PageEnd {
-                live: true,
-                file: true,
-                record: true,
-            })),
-        });
+        steps.push(Action::Extra(Extra::PageIs(PageEnd {
+            live: true,
+            file: true,
+            record: true,
+        })));
         steps
     };
     let bare = Vec::new;
@@ -1575,61 +1570,61 @@ fn last_sync_saved() -> Vec<Example> {
         (
             "a program saves the last sync without some ids on the record of a deleted page",
             Start::Both,
-            case(false, bare(), vec![save(0)], true),
-            quiet,
+            case(false, bare(), vec![save(0)]),
+            lives,
         ),
         (
             "a program saves the last sync without some ids after the record of a deleted page ended, while the row of its file stands",
             Start::Both,
-            case(true, bare(), vec![save(0)], false),
+            case(true, bare(), vec![save(0)]),
             lives,
         ),
         (
             "a program saves the exact last sync on the record of a deleted page",
             Start::Both,
-            case(false, exact(), vec![save(0)], true),
-            quiet,
+            case(false, exact(), vec![save(0)]),
+            lives,
         ),
         (
             "a program saves the exact last sync after the record of a deleted page ended, while the row of its file stands",
             Start::Both,
-            case(true, exact(), vec![save(0)], false),
+            case(true, exact(), vec![save(0)]),
             lives,
         ),
         (
             "two programs save the last sync on the record of a deleted page",
             Start::Both,
-            case(false, other(), both(no_list()), true),
-            quiet,
+            case(false, other(), both(no_list())),
+            lives,
         ),
         (
             "two programs save the last sync after the record of a deleted page ended, while the row of its file stands",
             Start::Both,
-            case(true, other(), both(Action::Settle), false),
+            case(true, other(), both(Action::Settle)),
             lives,
         ),
         (
             "a program swaps two lines on the record of a deleted page",
             Start::Both,
-            case(false, bare(), vec![swap(), save(0)], false),
+            case(false, bare(), vec![swap(), save(0)]),
             lives,
         ),
         (
             "a program swaps two lines after the record of a deleted page ended, while the row of its file stands",
             Start::Both,
-            case(true, bare(), vec![swap(), save(0)], false),
+            case(true, bare(), vec![swap(), save(0)]),
             lives,
         ),
         (
             "a program types a new word on the record of a deleted page",
             Start::Both,
-            case(false, bare(), word(), false),
+            case(false, bare(), word()),
             lives,
         ),
         (
             "a program types a new word after the record of a deleted page ended, while the row of its file stands",
             Start::Both,
-            case(true, bare(), word(), false),
+            case(true, bare(), word()),
             lives,
         ),
     ]
@@ -2069,7 +2064,7 @@ fn faults() -> Vec<Example> {
     };
     for (how, fault, now, ms) in [
         ("fails", Fault::Before, true, 1_000),
-        ("is refused by the disk", Fault::Never, false, 301_000),
+        ("is refused by the disk", Fault::Never, false, 300_000),
     ] {
         let tries = [(); 3].map(|()| [ends(Kind::Change, fault), to_next_try(ms), not_done(now)]);
         let steps = after(vec![DeletePage], tries.into_iter().flatten().collect());
@@ -2229,11 +2224,7 @@ fn live_again() -> Vec<Example> {
         steps.extend(stop_again.then_some(Action::Stop));
         steps.push(Rest);
         let holds = Action::Extra(Extra::HoldsPage { buffer: 0 });
-        steps.extend(match (ended, edited) {
-            (_, true) => vec![kept(), holds],
-            (true, false) => vec![stand(), holds],
-            (false, false) => vec![gone()],
-        });
+        steps.extend([if edited { kept() } else { stand() }, holds]);
         steps
     };
     vec![
@@ -2365,7 +2356,7 @@ fn live_again() -> Vec<Example> {
             "the second half of a save makes the file after a start that found a row of the page",
             Start::Both,
             half(false, false, false),
-            told,
+            Want::Has("that the page lives on", page_lives_on),
         ),
         (
             "the second half of an edited save makes the file after a start that found a row of the page",
@@ -2425,19 +2416,19 @@ fn live_again() -> Vec<Example> {
             "an older store lost an edit that the file shows, and the page is deleted",
             Start::Both,
             store_back(HolonOp::Edit, 0, 1, from_file(vec![kept()])),
-            quiet,
+            Want::Has("that the page lives on", page_lives_on),
         ),
         (
             "an older store lost a move that the file shows, and the page is deleted",
             Start::Both,
             store_back(HolonOp::Move, 2, 1, from_file(vec![first()])),
-            quiet,
+            Want::Has("that the page lives on", page_lives_on),
         ),
         (
             "an older store lost a deletion that the file shows, and the page is deleted",
             Start::Both,
             store_back(HolonOp::Delete, 1, 1, from_file(vec![two()])),
-            quiet,
+            Want::Has("that the page lives on", page_lives_on),
         ),
         (
             "an older store lost an edit, the record was saved, and then the page is deleted",

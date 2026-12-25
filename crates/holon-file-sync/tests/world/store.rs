@@ -40,8 +40,18 @@ pub struct StoreState {
     pub children: BTreeMap<EntityUri, Vec<EntityUri>>,
     /// Each deleted line as it was.
     pub deleted: BTreeMap<EntityUri, StoredBlock>,
+    /// The first line of each deletion that nobody took back, with all that
+    /// went with it, in document order.
+    pub deletions: BTreeMap<EntityUri, Vec<StoredBlock>>,
     /// Peer -> number of its last change.
     pub version: BTreeMap<u64, u64>,
+    /// The pages and lines in a part of the store that is not loaded.
+    pub not_loaded: BTreeSet<EntityUri>,
+}
+
+/// The value of the field `tags` of a page without another tag.
+pub fn page_tag() -> Value {
+    Value::Array(vec![Value::String(holon_api::block::PAGE_TAG.into())])
 }
 
 pub fn read_field(block: &Block, field: &BlockWriteField) -> Option<Value> {
@@ -216,6 +226,7 @@ impl StoreState {
             .pages
             .iter()
             .map(|page| match self.blocks.get(page) {
+                _ if self.not_loaded.contains(page) => PageView::NotLoaded,
                 Some(block) if block.is_page() => {
                     let (blocks, below) = self.parts(page);
                     PageView::Loaded {
@@ -238,7 +249,9 @@ impl StoreState {
             .iter()
             .map(|wanted| {
                 let line = &wanted.line;
-                let now = if self.is_live(line) {
+                let now = if self.not_loaded.contains(line) {
+                    LineNow::NotLoaded
+                } else if self.is_live(line) {
                     let stored = Box::new(StoredBlock {
                         block: self.blocks[line].clone(),
                         place: self.place_of(line),
@@ -339,6 +352,7 @@ impl StoreState {
                 self.insert_child(id, &block.place)
                     .map_err(|missing| stale(&missing))?;
                 self.deleted.remove(id);
+                self.deletions.remove(id);
                 self.blocks.insert(id.clone(), block.block.clone());
             }
             BlockWrite::SetField {
@@ -379,6 +393,7 @@ impl StoreState {
                     return Err(Box::new(Applied::Never(refusal)));
                 }
                 self.unlink(block);
+                self.deletions.insert(block.clone(), gone.clone());
                 for line in gone {
                     self.blocks.remove(&line.block.id);
                     self.children.remove(&line.block.id);

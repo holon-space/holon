@@ -13,7 +13,17 @@ const MOVED_BACK: &str = "a branch change gives a line to another file";
 const BESIDE_NEWS: &str = "a branch change meets a page that Holon changed and no file has";
 const VAULT_WENT: &str = "the folder of the vault went with several files";
 const VAULT_AT_REST: &str = "REST while the folder of the vault is not there";
+const BRINGS_AGAIN: &str = "a branch change brings a word that Holon had just put back";
+/// The moment of BRANCHBACK1987: an edit now must not stand in the place of the
+/// word of the file.
+const EDIT_BESIDE: &str = "Holon changes a page whose file shows a word that the store lacks";
+/// The paste is undone in the store and the cut is not.
+const HALF_UNDONE: &str = "a stop while only a file that no read showed since has the line back";
+const MOST_TAKE_INS: usize = 4;
+const TAKE_INS: &str = "take-ins of one file since the last step: ";
 const WITHOUT_LINES: &str = "REST beside the file of a page without lines";
+pub(super) const EMPTY_BESIDE_UNREAD: &str =
+    "a page without a line has no file while nobody can read another one, and a notice tells it";
 pub(super) const TOGETHER: [&str; 7] = [
     SWITCHED,
     OLD_TEXT,
@@ -27,6 +37,65 @@ pub(super) const TOGETHER: [&str; 7] = [
 impl Files {
     fn meets(&mut self, what: &str) {
         *self.done.entry(what.into()).or_default() += 1;
+    }
+
+    pub(super) fn edit_beside_a_word_that_is_back(&mut self, page: &str) {
+        let words = |view: &View| -> BTreeSet<String> {
+            (view.get(page).into_iter().flatten())
+                .flat_map(|line| line.text.split_whitespace().map(String::from))
+                .collect()
+        };
+        if !words(&self.files_view()).is_subset(&words(&self.store_view())) {
+            self.meets(EDIT_BESIDE);
+        }
+    }
+
+    pub(super) fn stop_beside_a_half_undone_move(&mut self) {
+        let store = self.store_view();
+        let read = |page: &String, id: &str| {
+            (self.known.values()).any(|text| page_in(text).as_ref() == Some(page) && text.contains(id))
+        };
+        let half = self.files_view().iter().any(|(shows, lines)| {
+            lines.iter().filter_map(|l| l.id.as_ref()).any(|id| {
+                store.iter().any(|(home, held)| {
+                    home != shows && held.iter().any(|l| l.id.as_ref() == Some(id)) && !read(home, id)
+                })
+            })
+        });
+        if half {
+            self.meets(HALF_UNDONE);
+        }
+    }
+
+    pub(super) fn count_take_ins(&mut self) {
+        let is_step = |l: &String| l.contains(" STEP ");
+        let rest = self.trace.iter().rposition(|l| l.ends_with(" REST"));
+        let before = &self.trace[..rest.unwrap_or(0)];
+        let last = before.iter().rposition(|l| is_step(l) || l.ends_with(" REST"));
+        // The rest before this one counted the take-ins of the last step.
+        let last = planted_faults::fault!(
+            "holon-file-sync::judge-a-second-rest-counts-the-take-ins-of-the-first-again",
+            last.filter(|at| is_step(&before[*at])).or(rest),
+            before.iter().rposition(is_step)
+        );
+        let before = std::mem::replace(&mut self.known_at_rest, self.known.clone());
+        let pages = |file: &str| -> BTreeSet<String> {
+            // A file can come and go between two rests.
+            let went = planted_faults::fault!(
+                "holon-file-sync::judge-a-file-that-came-and-went-has-no-page",
+                self.ledger.read_before_gone.get(file),
+                None
+            );
+            ([before.get(file), self.known.get(file), went].into_iter().flatten())
+                .filter_map(|text| page_in(text))
+                .collect()
+        };
+        if let Some(most) = most_take_ins(&self.trace[last.unwrap_or(0)..], pages) {
+            if most > MOST_TAKE_INS {
+                println!("{most} take-ins of one file:\n{}", self.trace.join("\n"));
+            }
+            self.meets(&format!("{TAKE_INS}{most}"));
+        }
     }
 
     /// The files of git: a new file without the id of its page is not in it.
@@ -64,8 +133,13 @@ impl Files {
             return None;
         }
         self.other_branch = now.clone();
+        let whole = self.files_view();
         let goes = Vec::from_iter(now_at.iter().filter(|(p, _)| !then_at.contains_key(*p)));
-        for (_, file) in &goes {
+        for (page, file) in &goes {
+            if self.ledger.as_lines.contains_key(*page) && self.known.get(*file) == now.get(*file) {
+                let read = whole[*page].clone();
+                self.ledger.read_in_a_branch.insert(page.to_string(), read);
+            }
             self.lose_file(file);
         }
         let renamed = Vec::from_iter(then_at.iter().filter_map(|(p, to)| {
@@ -76,6 +150,18 @@ impl Files {
             self.rename(&renamed);
         }
         let stays = Vec::from_iter(then_at.iter().filter(|(p, _)| now_at.contains_key(*p)));
+        // The title of an outline is in its text.
+        for (p, file) in stays.iter().filter(|_| !is_org()) {
+            let title = |text: &String| read_outline(text).unwrap().title;
+            let (Some(was), Some(is)) = (title(&now[&now_at[*p]]), title(&then[*file])) else {
+                continue;
+            };
+            // A title that Holon typed and no file had is no older one.
+            let has = self.title(p);
+            if is != was && [&was, &is].into_iter().any(|t| Some(t) == has.as_ref()) {
+                self.ledger.title_came_with_a_text(p, &is);
+            }
+        }
         let (before, store) = (self.files_view(), self.store_view());
         let mut other_text = false;
         for (p, file) in &stays {
@@ -110,18 +196,32 @@ impl Files {
         }
         let news =
             (stays.iter()).any(|(p, _)| after[*p] != before[*p] && store.get(*p) != before.get(*p));
+        self.ledger.switch_undoes_moves(&store, &before, &after);
+        self.ledger.switch_shows_older(&whole, &store, &after);
         self.ledger.did(Side::Outside, &before, &after);
+        let mut again = false;
+        for (p, _) in &stays {
+            again |= self.ledger.brings_again(p, &after[*p]);
+        }
+        let words = |branch: &BTreeMap<String, String>| -> BTreeSet<String> {
+            (branch.values().flat_map(|text| read_outline(text).unwrap().lines))
+                .flat_map(|line| word_list(&line.text))
+                .collect()
+        };
+        self.only_in_the_other_branch = &words(&now) - &words(&then);
         let comes = Vec::from_iter(then_at.iter().filter(|(p, _)| !now_at.contains_key(*p)));
         for (_, file) in &comes {
             self.bring_back(file, &then[*file])
                 .expect("the path and the page are free");
         }
+        self.ledger.pages_went(&whole, &self.files_view());
         let all = other_text && !goes.is_empty();
         for (what, is) in [
             (SWITCHED, all || other_text && !comes.is_empty()),
             (OLD_TEXT, other_text),
             (MOVED_BACK, moved),
             (BESIDE_NEWS, news),
+            (BRINGS_AGAIN, again),
         ] {
             if is {
                 self.meets(what);
@@ -218,8 +318,25 @@ impl Files {
             let of = |n: &Notice| matches!(&n.about, About::Page(p) if p.id() == page.as_str());
             seen.notices.iter().any(of)
         };
-        (without.into_iter())
-            .filter(|(page, _)| !tells(page))
+        let untold = (without.into_iter())
+            .filter(|(page, _)| !tells(page) && !judge::told_no_folder(page, seen))
+            .filter(|(page, _)| !judge::empty_page_of_an_emptied_vault(page, seen))
+            .filter(|(page, _)| {
+                !judge::replaced_page_waits_for_an_unread_file(page, seen, &self.ledger)
+            })
+            .filter(|(page, _)| !judge::told_below_a_long_name(page, seen, &self.ledger))
+            .filter(|(page, _)| !judge::empty_page_waits_for_a_hang(page, seen, &self.ledger));
+        let (waits, broken): (Vec<_>, Vec<_>) = untold.partition(|(page, _)| {
+            planted_faults::fault!(
+                "holon-file-sync::judge-an-empty-page-waits-for-an-unread-file",
+                judge::page_waits_for_an_unread_file(page, seen, &self.ledger),
+                false
+            )
+        });
+        if !waits.is_empty() {
+            self.meets(EMPTY_BESIDE_UNREAD);
+        }
+        (broken.into_iter())
             .map(|(page, _)| (1, format!("{page} has no lines, no file and no notice")))
             .collect()
     }
@@ -229,11 +346,70 @@ const A: &str = "a.outline";
 const B: &str = "b.outline";
 const C: &str = "c.outline";
 
-fn all(cases: impl IntoIterator<Item = Vec<Step>>, meets: &[&str]) {
+/// The most take-ins of one file. Holon cannot tell its own change from another
+/// one, so each store event that names the page of the file pays for one
+/// take-in after it.
+fn most_take_ins(trace: &[String], pages: impl Fn(&str) -> BTreeSet<String>) -> Option<usize> {
+    let took = |line: &String| line.contains("-> TakeIn(");
+    let file_in = |line: &String| line.split('"').nth(1).map(String::from);
+    let files: BTreeSet<String> =
+        trace.iter().filter(|line| took(line)).filter_map(file_in).collect();
+    let count = |file: &String| {
+        let names = pages(file);
+        let (mut counted, mut paid) = (0, 0);
+        for line in trace {
+            if took(line) && file_in(line).as_ref() == Some(file) {
+                if paid == 0 {
+                    counted += 1;
+                } else if planted_faults::fault!(
+                    "holon-file-sync::judge-a-store-event-pays-for-each-take-in-after-it",
+                    true,
+                    false
+                ) {
+                    paid -= 1;
+                }
+            } else if line.contains(" StoreChanged {")
+                && names.iter().any(|page| line.contains(&format!("\"block:{page}\"")))
+            {
+                paid += 1;
+            }
+        }
+        counted
+    };
+    files.iter().map(count).max()
+}
+
+// Example, not a PBT: the order of the events and the page are the whole input.
+#[test]
+fn files_a_store_event_pays_for_one_take_in_of_its_page() {
+    let take_in = "  -> TakeIn((\"a.outline\"))";
+    let event = |page| format!("401s StoreChanged {{ no: ChangeNo(1), pages: [(\"block:{page}\")] }}");
+    let (of_page, of_other) = (event("p1"), event("p2"));
+    let (of_page, of_other) = (of_page.as_str(), of_other.as_str());
+    for (case, after_four, counted) in [
+        ("no event", vec![take_in], 5),
+        ("an event of the page", vec![of_page, take_in], 4),
+        ("an event of another page", vec![of_other, take_in], 5),
+        ("two take-ins for one event", vec![of_page, take_in, take_in], 5),
+        ("two events", vec![of_page, of_page, take_in, take_in], 4),
+        ("the event comes later", vec![take_in, of_page], 5),
+    ] {
+        let trace = [take_in; 4].into_iter().chain(after_four).map(String::from);
+        let trace: Vec<String> = trace.collect();
+        let pages = |_: &str| BTreeSet::from(["p1".to_string()]);
+        assert_eq!(most_take_ins(&trace, pages), Some(counted), "{case}");
+    }
+}
+
+fn all(cases: impl IntoIterator<Item = Vec<Step>>, meets: &[&str]) -> check::Stats {
     let stats = cases::in_orders(cases, cases::ORDERS.len());
+    for n in stats.done.keys().filter_map(|k| k.strip_prefix(TAKE_INS)) {
+        assert!(n.parse::<usize>().unwrap() <= MOST_TAKE_INS, "{n} take-ins of one file");
+    }
     for what in meets {
         assert!(stats.done.contains_key(*what), "never met: {what}");
     }
+    stats
 }
 
 /// Files come, files go and the files that stay get other texts, all at one
@@ -261,6 +437,8 @@ fn files_another_branch_and_back() {
         vec![carry, two[1]],
         vec![carry, DeleteFile(A)],
         vec![Rename(A, C), two[1]],
+        vec![Name("p1", "d")],
+        vec![Name("p1", super::names::TOO_LONG), Edit(A, Op::Append, 0)],
         vec![Holon("p1", Op::Replace, 0), Holon("p2", Op::Delete, 2)],
         vec![
             Holon("p1", Op::Add, 2),
@@ -297,18 +475,78 @@ fn files_another_branch_and_back() {
     }
     cases.push(vec![two[0], Rest, Switch, Go(5), Crash(0), Rest, Switch]);
     cases.push(vec![two[0], Rest, Switch, Lose, Rest, Switch, Lose]);
-    all(cases, &[SWITCHED, OLD_TEXT, MOVED_BACK, BESIDE_NEWS]);
+    // Holon changes the word again, before or after the take-in of the text
+    // that is back.
+    let times = [Go(9), Rest].into_iter();
+    for (time, go) in times.flat_map(|time| (1..=6).map(move |go| (time, go))) {
+        cases.push(vec![
+            two[0],
+            two[1],
+            Checkout(true),
+            Rest,
+            Holon("p1", Op::Add, 1),
+            Go(3),
+            Switch,
+            time,
+            Switch,
+            Go(go),
+            Holon("p1", Op::Append, 0),
+        ]);
+    }
+    // The other branch has the word more, so its text went over none.
+    for time in [Rest, Go(9)] {
+        cases.push(vec![
+            two[0],
+            two[1],
+            Rest,
+            Switch,
+            Rest,
+            Holon("p1", Op::Add, 1),
+            Go(3),
+            Switch,
+            time,
+            Switch,
+        ]);
+    }
+    let stats = all(
+        cases,
+        &[SWITCHED, OLD_TEXT, MOVED_BACK, BESIDE_NEWS, EDIT_BESIDE, BRINGS_AGAIN],
+    );
+    assert!(stats.compared.times(super::judge::OTHER_BRANCH) > 0);
 }
 
 /// The page goes before Holon saw the new name of its file: a copy with the
-/// text of the last sync goes too.
+/// text of the last sync goes too, and an edited one brings the page back.
 #[test]
 fn files_a_copy_beside_a_renamed_file_goes_with_its_deleted_page() {
     const D: &str = "f/d.outline";
     let gone = [CopyFile(B, D), Rest, Rename(B, C), DeletePage("p2"), Rest];
     let mut taken = gone.to_vec();
     taken.push(Rename(A, D));
-    all([gone.to_vec(), taken], &[]);
+    let mut edited = gone.to_vec();
+    edited.insert(1, Edit(D, Op::Append, 0));
+    all([gone.to_vec(), taken, edited], &[]);
+}
+
+/// COPYOFDELETED1987: an old window makes a copy with a word beside the renamed
+/// file, Holon deletes the page, and the person takes the word out again. A
+/// copy with another word, or one that Holon read, keeps the page.
+#[test]
+fn files_a_word_goes_out_of_the_copy_of_a_deleted_page_again() {
+    let gone = [
+        Open(A),
+        Rename(A, "f/d.outline"),
+        SaveOpen(Op::Add, 1),
+        DeletePage("p1"),
+    ];
+    let out = Edit(A, Op::Delete, 2);
+    let with = |more: &[Step]| [&gone[..], more].concat();
+    let stats = all([with(&[out, Rest])], &[]);
+    assert!(stats.times_excused(super::COPY_OF_DELETED) > 0);
+    let other = with(&[Edit(A, Op::Append, 0), Rest]);
+    let read = with(&[Rest, out, Rest]);
+    let stats = all([other, read], &[]);
+    assert_eq!(stats.times_excused(super::COPY_OF_DELETED), 0);
 }
 
 /// The last line of a goes to b, and both programs undo it. Then the file with
@@ -342,7 +580,7 @@ fn files_a_cut_and_its_paste_are_undone_in_both_programs() {
         cases.push(vec![there, Rest, DeleteFile(B), Go(go), back]);
         cases.push(vec![there, Rest, back, DeleteFile(B), Go(go), Crash(0)]);
     }
-    all(cases, &[]);
+    all(cases, &[HALF_UNDONE]);
 }
 
 #[test]
@@ -395,4 +633,35 @@ fn files_a_page_without_lines_gets_its_file() {
         ],
         &[WITHOUT_LINES],
     );
+}
+
+/// The file of the page without lines goes while a folder is closed: nobody can
+/// prove that it is not in there.
+#[test]
+fn files_a_page_without_lines_loses_its_file_beside_a_closed_folder() {
+    let gone = [Rename("#0", "f/d.outline"), Rest, Closed("f", true), DeleteFile(C)];
+    let with = |last: &[Step]| {
+        let mut steps = vec![EmptyPage("c"), Rest];
+        steps.extend(gone.iter().cloned().chain(last.iter().cloned()));
+        steps
+    };
+    all(
+        [with(&[]), with(&[Rest, Closed("f", false), Rest])],
+        &[EMPTY_BESIDE_UNREAD],
+    );
+}
+
+/// OLDCOPY1987: the user deletes a line in Holon, a person deletes the file, and
+/// the copy that is left still has the line.
+#[test]
+fn files_the_last_copy_brings_a_deleted_line_back() {
+    let steps = |rest: bool, at| {
+        let mut steps = vec![CopyFile("#0", "+2"), Rest, Holon("@0", Op::Delete, at)];
+        steps.extend([Wait(5), DeleteFile(A)]);
+        steps.extend(rest.then_some(Rest));
+        steps
+    };
+    let cases = [steps(false, 6), steps(true, 2), steps(true, 0)];
+    let stats = cases::in_orders(cases, cases::ORDERS.len());
+    assert!(stats.times_excused(judge::BACK_WITHOUT_ITS_VALUE) > 0);
 }

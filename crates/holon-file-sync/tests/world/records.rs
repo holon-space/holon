@@ -85,6 +85,12 @@ impl SimRecords {
                     disk.files.push(FileRecord::clone(record));
                     self.marked_without_record.remove(&record.file);
                 }
+                RecordChange::OtherMarks(other) => {
+                    let row = disk.files.iter_mut().find(|r| r.file == other.file);
+                    if let Some(record) = row {
+                        record.learn(other);
+                    }
+                }
                 RecordChange::End { file, page } => {
                     disk.files.retain(|r| r.file != *file || r.page != *page);
                 }
@@ -108,6 +114,7 @@ impl SimRecords {
                 RecordChange::EndHidden { line, at } => {
                     disk.hidden.retain(|h| h.line != *line || h.at != *at);
                 }
+                RecordChange::GoneTogether(files) => disk.gone_together.clone_from(files),
                 RecordChange::Kept(row) => {
                     let old = disk.kept.iter().find(|k| k.at == row.at);
                     let row = row.clone().over(old);

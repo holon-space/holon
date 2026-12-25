@@ -50,6 +50,7 @@ use super::places::pick_block;
 use super::places::plan;
 use super::sides::Rows;
 use super::store::SimStore;
+use super::store::StoreState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextOp {
@@ -708,6 +709,35 @@ pub fn page_lines(store: &SimStore, page: &PageId) -> Vec<StoredBlock> {
         return Vec::new();
     }
     store.mem.subtree(page).split_off(1)
+}
+
+pub const BACK_WITH_BELOW: &str =
+    "an undo brings back a line with the lines below it that no file has";
+pub const BACK_BEFORE_THE_FILE: &str =
+    "an undo brings back a line with the lines below it that a file still has";
+pub const BACK_BESIDE_AN_EDIT: &str = "an undo brings back a line beside an edit of one below it";
+
+/// The deleted line at its place, and the lines that went with it and that are
+/// not live. A line stands behind the last one before it that comes back.
+pub fn back_with_all_below(mem: &StoreState, top: StoredBlock) -> Vec<StoredBlock> {
+    let mut top = top;
+    let siblings = mem.children.get(&top.place.parent);
+    let stands = |id: &EntityUri| siblings.is_some_and(|all| all.contains(id));
+    top.place.after = top.place.after.filter(stands);
+    let gone = mem.deletions.get(&top.block.id);
+    let mut back = vec![top];
+    for line in gone.into_iter().flat_map(|gone| &gone[1..]) {
+        if mem.is_live(&line.block.id) {
+            continue;
+        }
+        let mut line = line.clone();
+        let before = back[1..].iter().rev();
+        line.place.after = (before.clone())
+            .find(|b| b.place.parent == line.place.parent)
+            .map(|b| b.block.id.clone());
+        back.push(line);
+    }
+    back
 }
 
 /// One edit in Holon, as the user makes it: it lands at once. `None` when the

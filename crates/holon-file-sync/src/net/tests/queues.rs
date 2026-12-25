@@ -27,6 +27,8 @@ struct Start {
 struct World {
     hand: Hand,
     disk: BTreeMap<FileKey, Shown>,
+    /// The pages that the store lost with their files.
+    lost: BTreeSet<PageId>,
     slots: BTreeMap<SlotName, (SlotRow, Shown)>,
     store: u64,
     /// While `false` the save of the store runs on.
@@ -91,6 +93,7 @@ impl World {
                 .into_iter()
                 .map(|row| (row.name.clone(), (row, shown("B", 2))))
                 .collect(),
+            lost: BTreeSet::new(),
             store: 0,
             store_saves: true,
             jobs: Vec::new(),
@@ -182,22 +185,23 @@ impl World {
     }
 
     fn settle_with(&mut self, mut before_look: impl FnMut(&SlotName, &mut Shown)) {
-        loop {
-            let running = &self.hand.sync.running;
-            let saves = self.store_saves;
-            let ends = |e: &Effect| {
-                !is_change(&running[&e.id].transition)
-                    && (saves || !matches!(e.work, Work::SaveStore(_)))
-            };
-            let Some(i) = self.hand.open.iter().position(ends) else {
-                return;
-            };
+        while let Some(i) = self.call_that_ends() {
             if let Work::LookSlot { slot, .. } = &self.hand.open[i].work {
                 let (_, text) = self.slots.get_mut(slot).expect("a slot of this vault");
                 before_look(slot, text);
             }
             self.end(i);
         }
+    }
+
+    /// Not the one job, and no save of the store that runs on.
+    fn call_that_ends(&self) -> Option<usize> {
+        let running = &self.hand.sync.running;
+        let ends = |e: &Effect| {
+            !is_change(&running[&e.id].transition)
+                && (self.store_saves || !matches!(e.work, Work::SaveStore(_)))
+        };
+        self.hand.open.iter().position(ends)
     }
 
     fn running_job(&self) -> Option<usize> {
@@ -232,17 +236,37 @@ impl World {
                 still: true,
                 unreadable: Vec::new(),
             })),
-            Work::Look(file) => sees_page(DiskSeen::Text(self.disk[file].clone())),
+            Work::Look(file) => sees_page(match self.disk.get(file) {
+                Some(text) => DiskSeen::Text(text.clone()),
+                None => DiskSeen::Gone(crate::file_port::GoneProof {
+                    folder: String::new(),
+                }),
+            }),
             Work::LookSlot { slot, text: false } => {
                 End::LookSlot(SlotSeen::Stamp(self.slots[slot].1.stamp))
             }
             Work::LookSlot { slot, text: true } => {
                 End::SlotText(DiskSeen::Text(self.slots[slot].1.clone()))
             }
-            Work::Job(Job::TakeIn(file)) => self.synced(file.clone()),
+            Work::Job(Job::TakeIn(file)) => self.synced_or_gone(file.clone()),
+            // The store has no such page, so there is nothing to write.
+            Work::Job(Job::WriteOut(page)) if self.lost.contains(page) => {
+                End::Job(Box::new(JobEnd {
+                    after: Some(After::default()),
+                    ..JobEnd::default()
+                }))
+            }
             Work::Job(Job::WriteOut(page)) => {
                 let name = page.as_str().strip_prefix("block:").expect("a page");
-                self.synced(FileKey::parse(&format!("{name}.org")).expect("a path"))
+                self.synced_or_gone(FileKey::parse(&format!("{name}.org")).expect("a path"))
+            }
+            Work::Job(Job::PageLost(page)) => {
+                let record_ended = self.hand.sync.home_of(page.as_str()).is_none();
+                self.store += u64::from(record_ended);
+                if record_ended {
+                    self.lost.insert(page.clone());
+                }
+                loses(&self.hand, page, self.store)
             }
             Work::Job(Job::TakeSlot(slot)) => {
                 // It reads the last text of the slot.
@@ -273,6 +297,20 @@ impl World {
     }
 
     /// The last text of the file is the base now, so no take-in is owed.
+    /// A job makes no file again that a person took away.
+    fn synced_or_gone(&mut self, file: FileKey) -> End {
+        if self.disk.contains_key(&file) || !self.hand.sync.records.contains_key(&file) {
+            return self.synced(file);
+        }
+        End::Job(Box::new(JobEnd {
+            seen: Some(DiskSeen::Gone(crate::file_port::GoneProof {
+                folder: String::new(),
+            })),
+            after: Some(After::default()),
+            ..JobEnd::default()
+        }))
+    }
+
     fn synced(&mut self, file: FileKey) -> End {
         self.waits.remove(file.as_str());
         let n = file.as_str()[1..6].parse().expect("the number of a page");
@@ -547,6 +585,54 @@ fn the_backlog_of_the_start_and_the_writes_take_turns() {
     );
 }
 
+/// The files of the first `lost` pages go after `before` jobs, while `writes`
+/// other pages change all the time.
+fn pages_whose_files_went_and_writes_take_turns(lost: usize, writes: usize, before: usize) {
+    let mut world = World::start(lost + writes, 0, Vec::new()).rested();
+    // Each page needs two jobs: the end of its record, the end in the store.
+    // Between them the listings that prove the files gone.
+    for round in 0..before + 4 * lost + 12 {
+        if round == before {
+            for n in 0..lost {
+                world.disk.remove(&file_of(n)).expect("the file of a page");
+                world.event(Event::FileTouched(file_of(n)));
+            }
+        }
+        world.time_goes_on();
+        world.settle();
+        world.pages_change((lost..lost + writes).map(page_of).collect());
+        world.settle();
+        assert!(world.end_job(), "the writes never pause");
+        world.settle();
+    }
+    let table = || format!("{:?}\n{}", world.jobs, world.hand.table());
+    for n in 0..lost {
+        let page = page_of(n);
+        let of_page = |j: &&Start| j.transition == PAGE_LOST && j.subject == page.as_str();
+        let started = world.jobs.iter().filter(of_page).count();
+        assert_eq!(started, 2, "{page:?} waits behind the writes: {}", table());
+    }
+    for two in world.jobs.windows(2) {
+        assert!(
+            two.iter().any(|j| j.transition != PAGE_LOST),
+            "a write waited for two pages that go: {}",
+            table()
+        );
+    }
+}
+
+#[test]
+fn a_page_whose_file_went_does_not_wait_for_a_pause_of_the_writes() {
+    for_each_case(
+        32,
+        vec![(1, 2, 0), (3, 4, 2)],
+        (1..=4_usize, 2..=5_usize, 0..=6_usize),
+        |(lost, writes, before)| {
+            pages_whose_files_went_and_writes_take_turns(lost, writes, before);
+        },
+    );
+}
+
 /// While `writes` other pages change all the time, the user edits page `edited`
 /// of the backlog after `rounds` jobs. The feed names all pages at the start:
 /// this is no edit.
@@ -739,6 +825,56 @@ fn guards_of_a_bulk_take_in(files: usize) -> Guards {
     // Each take-in is followed by one write of its page.
     assert_eq!(world.jobs.len(), 2 * files);
     guards()
+}
+
+/// Assures that one proof is enough for all files that go in one batch, also
+/// when the looks at them take longer than a listing waits: a listing for each
+/// file would read the whole vault 1,000 times.
+// Example, not a PBT: the size of the batch is the input.
+#[test]
+fn a_thousand_files_that_go_at_once_need_at_most_two_listings() {
+    const PAGES: usize = 1_200;
+    const GONE: usize = 1_000;
+    let mut world = World::start(PAGES, 0, Vec::new()).rested();
+    world.time_goes_on();
+    world.settle();
+    let listings = |world: &World| -> usize {
+        let kinds = [SCAN, SLOW_SCAN, PROVE_SCAN];
+        kinds.iter().map(|kind| world.hand.started(kind)).sum()
+    };
+    let before = listings(&world);
+    for n in 0..GONE {
+        world.disk.remove(&file_of(n));
+    }
+    for n in 0..GONE {
+        world.event(Event::FileTouched(file_of(n)));
+    }
+    let mut ended = 0;
+    while let Some(i) = world.call_that_ends() {
+        world.end(i);
+        ended += 1;
+        // Shorter than the wait of a proof after the last file that went.
+        if ended % 100 == 0 {
+            world.hand.clock += 1;
+            world.event(Event::Due);
+            world.end_job();
+        }
+    }
+    assert!(ended >= GONE, "{ended} calls ended");
+    for _ in 0..3 {
+        world.until_no_job_runs();
+        world.time_goes_on();
+        world.settle();
+    }
+    world.until_no_job_runs();
+    let sync = &world.hand.sync;
+    assert_eq!(sync.records.len(), PAGES - GONE);
+    assert_eq!(sync.no_file.len(), 0, "pages that still have to go");
+    assert_eq!(sync.not_at_rest(), None);
+    // The pages went with their files, as the person wanted.
+    assert_eq!(world.hand.sync.notices(), Vec::new());
+    let listed = listings(&world) - before;
+    assert!((1..=2).contains(&listed), "{listed} listings");
 }
 
 /// Each page has one slot, and each slot has a new text.

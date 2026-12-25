@@ -1,6 +1,8 @@
 //! When the net is sure that no file of a page is left.
 
 use proptest::prelude::*;
+use proptest::test_runner::Config;
+use proptest::test_runner::RngSeed;
 use proptest::test_runner::TestRunner;
 
 use super::*;
@@ -242,9 +244,29 @@ fn step() -> impl Strategy<Value = Step> {
 /// What a job read in another file.
 type Look = (FileKey, DiskSeen, Option<Names>);
 
+/// As the core: a take-in that finds the home of its page gone, which the last
+/// look did not, waits for the next listing.
+fn home_that_went(
+    given: &Given,
+    names: Option<&Names>,
+    read_before: bool,
+    home: Option<&Look>,
+) -> Option<(FileKey, DiskSeen)> {
+    let page = given.look_named.as_ref()?;
+    let record = given.home.as_ref()?.record.as_ref()?;
+    let (file, now, _) = home?;
+    let named = read_before || names == Some(&Names::Page(Some(page.clone())));
+    (given.home_was_there && named && record.page == *page && matches!(now, DiskSeen::Gone(_)))
+        .then(|| (file.clone(), now.clone()))
+}
+
 struct Vault {
     hand: Hand,
+    /// The steps up to now, for the text of a red.
+    steps: Vec<Step>,
     disk: BTreeMap<u8, OnDisk>,
+    /// Each text that was in a file, with what it names.
+    texts: BTreeMap<Arc<str>, Names>,
     closed: bool,
     /// Changes of the disk.
     changes: u64,
@@ -256,7 +278,7 @@ struct Vault {
     there_since: BTreeMap<u8, u64>,
     /// The same for the other files of the page, by the file and the page.
     others_since: BTreeMap<(u8, u8), u64>,
-    /// Files with waits from before the start that no take-in decided since.
+    /// Files with waits from before the start that no job decided since.
     /// Not a wait for another page: a write asks it again, by the hash in it.
     from_before: BTreeSet<FileKey>,
     /// The lines of the last text that this run read in each file, whether it
@@ -290,12 +312,14 @@ struct Vault {
 impl Vault {
     fn new() -> Self {
         let mut disk = BTreeMap::new();
+        let mut texts = BTreeMap::new();
         let mut saved = BTreeMap::new();
         for page in 0..PAGES {
             let file = 2 * page;
             let names = Names::Page(Some(page_of(page)));
             let stamp = u64::from(page) + 1;
             let hidden = Hidden::No;
+            texts.insert(text(stamp).text, names.clone());
             disk.insert(
                 file,
                 OnDisk {
@@ -312,11 +336,13 @@ impl Vault {
             saved.insert(path_of(file), record);
         }
         let mut vault = Self {
-            hand: Hand::start(Loaded {
+            hand: Hand::start(beside_a_second(Loaded {
                 files: saved.values().cloned().collect(),
                 ..Loaded::default()
-            }),
+            })),
+            steps: Vec::new(),
             disk,
+            texts,
             closed: false,
             changes: 10,
             moves: 0,
@@ -424,8 +450,28 @@ impl Vault {
                 sync.lines_of_base(&row.base).into_iter().chain(marked)
             })
             .collect();
-        let lines = lines
-            .filter(|(l, rows)| is_own(rows) || sync.no_file.contains_key(l) || of_row.contains(l));
+        // The file has a new name: the last sync of its page is at the old one.
+        let old_name = |record: &&Arc<FileRecord>| {
+            let home = sync.home_of(record.page.as_str());
+            let named = Names::Page(Some(record.page.clone()));
+            record.file != *file
+                && sync.names.get(file) == Some(&named)
+                && home.as_deref() == Some(record.file.as_str())
+        };
+        let of_old_name: BTreeSet<LineId> = (sync.records.values().filter(old_name))
+            .flat_map(|record| sync.lines_of_record(record))
+            .collect();
+        // An older text of the path that no job took in yet.
+        let of_read: BTreeSet<LineId> = (given.read_before.iter())
+            .flat_map(|read| sync.format.ids_in(&read.text))
+            .collect();
+        let lines = lines.filter(|(l, rows)| {
+            is_own(rows)
+                || sync.no_file.contains_key(l)
+                || of_row.contains(l)
+                || of_old_name.contains(l)
+                || of_read.contains(l)
+        });
         let lines = lines.map(|(line, rows)| {
             let others = rows.iter().filter(|row| !own.contains(row)).cloned();
             (line.clone(), others.collect())
@@ -452,7 +498,7 @@ impl Vault {
         let rows = lines.values().flatten().filter_map(|row| match row {
             Holder::Record(file) | Holder::OnDisk(file) => Some(file.clone()),
             Holder::Slot(_) => None,
-            Holder::Page(_) | Holder::FreePath(_) => panic!("{row:?} is no text"),
+            Holder::Page(_) | Holder::FreePath(_) | Holder::NoFile(_) => panic!("{row:?} is no text"),
         });
         let taken_in = sync.marked.keys().filter(|f| *f != file).cloned();
         let records = rows.chain(pages).chain(taken_in);
@@ -496,11 +542,19 @@ impl Vault {
         let table = || format!("{file:?}: {given:?}\n{}", self.hand.table());
         let n = number_of(file);
         let named = match sync.names.get(file) {
+            _ if given.read_before.is_some() => {
+                let is_it = |read: &&TextRead| Some(&read.shown) == given.read_before.as_ref();
+                let read = sync.texts_read[file].iter().find(is_it);
+                read.expect("a kept text").page.clone()
+            }
             Some(Names::Page(Some(page))) => Some(page.clone()),
             _ => None,
         };
         assert_eq!(given.look_named, named, "{}", table());
-        let no_id = matches!(sync.names.get(file), Some(Names::Page(None)));
+        let no_id = match &given.read_before {
+            Some(_) => named.is_none(),
+            None => matches!(sync.names.get(file), Some(Names::Page(None))),
+        };
         assert_eq!(given.look_without_id, no_id, "{}", table());
         let waits = (given.record.as_ref()).is_some_and(|r| !lines_wait(r).is_empty());
         let waited = if waits {
@@ -697,7 +751,7 @@ impl Vault {
     }
 
     /// A notice that another page has the file goes only after a new change of
-    /// the disk, or with the page.
+    /// the disk, with the page, or when the page has a file again.
     fn replaced_notices_stay(&mut self) {
         let told: BTreeSet<PageId> = (self.hand.sync.notices().into_iter())
             .filter_map(|n| match (n.about, n.what) {
@@ -708,8 +762,13 @@ impl Vault {
             })
             .collect();
         for (page, since) in &self.replaced_told {
+            let n = (0..PAGES).find(|p| page_of(*p) == *page).expect("a page");
+            let has_file = self.hand.sync.home_of(page.as_str()).is_some() && self.holds_page(n);
             assert!(
-                told.contains(page) || self.changes > *since || !self.store.contains(page),
+                told.contains(page)
+                    || self.changes > *since
+                    || has_file
+                    || !self.store.contains(page),
                 "the notice of {page} went by itself\n{}",
                 self.hand.table()
             );
@@ -843,7 +902,15 @@ impl Vault {
                     let (disk, names) = self.read(&home.file, &self.disk);
                     (home.file.clone(), disk, names)
                 });
+                let read_before = takes_in_before(file, given, &disk, names.as_ref()).is_some();
+                let home_went = home_that_went(given, names.as_ref(), read_before, home.as_ref());
                 let changes = match (&disk, &names) {
+                    _ if home_went.is_some() => Vec::new(),
+                    _ if read_before => {
+                        let read = given.read_before.as_ref().expect("just seen");
+                        let names = Names::Page(given.look_named.clone());
+                        self.taken_in(file, read, &names, given, home.as_ref())
+                    }
                     (DiskSeen::Text(text), Some(names)) => {
                         self.taken_in(file, text, names, given, home.as_ref())
                     }
@@ -861,7 +928,18 @@ impl Vault {
                     }
                     _ => Vec::new(),
                 };
-                job_and(disk, names, changes, home)
+                let End::Job(mut end) = job_and(disk, names, changes, home) else {
+                    unreachable!("made there")
+                };
+                end.read_before = (given.read_before.as_ref())
+                    .filter(|_| read_before && home_went.is_none())
+                    .map(|read| TextHash::of(&read.text));
+                if home_went.is_some() {
+                    end.after = None;
+                    end.failed = Some(no());
+                    end.home_went = home_went;
+                }
+                End::Job(end)
             }
             Work::Job(Job::WriteOut(page)) => match self.hand.sync.home_of(page.as_str()) {
                 Some(file) if !self.store.contains(page) => {
@@ -880,6 +958,9 @@ impl Vault {
                         refusal: None,
                         ..(**old).clone()
                     });
+                    if settles {
+                        self.from_before.remove(&file);
+                    }
                     let changes = new.map(|new| RecordChange::Record(Arc::new(new)));
                     job(disk, names, changes.into_iter().collect())
                 }
@@ -903,6 +984,9 @@ impl Vault {
             // The user decides about the page. Without it the row ends.
             Work::Job(Job::PageLost(page)) if self.is_replaced(page) => {
                 let ends = !self.store.contains(page);
+                if ends {
+                    self.removed.insert(page.clone());
+                }
                 let ends = ends.then(|| RecordChange::EndNoFile(page.clone()));
                 End::Job(Box::new(JobEnd {
                     after: Some(After {
@@ -919,8 +1003,8 @@ impl Vault {
                 let of_another = record_ended
                     && matches!(&names, Some(Names::Page(Some(other))) if other != page);
                 if matches!(disk, DiskSeen::Gone(_)) || of_another {
-                    if record_ended && self.store.remove(page) {
-                        self.store_no += 1;
+                    if record_ended {
+                        self.store_no += u64::from(self.store.remove(page));
                         self.removed.insert(page.clone());
                     }
                     let End::Job(mut end) = loses(&self.hand, page, self.store_no) else {
@@ -1043,7 +1127,15 @@ impl Vault {
                 let home_record = given.home.as_ref().and_then(|home| home.record.as_ref());
                 let left = home.is_none_or(|(_, disk, names)| match names {
                     Some(Names::Page(Some(other))) => other != page,
-                    Some(_) => false,
+                    // The id went from this text to the copy, or the file has
+                    // another page now.
+                    Some(Names::Page(None)) => home_record.is_some_and(|r| {
+                        let named = crate::decide::known_text(&r.base).is_some_and(|text| {
+                            self.texts[&text] == Names::Page(Some(page.clone()))
+                        });
+                        r.page != *page || named
+                    }),
+                    Some(Names::Damaged(_)) => false,
                     None => matches!(disk, DiskSeen::Gone(_)),
                 });
                 let second = before.is_some_and(|r| r.page == *page && second_home(r).is_some());
@@ -1104,7 +1196,10 @@ impl Vault {
             [
                 of(
                     crate::record::Row::OnDisk(home.clone()),
-                    crate::record::Held::on_disk(disk),
+                    match given.silent.contains(home) {
+                        true => crate::record::Held::Silent,
+                        false => crate::record::Held::on_disk(disk),
+                    },
                 ),
                 of(crate::record::Row::Record(home.clone()), base.into()),
             ]
@@ -1168,10 +1263,20 @@ impl Vault {
         sync.records.get(&file_key(&home))?.synced()
     }
 
+    /// The record of the file has the text that the disk has.
+    fn is_synced(&self, file: u8) -> bool {
+        let (disk, _) = self.read(&path_of(file), &self.disk);
+        let text = crate::decide::shown(&disk).map(|s| &s.text);
+        (self.saved.get(&path_of(file)))
+            .is_some_and(|r| matches!(&r.base, Base::Known { text: base, .. } if Some(base) == text))
+    }
+
     /// Each wait of a file with a text holds what its row says now.
     fn waits_hold(&self) {
         let sync = &self.hand.sync;
-        let there = |r: &&Arc<FileRecord>| self.disk.contains_key(&number_of(&r.file));
+        let there = |r: &&Arc<FileRecord>| {
+            r.file != second_file() && self.disk.contains_key(&number_of(&r.file))
+        };
         for record in sync.records.values().filter(there) {
             for wait in &record.waits {
                 let now = match &wait.row {
@@ -1194,6 +1299,8 @@ impl Vault {
                     now => now.filter(|now| now.starts_with("t:") || *now == "unreadable"),
                 };
                 let held = match &wait.held {
+                    // `wait_ended` compares it with the row of the proof.
+                    crate::record::Held::Silent => continue,
                     crate::record::Held::Text(hash) => Some(format!("t:{}", hex(hash))),
                     crate::record::Held::Unreadable => Some("unreadable".to_string()),
                     crate::record::Held::Nothing => None,
@@ -1281,7 +1388,11 @@ impl Vault {
             };
             self.ends(i, false);
         }
-        panic!("the net never waits\n{}", self.hand.table());
+        panic!(
+            "the net never waits after {:?}\n{}",
+            self.steps,
+            self.hand.table()
+        );
     }
 
     fn wait(&mut self, seconds: u64) {
@@ -1292,6 +1403,7 @@ impl Vault {
     }
 
     fn step(&mut self, step: Step) {
+        self.steps.push(step);
         match step {
             Write(file, holds, told) => {
                 let names = match holds {
@@ -1299,8 +1411,10 @@ impl Vault {
                     Holds::NoPage => Names::Page(None),
                     Holds::Damaged(p) => Names::Damaged(BTreeSet::from([page_of(p)])),
                 };
+                let mut new = None;
                 self.changes(true, |disk, stamp| {
                     let hidden = Hidden::No;
+                    new = Some((text(stamp).text, names.clone()));
                     disk.insert(
                         file,
                         OnDisk {
@@ -1310,6 +1424,7 @@ impl Vault {
                         },
                     );
                 });
+                self.texts.extend(new);
                 self.told(file, told);
             }
             Remove(file, told) => {
@@ -1412,11 +1527,11 @@ impl Vault {
                 self.proof_end = u64::MAX;
                 self.store = self.store_on_disk.clone();
                 self.store_no = 0;
-                self.hand = Hand::start(Loaded {
+                self.hand = Hand::start(beside_a_second(Loaded {
                     files: self.saved.values().cloned().collect(),
                     no_file: self.no_file.values().cloned().collect(),
                     ..Loaded::default()
-                });
+                }));
                 for since in self.lines_since.values_mut() {
                     // The clock of `Hand::start`.
                     *since = 0;
@@ -2125,6 +2240,14 @@ const ORDERS: &[(&str, &[Step])] = &[
             Settle,
         ],
     ),
+    (
+        "a file is renamed, and a text without a page comes to its old path",
+        &[
+            Rename(2, 1, false, false),
+            Settle,
+            Write(2, Holds::NoPage, false),
+        ],
+    ),
     // The copy is alone, but the text at its home can still be the page.
     (
         "a copy is refused, its page's file goes, and a damaged text of another page comes there",
@@ -2143,7 +2266,7 @@ const ORDERS: &[(&str, &[Step])] = &[
         ],
     ),
     (
-        "the same, and then the damaged text goes",
+        "the file of a page goes, a damaged text of another page comes there, and goes",
         &[
             Settle,
             Write(1, Holds::Page(0), true),
@@ -2502,8 +2625,42 @@ fn a_page_goes_only_when_no_file_of_it_is_left() {
         waits += a_page_goes_when_its_last_file_went(steps);
     }
     assert_eq!(waits, 2, "pages that wait for the text at their old path");
+    // The text at the old path lost the id of the page, so the only file that
+    // names the page gets it. A damaged text can still be the page.
+    let ways = [(Holds::NoPage, true), (Holds::Damaged(1), false)];
+    for (at_old_path, gets_page) in ways {
+        let mut vault = Vault::new();
+        for step in [
+            Rename(2, 1, false, false),
+            Settle,
+            Write(2, at_old_path, false),
+        ] {
+            vault.step(step);
+        }
+        vault.each_lost_page_goes();
+        let copy = &vault.hand.sync.records[&path_of(1)];
+        assert_eq!(copy.page, page_of(1), "{at_old_path:?}");
+        assert_eq!(!copy.only_refused(), gets_page, "{at_old_path:?}");
+    }
+    // A file with the page of one in a closed folder waits until it opens.
+    let mut vault = Vault::new();
+    for step in [Close(true), Rename(2, 0, false, false), Settle] {
+        vault.step(step);
+    }
+    let waits = &vault.hand.sync.records[&path_of(0)].waits;
+    assert!(waits.iter().any(|wait| wait.held == crate::record::Held::Silent), "{waits:?}");
+    vault.each_lost_page_goes();
     let drawn = std::cell::Cell::new(0);
-    TestRunner::default()
+    let seed = crate::moves::property::seed();
+    println!("RANDOM_SEED={seed}");
+    // A loop makes each smaller case slow, and a test that is stopped tells
+    // nothing.
+    let config = Config {
+        max_shrink_time: 20_000,
+        rng_seed: RngSeed::Fixed(seed),
+        ..Config::default()
+    };
+    TestRunner::new(config)
         .run(&prop::collection::vec(step(), 0..25), |steps| {
             drawn.set(drawn.get() + a_page_goes_when_its_last_file_went(&steps));
             Ok(())
@@ -2515,54 +2672,195 @@ fn a_page_goes_only_when_no_file_of_it_is_left() {
     );
 }
 
+// Fixed orders of the property above: Holon deletes a page that has no file any
+// more, and later the user writes a new file with its id.
+#[test]
+fn a_deleted_page_comes_back_with_a_new_file_and_not_with_one_that_stayed() {
+    let another_took_its_file = [
+        Rename(2, 0, false, false),
+        Settle,
+        Wait(1),
+        Remove(0, false),
+        Wait(1),
+        DeletePage(0),
+        Settle,
+    ];
+    let its_record_ended = [
+        Settle,
+        Remove(0, true),
+        Settle,
+        Wait(2),
+        RecordEnds,
+        DeletePage(0),
+        Settle,
+    ];
+    let mut wrong = Vec::new();
+    for steps in [&another_took_its_file[..], &its_record_ended[..]] {
+        let run = std::panic::catch_unwind(|| {
+            let mut vault = Vault::new();
+            for step in steps {
+                vault.step(*step);
+            }
+            assert!(!vault.no_file.contains_key(&page_of(0)), "its row ended");
+            vault.step(Write(1, Holds::Page(0), false));
+            vault.each_lost_page_goes();
+            assert_eq!(vault.came_back, 1);
+        });
+        if run.is_err() {
+            wrong.push(steps);
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 2: {wrong:#?}", wrong.len());
+
+    let stayed = std::panic::catch_unwind(|| {
+        let mut vault = Vault::new();
+        vault.step(Settle);
+        vault.step(DeletePage(0));
+        vault.taken(&page_of(0), &text(99), None);
+    });
+    let why = stayed.expect_err("its file was there all the time");
+    let why = why.downcast_ref::<String>().expect("a message");
+    assert!(why.contains("comes back as a new page"), "{why}");
+}
+
+// Fixed orders of the property above: after a start the file of page 1 shows a
+// text that names no page, and then the page of another file.
+#[test]
+fn a_page_whose_file_showed_no_page_before_another_one_gets_its_copy_or_goes() {
+    let copy = Write(1, Holds::Page(1), false);
+    let mut wrong = Vec::new();
+    for shows in [Holds::Damaged(0), Holds::NoPage] {
+        for beside in [Some(copy), None] {
+            let run = std::panic::catch_unwind(|| {
+                let mut vault = Vault::new();
+                vault.step(Write(2, shows, false));
+                for step in beside {
+                    vault.step(step);
+                }
+                for step in [Restart, Settle, Write(2, Holds::Page(0), false)] {
+                    vault.step(step);
+                }
+                vault.each_lost_page_goes();
+            });
+            if run.is_err() {
+                wrong.push((shows, beside));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 4: {wrong:?}", wrong.len());
+}
+
+// Fixed orders of the property above: the take-in that gives page 0 its new
+// file hangs, and the one of the page at its old path starts beside it, with
+// the record from before, and ends last.
+#[test]
+fn a_page_with_a_new_file_is_not_told_as_replaced_at_its_old_one() {
+    let the_other_page_comes_later = [
+        Close(true),
+        Write(0, Holds::Page(1), false),
+        ListingEnds,
+        Write(1, Holds::Page(0), true),
+        Settle,
+        Rename(2, 3, false, false),
+        LookEnds(0, false),
+        Rename(1, 0, true, true),
+        LookEnds(0, false),
+        Wait(70),
+        Rename(3, 1, false, false),
+    ];
+    let two_pages_change_their_files = [
+        Write(0, Holds::Page(1), false),
+        Write(1, Holds::Page(0), false),
+        Rename(1, 2, false, false),
+        LookEnds(2, false),
+        ListingEnds,
+        Wait(70),
+    ];
+    let orders = [
+        (&the_other_page_comes_later[..], "f0.org"),
+        (&two_pages_change_their_files[..], "d/f2.org"),
+    ];
+    let page = page_of(0);
+    let mut wrong = Vec::new();
+    for (steps, home) in orders {
+        let run = std::panic::catch_unwind(|| {
+            let mut vault = Vault::new();
+            for step in steps {
+                vault.step(*step);
+            }
+            vault.each_lost_page_goes();
+            assert_eq!(vault.hand.sync.home_of(page.as_str()), Some(home.into()));
+            assert!(!vault.hand.sync.no_file.contains_key(&page));
+            assert!(!vault.no_file.contains_key(&page), "the save has no row");
+        });
+        if run.is_err() {
+            wrong.push(home);
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 2: {wrong:?}", wrong.len());
+}
+
 // Fixed orders of the property above, with a deletion in Holon: `back`: an edit
 // in the file brings the page back.
 #[test]
 fn a_file_that_gets_another_name_beside_the_deletion_of_its_page_keeps_its_record() {
     let edit = Write(0, Holds::Page(0), true);
     let mut wrong = Vec::new();
+    let mut edits_taken_in = 0;
     for back in [false, true] {
         for deleted_first in [false, true] {
             for (told_from, told_to) in [(true, true), (true, false), (false, true), (false, false)]
             {
-                for between in [None, Some(AnyEnds(0)), Some(Settle)] {
+                for between in [
+                    &[][..],
+                    &[AnyEnds(0)],
+                    &[Settle],
+                    &[Settle, Wait(2), Settle],
+                ] {
                     let rename = Rename(0, 3, told_from, told_to);
                     let (first, second) = match deleted_first {
                         true => (DeletePage(0), rename),
                         false => (rename, DeletePage(0)),
                     };
-                    let steps: Vec<Step> = [Settle]
+                    let before: Vec<Step> = [Settle]
                         .into_iter()
                         .chain(back.then_some(edit))
                         .chain([first])
-                        .chain(between)
-                        .chain([second, Settle])
+                        .chain(between.iter().copied())
                         .collect();
-                    // The edit was taken in under the new name before the
-                    // deletion.
-                    let synced = !deleted_first && between == Some(Settle) && told_to;
-                    let back = back && !synced;
                     let run = std::panic::catch_unwind(|| {
                         let mut vault = Vault::new();
-                        for step in &steps {
+                        for step in &before {
                             vault.step(*step);
                         }
+                        // A deletion takes only an edit that was taken in. A
+                        // file with a new name waits for a listing first
+                        // (RENAMEWAIT1987).
+                        let taken_in = back && !deleted_first && vault.is_synced(3);
+                        let back = back && !taken_in;
+                        vault.step(second);
+                        vault.step(Settle);
                         vault.each_lost_page_goes();
                         // A removal that ran before the rename took the file.
-                        if !(deleted_first && between == Some(Settle)) {
+                        if !(deleted_first && between.contains(&Settle)) {
                             assert_eq!(vault.came_back, usize::from(back));
                             assert_eq!(vault.disk.contains_key(&3), back);
                         }
                         assert_eq!(vault.hand.sync.not_at_rest(), None);
+                        taken_in
                     });
-                    if run.is_err() {
-                        wrong.push(steps);
+                    match run {
+                        Ok(taken_in) => edits_taken_in += usize::from(taken_in),
+                        Err(_) => wrong.push([before, vec![second, Settle]].concat()),
                     }
                 }
             }
         }
     }
-    assert!(wrong.is_empty(), "{} of 48: {:#?}", wrong.len(), wrong);
+    assert!(wrong.is_empty(), "{} of 64: {:#?}", wrong.len(), wrong);
+    // The event of the edit asks for the listing, also when none tells the
+    // new name.
+    assert_eq!(edits_taken_in, 4);
 }
 
 // Example, not a PBT: one start with one look that hangs. `effects_started`
@@ -2993,7 +3291,7 @@ fn a_page_stays_while_a_text_of_it_waits_in_a_slot() {
 // All cases, not drawn ones: a job that decides nothing, before and after the
 // record of the file ended.
 #[test]
-fn a_job_that_decides_nothing_about_a_lost_page_starts_again_each_5_seconds() {
+fn a_job_that_decides_nothing_about_a_lost_page_starts_again_less_and_less() {
     for record_ended in [false, true] {
         let mut vault = before_the_proof();
         vault.step(Remove(0, true));
@@ -3021,7 +3319,7 @@ fn a_job_that_decides_nothing_about_a_lost_page_starts_again_each_5_seconds() {
             assert!(!vault.hand.sync.at_rest(), "{record_ended}");
         }
         let started = vault.hand.started(PAGE_LOST) - before;
-        assert!((3..=5).contains(&started), "{record_ended}: {started} jobs");
+        assert!((2..=3).contains(&started), "{record_ended}: {started} jobs");
 
         // Another file can be the file of the page, so no job starts again.
         for step in [Write(1, Holds::Damaged(0), true), Settle, Wait(6), Settle] {

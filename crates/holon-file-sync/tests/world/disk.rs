@@ -91,7 +91,7 @@ pub struct SimDisk {
     /// Vault paths and slot names.
     pub names: BTreeMap<String, u64>,
     next_inode: u64,
-    clock_ns: i128,
+    pub clock_ns: i128,
     next_slot: u64,
     pub folder_gone: bool,
     /// The slots whose last look hangs.
@@ -132,6 +132,12 @@ pub struct SimDisk {
     /// file is there again. It stands when the write breaks off or its process
     /// ends.
     off: Option<(String, String)>,
+    /// All spellings of a name (letter case, Unicode form) are one file, as on
+    /// a Mac.
+    pub folds: bool,
+    /// The file of [`super::second`]. It is no part of `names`, so no rule
+    /// about the page of the case sees it.
+    pub second: Option<(FileKey, Shown)>,
 }
 
 /// No disk of a Mac or of Linux takes a longer name.
@@ -161,6 +167,25 @@ impl SimDisk {
             .map(|(_, text)| text.as_str())
     }
 
+    /// The name on the disk of the file that a program gets under this name.
+    pub fn spelled(&self, name: &str) -> String {
+        if !self.folds || self.names.contains_key(name) {
+            return name.into();
+        }
+        let key = holon_api::caseless_fold(name);
+        let is = |there: &&String| holon_api::caseless_fold(there) == key;
+        self.names.keys().find(is).cloned().unwrap_or(name.into())
+    }
+
+    fn is_taken(&self, name: &str) -> bool {
+        self.names.contains_key(&self.spelled(name))
+    }
+
+    /// Another file than the one at `path` has the name `to`.
+    fn is_of_another(&self, to: &str, path: &str) -> bool {
+        self.is_taken(to) && (to == path || self.spelled(to) != path)
+    }
+
     pub fn inode_of(&self, name: &str) -> Option<u64> {
         self.names.get(name).copied()
     }
@@ -176,6 +201,17 @@ impl SimDisk {
                 inode,
             },
         })
+    }
+
+    /// Gives the file under `name` the number of a file that is gone.
+    pub fn take_number(&mut self, name: &str, freed: u64) {
+        assert!(
+            !self.names.values().any(|i| *i == freed),
+            "the number {freed} is in use"
+        );
+        let node = self.inodes.remove(&self.names[name]).unwrap();
+        self.inodes.insert(freed, node);
+        self.names.insert(name.to_string(), freed);
     }
 
     /// A new file under `name`, over whatever was there (a rename over it).
@@ -382,9 +418,19 @@ impl SimDisk {
         })
     }
 
+    /// A name that the disk spells in another way is not there.
     fn read(&self, name: &str, folder: &str) -> DiskSeen {
+        let spelled = planted_faults::fault!(
+            "holon-file-sync::world-a-look-finds-another-spelling-of-the-name",
+            name.to_string(),
+            self.spelled(name)
+        );
+        let name = spelled.as_str();
         if self.folder_gone {
             return DiskSeen::FolderNotPresent;
+        }
+        if let Some((_, shown)) = self.second.as_ref().filter(|(at, _)| at.as_str() == name) {
+            return DiskSeen::Text(shown.clone());
         }
         if self.is_closed(name) || self.unread_slots.contains(name) {
             return DiskSeen::Unreadable(Reason("no permission".into()));
@@ -407,6 +453,10 @@ impl SimDisk {
                 folder: folder.to_string(),
             }),
         }
+    }
+
+    pub fn look(&self, file: &FileKey) -> DiskSeen {
+        self.read(file.as_str(), file.folder())
     }
 
     fn list(&self, scope: &Scope) -> Result<Listing, ListError> {
@@ -452,6 +502,16 @@ impl SimDisk {
                 kind,
             });
         }
+        let in_scope = |file: &FileKey| match scope {
+            Scope::Folders(folders) => folders.iter().any(|f| f == file.folder()),
+            _ => true,
+        };
+        let second = self.second.iter().filter(|(file, _)| in_scope(file));
+        files.extend(second.map(|(file, shown)| Listed {
+            file: file.clone(),
+            stamp: shown.stamp,
+            kind: ListedKind::Page,
+        }));
         Ok(Listing {
             files,
             still: !self.not_still,
@@ -485,7 +545,11 @@ impl SimDisk {
                 slot.0
             ))));
         }
-        let path = change.path().as_str().to_string();
+        let path = planted_faults::fault!(
+            "holon-file-sync::world-a-look-finds-another-spelling-of-the-name",
+            change.path().as_str().to_string(),
+            self.spelled(change.path().as_str())
+        );
         let new_name = match change {
             FileChange::New { .. } => Some(path.as_str()),
             FileChange::Move { to, .. } => Some(to.as_str()),
@@ -508,7 +572,7 @@ impl SimDisk {
         let came_off = self.shown(&path);
         let now = match change {
             FileChange::New { text, .. } => {
-                if came_off.is_some() {
+                if self.is_taken(&path) {
                     return FileEnd::NotNew;
                 }
                 self.create(&path, text);
@@ -537,7 +601,7 @@ impl SimDisk {
                 Some(now)
             }
             FileChange::Move { to, .. } => {
-                if self.names.contains_key(to.as_str()) || came_off.is_none() {
+                if self.is_of_another(to.as_str(), &path) || came_off.is_none() {
                     return FileEnd::NotNew;
                 }
                 self.folder_moves(&path, to.as_str());
@@ -600,10 +664,19 @@ impl SimDisk {
             });
         };
         if stage.is_none() {
-            if self.names.contains_key(to.as_str()) {
+            if self.is_of_another(to.as_str(), path.as_str()) {
                 return Ok(FileEnd::NotNew);
             }
             self.folder_moves(path.as_str(), to.as_str());
+            // Two spellings of one name never stand beside each other.
+            if self.is_taken(to.as_str()) {
+                let inode = self.names.remove(path.as_str()).expect("just shown");
+                self.names.insert(to.as_str().to_string(), inode);
+                return Ok(FileEnd::Changed {
+                    came_off: None,
+                    now: Some(self.read(to.as_str(), to.folder())),
+                });
+            }
             self.create(to.as_str(), &shown.text);
             return Err(Stage::Twice);
         }
@@ -641,6 +714,7 @@ impl SimDisk {
                 || self.folder_gone
                 || self.names.contains_key(&slot.0)
                 || is_too_long(path.as_str())
+                || (matches!(change, FileChange::New { .. }) && self.is_taken(path.as_str()))
                 || (matches!(change, FileChange::Exchange { .. })
                     && !self.names.contains_key(path.as_str())) =>
             {

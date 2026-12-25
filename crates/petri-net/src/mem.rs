@@ -79,6 +79,16 @@ impl<K: Kinds> MemStore<K> {
         places.filter(move |(_, rows)| held(rows)).map(|(p, _)| p)
     }
 
+    /// The non-empty token rows, ascending by place and key.
+    pub fn token_rows(
+        &self,
+    ) -> impl Iterator<Item = (&K::Place, &K::Key, impl Iterator<Item = &K::Token>)> {
+        self.places.iter().flat_map(|(place, rows)| {
+            let rows = rows.tokens.iter();
+            rows.map(move |(key, row)| (place, key, row.iter().map(|(token, _)| token)))
+        })
+    }
+
     fn at(&self, place: &K::Place) -> &PlaceRows<K> {
         self.places
             .get(place)

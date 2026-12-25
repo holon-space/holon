@@ -13,6 +13,7 @@
 //! No draw: the order of the two take-ins is held, and all else is listed.
 
 use super::super::disk::SLOT_FOLDER;
+use super::super::store::Damage;
 use super::*;
 
 const FROM: &str = "a.outline";
@@ -116,7 +117,7 @@ fn until_the_slot_is_taken(files: &mut Files, stop: Option<usize>) {
 
 /// Holon writes b.outline, so its text comes off into a slot: the file number
 /// of that text, the text and its lines.
-fn text_in_slot(files: &mut Files) -> (u64, String, Outline) {
+pub(super) fn text_in_slot(files: &mut Files) -> (u64, String, Outline) {
     let inode = files.disk.inode_of(TO).unwrap();
     let old = files.disk.text(TO).unwrap().to_string();
     let in_program = files.outline(TO).unwrap();
@@ -463,12 +464,73 @@ fn kinds(end: &End, twin: &End, line: &OutlineLine, secret: Option<&String>, pag
         .collect()
 }
 
+/// DOUBTOFOTHERFILE1987: the text of the file stands on the new page, and the
+/// one that the person pasted there is in a kept copy with its notice.
+fn is_in_a_told_copy(slot: &Ran, twin: &End, secret: Option<&String>) -> bool {
+    let old = OutlineLine {
+        text: slot.was.text.clone(),
+        ..slot.line.clone()
+    };
+    let as_old = |view: &View| {
+        let mut view = view.clone();
+        let lines = view.values_mut().flatten();
+        for line in lines.filter(|l| l.id == slot.line.id) {
+            line.text = old.text.clone();
+        }
+        view
+    };
+    let ruled = End {
+        store: as_old(&twin.store),
+        files: as_old(&twin.files),
+        hidden: twin.hidden.clone(),
+    };
+    let seen = slot.files.seen();
+    kinds(&slot.end, &ruled, &old, secret, "p1").is_empty()
+        && told_in_a_copy(&slot.line.text, &seen.kept, &seen.notices)
+}
+
+fn told_in_a_copy(word: &str, kept: &BTreeMap<String, String>, notices: &[Notice]) -> bool {
+    let told = |path: &String| {
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-kept-copy-of-a-pasted-text-needs-no-notice",
+            notices.iter().any(
+                |n| matches!(&n.what, What::KeptCopy { at, .. } if at.as_str() == path)
+            ),
+            true
+        )
+    };
+    let has = |text: &String| text.split_whitespace().any(|w| w == word);
+    kept.iter().any(|(path, text)| has(text) && told(path))
+}
+
+// Not drawn: each way in which the copy does not keep or tell the word.
+#[test]
+fn a_pasted_text_is_in_a_told_copy_only_with_its_word_and_its_notice() {
+    let kept = |text: &str| BTreeMap::from([("b.kept-1.outline".to_string(), text.to_string())]);
+    let notice = |path: &str| Notice {
+        about: About::File(FileKey::parse(path).unwrap()),
+        what: What::KeptCopy {
+            at: FileKey::parse(path).unwrap(),
+            lost: Vec::new(),
+        },
+        question: None,
+    };
+    for (text, notices, is) in [
+        ("- w8 <<l5>>", vec![notice("b.kept-1.outline")], true),
+        ("- w8 <<l5>>", vec![], false),
+        ("- w8 <<l5>>", vec![notice("b.kept-2.outline")], false),
+        ("- w5 <<l5>>", vec![notice("b.kept-1.outline")], false),
+    ] {
+        assert_eq!(told_in_a_copy("w8", &kept(text), &notices), is, "{text} {notices:?}");
+    }
+}
+
 fn stands_as_ruled(way: Way, at: usize) {
     let stops = [0, 1].map(|older| (0..5).map(move |calls| Some((calls, older))));
     let stops: Vec<_> = std::iter::once(None)
         .chain(stops.into_iter().flatten())
         .collect();
-    let (mut lost_moves, mut doubled) = (0, 0);
+    let (mut lost_moves, mut doubled, mut in_copies) = (0, 0, 0);
     let mut red: BTreeMap<Kinds, (Vec<Order>, String)> = BTreeMap::new();
     for org in [false, true] {
         for new_text in [false, true] {
@@ -490,7 +552,23 @@ fn stands_as_ruled(way: Way, at: usize) {
                     let mut kinds = match (way, &twin) {
                         (_, None) if new_text => kinds_of_two(&slot, way),
                         (_, None) => kinds_of_copy(&slot),
-                        (Way::OutOfSlot, _) => kinds_of_two(&slot, way),
+                        (Way::OutOfSlot, Some(twin)) => {
+                            let moved = kinds(&slot.end, &twin.end, &slot.line, secret, "p1");
+                            // Older records do not know that the cut was in the slot.
+                            let older = matches!(stop, Some((_, 1)));
+                            if older && kinds_of_two(&slot, way).is_empty() {
+                                doubled += 1;
+                                Kinds::new()
+                            } else if older
+                                && !moved.is_empty()
+                                && is_in_a_told_copy(&slot, &twin.end, secret)
+                            {
+                                in_copies += 1;
+                                Kinds::new()
+                            } else {
+                                moved
+                            }
+                        }
                         (_, Some(twin))
                             if slot.lost_commit
                                 && is_back(&slot.end, &twin.end, &slot.line, secret) =>
@@ -553,9 +631,12 @@ fn stands_as_ruled(way: Way, at: usize) {
     }
     println!(
         "{way:?}: {lost_moves} lines are back on their old page with a lost commit, \
-         {doubled} more beside their edited paste"
+         {doubled} more beside their edited paste, {in_copies} in kept copies"
     );
     assert!(red.is_empty(), "{:?}", red.keys());
+    if (way, at) == (Way::OutOfSlot, 1) {
+        assert_ne!(in_copies, 0, "no older record brings the old text back");
+    }
     if way == Way::IntoSlot {
         assert_ne!(lost_moves, 0, "no order loses the commit of the cut");
         assert!(
@@ -633,12 +714,12 @@ fn files_the_last_line_saved_into_a_slot_stands_as_one_pasted_into_the_file() {
 }
 
 #[test]
-fn files_a_line_with_a_child_cut_from_a_slot_stays_beside_its_paste() {
+fn files_a_line_with_a_child_cut_from_a_slot_moves_as_one_cut_from_the_file() {
     stands_as_ruled(Way::OutOfSlot, 0);
 }
 
 #[test]
-fn files_a_child_cut_from_a_slot_stays_beside_its_paste() {
+fn files_a_child_cut_from_a_slot_moves_as_one_cut_from_the_file() {
     stands_as_ruled(Way::OutOfSlot, 1);
 }
 
@@ -829,5 +910,707 @@ fn files_a_line_pasted_into_the_slot_of_a_deleted_page_is_in_a_kept_copy() {
             let there = stands(&files.store_view(), &line).len();
             assert_eq!(there, usize::from(!cut), "{case}\n{trace}");
         }
+    }
+}
+
+const ORDERS: [&[usize]; 3] = [&[0], &[LAST], &[0, LAST]];
+
+/// What the old window shows between the paste and the undo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Blank,
+    WithoutTheLine,
+}
+
+/// A person cuts a line from a.outline, pastes it into the old window of
+/// b.outline and takes it out there again. Then an undo brings it back, before
+/// or after Holon saw that a.outline lost it. `loaded`: the store can say where
+/// the line lives when Holon sees the window without it. Opposite: without the undo it is
+/// gone.
+#[test]
+fn files_a_line_that_an_undo_brings_back_into_a_slot_is_no_deletion() {
+    let mut red = Vec::new();
+    let (mut undone, mut left_out) = (0, 0);
+    for org in [false, true] {
+        for looks in ORDERS {
+            for meanwhile in [Meanwhile::Blank, Meanwhile::WithoutTheLine] {
+                for (goes_first, loaded) in [(false, true), (true, true), (true, false)] {
+                    for undo in [false, true] {
+                        let mut files = Files::new(org, looks);
+                        files.start();
+                        files.rest().expect("the two sides meet");
+                        let (inode, old, without) = text_in_slot(&mut files);
+                        let line = files.outline(FROM).unwrap().lines[2].clone();
+                        let mut with = without.clone();
+                        with.lines.push(line.clone());
+                        let with = text_with(&old, &with);
+                        assert!(files.disk.write_inode(inode, &with));
+                        until_the_slot_is_taken(&mut files, None);
+                        files.cut(FROM, std::slice::from_ref(&line));
+                        let id = EntityUri::block(line.id.as_ref().unwrap());
+                        assert!(files.store.mem.is_live(&id));
+                        let between = match meanwhile {
+                            Meanwhile::Blank => String::new(),
+                            Meanwhile::WithoutTheLine => text_with(&old, &without),
+                        };
+                        assert!(files.disk.write_inode(inode, &between));
+                        if goes_first {
+                            until_it_goes(&mut files, &id);
+                        } else {
+                            until_the_slot_is_taken(&mut files, None);
+                        }
+                        if !loaded {
+                            files.store.mem.not_loaded.insert(id.clone());
+                        }
+                        // The slot is looked at after 300 s, and goes after 600 s.
+                        files.pass(Duration::from_secs(if loaded { 60 } else { 350 }));
+                        files.store.mem.not_loaded.clear();
+                        if undo {
+                            assert!(files.disk.write_inode(inode, &with));
+                        }
+                        files.pass(REST);
+                        let there = [files.store_view(), files.files_view()]
+                            .map(|view| stands(&view, &line).len());
+                        undone += usize::from(undo);
+                        left_out += usize::from(!undo);
+                        if there != [usize::from(undo); 2] {
+                            red.push((
+                                (org, looks, meanwhile, goes_first, loaded, undo),
+                                (there, files.seen().notices, files.seen().kept),
+                                files.trace.join("\n"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (case, there, _) in &red {
+        println!("RED {case:?}: the line stands, notices, copies: {there:?}");
+    }
+    println!("{undone} undone, {left_out} left out");
+    assert_eq!((undone, left_out), (36, 36));
+    if let Some((_, _, trace)) = red.first() {
+        panic!("{} red, the first:\n{trace}", red.len());
+    }
+}
+
+/// Holon moves a line from b.outline to a.outline, and a person deletes it in
+/// the old window of b.outline. Then the person cuts it from a.outline and
+/// pastes it into that window. Opposites: without the cut it stays where Holon
+/// moved it, and without the paste it is deleted.
+#[test]
+fn files_a_line_that_holon_moved_away_can_be_pasted_back_into_its_slot() {
+    let mut red = Vec::new();
+    let (mut moved_back, mut undone, mut left_out) = (0, 0, 0);
+    for org in [false, true] {
+        for looks in ORDERS {
+            // Holon changes the word of the last line, so only the first one
+            // comes back as the window knows it.
+            for at in [1, 2] {
+                for slot_first in [false, true] {
+                    for (paste, cut) in [(true, true), (true, false), (false, true)] {
+                        let mut files = Files::new(org, looks);
+                        files.start();
+                        files.rest().expect("the two sides meet");
+                        let (inode, old, with) = text_in_slot(&mut files);
+                        let line = with.lines[at].clone();
+                        files.holon_move("p2", at, "p1", 0).unwrap();
+                        files.pass(Duration::from_secs(20));
+                        let mut without = with.clone();
+                        without.lines.remove(at);
+                        assert!(files.disk.write_inode(inode, &text_with(&old, &without)));
+                        until_the_slot_is_taken(&mut files, None);
+                        files.pass(Duration::from_secs(20));
+                        let id = EntityUri::block(line.id.as_ref().unwrap());
+                        let moved = files.outline(FROM).unwrap().lines;
+                        let moved = moved.into_iter().find(|l| l.id == line.id).unwrap();
+                        if paste {
+                            let mut pasted_back = without.clone();
+                            pasted_back.lines.push(OutlineLine {
+                                depth: 0,
+                                ..moved.clone()
+                            });
+                            let text = text_with(&old, &pasted_back);
+                            assert!(files.disk.write_inode(inode, &text));
+                            if slot_first {
+                                until_the_slot_is_taken(&mut files, None);
+                            }
+                        }
+                        if cut {
+                            files.cut(FROM, std::slice::from_ref(&moved));
+                            if !(paste && slot_first) {
+                                until_it_goes(&mut files, &id);
+                            }
+                        }
+                        files.pass(REST);
+                        moved_back += usize::from(paste && cut);
+                        undone += usize::from(!cut);
+                        left_out += usize::from(!paste);
+                        let there = [files.store_view(), files.files_view()]
+                            .map(|view| stands(&view, &line).len());
+                        if there != [usize::from(paste); 2] {
+                            red.push((
+                                (org, looks, at, slot_first, paste, cut),
+                                there,
+                                files.trace.join("\n"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (case, there, _) in &red {
+        println!("RED {case:?}: the line stands {there:?} times");
+    }
+    assert_eq!((moved_back, undone, left_out), (24, 24, 24));
+    if let Some((_, _, trace)) = red.first() {
+        panic!("{} red, the first:\n{trace}", red.len());
+    }
+}
+
+/// A person moves the page id from a.outline into a new file, and nobody can
+/// read that file after its first look. The edit in a.outline does not wait for
+/// it.
+#[test]
+fn files_a_text_that_lost_its_page_id_does_not_wait_for_an_unreadable_file() {
+    const NEW: &str = "c.outline";
+    let mut red = Vec::new();
+    for org in [false, true] {
+        for looks in ORDERS {
+            let mut files = Files::new(org, looks);
+            files.start();
+            files.rest().expect("the two sides meet");
+            let old = files.disk.text(FROM).unwrap().to_string();
+            let mut own = files.outline(FROM).unwrap();
+            let mut new = own.clone();
+            new.lines.truncate(1);
+            new.lines[0].id = None;
+            new.lines[0].text = files.ledger.new_word();
+            own.page = None;
+            let word = files.ledger.new_word();
+            own.lines[0].text = word.clone();
+            files.ledger.new_files.insert(NEW.into());
+            files.ledger.adopted.insert(FROM.into(), "p1".into());
+            files.disk.write_in_place(NEW, &text_with(&old, &new));
+            files.save(FROM, &own);
+            files.touched.push(path(NEW));
+            let look = |line: &String| line.contains("Read of") && line.contains(NEW);
+            for _ in 0..STEP_GUARD {
+                if files.trace.iter().any(look) {
+                    break;
+                }
+                step_without(&mut files, |_| false, FROM);
+            }
+            assert!(files.trace.iter().any(look), "nobody read the new file");
+            files.ledger.unreadable.insert(NEW.into());
+            files.pass(REST);
+            let store = files.store_view();
+            if !store.values().flatten().any(|l| l.text == word) {
+                red.push(((org, looks), files.trace.join("\n")));
+            }
+        }
+    }
+    for (case, _) in &red {
+        println!("RED {case:?}: the edit is not in Holon");
+    }
+    if let Some((_, trace)) = red.first() {
+        panic!("{} of 6 red, the first:\n{trace}", red.len());
+    }
+}
+
+/// Holon and the old window both delete a line of b.outline. An undo in the
+/// window brings no news, so the line stays deleted.
+#[test]
+fn files_a_line_that_holon_deleted_stays_deleted_when_its_slot_has_it_again() {
+    for org in [false, true] {
+        for looks in ORDERS {
+            let mut files = Files::new(org, looks);
+            files.start();
+            files.rest().expect("the two sides meet");
+            let (inode, old, with) = text_in_slot(&mut files);
+            let line = with.lines[2].clone();
+            let mut without = with.clone();
+            without.lines.remove(2);
+            files.holon_edit("p2", Op::Delete, 2).unwrap();
+            files.pass(Duration::from_secs(20));
+            for outline in [&without, &with] {
+                assert!(files.disk.write_inode(inode, &text_with(&old, outline)));
+                files.pass(Duration::from_secs(20));
+            }
+            files.pass(REST);
+            for view in [files.store_view(), files.files_view()] {
+                let there = stands(&view, &line);
+                assert!(
+                    there.is_empty(),
+                    "org {org}, {looks:?}: {there:?}\n{}",
+                    files.trace.join("\n")
+                );
+            }
+        }
+    }
+}
+
+/// Holon moves a line from b.outline to a.outline, and then nobody can read a
+/// value of that page. A person takes the line out of the old window of
+/// b.outline and gives another line a new word: the word goes into Holon.
+#[test]
+fn files_a_slot_does_not_wait_for_the_page_that_got_its_line() {
+    let mut red = Vec::new();
+    for org in [false, true] {
+        for looks in ORDERS {
+            for damaged in [false, true] {
+                let mut files = Files::new(org, looks);
+                files.start();
+                files.rest().expect("the two sides meet");
+                let (inode, old, mut window) = text_in_slot(&mut files);
+                files.holon_move("p2", 1, "p1", 0).unwrap();
+                files.pass(Duration::from_secs(20));
+                if damaged {
+                    let block = EntityUri::block("p1");
+                    let damage = Damage {
+                        block: block.clone(),
+                        lines_gone: false,
+                    };
+                    files.store.set_damage(block, Some(damage));
+                }
+                window.lines.remove(1);
+                let word = files.ledger.new_word();
+                window.lines[0].text = word.clone();
+                assert!(files.disk.write_inode(inode, &text_with(&old, &window)));
+                files.pass(REST);
+                if !files.store_view()["p2"].iter().any(|l| l.text == word) {
+                    red.push(((org, looks, damaged), files.trace.join("\n")));
+                }
+            }
+        }
+    }
+    for (case, _) in &red {
+        println!("RED {case:?}: the word is not in Holon");
+    }
+    if let Some((_, trace)) = red.first() {
+        panic!("{} of 12 red, the first:\n{trace}", red.len());
+    }
+}
+
+/// Nobody can read a value of a.outline. A person takes a line that lives there
+/// out of the old window of b.outline and gives another line a new word: the
+/// word goes into Holon.
+#[test]
+fn files_a_slot_does_not_wait_for_the_page_of_a_line_that_it_lost() {
+    let mut red = Vec::new();
+    for org in [false, true] {
+        for looks in ORDERS {
+            for damaged in [false, true] {
+                let mut files = Files::new(org, looks);
+                files.start();
+                files.rest().expect("the two sides meet");
+                let (inode, old, mut window) = text_in_slot(&mut files);
+                let mut with = window.clone();
+                with.lines
+                    .push(files.outline(FROM).unwrap().lines[2].clone());
+                assert!(files.disk.write_inode(inode, &text_with(&old, &with)));
+                until_the_slot_is_taken(&mut files, None);
+                if damaged {
+                    let block = EntityUri::block("p1");
+                    let damage = Damage {
+                        block: block.clone(),
+                        lines_gone: false,
+                    };
+                    files.store.set_damage(block, Some(damage));
+                }
+                let word = files.ledger.new_word();
+                window.lines[0].text = word.clone();
+                assert!(files.disk.write_inode(inode, &text_with(&old, &window)));
+                files.pass(REST);
+                if !files.store_view()["p2"].iter().any(|l| l.text == word) {
+                    red.push(((org, looks, damaged), files.trace.join("\n")));
+                }
+            }
+        }
+    }
+    for (case, _) in &red {
+        println!("RED {case:?}: the word is not in Holon");
+    }
+    if let Some((_, trace)) = red.first() {
+        panic!("{} red, the first:\n{trace}", red.len());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Back {
+    /// The store tells that the page can be read again.
+    Told,
+    /// Nobody tells it.
+    Untold,
+    /// The user saves a text without the line; nobody can read the page.
+    SavedWithout,
+    /// The user saves another word. Then the page can be read again, and nobody
+    /// tells it.
+    SavedAgain,
+}
+
+/// The old window of b.outline has a line that lives on a page that nobody can
+/// read: its take-in needs that page. The tries get rare, and news about the
+/// slot or the page starts one at once.
+#[test]
+fn files_a_slot_waits_for_the_page_of_a_line_that_it_has() {
+    let mut red = Vec::new();
+    for org in [false, true] {
+        for looks in ORDERS {
+            for back in [
+                Back::Told,
+                Back::Untold,
+                Back::SavedWithout,
+                Back::SavedAgain,
+            ] {
+                let mut files = Files::new(org, looks);
+                files.start();
+                files.rest().expect("the two sides meet");
+                let (inode, old, mut window) = text_in_slot(&mut files);
+                let block = EntityUri::block("p1");
+                let damage = Damage {
+                    block: block.clone(),
+                    lines_gone: false,
+                };
+                files.store.set_damage(block.clone(), Some(damage));
+                let without = window.clone();
+                window
+                    .lines
+                    .push(files.outline(FROM).unwrap().lines[2].clone());
+                let mut word = files.ledger.new_word();
+                window.lines[0].text = word.clone();
+                assert!(files.disk.write_inode(inode, &text_with(&old, &window)));
+                let has = |files: &Files, word: &str| {
+                    files.store_view()["p2"].iter().any(|l| l.text == word)
+                };
+                let before = files.trace.len();
+                files.pass(REST);
+                files.pass(REST);
+                let mut bad = Vec::new();
+                if has(&files, &word) {
+                    bad.push("the word came without its page".to_string());
+                }
+                let tries = (files.trace[before..].iter())
+                    .filter(|l| l.contains("-> TakeSlot"))
+                    .count();
+                if !(3..=12).contains(&tries) {
+                    bad.push(format!("{tries} tries"));
+                }
+                let mut within = Duration::from_secs(10);
+                match back {
+                    Back::Told => {
+                        files.store.set_damage(block, None);
+                        files.told.append(&mut files.store.told);
+                    }
+                    Back::Untold => {
+                        files.store.damage = None;
+                        within = Duration::from_secs(310);
+                    }
+                    Back::SavedWithout | Back::SavedAgain => {
+                        word = files.ledger.new_word();
+                        // Nobody tells of a save into a slot: the next try reads it.
+                        within = Duration::from_secs(310);
+                        if back == Back::SavedWithout {
+                            window = without;
+                        }
+                        window.lines[0].text = word.clone();
+                        assert!(files.disk.write_inode(inode, &text_with(&old, &window)));
+                        if back == Back::SavedAgain {
+                            // SLOTSAVEWAITS1987: only a look sees the save.
+                            let saved = files.trace.len();
+                            let sees = |l: &String| l.contains("LookAtSlot");
+                            for _ in 0..660 {
+                                if files.trace[saved..].iter().any(sees) {
+                                    break;
+                                }
+                                files.pass(Duration::from_secs(1));
+                            }
+                            assert!(files.trace[saved..].iter().any(sees), "no look at the slot");
+                            until_the_slot_is_taken(&mut files, None);
+                            files.store.damage = None;
+                            // The new text began the short waits again.
+                            within = Duration::from_secs(60);
+                        }
+                    }
+                }
+                files.pass(within);
+                if !has(&files, &word) {
+                    bad.push(format!("the word is not in Holon after {within:?}"));
+                }
+                if !bad.is_empty() {
+                    red.push(((org, looks, back), bad, files.trace.join("\n")));
+                }
+            }
+        }
+    }
+    for (case, bad, _) in &red {
+        println!("RED {case:?}: {bad:?}");
+    }
+    if let Some((_, _, trace)) = red.first() {
+        panic!("{} red, the first:\n{trace}", red.len());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Again {
+    /// The person saves the word that the slot text replaced.
+    OldWord,
+    /// Opposite: the word that the store has.
+    NewWord,
+    /// Opposite: no save.
+    No,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Chosen {
+    org: bool,
+    looks: &'static [usize],
+    again: Again,
+    /// Opposite: the line stays on its page.
+    moves: bool,
+    /// Holon moves the line before the save, else after it.
+    move_first: bool,
+    /// The store has the word of the slot before the save.
+    taken: bool,
+    /// Steps before the first of the two acts, and between them.
+    before: usize,
+    between: usize,
+}
+
+fn chosen_cases() -> Vec<Chosen> {
+    let mut cases = Vec::new();
+    for org in [false, true] {
+        for looks in [ORDERS[0], ORDERS[2]] {
+            let case = Chosen {
+                org,
+                looks,
+                again: Again::OldWord,
+                moves: true,
+                move_first: false,
+                taken: true,
+                before: 0,
+                between: 0,
+            };
+            for move_first in [false, true] {
+                for between in 0..=5 {
+                    for (taken, before) in [
+                        (true, 0),
+                        (true, 2),
+                        (true, 4),
+                        (true, 5),
+                        (true, 6),
+                        (true, 7),
+                        (false, 0),
+                        (false, 3),
+                    ] {
+                        cases.push(Chosen {
+                            move_first,
+                            between,
+                            taken,
+                            before,
+                            ..case
+                        });
+                    }
+                }
+            }
+            for before in 0..=7 {
+                for (again, moves) in [
+                    (Again::OldWord, false),
+                    (Again::NewWord, true),
+                    (Again::No, true),
+                ] {
+                    cases.push(Chosen {
+                        again,
+                        moves,
+                        before,
+                        ..case
+                    });
+                }
+            }
+        }
+    }
+    cases
+}
+
+/// An old window of b.outline gives a line a new word, a person saves
+/// b.outline again with the old word, and Holon moves the line to a.outline.
+/// Each of the two words is in the store and in a file, or in a told copy.
+/// Opposites: see [`Chosen`]; without a word that goes there is no copy.
+// Not drawn: every moment of the move and of the save is listed.
+#[test]
+fn files_a_word_that_a_later_save_chose_stays_when_holon_moves_its_line() {
+    let mut red = Vec::new();
+    let (mut met, mut copied, mut edits) = (0, 0, 0);
+    for case in chosen_cases() {
+        let mut files = Files::new(case.org, case.looks);
+        files.start();
+        files.rest().expect("the two sides meet");
+        let (inode, old, mut window) = text_in_slot(&mut files);
+        // A first text of this window is taken in, so the next one is compared
+        // with it.
+        window.lines[0].text = files.ledger.new_word();
+        assert!(files.disk.write_inode(inode, &text_with(&old, &window)));
+        until_the_slot_is_taken(&mut files, None);
+        files.pass(Duration::from_secs(60));
+        let shown = files.disk.text(TO).unwrap().to_string();
+        let line = window.lines[1].clone();
+        let id = EntityUri::block(line.id.as_ref().unwrap());
+        let new = files.ledger.new_word();
+        window.lines[1].text = new.clone();
+        assert!(files.disk.write_inode(inode, &text_with(&old, &window)));
+        let stored = |files: &Files| {
+            (files.store_view().values().flatten()).any(|l| l.text == new)
+        };
+        for _ in 0..STEP_GUARD {
+            if !case.taken || stored(&files) {
+                break;
+            }
+            step_without(&mut files, |_| false, "");
+        }
+        assert_eq!(stored(&files), case.taken, "{case:?}");
+        files.do_go(case.before);
+        // Over a file that has the new word already, the save is an edit of it.
+        let save = |files: &mut Files| {
+            let is_edit = files.disk.text(TO) != Some(shown.as_str());
+            let mut outline = read_outline(&shown).unwrap();
+            match case.again {
+                Again::No => return false,
+                Again::OldWord => {}
+                Again::NewWord => {
+                    (outline.lines.iter_mut())
+                        .find(|l| l.id == line.id)
+                        .unwrap()
+                        .text = new.clone();
+                }
+            }
+            files.save(TO, &outline);
+            is_edit
+        };
+        let mut is_edit = false;
+        let not_written = files.disk.text(TO) == Some(shown.as_str());
+        if !case.move_first {
+            is_edit = save(&mut files);
+            files.do_go(case.between);
+        }
+        let over = files
+            .record_of(TO, &Some("p2".to_string()))
+            .is_some_and(|r| r.over.contains_key(&id));
+        if case.moves {
+            files.holon_move("p2", 1, "p1", 0).unwrap();
+        }
+        if case.move_first {
+            files.do_go(case.between);
+            is_edit = save(&mut files);
+        }
+        met += usize::from(
+            case.again == Again::OldWord && case.moves && case.taken && over && not_written,
+        );
+        files.pass(REST);
+        let seen = files.seen();
+        let views = [files.store_view(), files.files_view()];
+        let stands = |word: &str| {
+            (views.iter()).all(|v| v.values().flatten().any(|l| l.text == word))
+                || told_in_a_copy(word, &seen.kept, &seen.notices)
+        };
+        copied += usize::from(!seen.kept.is_empty());
+        let mut wrong = Vec::new();
+        if !(is_edit && case.again == Again::OldWord) && !stands(&new) {
+            wrong.push("the word of the slot is lost");
+        }
+        if case.again == Again::OldWord && !stands(&line.text) {
+            wrong.push("the word of the later save is lost");
+        }
+        if case.again != Again::OldWord && !seen.kept.is_empty() {
+            wrong.push("a needless copy");
+        }
+        if views[0] != views[1] {
+            wrong.push("store and files differ");
+        }
+        let times = views.each_ref().map(|v| (v.values().flatten()).filter(|l| l.id == line.id).count());
+        if times != [1, 1] {
+            wrong.push("the line does not stand once");
+        }
+        edits += usize::from(is_edit);
+        if !wrong.is_empty() {
+            red.push((case, wrong, not_written, over, times, files.trace.join("\n")));
+        }
+    }
+    println!("{met} met, {copied} with copies, {edits} edits of the new word");
+    let mut classes = BTreeSet::new();
+    for (case, wrong, not_written, over, times, _) in &red {
+        println!("RED {case:?}: {wrong:?}, not written {not_written}, over {over}, {times:?}");
+    }
+    for (case, wrong, not_written, over, _, trace) in &red {
+        let class = (wrong, case.taken, case.move_first, not_written, over);
+        if classes.insert(class) {
+            println!("CLASS {class:?} {case:?}\n{trace}");
+        }
+    }
+    assert!(red.is_empty(), "{} red", red.len());
+    assert!(met > 0 && copied > 0 && edits > 0, "{met}, {copied}, {edits}");
+}
+
+/// Holon deletes the page of a slot, its file goes, and a program saves a text
+/// without a page id at that path. Example, not a PBT: the closed list of texts
+/// and moments is the whole input.
+#[test]
+fn files_a_text_without_an_id_is_saved_where_the_file_of_a_deleted_page_was() {
+    #[derive(Debug, Clone, Copy)]
+    enum Text {
+        Empty,
+        Title,
+        Line,
+    }
+    // The steps of the job of the slot before the deletion, None: no job yet.
+    for (org, text, stop) in [false, true].into_iter().flat_map(|org| {
+        [Text::Empty, Text::Title, Text::Line]
+            .into_iter()
+            .flat_map(move |text| [None, Some(0), Some(40)].map(|stop| (org, text, stop)))
+    }) {
+        let case = format!("org {org}, {text:?}, job of the slot {stop:?}");
+        let mut files = Files::new(org, &[0]);
+        files.start();
+        files.rest().expect("the two sides meet");
+        let (inode, old, mut outline) = text_in_slot(&mut files);
+        let mut late = outline.lines[0].clone();
+        late.id = None;
+        late.text = files.ledger.new_word();
+        outline.lines.push(late.clone());
+        assert!(files.disk.write_inode(inode, &text_with(&old, &outline)));
+        if stop.is_some() {
+            until_the_slot_is_taken(&mut files, stop);
+        }
+        files.delete_page("p2").expect("the page is live");
+        for _ in 0..STEP_GUARD {
+            if files.disk.text(TO).is_none() {
+                break;
+            }
+            step_without(&mut files, |_| false, "");
+        }
+        let trace = files.trace.join("\n");
+        assert!(files.disk.text(TO).is_none(), "{case}: the file stays\n{trace}");
+        outline.page = None;
+        outline.lines = vec![late];
+        outline.lines[0].text = files.ledger.new_word();
+        let word = outline.lines[0].text.clone();
+        if !matches!(text, Text::Line) {
+            outline.lines.clear();
+        }
+        let saved = match text {
+            Text::Empty => String::new(),
+            Text::Title | Text::Line => text_with(&old, &outline),
+        };
+        files.disk.write_in_place(TO, &saved);
+        files.touched.push(path(TO));
+        files.pass(REST);
+        let trace = files.trace.join("\n");
+        let core = files.core.as_ref().unwrap();
+        assert_eq!(core.not_at_rest(), None, "{case}\n{trace}");
+        let store = files.store_view();
+        let there = store.values().flatten().filter(|l| l.text == word).count();
+        let wanted = usize::from(matches!(text, Text::Line));
+        assert_eq!(there, wanted, "{case}: {store:?}\n{trace}");
     }
 }

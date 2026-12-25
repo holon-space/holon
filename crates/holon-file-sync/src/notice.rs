@@ -54,7 +54,12 @@ pub enum What {
     GoneAtStart {
         copies: Vec<FileKey>,
     },
-    /// The user deleted the line, and it stays because Holon had changed it.
+    /// No file of a page is left in the folder, and so many pages went with
+    /// their files while Holon ran. Its disk can be away.
+    FolderEmptied {
+        pages: usize,
+    },
+    /// The user deleted the line, or words of it, and they are back or stay.
     PutBack,
     Overruled(Overruled),
     /// The page is called as its file now; no file of it shows this name.
@@ -66,7 +71,19 @@ pub enum What {
     NotInFormat(Vec<RenderLoss>),
     ShareInFileOf(PageId),
     VaultNotThere,
+    /// These files went when no known file was left in the vault. Their pages
+    /// stay, and Holon writes none of them until it is back. `none_left`: no
+    /// known file is there now, so a new page waits for its file too.
+    /// A file leaves the notice when it is back, or when the user deletes its
+    /// page in Holon. The text for the user says both; it has no question.
+    GoneTogether {
+        files: BTreeSet<FileKey>,
+        none_left: bool,
+    },
     WriteWaits(Reason),
+    /// The page has no file. Its write makes one when this file, which nobody
+    /// can read, is known to be another one.
+    CanBeItsFile(FileKey),
     /// The file of a folder page names another page.
     OtherPageInFolderFile(PageId),
     /// A program that syncs folders made this file beside another one. Holon

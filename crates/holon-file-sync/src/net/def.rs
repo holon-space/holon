@@ -39,6 +39,9 @@ pub const RECORD_ENDS: &str = "RecordEnds";
 /// latest this long after it first differed.
 pub const SLOT_QUIET_MS: i64 = 1_000;
 pub const SLOT_LATEST_MS: i64 = 5_000;
+/// A text that no take-in stored this long after it came is told, whatever
+/// holds it back (SLOTTOLD1987).
+pub const SLOT_TOLD_MS: i64 = SLOT_LATEST_MS + 5_000;
 /// A slot that held its decided text this long is removed.
 pub const SLOT_KEPT_MS: i64 = 600_000;
 /// A page with more slots than this loses the ones that were the page for the
@@ -165,7 +168,16 @@ fn waited(r: &mut Reader<'_>, place: &str, s: &str, look: &str, page_no: &str) -
     let damaged = text(r, place, s, "damaged").expect("a wait names its damaged page");
     let repaired =
         !damaged.is_empty() && text(r, place, s, "damaged_no") != Some(page_now(r, &damaged));
-    same && !repaired && (until.is_empty() || !due(r, s, &until))
+    let inputs = text(r, place, s, "inputs").expect("a wait names the pages that it waits for");
+    let news = planted_faults::fault!(
+        "holon-file-sync::a-job-waits-its-time-though-a-page-that-it-asked-for-changed",
+        inputs.lines().any(|line| {
+            let (no, page) = line.split_once(' ').expect("a number and a page");
+            page_now(r, page) != no
+        }),
+        false
+    );
+    same && !repaired && !news && (until.is_empty() || !due(r, s, &until))
 }
 
 /// The page that this job will read, as far as it is known before the read,
@@ -184,10 +196,16 @@ fn reads_page(r: &mut Reader<'_>, s: &str, page: Option<String>) -> [(&'static s
 
 fn look(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     (r.present(FILE_HINT, s.as_str()) && !pending(r, HANGS, s.as_str())).then(|| {
-        content([(
-            "look",
-            text(r, ON_DISK, s.as_str(), "look").unwrap_or_else(|| "0".into()),
-        )])
+        content([
+            (
+                "look",
+                text(r, ON_DISK, s.as_str(), "look").unwrap_or_else(|| "0".into()),
+            ),
+            (
+                "touch",
+                text(r, FILE_HINT, s.as_str(), "touch").unwrap_or_default(),
+            ),
+        ])
     })
 }
 
@@ -216,6 +234,24 @@ fn no_other_file(r: &mut Reader<'_>, page: &str, own: &str) -> bool {
         false
     );
     !other_file && !placeholder && gone_is_proven(r)
+}
+
+/// The same for the file that an open write makes again: a refused copy that
+/// stands beside it counts only when it gets the page, else it can stay for
+/// ever. A file that nobody can read counts only when it can be this page.
+fn can_be_made_again(r: &mut Reader<'_>, page: &str, own: &str) -> bool {
+    let files = text(r, SHOWN, page, "files").unwrap_or_default();
+    files
+        .lines()
+        .all(|file| file != own && is_refused_copy(|place, s, name| text(r, place, s, name), file, own))
+        && !r.present(PROOF_OWED, VAULT)
+        && text(r, PROOF, VAULT, "soon").as_deref() == Some("0")
+        && can_be_its_file(|place, s, name| text(r, place, s, name), page).is_empty()
+        && planted_faults::fault!(
+            "holon-file-sync::an-open-write-makes-its-file-again-though-the-last-copy-gets-the-page",
+            !files.lines().any(|file| last_copy_gets_the_page(r, file)),
+            true
+        )
 }
 
 /// A listing began after the last file went, and each file that it found new
@@ -248,6 +284,14 @@ fn id_can_be_elsewhere(r: &mut Reader<'_>, file: &str, page: &str) -> bool {
                 && r.present(LISTED, other)
                 && (!r.present(RECORD, other) || copy_gets_the_page(r, other, file))
                 && !pending(r, HANGS, other)
+                && planted_faults::fault!(
+                    "holon-file-sync::a-text-without-an-id-waits-for-a-file-that-nobody-can-read",
+                    !matches!(
+                        text(r, ON_DISK, other, "seen").as_deref(),
+                        Some("unreadable" | "nofolder")
+                    ),
+                    true
+                )
         })
 }
 
@@ -256,8 +300,13 @@ fn id_can_be_elsewhere(r: &mut Reader<'_>, file: &str, page: &str) -> bool {
 fn copy_gets_the_page(r: &mut Reader<'_>, copy: &str, file: &str) -> bool {
     went(r, file)
         && text(r, RECORD, copy, "beside").as_deref() == Some(file)
-        && copy_alone(r, copy)
-        && !refused_though_alone(r, copy)
+        && last_copy_gets_the_page(r, copy)
+}
+
+/// The take-in of the refused copy gives it the page, so no open write makes
+/// the file of the page again.
+fn last_copy_gets_the_page(r: &mut Reader<'_>, copy: &str) -> bool {
+    copy_alone(r, copy) && !refused_though_alone(r, copy)
 }
 
 fn went(r: &mut Reader<'_>, file: &str) -> bool {
@@ -288,6 +337,22 @@ fn home_is_unsaved(r: &mut Reader<'_>, page: &str, file: &str) -> bool {
     planted_faults::fault!(
         "holon-file-sync::a-file-is-taken-in-before-the-other-file-of-its-page-is-saved",
         home.is_some_and(|home| pending(r, UNSAVED, &home)),
+        false
+    )
+}
+
+/// The home of the page went. A listing or a look that comes can find its
+/// placeholder, or the file under its new name.
+fn home_can_be_elsewhere(r: &mut Reader<'_>, page: &str, file: &str) -> bool {
+    let home = text(r, HOME, page, "file").filter(|home| !home.is_empty() && home != file);
+    planted_faults::fault!(
+        "holon-file-sync::a-copy-is-taken-in-before-the-listing-after-its-file-went",
+        home.is_some_and(|home| text(r, ON_DISK, &home, "seen").as_deref() == Some("gone"))
+            && planted_faults::fault!(
+                "holon-file-sync::a-file-with-a-new-name-waits-for-ever",
+                new_file_comes(r),
+                true
+            ),
         false
     )
 }
@@ -329,7 +394,21 @@ fn refused_though_alone(r: &mut Reader<'_>, copy: &str) -> bool {
     )
 }
 
-/// A refused copy is the only file that is left of its page.
+/// Only copies that were refused beside `home` are left of the page, and this
+/// one is the first by path (ONEOFTWOCOPIES1987).
+fn first_of_the_copies(r: &mut Reader<'_>, page: &str, file: &str, home: &str) -> bool {
+    let files = text(r, SHOWN, page, "files").unwrap_or_default();
+    planted_faults::fault!(
+        "holon-file-sync::none-of-two-refused-copies-gets-the-page",
+        files.lines().all(|copy| {
+            copy >= file && is_refused_copy(|place, s, name| text(r, place, s, name), copy, home)
+        }) && gone_is_proven(r),
+        false
+    )
+}
+
+/// A refused copy is the file that gets its page: no other one is left, or only
+/// further copies.
 fn copy_alone(r: &mut Reader<'_>, file: &str) -> bool {
     let Some(home) = text(r, RECORD, file, "beside").filter(|home| !home.is_empty()) else {
         return false;
@@ -340,9 +419,35 @@ fn copy_alone(r: &mut Reader<'_>, file: &str) -> bool {
         || went(r, &home);
     planted_faults::fault!(
         "holon-file-sync::a-copy-is-alone-before-the-listing-proves-it",
-        left && no_other_file(r, &page, file),
+        left && (no_other_file(r, &page, file) || first_of_the_copies(r, &page, file, &home)),
         left
     )
+}
+
+fn before(r: &mut Reader<'_>, file: &str) -> Option<String> {
+    let read = read_before(|place, s, name| text(r, place, s, name), file)?;
+    // The open write of Holon took the file off, so its slot has the last text.
+    // The slot waits for that write.
+    let page = text(r, RECORD, file, "page").unwrap_or_default();
+    let in_slot = text(r, RECORD, file, "open").as_deref() == Some("1")
+        && text(r, ON_DISK, file, "seen")? == "gone"
+        && page_slots(r, &page).iter().any(|slot| {
+            slot_blocks(r, slot)
+                || text(r, SLOT, slot, "seen").is_some_and(|seen| same_text(&seen, &read))
+        });
+    planted_faults::fault!(
+        "holon-file-sync::a-text-that-was-read-holds-back-the-write-that-took-it-off",
+        !in_slot,
+        true
+    )
+    .then_some(read)
+}
+
+/// Only a look at the slot tells whether the write took the text off that was
+/// read, or a person did.
+fn slot_can_have_it(r: &mut Reader<'_>, page: &str, file: &str) -> bool {
+    read_before(|place, s, name| text(r, place, s, name), file).is_some()
+        && page_slots(r, page).iter().any(|slot| no_look_yet(r, slot))
 }
 
 fn take_in(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
@@ -351,6 +456,11 @@ fn take_in(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     if matches!(seen.as_str(), "nofolder" | "unreadable") {
         return None;
     }
+    // What is at the path now is taken in after it.
+    let before = before(r, file);
+    let without_id =
+        before.is_some() && text(r, ON_DISK, file, "before_page")?.is_empty();
+    let seen = before.clone().unwrap_or(seen);
     if pending(r, UNSAVED, file)
         || pending(r, HANGS, file)
         || settles(r, file)
@@ -374,7 +484,12 @@ fn take_in(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
         let refused_saw = text(r, RECORD, file, "refused_saw")?;
         // Only the take-in of another text ends the wait of an answer that
         // cannot be carried out.
-        let refused = shows_refused(&refused_saw, &seen);
+        // A refused text whose file went needs its copy.
+        let refused = planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-refused-goes-with-its-file-before-the-rest",
+            before.is_none(),
+            true
+        ) && shows_refused(&refused_saw, &seen);
         if answer_waits
             && planted_faults::fault!(
                 "holon-file-sync::an-answer-that-waits-holds-back-the-take-in-of-another-text",
@@ -412,10 +527,11 @@ fn take_in(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
             refused_page < num(&page_now(r, &page)),
             false
         );
-        if refused && !page_moved && !ended && (!alone || refused_though_alone(r, file)) {
+        if refused && !page_moved && !ended && !last_copy_gets_the_page(r, file) {
             return None;
         }
         if seen != "gone"
+            && (before.is_none() || without_id)
             && planted_faults::fault!(
                 "holon-file-sync::a-text-without-an-id-is-taken-in-before-the-file-that-has-the-id",
                 id_can_be_elsewhere(r, file, &page),
@@ -435,12 +551,25 @@ fn take_in(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
         }
         Some(page)
     } else {
-        if answer_waits || seen == "gone" || !r.present(LISTED, file) {
+        if answer_waits || before.is_none() && (seen == "gone" || !r.present(LISTED, file)) {
+            return None;
+        }
+        // The file can have another path now, and no id tells it.
+        if without_id
+            && planted_faults::fault!(
+                "holon-file-sync::a-text-without-an-id-is-a-new-page-before-its-file-is-looked-for",
+                !gone_is_proven(r),
+                false
+            )
+        {
             return None;
         }
         None
     };
-    let look = text(r, ON_DISK, file, "look")?;
+    let look = match &before {
+        Some(before) => before.clone(),
+        None => text(r, ON_DISK, file, "look")?,
+    };
     let page_no = match &page {
         Some(page) => page_now(r, page),
         None => "0".into(),
@@ -449,10 +578,19 @@ fn take_in(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
         return None;
     }
     // The job reads the page that the text names.
-    let named = text(r, ON_DISK, file, "page").filter(|page| !page.is_empty());
+    let named = match &before {
+        Some(_) => text(r, ON_DISK, file, "before_page").filter(|page| !page.is_empty()),
+        None => text(r, ON_DISK, file, "page").filter(|page| !page.is_empty()),
+    };
     let known = page.is_some();
     if let Some(page) = named.as_ref().or(page.as_ref())
         && (home_is_unsaved(r, page, file) || home_is_written(r, page, file))
+    {
+        return None;
+    }
+    if let Some(page) = &named
+        && !known
+        && home_can_be_elsewhere(r, page, file)
     {
         return None;
     }
@@ -527,6 +665,12 @@ fn write_out(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
                 || refused_page >= now
                     && refusal_counts(&refused_saw, &seen)
                     && !path_wait_ended(&synced)
+                || before(r, &file).is_some()
+                || planted_faults::fault!(
+                    "holon-file-sync::an-open-write-goes-on-before-the-look-at-the-slot-that-can-have-a-text-that-was-read",
+                    slot_can_have_it(r, page, &file),
+                    false
+                )
                 || pending(r, UNSAVED, &file)
                 || pending(r, HANGS, &file)
                 // Its first write, from before it had a file.
@@ -536,11 +680,16 @@ fn write_out(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
             {
                 return None;
             }
-            alone = open && no_other_file(r, page, &file);
+            alone = open && can_be_made_again(r, page, &file);
             text(r, ON_DISK, &file, "look")?
         }
         None => {
-            if pending(r, HANGS, page) {
+            let none_left = planted_faults::fault!(
+                "holon-file-sync::a-new-page-gets-a-file-in-an-emptied-vault",
+                pending(r, NONE_LEFT, VAULT),
+                false
+            );
+            if pending(r, HANGS, page) || none_left {
                 return None;
             }
             if let Some(path) = text(r, WAITED_PAGE, page, "path").filter(|p| !p.is_empty()) {
@@ -625,7 +774,8 @@ fn lost_file(r: &mut Reader<'_>, page: &str) -> Option<String> {
         // A file that was only refused never was the file of the page.
         let lost = text(r, ON_DISK, &file, "seen")? == "gone"
             && text(r, RECORD, &file, "base")? != "none"
-            && text(r, RECORD, &file, "open")? != "1";
+            && text(r, RECORD, &file, "open")? != "1"
+            && before(r, &file).is_none();
         return lost.then_some(file);
     }
     let owed = planted_faults::fault!(
@@ -644,6 +794,21 @@ fn lost_file(r: &mut Reader<'_>, page: &str) -> Option<String> {
     free.then_some(file)
 }
 
+/// The look of a job that finds only the row of a page without a file. Its wait
+/// does not hold when the page gets a file and loses that one too.
+fn row_look() -> &'static str {
+    planted_faults::fault!(
+        "holon-file-sync::the-wait-of-a-page-without-a-file-holds-the-next-loss-of-its-file",
+        "row",
+        "gone"
+    )
+}
+
+/// The look of the job for a page that lost the file `at`.
+pub(super) fn loss_look(at: &str) -> &'static str {
+    if at.is_empty() { row_look() } else { "gone" }
+}
+
 /// No file of the page is left.
 fn page_lost(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     let page = s.as_str();
@@ -659,7 +824,7 @@ fn page_lost(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
         );
         let waits = pending(r, UNSAVED, page)
             || pending(r, HANGS, page) && !writes
-            || waited(r, WAITED_LOST, page, "gone", &page_no);
+            || waited(r, WAITED_LOST, page, row_look(), &page_no);
         // The file of a replaced page can have a new name that no look found
         // yet, and the row has the text of the last sync.
         let gone = planted_faults::fault!(
@@ -667,7 +832,7 @@ fn page_lost(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
             text(r, NO_FILE, page, "replaced")? == "0" || no_other_file(r, page, ""),
             true
         );
-        return (!waits && gone).then(|| lost(page, page_no));
+        return (!waits && gone).then(|| lost(page, row_look(), page_no));
     }
     if r.present(FILE_HINT, &file)
         || pending(r, UNSAVED, &file)
@@ -696,7 +861,7 @@ fn page_lost(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
             !shows_moved_line(r),
             true
         );
-    goes.then(|| lost(page, page_no))
+    goes.then(|| lost(page, "gone", page_no))
 }
 
 /// A file shows its last sync again, with a line that another take-in moved
@@ -749,9 +914,9 @@ fn is_read_soon(r: &mut Reader<'_>, slot: &str) -> bool {
         || slot_news(r, slot) && !refused && !pending(r, HANGS, slot) && !pending(r, HANGS, &file)
 }
 
-fn lost(page: &str, page_no: String) -> Content {
+fn lost(page: &str, look: &str, page_no: String) -> Content {
     content([
-        ("look", "gone".into()),
+        ("look", look.into()),
         ("page_no", page_no.clone()),
         ("reads", page.to_string()),
         ("reads_no", page_no),
@@ -763,7 +928,14 @@ fn lost(page: &str, page_no: String) -> Content {
 fn file_comes_back(r: &mut Reader<'_>, page: &str, file: &str) -> bool {
     let seen = text(r, ON_DISK, file, "seen");
     let page_no = page_now(r, page);
-    text(r, RECORD, file, "open").as_deref() == Some("1")
+    // A removal makes no file, and its record can wait for a file that hangs.
+    let removes = planted_faults::fault!(
+        "holon-file-sync::a-text-that-a-removal-took-off-waits-for-the-file-to-come-back",
+        text(r, RECORD, file, "removes").as_deref() == Some("1"),
+        false
+    );
+    !removes
+        && text(r, RECORD, file, "open").as_deref() == Some("1")
         && text(r, RECORD, file, "page").as_deref() == Some(page)
         && seen.is_none_or(|seen| seen == "gone")
         && text(r, RECORD, file, "refused_page").is_some_and(|no| num(&no) < num(&page_no))
@@ -797,11 +969,19 @@ fn take_slot(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     }
     let first_diff = num(&text(r, SLOT, slot, "first_diff")?);
     let page = text(r, SLOT, slot, "page")?;
+    // An open removal puts no text back. Its end waits for a listing of the
+    // whole vault, which a closed folder can hold back for ever.
+    let no_write_comes = planted_faults::fault!(
+        "holon-file-sync::a-text-of-a-deleted-page-waits-for-a-folder-that-nobody-can-read",
+        text(r, RECORD, &file, "removes").as_deref() == Some("1")
+            && due_ms(r, slot, first_diff + SLOT_LATEST_MS),
+        false
+    );
     // A store that lost the page would get it with the lines of the slot alone,
     // and the write would put that page into the file.
     if planted_faults::fault!(
         "holon-file-sync::a-slot-is-taken-in-before-the-file-of-its-page-comes-back",
-        file_comes_back(r, &page, &file),
+        !no_write_comes && file_comes_back(r, &page, &file),
         false
     ) {
         return None;
@@ -1038,7 +1218,7 @@ fn give_answer(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     let seen = text(r, ON_DISK, file, "seen").unwrap_or_default();
     let page_no = if r.present(NO_FILE, file) {
         // The subject is a page.
-        let named = has_file(r, file) || shown_in_a_file(r, file);
+        let named = has_file(r, file) || a_page_text_shows(r, file);
         let asked = pending(r, NO_FILE, file) && text(r, NO_FILE, file, "at")?.is_empty();
         let stands = planted_faults::fault!(
             "holon-file-sync::an-answer-about-a-page-that-got-a-file-starts",
@@ -1150,19 +1330,41 @@ fn shown_in_a_file(r: &mut Reader<'_>, page: &str) -> bool {
     text(r, SHOWN, page, "files").is_some_and(|files| !files.is_empty())
 }
 
+/// A text that is there and does not parse is no file of the page: the question
+/// about the page stands beside it, and so its answer must end.
+fn a_page_text_shows(r: &mut Reader<'_>, page: &str) -> bool {
+    let files = text(r, SHOWN, page, "files").unwrap_or_default();
+    files.lines().any(|file| {
+        let refused = text(r, ON_DISK, file, "page").is_some_and(|named| named.is_empty())
+            && text(r, ON_DISK, file, "seen")
+                .is_some_and(|seen| !matches!(&*seen, "gone" | "unreadable" | "nofolder"));
+        planted_faults::fault!(
+            "holon-file-sync::an-answer-beside-a-refused-text-waits-for-ever",
+            !refused,
+            true
+        )
+    })
+}
+
 fn has_file(r: &mut Reader<'_>, page: &str) -> bool {
     text(r, HOME, page, "file").is_some_and(|file| !file.is_empty())
 }
 
 /// Pages that change without a pause must not hold back the backlog for ever:
-/// after a write goes one file of it, or one slot that is only compared.
+/// after a write goes one file of it, or one slot that is only compared, or
+/// one page whose file went.
 fn backlog_has_the_turn(r: &mut Reader<'_>) -> bool {
     let wrote = planted_faults::fault!(
         "holon-file-sync::a-write-goes-though-it-had-the-last-turn",
         text(r, LAST_TURN, VAULT, "line").is_some_and(|line| line == "WriteLine"),
         false
     );
-    let waits = r.present("CompareLine", VAULT) || r.present("BacklogLine", VAULT);
+    let lost = planted_faults::fault!(
+        "holon-file-sync::a-page-whose-file-went-has-no-turn-beside-the-writes",
+        r.present("LostLine", VAULT),
+        false
+    );
+    let waits = r.present("CompareLine", VAULT) || r.present("BacklogLine", VAULT) || lost;
     wrote && waits && phase(r) != "stopping"
 }
 
@@ -1523,7 +1725,10 @@ impl Queue {
         let body = Body::pure(move |_: &Subject, c: &Content| {
             let of = Subject::new(&field(c, "of"));
             let mut out = vec![Output::new(self.owed, &of, c.clone())];
-            if matches!(line, "WriteLine" | "CompareLine" | "BacklogLine") {
+            if matches!(
+                line,
+                "WriteLine" | "CompareLine" | "BacklogLine" | "LostLine"
+            ) {
                 let turn = content([("line", line.into())]);
                 out.push(Output::new(LAST_TURN, &Subject::new(VAULT), turn));
             }
@@ -1573,7 +1778,7 @@ fn queued(job: &str) -> TransitionDef {
             return None;
         }
         let names = [
-            "look", "page_no", "seen", "text", "reads", "reads_no", "alone", "synced",
+            "look", "touch", "page_no", "seen", "text", "reads", "reads_no", "alone", "synced",
         ];
         let fields = names
             .into_iter()
@@ -1629,12 +1834,18 @@ fn effectful(name: &str, bind: Bind) -> TransitionDef {
 
 /// The places that a look writes which found a file gone or its text new.
 fn left(def: TransitionDef) -> TransitionDef {
-    def.fact(SHOWN).fact(LAST_LEFT).fact(PROOF_OWED).fact(PROOF)
+    together(def.fact(SHOWN).fact(LAST_LEFT).fact(PROOF_OWED).fact(PROOF).fact(SILENT_FILES))
+}
+
+/// The places that change when all known files went, or one of them is back.
+fn together(def: TransitionDef) -> TransitionDef {
+    def.fact(NONE_LEFT).fact(WAITED_LOST).fact(UNSAVED)
 }
 
 /// The places a listing writes at its end.
 fn lists(def: TransitionDef) -> TransitionDef {
-    def.fact(SCAN_OWED)
+    together(def)
+        .fact(SCAN_OWED)
         .fact(NEXT_SCAN)
         .fact(FILE_HINT)
         .fact(LISTED)
@@ -1642,6 +1853,7 @@ fn lists(def: TransitionDef) -> TransitionDef {
         .fact(SHOWN)
         .fact(PROOF_OWED)
         .fact(PROOF)
+        .fact(SILENT_FILES)
 }
 
 /// The places a job writes at its end.
@@ -1654,8 +1866,6 @@ fn job(name: &str) -> TransitionDef {
         .fact(SETTLES)
         .fact(WAITED_FILE)
         .fact(WAITED_PAGE)
-        .fact(WAITED_LOST)
-        .fact(UNSAVED)
         .fact(STORE_NOW)
         .fact(RECORD)
         .fact(HOME)
@@ -1704,6 +1914,8 @@ pub fn file_sync_net() -> NetDef {
         .register(LAST_LEFT, Class::Process)
         .register(PROOF_OWED, Class::Process)
         .register(PROOF, Class::Process)
+        .register(SILENT_FILES, Class::Process)
+        .register(NONE_LEFT, Class::Process)
         .register(NO_FILE, Class::Process)
         .register(WAITED_LOST, Class::Process)
         .register(RECORD, Class::Process)
@@ -1809,7 +2021,7 @@ pub fn file_sync_net() -> NetDef {
             planted_faults::fault!("holon-file-sync::a-removal-runs-beside-a-look", false, true),
         ))
         .transition(alone(
-            queued(LOOK_SLOT).fact(HANGS).fact(SLOT).fact(UNSAVED),
+            together(queued(LOOK_SLOT)).fact(HANGS).fact(SLOT),
             planted_faults::fault!("holon-file-sync::a-look-runs-beside-a-removal", false, true),
         ))
         .transition(

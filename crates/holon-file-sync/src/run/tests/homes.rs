@@ -131,6 +131,7 @@ fn a_page_whose_file_went_goes_only_when_a_file_had_each_of_its_texts() {
                 let by_holon = by_holon.iter().map(|line| {
                     RecordChange::Hidden(crate::record::Hidden {
                         moved_off: Vec::new(),
+                        back: false,
                         line: EntityUri::block(line),
                         fields: Vec::new(),
                         at: WallTime(1),
@@ -387,6 +388,43 @@ fn a_page_beside_an_unread_slot_goes_with_a_copy() {
             assert_eq!(end.kept.len(), kept.len(), "{case}");
         }
     }
+}
+
+/// Assures that each kind of note about a page ends as the page goes, and that
+/// the same notes about another page stay.
+#[test]
+fn the_notes_about_a_page_end_as_it_goes() {
+    let notes = |page: &PageId| {
+        [
+            LineNote::PutBack {
+                line: page.clone(),
+                seen: TextHash::of("a"),
+            },
+            LineNote::Lacking {
+                page: page.clone(),
+                by: None,
+                lines: [EntityUri::block("l")].into(),
+            },
+            LineNote::Overruled {
+                line: page.clone(),
+                what: Overruled::Life,
+            },
+        ]
+    };
+    let other = notes(&EntityUri::block("p2"));
+    let world = World {
+        no_file: Some(going()),
+        ..world(gone(), "one\ntwo")
+    };
+    let mut job = world.job(lost(), None);
+    job.given.notes = notes(&p1()).into_iter().chain(other.clone()).collect();
+    let end = now(job.finish());
+    assert_eq!(store_changes(&world), 1);
+    let left = (changes(&end).iter()).rev().find_map(|c| match c {
+        RecordChange::Notes(notes) => Some(notes.to_vec()),
+        _ => None,
+    });
+    assert_eq!(left, Some(other.to_vec()));
 }
 
 /// All cases: what the slot held before, and the text that a take-in of the

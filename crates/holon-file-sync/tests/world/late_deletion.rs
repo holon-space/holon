@@ -46,8 +46,8 @@ pub struct AtDeletion {
     viewed: bool,
     /// A stop took the deletion back.
     undone: bool,
-    /// A stop came after the page was live again and before its note was saved.
-    pub note_lost: bool,
+    /// The page was live again at a stop.
+    lived_at_stop: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +58,7 @@ pub enum Text {
     First,
 }
 
-const NOTE_LOST: &str = "late deletion: a stop took the note";
+const TOLD_AFTER_STOP: &str = "late deletion: the note comes after a stop";
 const UNDONE: &str = "late deletion: a stop took the deletion back";
 const GONE: &str = "late deletion: the page stays deleted";
 const LIVES: &str = "late deletion: an edit brings the page back";
@@ -101,7 +101,7 @@ impl Case<'_> {
         self.act(&Action::Crash { back: 0 });
         let after = live(self);
         let seen = &mut self.world.removal.at_deletion;
-        seen.note_lost = before && after;
+        seen.lived_at_stop = before && after;
         seen.undone = !before && after;
     }
 
@@ -123,7 +123,9 @@ impl Case<'_> {
         }
         let class = match (text, end.live) {
             _ if seen.undone => Ok(UNDONE),
-            (Text::File, true) if seen.note_lost && notes == 0 => Ok(NOTE_LOST),
+            (Text::File, true) if seen.lived_at_stop && !seen.recorded && notes == 1 => {
+                Ok(TOLD_AFTER_STOP)
+            }
             (Text::Slot, false) if seen.knew && !copy => Ok(NO_COPY),
             (Text::Slot, false) if !seen.knew && copy => Ok(COPIED),
             (Text::File, false) if seen.knew => Ok(GONE),
@@ -248,7 +250,15 @@ fn start_of(text: Text, op: Option<TextOp>) -> Vec<Action> {
 #[test]
 fn only_an_edit_that_the_store_never_had_brings_a_deleted_page_back() {
     const CLASSES: [&str; 9] = [
-        NEEDLESS, NOTE_LOST, UNDONE, GONE, LIVES, COPIED, NO_COPY, BY_STOP, BY_ERROR,
+        NEEDLESS,
+        TOLD_AFTER_STOP,
+        UNDONE,
+        GONE,
+        LIVES,
+        COPIED,
+        NO_COPY,
+        BY_STOP,
+        BY_ERROR,
     ];
     let cases = cases();
     let next = AtomicUsize::new(0);

@@ -2,16 +2,19 @@
 //! page in the place of another one.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::Facts;
 use super::Job;
 use super::StorePage;
+use super::homes::record_of_going;
 use super::parse_shown;
 use super::rewrites;
 use super::shown;
 use super::store_page;
 use super::take::known_text;
+use super::take::saved_at;
 use super::write::new_record;
 use crate::decide::Asked;
 use crate::file_port::DiskSeen;
@@ -21,16 +24,24 @@ use crate::record::Base;
 use crate::record::Cause;
 use crate::record::FileRecord;
 use crate::record::Held;
+use crate::record::NewId;
 use crate::record::NoFile;
 use crate::record::OpenWrite;
 use crate::record::Row;
+use crate::record::SlotRow;
 use crate::record::TakenText;
 use crate::record::Wait;
 use crate::record::WhyNoFile;
 use crate::store_port::LineNow;
+use crate::store_port::StoredBlock;
 use crate::types::FileKey;
 use crate::types::PageId;
+use crate::types::Shown;
 use crate::types::TextHash;
+
+/// shortcut: a write that hangs longer between its text and its exchange is not
+/// covered, until the record knows when the exchange hit the file.
+const COPIED_BESIDE_MS: i64 = 5_000;
 
 /// What the file is for the page that its text names, when its own record does
 /// not say it.
@@ -43,6 +54,9 @@ pub(super) struct Place {
     pub replaced: Option<NoFile>,
     /// The file does not get the page.
     pub refused: Option<(Cause, Vec<Wait>)>,
+    /// The last sync of the page, when the text of the file is older. `record`
+    /// is without it, and only it can prove that Holon deleted a line.
+    pub older_than: Option<FileRecord>,
 }
 
 /// The file that the net knows as the one of the page.
@@ -68,9 +82,15 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
         return Ok(None);
     };
     let is_named = parsed.page.is_some();
+    let new_page = planted_faults::fault!(
+        "holon-file-sync::a-text-without-an-id-in-an-emptied-vault-is-the-page-of-its-path",
+        (facts.gone_together.cloned())
+            .filter(|_| before.and_then(|r| known_text(&r.base)).as_ref() != text.map(|s| &s.text)),
+        None
+    );
     let page = parsed
         .page
-        .or_else(|| before.map(FileRecord::page_without_id))
+        .or_else(|| before.map(|r| new_page.unwrap_or_else(|| r.page_without_id())))
         .unwrap_or_else(|| lines::page_of_file(file));
     let had = before.filter(|r| !r.only_refused());
     if had.is_some_and(|r| r.page == page) {
@@ -104,6 +124,18 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
             ))
         }
     };
+    // The name of a copy is no title of the line that its page is now.
+    let of_line = planted_faults::fault!(
+        "holon-file-sync::a-copy-of-a-line-gives-it-its-name",
+        before.is_some_and(FileRecord::only_refused)
+            && !facts.view.pages.is_empty()
+            && matches!(store_page(facts.view), StorePage::Absent)
+            && matches!(
+                facts.view.lines.get(&page),
+                Some(LineNow::Here(_) | LineNow::Elsewhere { .. })
+            ),
+        false
+    );
     let beside = before
         .filter(|r| r.only_refused() && r.page == page)
         .and_then(|r| match &r.refusal.as_ref()?.cause {
@@ -111,6 +143,12 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
             _ => None,
         });
     let is_copy = matches!(beside, Some((_, false)));
+    let home = match home {
+        Some((_, Home::Left(Some(record)))) if !is_copy && record.page == page => {
+            renamed_file(record, facts)?.map_or(home, |file| Some((file, Home::Here)))
+        }
+        home => home,
+    };
     let own = match before {
         Some(r) if r.only_refused() => FileRecord {
             page: page.clone(),
@@ -139,6 +177,7 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
             state: None,
         }),
         refused: None,
+        older_than: None,
     };
     let refused = |home: &FileKey, waits| Place {
         refused: Some((Cause::SecondFile { home: home.clone() }, waits)),
@@ -146,7 +185,7 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
     };
     let on_disk = |home: &FileKey| Wait {
         row: Row::OnDisk(home.clone()),
-        held: (facts.others.get(home)).map_or(Held::Nothing, |other| Held::on_disk(&other.now)),
+        held: super::moved::held_on_disk(home, facts),
     };
     let its_record = |home: &FileKey| Wait {
         row: Row::Record(home.clone()),
@@ -180,6 +219,38 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
             .map(|record| (home, record)),
         None => None,
     };
+    // Its text is not the last common one. Without a version of the store, no
+    // line goes and each replaced text is kept.
+    let row = facts
+        .no_file
+        .filter(|row| row.page == page && (has_page(facts) || was_renamed(row, facts)));
+    let as_old_copy = |old_name: &FileKey| Place {
+        takes_over: left.map(|(home, _)| home.clone()),
+        older_than: (left.map(|(_, record)| record.clone()))
+            .or_else(|| row.map(|row| record_of_going(row, file))),
+        ..place(Some(FileRecord {
+            base: planted_faults::fault!(
+                "holon-file-sync::an-old-copy-deletes-the-lines-that-it-lacks",
+                Base::None,
+                left.map_or(Base::None, |(_, r)| r.base.clone())
+            ),
+            store: planted_faults::fault!(
+                "holon-file-sync::an-old-copy-deletes-the-lines-that-it-lacks",
+                None,
+                left.and_then(|(_, r)| r.store.clone())
+            ),
+            base_file: planted_faults::fault!(
+                "holon-file-sync::a-refused-file-that-gets-its-page-goes-back-to-the-old-name",
+                Some(left.map_or(old_name, |(_, r)| r.base_file.as_ref().unwrap_or(&r.file)))
+                    .filter(|_| !of_line)
+                    .cloned(),
+                None
+            ),
+            refusal: None,
+            waits: Vec::new(),
+            ..own.clone()
+        }))
+    };
     let second = beside.filter(|_| is_copy).and_then(|(home, _)| {
         let saw = before.and_then(|r| r.refusal.as_ref()?.saw);
         planted_faults::fault!(
@@ -197,7 +268,13 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
         if !alone {
             let home_now = planted_faults::fault!(
                 "holon-file-sync::a-refused-copy-names-the-home-that-went",
-                facts.home.map(|h| &h.file),
+                // Without another home the net gives the file that the copy was
+                // refused beside, also when that one has another page now.
+                planted_faults::fault!(
+                    "holon-file-sync::a-copy-is-refused-beside-a-file-that-took-another-page",
+                    left.map(|(home, _)| home),
+                    facts.home.map(|h| &h.file)
+                ),
                 None
             );
             if let Some(home) = home_now {
@@ -210,8 +287,17 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
             ) {
                 return Err(home.clone());
             }
-            // No record was given, so there is none to wait on.
-            return Ok(Some(refused(home, vec![on_disk(home)])));
+            // Another file shows the page, and the next refusal names it.
+            let next_home = planted_faults::fault!(
+                "holon-file-sync::a-copy-refused-while-its-page-has-no-file-names-the-old-home-for-ever",
+                Some(Wait {
+                    row: Row::Page(page.clone()),
+                    held: Held::Nothing,
+                }),
+                None
+            );
+            let waits = [on_disk(home)].into_iter().chain(next_home);
+            return Ok(Some(refused(home, waits.collect())));
         }
         let renamed = planted_faults::fault!(
             "holon-file-sync::a-copy-with-the-last-text-of-a-deleted-page-brings-it-back",
@@ -228,40 +314,64 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
                 false
             );
         if !renamed {
-            // Its text is not the last common one. Without a version of the
-            // store, no line goes and each replaced text is kept.
-            let mut place = place(Some(FileRecord {
-                base: planted_faults::fault!(
-                    "holon-file-sync::an-old-copy-deletes-the-lines-that-it-lacks",
-                    Base::None,
-                    left.map_or(Base::None, |(_, r)| r.base.clone())
-                ),
-                store: planted_faults::fault!(
-                    "holon-file-sync::an-old-copy-deletes-the-lines-that-it-lacks",
-                    None,
-                    left.and_then(|(_, r)| r.store.clone())
-                ),
-                refusal: None,
-                waits: Vec::new(),
-                ..own.clone()
-            }));
-            place.takes_over = left.map(|(home, _)| home.clone());
-            return Ok(Some(place));
+            return Ok(Some(as_old_copy(home)));
         }
     }
+    let is_older = |base: &Base| {
+        planted_faults::fault!(
+            "holon-file-sync::a-copy-from-before-the-last-sync-deletes-the-lines-that-it-lacks",
+            text.is_some_and(|shown| older_than_sync(shown, base)),
+            false
+        )
+    };
+    if let Some((home, record)) = left
+        && is_older(&record.base)
+    {
+        return Ok(Some(as_old_copy(home)));
+    }
+    let copied_before = |base: &Base, new_ids: &[NewId]| {
+        planted_faults::fault!(
+            "holon-file-sync::a-copy-from-before-a-late-write-deletes-what-the-write-brought",
+            copied_before_the_write(&parsed.blocks, base, new_ids, facts),
+            None
+        )
+    };
     if let Some((home, record)) = left {
+        let mut renamed = renamed(record, file, before);
+        renamed.base_file = renamed.base_file.filter(|_| !of_line);
+        // A text that a person saved there came off no write.
+        let by_holon = planted_faults::fault!(
+            "holon-file-sync::a-text-that-a-person-saved-counts-as-a-late-write-of-holon",
+            record.written_by_holon().is_some(),
+            true
+        );
+        if by_holon && let Some(slot) = copied_before(&record.base, &record.new_ids) {
+            renamed.base = slot.old.clone();
+            renamed.new_ids = slot.new_ids.clone();
+        }
         return Ok(Some(Place {
             takes_over: Some(home.clone()),
-            ..place(Some(renamed(record, file, before)))
+            ..place(Some(renamed))
         }));
     }
-    let row = facts
-        .no_file
-        .filter(|row| row.page == page && (has_page(facts) || was_renamed(row, facts)));
+    let written_from = row.and_then(|_| text_before_the_write(&page, facts));
+    if let Some(row) = row
+        && planted_faults::fault!(
+            "holon-file-sync::a-file-renamed-during-a-write-of-its-page-is-an-old-copy",
+            written_from.is_none(),
+            true
+        )
+        && is_older(&row.base)
+    {
+        return Ok(Some(as_old_copy(&row.base_file)));
+    }
+    let written_from =
+        written_from.or_else(|| row.and_then(|row| copied_before(&row.base, &[])));
     Ok(Some(place(match (before, row) {
         (None, None) => None,
         (_, Some(row)) => Some(FileRecord {
-            base: row.base.clone(),
+            base: written_from.map_or_else(|| row.base.clone(), |slot| slot.old.clone()),
+            new_ids: written_from.map_or_else(|| own.new_ids.clone(), |slot| slot.new_ids.clone()),
             base_file: planted_faults::fault!(
                 "holon-file-sync::a-page-that-holon-edited-gets-its-old-name-back",
                 Some(row.base_file.clone()),
@@ -273,12 +383,91 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
                 BTreeMap::new()
             ),
             store: row.store.clone(),
+            being_taken_in: row.doubt(),
             refusal: None,
             waits: Vec::new(),
             ..own
         }),
         (Some(_), None) => Some(own),
     })))
+}
+
+/// A person renamed the file of the page before the exchange of a write hit its
+/// old path. The file never had the text of that write, so the base is the text
+/// that the write was made from.
+fn text_before_the_write<'a>(page: &PageId, facts: &Facts<'a>) -> Option<&'a SlotRow> {
+    let now = shown(facts.disk)?.stamp.inode;
+    facts.holder_slots.iter().rev().find(|slot| {
+        slot.page == *page
+            && matches!(&slot.old, Base::Known { stamp: Some(was), .. } if was.inode == now)
+    })
+}
+
+/// A program saved the page under a new name and deleted the old file, and a
+/// write of Holon hit the old file between the two. The new file shows nothing
+/// that only this write has, so it never had the text of the write. A file that
+/// was saved later comes from a program that could read the write.
+fn copied_before_the_write<'a>(
+    shown_now: &[StoredBlock],
+    base: &Base,
+    new_ids: &[NewId],
+    facts: &Facts<'a>,
+) -> Option<&'a SlotRow> {
+    let Base::Known {
+        text,
+        stamp: Some(written),
+    } = base
+    else {
+        return None;
+    };
+    let after = saved_at(&shown(facts.disk)?.stamp).0 - saved_at(written).0;
+    if planted_faults::fault!(
+        "holon-file-sync::a-copy-of-any-time-is-from-before-the-last-write",
+        after > COPIED_BESIDE_MS,
+        false
+    ) {
+        return None;
+    }
+    let slot = facts.slots.last()?;
+    let old = super::moved::slot_text(slot, facts)?;
+    let parsed = facts.format.parse(&slot.file, text).ok()?;
+    let known = lines::Known {
+        given: new_ids,
+        ..Default::default()
+    };
+    let new = lines::with_ids(&slot.file, &slot.page, &parsed, &known, false, None).blocks;
+    let (old, now) = (lines::Side::new(&old), lines::Side::new(shown_now));
+    let mut brought = (new.iter())
+        .filter(|b| !old.by_id.get(&b.block.id).is_some_and(|o| same_values(o, b)))
+        .peekable();
+    brought.peek()?;
+    let reads_it = |b: &StoredBlock| {
+        let Some(now) = now.by_id.get(&b.block.id) else {
+            return false;
+        };
+        let Some(old) = old.by_id.get(&b.block.id) else {
+            return true;
+        };
+        let words = |b: &StoredBlock| -> BTreeSet<String> {
+            (b.block.content.split_whitespace().map(String::from)).collect()
+        };
+        let (was, is) = (lines::fields(&old.block), lines::fields(&now.block));
+        !(&words(b) - &words(old)).is_disjoint(&words(now))
+            || (lines::fields(&b.block).iter())
+                .any(|(key, value)| was.get(key) != Some(value) && is.get(key) == Some(value))
+    };
+    (!brought.any(reads_it)).then_some(slot)
+}
+
+fn same_values(a: &StoredBlock, b: &StoredBlock) -> bool {
+    lines::fields(&a.block) == lines::fields(&b.block)
+}
+
+/// Another text than the one of the last sync, saved before it: a copy that a
+/// person made of the file, and no edit of it.
+fn older_than_sync(shown: &Shown, base: &Base) -> bool {
+    matches!(base, Base::Known { text, stamp: Some(stamp) }
+        if *text != shown.text && shown.stamp.modified_ns < stamp.modified_ns)
 }
 
 fn home_now<'a>(
@@ -289,7 +478,14 @@ fn home_now<'a>(
     gives_id: bool,
     facts: &Facts<'_>,
 ) -> Home<'a> {
+    // A cloud drive can bring the file back at its path.
+    let is_silent = planted_faults::fault!(
+        "holon-file-sync::a-copy-takes-the-page-of-a-file-that-is-a-placeholder",
+        facts.silent.contains(home),
+        false
+    );
     let text = match now {
+        DiskSeen::Gone(_) if is_silent => return Home::NotReadable,
         DiskSeen::Gone(_) => return Home::Left(record),
         DiskSeen::Unreadable(_) | DiskSeen::FolderNotPresent | DiskSeen::CutInLetter(_) => {
             return Home::NotReadable;
@@ -319,6 +515,46 @@ fn home_now<'a>(
     } else {
         Home::Here
     }
+}
+
+/// The file of the last sync under its new name, when the file of this job is a
+/// copy of it (OLDCOPY1987). A rename keeps the time of the last save, and a
+/// copy with the text of the last sync has no word of its own. `Err`: this file
+/// is read first.
+fn renamed_file<'a>(
+    record: &FileRecord,
+    facts: &Facts<'a>,
+) -> Result<Option<&'a FileKey>, FileKey> {
+    let Base::Known {
+        text,
+        stamp: Some(synced),
+    } = &record.base
+    else {
+        return Ok(None);
+    };
+    let Some(own) = shown(facts.disk) else {
+        return Ok(None);
+    };
+    let is_untouched =
+        |file: &Shown| file.text == *text && file.stamp.modified_ns == synced.modified_ns;
+    if is_untouched(own) {
+        return Ok(None);
+    }
+    for file in facts.other_files {
+        let Some(other) = facts.others.get(file) else {
+            return Err(file.clone());
+        };
+        let Some(now) = shown(&other.now) else {
+            continue;
+        };
+        let home = home_now(file, Some(record), &other.now, &record.page, true, facts);
+        if matches!(home, Home::Here)
+            && (is_untouched(now) || own.text == *text && now.text != *text)
+        {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
 }
 
 /// The base of a row counts only while the store has the page. `true` before

@@ -608,6 +608,13 @@ fn a_page_that_stays_without_a_file_gets_none_when_a_file_that_names_it_goes() {
 // Example, not a PBT: a save by a delete and a create is one order of events.
 #[test]
 fn a_refused_file_that_is_away_for_a_moment_stays_refused() {
+    for looked_again in [true, false] {
+        refused_file_is_away(looked_again);
+    }
+}
+
+/// Before Holon looked again after the notice, the notice goes and comes back.
+fn refused_file_is_away(looked_again: bool) {
     let world = RefCell::new(World::new(Stop::Nowhere, How::Fails));
     let mut hand = asks(&world);
     let bad = Some(shown("bad", 7));
@@ -617,6 +624,10 @@ fn a_refused_file_that_is_away_for_a_moment_stays_refused() {
     pass(&world, &mut hand, 60);
     let record = world.borrow().record.clone();
     assert!(record.as_ref().is_some_and(|r| r.only_refused()));
+    if looked_again {
+        hand.event(Event::FileTouched(file()));
+        pass(&world, &mut hand, 1);
+    }
     let (notices, take_ins) = (hand.sync.notices(), hand.started(TAKE_IN));
 
     world.borrow_mut().file = None;
@@ -624,14 +635,47 @@ fn a_refused_file_that_is_away_for_a_moment_stays_refused() {
     pass(&world, &mut hand, 1);
     let seen = hand.sync.text_of(ON_DISK, file().as_str(), "seen");
     assert_eq!(seen.as_deref(), Some("gone"));
-    assert_eq!(hand.sync.notices(), notices, "{}", hand.table());
+    if looked_again {
+        assert_eq!(hand.sync.notices(), notices, "{}", hand.table());
+    }
     world.borrow_mut().file = bad;
     hand.event(Event::FileTouched(file()));
     pass(&world, &mut hand, 60);
     assert_eq!(hand.sync.notices(), notices, "{}", hand.table());
-    assert_eq!(hand.started(TAKE_IN), take_ins, "{}", hand.table());
+    if looked_again {
+        assert_eq!(hand.started(TAKE_IN), take_ins, "{}", hand.table());
+    }
     assert_eq!(world.borrow().record, record);
     assert_eq!(hand.sync.not_at_rest(), None, "{}", hand.table());
+}
+
+// Example, not a PBT: one order of events. The test above is the opposite row.
+#[test]
+fn a_refusal_of_an_older_text_is_not_told_again_when_the_file_goes() {
+    let world = RefCell::new(World::new(Stop::Nowhere, How::Fails));
+    let mut hand = asks(&world);
+    world.borrow_mut().refuses = true;
+    world.borrow_mut().file = Some(shown("bad", 7));
+    hand.event(Event::FileTouched(file()));
+    pass(&world, &mut hand, 60);
+    let is_told = |hand: &Hand| {
+        let of_file = |n: &Notice| matches!(&n.about, About::File(f) if *f == file());
+        hand.sync.notices().iter().any(of_file)
+    };
+    assert!(is_told(&hand), "{}", hand.table());
+
+    for (now, seen) in [(Some(shown("newer", 8)), "newer"), (None, "gone")] {
+        world.borrow_mut().file = now;
+        hand.event(Event::FileTouched(file()));
+        let until = hand.clock + 1;
+        goes_on(&mut hand, until, |hand, work, ran| match work {
+            Work::Job(Job::TakeIn(_)) => None,
+            _ => world.borrow_mut().end(hand, work, ran),
+        });
+        let on_disk = hand.sync.text_of(ON_DISK, file().as_str(), "seen");
+        assert_eq!(on_disk.as_deref() == Some("gone"), seen == "gone");
+        assert!(!is_told(&hand), "{seen}: {}", hand.table());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

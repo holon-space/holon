@@ -14,22 +14,30 @@ use super::Reached;
 use super::Row;
 use super::Running;
 use super::Saved;
+use super::TextRead;
 use super::Work;
 use super::def::*;
 use super::file_key;
+use super::is_written_over;
 use super::ms;
 use super::no_file_row;
 use super::places::*;
 use super::slot_stamp;
 use super::stamp_only;
 use super::with;
+use crate::decide::known_text;
 use crate::decide::After;
 use crate::decide::Asked;
+use crate::decide::Begun;
 use crate::decide::Job;
+use crate::decide::holon_took_off;
+use crate::decide::new_text;
 use crate::decide::shown;
+use crate::decide::slot_was_read;
 use crate::file_port::DiskSeen;
 use crate::file_port::FileChange;
 use crate::file_port::ListError;
+use crate::file_port::Listed;
 use crate::file_port::ListedKind;
 use crate::file_port::Listing;
 use crate::file_port::SlotEnd;
@@ -39,13 +47,16 @@ use crate::job::End;
 use crate::job::JobEnd;
 use crate::job::Names;
 use crate::job::PageSeen;
+use crate::job::TailBefore;
 use crate::notice::Choice;
 use crate::record::Base;
 use crate::record::Cause;
 use crate::record::FileRecord;
 use crate::record::Hidden;
+use crate::record::Holds;
 use crate::record::LineMark;
 use crate::record::NoFile;
+use crate::record::OtherMarks;
 use crate::record::RecordChange;
 use crate::record::Row as Holder;
 use crate::record::SlotRow;
@@ -57,20 +68,62 @@ use crate::types::FileKey;
 use crate::types::LineId;
 use crate::types::PageId;
 use crate::types::Reason;
+use crate::types::Shown;
 use crate::types::Stamp;
 use crate::types::TextHash;
 
 /// The next try after a failure.
 pub const RETRY_MS: i64 = 5_000;
+/// The longest stop inside one save that was measured is 212 ms.
+const TAIL_STANDS_MS: i64 = 1_000;
+const TAIL_LATEST_MS: i64 = 5_000;
+
+/// Times in ms awake.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TailWait {
+    stamp: Stamp,
+    text: TextHash,
+    /// This text stands since then.
+    since: i64,
+    /// The last lines are missing since then.
+    first: i64,
+}
+
+impl TailWait {
+    fn until(&self) -> i64 {
+        let latest = planted_faults::fault!(
+            "holon-file-sync::a-page-without-its-last-lines-waits-as-long-as-a-program-writes",
+            self.first + TAIL_LATEST_MS,
+            i64::MAX
+        );
+        latest.min(self.since + TAIL_STANDS_MS)
+    }
+
+    pub(super) fn before(&self, now: i64) -> Option<TailBefore> {
+        if planted_faults::fault!(
+            "holon-file-sync::a-page-without-its-last-lines-waits-as-long-as-a-program-writes",
+            now >= self.first + TAIL_LATEST_MS,
+            false
+        ) {
+            return Some(TailBefore::Long);
+        }
+        planted_faults::fault!(
+            "holon-file-sync::a-deletion-of-the-last-lines-never-comes",
+            now >= self.since + TAIL_STANDS_MS,
+            false
+        )
+        .then_some(TailBefore::Stood(self.text))
+    }
+}
 /// How long a program can still write into a page that Holon wrote.
 pub const SETTLE_MS: i64 = 1_000;
 pub const SCAN_MS: i64 = 300_000;
 pub const SCAN_UNWATCHED_MS: i64 = 60_000;
 /// The least time between two tries of a write that the disk refused for good:
-/// a try can touch the folder, and a touch can bring a listing.
+/// a try can touch the folder, and a touch can bring a listing. See [`rarer`].
 const REFUSED_WRITE_MS: i64 = 60_000;
 /// The least time between two tries of all pages without a file: while files
-/// arrive, a listing comes each second.
+/// arrive, a listing comes each second. See [`FileSync::homeless_from`].
 const HOMELESS_TRY_MS: i64 = 60_000;
 /// Files that arrive one after the other share their listings.
 pub const SCAN_AGAIN_MS: i64 = 1_000;
@@ -81,6 +134,17 @@ const SLOT_LOOKS_MS: [i64; 3] = [1_000, 300_000, SLOT_KEPT_MS];
 /// order of the saves counts no more after so many jobs; the order of the reads
 /// of all slots in one job when a user loses a line by this.
 pub(super) const SLOT_TURNS: u32 = 10;
+
+/// The time to the next try: each one waits two times as long. `waited`: from
+/// the first try to the last one.
+fn rarer(waited: i64, least: i64) -> i64 {
+    let longest = planted_faults::fault!(
+        "holon-file-sync::the-tries-of-a-page-without-a-file-get-rarer-without-an-end",
+        SCAN_MS,
+        i64::MAX
+    );
+    (waited + least).min(longest)
+}
 
 fn disk_refuses(record: &FileRecord) -> bool {
     record
@@ -105,6 +169,44 @@ pub(super) fn pool_of(transition: &str) -> Option<&'static str> {
     }
 }
 
+/// How Holon knows a text of a page that a person saved.
+#[derive(Clone, Copy)]
+enum Newer<'a> {
+    Look {
+        by_holon: bool,
+    },
+    /// The write of Holon that made this record took it off the path.
+    CameOff(Option<&'a FileRecord>),
+}
+
+/// The person put the last common text back over `read`, which has no word of
+/// its own. The text can have the time of its first save.
+fn last_common_is_back(read: &TextRead, back: &Shown) -> bool {
+    let old = read.record.as_ref().and_then(|old| known_text(&old.base));
+    let common = BTreeSet::from_iter(back.text.split_whitespace());
+    old.as_ref() == Some(&back.text)
+        && planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-read-ends-with-its-word-when-the-last-common-one-is-back",
+            read.shown.text.split_whitespace().all(|word| common.contains(word)),
+            true
+        )
+}
+
+/// With this record no line goes, and each replaced text is kept.
+fn without_sync(record: Arc<FileRecord>) -> Arc<FileRecord> {
+    Arc::new(FileRecord {
+        base: Base::None,
+        store: None,
+        ..FileRecord::clone(&record)
+    })
+}
+
+fn is_below(file: &FileKey, folder: &str) -> bool {
+    folder.is_empty()
+        || (file.folder().strip_prefix(folder))
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+}
+
 impl FileSync {
     pub(super) fn at_ms(&self, after_ms: i64) -> String {
         self.at(after_ms)
@@ -117,6 +219,31 @@ impl FileSync {
             RETRY_MS,
             0
         ))
+    }
+
+    /// When a call that got no result is made again: each time it waits two
+    /// times as long. `since`: the end of the first one that asked the same.
+    fn try_at(&self, since: i64) -> String {
+        let waited = planted_faults::fault!(
+            "holon-file-sync::a-job-without-a-result-is-tried-each-5-seconds",
+            ms(self.now.awake) - since,
+            0
+        );
+        let longest = planted_faults::fault!(
+            "holon-file-sync::the-tries-of-a-job-get-rarer-without-an-end",
+            SCAN_MS,
+            i64::MAX
+        );
+        self.at((waited + RETRY_MS).min(longest))
+    }
+
+    /// A look has the same rule as a job.
+    fn look_again_at(&self, since: i64) -> String {
+        planted_faults::fault!(
+            "holon-file-sync::a-file-that-nobody-can-read-is-looked-at-each-5-seconds",
+            self.try_at(since),
+            self.at(RETRY_MS)
+        )
     }
 
     fn at(&self, after_ms: i64) -> String {
@@ -138,6 +265,16 @@ impl FileSync {
                 files.insert(file.clone());
             } else {
                 files.remove(file);
+                let is_lost = files.is_empty()
+                    && (self.no_file.get(page))
+                        .is_some_and(|row| row.why == WhyNoFile::GoneWithNews);
+                if planted_faults::fault!(
+                    "holon-file-sync::a-lost-page-is-told-again-before-its-renamed-file-can-be-known",
+                    is_lost,
+                    false
+                ) {
+                    self.told.loss_unproven.insert(page.clone());
+                }
             }
             let files: Vec<&str> = files.iter().map(FileKey::as_str).collect();
             rows.push((
@@ -158,16 +295,32 @@ impl FileSync {
                 self.records.contains_key(file) || self.token(LISTED, file.as_str()).is_some();
             let gone_before =
                 self.text_of(ON_DISK, file.as_str(), "seen").as_deref() == Some("gone");
-            known && !gone_before
+            // A new file without an id can have another path now.
+            let was_read = planted_faults::fault!(
+                "holon-file-sync::a-new-file-without-an-id-that-went-is-looked-for-by-no-listing",
+                self.texts_read.contains_key(file),
+                false
+            );
+            (known || was_read) && !gone_before
                 || planted_faults::fault!(
                     "holon-file-sync::a-new-file-that-goes-before-its-first-look-is-no-file-that-went",
                     self.unread.contains(file),
                     false
                 )
         };
-        // The first look of this run knows the page only from the record.
+        // A look that names no page, or none before it in this run, leaves the
+        // page to the record.
         let replaced = || match (self.names.get(file), names, self.records.get(file)) {
-            (None, Some(Names::Page(Some(now))), Some(r)) => !r.only_refused() && r.page != *now,
+            (Some(Names::Page(Some(_))), ..) => false,
+            (before, Some(Names::Page(Some(now))), Some(r)) => {
+                !r.only_refused()
+                    && r.page != *now
+                    && planted_faults::fault!(
+                        "holon-file-sync::a-file-that-showed-no-page-before-another-one-asks-for-no-proof",
+                        true,
+                        before.is_none()
+                    )
+            }
             _ => false,
         };
         !pages(self.names.get(file)).is_subset(&pages(names))
@@ -209,6 +362,25 @@ impl FileSync {
             .collect()
     }
 
+    /// The job read the records before another file got this page, and it does
+    /// not touch that file: its row is about a time that is over.
+    fn has_a_file_beside_the_job(&self, page: &PageId, changes: &[RecordChange]) -> bool {
+        let Some(home) = self.home_of(page.as_str()).map(|home| file_key(&home)) else {
+            return false;
+        };
+        let touched = changes.iter().any(|c| match c {
+            RecordChange::Record(r) => r.file == home,
+            RecordChange::End { file, page: ends } => *file == home && ends == page,
+            _ => false,
+        });
+        let record = (self.unsaved_record(&home)).or_else(|| self.records.get(&home));
+        planted_faults::fault!(
+            "holon-file-sync::a-late-row-says-that-a-page-with-a-new-file-has-none",
+            !touched && record.is_some_and(|r| r.page == *page && !r.only_refused()),
+            false
+        )
+    }
+
     /// One that is owed already keeps its time.
     pub(super) fn owe_proof(&self, after_ms: i64) -> Option<Row> {
         self.token(PROOF_OWED, VAULT).is_none().then(|| {
@@ -218,15 +390,30 @@ impl FileSync {
     }
 
     /// `Proof` says now if a file is unread.
-    pub(super) fn proof_row(&self) -> Option<Row> {
+    pub(super) fn proof_row(&mut self) -> Vec<Row> {
         let now = self.unread_now();
-        let proof = self.token(PROOF, VAULT)?;
-        (now.iter())
-            .any(|(name, now)| field(&proof, name) != *now)
-            .then(|| (PROOF, VAULT.to_string(), with(proof, now)))
+        let mut rows = Vec::from_iter(self.silent_row());
+        let Some(proof) = self
+            .token(PROOF, VAULT)
+            .filter(|proof| (now.iter()).any(|(name, now)| field(proof, name) != *now))
+        else {
+            return rows;
+        };
+        if self.token(PROOF_OWED, VAULT).is_none() {
+            rows.extend(self.all_can_be_gone());
+        }
+        rows.push((PROOF, VAULT.to_string(), with(proof, now)));
+        rows
     }
 
-    fn unread_now(&self) -> [(&'static str, String); 2] {
+    fn unread_now(&self) -> [(&'static str, String); 4] {
+        let is_held =
+            |file: &FileKey| self.placeholders.contains(file) || self.look_hangs(file.as_str());
+        let (held, soon): (Vec<_>, Vec<_>) = self.unread.iter().partition(|file| is_held(file));
+        let not_read: BTreeSet<&FileKey> = (self.told.unreadable.keys())
+            .filter(|file| !self.sync_conflicts.contains(*file))
+            .chain(held)
+            .collect();
         let read_comes = |file: &FileKey| {
             !self.placeholders.contains(file)
                 && !self.told.unreadable.contains_key(file)
@@ -242,7 +429,265 @@ impl FileSync {
                     !self.unread.is_empty()
                 )),
             ),
+            ("soon", flag(!soon.is_empty())),
+            (
+                "not_read",
+                Vec::from_iter(not_read.into_iter().map(FileKey::as_str)).join("\n"),
+            ),
         ]
+    }
+
+    /// The first listing of a run can find a placeholder, long before one
+    /// proves anything.
+    fn silent_row(&self) -> Option<Row> {
+        let now = Vec::from_iter(self.silent().into_iter().map(FileKey::as_str)).join("\n");
+        let before = self.text_of(SILENT_FILES, VAULT, "files");
+        (before.unwrap_or_default() != now
+            && planted_faults::fault!(
+                "holon-file-sync::a-placeholder-is-known-only-after-a-listing-that-proves",
+                true,
+                self.token(PROOF, VAULT).is_some()
+            ))
+        .then(|| (SILENT_FILES, VAULT.to_string(), content([("files", now)])))
+    }
+
+    /// See [`crate::job::Given::silent`].
+    fn silent(&self) -> BTreeSet<&FileKey> {
+        let closed = |file: &&FileKey| self.told.folders.iter().any(|u| is_below(file, &u.folder));
+        let in_closed = planted_faults::fault!(
+            "holon-file-sync::a-line-waits-for-ever-for-a-file-in-a-folder-that-nobody-can-list",
+            Some(self.records.keys().filter(closed)),
+            None
+        );
+        (self.placeholders.iter())
+            .chain(in_closed.into_iter().flatten())
+            .collect()
+    }
+
+    /// The last listing has a file that shows this page.
+    fn is_shown(&self, page: &PageId) -> bool {
+        let shown = self.shown.get(page);
+        shown.is_some_and(|files| !files.is_disjoint(&self.listing))
+    }
+
+    /// The last listing has a file of the page. At the path of a page that went
+    /// with all others, only a look tells whose file stands there.
+    fn known_is_there(&self, record: &FileRecord) -> bool {
+        let of_other_page = matches!(self.names.get(&record.file),
+            Some(Names::Page(Some(page))) if *page != record.page);
+        let at_its_path = self.listing.contains(&record.file)
+            && planted_faults::fault!(
+                "holon-file-sync::the-file-of-another-page-ends-the-emptied-vault",
+                !of_other_page && !self.gone_together.pages.contains_key(&record.page),
+                true
+            );
+        at_its_path || self.is_shown(&record.page)
+    }
+
+    fn known_records(&self) -> impl Iterator<Item = &FileRecord> {
+        let any = planted_faults::fault!(
+            "holon-file-sync::a-new-file-in-an-emptied-vault-proves-the-other-pages-gone",
+            self.listing.is_empty(),
+            true
+        );
+        (self.records.values().map(Arc::as_ref))
+            .filter(|r| !matches!(r.base, Base::None))
+            .filter(move |r| any || self.known_files.contains(&r.file))
+    }
+
+    fn a_known_one_is_there(&self) -> bool {
+        self.known_records().any(|r| self.known_is_there(r))
+            || (self.gone_together.pages.keys()).any(|page| self.is_shown(page))
+            || planted_faults::fault!(
+                "holon-file-sync::a-page-without-a-file-that-is-back-at-another-path-is-no-known-one",
+                self.no_file.keys().any(|page| self.is_shown(page)),
+                false
+            )
+            || planted_faults::fault!(
+                "holon-file-sync::a-page-that-went-with-its-file-and-is-back-is-no-known-one",
+                self.went_and_is_back(),
+                false
+            )
+    }
+
+    /// Holon deleted a page with its file, and a file shows it again before a
+    /// job took it in. A page with a record can be a new one.
+    // shortcut: only the memory has the pages of the last start, so a start
+    // after the deletion does not know the page; a saved row when that is met.
+    fn went_and_is_back(&self) -> bool {
+        let has_record = |page: &PageId| self.records.values().any(|r| r.page == *page);
+        (self.stood.iter()).any(|page| {
+            self.is_shown(page)
+                && !has_record(page)
+                && planted_faults::fault!(
+                    "holon-file-sync::a-new-page-of-an-emptied-vault-is-a-known-one-after-a-start",
+                    !self.new_in_emptied.contains(page),
+                    true
+                )
+        })
+    }
+
+    /// Their records tell it only as long as they have a file.
+    pub(super) fn came_into_emptied(&mut self) {
+        if !self.gone_together.none_left {
+            return;
+        }
+        let new = (self.records.values())
+            .filter(|r| !self.known_files.contains(&r.file))
+            .map(|r| r.page.clone());
+        self.new_in_emptied = new.collect();
+    }
+
+    /// Files went together when a whole listing finds no file of a known page and
+    /// Holon itself did not take them off. Their pages stay. These rows come before
+    /// the ones that let a page go.
+    fn all_can_be_gone(&mut self) -> Vec<Row> {
+        if !self.unread.is_empty() || self.a_known_one_is_there() {
+            return Vec::new();
+        }
+        // Holon itself took the file off, also when it had the path of another page.
+        let by_holon = |r: &FileRecord| {
+            r.open_write.is_some()
+                || planted_faults::fault!(
+                    "holon-file-sync::a-page-whose-file-holon-took-off-went-with-all",
+                    self.slots.values().any(|s| holon_took_off(s, &r.page, &r.base)),
+                    false
+                )
+        };
+        let mut went: Vec<(PageId, FileKey)> = (self.known_records())
+            .filter(|r| !self.gone_together.pages.contains_key(&r.page) && !by_holon(r))
+            .map(|r| (r.page.clone(), r.file.clone()))
+            .collect();
+        if went.is_empty() {
+            return Vec::new();
+        }
+        // The file of another page was seen at its path before this listing.
+        let replaced = self.no_file.values().filter_map(|row| match &row.why {
+            WhyNoFile::Replaced { at, .. } if !self.is_shown(&row.page) => {
+                Some((row.page.clone(), at.clone()))
+            }
+            _ => None,
+        });
+        went.extend(planted_faults::fault!(
+            "holon-file-sync::a-replaced-page-is-not-named-with-the-files-that-went-together",
+            replaced.collect::<Vec<_>>(),
+            Vec::new()
+        ));
+        self.gone_together.pages.extend(went);
+        self.gone_together.none_left = true;
+        self.save_gone_together()
+    }
+
+    fn save_gone_together(&mut self) -> Vec<Row> {
+        let saved = planted_faults::fault!(
+            "holon-file-sync::a-start-forgets-the-files-that-went-together",
+            vec![RecordChange::GoneTogether(self.gone_together.clone())],
+            Vec::new()
+        );
+        let mut rows = self.pending_rows(NOTES, saved.into(), None);
+        let none_left = content([("pending", flag(self.gone_together.none_left))]);
+        rows.push((NONE_LEFT, VAULT.to_string(), none_left));
+        rows
+    }
+
+    /// The page has no record and no row any more.
+    pub(super) fn together_ends(&mut self, page: &PageId) -> Vec<Row> {
+        if self.gone_together.pages.remove(page).is_none() {
+            return Vec::new();
+        }
+        if planted_faults::fault!(
+            "holon-file-sync::the-vault-stays-emptied-after-its-last-page-went",
+            self.gone_together.pages.is_empty(),
+            false
+        ) {
+            self.gone_together.none_left = false;
+        }
+        self.save_gone_together()
+    }
+
+    /// Files of these pages are there again. Their absence was decided, and a
+    /// next one is a new one.
+    fn together_no_more(&mut self, pages: BTreeSet<PageId>) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for page in pages {
+            rows.extend(self.went_no_more(&page));
+        }
+        self.gone_together.none_left = false;
+        rows.extend(self.save_gone_together());
+        rows
+    }
+
+    fn went_no_more(&mut self, page: &PageId) -> Option<Row> {
+        self.gone_together.pages.remove(page);
+        let wait = self.token(WAITED_LOST, page.as_str())?;
+        // It holds nothing: no page has this number of a change.
+        let again = planted_faults::fault!(
+            "holon-file-sync::the-wait-of-an-emptied-vault-holds-the-next-loss-of-the-page",
+            with(wait, [("page_no", "-1".into())]),
+            wait
+        );
+        Some((WAITED_LOST, page.as_str().to_string(), again))
+    }
+
+    /// A call that hung can tell only after the listing that Holon itself took
+    /// the file off: its page did not go with all others, and gets a file again.
+    fn holon_took_it(&mut self, slot: &SlotRow) -> Vec<Row> {
+        let Holds::Other(page) = &slot.holds else {
+            return Vec::new();
+        };
+        let by_holon = (self.records.values())
+            .any(|r| r.page == *page && holon_took_off(slot, page, &r.base));
+        if !self.gone_together.pages.contains_key(page)
+            || planted_faults::fault!(
+                "holon-file-sync::a-page-went-with-all-when-a-late-end-says-that-holon-took-its-file",
+                !by_holon,
+                true
+            )
+        {
+            return Vec::new();
+        }
+        let mut rows = Vec::from_iter(self.went_no_more(page));
+        self.gone_together.none_left &= !self.gone_together.pages.is_empty();
+        rows.extend(self.save_gone_together());
+        rows
+    }
+
+    /// A listing that read each folder found these files.
+    fn vault_has(&mut self, files: BTreeSet<FileKey>) -> Vec<Row> {
+        self.listing = files;
+        let back: BTreeSet<PageId> = (self.gone_together.pages.keys())
+            .filter(|page| self.is_shown(page))
+            .cloned()
+            .collect();
+        let mut rows = Vec::new();
+        if !back.is_empty() {
+            rows.extend(self.together_no_more(back));
+        }
+        rows.extend(self.a_known_one_can_be_back());
+        rows
+    }
+
+    fn a_known_one_can_be_back(&mut self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let none_known =
+            self.gone_together.pages.is_empty() && self.known_records().next().is_none();
+        if none_known || self.a_known_one_is_there() {
+            let went = self.gone_together.pages.values();
+            // The file of a page can have moved, and no look saw it there yet.
+            self.known_files.retain(|file| {
+                planted_faults::fault!(
+                    "holon-file-sync::a-file-that-a-person-moved-is-no-known-one",
+                    self.records.contains_key(file),
+                    false
+                )
+            });
+            (self.known_files).extend(self.listing.iter().chain(went).cloned());
+            if self.gone_together.none_left {
+                self.gone_together.none_left = false;
+                rows.extend(self.save_gone_together());
+            }
+        }
+        rows
     }
 
     fn disk_row(&self, file: &str, disk: &DiskSeen) -> Row {
@@ -252,6 +697,8 @@ impl FileSync {
             Some(Names::Page(Some(page))) if shown(disk).is_some() => page.as_str().to_string(),
             _ => String::new(),
         };
+        let key = file_key(file);
+        let before = self.text_before(&key, &seen(disk), &page);
         let went = page.is_empty()
             && shown(disk).is_some()
             && (self.text_of(ON_DISK, file, "seen").as_deref() == Some("gone")
@@ -259,15 +706,167 @@ impl FileSync {
         (
             ON_DISK,
             file.to_string(),
-            content([
-                ("seen", seen(disk)),
-                ("stamp", stamp(disk)),
-                ("look", look.to_string()),
-                ("backlog", flag(backlog)),
-                ("page", page),
-                ("went", flag(went)),
-            ]),
+            with(
+                content([
+                    (
+                        "seen",
+                        planted_faults::fault!(
+                            "holon-file-sync::a-text-that-was-refused-in-another-file-counts-as-synced",
+                            seen(disk),
+                            (self.records.values())
+                                .filter(|r| r.only_refused() && r.file.as_str() != file)
+                                .find(|r| {
+                                    let saw = self.text_of(RECORD, r.file.as_str(), "refused_saw");
+                                    saw == Some(seen(disk))
+                                })
+                                .and_then(|_| self.text_of(RECORD, file, "base"))
+                                .unwrap_or_else(|| seen(disk))
+                        ),
+                    ),
+                    ("stamp", stamp(disk)),
+                    ("look", look.to_string()),
+                    ("backlog", flag(backlog)),
+                    ("page", page),
+                    ("went", flag(went)),
+                ]),
+                before,
+            ),
         )
+    }
+
+    /// The first text of `texts_read` that the path does not show any more, also
+    /// not as an older text of the same page.
+    fn text_before(&self, file: &FileKey, now: &str, page: &str) -> [(&'static str, String); 3] {
+        let damaged = matches!(self.names.get(file), Some(Names::Damaged(_)));
+        let before = self.texts_read.get(file).into_iter().flatten().find(|read| {
+            now == "gone"
+                || read.over
+                || !damaged
+                    && match &read.page {
+                        Some(of) => of.as_str() != page,
+                        None => !same_text(now, &read.seen()),
+                    }
+        });
+        let of = before.and_then(|read| read.page.as_ref());
+        [
+            (
+                "before",
+                before.map_or_else(String::new, TextRead::seen),
+            ),
+            (
+                "before_page",
+                of.map_or_else(String::new, |page| page.as_str().to_string()),
+            ),
+            ("before_own", flag(before.is_some_and(|read| read.own))),
+        ]
+    }
+
+    pub(super) fn is_refused(&self, file: &FileKey, text: &str) -> bool {
+        self.text_of(RECORD, file.as_str(), "refused_saw")
+            .is_some_and(|refused| shows_refused(&refused, text))
+    }
+
+    fn refused_texts_end(&mut self, ends: impl Fn(&Cause) -> bool) {
+        let mut waiting = std::mem::take(&mut self.texts_read);
+        for (file, texts) in &mut waiting {
+            let refusal = self.records.get(file).and_then(|r| r.refusal.as_ref());
+            if refusal.is_none_or(|refusal| ends(&refusal.cause)) {
+                texts.retain(|read| !self.is_refused(file, &read.seen()));
+            }
+        }
+        self.texts_read = waiting;
+    }
+
+    /// At rest a person had the notice of each refused text. A deletion of its
+    /// file is meant only after that, so a text that the path shows ends when a
+    /// read or a listing from after the notice finds it there.
+    pub(super) fn refused_texts_told(&mut self) {
+        let is_listed = (self.running.values()).any(|run| matches!(run.work, Work::Scan { .. }));
+        if self.texts_read.is_empty()
+            || !self.at_rest()
+            || planted_faults::fault!(
+                "holon-file-sync::a-listing-from-before-a-notice-ends-a-refused-text",
+                is_listed,
+                false
+            )
+        {
+            return;
+        }
+        let mut waiting = std::mem::take(&mut self.texts_read);
+        for (file, texts) in &mut waiting {
+            let there = self.text_of(ON_DISK, file.as_str(), "seen");
+            texts.retain_mut(|read| {
+                let seen = read.seen();
+                if !self.is_refused(file, &seen) {
+                    return true;
+                }
+                read.told = true;
+                planted_faults::fault!(
+                    "holon-file-sync::a-refused-text-is-told-though-its-file-went-before-the-notice",
+                    there.as_ref() == Some(&seen),
+                    false
+                )
+            });
+        }
+        self.texts_read = waiting;
+    }
+
+    /// `true`: the text that the path shows was refused and told, and it ended here.
+    fn told_text_ends(&mut self, file: &FileKey, is_it: impl Fn(&TextRead) -> bool) -> bool {
+        let Some(texts) = self.texts_read.get_mut(file) else {
+            return false;
+        };
+        let before = texts.len();
+        texts.retain(|read| !(read.told && is_it(read)));
+        texts.len() < before
+    }
+
+    /// Each text of `texts_read` that still waits stands in the row of its
+    /// path, whatever ended the one before it.
+    pub(super) fn texts_read_rows(&mut self) -> Vec<Row> {
+        // A second file of a page goes with its words.
+        self.refused_texts_end(|cause| {
+            planted_faults::fault!(
+                "holon-file-sync::a-refused-text-that-was-read-ends-before-a-person-is-told",
+                matches!(cause, Cause::SecondFile { .. }),
+                true
+            )
+        });
+        let rows: Vec<Row> = (self.texts_read.keys())
+            .filter_map(|file| {
+                let old = self.token(ON_DISK, file.as_str())?;
+                let now = self.text_of(ON_DISK, file.as_str(), "seen")?;
+                let page = self.text_of(ON_DISK, file.as_str(), "page")?;
+                let new = with(old.clone(), self.text_before(file, &now, &page));
+                (new != old).then(|| (ON_DISK, file.as_str().to_string(), new))
+            })
+            .collect();
+        self.texts_read.retain(|_, texts| !texts.is_empty());
+        let looked_for = rows.iter().any(|(_, file, new)| self.is_looked_for(file, new));
+        [self.look_for_text(looked_for), rows].concat()
+    }
+
+    /// The new row of the path has a text without an id from before, and the
+    /// one until now does not have it: only a listing tells if it has another
+    /// path now.
+    fn is_looked_for(&self, file: &str, new: &Content) -> bool {
+        let before = field(new, "before");
+        !before.is_empty()
+            && field(new, "before_page").is_empty()
+            && self.token(RECORD, file).is_none()
+            && self.text_of(ON_DISK, file, "before").as_ref() != Some(&before)
+    }
+
+    fn look_for_text(&self, looked_for: bool) -> Vec<Row> {
+        if planted_faults::fault!(
+            "holon-file-sync::a-text-without-an-id-under-a-newer-one-is-looked-for-by-no-listing",
+            looked_for,
+            false
+        ) {
+            self.left_rows()
+        } else {
+            Vec::new()
+        }
     }
 
     pub(super) fn ended(&mut self, id: EffectId, run: &Running, end: End) -> Vec<Row> {
@@ -311,11 +910,48 @@ impl FileSync {
         let mut rows: Vec<Row> = self.first_look_done(&key).into_iter().collect();
         // A job of this file wrote OnDisk while the look ran: the look can be
         // older than that, or newer.
+        let touch = field(&run.input, "touch");
         if look != field(&run.input, "look") {
-            rows.push(hint(file));
+            // Older or newer: a text at the next look came to a free path.
+            if matches!(disk, DiskSeen::Gone(_))
+                && planted_faults::fault!(
+                    "holon-file-sync::a-look-that-found-no-file-beside-a-job-is-forgotten",
+                    true,
+                    false
+                )
+            {
+                self.path_got_free(&key);
+                self.comes_to_a_free_path(&key);
+            }
+            // The job can have refused an older text than this one.
+            if planted_faults::fault!(
+                "holon-file-sync::a-refusal-is-told-though-a-look-beside-its-job-read-another-text",
+                shown(&disk).is_some()
+                    && self.text_of(ON_DISK, file, "seen").as_ref() != Some(&seen(&disk)),
+                false
+            ) {
+                self.told.two_texts.insert(key.clone(), seen(&disk));
+            }
+            let (place, file, hint) = hint(file);
+            rows.push((place, file, with(hint, [("touch", touch)])));
             return rows;
         }
-        rows.extend(self.disk_seen(file, &disk, names));
+        let mut saw = self.disk_seen(file, &disk, names);
+        // A listing can prove that the file is gone; a word of the watcher
+        // proves nothing.
+        saw.retain(|row| {
+            planted_faults::fault!(
+                "holon-file-sync::a-touch-of-a-file-that-is-still-gone-starts-its-take-in",
+                touch != "1",
+                true
+            ) || !matches!(disk, DiskSeen::Gone(_))
+                || planted_faults::fault!(
+                    "holon-file-sync::a-text-that-was-read-between-two-looks-is-no-news",
+                    !self.says_nothing_new(row),
+                    row.0 != ON_DISK
+                )
+        });
+        rows.extend(saw);
         rows
     }
 
@@ -368,14 +1004,116 @@ impl FileSync {
         if self.holds_no_line(copy) {
             self.names_lines(Holder::OnDisk(copy.clone()), BTreeSet::new());
         }
+        if let Some(texts) = self.texts_read.get_mut(copy) {
+            planted_faults::fault!(
+                "holon-file-sync::a-text-that-was-read-waits-at-a-file-that-is-not-taken-in",
+                texts.clear(),
+                ()
+            );
+        }
+    }
+
+    /// Holon saw nothing at the path of this file before the text that is there
+    /// now, and its page did not change since.
+    pub(super) fn came_back(&self, file: &FileKey) -> bool {
+        if !self.came_back.contains_key(file) {
+            return self.path_is_free(file)
+                && planted_faults::fault!(
+                    "holon-file-sync::a-file-that-is-back-at-a-new-name-is-no-news",
+                    true,
+                    self.records.contains_key(file)
+                );
+        }
+        (self.page_at(file)).is_some_and(|page| self.came_since(file, page))
+    }
+
+    /// The file of this page came to the free path, and the page did not change
+    /// since.
+    pub(super) fn came_since(&self, file: &FileKey, page: &PageId) -> bool {
+        (self.came_back.get(file))
+            .is_some_and(|(of, no)| of == page && *no == self.page_no(page))
+    }
+
+    /// The page of this file that came back was deleted before the file came.
+    pub(super) fn came_after_it(&self, file: &FileKey) -> bool {
+        (self.came_after_it.get(file)).is_some_and(|from| *from <= ms(self.now.awake))
+    }
+
+    /// The event of the deletion of this page can still come, and then its file
+    /// that came back is no news.
+    fn deletion_is_owed(&self, page: &PageId) -> bool {
+        (self.came_after_it.keys())
+            .any(|file| !self.came_after_it(file) && self.came_since(file, page))
+    }
+
+    fn path_is_free(&self, file: &FileKey) -> bool {
+        self.text_of(ON_DISK, file.as_str(), "seen").as_deref() == Some("gone")
+    }
+
+    fn path_got_free(&mut self, file: &FileKey) {
+        if !self.placeholders.contains(file) {
+            self.came_back.remove(file);
+            self.came_after_it.remove(file);
+        }
+    }
+
+    /// The file is there where Holon saw none.
+    fn comes_to_a_free_path(&mut self, file: &FileKey) {
+        let Some(page) = self.page_at(file).cloned() else {
+            return;
+        };
+        if !self.came_back.contains_key(file) {
+            let no = self.page_no(&page);
+            if self.absent.contains(&page) {
+                self.came_after_it.insert(file.clone(), 0);
+            }
+            self.came_back.insert(file.clone(), (page, no));
+        }
+    }
+
+    /// A placeholder counts as its file: a deletion of the page after it is
+    /// newer than the file.
+    fn placeholder_comes(&mut self, file: &FileKey) {
+        planted_faults::fault!(
+            "holon-file-sync::the-file-of-a-placeholder-brings-a-page-back-that-holon-deleted-later",
+            self.comes_to_a_free_path(file),
+            ()
+        );
+    }
+
+    /// The page that the text at the path names. The record can still have the
+    /// page that was there before.
+    fn page_at(&self, file: &FileKey) -> Option<&PageId> {
+        let named = match self.names.get(file) {
+            Some(Names::Page(page)) => page.as_ref(),
+            _ => None,
+        };
+        planted_faults::fault!(
+            "holon-file-sync::a-file-that-is-back-at-a-new-name-is-no-news",
+            named,
+            None
+        )
+        .or_else(|| self.records.get(file).map(|r| &r.page))
+    }
+
+    pub(super) fn page_no(&self, page: &PageId) -> Option<String> {
+        self.text_of(PAGE_NOW, page.as_str(), "no")
     }
 
     /// What a look or a job saw at a file, and when to look again. `names`:
     /// there when `disk` is a text.
     fn disk_seen(&mut self, file: &str, disk: &DiskSeen, names: Option<Names>) -> Vec<Row> {
         let key = file_key(file);
+        let of_holon = shown(disk).is_some_and(|shown| self.is_of_holon(&key, shown));
         for run in self.running.values_mut() {
             run.looked.insert(key.clone());
+            if let (DiskSeen::Text(shown), Some(Names::Page(page))) = (disk, &names)
+                && !of_holon
+            {
+                let at = shown.stamp.modified_ns;
+                let newest = run.read_since.entry((key.clone(), page.clone()));
+                newest.and_modify(|old| *old = at.max(*old)).or_insert(at);
+            }
         }
         // The person deleted the file while a job read it: what the job says of
         // it stays untold until the file is back.
@@ -388,8 +1126,23 @@ impl FileSync {
         ) {
             self.told.two_texts.remove(&key);
         }
+        // The last text there was another one than the refused one, so its
+        // notice went already.
+        let newer = self.text_of(ON_DISK, file, "seen").is_some_and(|before| {
+            before != "gone"
+                && (self.text_of(RECORD, file, "refused_saw"))
+                    .is_some_and(|saw| !super::places::refusal_counts(&saw, &before))
+        });
+        if planted_faults::fault!(
+            "holon-file-sync::the-refusal-of-an-older-text-is-told-again-when-its-file-goes",
+            newer && matches!(disk, DiskSeen::Gone(_)),
+            false
+        ) {
+            self.told.two_texts.insert(key.clone(), "gone".into());
+        }
         if shown(disk).is_some() {
             self.last_stamps.remove(&key);
+            self.told.other_text.remove(&key);
         } else if let Some(stamp) = self.text_of(ON_DISK, file, "stamp")
             && !stamp.is_empty()
         {
@@ -461,24 +1214,69 @@ impl FileSync {
                 rows
             }
             DiskSeen::Unreadable(_) | DiskSeen::FolderNotPresent => {
+                // After a start only the record says which page it had.
+                let of_record = (self.records.get(&key))
+                    .filter(|_| {
+                        matches!(disk, DiskSeen::Unreadable(_))
+                            && !self.names.contains_key(&key)
+                            && !self.told.kept.contains_key(&key)
+                            && !self.sync_conflicts.contains(&key)
+                    })
+                    .map(|record| Names::Page(Some(record.page.clone())));
                 let mut rows = planted_faults::fault!(
+                    "holon-file-sync::a-start-forgets-the-page-of-a-file-that-nobody-can-read",
+                    of_record.map_or(Vec::new(), |names| self.shows(&key, Some(names))),
+                    Vec::new()
+                );
+                rows.extend(planted_faults::fault!(
                     "holon-file-sync::a-file-that-cannot-be-read-is-no-file-of-its-page",
                     Vec::new(),
                     self.shows(&key, None)
-                );
+                ));
                 if matches!(disk, DiskSeen::Unreadable(_)) {
                     rows.extend(self.nobody_can_read(&key));
                 }
                 rows
             }
         };
+        if let Some(now) = shown(disk) {
+            self.listing.insert(key.clone());
+            // A text without an id is the file of the page only as it was.
+            let same = |page: &PageId| {
+                let record = self.records.get(&key).filter(|r| r.page == *page);
+                record.is_some_and(|r| known_text(&r.base).as_ref() == Some(&now.text))
+            };
+            let named = |page: &PageId| {
+                self.shown.get(page).is_some_and(|files| files.contains(&key)) || same(page)
+            };
+            let back: BTreeSet<PageId> = (self.gone_together.pages.keys())
+                .filter(|page| named(page))
+                .cloned()
+                .collect();
+            if !back.is_empty() {
+                rows.extend(self.together_no_more(back));
+            }
+            // No listing comes after a file that was a placeholder. The file of
+            // a page that Holon never had ends nothing.
+            let known = (self.page_at(&key)).is_some_and(|page| self.stood.contains(page));
+            if planted_faults::fault!(
+                "holon-file-sync::only-a-listing-ends-an-emptied-vault-for-another-page",
+                known && self.gone_together.none_left,
+                false
+            ) {
+                rows.extend(self.a_known_one_can_be_back());
+            }
+        }
         match disk {
             DiskSeen::Unreadable(reason) => {
-                self.told.unreadable.insert(key, reason.clone());
+                let before = self.told.unreadable.insert(key.clone(), reason.clone());
+                if before.as_ref() != Some(reason) {
+                    self.unreadable_since.insert(key.clone(), ms(self.now.awake));
+                }
                 rows.push((
                     LOOK_AGAIN,
                     file.to_string(),
-                    content([("at", self.at(RETRY_MS))]),
+                    content([("at", self.look_again_at(self.unreadable_since[&key]))]),
                 ));
             }
             DiskSeen::FolderNotPresent => {
@@ -494,9 +1292,16 @@ impl FileSync {
             DiskSeen::Text(_) | DiskSeen::CutInLetter(_) => {
                 self.told.unreadable.remove(&key);
                 self.told.went.remove(&key);
+                if self.path_is_free(&key) {
+                    self.comes_to_a_free_path(&key);
+                }
             }
             DiskSeen::Gone(_) => {
                 self.told.unreadable.remove(&key);
+                self.path_got_free(&key);
+                if self.placeholders.contains(&key) {
+                    self.placeholder_comes(&key);
+                }
                 self.told.went.insert(key);
                 let went = self
                     .text_of(ON_DISK, file, "seen")
@@ -513,7 +1318,312 @@ impl FileSync {
         rows.extend(self.proof_row());
         let key = file_key(file);
         rows.extend(self.count_home(&key, self.token(LISTED, file).is_some(), Some(&seen(disk))));
-        rows.push(self.disk_row(file, disk));
+        match (disk, self.names.get(&key)) {
+            (DiskSeen::Text(shown), Some(Names::Page(page))) => {
+                self.text_read(&key, shown, page.clone(), false);
+            }
+            (DiskSeen::Text(shown), Some(Names::Damaged(_))) => {
+                self.broken_text_read(&key, shown, false);
+            }
+            (DiskSeen::CutInLetter(shown), _) => self.broken_text_read(&key, shown, true),
+            _ => {}
+        }
+        let row = self.disk_row(file, disk);
+        rows.extend(self.look_for_text(self.is_looked_for(file, &row.2)));
+        rows.push(row);
+        rows
+    }
+
+    /// The text of a write of Holon that runs, or that made the record.
+    fn is_of_holon(&self, file: &FileKey, shown: &Shown) -> bool {
+        let writes = |record: &FileRecord| {
+            record.file == *file
+                && (record.open_write.as_ref().and_then(new_text)).is_some_and(|t| *t == shown.text)
+        };
+        let runs = |run: &Running| {
+            let opened = run.opened.lock().expect("no panic holds it");
+            opened.as_ref().is_some_and(writes)
+        };
+        planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-read-ends-when-holon-writes-over-it",
+            self.running.values().any(runs)
+                || self.records.get(file).is_some_and(|r| {
+                    writes(r) || r.written_by_holon() == Some(shown.stamp)
+                }),
+            false
+        )
+    }
+
+    /// Only the record of the path tells the page of a text that does not parse
+    /// or that is cut. A first part of the text that Holon knows has no new word.
+    fn broken_text_read(&mut self, file: &FileKey, shown: &Shown, cut: bool) {
+        let Some(record) = self.records.get(file).filter(|r| !r.only_refused()) else {
+            return;
+        };
+        let base = known_text(&record.base);
+        let written = record.open_write.as_ref().and_then(new_text);
+        let mut known = base.iter().chain(written);
+        if planted_faults::fault!(
+            "holon-file-sync::a-broken-text-that-was-read-goes-with-its-file",
+            !known.any(|text| text.starts_with(&*shown.text)),
+            false
+        ) {
+            let page = record.page.clone();
+            self.text_read(file, shown, Some(page), cut);
+        }
+    }
+
+    /// The path shows the same refused text as before, and the text ended there.
+    fn was_told(&self, file: &FileKey, shown: &Shown, cut: bool) -> bool {
+        let now = seen(&match cut {
+            true => DiskSeen::CutInLetter(shown.clone()),
+            false => DiskSeen::Text(shown.clone()),
+        });
+        self.is_refused(file, &now)
+            && self.text_of(ON_DISK, file.as_str(), "seen").as_ref() == Some(&now)
+            && (self.texts_read.get(file).into_iter().flatten()).all(|read| read.seen() != now)
+    }
+
+    /// See [`crate::job::Given::read_before`].
+    fn text_read(&mut self, file: &FileKey, shown: &Shown, page: Option<PageId>, cut: bool) {
+        if self.told_text_ends(file, |read| read.cut == cut && read.shown.text == shown.text) {
+            return;
+        }
+        let record = self.records.get(file).filter(|r| !r.only_refused());
+        if planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-read-at-a-path-without-a-record-is-not-kept",
+            false,
+            record.is_none()
+        ) || planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-read-goes-to-the-page-of-its-path",
+            false,
+            record.is_some_and(|r| page.as_ref() != Some(&r.page))
+        ) || planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-read-goes-with-its-file",
+            false,
+            true
+        ) {
+            return;
+        }
+        let now = text_seen(&shown.text);
+        if planted_faults::fault!(
+            "holon-file-sync::a-refused-text-that-was-told-is-read-as-a-new-one",
+            self.was_told(file, shown, cut),
+            false
+        ) {
+            return;
+        }
+        let own = page.is_some() && page.as_ref() == record.map(|r| &r.page);
+        let home = page.as_ref().and_then(|page| self.home_of(page.as_str()));
+        let base_at = |at: &FileKey| self.records.get(at).map(|r| base(&r.base));
+        let synced_at =
+            |at: &FileKey| base_at(at).is_some_and(|base| at_base(&now, &base));
+        let at_home = |home: &String| {
+            synced_at(&file_key(home))
+                || home != file.as_str()
+                    && (self.text_of(ON_DISK, home, "seen"))
+                        .is_some_and(|there| same_text(&there, &now))
+        };
+        let synced = match own {
+            true => synced_at(file),
+            false => home.as_ref().is_some_and(at_home),
+        };
+        // A cut text lacks words of the whole one before it.
+        if cut && let Some(texts) = self.texts_read.get_mut(file) {
+            texts.retain(|read| !read.cut);
+        }
+        if let Some(page) = page.as_ref().filter(|_| !cut) {
+            let by_holon = own && self.is_of_holon(file, shown);
+            self.older_texts_end(page, file, shown, Newer::Look { by_holon });
+        }
+        if own && self.is_of_holon(file, shown) {
+            // Nobody saved a newer text of the page. A person can have put this
+            // file back over the text that was read.
+            if let Some(texts) = self.texts_read.get_mut(file) {
+                texts.retain(|read| read.page != page || read.over || !synced);
+            }
+            return;
+        }
+        if let Some(texts) = self.texts_read.get_mut(file) {
+            texts.retain(|read| read.page == page || !read.shown.is_first_part_of(shown));
+        }
+        // The same text at the file of its page, or of a page that has no file
+        // yet, is taken in there.
+        if own || home.is_none() {
+            for (at, texts) in &mut self.texts_read {
+                texts.retain(|read| at == file || read.shown.text != shown.text);
+            }
+        }
+        // A job can end with an older text than the one that Holon wrote.
+        let now = self.records.get(file).filter(|_| own).cloned();
+        let over = now.as_ref().and_then(|r| r.written_by_holon()).is_some_and(|stamp| {
+            planted_faults::fault!(
+                "holon-file-sync::a-text-that-was-read-ends-when-holon-writes-over-it",
+                shown.stamp.modified_ns < stamp.modified_ns,
+                false
+            )
+        });
+        let old = match over {
+            true => now.map(without_sync),
+            false => now,
+        };
+        let texts = self.texts_read.entry(file.clone()).or_default();
+        planted_faults::fault!(
+            "holon-file-sync::a-text-that-was-read-ends-the-one-of-another-page",
+            (),
+            texts.clear()
+        );
+        // Texts without a page id can be of different pages.
+        let at = texts.iter().position(|read| {
+            read.page.is_none() && page.is_none() && read.shown.text == shown.text
+        });
+        let read = (!synced).then(|| TextRead {
+            shown: shown.clone(),
+            cut,
+            page,
+            own,
+            record: old,
+            over,
+            told: false,
+            answered: false,
+        });
+        match (at, read) {
+            (Some(at), Some(read)) => texts[at] = read,
+            (Some(at), None) => _ = texts.remove(at),
+            (None, read) => texts.extend(read),
+        }
+    }
+
+    /// READTEXTENDS1987: Holon knows `newer`, a text of `page` that a person saved
+    /// in the file at `file`, so each older text of the page that was read there,
+    /// or in the same file under another name, ends. The time of the save gives
+    /// the order. A text that was read stays when an older one is at its path now:
+    /// the next take-in decides it, and no line goes for it.
+    fn older_texts_end(&mut self, page: &PageId, file: &FileKey, newer: &Shown, how: Newer<'_>) {
+        for (at, texts) in &mut self.texts_read {
+            let is_path = at == file;
+            texts.retain_mut(|read| {
+                let is_file = read.shown.stamp.inode == newer.stamp.inode;
+                let older = newer.is_later_than(&read.shown);
+                let older = planted_faults::fault!(
+                    "holon-file-sync::a-text-that-was-read-ends-by-an-older-one",
+                    older,
+                    true
+                );
+                if read.page.as_ref() != Some(page) {
+                    return true;
+                }
+                let ends = match how {
+                    Newer::Look { by_holon: true } if is_path => return true,
+                    Newer::Look { .. } if is_path => planted_faults::fault!(
+                        "holon-file-sync::a-text-that-was-read-stays-after-a-later-look-at-its-path",
+                        older || read.shown.text == newer.text,
+                        false
+                    ),
+                    Newer::Look { .. } => planted_faults::fault!(
+                        "holon-file-sync::a-text-that-was-read-waits-at-the-old-name-of-its-file",
+                        is_file && older,
+                        false
+                    ),
+                    Newer::CameOff(_) => planted_faults::fault!(
+                        "holon-file-sync::a-text-that-was-read-stays-when-a-newer-one-came-off",
+                        (is_path || is_file) && older,
+                        false
+                    ),
+                };
+                let is_replaced = is_path
+                    && read.shown.text != newer.text
+                    && match how {
+                        Newer::Look { .. } => true,
+                        Newer::CameOff(written) => {
+                            written.is_some_and(|written| is_written_over(read, written))
+                        }
+                    };
+                if ends || !is_replaced {
+                    return !ends;
+                }
+                if planted_faults::fault!(
+                    "holon-file-sync::a-text-that-was-read-stays-when-the-last-common-one-is-back",
+                    last_common_is_back(read, newer),
+                    false
+                ) {
+                    return false;
+                }
+                read.over = true;
+                planted_faults::fault!(
+                    "holon-file-sync::a-text-that-was-read-deletes-lines-of-an-older-one",
+                    read.record = read.record.take().map(without_sync),
+                    ()
+                );
+                true
+            });
+        }
+    }
+
+    /// A write took `shown` off the file. When a person saved it, it can be newer
+    /// than a text that was read there.
+    fn text_came_off(&mut self, row: &SlotRow, shown: &Shown, written: Option<&FileRecord>) {
+        let record = self.records.get(&row.file);
+        if row.holds != Holds::Own
+            || record.and_then(|r| r.written_by_holon()) == Some(shown.stamp)
+        {
+            return;
+        }
+        self.older_texts_end(&row.page, &row.file, shown, Newer::CameOff(written));
+    }
+
+    /// The texts that a job read and that no later look can find: the program
+    /// can have taken them away before the job ended (READISKEPT1987).
+    fn job_read(&mut self, run: &Running, end: &JobEnd) -> Vec<Row> {
+        let own = end.path.as_ref().zip(end.seen.as_ref().and_then(shown));
+        let read = Vec::from_iter(end.reads.iter().filter_map(|(file, shown)| {
+            let (page, broken) = match &end.names[&TextHash::of(&shown.text)] {
+                Names::Page(page) => (page.clone(), false),
+                Names::Damaged(_) => (Some(self.records.get(file)?.page.clone()), true),
+            };
+            let is_own = own.is_some_and(|(at, now)| at == file && now.text == shown.text);
+            (!is_own).then_some((file, shown, page, broken))
+        }));
+        let mut rows = Vec::new();
+        for (n, (file, shown, page, broken)) in read.iter().enumerate() {
+            let later = |(at, text, of, _): &(&FileKey, &Shown, Option<PageId>, bool)| {
+                text.text == shown.text || at == file && of == page
+            };
+            let since = run.read_since.get(&((*file).clone(), page.clone()));
+            let newer = since.is_some_and(|at| *at >= shown.stamp.modified_ns);
+            if planted_faults::fault!(
+                "holon-file-sync::a-text-that-only-a-job-read-goes-with-its-file",
+                false,
+                true
+            ) || read[n + 1..].iter().any(later)
+                || planted_faults::fault!(
+                    "holon-file-sync::a-job-brings-back-a-text-from-before-a-newer-look",
+                    newer,
+                    false
+                )
+                || self.told.kept.contains_key(*file)
+                || self.sync_conflicts.contains(*file)
+            {
+                continue;
+            }
+            if *broken {
+                self.broken_text_read(file, shown, false);
+                continue;
+            }
+            self.text_read(file, shown, page.clone(), false);
+            // The look that found the file gone knew of no text, so it asked for
+            // no listing, and without an id the text waits for one.
+            let gone = || self.text_of(ON_DISK, file.as_str(), "seen").as_deref() == Some("gone");
+            if page.is_none()
+                && planted_faults::fault!(
+                    "holon-file-sync::a-text-without-an-id-that-a-job-read-is-looked-for-by-no-listing",
+                    gone(),
+                    false
+                )
+            {
+                rows.extend(self.left_rows());
+            }
+        }
         rows
     }
 
@@ -593,8 +1703,37 @@ impl FileSync {
     /// The listing that tries the pages without a file again.
     fn next_try(&self) -> Option<Row> {
         let now = ms(self.now.awake);
-        let from = self.homeless_tried.map_or(now, |at| at + HOMELESS_TRY_MS);
-        self.scan_by(from.max(now))
+        self.scan_by(self.homeless_from(&self.waiting_pages()).max(now))
+    }
+
+    /// When a listing can try these pages again: each time they wait two times
+    /// as long. A page that no listing tried before waits the shortest time.
+    fn homeless_from(&self, waiting: &[(String, Content)]) -> i64 {
+        let Some(tried) = self.homeless_tried else {
+            return ms(self.now.awake);
+        };
+        let (pages, since) = &self.homeless_since;
+        let waited = planted_faults::fault!(
+            "holon-file-sync::pages-without-a-file-are-tried-each-minute",
+            if waiting.iter().all(|(page, _)| pages.contains(page)) {
+                tried - since
+            } else {
+                0
+            },
+            0
+        );
+        tried + rarer(waited, HOMELESS_TRY_MS)
+    }
+
+    fn homeless_tried_now(&mut self, waiting: &[(String, Content)]) {
+        let now = ms(self.now.awake);
+        self.homeless_tried = Some(now);
+        let (pages, since) = &mut self.homeless_since;
+        for (page, _) in waiting {
+            if pages.insert(page.clone()) {
+                *since = now;
+            }
+        }
     }
 
     /// The next listing comes at `at` or before. While one is owed or runs
@@ -694,7 +1833,21 @@ impl FileSync {
             matches!(&listing, Ok(l) if l.still),
             true
         );
+        let found = (listing.as_ref().ok())
+            .filter(|_| whole && !run.overtaken && !run.hung)
+            .map(|l| {
+                let page = |l: &&Listed| matches!(l.kind, ListedKind::Page | ListedKind::Placeholder);
+                l.files.iter().filter(page).map(|l| l.file.clone()).collect()
+            });
+        for listed in listing.iter().flat_map(|l| &l.files) {
+            planted_faults::fault!(
+                "holon-file-sync::a-refused-text-that-was-told-waits-after-a-listing",
+                self.told_text_ends(&listed.file, |read| read.shown.stamp == listed.stamp),
+                false
+            );
+        }
         let mut rows = self.listed(id, run, listing);
+        rows.extend(found.map_or_else(Vec::new, |files| self.vault_has(files)));
         rows.extend(self.old_hidden_ends());
         // It only brings the next plain listing forward.
         rows.retain(|(place, _, c)| {
@@ -713,6 +1866,7 @@ impl FileSync {
             );
             rows.push(owed(at));
         } else if proves && still && !run.overtaken {
+            rows.extend(self.all_can_be_gone());
             let at = content([("at", run.started.to_string())]);
             let proof = with(at, self.unread_now());
             rows.push((PROOF, VAULT.to_string(), proof));
@@ -721,6 +1875,9 @@ impl FileSync {
         } else {
             rows.extend(self.proof_row());
             rows.extend((waits && whole && !run.overtaken).then(|| owed(self.at(0))));
+        }
+        if proves {
+            rows.extend(self.silent_row());
         }
         rows
     }
@@ -744,7 +1901,17 @@ impl FileSync {
                 false
             )
         };
-        let ends: Vec<RecordChange> = (self.hidden.values())
+        // A job that hangs tells its rows until they end.
+        let told = self.running.values().flat_map(|run| {
+            let begun = run.begun.lock().expect("no panic holds it");
+            planted_faults::fault!(
+                "holon-file-sync::the-rows-of-a-job-that-hangs-stay-for-ever",
+                begun.hidden.clone(),
+                Vec::new()
+            )
+        });
+        let told = Vec::from_iter(told);
+        let ends: Vec<RecordChange> = (self.hidden.values().chain(&told))
             .filter(|h| old(h) && !in_slot(h))
             .map(|h| RecordChange::EndHidden {
                 line: h.line.clone(),
@@ -786,6 +1953,13 @@ impl FileSync {
             }
         }
         let before = std::mem::replace(&mut self.placeholders, now);
+        let new: Vec<_> = (self.placeholders.difference(&before))
+            .filter(|file| self.path_is_free(file))
+            .cloned()
+            .collect();
+        for file in &new {
+            self.placeholder_comes(file);
+        }
         let went = before.difference(&self.placeholders);
         rows.extend(went.map(|file| hint(file.as_str())));
         rows
@@ -828,13 +2002,7 @@ impl FileSync {
         self.told.scan_failed = None;
         self.scan_asked = self.scan_asked.filter(|asked| *asked >= id);
         let in_unreadable = |file: &FileKey| {
-            listing.unreadable.iter().any(|u| {
-                u.folder.is_empty()
-                    || file
-                        .folder()
-                        .strip_prefix(&u.folder)
-                        .is_some_and(|below| below.is_empty() || below.starts_with('/'))
-            })
+            (listing.unreadable.iter()).any(|u| is_below(file, &u.folder))
         };
         let known: BTreeSet<FileKey> = self.told.kept.keys().cloned().collect();
         self.told.kept.retain(|copy, told| {
@@ -931,6 +2099,18 @@ impl FileSync {
                 self.text_of(ON_DISK, file, "stamp") != Some(stamp_text(&l.stamp)),
                 self.token(ON_DISK, file).is_none()
             );
+            let last_read = (self.text_of(ON_DISK, file, "stamp"))
+                .filter(|stamp| !stamp.is_empty())
+                .or_else(|| self.last_stamps.get(&l.file).cloned())
+                .or_else(|| match &self.records.get(&l.file)?.base {
+                    Base::Known { stamp, .. } => stamp.as_ref().map(stamp_text),
+                    Base::None | Base::NotKnown(_) => None,
+                });
+            if last_read.is_some_and(|read| read != stamp_text(&l.stamp)) {
+                self.told.other_text.insert(l.file.clone());
+            } else {
+                self.told.other_text.remove(&l.file);
+            }
             if differs {
                 self.unread.insert(l.file.clone());
                 rows.push(hint(file));
@@ -998,13 +2178,13 @@ impl FileSync {
             !waiting.is_empty(),
             true
         ) {
-            let from = self.homeless_tried.map_or(now, |at| at + HOMELESS_TRY_MS);
+            let from = self.homeless_from(&waiting);
             if planted_faults::fault!(
                 "holon-file-sync::each-listing-tries-all-pages-without-a-file",
                 from <= now,
                 true
             ) {
-                self.homeless_tried = Some(now);
+                self.homeless_tried_now(&waiting);
                 for (page, wait) in waiting {
                     rows.push((WAITED_PAGE, page, with(wait, [("until", "0".into())])));
                 }
@@ -1082,6 +2262,13 @@ impl FileSync {
         rows
     }
 
+    /// A look at the file runs or starts next, and nothing hangs there.
+    pub(super) fn look_comes(&self, file: &FileKey) -> bool {
+        let runs = |run: &Running| matches!(&run.work, Work::Look(f) if f == file) && !run.hung;
+        self.running.values().any(runs)
+            || self.token(FILE_HINT, file.as_str()).is_some() && !self.look_hangs(file.as_str())
+    }
+
     /// The file holds back no first file of a page.
     fn look_hangs(&self, file: &str) -> bool {
         planted_faults::fault!(
@@ -1101,6 +2288,10 @@ impl FileSync {
         let before = field(&c, "seen");
         let t = ms(self.now.awake);
         let news = |seen: &str| seen != decided && !no_text(seen);
+        // A look can end after its slot did.
+        let told = news(&before)
+            && self.slots.contains_key(&SlotName(slot.to_string()))
+            && self.slot_is_told(slot);
         let mut c = c.clone();
         if now != "unreadable" {
             self.told
@@ -1116,6 +2307,18 @@ impl FileSync {
             c = with(c, [("since", t.to_string()), ("changed", t.to_string())]);
             if news(&now) && !news(&before) {
                 c = with(c, [("first_diff", t.to_string())]);
+                // The same text can have waited before a read of it failed.
+                if !(before == "unreadable" && field(&c, "news_before") == "1") {
+                    c = with(c, [("tell_at", (t + SLOT_TOLD_MS).to_string())]);
+                }
+            }
+            if planted_faults::fault!(
+                "holon-file-sync::a-newer-text-takes-the-notice-of-its-slot-away",
+                told,
+                false
+            ) {
+                let tell_at = num(&field(&c, "tell_at")).min(t);
+                c = with(c, [("tell_at", tell_at.to_string())]);
             }
         }
         let changed = num(&field(&c, "changed"));
@@ -1182,7 +2385,14 @@ impl FileSync {
                 let name = SlotName(slot.to_string());
                 let text = TextHash::of(&shown.text);
                 self.slot_texts.insert(name.clone(), (text, lines));
-                if let Some(row) = self.slots.get(&name).cloned() {
+                let mut holds = None;
+                let mut taken_off = Vec::new();
+                if let Some(mut row) = self.slots.get(&name).cloned() {
+                    if row.read.is_none() {
+                        row = slot_was_read(row, shown, self.format);
+                        holds = Some(super::holds(&row.holds));
+                        taken_off = self.holon_took_it(&row);
+                    }
                     self.slot_in(row);
                 }
                 let now = format!(
@@ -1190,7 +2400,13 @@ impl FileSync {
                     slot_stamp(&shown.stamp),
                     hex(&crate::types::TextHash::of(&shown.text))
                 );
-                self.slot_now(slot, now)
+                let mut rows = self.slot_now(slot, now);
+                if let Some(holds) = holds {
+                    let (place, subject, c) = rows.pop().expect("one row");
+                    rows.push((place, subject, with(c, [("holds", holds)])));
+                }
+                rows.extend(taken_off);
+                rows
             }
             DiskSeen::Gone(_) => self.slot_empty(slot),
             DiskSeen::FolderNotPresent | DiskSeen::Unreadable(_) => {
@@ -1219,11 +2435,19 @@ impl FileSync {
             .token(SLOT, slot)
             .expect("a looked-at slot has its row");
         let owed = self.told.failed.contains_key(slot) && field(&c, "seen") == field(&c, "decided");
-        if planted_faults::fault!(
-            "holon-file-sync::an-empty-slot-ends-the-notice-of-its-removal",
-            owed,
+        // The exchange can still land and fill the slot.
+        let can_fill = planted_faults::fault!(
+            "holon-file-sync::an-empty-slot-ends-while-its-write-hangs",
+            self.hung_write_into(slot).is_some(),
             false
-        ) {
+        );
+        if can_fill
+            || planted_faults::fault!(
+                "holon-file-sync::an-empty-slot-ends-the-notice-of-its-removal",
+                owed,
+                false
+            )
+        {
             return vec![(
                 SLOT,
                 slot.to_string(),
@@ -1277,9 +2501,14 @@ impl FileSync {
         let due = |file: &FileKey| {
             planted_faults::fault!(
                 "holon-file-sync::a-write-that-the-disk-refused-is-tried-after-each-listing",
-                self.disk_refused
-                    .get(file)
-                    .is_none_or(|at| now - at >= REFUSED_WRITE_MS),
+                self.disk_refused.get(file).is_none_or(|(first, last)| {
+                    let waited = planted_faults::fault!(
+                        "holon-file-sync::a-write-that-the-disk-refused-is-tried-each-minute",
+                        last - first,
+                        0
+                    );
+                    now - last >= rarer(waited, REFUSED_WRITE_MS)
+                }),
                 true
             )
         };
@@ -1408,6 +2637,9 @@ impl FileSync {
                     newer.counted |= *newer.transition == *SAVE_RECORDS && newer.subject == key;
                 }
                 let mut rows = self.apply(held.clone(), &done.reached);
+                for file in super::files_of_records(&done.changes) {
+                    self.record_names(&file);
+                }
                 let left = self.pending.get(key);
                 let freed = done.of.iter().filter(|of| {
                     planted_faults::fault!(
@@ -1496,6 +2728,11 @@ impl FileSync {
                 ()
             );
             self.cut_waits.remove(file);
+            self.tail_waits.remove(file);
+            // The text of another page still goes to its page.
+            if let Some(texts) = self.texts_read.get_mut(file) {
+                texts.retain(|read| !read.own);
+            }
             self.disk_refused.remove(file);
         }
         if !owed {
@@ -1574,12 +2811,25 @@ impl FileSync {
                 _ => None,
             })
             .collect();
+        let left_a_file: BTreeSet<PageId> = (changes.iter())
+            .filter_map(|c| match c {
+                RecordChange::End { page, .. } => Some(page.clone()),
+                _ => None,
+            })
+            .collect();
+        // Such a page had a file, so its next file is a known one at once.
+        let replaced: BTreeSet<PageId> = (self.no_file.values())
+            .filter(|row| matches!(row.why, WhyNoFile::Replaced { .. }))
+            .map(|row| row.page.clone())
+            .collect();
         for change in changes {
             match change {
                 RecordChange::Record(r) if ended.contains(&(r.file.clone(), r.page.clone())) => {}
                 RecordChange::Mark { file, .. } => {
                     unreachable!("the job saves the mark of {file:?} itself")
                 }
+                // The memory has them since the end of the job.
+                RecordChange::OtherMarks(_) => {}
                 RecordChange::Record(record) => {
                     let reached = reached.get(record.file.as_str());
                     let taken = reached
@@ -1613,6 +2863,19 @@ impl FileSync {
                     let row = &mut own[0].2;
                     *row = with(row.clone(), [("refused_alone", flag(alone))]);
                     rows.extend(own);
+                    // The file of a new page is no known one before the next listing.
+                    let of_other_page = (self.records.get(&record.file))
+                        .is_some_and(|old| old.synced().is_some() && old.page != record.page);
+                    if of_other_page && !left_a_file.contains(&record.page) {
+                        self.known_files.remove(&record.file);
+                    }
+                    if planted_faults::fault!(
+                        "holon-file-sync::the-next-file-of-a-replaced-page-is-no-known-one",
+                        replaced.contains(&record.page),
+                        false
+                    ) {
+                        self.known_files.insert(record.file.clone());
+                    }
                     match record.being_taken_in {
                         Some(mark) => self.marked.insert(record.file.clone(), mark),
                         None => self.marked.remove(&record.file),
@@ -1635,6 +2898,7 @@ impl FileSync {
                     });
                     let owed = self.text_of(SLOT, &row.name.0, "compare");
                     self.slot_in(row.clone());
+                    rows.extend(self.holon_took_it(&row));
                     let needs = self.num_of(STORE_NOW, "Global", "no");
                     let mut slot_rows = self.slot_rows(&row, needs);
                     slot_rows.pop();
@@ -1655,10 +2919,14 @@ impl FileSync {
                     }
                 }
                 RecordChange::NoFile(no_file) => {
-                    rows.push(no_file_row(&no_file.page, Some(&no_file)));
                     let page = no_file.page.clone();
                     let replaced = matches!(no_file.why, WhyNoFile::Replaced { .. });
-                    let why = no_file.why.clone();
+                    let is_new = (self.no_file.get(&page)).is_none_or(|old| old.why != no_file.why);
+                    if replaced && is_new {
+                        self.told.loss_unproven.insert(page.clone());
+                    }
+                    let unproven = is_new || self.is_unread_page(&page);
+                    rows.push(no_file_row(&page, Some(&no_file), unproven));
                     // The page lives, so it can get a file again.
                     let lives = planted_faults::fault!(
                         "holon-file-sync::a-replaced-page-is-forgotten-with-its-record",
@@ -1681,17 +2949,25 @@ impl FileSync {
                         let none = content([("file", String::new())]);
                         rows.push((HOME, page.as_str().to_string(), none));
                     }
-                    let before = Arc::make_mut(&mut self.no_file).insert(page.clone(), no_file);
-                    if replaced && before.is_none_or(|before| before.why != why) {
-                        self.told.replaced_unproven.insert(page);
-                    }
+                    Arc::make_mut(&mut self.no_file).insert(page, no_file);
                 }
                 RecordChange::EndNoFile(page) => {
-                    rows.push(self.no_file_ends(&page));
+                    rows.extend(self.no_file_ends(&page));
                 }
                 RecordChange::Hidden(row) => self.row_known(row),
                 RecordChange::EndHidden { line, at } => {
-                    let named = self.hidden.get(&line).is_some_and(|h| h.at == at);
+                    // The job that ended this row knew the older ones too.
+                    let named = self.hidden.get(&line).is_some_and(|h| h.at <= at);
+                    if planted_faults::fault!(
+                        "holon-file-sync::a-job-that-hangs-tells-a-row-that-ended",
+                        true,
+                        false
+                    ) {
+                        for run in self.running.values() {
+                            let mut begun = run.begun.lock().expect("no panic holds it");
+                            begun.hidden.retain(|h| h.line != line || h.at > at);
+                        }
+                    }
                     if planted_faults::fault!(
                         "holon-file-sync::the-end-of-an-old-row-ends-a-newer-row-of-the-line",
                         named,
@@ -1700,6 +2976,8 @@ impl FileSync {
                         Arc::make_mut(&mut self.hidden).remove(&line);
                     }
                 }
+                // The memory has it since it was asked to be saved.
+                RecordChange::GoneTogether(_) => {}
                 RecordChange::Kept(row) => {
                     unreachable!("the job saves {row:?} itself")
                 }
@@ -1915,6 +3193,11 @@ impl FileSync {
     pub(super) fn keep_begun(&mut self, run: &Running) {
         if matches!(&run.work, Work::Job(Job::TakeIn(_) | Job::TakeSlot(_))) {
             let begun = run.begun.lock().expect("no panic holds it").clone();
+            // The job that saved them tells them, or it ended.
+            let begun = Begun {
+                hidden: Vec::new(),
+                ..begun
+            };
             self.begun.insert(file_key(&run.key), begun);
         }
     }
@@ -1937,6 +3220,21 @@ impl FileSync {
         if !takes_in {
             return Vec::new();
         }
+        // The file can get one more name before a take-in ends, and then only
+        // the old record leads to the page.
+        let home = run.begun.lock().expect("no panic holds it").home.clone();
+        let mut rows = Vec::new();
+        if let Some(home) = home.filter(|home| *home != file)
+            && let Some(record) = self.records.get(&home)
+            && planted_faults::fault!(
+                "holon-file-sync::a-take-in-of-a-new-name-that-hangs-marks-only-the-new-name",
+                true,
+                false
+            )
+        {
+            let mark = text.over(record.being_taken_in);
+            rows = self.mark(&home, Some(mark));
+        }
         let Some(record) = self.records.get(&file) else {
             if planted_faults::fault!(
                 "holon-file-sync::a-file-without-a-record-forgets-its-first-try",
@@ -1946,7 +3244,7 @@ impl FileSync {
                 let mark = text.over(self.tried.get(&file).copied());
                 self.tried.insert(file, mark);
             }
-            return Vec::new();
+            return rows;
         };
         if planted_faults::fault!(
             "holon-file-sync::a-take-in-whose-end-is-not-known-leaves-no-mark",
@@ -1954,16 +3252,17 @@ impl FileSync {
             false
         ) {
             let mark = text.over(record.being_taken_in);
-            self.mark(&file, Some(mark))
-        } else {
-            Vec::new()
+            rows.extend(self.mark(&file, Some(mark)));
         }
+        rows
     }
 
-    fn no_file_ends(&mut self, page: &PageId) -> Row {
+    fn no_file_ends(&mut self, page: &PageId) -> Vec<Row> {
         Arc::make_mut(&mut self.no_file).remove(page);
         self.page_has_file(page.as_str());
-        no_file_row(page, None)
+        let mut rows = self.together_ends(page);
+        rows.push(no_file_row(page, None, false));
+        rows
     }
 
     /// The file whose record a job changes, as the key of its save.
@@ -2018,7 +3317,6 @@ impl FileSync {
         rows.extend(self.forgot(
             std::mem::take(&mut end.forgot),
             std::mem::take(&mut end.forgot_rows),
-            Some(&run.ended_late),
         ));
         rows.extend(self.marks_go_back(
             std::mem::take(&mut end.take_back),
@@ -2041,7 +3339,7 @@ impl FileSync {
             end.opened.is_some() && run.answers_about_a_page(),
             false
         ) {
-            rows.push(self.no_file_ends(&super::page_id(&run.subject)));
+            rows.extend(self.no_file_ends(&super::page_id(&run.subject)));
         }
         let page_moved = self.page_moved(run);
         let too_late = run.hung
@@ -2114,6 +3412,9 @@ impl FileSync {
                 rows.extend(self.pending_rows(&file, ends.into(), None));
             }
             let record = Arc::new(record);
+            if let Some(row) = &end.opened_slot {
+                self.jobs_hear_of_slot(row);
+            }
             self.record_in(record.clone());
             if beside_another {
                 let reached = Reached {
@@ -2132,6 +3433,14 @@ impl FileSync {
         if let Some(row) = end.opened_slot.take() {
             self.slot_in(row.clone());
             rows.extend(self.slot_rows(&row, None));
+            rows.extend(self.holon_took_it(&row));
+            let written = (end.after.iter().flat_map(|after| &after.changes)).find_map(|c| match c {
+                RecordChange::Record(record) if record.file == row.file => Some(record),
+                _ => None,
+            });
+            if let Some(shown) = &end.came_off {
+                self.text_came_off(&row, shown, written.map(|record| &**record));
+            }
         }
         match &end.seen {
             Some(disk) => {
@@ -2152,11 +3461,37 @@ impl FileSync {
                         self.told.two_texts.insert(file_key(key), looked);
                     }
                 }
+                // The job refused the text of a look, and found no file itself.
+                // A refusal without a text is about a file that cannot come.
+                let refused_now = end.after.iter().flat_map(|a| &a.changes).any(|c| {
+                    let old = self.records.get(&file_key(key)).map(|r| &r.refusal);
+                    matches!(c, RecordChange::Record(r) if r.file.as_str() == key
+                        && planted_faults::fault!(
+                            "holon-file-sync::a-name-that-the-disk-refused-is-not-told-before-its-file-comes",
+                            r.refusal.as_ref().is_some_and(|refusal| refusal.saw.is_some()),
+                            r.refusal.is_some()
+                        )
+                        && old != Some(&r.refusal))
+                });
+                if planted_faults::fault!(
+                    "holon-file-sync::a-copy-is-told-though-the-job-that-refused-it-found-it-gone",
+                    refused_now && matches!(disk, DiskSeen::Gone(_)),
+                    false
+                ) {
+                    self.told.two_texts.insert(file_key(key), "gone".into());
+                }
             }
             None if opened => rows.push((
                 SETTLES,
                 key.to_string(),
-                content([("at", self.at(SETTLE_MS))]),
+                content([(
+                    "at",
+                    self.at(planted_faults::fault!(
+                        "holon-file-sync::the-last-look-does-not-wait-for-the-program-that-still-writes",
+                        SETTLE_MS,
+                        0
+                    )),
+                )]),
             )),
             None => {}
         }
@@ -2172,8 +3507,9 @@ impl FileSync {
                 rows.extend(self.save_again(key));
             }
         }
-        for hidden in end.hidden.drain(..) {
-            Arc::make_mut(&mut self.hidden).insert(hidden.line.clone(), hidden);
+        let told = (run.begun.lock().expect("no panic holds it").hidden).clone();
+        for row in told {
+            self.row_known(row);
         }
         let lost_page = || {
             let changes = end.after.iter().flat_map(|a| &a.changes);
@@ -2187,6 +3523,20 @@ impl FileSync {
             })
         };
         let went = gone_page.or_else(lost_page);
+        // With a note about its name, the page gets a file again.
+        if let Some(after) = (end.after.as_ref())
+            .filter(|a| *run.transition == *PAGE_LOST && a.store.is_some() && a.name_goes.is_none())
+        {
+            for change in &after.changes {
+                if let RecordChange::EndNoFile(page) = change
+                    && !self.not_compared.contains(page)
+                    && let Some(WhyNoFile::Going { at }) =
+                        self.no_file.get(page).map(|row| &row.why)
+                {
+                    self.told.went_pages.insert(page.clone(), at.clone());
+                }
+            }
+        }
         for row in end.kept.drain(..) {
             let copy = row.at.clone();
             if let Some(page) = &went {
@@ -2212,10 +3562,15 @@ impl FileSync {
         let learns = |sync: &Self, record: &mut FileRecord| {
             let named = sync.lines_of_record(record);
             let marks = run.learned.iter().filter(|(id, _)| named.contains(*id));
-            learn(
-                record,
-                &marks.map(|(id, m)| (id.clone(), m.clone())).collect(),
-            );
+            record.learn_marks(&marks.map(|(id, m)| (id.clone(), m.clone())).collect());
+            let now = sync.records.get(&record.file);
+            let same_sync = |now: &&Arc<FileRecord>| {
+                now.page == record.page && known_text(&now.base) == known_text(&record.base)
+            };
+            if let Some(now) = now.filter(same_sync) {
+                let stand = (run.learned.iter()).filter(|(id, m)| now.lines.get(*id) == Some(*m));
+                record.lines.extend(stand.map(|(id, m)| (id.clone(), m.clone())));
+            }
         };
         if let Some(record) = &mut end.opened {
             learns(self, record);
@@ -2264,18 +3619,13 @@ impl FileSync {
         });
         let files = end.opened.iter().map(|r| &r.file).chain(own);
         let slots = changes().filter_map(|c| match c {
-            RecordChange::Slot(row) => Some((Holder::Slot(row.name.clone()), None)),
+            RecordChange::Slot(row) => Some(Holder::Slot(row.name.clone())),
             _ => None,
         });
-        let late: BTreeMap<_, _> = files
-            .map(|f| (Holder::Record(f.clone()), self.records.get(f).cloned()))
-            .chain(slots)
-            .collect();
+        let late = files.map(|f| Holder::Record(f.clone())).chain(slots);
+        let late = BTreeSet::from_iter(late);
         for job in self.running.values_mut() {
-            for (holder, before) in &late {
-                let heard = job.ended_late.entry(holder.clone());
-                heard.or_insert_with(|| before.clone());
-            }
+            job.ended_late.extend(late.iter().cloned());
         }
     }
 
@@ -2296,7 +3646,7 @@ impl FileSync {
                     "holon-file-sync::a-copy-in-another-file-is-the-line-for-a-hung-job",
                     !matches!(
                         record.lines.get(id),
-                        Some(LineMark::Copy | LineMark::Waits { .. })
+                        Some(LineMark::Copy | LineMark::CutCopy | LineMark::Waits { .. })
                     ),
                     true
                 )
@@ -2341,7 +3691,7 @@ impl FileSync {
     /// The new marks of the pages without a file, put into the rows of now. A
     /// page can lose its file or get one while the job runs, so a mark of a
     /// record can go into a row, and the reverse: those records are given back.
-    pub(super) fn rows_learn(&self, records: &[FileRecord], after: &mut After) -> Vec<FileRecord> {
+    pub(super) fn rows_learn(&self, records: &[OtherMarks], after: &mut After) -> Vec<OtherMarks> {
         // Such a row has the marks that the job of its page was given.
         for change in &mut after.changes {
             let RecordChange::NoFile(row) = change else {
@@ -2359,12 +3709,14 @@ impl FileSync {
         for record in records {
             if !self.records.contains_key(&record.file) {
                 let lines = learn.entry(record.page.clone()).or_default();
-                lines.extend(copies(&record.lines));
+                lines.extend(copies(&record.marks));
             }
         }
         let mut out = Vec::new();
+        let unsaved = self.unsaved_rows();
         for (page, marks) in learn {
-            if let Some(row) = self.no_file.get(&page) {
+            let row = unsaved.get(&page).copied();
+            if let Some(row) = row.or_else(|| self.no_file.get(&page)) {
                 let mut row = row.clone();
                 row.lines.extend(planted_faults::fault!(
                     "holon-file-sync::the-net-forgets-the-marks-that-a-job-made-for-a-page-without-a-file",
@@ -2376,9 +3728,13 @@ impl FileSync {
                 && let Some(record) = self.records.get(&file_key(&home))
                 && record.page == page
             {
-                let mut record = FileRecord::clone(record);
-                record.lines.extend(marks);
-                out.push(record);
+                let file = record.file.clone();
+                out.push(OtherMarks {
+                    file,
+                    page,
+                    marks,
+                    first_at: None,
+                });
             }
         }
         out
@@ -2387,9 +3743,8 @@ impl FileSync {
     /// The marks that a job saved before its store change.
     pub(super) fn forgot(
         &mut self,
-        records: Vec<FileRecord>,
+        records: Vec<OtherMarks>,
         saved: Vec<NoFile>,
-        ended_late: Option<&BTreeMap<Holder, Option<Arc<FileRecord>>>>,
     ) -> Vec<Row> {
         let mut after = After {
             rows_learn: (saved.iter())
@@ -2398,18 +3753,28 @@ impl FileSync {
             ..After::default()
         };
         let learn = self.rows_learn(&records, &mut after);
-        let mut rows = self.other_files_learn(records, true, None, ended_late);
-        rows.extend(self.other_files_learn(learn, false, None, ended_late));
+        let mut rows = self.other_files_learn(records, None);
+        rows.extend(self.other_files_learn(learn, None));
         // The job wrote the row of a page that has none any more.
         let ended = saved.iter().map(|row| &row.page);
-        let ended = ended.filter(|page| !self.no_file.contains_key(page));
+        let unsaved: BTreeSet<PageId> = self.unsaved_rows().into_keys().cloned().collect();
+        let ended =
+            ended.filter(|page| !self.no_file.contains_key(page) && !unsaved.contains(page));
         let ended: Vec<_> = ended.cloned().map(RecordChange::EndNoFile).collect();
         for change in after.changes.into_iter().chain(ended) {
             let page = match &change {
                 RecordChange::NoFile(row) => {
-                    Arc::make_mut(&mut self.no_file).insert(row.page.clone(), row.clone());
-                    if saved.contains(row) {
-                        continue;
+                    // The older row of an open save would go over this one.
+                    let is_open = planted_faults::fault!(
+                        "holon-file-sync::a-mark-goes-with-the-older-row-of-an-open-save",
+                        unsaved.contains(&row.page),
+                        false
+                    );
+                    if !is_open {
+                        Arc::make_mut(&mut self.no_file).insert(row.page.clone(), row.clone());
+                        if saved.contains(row) {
+                            continue;
+                        }
                     }
                     row.page.clone()
                 }
@@ -2456,7 +3821,7 @@ impl FileSync {
     ) -> Vec<Row> {
         let mut records = Vec::new();
         let mut rows = Vec::new();
-        for holder in run.ended_late.keys() {
+        for holder in &run.ended_late {
             match holder {
                 Holder::Record(file) => {
                     let unsaved = self.unsaved_record(file);
@@ -2465,12 +3830,14 @@ impl FileSync {
                     };
                     let named = self.lines_of_record(now);
                     let marks = taken.intersection(&named);
-                    let lines: BTreeMap<_, _> =
+                    let marks: BTreeMap<_, _> =
                         marks.map(|id| (id.clone(), LineMark::Copy)).collect();
-                    if !lines.is_empty() {
-                        records.push(FileRecord {
-                            lines,
-                            ..FileRecord::clone(now)
+                    if !marks.is_empty() {
+                        records.push(OtherMarks {
+                            file: now.file.clone(),
+                            page: now.page.clone(),
+                            marks,
+                            first_at: None,
                         });
                     }
                 }
@@ -2495,7 +3862,7 @@ impl FileSync {
                 other => unreachable!("no job ends with {other:?}"),
             }
         }
-        rows.extend(self.other_files_learn(records, false, store, None));
+        rows.extend(self.other_files_learn(records, store));
         rows
     }
 
@@ -2512,46 +3879,27 @@ impl FileSync {
 
     /// The marks that a job made in the records of other files, put into the
     /// records of now: one of them can be newer than the one that the job read.
-    /// `ended_late`: see [`Running::ended_late`]; `None` when no job read the
-    /// records. A mark that the job read is not its own.
     fn other_files_learn(
         &mut self,
-        records: Vec<FileRecord>,
-        saved: bool,
+        others: Vec<OtherMarks>,
         store: Option<(StoreDoc, ChangeNo)>,
-        ended_late: Option<&BTreeMap<Holder, Option<Arc<FileRecord>>>>,
     ) -> Vec<Row> {
         let mut rows = Vec::new();
-        for record in records {
-            let key = record.file.as_str().to_string();
+        for mut other in others {
+            let key = other.file.as_str().to_string();
             let unsaved = planted_faults::fault!(
                 "holon-file-sync::a-save-that-runs-takes-the-marks-of-another-job-away",
-                self.unsaved_record(&record.file).cloned(),
+                self.unsaved_record(&other.file).cloned(),
                 None
             );
-            let read = ended_late.and_then(|late| {
-                match late.get(&Holder::Record(record.file.clone())) {
-                    Some(before) => before.clone(),
-                    None => (unsaved.as_ref()).and(self.records.get(&record.file).cloned()),
-                }
-            });
-            let mut marks = planted_faults::fault!(
+            planted_faults::fault!(
                 "holon-file-sync::the-net-forgets-the-marks-that-a-job-made-in-another-file",
-                record.lines.clone(),
-                BTreeMap::new()
+                (),
+                other.marks.clear()
             );
-            if let Some(read) = read {
-                marks.retain(|id, mark| {
-                    planted_faults::fault!(
-                        "holon-file-sync::a-mark-that-a-late-end-took-off-comes-back",
-                        read.lines.get(id) != Some(mark),
-                        true
-                    )
-                });
-            }
             if let Some(unsaved) = unsaved {
                 let mut next = FileRecord::clone(&unsaved);
-                learn(&mut next, &marks);
+                next.learn(&other);
                 if next != *unsaved {
                     let changes = Pending {
                         changes: vec![RecordChange::Record(Arc::new(next))],
@@ -2561,16 +3909,11 @@ impl FileSync {
                     rows.extend(self.pending_rows(&key, changes, None));
                 }
             }
-            let Some(now) = self.records.get(&record.file) else {
-                if saved && !self.has_record(&record.file) {
-                    let (file, page) = (record.file, record.page);
-                    let changes = vec![RecordChange::End { file, page }];
-                    rows.extend(self.pending_rows(&key, changes.into(), None));
-                }
+            let Some(now) = self.records.get(&other.file) else {
                 continue;
             };
             let mut next = FileRecord::clone(now);
-            learn(&mut next, &marks);
+            next.learn(&other);
             let new = (next.lines.iter())
                 .filter(|(id, mark)| now.lines.get(*id) != Some(*mark))
                 .map(|(id, mark)| (id.clone(), mark.clone()));
@@ -2585,16 +3928,15 @@ impl FileSync {
             }
             let of = |name| self.text_of(RECORD, &key, name).expect("a record row");
             rows.extend(self.record_rows(&next, &of("taken"), &of("refused_page")));
-            let on_disk = saved && next == record;
             self.record_in(Arc::new(next));
-            if !on_disk {
-                rows.extend(self.save_again(&key));
-                if let Some((doc, no)) = &store
-                    && (self.pending.values()).any(|save| save.of.contains(&key))
-                {
-                    let store = Some((doc.clone(), *no));
-                    rows.extend(self.pending_rows(&key, Pending::default(), store));
-                }
+            // Also marks that the job saved: a save of the whole record can have
+            // landed after them.
+            rows.extend(self.save_again(&key));
+            if let Some((doc, no)) = &store
+                && (self.pending.values()).any(|save| save.of.contains(&key))
+            {
+                let store = Some((doc.clone(), *no));
+                rows.extend(self.pending_rows(&key, Pending::default(), store));
             }
         }
         rows
@@ -2701,6 +4043,11 @@ impl FileSync {
         {
             return self.job_concludes_nothing(run, &mut end);
         }
+        if let Some((home, seen)) = end.home_went.take() {
+            let mut rows = self.job_concludes_nothing(run, &mut end);
+            rows.extend(self.disk_seen(home.as_str(), &seen, None));
+            return rows;
+        }
         let key = self.job_key(run, &end);
         // No look watches the path of a page without a file, so only the next
         // try finds out that it can be read again.
@@ -2788,6 +4135,20 @@ impl FileSync {
             .filter(|p| p.damaged.is_some())
             .map(|p| p.page.clone());
         let page_read = end.page_seen.as_ref().map(|p| p.page.clone());
+        let mut reach_changed = None;
+        if let Some(page) = &page_read {
+            if end.line_out_of_reach {
+                self.line_out_of_reach.insert(page.clone());
+                reach_changed = planted_faults::fault!(
+                    "holon-file-sync::a-line-that-comes-into-reach-beside-a-job-is-not-looked-at",
+                    run.store_changed,
+                    false
+                )
+                .then(|| page.clone());
+            } else {
+                self.line_out_of_reach.remove(page);
+            }
+        }
         // Only a change of the store helps such a page, no listing.
         let absent = planted_faults::fault!(
             "holon-file-sync::a-page-that-the-store-does-not-have-is-tried-after-each-listing",
@@ -2811,6 +4172,33 @@ impl FileSync {
             damaged,
         }) = end.page_seen.take()
         {
+            // The take-in of a file that came back gives the page to the store
+            // after its view.
+            let lives = !absent
+                || *run.transition == *TAKE_IN && end.path.as_ref().is_some_and(|f| self.came_back(f));
+            if lives {
+                self.absent.remove(&page);
+                let came_back = &self.came_back;
+                self.came_after_it.retain(|file, _| {
+                    !matches!(came_back.get(file), Some((of, _)) if *of == page)
+                });
+            } else {
+                self.absent.insert(page.clone());
+                let from = ms(self.now.awake) + RETRY_MS;
+                let beside: Vec<_> = (self.came_back.keys())
+                    .filter(|file| self.came_since(file, &page))
+                    .cloned()
+                    .collect();
+                for file in beside {
+                    planted_faults::fault!(
+                        "holon-file-sync::a-file-that-came-beside-the-deletion-of-its-page-waits-for-ever",
+                        {
+                            self.came_after_it.entry(file).or_insert(from);
+                        },
+                        ()
+                    );
+                }
+            }
             if !absent && self.unwanted.contains_key(&page) {
                 Arc::make_mut(&mut self.unwanted).remove(&page);
             }
@@ -2825,7 +4213,57 @@ impl FileSync {
                 .damaged_pages
                 .extend(damaged.map(|block| (page, block)));
         }
+        let file = file_key(&key);
+        // A take-in that only waited for its page decided nothing.
+        let decided = (end.after.as_ref()).is_some_and(|after| {
+            planted_faults::fault!(
+                "holon-file-sync::a-text-that-was-read-ends-with-a-take-in-that-only-waited",
+                !after.changes.is_empty() || after.store.is_some() || !end.kept.is_empty(),
+                true
+            )
+        });
+        // The second refusal of a text changes nothing in the record.
+        let refused = end.after.is_some()
+            && (self.records.get(&file).and_then(|r| r.refusal.as_ref()?.saw)) == end.read_before;
+        if (decided || refused)
+            && let Some(taken) = &end.read_before
+            && let Some(texts) = self.texts_read.get_mut(&file)
+        {
+            texts.retain(|read| TextHash::of(&read.shown.text) != *taken);
+        }
+        if end.after.is_some()
+            && end.failed.is_none()
+            && let Some(texts) = self.texts_read.get_mut(&file)
+        {
+            texts.retain(|read| !end.texts_ended.contains(&read.shown));
+        }
+        // A write of Holon took the text off after a look had read it.
+        let slot = (end.after.iter().flat_map(|after| &after.changes)).find_map(|c| match c {
+            RecordChange::Slot(row) if row.name.0 == run.subject => Some(row),
+            _ => None,
+        });
+        if *run.transition == *TAKE_SLOT
+            && let Some(slot) = slot
+            && let Some(texts) = self.texts_read.get_mut(&slot.file)
+        {
+            texts.retain(|read| {
+                planted_faults::fault!(
+                    "holon-file-sync::a-text-that-was-read-is-taken-in-again-after-its-slot",
+                    TextHash::of(&read.shown.text) != slot.decided.1,
+                    true
+                )
+            });
+        }
+        let read = self.job_read(run, &end);
         let mut rows = self.job_disk(run, &key, &mut end);
+        if let Some(page) = reach_changed {
+            let old = self.token(PAGE_NOW, page.as_str());
+            let no = self.num_of_page(page.as_str()) + 1;
+            let edited = old.map_or_else(|| flag(false), |c| field(&c, "edited"));
+            let row = content([("no", no.to_string()), ("edited", edited)]);
+            rows.push((PAGE_NOW, page.to_string(), row));
+        }
+        rows.extend(read);
         let has_record = self.records.contains_key(&file_key(&key))
             || end
                 .after
@@ -2886,6 +4324,20 @@ impl FileSync {
             {
                 rows.extend(self.slot_text(&run.subject, DiskSeen::Unreadable(reason.clone())));
             }
+            if planted_faults::fault!(
+                "holon-file-sync::a-slot-that-its-take-in-found-gone-waits-for-its-next-look",
+                end.slot_gone,
+                false
+            ) {
+                let slot = self
+                    .token(SLOT, &run.subject)
+                    .expect("a slot of a job has its row");
+                rows.push((
+                    SLOT,
+                    run.subject.clone(),
+                    with(slot, [("look_at", self.at(0))]),
+                ));
+            }
         }
         if end.slot_lost_id.is_some() {
             let slot = &run.subject;
@@ -2940,21 +4392,33 @@ impl FileSync {
             if !owed {
                 self.answers.remove(asked);
             }
+            let seen = last_look(&rows, "seen").unwrap_or_else(|| field(input, "seen"));
+            // An answer that waits since then for the same file and page.
+            let since = self
+                .token(ANSWER, &run.subject)
+                .filter(|last| {
+                    !done
+                        && field(last, "seen") == seen
+                        && field(last, "page_no") == page_no
+                        && !run.store_changed
+                })
+                .filter(|last| last.contains_key("since"))
+                .map_or(ms(self.now.awake), |last| num(&field(&last, "since")));
             let asks_first = (end.asks_path.as_ref()).is_some_and(|path| {
                 self.asked_paths.get(&super::page_id(&run.subject)) != Some(path)
             });
             let at = if done || asks_first {
                 "0".into()
             } else {
-                self.at(RETRY_MS)
+                self.try_at(since)
             };
-            let seen = last_look(&rows, "seen").unwrap_or_else(|| field(input, "seen"));
             rows.push((
                 ANSWER,
                 run.subject.clone(),
                 content([
                     ("pending", flag(owed)),
                     ("at", at),
+                    ("since", since.to_string()),
                     ("seen", seen),
                     ("page_no", page_no.clone()),
                 ]),
@@ -2974,11 +4438,40 @@ impl FileSync {
                 field(input, "reads"),
             )
         });
+        let asked: BTreeSet<String> = (end.unread.iter())
+            .map(|page| page.as_str().to_string())
+            .chain((*run.transition == *TAKE_SLOT).then(|| {
+                self.text_of(SLOT, &run.subject, "page")
+                    .expect("a slot row has its page")
+            }))
+            .collect();
+        let inputs: Vec<String> = (asked.iter())
+            .map(|page| format!("{} {page}", self.num_of_page(page)))
+            .collect();
+        // Only the clock started this try, and nothing came beside it.
+        let since = waited
+            .and_then(|place| self.token(place, &run.subject))
+            .filter(|last| !field(last, "since").is_empty())
+            .filter(|last| {
+                planted_faults::fault!(
+                    "holon-file-sync::news-does-not-set-the-wait-of-a-job-back",
+                    field(last, "look") == look
+                        && field(last, "page_no") == page_no
+                        && run.started >= num(&field(last, "until"))
+                        && !run.store_changed,
+                    true
+                )
+            })
+            .map_or(ms(self.now.awake), |last| num(&field(&last, "since")));
         // The wait holds the look that the job itself wrote, else the guard
         // sees a new look at once and the job starts again.
-        let wait_row = |rows: &[Row], until: String| {
+        let next_try = self.try_at(since);
+        // Without `until` it is tried again after a time that grows.
+        let wait_row = |rows: &[Row], until: Option<String>| {
             let look = match &*run.transition {
                 TAKE_SLOT | PAGE_LOST => look.clone(),
+                // The guard compares a text from before by its hash.
+                _ if look.starts_with("t:") => look.clone(),
                 _ => last_look(rows, "look").unwrap_or_else(|| look.clone()),
             };
             waited.map(|place| {
@@ -2996,7 +4489,23 @@ impl FileSync {
                         ),
                         ("look", look),
                         ("page_no", page_no.clone()),
-                        ("until", until),
+                        (
+                            "since",
+                            if until.as_deref() == Some("") {
+                                String::new()
+                            } else {
+                                since.to_string()
+                            },
+                        ),
+                        (
+                            "inputs",
+                            if until.is_none() {
+                                inputs.join("\n")
+                            } else {
+                                String::new()
+                            },
+                        ),
+                        ("until", until.unwrap_or_else(|| next_try.clone())),
                         ("absent", flag(absent)),
                         (
                             "alone",
@@ -3040,7 +4549,10 @@ impl FileSync {
         };
         if *run.transition == *TAKE_IN {
             self.cut_wait(&key, end.seen.as_ref(), end.after.as_ref());
+            self.tail_wait(&key, &end);
         }
+        let tail_until = (end.tail_waits.is_some() && *run.transition == *TAKE_IN)
+            .then(|| self.tail_waits[&file_key(&key)].until().to_string());
         match end.after {
             Some(mut after) => {
                 if (*run.transition == *WRITE_OUT || answers_about_a_page) && wait_path.is_none() {
@@ -3069,35 +4581,61 @@ impl FileSync {
                         after.changes.push(RecordChange::Notes(notes));
                     }
                 }
+                // A record that does not count says nothing about its page.
+                let written = (after.changes.iter()).find_map(|c| match c {
+                    RecordChange::Record(record) => Some(record.page.clone()),
+                    _ => None,
+                });
+                if let (Some(page), Some(lost)) = (written, after.not_held.take()) {
+                    if !lost.is_empty() {
+                        self.told.not_held.insert(page, lost);
+                    } else if planted_faults::fault!(
+                        "holon-file-sync::the-notice-of-a-value-that-no-file-holds-stays-after-its-end",
+                        true,
+                        false
+                    ) {
+                        self.told.not_held.remove(&page);
+                    }
+                }
                 let taken = self.lines_taken(run, &after.changes);
                 self.hung_jobs_learn(&taken);
-                // The record of the file itself is the first one.
                 let mut others = Vec::new();
-                let mut own = false;
                 after.changes.retain(|change| match change {
-                    RecordChange::Record(record) if own => {
-                        others.push(FileRecord::clone(record));
-                        false
-                    }
-                    RecordChange::Record(_) => {
-                        own = true;
-                        true
+                    RecordChange::OtherMarks(other) => {
+                        others.push(other.clone());
+                        // The save of that whole record waits for the job of its
+                        // file, and a stop can come before that one ends.
+                        planted_faults::fault!(
+                            "holon-file-sync::a-mark-for-the-record-of-a-running-job-is-lost-at-a-stop",
+                            self.job_runs(other.file.as_str()),
+                            false
+                        )
                     }
                     // Its row from before the late end, with a mark that is in
                     // `taken`.
                     RecordChange::Slot(row) => planted_faults::fault!(
                         "holon-file-sync::a-job-puts-the-old-row-of-a-slot-over-a-late-one",
-                        !run.ended_late.contains_key(&Holder::Slot(row.name.clone())),
+                        !run.ended_late.contains(&Holder::Slot(row.name.clone())),
                         true
                     ),
                     _ => true,
                 });
                 others.extend(self.rows_learn(&others, &mut after));
-                let (store, late) = (after.store.clone(), Some(&run.ended_late));
-                rows.extend(self.other_files_learn(others, false, store.clone(), late));
+                let store = after.store.clone();
+                rows.extend(self.other_files_learn(others, store.clone()));
                 rows.extend(self.late_ends_learn(run, &taken, store));
                 let back = self.pages_with_a_file_again(&after);
                 after.changes.extend(back);
+                let over: BTreeSet<_> = (after.changes.iter())
+                    .filter_map(|c| match c {
+                        RecordChange::NoFile(row) => Some(&row.page),
+                        _ => None,
+                    })
+                    .filter(|page| self.has_a_file_beside_the_job(page, &after.changes))
+                    .cloned()
+                    .collect();
+                (after.changes)
+                    .retain(|c| !matches!(c, RecordChange::NoFile(row) if over.contains(&row.page)));
                 // This job runs only when the page changed since the answer.
                 let page_changed = planted_faults::fault!(
                     "holon-file-sync::a-refused-answer-is-told-after-the-page-changed",
@@ -3115,8 +4653,11 @@ impl FileSync {
                         self.told.refused.remove(&record.page);
                     }
                     if disk_refuses(record) {
-                        self.disk_refused
-                            .insert(record.file.clone(), ms(self.now.awake));
+                        let now = ms(self.now.awake);
+                        let tries = self.disk_refused.entry(record.file.clone());
+                        tries.or_insert((now, now)).1 = now;
+                    } else {
+                        self.disk_refused.remove(&record.file);
                     }
                 }
                 if let Some(cause) = end.refused {
@@ -3157,8 +4698,15 @@ impl FileSync {
                         )
                     {
                         // The look can be older than the read of the job, or
-                        // newer.
-                        rows.push(hint(file.as_str()));
+                        // newer. When both saw the same, a new look would only
+                        // start the take-in of that file.
+                        if planted_faults::fault!(
+                            "holon-file-sync::a-job-asks-for-a-look-at-a-file-that-is-as-the-last-look-saw-it",
+                            !self.says_nothing_new(&self.disk_row(file.as_str(), disk)),
+                            true
+                        ) {
+                            rows.push(hint(file.as_str()));
+                        }
                     } else if !own || end.seen.is_none() {
                         let mut saw = self.job_saw(file.as_str(), disk, &end.names);
                         // Two files that are gone would start each other for ever.
@@ -3182,11 +4730,17 @@ impl FileSync {
                     // A page that Holon does not write would make a job each
                     // 5 s for ever; it waits until its look or page moves.
                     let until = match &damaged {
-                        Some((page, _, read)) if page == read => String::new(),
-                        Some(_) => "0".into(),
+                        Some((page, _, read)) if page == read => Some(String::new()),
+                        Some(_) => Some("0".into()),
                         // The path got free while this job ran.
-                        None if left => "0".into(),
-                        None if *run.transition == *WRITE_OUT => String::new(),
+                        None if left => Some("0".into()),
+                        None if tail_until.is_some() => tail_until,
+                        None if *run.transition == *WRITE_OUT
+                            && self.deletion_is_owed(&super::page_id(&run.subject)) =>
+                        {
+                            None
+                        }
+                        None if *run.transition == *WRITE_OUT => Some(String::new()),
                         // The page stays, and the store still has it.
                         None if planted_faults::fault!(
                             "holon-file-sync::a-page-that-stays-without-a-file-is-read-each-5-seconds",
@@ -3194,19 +4748,31 @@ impl FileSync {
                             false
                         ) =>
                         {
-                            String::new()
+                            Some(String::new())
+                        }
+                        // Its next file ends the wait (`together_no_more`).
+                        None if planted_faults::fault!(
+                            "holon-file-sync::the-pages-of-an-emptied-vault-are-read-each-5-seconds",
+                            *run.transition == *PAGE_LOST
+                                && (self.gone_together.pages)
+                                    .contains_key(&super::page_id(&run.subject)),
+                            false
+                        ) =>
+                        {
+                            Some(String::new())
                         }
                         // Only a file or a change of the page helps.
                         None if planted_faults::fault!(
                             "holon-file-sync::a-file-that-is-gone-is-taken-in-each-5-seconds",
                             *run.transition == *TAKE_IN
+                                && end.read_before.is_none()
                                 && matches!(end.seen, Some(DiskSeen::Gone(_))),
                             false
                         ) =>
                         {
-                            String::new()
+                            Some(String::new())
                         }
-                        None => self.at(RETRY_MS),
+                        None => None,
                     };
                     let wait = wait_row(&rows, until);
                     rows.extend(wait);
@@ -3284,7 +4850,7 @@ impl FileSync {
                         .map(|(file, page)| {
                             let next = changes.iter().find_map(|c| match c {
                                 RecordChange::Record(r) if r.page == *page && r.file != *file => {
-                                    Some(r.file.clone())
+                                    Some(r.clone())
                                 }
                                 _ => None,
                             });
@@ -3298,7 +4864,12 @@ impl FileSync {
                             _ => None,
                         })
                         .map_or(0, |no| num(&no));
-                    let failed = end.failed.is_some();
+                    let failed = end.failed.is_some()
+                        || planted_faults::fault!(
+                            "holon-file-sync::a-write-that-found-no-file-counts-as-written",
+                            end.found_no_file,
+                            false
+                        );
                     let waits_for_path = (changes.iter()).any(|c| matches!(c, RecordChange::Record(r) if r.waits.iter().any(|wait| matches!(wait.row, Holder::FreePath(_)))));
                     let reached = Reached::of(run, &changes, &page_no, written, failed);
                     let reached = planted_faults::fault!(
@@ -3321,25 +4892,31 @@ impl FileSync {
                             (changes, after.store)
                         }
                     );
+                    let begun = run.begun.lock().expect("no panic holds it").clone();
                     let changes = Pending {
                         changes,
                         reached: BTreeMap::from([(key.clone(), reached)]),
                         notes,
-                        deleted: run.begun.lock().expect("no panic holds it").deleted.clone(),
+                        deleted: begun.deleted,
+                        written: begun.written,
                         ..Pending::default()
                     };
                     rows.extend(self.pending_rows(&key, changes, store));
                     for (file, page, next) in &ended {
-                        rows.extend(self.record_ends(file, page, next.as_ref()));
+                        if let Some(next) = next {
+                            self.copy_gets_the_page(file, next);
+                        }
+                        let next = next.as_ref().map(|r| &r.file);
+                        rows.extend(self.record_ends(file, page, next));
                     }
                     // After the ends: the page of an old record has this file
                     // now.
                     rows.extend(home.flatten());
                     if end.failed.is_some() {
-                        let wait = wait_row(&rows, self.at(RETRY_MS));
+                        let wait = wait_row(&rows, None);
                         rows.extend(wait);
                     } else if waits_for_path {
-                        rows.extend(wait_row(&rows, String::new()));
+                        rows.extend(wait_row(&rows, Some(String::new())));
                     }
                 }
             }
@@ -3351,9 +4928,9 @@ impl FileSync {
                     Some(path) => {
                         let page = super::page_id(&run.subject);
                         self.asked_paths.insert(page, path);
-                        "0".into()
+                        Some("0".into())
                     }
-                    None => self.at(RETRY_MS),
+                    None => None,
                 };
                 let wait = wait_row(&rows, until);
                 rows.extend(wait);
@@ -3404,6 +4981,10 @@ impl FileSync {
             ) || planted_faults::fault!(
                 "holon-file-sync::a-page-behind-a-placeholder-is-told-nothing",
                 gone && self.placeholders.contains(path),
+                false
+            ) || planted_faults::fault!(
+                "holon-file-sync::a-page-behind-a-file-that-went-with-all-is-told-nothing",
+                gone && self.gone_together.pages.contains_key(by),
                 false
             );
             by.as_str() != run.subject && !made_from_path(by) && (went || self.path_is_taken(end))
@@ -3497,6 +5078,35 @@ impl FileSync {
         }
     }
 
+    fn tail_wait(&mut self, key: &str, end: &JobEnd) {
+        let before = self.tail_waits.remove(&file_key(key));
+        let of_own_name = || {
+            let Some(DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown)) = &end.seen else {
+                panic!("{key} waits for its last lines without a text");
+            };
+            (shown.stamp, TextHash::of(&shown.text))
+        };
+        let waits = planted_faults::fault!(
+            "holon-file-sync::a-file-with-a-new-name-waits-for-its-last-lines-at-the-old-one",
+            end.tail_waits,
+            end.tail_waits.map(|_| of_own_name())
+        );
+        let Some((stamp, text)) = waits else {
+            return;
+        };
+        let now = ms(self.now.awake);
+        let same = before.filter(|b| (b.stamp, b.text) == (stamp, text));
+        self.tail_waits.insert(
+            file_key(key),
+            TailWait {
+                stamp,
+                text,
+                since: same.map_or(now, |b| b.since),
+                first: before.map_or(now, |b| b.first),
+            },
+        );
+    }
+
     /// The job's notes are a difference to the notes at its
     /// start; it goes onto the notes as they are now.
     fn notes_of_job(
@@ -3534,15 +5144,6 @@ impl FileSync {
             }
         }
         (rest, notes)
-    }
-}
-
-/// A mark that is no copy says something only about a line that still has one.
-fn learn(record: &mut FileRecord, marks: &BTreeMap<LineId, LineMark>) {
-    for (id, mark) in marks {
-        if *mark == LineMark::Copy || record.lines.contains_key(id) {
-            record.lines.insert(id.clone(), mark.clone());
-        }
     }
 }
 

@@ -888,6 +888,18 @@ impl LastSaves {
                     .filter(|w| !stands.contains(*w) && !in_copies.contains(*w))
                     .cloned()
                     .collect();
+                // Both sides had these words when the old window saved over
+                // them: the core sees an edit of a person.
+                let shown = |w: &String| {
+                    planted_faults::fault!(
+                        "holon-file-sync::judge-a-word-in-step-goes-under-an-old-window-that-holon-passed",
+                        last.over_in_step.contains(w),
+                        false
+                    )
+                };
+                let (in_step, missing): (BTreeSet<String>, BTreeSet<String>) =
+                    missing.into_iter().partition(shown);
+                used.over_in_step += u64::from(!in_step.is_empty());
                 if let Some(word) = missing.difference(&behind).next() {
                     return Err(format!(
                         "O9: {word} of an old buffer, typed in {id} that Holon changed, is in no kept copy: {notices:?}\n{saves:?}"
@@ -1263,6 +1275,45 @@ fn a_word_saved_again_needs_a_copy_unless_its_line_was_in_step() {
         assert_eq!(found.is_ok(), expected, "{bits}: {found:?}");
         if let Ok((.., used)) = found {
             assert_eq!(used.over_in_step, u64::from(again && !kept), "{bits}");
+        }
+    }
+}
+
+/// Program 1 opened the page before Holon changed the line. Program 0 read the
+/// word of Holon and typed w7 into its slot, then program 1 saves over w7.
+#[test]
+fn a_word_goes_under_a_window_that_holon_passed_only_when_both_sides_had_it() {
+    let page = |word: &str| format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n- {word} <<l2>>\n");
+    for bits in 0..8 {
+        let [in_page, synced, stored] = [1, 2, 4].map(|b| bits & b != 0);
+        let word = |there: bool| if there { "w7" } else { "w5" };
+        let step = in_step(&[page(word(synced))], &store_of_two_lines("w1", word(stored)));
+        let words = words_in(&format!("w1 {}", word(stored)));
+        let mut saves = LastSaves::default();
+        let mut save = |into, program, read: &str, new: &str, here: &str, passed: bool| {
+            let mut buf = buffer(program, "", "", "");
+            [buf.opened, buf.read, buf.text] = [read, read, new].map(page);
+            if passed {
+                buf.holon_since.insert(EntityUri::block("l2"));
+            }
+            saves.saved_in_step(into, &buf, &page(here), "", &words, &step);
+        };
+        save(Into::Slot { inode: 3 }, 0, "w5", "w7", "w5", false);
+        save(Into::Page, 1, "w2", "w4", word(in_page), true);
+        let none = BTreeSet::new();
+        let found = saves.check(
+            &none,
+            &BTreeSet::new(),
+            &store_of_two_lines("w1", "w4"),
+            &SimDisk::default(),
+            &[],
+            &BTreeSet::new(),
+        );
+        if in_page && synced && stored {
+            assert_eq!(found.map(|(.., used)| used.over_in_step), Ok(1));
+        } else {
+            let red = found.map(|_| ()).unwrap_err();
+            assert!(red.starts_with("O9: w7 of an old buffer"), "{bits}: {red}");
         }
     }
 }

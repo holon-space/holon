@@ -24,6 +24,7 @@ use crate::file_port::ListError;
 use crate::job::End;
 use crate::job::JobEnd;
 use crate::record::FileRecord;
+use crate::record::OpenWrite;
 use crate::types::FileKey;
 use crate::types::Reason;
 
@@ -100,7 +101,7 @@ impl FileSync {
             }
             self.complete(requests, &run, Vec::new());
             self.running.insert(id, run);
-            let proof = Vec::from_iter(self.proof_row());
+            let proof = self.proof_row();
             self.put_rows(requests, proof);
         }
     }
@@ -132,6 +133,7 @@ impl FileSync {
                 if run.transition.as_ref() == LOOK {
                     rows.extend(self.first_look_done(&super::file_key(&run.key)));
                 }
+                rows.extend(self.slot_of_a_hung_write(run));
                 if run.transition.as_ref() == FOLLOW {
                     rows.push(planted_faults::fault!(
                         "holon-file-sync::a-follow-that-hangs-is-owed-by-the-next-record-of-its-path",
@@ -187,6 +189,37 @@ impl FileSync {
         }
     }
 
+    /// Nobody told what came off, but its text can be in the slot already.
+    fn slot_of_a_hung_write(&mut self, run: &Running) -> Vec<Row> {
+        let opened = run.opened.lock().expect("no panic holds it").clone();
+        let row = opened.and_then(|record| super::row_of_open_write(&record, self.now, self.format));
+        let Some(row) = planted_faults::fault!(
+            "holon-file-sync::a-text-that-came-off-in-a-write-that-hangs-is-not-looked-at",
+            row,
+            None
+        ) else {
+            return Vec::new();
+        };
+        self.slot_in(row.clone());
+        let mut rows = self.slot_rows(&row, None);
+        for (place, _, c) in &mut rows {
+            // Only its hash tells the text of a person from the one of Holon.
+            if *place == SLOT {
+                *c = with(c.clone(), [("look_text", flag(true))]);
+            }
+        }
+        rows
+    }
+
+    /// The write that hangs and has this slot.
+    pub(super) fn hung_write_into(&self, slot: &str) -> Option<OpenWrite> {
+        self.running.values().filter(|run| run.hung).find_map(|run| {
+            let opened = run.opened.lock().expect("no panic holds it");
+            let write = opened.as_ref()?.open_write.as_ref()?;
+            (write.slot.0 == slot).then(|| write.clone())
+        })
+    }
+
     /// The end of an effect after its time limit.
     pub(super) fn late_end(
         &mut self,
@@ -230,7 +263,15 @@ impl FileSync {
                 });
                 // Its pool is back, and `Hangs` of a first write does not hold
                 // the new file: only `Unsaved` keeps a job from starting here.
-                rows.sort_by_key(|(place, _, _)| *place != UNSAVED);
+                // A new proof is owed before a row lets a page go on the old one.
+                let owes_proof = |place: &str| {
+                    planted_faults::fault!(
+                        "holon-file-sync::a-late-end-lets-a-page-go-before-it-owes-a-listing",
+                        matches!(place, LAST_LEFT | PROOF_OWED),
+                        false
+                    )
+                };
+                rows.sort_by_key(|(place, _, _)| *place != UNSAVED && !owes_proof(*place));
                 rows.push(free(key));
                 rows
             }

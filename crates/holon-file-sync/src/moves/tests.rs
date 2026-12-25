@@ -22,6 +22,7 @@ use crate::record::Refusal;
 use crate::record::TakenText;
 use crate::record::Wait;
 use crate::store_port::StoreVersion;
+use crate::types::WallTime;
 
 const A: usize = 0;
 const B: usize = 1;
@@ -77,6 +78,12 @@ const TWO: &[&[Step]] = &[
     &[Read(A), Write(A), Read(B)],
     &[Read(B), Write(B), Read(A)],
 ];
+/// A paste that waits is no move any more.
+const LATER: &[&[Step]] = &[
+    &[Seconds(30), Read(C), Read(A), Read(B)],
+    &[Read(C), Seconds(30), Read(A), Read(C)],
+    &[Read(A), Read(B), Seconds(30), Read(C)],
+];
 const THREE: &[&[Step]] = &[
     &[Read(A), Read(B), Read(C)],
     &[Read(A), Read(C), Read(B)],
@@ -102,6 +109,66 @@ const CASES: &[Case] = &[
         steps: &[Save(A, ""), Save(B, "z x=two")],
         orders: TWO,
         pages: ["", "z x=two", ""],
+        also: &[],
+    },
+    Case {
+        name: "a paste is read, Holon moves its line, and the cut is read after that",
+        start: ["x=one", "z", "w"],
+        steps: &[
+            Save(C, "w x=one"),
+            Read(C),
+            Save(A, ""),
+            Holon(["", "z x=one", "w"]),
+            Read(A),
+            Write(B),
+        ],
+        orders: LATER,
+        pages: ["", "z x=one", "w"],
+        also: &[],
+    },
+    Case {
+        name: "an edited paste is read, Holon moves its line, and the cut is read after that",
+        start: ["x=one", "z", "w"],
+        steps: &[
+            Save(C, "w x=two"),
+            Read(C),
+            Save(A, ""),
+            Holon(["", "z x=one", "w"]),
+            Read(A),
+            Write(B),
+        ],
+        orders: LATER,
+        pages: ["", "z x=two", "w"],
+        also: &[],
+    },
+    Case {
+        name: "a paste goes again after Holon moved its line and the cut was read",
+        start: ["x", "z", "w"],
+        steps: &[
+            Save(C, "w x"),
+            Read(C),
+            Save(A, ""),
+            Holon(["", "z x", "w"]),
+            Read(A),
+            Write(B),
+            Save(C, "w"),
+        ],
+        orders: LATER,
+        pages: ["", "z x", "w"],
+        also: &["note put back x"],
+    },
+    Case {
+        name: "a copy is read, and Holon moves its line and writes the old file",
+        start: ["x", "z", "w"],
+        steps: &[
+            Save(C, "w x"),
+            Read(C),
+            Holon(["", "z x", "w"]),
+            Write(A),
+            Write(B),
+        ],
+        orders: LATER,
+        pages: ["", "z x", "w copy=x"],
         also: &[],
     },
     Case {
@@ -131,7 +198,7 @@ const CASES: &[Case] = &[
         ],
         orders: TWO,
         pages: ["", "z x=new", ""],
-        also: &["note old text x"],
+        also: &["note old text x", "kept x=old"],
     },
     Case {
         name: "a changed paste of a line that Holon set back",
@@ -162,6 +229,14 @@ const CASES: &[Case] = &[
         orders: TWO,
         pages: ["", "x", "p"],
         also: &[],
+    },
+    Case {
+        name: "Holon moves the line above a deleted one before the deletion lands",
+        start: ["x=one .c", "z", ""],
+        steps: &[Save(A, "x=one"), ReadBeside(A, ["", "z x=one .c", ""])],
+        orders: TWO,
+        pages: ["", "z x=one .c", ""],
+        also: &["note put back c"],
     },
     // A line that two files show.
     Case {
@@ -1014,7 +1089,7 @@ const CASES: &[Case] = &[
         ],
         orders: TWO,
         pages: ["x .y", "", ""],
-        also: &["note life y"],
+        also: &[],
     },
     Case {
         name: "an open write that names a line deleted since, after a stop",
@@ -1030,7 +1105,7 @@ const CASES: &[Case] = &[
         ],
         orders: TWO,
         pages: ["x .y", "", ""],
-        also: &["note life y"],
+        also: &[],
     },
     Case {
         name: "a last sync that names a line deleted since",
@@ -1046,7 +1121,7 @@ const CASES: &[Case] = &[
         ],
         orders: TWO,
         pages: ["x .y", "", ""],
-        also: &["note life y"],
+        also: &[],
     },
     Case {
         name: "two open writes that name a line deleted since, pasted into the first",
@@ -1066,7 +1141,7 @@ const CASES: &[Case] = &[
         ],
         orders: THREE,
         pages: ["x .y", "", "w"],
-        also: &["note life y"],
+        also: &[],
     },
     Case {
         name: "two open writes that name a line deleted since, pasted into the second",
@@ -1086,7 +1161,7 @@ const CASES: &[Case] = &[
         ],
         orders: THREE,
         pages: ["x", "", "w .y"],
-        also: &["note life y"],
+        also: &[],
     },
     Case {
         name: "a last sync that names a line deleted since, after a stop",
@@ -1102,7 +1177,7 @@ const CASES: &[Case] = &[
         ],
         orders: TWO,
         pages: ["x .y", "", ""],
-        also: &["note life y"],
+        also: &[],
     },
     Case {
         name: "two open writes that name a line deleted since, after a stop, pasted into the first",
@@ -1122,7 +1197,7 @@ const CASES: &[Case] = &[
         ],
         orders: THREE,
         pages: ["x .y", "", "w"],
-        also: &["note life y"],
+        also: &[],
     },
     Case {
         name: "two open writes that name a line deleted since, after a stop, pasted into the second",
@@ -1142,7 +1217,7 @@ const CASES: &[Case] = &[
         ],
         orders: THREE,
         pages: ["x", "", "w .y"],
-        also: &["note life y"],
+        also: &[],
     },
     Case {
         name: "a last sync that names a line deleted since, after a stop before the store change",
@@ -1292,6 +1367,24 @@ const CASES: &[Case] = &[
         orders: TWO,
         pages: ["x .c", "z", ""],
         also: &["note put back x"],
+    },
+    Case {
+        name: "a line cut from two files in turn, and pasted into a third one",
+        start: ["x", "z", ""],
+        steps: &[
+            Save(A, ""),
+            Save(B, "z x"),
+            Read(B),
+            Save(B, "z"),
+            Read(B),
+            Seconds(30),
+            Read(B),
+            Read(A),
+            Save(C, "x"),
+        ],
+        orders: &[&[Read(C)]],
+        pages: ["", "z", "x"],
+        also: &[],
     },
 ];
 
@@ -1546,9 +1639,11 @@ pub(crate) struct World {
     pub disks: [Disk; 3],
     pub store: Vec<Text>,
     pub deleted: BTreeSet<LineId>,
+    /// Those of `deleted` that no file took away.
+    pub deleted_by_holon: BTreeSet<LineId>,
     /// What the jobs saved about deleted lines; the plan alone saves nothing.
     pub hidden: BTreeMap<LineId, Hidden>,
-    pub slots: Vec<Text>,
+    pub slots: Vec<(Text, BTreeSet<LineId>)>,
     pub now: Duration,
     /// Kept copies and notes.
     pub told: BTreeSet<String>,
@@ -1584,7 +1679,10 @@ pub(crate) fn told(note: &LineNote) -> String {
             line,
         ),
         LineNote::OldTitle { .. } => unreachable!("no file has a new name"),
-        LineNote::Lacking { .. } => unreachable!("a move names one line"),
+        LineNote::Lacking { lines, .. } => {
+            let names: Vec<_> = lines.iter().map(name).collect();
+            return format!("note lacking {}", names.join(" "));
+        }
         LineNote::MovedTo { .. } => unreachable!("all pages are in one document"),
     };
     format!("note {what} {}", name(line))
@@ -1648,6 +1746,7 @@ impl World {
             disks: [disk(A), disk(B), disk(C)],
             store,
             deleted: BTreeSet::new(),
+            deleted_by_holon: BTreeSet::new(),
             hidden: BTreeMap::new(),
             slots: Vec::new(),
             now: Duration::ZERO,
@@ -1676,7 +1775,8 @@ impl World {
             WriteStopped(f) => self.write(f, true),
             FileGone(f) => {
                 let page = vec![self.disks[f].base[0].clone()];
-                self.slots.push(self.disks[f].base.clone());
+                let copies = waiting_copies(&self.disks[f].marks);
+                self.slots.push((self.disks[f].base.clone(), copies));
                 self.disks[f] = Disk {
                     text: page.clone(),
                     refused: false,
@@ -1714,10 +1814,12 @@ impl World {
             store.iter().flatten().map(|b| b.block.id.clone()).collect()
         };
         let before = ids(&self.store);
+        self.deleted_by_holon.extend(before.clone());
         self.store = (0..3).map(|p| parse(p, pages[p]).0).collect();
         let now = ids(&self.store);
         self.deleted.extend(before);
         self.deleted.retain(|id| !now.contains(id));
+        self.deleted_by_holon.retain(|id| !now.contains(id));
     }
 
     fn view(&self, f: usize) -> StoreView {
@@ -1794,6 +1896,7 @@ impl World {
                 .iter()
                 .any(|b| text.has(&b.block.id))
         });
+        let nothing = BTreeSet::new();
         let holders: Vec<Holder<'_>> = others
             .iter()
             .map(|&g| {
@@ -1808,25 +1911,41 @@ impl World {
                     },
                     base: Side::new(&bases[g]),
                     open: Side::new(d.open.as_deref().unwrap_or_default()),
+                    taken_out: &nothing,
+                    silent: false,
                     marks: &d.marks,
+                    in_doubt: false,
+                    by_user: false,
                 }
             })
             .collect();
-        let slots: Vec<Side<'_>> = self.slots.iter().map(|s| Side::new(s)).collect();
+        let slots: Vec<SlotText<'_>> = (self.slots.iter())
+            .map(|(text, copies)| SlotText {
+                text: Side::new(text),
+                copies,
+                cut: const { &BTreeSet::new() },
+            })
+            .collect();
         let b = Between {
             moved_off: &[],
+            whole_base: &[],
+            shown_store: &|_| None,
             is_layout: &|_| false,
             stays: &|_| false,
+            cut_under_write: &|_, _| false,
             file: &self.keys[f],
             page: &self.pages[f],
             text,
             base: Side::new(&bases[f]),
             open: Side::new(disk.open.as_deref().unwrap_or_default()),
             marks: &disk.marks,
+            in_doubt: false,
+            by_user: false,
             holders: &holders,
             rows: &[],
             slots: &slots,
             view: &view,
+            written: &[],
             waited: self.now - disk.marked,
         };
         let fates = fates(&b);
@@ -1960,7 +2079,7 @@ impl World {
                     let (_, held) = held.as_ref().expect("it lives on another page");
                     three_way(
                         line,
-                        (b.base.by_id.get(id).or(b.open.by_id.get(id))).copied(),
+                        synced(&b.base, b.marks, id).or(b.open.by_id.get(id).copied()),
                         held,
                         &mut said,
                         &mut put,
@@ -1968,15 +2087,23 @@ impl World {
                 }
                 Fate::MovedHere | Fate::CopyIsLine => match &held {
                     None => {
-                        said.push(told(&life));
+                        if self.deleted_by_holon.contains(id) {
+                            said.push(told(&life));
+                        }
                         put(create(id));
                     }
                     Some((_, held)) => {
                         if !same(line, held) {
                             match pasted(line, Some(held), &copied) {
                                 Pasted::Same(_) => {}
-                                Pasted::Old(_) if b.untyped(line) => {}
-                                Pasted::Old(_) => said.push(told(&old_text)),
+                                Pasted::Old(_) => match super::old_text(&b, &fates, line, held) {
+                                    OldText::ToldAsPutBack | OldText::Joined => {}
+                                    OldText::Noted => said.push(told(&old_text)),
+                                    OldText::Kept => {
+                                        said.push(told(&old_text));
+                                        said.push(kept(line));
+                                    }
+                                },
                                 Pasted::Edited(_) => put(set_text(line)),
                                 Pasted::BothChanged => {
                                     said.push(told(&old_text));
@@ -2139,6 +2266,7 @@ impl World {
             .extend(before.iter().flatten().map(|b| b.block.id.clone()));
         let store = &self.store;
         self.deleted.retain(|id| find(store, id).is_none());
+        self.deleted_by_holon.retain(|id| find(store, id).is_none());
         self.told.extend(plan.told);
         if stops {
             return;
@@ -2214,11 +2342,26 @@ impl World {
             .collect();
         let disk = &mut self.disks[f];
         if new != disk.text {
-            self.slots.push(disk.base.clone());
+            let copies = waiting_copies(&disk.marks);
+            self.slots.push((disk.base.clone(), copies));
             disk.text = new.clone();
             if stops {
                 disk.open = Some(new);
                 return;
+            }
+        }
+        // As the job of a write saves it, from its last sync.
+        for b in &disk.base[1..] {
+            let line = &b.block.id;
+            if self.deleted_by_holon.contains(line) {
+                let row = Hidden {
+                    moved_off: Vec::new(),
+                    back: false,
+                    line: line.clone(),
+                    fields: Vec::new(),
+                    at: WallTime(0),
+                };
+                self.hidden.insert(line.clone(), row);
             }
         }
         disk.marks = marks;
@@ -2252,4 +2395,223 @@ impl World {
         }
         ([A, B, C].map(|p| show(&self.store[p])), also)
     }
+}
+
+/// A git switch there and back, in the job that gives the line back to its
+/// file: the store has it on page A with the text of the other branch. All
+/// states that the record of A can have, not drawn ones.
+#[test]
+fn a_line_that_comes_back_with_a_git_switch_keeps_each_word() {
+    /// The record of A, when its take-in wrote "w2".
+    enum Record {
+        Saved,
+        /// Its save waits. `told`: with [`Between::written`].
+        Waits {
+            told: bool,
+        },
+        /// The take-in was stopped before its save.
+        Stopped,
+        /// A later take-in read A without the line, so only the slot has its
+        /// text. `waits`: the line waits for its new file.
+        Cut {
+            waits: bool,
+        },
+    }
+    let with = |mut blocks: Text, words: &str| {
+        blocks[1].block.content = words.to_string();
+        blocks
+    };
+    let pages = [parse(A, "x").0, parse(B, "x").0];
+    let (page_a, page_b) = (pages[A][0].block.id.clone(), pages[B][0].block.id.clone());
+    let x = pages[A][1].block.id.clone();
+    let keys = ["a.org", "b.org"].map(|key| FileKey::parse(key).unwrap());
+    let end = |held: &str, words: &str, copy: bool, by_user: bool, record: Record| {
+        let (stored, file) = (with(pages[A].clone(), held), with(pages[B].clone(), words));
+        let marks: Marks = copy.then(|| (x.clone(), LineMark::Copy)).into_iter().collect();
+        let cut = vec![pages[A][0].clone()];
+        let saved = with(pages[A].clone(), "w2");
+        let old = with(pages[A].clone(), words);
+        let written = match record {
+            Record::Waits { told: true } => vec![saved[1].clone()],
+            _ => Vec::new(),
+        };
+        let base = match record {
+            Record::Cut { .. } => vec![file[0].clone()],
+            _ => last_sync(&file, &marks),
+        };
+        let waiting = match record {
+            Record::Cut { waits: true } => {
+                let mark = LineMark::Waits {
+                    was: Some(Box::new(old[1].clone())),
+                    left: None,
+                    with_file: false,
+                    original: None,
+                };
+                Marks::from([(x.clone(), mark)])
+            }
+            _ => Marks::new(),
+        };
+        let holders = [Holder {
+            file: &keys[A],
+            page: &page_a,
+            now: HolderNow::Text(Side::new(&cut)),
+            base: Side::new(match record {
+                Record::Saved => &saved,
+                Record::Waits { .. } | Record::Stopped => &old,
+                Record::Cut { .. } => &cut,
+            }),
+            open: Side::new(&[]),
+            marks: &waiting,
+            in_doubt: matches!(record, Record::Stopped),
+            by_user,
+            taken_out: const { &BTreeSet::new() },
+            silent: false,
+        }];
+        let copies = BTreeSet::new();
+        let slots = [SlotText {
+            text: Side::new(&old),
+            copies: &copies,
+            cut: const { &BTreeSet::new() },
+        }];
+        let loaded = |blocks: &Text| PageView::Loaded {
+            doc: StoreDoc::Global,
+            mount: None,
+            above: Vec::new(),
+            blocks: blocks.clone(),
+            below: Vec::new(),
+        };
+        let elsewhere = LineNow::Elsewhere {
+            page: page_a.clone(),
+            block: Box::new(stored[1].clone()),
+        };
+        let view = StoreView {
+            pages: vec![loaded(&vec![pages[B][0].clone()]), loaded(&stored)],
+            lines: BTreeMap::from([(x.clone(), elsewhere)]),
+            version: StoreVersion(String::new()),
+            holds: Vec::new(),
+            older_than_known: false,
+        };
+        let b = Between {
+            file: &keys[B],
+            page: &page_b,
+            text: Side::new(&file),
+            base: Side::new(&base),
+            moved_off: &[],
+            whole_base: &[],
+            open: Side::new(&[]),
+            marks: &marks,
+            in_doubt: false,
+            by_user: false,
+            holders: &holders,
+            rows: &[],
+            slots: &slots,
+            view: &view,
+            written: &written,
+            waited: Duration::ZERO,
+            stays: &|_| false,
+            cut_under_write: &|_, _| false,
+            shown_store: &|_| None,
+            is_layout: &|_| false,
+        };
+        let fates = fates(&b);
+        assert_eq!(fates[&x], Fate::MovedHere);
+        match pasted(&file[1], Some(&stored[1]), &copied(&b)) {
+            Pasted::Edited(_) => "the file".to_string(),
+            Pasted::BothChanged => "both".to_string(),
+            Pasted::Old(_) => format!("{:?}", old_text(&b, &fates, &file[1], &stored[1])),
+            Pasted::Same(_) => "the store".to_string(),
+            other => format!("{other:?}"),
+        }
+    };
+    for copy in [false, true] {
+        assert_eq!(end("w2", "w2 w7", copy, true, Record::Saved), "the file", "{copy}");
+        // Holon wrote the text of A.
+        let old = if copy { "Kept" } else { "ToldAsPutBack" };
+        assert_eq!(end("w2", "w2 w7", copy, false, Record::Saved), old, "{copy}");
+        // A word was typed in Holon since, or the file lacks a saved word.
+        assert_eq!(end("w2 w9", "w2 w7", copy, true, Record::Saved), "both", "{copy}");
+        assert_eq!(end("w2", "w7", copy, true, Record::Saved), "both", "{copy}");
+    }
+    // Each word of the file is in the store.
+    assert_eq!(end("w2 w9", "w9", true, true, Record::Saved), "Noted");
+    assert_eq!(end("w2 w9", "w9", true, false, Record::Saved), "Noted");
+    // The text of A before its take-in, while the save of that take-in waits.
+    let waits = |held: &str, told| end(held, "w2 w7", true, true, Record::Waits { told });
+    assert_eq!(waits("w2", true), "the file");
+    assert_eq!(waits("w2 w9", true), "both");
+    // The store change did not land yet.
+    assert_eq!(waits("w2 w7 w9", true), "the store");
+    // Holon typed, and no take-in ran.
+    assert_eq!(waits("w2 w9", false), "the store");
+    for copy in [false, true] {
+        let stopped = |held: &str| end(held, "w2 w7", copy, false, Record::Stopped);
+        assert_eq!(stopped("w2"), "the file", "{copy}");
+        assert_eq!(stopped("w2 w9"), "both", "{copy}");
+        assert_eq!(stopped("w2 w7 w9"), "the store", "{copy}");
+    }
+    let cut = |held: &str, waits| end(held, "w2 w7", false, true, Record::Cut { waits });
+    assert_eq!(cut("w2 w8", false), "Kept");
+    assert_eq!(cut("w2", false), "Kept");
+    // The store has each word of the slot.
+    assert_eq!(cut("w2 w7", false), "the store");
+    assert_eq!(cut("w8 w2 w7", false), "the store");
+    // The text is the last sync of A until the cut: Holon typed over it.
+    assert_eq!(cut("w2 w8", true), "the store");
+}
+
+/// A fixed table: each row is one ruling, and the drawn cases of
+/// `property.rs` and of the test world reach the same rule.
+#[test]
+fn the_newest_known_text_stands_only_when_no_other_save_has_the_line() {
+    let x = id("x");
+    let with = |words: &str| {
+        let mut line = parse(A, "x").0.remove(1);
+        line.block.content = words.to_string();
+        line
+    };
+    // The line of the file is "w1 w2", as in the last sync of another file.
+    let end = |held: &str, own: Option<(&str, bool)>, saved: Option<&str>| {
+        let (line, held) = (with("w1 w2"), with(held));
+        let own_text = own.map(|(words, _)| with(words));
+        let saved = saved.map(with);
+        let copied = Copied {
+            sync_in_doubt: false,
+            own: own_text.iter().map(|text| (&x, text)).collect(),
+            others: vec![BTreeMap::from([(&x, &line)])],
+            waited: BTreeMap::new(),
+            still_shown: BTreeSet::new(),
+            with_file: BTreeSet::new(),
+            in_doubt: Vec::new(),
+            by_user: saved.iter().map(|text| (&x, text)).collect(),
+            own_by_user: own.is_some_and(|(_, by_user)| by_user),
+            synced: BTreeSet::from([&x]),
+            back_from_slot: BTreeSet::new(),
+            went_from_here: BTreeMap::new(),
+            is_layout: &|_| false,
+        };
+        match pasted(&line, Some(&held), &copied) {
+            Pasted::Same(_) => "same",
+            Pasted::Old(_) => "old",
+            Pasted::Edited(_) => "the file",
+            Pasted::BothChanged => "both",
+            Pasted::NoBase => "no base",
+        }
+    };
+    let (user, holon) = (true, false);
+    // A git switch there and back, and nobody typed: the file stands.
+    assert_eq!(end("w1", Some(("w1", user)), None), "the file");
+    assert_eq!(end("w1", None, Some("w1")), "the file");
+    assert_eq!(end("w1", Some(("w1 w2", user)), Some("w1")), "the file");
+    // Holon got a word between.
+    assert_eq!(end("w1 w3", Some(("w1", user)), None), "both");
+    assert_eq!(end("w1 w3", None, Some("w1")), "both");
+    assert_eq!(end("w1 w3", Some(("w1 w2", user)), Some("w1")), "both");
+    // Holon wrote the other text: nobody knows who took the word off.
+    assert_eq!(end("w1", Some(("w1", holon)), None), "old");
+    // Nobody saved another text, so the user of Holon took the word off.
+    assert_eq!(end("w1", None, None), "same");
+    assert_eq!(end("w1", Some(("w1 w2", user)), None), "same");
+    assert_eq!(end("w1", Some(("w1", user)), Some("w1 w2")), "same");
+    // The store has each word.
+    assert_eq!(end("w3 w1 w2", Some(("w1", user)), Some("w1")), "same");
 }

@@ -69,6 +69,7 @@ use super::page_deleted::Left;
 use super::page_deleted::RemovalSeen;
 use super::records::SimRecords;
 use super::sides::Rows;
+use super::second::Second;
 use super::store::Damage;
 use super::store::SimStore;
 use super::store::Told;
@@ -123,6 +124,8 @@ const STEP_GUARD: usize = 1_500;
 /// The longest awake time to a rest, whatever failed before. The slow listing
 /// comes several times in it.
 const LONGEST_REST: Duration = Duration::from_secs(3600);
+
+pub const NEW_EMPTY_PAGE: &str = "an empty file without a record is a new page, the case ends";
 
 /// How long the shell waits for a core that was told to stop.
 const STOP_LIMIT: Duration = Duration::from_secs(10);
@@ -528,6 +531,10 @@ pub struct World<'a> {
     marked: Option<Doubt>,
     /// The take-in after such a one read another text.
     pub doubt_used: bool,
+    /// Two take-ins had no known end before the one that ended the doubt.
+    pub two_in_doubt: bool,
+    /// The take-in whose mark made the doubt [`Doubt::NotKnown`].
+    second_in_doubt: Option<EffectId>,
     /// Lines that Holon brought back while such a take-in had deleted them,
     /// with the take-in that ran then.
     pub deleted_again: Vec<(EntityUri, Option<EffectId>)>,
@@ -589,6 +596,9 @@ pub struct World<'a> {
     pub back_unlisted: bool,
     /// A program took the file away and makes it again.
     pub half_saved: bool,
+    /// At a rest the page file was empty and had no record: nobody writes it
+    /// again, so it is a new page, and this world knows no other page.
+    pub new_empty_page: bool,
     /// Saves of the records that failed because the vault folder was gone.
     pub saves_without_folder: u64,
     /// Broken rules that the world saw while it ended calls.
@@ -712,6 +722,7 @@ pub struct World<'a> {
     after_done: bool,
     /// An `apply_decided` ended without a store change since the last rest.
     decided_none: bool,
+    second: Option<Second>,
 }
 
 impl<'a> World<'a> {
@@ -752,6 +763,8 @@ impl<'a> World<'a> {
             made: BTreeMap::new(),
             marked: None,
             doubt_used: false,
+            two_in_doubt: false,
+            second_in_doubt: None,
             deleted_again: Vec::new(),
             pasted_deleted: Vec::new(),
             mark_forgotten: false,
@@ -836,13 +849,22 @@ impl<'a> World<'a> {
             listed: false,
             back_unlisted: false,
             half_saved: false,
+            new_empty_page: false,
             saves_without_folder: 0,
             violations: Vec::new(),
             trace: Vec::new(),
             parked: Vec::new(),
             after_done: false,
             decided_none: false,
+            second: None,
         }
+    }
+
+    /// From the first start on a second known file stands in the vault.
+    pub fn add_second(&mut self) {
+        let second = Second::new(self.store.mem.version_text());
+        self.disk.second = Some(second.on_disk());
+        self.second = Some(second);
     }
 
     pub fn start(&mut self) {
@@ -867,11 +889,12 @@ impl<'a> World<'a> {
         self.start_read = left.deleted.then(BTreeSet::new);
         // Without the folder the load is an error, and the shell tries again.
         (self.disk.folder_gone, self.back_unlisted) = (false, false);
-        let loaded = self
+        let mut loaded = self
             .records
             .load(&self.disk.slot_texts())
             .expect("the world record store loads");
         self.loaded_records |= !(loaded.files.is_empty() && loaded.no_file.is_empty());
+        (loaded.files).extend(self.second.as_ref().map(|s| s.record.clone()));
         let (core, effects) = FileSync::start(loaded, super::property::format(), self.now);
         self.core = Some(core);
         self.spawn(effects);
@@ -896,6 +919,7 @@ impl<'a> World<'a> {
             _ => None,
         });
         self.in_doubt = self.in_doubt.take().or(self.marked.clone());
+        self.second_in_doubt = None;
         self.parked.clear();
         self.hung.clear();
         self.came.crash();
@@ -926,21 +950,30 @@ impl<'a> World<'a> {
         }
         self.core = None;
         self.inbox.clear();
+        self.came.clock_starts_again();
         self.now.awake = Duration::ZERO;
         self.file_went_at = Duration::ZERO;
     }
 
     fn spawn(&mut self, effects: Vec<Effect>) {
         for effect in effects {
+            let id = effect.id;
+            if let (Work::Job(job), Some(second)) = (&effect.work, &self.second)
+                && second.has_job(job)
+            {
+                let running = Box::pin(carry_out(effect, self.ports));
+                self.running.push((id, false, running));
+                continue;
+            }
             if let Work::Job(job) = &effect.work {
                 self.counts.add(format!("job {}", job_name(job)));
                 self.trace.push(format!("  -> job {}", job_name(job)));
+                self.came.job_began(id, job, self.now.awake);
                 self.write_not_read.job(job);
                 if !matches!(job, Job::TakeSlot(_)) && !self.needed_by_gone_file(job) {
                     self.jobs += 1;
                 }
             }
-            let id = effect.id;
             if let Work::Job(Job::Answer(asked, answer)) = &effect.work {
                 self.answer_work.insert(id, (asked.clone(), answer.clone()));
                 self.answer_jobs.push(id);
@@ -1003,10 +1036,11 @@ impl<'a> World<'a> {
                     Poll::Pending => true,
                 }
             });
+            let answered = self.answer_second();
             for id in self.hub.open_ids() {
                 self.came.asked(id, self.hub.holds(id), self.now.awake);
             }
-            if ended.is_empty() {
+            if ended.is_empty() && !answered {
                 self.note_opened();
                 return;
             }
@@ -1016,10 +1050,33 @@ impl<'a> World<'a> {
                     self.answers_waiting.retain(|waits| *waits != done);
                 }
                 self.take_in_ended(id);
+                self.came.job_ended(id);
                 self.slot_work.remove(&id);
                 self.step(Event::Ended(id, end));
             }
         }
+    }
+
+    /// Ends the open calls about the second file. True when there was one.
+    fn answer_second(&mut self) -> bool {
+        let Some(second) = &self.second else {
+            return false;
+        };
+        let mut answered = false;
+        for id in self.hub.open_ids() {
+            if !self.hub.open_matches(id, |call| second.is_asked(call)) {
+                continue;
+            }
+            let call = self.hub.take(id);
+            match second.answer(call, &self.disk, &mut self.store) {
+                Ok(reply) => {
+                    self.hub.end(id, reply);
+                    answered = true;
+                }
+                Err(rest) => self.hub.put_back(id, rest),
+            }
+        }
+        answered
     }
 
     fn note_opened(&mut self) {
@@ -1226,7 +1283,20 @@ impl<'a> World<'a> {
         let words = |name: &str| self.disk.text(name).map(words_in).unwrap_or_default();
         self.records.lost_slot_rows.contains(slot)
             || self.records.rows_gone.contains(slot)
-                && !words(&slot.0).is_subset(&words(super::case::FILE))
+                && (!words(&slot.0).is_subset(&words(super::case::FILE))
+                    || self.has_another_title(slot))
+    }
+
+    /// The core cannot know that no person typed the title in the slot.
+    pub fn has_another_title(&self, slot: &SlotName) -> bool {
+        let title = |name: &str| read_outline(self.disk.text(name)?).ok()?.title;
+        planted_faults::fault!(
+            "holon-file-sync::judge-a-title-that-only-a-slot-without-its-row-has-is-no-value",
+            title(super::case::FILE)
+                .zip(title(&slot.0))
+                .is_some_and(|(file, slot)| file != slot),
+            false
+        )
     }
 
     fn shows_deletion(&self, reply: &Reply) -> bool {
@@ -1284,6 +1354,17 @@ impl<'a> World<'a> {
             || self.not_told.as_deref().is_some_and(lacks)
     }
 
+    /// The start lost the last records, and `text` is the base of the record
+    /// that it read: the core sees no change in it.
+    pub fn start_base_again(&self, text: &str) -> bool {
+        let older = self.records.went_back && self.ended_after_base;
+        planted_faults::fault!(
+            "holon-file-sync::judge-the-text-of-an-older-record-is-an-edit",
+            older && self.start_base.as_deref() == Some(text),
+            false
+        )
+    }
+
     /// The last sync, when the core surely knows it.
     pub fn sure_base(&self) -> Option<&str> {
         self.bases
@@ -1306,10 +1387,14 @@ impl<'a> World<'a> {
         self.bases.push(text);
     }
 
-    fn doubt(&mut self, text: Option<String>) {
+    fn doubt(&mut self, text: Option<String>, by: Option<EffectId>) {
         let Some(text) = text else { return };
         self.in_doubt = Some(match self.in_doubt.take() {
-            Some(old) if old.of_another(Some(&text)) => Doubt::NotKnown,
+            Some(Doubt::NotKnown) => Doubt::NotKnown,
+            Some(old) if old.of_another(Some(&text)) => {
+                self.second_in_doubt = by;
+                Doubt::NotKnown
+            }
             _ => Doubt::Known(text),
         });
         self.marked = self.in_doubt.clone();
@@ -1364,8 +1449,8 @@ impl<'a> World<'a> {
             match change {
                 RecordChange::Mark { .. } => {
                     let read = self.take_ins.iter().find(|t| t.calls.contains(&call));
-                    let text = read.and_then(|t| t.read.clone());
-                    self.doubt(text);
+                    let (text, by) = (read.and_then(|t| t.read.clone()), read.map(|t| t.effect));
+                    self.doubt(text, by);
                     self.mark_saved = true;
                 }
                 RecordChange::Record(r) if r.file == self.file && r.being_taken_in.is_none() => {
@@ -1374,10 +1459,8 @@ impl<'a> World<'a> {
                     self.unsaved.record_saved();
                     self.marked = None;
                     let read = self.taken_in.clone();
-                    self.doubt_used |= self
-                        .in_doubt
-                        .take()
-                        .is_some_and(|d| d.of_another(read.as_ref()));
+                    let by = self.take_ins.iter().find(|t| t.calls.contains(&call));
+                    self.doubt_ends(read.as_ref(), by.map(|t| t.effect));
                 }
                 _ => {}
             }
@@ -1462,10 +1545,21 @@ impl<'a> World<'a> {
         self.deleted_again.retain(|(_, during)| *during != Some(id));
         self.pasted_deleted
             .retain(|(_, during)| *during != Some(id));
-        self.doubt_used |= self
-            .in_doubt
-            .take()
-            .is_some_and(|d| d.of_another(Some(&read)));
+        self.doubt_ends(Some(&read), Some(id));
+    }
+
+    /// The take-in `by` has a known end, so its own text is in no doubt.
+    fn doubt_ends(&mut self, read: Option<&String>, by: Option<EffectId>) {
+        if let Some(doubt) = self.in_doubt.take() {
+            let own = by.is_some() && self.second_in_doubt == by;
+            let own = planted_faults::fault!(
+                "holon-file-sync::judge-a-take-in-with-a-known-end-is-in-doubt",
+                own,
+                false
+            );
+            self.two_in_doubt = doubt == Doubt::NotKnown && !own;
+            self.doubt_used |= doubt.of_another(read);
+        }
     }
 
     pub fn step(&mut self, event: Event) {
@@ -1564,7 +1658,7 @@ impl<'a> World<'a> {
     }
 
     fn held_back(&self) -> bool {
-        self.away_in_a_save() || self.emptied_without_record()
+        self.away_in_a_save() || (self.emptied_without_record() && !self.new_empty_page)
     }
 
     /// The saves that wait: the saves of one store land in the order of their
@@ -1716,8 +1810,8 @@ impl<'a> World<'a> {
             seen.clean = false;
             // The job can pass its limit.
             if matches!(fault, Fault::Hang | Fault::Late) {
-                let text = seen.read.clone();
-                self.doubt(text);
+                let (text, by) = (seen.read.clone(), seen.effect);
+                self.doubt(text, Some(by));
             }
         }
         // Its end does not count as an answer that did something.
@@ -2417,6 +2511,10 @@ impl<'a> World<'a> {
         true
     }
 
+    pub fn touched_from_outside(&mut self) {
+        self.inbox.push(Outside::Touched(self.file.clone()));
+    }
+
     pub fn count_jobs_from_here(&mut self) {
         self.jobs = 0;
         self.decided_none = false;
@@ -2609,9 +2707,24 @@ impl<'a> World<'a> {
                     "the core is at rest while an effect runs"
                 );
                 return true;
+            } else if self.held_back()
+                && self.emptied_without_record()
+                && planted_faults::fault!(
+                    "holon-file-sync::world-an-empty-new-file-is-held-back-at-a-rest",
+                    true,
+                    false
+                )
+            {
+                self.new_empty_page = true;
+                self.counts.add(NEW_EMPTY_PAGE);
             } else if !self.hung.is_empty() && self.now.awake > limit {
                 return false;
             } else if self.now.awake > from + LONGEST_REST {
+                assert!(
+                    !self.held_back(),
+                    "no rest: the world holds back the reads of the page, and nothing ends that\n{}",
+                    self.last_steps()
+                );
                 panic!(
                     "no rest in {LONGEST_REST:?}, because of {:?}; notices {:?}\n{}",
                     self.core.as_ref().and_then(FileSync::not_at_rest),

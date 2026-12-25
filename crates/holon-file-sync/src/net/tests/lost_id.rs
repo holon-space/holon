@@ -175,9 +175,12 @@ fn slot_goes(beside: Beside, look: u64) {
                 look_beside(beside, &at_c)
             }
             Work::Scan { .. } => lists(beside, &own, came.get().then_some(&at_c)),
-            Work::LookSlot { .. } => {
+            Work::LookSlot { text, .. } => {
                 let now = if came.get() { &news } else { &shown("B", 2) };
-                End::LookSlot(SlotSeen::Stamp(now.stamp))
+                match text {
+                    true => End::SlotText(DiskSeen::Text(now.clone())),
+                    false => End::LookSlot(SlotSeen::Stamp(now.stamp)),
+                }
             }
             Work::SaveStore(_) => End::SaveStore(Ok(ChangeNo(1))),
             Work::SaveRecords(_) => End::SaveRecords(Ok(())),

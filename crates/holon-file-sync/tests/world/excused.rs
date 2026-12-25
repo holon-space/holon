@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use holon_file_sync::types::TextHash;
 
+use super::format::read_outline;
 use super::oracle::words_in;
 use super::overs::OverSlot;
 use super::page_deleted::BACK_UNSEEN;
@@ -45,6 +46,38 @@ pub fn goes_after_its_return(seen: bool, lost: bool) -> Result<&'static str, Str
 /// The kept copy has a text that the start had read before the page came back.
 pub fn start_decided(read: &BTreeSet<TextHash>, copy: Option<&str>) -> bool {
     copy.is_some_and(|text| read.contains(&TextHash::of(text)))
+}
+
+pub const COPY_AT_A_START: &str =
+    "a start keeps the text that a program saved, and Holon had replaced a word of it";
+
+/// After a start the record can be older than what Holon knew. A program saved
+/// `copy` since the last rest, and the page lacks a word of it, or shows
+/// another text at a line of it.
+pub fn copy_at_a_start<'t>(
+    restarted: bool,
+    mut saves: impl Iterator<Item = &'t str>,
+    copy: Option<&str>,
+    page: &str,
+) -> bool {
+    copy.is_some_and(|copy| {
+        let went = !words_in(copy).is_subset(&words_in(page))
+            || planted_faults::fault!(
+                "holon-file-sync::judge-a-word-at-another-line-is-no-word-that-went",
+                another_text_at_a_line(copy, page),
+                false
+            );
+        restarted && saves.any(|save| save == copy) && went
+    })
+}
+
+fn another_text_at_a_line(copy: &str, page: &str) -> bool {
+    let (Ok(copy), Ok(page)) = (read_outline(copy), read_outline(page)) else {
+        return false;
+    };
+    copy.lines.iter().filter(|line| line.id.is_some()).any(|line| {
+        (page.lines.iter()).any(|now| now.id == line.id && now.text != line.text)
+    })
 }
 
 /// Holon brings a line with these words back: the ones that an old buffer saved
@@ -127,7 +160,7 @@ mod tests {
             |ledger, word, form| {
                 if form != 1 {
                     ledger.holon_deleted([word.to_string()]);
-                    ledger.back(&set(word, true), false, &BTreeSet::new());
+                    ledger.back(&set(word, true), false, &BTreeSet::new(), &BTreeSet::new());
                 }
                 let mut disk = SimDisk::default();
                 disk.create(FILE, &format!("- {word}\n"));
@@ -284,6 +317,24 @@ mod tests {
             },
         ),
     ];
+
+    /// Example: each row lacks one fact of the first one.
+    #[test]
+    fn a_start_keeps_only_a_saved_text_with_a_word_that_went() {
+        let copy = Some("- w1\n- w2\n");
+        for (restarted, save, copy, page, allowed) in [
+            (true, "- w1\n- w2\n", copy, "- w3\n- w2\n", true),
+            (false, "- w1\n- w2\n", copy, "- w3\n- w2\n", false),
+            (true, "- w1\n", copy, "- w3\n- w2\n", false),
+            (true, "- w1\n- w2\n", copy, "- w2\n- w1\n", false),
+            (true, "- w1\n- w2\n", None, "- w3\n", false),
+            (true, "- w1 <<l1>>\n", Some("- w1 <<l1>>\n"), "- w3 <<l1>>\n- w1\n", true),
+            (true, "- w1 <<l1>>\n", Some("- w1 <<l1>>\n"), "- w1 <<l1>>\n- w1\n", false),
+        ] {
+            let is = copy_at_a_start(restarted, [save].into_iter(), copy, page);
+            assert_eq!(is, allowed, "{restarted} {save:?} {copy:?} {page:?}");
+        }
+    }
 
     /// N30, example: the three forms are the whole input space. A start read
     /// the text of the copy, it read another one, or there is no copy.

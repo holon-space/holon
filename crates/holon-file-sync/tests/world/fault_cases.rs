@@ -191,6 +191,9 @@ pub enum Extra {
     SlotIsTold,
     /// Each remembered line is below the same line still, by the ids.
     ParentsStand,
+    /// If the page came to rest with the places of the text in the file, the
+    /// judge of the places would find it wrong, or right.
+    RestAsFileIsWrong(bool),
     /// The buffer has no text at all.
     Blank { buffer: usize },
     /// The page is in no store, and its file and its record are gone.
@@ -752,6 +755,7 @@ impl Case<'_> {
             }
             Extra::StoreLinesStay => {
                 self.expect = Some(Expect::File(store_lines(&self.world.store, &page_id())));
+                self.older_extra.clear();
             }
             Extra::ParentsStand => {
                 let now = Rows::of_store(&self.world.store, &page_id()).parents();
@@ -763,6 +767,22 @@ impl Case<'_> {
                     self.world
                         .violations
                         .push(format!("{id} was below {was:?}, now the page has {now:?}"));
+                }
+            }
+            Extra::RestAsFileIsWrong(wrong) => {
+                let page = page_id();
+                let rest = Rows::of_text(&self.file_text(), &page).expect("a page");
+                let places = &self.sides.places;
+                let found = match places.not_judged {
+                    Some(why) => Ok(why.to_string()),
+                    None => places
+                        .check(&rest, &page)
+                        .map(|counts| format!("{counts:?}")),
+                };
+                if found.is_err() != wrong {
+                    self.world.violations.push(format!(
+                        "a rest with the places of the file is wrong: {wrong} wanted, judged {found:?}\n{places:?}"
+                    ));
                 }
             }
             Extra::JobsWithin { ms, most } => {
@@ -4564,14 +4584,7 @@ fn stops_before_the_exchange() -> Vec<Example> {
         ]
     };
     looks
-        .map(|(name, fault)| {
-            (
-                name,
-                Start::Both,
-                steps(fault),
-                Want::Lacks("KeptCopy", copy),
-            )
-        })
+        .map(|(name, fault)| (name, Start::Both, steps(fault), Want::Has("KeptCopy", copy)))
         .to_vec()
 }
 
@@ -4610,7 +4623,7 @@ fn stop_in_a_part(line: usize, behind: &'static str) -> Vec<Action> {
 /// edit like each other.
 fn saves_after_a_take_in_that_ended_late() -> Vec<Example> {
     let fails = |kind, fault| Action::ReleaseKind { kind, fault };
-    let case = |name, end: Vec<Action>| {
+    let case = |name, end: Vec<Action>, w4| {
         let first = vec![
             holon(HolonOp::Edit, 0),
             open(2),
@@ -4621,7 +4634,17 @@ fn saves_after_a_take_in_that_ended_late() -> Vec<Example> {
             Action::Rest,
             save(0),
         ];
-        let last = vec![save(2), Action::Rest];
+        // The file showed each word of Holon before an older window saved (#2082).
+        // Program 0 saved w4 again, and Holon takes it as a word of that program
+        // while the take-in has no good end.
+        let over = |word, why| Action::Extra(Extra::Excused(word, Some(why)));
+        let last = vec![
+            save(2),
+            Action::Rest,
+            over("w4", w4),
+            over("w5", Why::OldBuffer),
+            over("w7", Why::OldBuffer),
+        ];
         (
             name,
             Start::FileOnly,
@@ -4633,6 +4656,7 @@ fn saves_after_a_take_in_that_ended_late() -> Vec<Example> {
         case(
             "the store is not saved after a take-in, and another program saves an old text",
             vec![fails(Kind::Save, Fault::Before)],
+            Why::OtherEditor,
         ),
         case(
             "the record is not saved after a take-in, and another program saves an old text",
@@ -4641,10 +4665,12 @@ fn saves_after_a_take_in_that_ended_late() -> Vec<Example> {
                 release(Kind::Save),
                 fails(Kind::SaveRecords, Fault::Before),
             ],
+            Why::OldBuffer,
         ),
         case(
             "nobody knows the end of a take-in, and another program saves an old text",
             vec![fails(Kind::Apply, Fault::After)],
+            Why::OtherEditor,
         ),
     ]
 }
@@ -5127,6 +5153,12 @@ fn known_by_a_slot_or_a_note() -> Vec<Example> {
             Action::Rest,
         ]
     };
+    // The file showed w9 of Holon before the older window 1 saved (#2082).
+    let over_w9 = || {
+        let mut steps = two_page_saves();
+        steps.push(Action::Extra(Extra::Excused("w9", Some(Why::OldBuffer))));
+        steps
+    };
     let add = || vec![holon(HolonOp::AddAfter, 0), Action::Rest];
     let pass = |ms| Action::Extra(Extra::Pass { ms });
     let damage = || Action::DamagePage {
@@ -5146,6 +5178,9 @@ fn known_by_a_slot_or_a_note() -> Vec<Example> {
         steps.push(damage());
         steps
     };
+    // w7 goes without a copy: an older window of the same side saved over it
+    // (OLDWINDOWOVERPERSON1987).
+    let w8_alone = || vec![newest("w8")];
     let stands = |word, copy| vec![newest(word), Action::Extra(Extra::WordKept(copy))];
     vec![
         both(
@@ -5174,8 +5209,8 @@ fn known_by_a_slot_or_a_note() -> Vec<Example> {
             after(
                 after(first_slot_saved_last(0, 0), add()),
                 after(
-                    after(vec![pass(700_000), Action::Rest], two_page_saves()),
-                    stands("w7", "w8"),
+                    after(vec![pass(700_000), Action::Rest], over_w9()),
+                    stands("w8", "w7"),
                 ),
             ),
         ),
@@ -5183,14 +5218,14 @@ fn known_by_a_slot_or_a_note() -> Vec<Example> {
             "a take-in without a known end, then another save, and no slot has a new text",
             after(
                 after(typed_beside([false, false]), add()),
-                after(two_page_saves(), stands("w7", "w8")),
+                after(over_w9(), w8_alone()),
             ),
         ),
         both(
             "a take-in without a known end, then another save, and the only slot, with the first text, is free again",
             after(
                 after(typed_beside([false, true]), add()),
-                after(two_page_saves(), stands("w7", "w8")),
+                after(over_w9(), stands("w8", "w7")),
             ),
         ),
         both(
@@ -5207,7 +5242,7 @@ fn known_by_a_slot_or_a_note() -> Vec<Example> {
                         typed(0, TextOp::Edit, 0),
                         damage(),
                     ],
-                    after(two_page_saves(), stands("w7", "w8")),
+                    after(two_page_saves(), stands("w8", "w7")),
                 ),
             ),
         ),
@@ -5215,14 +5250,14 @@ fn known_by_a_slot_or_a_note() -> Vec<Example> {
             "a take-in without a known end, then another save, and only the other text went into a slot",
             after(
                 after(typed_beside([true, false]), add()),
-                after(two_page_saves(), stands("w7", "w8")),
+                after(over_w9(), w8_alone()),
             ),
         ),
         both(
             "the first text went into a slot that is free again, the other one into the page, then a take-in without a known end and another save",
             after(
                 after(typed_beside([false, true]), vec![save(0)]),
-                after(add(), after(two_page_saves(), stands("w7", "w8"))),
+                after(add(), after(over_w9(), stands("w8", "w7"))),
             ),
         ),
         (
@@ -9276,7 +9311,7 @@ pub fn fault_cases() -> Vec<Example> {
                     kind: Kind::Apply,
                     fault: Fault::Never,
                 },
-                Settle,
+                Action::Settle,
                 open(1),
                 Action::Answer {
                     at: 0,
@@ -9472,6 +9507,11 @@ pub fn fault_cases() -> Vec<Example> {
                     fault: Fault::Never,
                 },
                 Stop,
+                ReleaseKind {
+                    kind: Kind::Apply,
+                    fault: Fault::Never,
+                },
+                Action::Settle,
                 Action::Answer {
                     at: 0,
                     pick: 0,
@@ -9560,6 +9600,11 @@ pub fn fault_cases() -> Vec<Example> {
                     fault: Fault::Never,
                 },
                 Stop,
+                ReleaseKind {
+                    kind: Kind::Apply,
+                    fault: Fault::Never,
+                },
+                Action::Settle,
                 FIRST_ANSWER,
                 open(2),
                 save(2),
@@ -9880,7 +9925,7 @@ pub fn fault_cases() -> Vec<Example> {
                     kind: Kind::Apply,
                     fault: Fault::Never,
                 },
-                Settle,
+                Action::Settle,
                 open(1),
                 Action::Answer {
                     at: 0,
@@ -12049,7 +12094,7 @@ fn a_cut_of_a_line_that_only_the_first_try_made() -> Vec<Example> {
                     A::Crash { back: 0 },
                 ],
             ),
-            Want::Lacks("that the lines stay", stays),
+            told,
         ),
     ]
 }
