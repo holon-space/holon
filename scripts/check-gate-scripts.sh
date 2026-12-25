@@ -80,6 +80,13 @@ home="$scratch/home" stubs="$scratch/stubs" probe="$scratch/probe.log"
 orch="$home/.claude/skills/orchestrator/scripts"
 mkdir -p "$orch" "$home/.cache/holon-build" "$stubs"
 ln -s "$HOME"/.claude/skills/orchestrator/scripts/* "$orch/"
+. "$orch/process-identity.sh"
+# Sets $slot to the two variables by which with-build-slot.sh names process $1 as the holder of a slot.
+slot_held_by() {
+  local start; start=$(lstart_of "$1") && [ -n "$start" ] || { echo "no start time of process $1" >&2; exit 1; }
+  slot=(HOLON_BUILD_SLOT_HOLDER="$1" HOLON_BUILD_SLOT_START="$start")
+}
+slot_held_by $$; own_slot=("${slot[@]}")
 # A track runs in this test's slot after STUB_SEAT_S seconds, or with GATE_HOLD_FIRST set in the real
 # one; the quiet hold is the real one. Each refused take appends "<pid> <epoch s>" to $refusals, and
 # STUB_QUIET_RC makes every take fail with that exit.
@@ -97,7 +104,10 @@ case "\$1" in
 esac
 [ -z "\${GATE_HOLD_FIRST:-}" ] || exec "$HOME/.claude/skills/orchestrator/scripts/with-build-slot.sh" "\$@"
 sleep "\${STUB_SEAT_S:-0}"
-HOLON_BUILD_SLOT_HOLDER=\$\$ exec "\$@"
+. "$orch/process-identity.sh"
+HOLON_BUILD_SLOT_START="\$(lstart_of \$\$)" || exit 70
+export HOLON_BUILD_SLOT_HOLDER=\$\$ HOLON_BUILD_SLOT_START
+exec "\$@"
 EOF
 chmod +x "$orch/with-build-slot.sh"
 for tool in just cargo; do
@@ -124,8 +134,7 @@ EOF
 done
 cat > "$stubs/df" <<'EOF'
 #!/bin/sh
-[ -n "${STUB_DF_FREE:-}" ] || exec /bin/df "$@"
-printf 'Filesystem 1G-blocks Used Available\nstub 1000 0 %s\n' "$STUB_DF_FREE"
+printf 'Filesystem 1G-blocks Used Available\nstub 1000 0 %s\n' "${STUB_DF_FREE:-999}"
 EOF
 chmod +x "$stubs"/*
 tip=$(cat target/gate-tip)
@@ -143,7 +152,7 @@ sorted_steps=$(tr ' ' '\n' <<<"$steps" | sort -n | tr '\n' ' ')
 # Every call gets a job id of its own (a case may pass its own after it): a track's slot run records
 # "<id>.track<n>", and no two runs may record one id twice.
 job_prefix="check-gate-scripts.${scratch##*/}" draws=0
-in_stubs() { env -u HOLON_PBT_TIMING REAL_JUST="$real_just" HOME="$home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" PATH="$stubs:$PATH" GATE_PROBE="$probe" HOLON_BUILD_SLOT_HOLDER=$$ GATE_STEP_POLL_S=0.1 SETTLE_LOGS="$here/fixtures" FLOW_JOB_ID="$job_prefix.$BASHPID.$((++draws))" "$@"; }
+in_stubs() { env -u HOLON_PBT_TIMING REAL_JUST="$real_just" HOME="$home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" PATH="$stubs:$PATH" GATE_PROBE="$probe" "${own_slot[@]}" GATE_STEP_POLL_S=0.1 SETTLE_LOGS="$here/fixtures" FLOW_JOB_ID="$job_prefix.$BASHPID.$((++draws))" "$@"; }
 marker="$home/.cache/holon-build/quiet"
 # The probe lines of the steps that go red on a loaded host: the extra nextest
 # and the windowed gate.
@@ -339,7 +348,7 @@ flow_case() {
   local gate=$1 launch=$2 reds=$3 pre=$4 kill=$5 early=$6 rc=0 nv stub="" env=() args prop ok detail
   local job="$gate.integrate.20261112T000000Z" holder=""
   if [ "$early" = holder ]; then
-    holder=$(sleep 600 >/dev/null 2>&1 & echo $!); env+=(HOLON_BUILD_SLOT_HOLDER="$holder" STUB_HOLDER_DIES=1)
+    holder=$(sleep 600 >/dev/null 2>&1 & echo $!); slot_held_by "$holder"; env+=("${slot[@]}" STUB_HOLDER_DIES=1)
   fi
   for nv in $reds $pre; do stub+="$(stub_key "${nv%%:*}")=${nv#*:} "; done
   args=("$gate" "1 2" "$tip")
@@ -390,9 +399,9 @@ flow_case f19 bare "gate-arch:1" "" "" tip
 # A gate whose build slot holder dies after gate-compile: the later steps return without running.
 holder_dies_case() {
   local gate=$1 launch=$2 rc=0 h prop ok detail job="$1.integrate.20261112T000000Z" launcher=("$integrate") env=()
-  h=$(sleep 600 >/dev/null 2>&1 & echo $!)
+  h=$(sleep 600 >/dev/null 2>&1 & echo $!); slot_held_by "$h"
   case $launch in runner) launcher=("$orch/gate-step.sh" run "$integrate"); env+=(GATE_FULL=1) ;; esac
-  in_stubs FLOW_JOB_ID="$job" HOLON_BUILD_SLOT_HOLDER="$h" STUB_HOLDER_DIES=1 ${env[@]+"${env[@]}"} "${launcher[@]}" "$gate" "1 2" "$tip" >"$scratch/flow.out" 2>&1 || rc=$?
+  in_stubs FLOW_JOB_ID="$job" "${slot[@]}" STUB_HOLDER_DIES=1 ${env[@]+"${env[@]}"} "${launcher[@]}" "$gate" "1 2" "$tip" >"$scratch/flow.out" 2>&1 || rc=$?
   ! kill -0 "$h" 2>/dev/null || kill "$h"
   expect "$gate $launch holder dies: a gate whose steps did not all run does not exit 0 (got $rc)" [ "$rc" != 0 ]
   while read -r prop ok detail; do expect "$gate $launch holder dies: $prop ($detail)" [ "$ok" = 1 ]; done <<<"$(judge "$job" "$rc" "$scratch/flow.out" "" "" "" holder)"
@@ -449,7 +458,7 @@ timing_case() {
     usage) args=("$gate" "1 2") ;;
     shape) env+=(HOLON_BUILD_TIME=1) ;;
     compiled) env+=(BUILD_OUT="   Compiling holon v0.1.0") ;;
-    holder) holder=$(sleep 600 >/dev/null 2>&1 & echo $!); env+=(HOLON_BUILD_SLOT_HOLDER="$holder" STUB_HOLDER_DIES=1) ;;
+    holder) holder=$(sleep 600 >/dev/null 2>&1 & echo $!); slot_held_by "$holder"; env+=("${slot[@]}" STUB_HOLDER_DIES=1) ;;
   esac
   case $launch in
     runner) launcher=("$orch/gate-step.sh" run "$timing"); env+=(GATE_FULL=1) ;;
