@@ -3,6 +3,8 @@
 #        FrontendSession, HolonService or dispatch_intent) and must admit before
 #        it spawns or awaits.
 # below: runs inside an already admitted operation, or writes below the dispatcher.
+# queue: keeps the writes of a person in the order of the keys and hands them on
+#        one by one; the engine admits each write when it leaves the queue.
 1 crates/holon-app/src/headless_builder_services.rs below — the no-op warning names dispatch_intent in its format string, not in a call
 1 crates/holon-app/src/integrations_operations.rs below
 1 crates/holon-app/src/mcp_integrations.rs below
@@ -17,6 +19,7 @@
 4 crates/holon-frontend/src/lib.rs entry
 1 crates/holon-frontend/src/operations.rs entry
 14 crates/holon-frontend/src/reactive.rs entry — two log/error format strings name dispatch_intent(_awaiting_result), not calls
+5 crates/holon-frontend/src/typed_writes/queue.rs queue
 5 crates/holon-frontend/src/user_driver.rs entry
 1 crates/holon-loro-wiring/src/event_infra_module.rs below
 5 crates/holon-loro/src/loro_share_backend.rs below

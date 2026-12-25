@@ -36,4 +36,15 @@ if [ "$out" != "$expected" ]; then
     exit 1
 fi
 
-echo "test-admission-sites-count: OK — text hits count 0, a real call counts 1"
+# A class that the inventory header does not define stops the check.
+echo "1 crates/fixture/src/lib.rs queued" >"$root/inventory"
+if err=$(ADMISSION_INVENTORY="$root/inventory" scripts/check-admission-sites.sh 2>&1); then
+    echo "test-admission-sites-count: the class 'queued' passed the check" >&2
+    exit 1
+fi
+if [[ "$err" != *"unknown class"*"lib.rs queued"* ]]; then
+    echo "test-admission-sites-count: expected the unknown class in the error, got: $err" >&2
+    exit 1
+fi
+
+echo "test-admission-sites-count: OK — text hits count 0, a real call counts 1, an unknown class is refused"

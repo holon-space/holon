@@ -21,7 +21,9 @@
 # classifies its file: `entry` sites reach the OperationEngine and must pass
 # the dispatcher's admission step before any spawn or await; `below` sites run
 # inside an operation that was already admitted (provider-to-provider calls,
-# the dispatcher's own routing) or wrap the engine without being a caller.
+# the dispatcher's own routing) or wrap the engine without being a caller;
+# `queue` sites keep the writes of a person in the order of the keys, and the
+# engine admits each write when it leaves the queue. Any other class is an error.
 # A new, moved or vanished call site fails the check until it is classified.
 #
 # Usage: scripts/check-admission-sites.sh            # check
@@ -29,7 +31,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-inventory=scripts/admission-sites.inventory
+inventory=${ADMISSION_INVENTORY:-scripts/admission-sites.inventory}
 entries='execute_operation(_with_origin)?|execute_with_parsed_carriers|execute_intent(_parts)?|execute_gesture(_parts)?|commit_keystroke|dispatch_intent(_sync|_awaitable|_awaiting_result|_chain)?'
 admits="$entries|admit"
 
@@ -227,6 +229,13 @@ if [ "${1-}" = "--print" ]; then
     exit 0
 fi
 
+unknown=$(awk '!/^#/ && NF && $3 !~ /^(entry|below|queue)$/' "$inventory")
+if [ -n "$unknown" ]; then
+    echo "check-admission-sites: unknown class in $inventory (entry | below | queue):" >&2
+    echo "$unknown" >&2
+    exit 1
+fi
+
 fixtures=scripts/admission-sites-fixtures
 planted=$(grep -Hn '// REPORTED$' "$fixtures"/*.rs | cut -d: -f1,2 | sort) \
     || { echo "check-admission-sites: no planted form in $fixtures" >&2; exit 1; }
@@ -269,7 +278,7 @@ actual=$(observed)
 if [ "$expected" != "$actual" ]; then
     echo "check-admission-sites: production entry call sites differ from $inventory" >&2
     diff <(echo "$expected") <(echo "$actual") >&2 || true
-    echo "Classify each changed file (entry | below) in $inventory; an entry site must admit before it spawns or awaits." >&2
+    echo "Classify each changed file (entry | below | queue) in $inventory; an entry site must admit before it spawns or awaits." >&2
     exit 1
 fi
 entry_sites=$(grep -v '^#' "$inventory" | awk '$3 == "entry" { s += $1 } END { print s + 0 }')
