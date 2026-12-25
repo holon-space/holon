@@ -6,6 +6,7 @@ mod dup_key_probe;
 mod enablement_cutover;
 mod entity_link_scheme_join;
 mod http_bounds;
+mod ics_series;
 mod inbound_bounds;
 mod inline_secret_refused;
 mod integration_state_store;
