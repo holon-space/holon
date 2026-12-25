@@ -90,17 +90,29 @@ impl PlanSegment {
     }
 }
 
-/// Ends every refusal of [`BlockToPagePlan::page_write`], so a test driver can
-/// tell it from a defect.
+/// The name of [`BlockToPagePlan`]'s command in a notice.
+pub const TURN_INTO_PAGE: &str = "Turn into page";
+
+/// Ends every refusal of [`check_page_id`], so a test driver can tell it from a
+/// defect.
 pub const PAGE_STAYS: &str = "The page stays as it is.";
 
-/// The block that holds the page id of a plan now.
+/// The block that holds a page id of a plan now.
 #[derive(Debug, Clone)]
 pub struct StandingPage {
     pub page: Block,
     pub children: usize,
     /// Where the page stands, when that is not the plan's destination.
     pub moved_to: Option<String>,
+}
+
+/// The page that a plan may use at a held page id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageIdCheck {
+    /// It has no title and no content: give it the title.
+    Untitled,
+    /// It has the title, and these kinds of content.
+    Titled { content: Vec<&'static str> },
 }
 
 /// How the page of a plan comes to be.
@@ -150,6 +162,53 @@ fn content_kinds(page: &Block, children: usize) -> Vec<&'static str> {
     .collect()
 }
 
+/// Whether `command` may make the page `title` at the id that a block holds
+/// now. A page of another title, a page that stands elsewhere and an untitled
+/// page with content are refused.
+pub fn check_page_id(
+    command: &str,
+    title: &str,
+    StandingPage {
+        page,
+        children,
+        moved_to,
+    }: &StandingPage,
+) -> anyhow::Result<PageIdCheck> {
+    let untitled =
+        match holon_api::recognize_derived_id(&page.id, Some(page.content.as_str()), title) {
+            holon_api::Recognition::Collision(collision) => {
+                return Err(anyhow::Error::new(collision));
+            }
+            holon_api::Recognition::UnnamedPlaceholder => true,
+            holon_api::Recognition::AlreadySatisfied => false,
+            holon_api::Recognition::Free => unreachable!("a held id is not free"),
+        };
+    if let Some(parent) = moved_to {
+        let title = match untitled {
+            true => title,
+            false => holon_api::block::title_of(&page.content),
+        };
+        anyhow::bail!(
+            "{command}: the page \"{title}\" of this place was moved to {parent}. {PAGE_STAYS}"
+        );
+    }
+    let content = content_kinds(page, *children);
+    if !untitled {
+        return Ok(PageIdCheck::Titled { content });
+    }
+    if !content.is_empty() {
+        return Err(has_content(command, title, &content));
+    }
+    Ok(PageIdCheck::Untitled)
+}
+
+fn has_content(command: &str, title: &str, content: &[&str]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{command}: the page \"{title}\" exists already and has content ({}). {PAGE_STAYS}",
+        content.join(", ")
+    )
+}
+
 pub(crate) fn get_str(
     obj: &std::collections::HashMap<String, Value>,
     key: &str,
@@ -171,45 +230,21 @@ impl BlockToPagePlan {
         holder: Option<&StandingPage>,
         line_marks: &[MarkSpan],
     ) -> anyhow::Result<PageWrite> {
-        let Some(StandingPage {
-            page,
-            children,
-            moved_to,
-        }) = holder
-        else {
+        let Some(holder) = holder else {
             return Ok(PageWrite::Create);
         };
-        let untitled = match holon_api::recognize_derived_id(
-            &page.id,
-            Some(&page.content),
-            holon_api::block::title_of(&self.page_title),
-        ) {
-            holon_api::Recognition::Collision(collision) => {
-                return Err(anyhow::Error::new(collision));
-            }
-            holon_api::Recognition::UnnamedPlaceholder => true,
-            holon_api::Recognition::AlreadySatisfied => false,
-            holon_api::Recognition::Free => unreachable!("a held id is not free"),
-        };
+        let page = &holder.page;
         let requested = holon_api::block::title_of(&self.page_title);
-        let title = match untitled {
-            true => requested,
-            false => holon_api::block::title_of(&page.content),
+        let (untitled, title) = match check_page_id(TURN_INTO_PAGE, requested, holder)? {
+            PageIdCheck::Untitled => (true, requested),
+            PageIdCheck::Titled { content } => {
+                let title = holon_api::block::title_of(&page.content);
+                if !content.is_empty() {
+                    return Err(has_content(TURN_INTO_PAGE, title, &content));
+                }
+                (false, title)
+            }
         };
-        if let Some(parent) = moved_to {
-            anyhow::bail!(
-                "Turn into page: the page \"{title}\" of this place was moved to {parent}. \
-                 {PAGE_STAYS}"
-            );
-        }
-        let kinds = content_kinds(page, *children);
-        if !kinds.is_empty() {
-            anyhow::bail!(
-                "Turn into page: the page \"{title}\" exists already and has content ({}). \
-                 {PAGE_STAYS}",
-                kinds.join(", ")
-            );
-        }
         let linked = line_marks.iter().any(|span| match &span.mark {
             InlineMark::Link { target, .. } => target.entity_uri().as_ref() == Some(&page.id),
             _ => false,
