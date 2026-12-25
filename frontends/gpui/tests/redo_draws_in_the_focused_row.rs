@@ -121,6 +121,7 @@ struct Rig<'a> {
     input: gpui::Entity<InputState>,
     row: Mutable<Arc<DataRow>>,
     services: Arc<TestServices>,
+    /// The length of the task keyword that the line shows in front of its text.
     prefix: usize,
     store: Vec<char>,
     shown: Vec<char>,
@@ -304,6 +305,8 @@ impl<'a> Rig<'a> {
     }
 
     /// The shown text goes to the store, with the text the line showed before.
+    /// A line that no longer starts with its keyword is no task any more: the
+    /// store holds all of it as text.
     fn is_sent(&mut self) -> Result<(), TestCaseError> {
         let intents = self.services.recorded_intents();
         if self.shown == self.settled {
@@ -324,12 +327,23 @@ impl<'a> Rig<'a> {
             self.settled.iter().collect::<String>()
         );
         self.settled = self.shown.clone();
+        let line: String = self.shown.iter().collect();
+        let was_task = self.prefix > 0;
+        if !line.starts_with(KEYWORD) {
+            self.prefix = 0;
+        }
         self.store = self.shown[self.prefix..].to_vec();
-        let content: String = self.store.iter().collect();
+        let content = Value::String(self.store.iter().collect());
         self.line.read_with(self.cx, |line, _| {
             let mut props = line.vm.props.lock_mut();
-            props.insert("content".into(), Value::String(content));
+            props.insert("content".into(), content.clone());
         });
+        if was_task && self.prefix == 0 {
+            let mut data = DataRow::clone(&self.row.get_cloned());
+            data.insert("content".into(), content);
+            data.insert("task_state".into(), Value::String(String::new()));
+            self.row.set(Arc::new(data));
+        }
         self.draw();
         Ok(())
     }
@@ -648,6 +662,19 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
                 Act::Key('y'),
                 Act::OtherDevice(3, 9, "c".into()),
             ]),
+        ),
+        (
+            "a key between the keyword and the text",
+            Case {
+                task: true,
+                text: String::new(),
+                acts: vec![
+                    Act::OtherDevice(0, 0, "a".into()),
+                    Act::Key('a'),
+                    Act::Replay,
+                    Act::LeaveLine,
+                ],
+            },
         ),
         ("a redo comes in two pieces", half_a_redo([rest()])),
         (
