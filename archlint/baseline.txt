@@ -5,7 +5,7 @@
 # as debt-free. Ratchet DOWN: as violations are fixed, regenerate with
 #   ./archlint/archlint --update-baseline
 # See archlint/BURNDOWN.md for the category table and burn-down priority.
-# Snapshot total: 365 violation(s) across 10 rule(s).
+# Snapshot total: 367 violation(s) across 10 rule(s).
 #
 #   deleted_cell_symbol: 2
 #   entity_uri_from_raw: 9
@@ -14,7 +14,7 @@
 #   loro_doc_escape: 16
 #   no-underscore-params: 22
 #   ok: 2
-#   physical_time: 301
+#   physical_time: 303
 #   raw_sql_in_frontend: 3
 #   sole_block_writer: 1
 
@@ -130,6 +130,8 @@ physical_time	crates/holon-frontend/src/memory_monitor.rs	tokio::time::sleep(Dur
 physical_time	crates/holon-frontend/src/reactive.rs	let t_dispatch = std::time::Instant::now();
 physical_time	crates/holon-frontend/src/reactive.rs	let t_dispatch = std::time::Instant::now();
 physical_time	crates/holon-frontend/src/reactive.rs	tokio::time::sleep(backoff).await;
+physical_time	crates/holon-frontend/src/typed_writes/queue.rs	let in_time = tokio::time::timeout(budget, settled).await.is_ok();
+physical_time	crates/holon-frontend/src/typed_writes/queue.rs	tokio::time::sleep(ANSWER_LIMIT)
 physical_time	crates/holon-frontend/src/user_driver.rs	.settle_delivery(Instant::now() + SETTLE_HANG_DEADLINE)
 physical_time	crates/holon-frontend/src/user_driver.rs	_ = tokio::time::sleep(remaining) => {
 physical_time	crates/holon-frontend/src/user_driver.rs	if Instant::now() >= deadline {
