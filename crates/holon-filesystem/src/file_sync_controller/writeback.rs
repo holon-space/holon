@@ -132,6 +132,16 @@ fn set_aside_cause(path: &Path, why: wn::SetAside) -> String {
     )
 }
 
+/// The notice for a write that would delete lines without a known deletion.
+fn refused_write_cause(path: &Path, refusal: &anyhow::Error) -> String {
+    format!(
+        "Holon did not write {}: the file has lines that Holon no longer has, and Holon knows of \
+         no deletion. Nothing is lost: the lines are in the file, and your changes are in Holon. \
+         Holon tries again when you change the file or the page. Cause: {refusal:#}",
+        path.display()
+    )
+}
+
 /// The notice of `cause` after the last try on the same input.
 fn after_the_last_try(cause: &str, path: &Path) -> String {
     format!(
@@ -885,7 +895,7 @@ impl FileSyncController {
                     .veto_ungrounded_removals(&path, &disk_text, &rendered, &sanctioned)
                     .await
                 {
-                    let cause = format!("{e:#}");
+                    let cause = refused_write_cause(&path, &e);
                     self.disclose_stall(doc, &path, &cause);
                     return EffectResult::Failed(Cause::definite(cause));
                 }

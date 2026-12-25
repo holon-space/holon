@@ -49,6 +49,7 @@ use crate::org_vault_double;
 
 const PAGES: usize = 2;
 const WITNESS_LINE: &str = "20260908T090001";
+const SECOND_LINE: &str = "20260908T090002";
 const USUAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug)]
@@ -382,8 +383,6 @@ struct Page {
     saved_as_line: Vec<String>,
     /// The start of Holon in which it last took a new text of the file.
     taken_in: usize,
-    /// The new name that Holon took back while its title of the page stayed.
-    undone_name: Option<PathBuf>,
     /// The text the file had after the last start of Holon.
     at_start: String,
 }
@@ -670,7 +669,6 @@ impl Page {
         let Text::Line(w) = saved else {
             return;
         };
-        self.follow_undone_name(v);
         if self.is_line {
             // The text Holon holds of the page is no news for the user, nor is
             // the text the file had before.
@@ -711,7 +709,6 @@ impl Page {
             false => old.clone(),
         };
         self.on_disk = text(n, Text::Line(w)).replace(&old, &name);
-        let was_refused = self.refused;
         let old = std::mem::replace(&mut self.path, v.path.with_file_name(format!("{name}.org")));
         std::fs::remove_file(&old).unwrap();
         std::fs::write(&self.path, &self.on_disk).unwrap();
@@ -727,57 +724,8 @@ impl Page {
         if how == OldName::Removed {
             assert!(read(v, &old).await, "the old name is refused");
         }
-        // Known red: `a_file_moved_after_a_refused_save_keeps_its_new_name`.
-        if was_refused && how == OldName::Moved && old.exists() && !self.path.exists() {
-            let old_name = old.file_stem().unwrap().to_str().unwrap();
-            self.on_disk = self.on_disk.replace(&name, old_name);
-            let new = std::mem::replace(&mut self.path, old);
-            self.old_paths.push(new.clone());
-            self.undone_name = Some(new);
-        } else {
-            self.old_paths.push(old);
-            self.undone_name = None;
-        }
-        self.saved(v, Text::Line(w), before);
-    }
-
-    /// At a start and after a save Holon may give the file the name of its
-    /// title of the page, so a name it took back comes again.
-    fn follow_undone_name(&mut self, v: &Vault) {
-        let title = v.store.lock().unwrap()[&self.id].content.clone();
-        let again =
-            |new: &mut PathBuf| new.file_stem().unwrap().to_str() == Some(&title) && new.exists();
-        let Some(new) = self.undone_name.take_if(again) else {
-            return;
-        };
-        assert!(!self.path.exists(), "the page has two files");
-        let old = std::mem::replace(&mut self.path, new);
-        let retitled = self
-            .on_disk
-            .replace(old.file_stem().unwrap().to_str().unwrap(), &title);
         self.old_paths.push(old);
-        let file = std::fs::read_to_string(&self.path).unwrap();
-        assert!(
-            [&self.on_disk, &retitled].contains(&&file),
-            "the new name has another text: {file:?}, the user saved {:?}",
-            self.on_disk
-        );
-        self.on_disk = file;
-    }
-
-    /// A pass over all files writes Holon's title of the page, which is the new
-    /// name, to the file that Holon gave its old name again.
-    fn follow_undone_title(&mut self, v: &Vault) {
-        if self.undone_name.is_none() || self.on_disk.is_empty() {
-            return;
-        }
-        let title = v.store.lock().unwrap()[&self.id].content.clone();
-        let retitled = self
-            .on_disk
-            .replace(self.path.file_stem().unwrap().to_str().unwrap(), &title);
-        if std::fs::read_to_string(&self.path).unwrap() == retitled {
-            self.on_disk = retitled;
-        }
+        self.saved(v, Text::Line(w), before);
     }
 
     /// Holon writes a page that was a line to the file its title names. A file
@@ -798,7 +746,6 @@ impl Page {
             self.refused = false;
         }
         self.old_paths.push(left);
-        self.undone_name = None;
     }
 
     /// The other pages go on while the file of this page gives no answer, and
@@ -965,9 +912,6 @@ impl Page {
             *fs.disk_full.lock().unwrap() = None;
         }
         poll(v).await;
-        if at_start.is_some() {
-            self.follow_undone_name(v);
-        }
         self.on_disk = std::fs::read_to_string(&self.path).unwrap();
         assert!(self.on_disk.contains(&self.words), "{}", self.on_disk);
         self.base = self.words.clone();
@@ -1021,7 +965,6 @@ impl Page {
         self.on_disk.push_str(&line);
         std::fs::write(&self.path, &self.on_disk).unwrap();
         assert!(read(v, &self.path).await, "the line is refused");
-        self.follow_undone_name(v);
         self.on_disk.truncate(self.on_disk.len() - line.len());
         v.controller
             .seed_holder_from_authority(&self.id)
@@ -1067,7 +1010,7 @@ impl Page {
                 .unwrap();
         }
         if told != Told::First {
-            open_stall(v, &self.path).expect("no notice for a write that is refused");
+            assert_says_why(&refused_write(v, &self.path), &self.path);
             reads_nothing_again(v, fs).await;
         }
         let child = v.store.lock().unwrap()[&self.child()].clone();
@@ -1385,6 +1328,25 @@ fn open_refusal(v: &Vault, path: &Path) -> Option<String> {
     open_notice(v, path, "refused", "recovered")
 }
 
+fn refused_write(v: &Vault, path: &Path) -> String {
+    open_stall(v, path).expect("no notice for a write that is refused")
+}
+
+/// The person reads which file, that nothing is lost, and what to do, before
+/// the text for the developer.
+fn assert_says_why(notice: &str, path: &Path) {
+    let (words, cause) = notice.split_once(" Cause: ").expect("no cause");
+    for part in [
+        &format!("Holon did not write {}: ", path.display()),
+        "Nothing is lost",
+        "Holon tries again when you change the file or the page",
+    ] {
+        assert!(words.contains(part), "{part:?} is not in {words:?}");
+    }
+    assert!(!words.contains("ADR"), "{words}");
+    assert!(cause.contains("UNGROUNDED WRITE-BACK REMOVAL"), "{cause}");
+}
+
 fn open_notice(v: &Vault, path: &Path, begin: &str, end: &str) -> Option<String> {
     let begin = format!("{begin} {}: ", path.display());
     let end = format!("{end} {}", path.display());
@@ -1588,7 +1550,6 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
             undo: row,
             saved_as_line: Vec::new(),
             taken_in: 0,
-            undone_name: None,
             at_start: String::new(),
         };
         page.save(&mut v, n, Text::Line(0)).await;
@@ -1639,8 +1600,6 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                     page.save_unanswered(&mut v, &fs, p, text, fails, false)
                         .await
                 }
-                Step::SavedWhileClosed(p, ..) | Step::EditUnanswered(p, _, Some(_))
-                    if leave_out_known_loss && pages[p].undone_name.is_some() => {}
                 Step::SavedWhileClosed(p, text, fails) => {
                     let page = &mut pages[p];
                     page.save_unanswered(&mut v, &fs, p, text, fails, true)
@@ -1657,7 +1616,6 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 Step::NewNames(fails, again) => new_names(&mut v, &fs, n, fails, again).await,
                 Step::TakeLine(p, _)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
-                Step::TakeLine(p, _) if leave_out_known_loss && pages[p].undone_name.is_some() => {}
                 Step::TakeLine(p, form) => pages[p].take_line(&mut v, n, COPIES[form]).await,
                 Step::DeleteDuringWrite(p, _)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
@@ -1690,12 +1648,10 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
         .await;
         if fs.starts() != starts {
             for page in &mut pages {
-                page.follow_undone_name(&v);
                 page.at_start = page.on_disk.clone();
             }
         }
         for page in &mut pages {
-            page.follow_undone_title(&v);
             page.check(&v);
         }
     }
@@ -1987,6 +1943,124 @@ fn a_line_copied_before_the_new_name_comes_again_is_kept() {
         Step::SaveUnderNewName(0, 0, OldName::Moved),
         Step::TakeLine(0, 0),
     ]);
+}
+
+/// A line is gone from Holon and no deletion is known, so a write is refused.
+/// The user changes the file, as the notice says.
+#[tokio::test]
+async fn a_refused_write_is_tried_again_when_the_user_changes_the_file() {
+    let mut v = vault();
+    let (path, notes) = (v.path.clone(), EntityUri::block(DOC_ID));
+    read(&mut v, &path).await;
+    let whole = std::fs::read_to_string(&path).unwrap();
+    v.forget(&EntityUri::block(SECOND_LINE));
+    v.controller
+        .seed_holder_from_authority(&notes)
+        .await
+        .unwrap();
+    let line = Block::new_text(EntityUri::block("20261225T140001a"), notes.clone(), "added");
+    v.put(line.clone());
+    let line = BlockDelta::Upsert {
+        block: line,
+        prev: Some(EntityUri::block(WITNESS_LINE)),
+    };
+    v.controller
+        .on_block_changed(&notes, &line)
+        .await
+        .expect_err("the write deletes a line of the file");
+    assert_says_why(&refused_write(&v, &path), &path);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), whole);
+
+    std::fs::write(&path, whole.replace("Buy milk", "Buy bread")).unwrap();
+    assert!(read(&mut v, &path).await, "the save is refused");
+    poll(&mut v).await;
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        file.contains("* Buy bread\n") && file.contains("* added\n"),
+        "a change is not in the file: {file}, {:?}",
+        v.disclosures.calls()
+    );
+    assert_eq!(open_stall(&v, &path), None);
+}
+
+/// What the user did in the file, and what is back in Holon after the read.
+#[derive(Clone, Copy, Debug)]
+enum Back {
+    /// Holon deleted one line and the user the other one.
+    BothLines,
+    DeletedLine,
+    OldWords,
+}
+
+/// A line comes back in Holon after a read. `told`: the write-back hears of the
+/// read before that.
+#[tokio::test]
+async fn a_line_that_is_back_in_holon_after_a_read_is_in_the_file() {
+    let mut reds = Vec::new();
+    for back in [Back::BothLines, Back::DeletedLine, Back::OldWords] {
+        for told in [false, true] {
+            let mut v = vault();
+            let (path, notes) = (v.path.clone(), EntityUri::block(DOC_ID));
+            let [first, second] = [WITNESS_LINE, SECOND_LINE].map(EntityUri::block);
+            read(&mut v, &path).await;
+            let row = |v: &Vault, id: &EntityUri, prev| BlockDelta::Upsert {
+                block: v.store.lock().unwrap()[id].clone(),
+                prev,
+            };
+            v.store.lock().unwrap().get_mut(&second).unwrap().content = "Call now".into();
+            let edit = row(&v, &second, Some(first.clone()));
+            changed(&mut v, &notes, edit).await;
+            let whole = std::fs::read_to_string(&path).unwrap();
+            assert!(whole.contains("* Call now\n"), "RIG: {whole}");
+            let store = v.store.lock().unwrap().clone();
+            let children = v.children.lock().unwrap().clone();
+
+            let mut late = Vec::new();
+            if let Back::BothLines = back {
+                v.forget(&second);
+                late.push(BlockDelta::Remove(second.clone()));
+            }
+            let saved = match back {
+                Back::OldWords => whole.replace("Buy milk", "Buy bread"),
+                Back::BothLines | Back::DeletedLine => {
+                    let from = whole.find("* Buy milk").unwrap();
+                    let to = whole.find("* Call now").unwrap();
+                    format!("{}{}", &whole[..from], &whole[to..])
+                }
+            };
+            std::fs::write(&path, saved).unwrap();
+            assert!(read(&mut v, &path).await, "the save is refused");
+            late.push(match back {
+                Back::OldWords => row(&v, &first, None),
+                Back::BothLines | Back::DeletedLine => BlockDelta::Remove(first.clone()),
+            });
+            if told {
+                tell(&mut v, &notes, std::mem::take(&mut late)).await;
+            }
+            *v.store.lock().unwrap() = store;
+            *v.children.lock().unwrap() = children;
+            late.push(row(&v, &first, None));
+            if let Back::BothLines = back {
+                late.push(row(&v, &second, Some(first)));
+            }
+            tell(&mut v, &notes, late).await;
+            read(&mut v, &path).await;
+            poll(&mut v).await;
+            let file = std::fs::read_to_string(&path).unwrap();
+            if file != whole {
+                reds.push(format!("{back:?}, told {told}: {file}"));
+            }
+        }
+    }
+    assert!(reds.is_empty(), "the file is old: {reds:#?}");
+}
+
+async fn tell(v: &mut Vault, doc: &EntityUri, changes: Vec<BlockDelta>) {
+    let changes: Vec<_> = changes.into_iter().map(|d| (doc.clone(), d)).collect();
+    for (_, told) in v.controller.on_block_changed_coalesced(&changes).await {
+        told.unwrap();
+    }
+    v.controller.drive_writeback_net().await.unwrap();
 }
 
 /// The user copies a line into the file of a page, gives the page a new name in
