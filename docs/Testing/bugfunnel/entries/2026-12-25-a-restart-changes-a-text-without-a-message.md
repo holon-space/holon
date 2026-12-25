@@ -17,7 +17,7 @@ refuses edits after a history trim), run on the code before its repair.
 - 5,000 drawn cases of 2 to 4 devices: the text changed at a restart in 62, 21 of them with two devices. In 50 of the 62 every cut was at a version that all devices hold.
 - After two more full exchanges the restarted device still has the wrong text in all 62. The other devices are right in 60; in the other 2 a sync is refused and more than one device is wrong.
 - A device that was paired once and works alone since then: 31 of 5,000 cases.
-- In 12 of the 5,000 cases Loro panics in the import on the cut device and the process aborts (`loro-internal/src/oplog/pending_changes.rs:338`, then `poisoned LoroMutex`). Smallest case: sync, one edit of one op on A, restart of A, one edit on B, sync.
+- In 12 of the 5,000 cases Loro panics in the import on the cut device and the process aborts (line 338 of the pending changes in the oplog of the Loro dependency, then `poisoned LoroMutex`). Smallest case: sync, one edit of one op on A, restart of A, one edit on B, sync.
 
 ## Root cause
 - `LoroDocument::export_for_save(SaveExport::CompactSnapshotBelow)` (`crates/holon-loro/src/loro_document.rs`) cut the history at the heads of the floor (what every known device holds) plus this device's own heads.
