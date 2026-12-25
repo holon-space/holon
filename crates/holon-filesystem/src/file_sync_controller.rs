@@ -2304,15 +2304,33 @@ impl FileSyncController {
     /// re-seed pass; the hash is then re-stamped under the new tag, so only
     /// the first boot after a flip pays the full parse.
     pub fn projection_hash(&self, disk_bytes: &str) -> String {
+        self.projection_hash_of(RENDERER_VERSION, disk_bytes)
+    }
+
+    fn projection_hash_of(&self, version: &str, disk_bytes: &str) -> String {
         use sha2::Digest;
         use sha2::Sha256;
         let mut hasher = Sha256::new();
-        hasher.update(RENDERER_VERSION.as_bytes());
+        hasher.update(version.as_bytes());
         hasher.update(b"\0");
         hasher.update(format!("{:?}", self.ordering.consolidator()).as_bytes());
         hasher.update(b"\0");
         hasher.update(disk_bytes.as_bytes());
         hex::encode(hasher.finalize())
+    }
+
+    /// Whether `text` is what the `file` row of `canonical` recorded, under
+    /// this renderer version or an older one.
+    fn is_recorded_text(&self, canonical: &CanonicalPath, text: &str) -> bool {
+        let current: u32 = RENDERER_VERSION
+            .parse()
+            .expect("the renderer version is a number");
+        self.last_projection_hash
+            .get(canonical)
+            .is_some_and(|recorded| {
+                (1..=current)
+                    .any(|version| *recorded == self.projection_hash_of(&version.to_string(), text))
+            })
     }
 
     /// Cold-boot fast-path guard: is this file's content present in EVERY
@@ -6170,6 +6188,30 @@ impl FileSyncController {
         Ok(())
     }
 
+    /// What the store and `path` hold: their blocks, and the page itself where
+    /// the file has another one and the stored one is more than a name.
+    fn texts_of_both(
+        &self,
+        path: &Path,
+        page: &Block,
+        page_of_file: Option<&Block>,
+        stored: &[Block],
+        parsed: &[Block],
+    ) -> Result<(Vec<Block>, Vec<Block>)> {
+        let mut in_store = stored.to_vec();
+        in_store.retain(|block| block.id != page.id);
+        let mut in_file = parsed.to_vec();
+        if let Some(page_of_file) = page_of_file {
+            let name_only = Block::new_text(page.id.clone(), page.parent_id.clone(), page.title());
+            let text_of = |page: &Block| self.text_without_id(path, &page.id, page);
+            if text_of(&self.in_file_terms(path, &page.id, page)?)? != text_of(&name_only)? {
+                in_store.insert(0, page.clone());
+                in_file.push(as_page(page_of_file.clone(), page));
+            }
+        }
+        Ok((in_store, in_file))
+    }
+
     /// Save the version of `page` in the store as a conflict copy, and
     /// disclose it, when `known`, the blocks that `path` holds or held, lack a
     /// text of `stored`.
@@ -6186,7 +6228,7 @@ impl FileSyncController {
             .map(text_of)
             .collect::<Result<HashSet<String>>>()?;
         let mut unheld: HashMap<EntityUri, (String, String)> = HashMap::new();
-        for block in stored.iter().filter(|block| block.id != page.id) {
+        for block in stored {
             let text = text_of(&self.in_file_terms(path, &page.id, block)?)?;
             if !held.contains(&text) {
                 unheld.insert(block.id.clone(), (text, format!("{:?}", block.content)));
@@ -6204,7 +6246,8 @@ impl FileSyncController {
                 )
                 .with_context(|| format!("parse the bundled asset {}", asset.display()))?;
             if seed.document.id == page.id {
-                for block in &seed.blocks {
+                let shipped_page = as_page(seed.document, page);
+                for block in seed.blocks.iter().chain([&shipped_page]) {
                     let shipped = text_of(block)?;
                     unheld.retain(|_, (text, _)| *text != shipped);
                 }
@@ -6305,9 +6348,11 @@ impl FileSyncController {
                     continue;
                 }
             };
+            let copied_page = as_page(parsed.document, page);
             let held = parsed
                 .blocks
                 .iter()
+                .chain([&copied_page])
                 .map(|block| self.text_without_id(path, &page.id, block))
                 .collect::<Result<HashSet<String>>>()?;
             if texts.iter().all(|text| held.contains(*text)) {
@@ -6318,9 +6363,14 @@ impl FileSyncController {
     }
 
     /// `block` alone as the format writes it, without its id: a headline that
-    /// has none gets a new one at each parse.
+    /// has none gets a new one at each parse. The page `doc` comes without its
+    /// layout, which a page that no file was read into does not have.
     fn text_without_id(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<String> {
         let mut block = block.clone();
+        if block.id == *doc {
+            block.properties.retain(|key, _| !key.starts_with('_'));
+            return self.block_file_text(path, doc, &block);
+        }
         block.id = EntityUri::block("any");
         let MarkedText { text, marks } = compared(&block);
         block.content = text;
@@ -6328,8 +6378,16 @@ impl FileSyncController {
         self.block_file_text(path, doc, &block)
     }
 
-    /// `block` alone, as the format writes it into `path`.
+    /// `block` alone, as the format writes it into `path`; the page `doc`
+    /// itself is the part of the file above the first headline.
     fn block_file_text(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<String> {
+        if block.id == *doc {
+            return Ok(self
+                .adapter(path)?
+                .render_document(block, &[], path, doc)
+                .with_context(|| format!("render page {doc} as {} writes it", path.display()))?
+                .text);
+        }
         let mut alone = block.clone();
         alone.parent_id = doc.clone();
         Ok(self
@@ -6369,10 +6427,7 @@ impl FileSyncController {
         old: &HashMap<EntityUri, Block>,
     ) -> Result<HashMap<EntityUri, Vec<EntityUri>>> {
         let canonical = CanonicalPath::new(path);
-        let base_text = match self.last_projection.get(&canonical) {
-            Some(last) if !last.is_empty() => last.clone(),
-            _ => self.booted_base_for(&canonical, rel_path).await,
-        };
+        let base_text = self.base_text(&canonical, rel_path).await;
         let mut order: HashMap<EntityUri, Vec<EntityUri>> = HashMap::new();
         if base_text.is_empty() {
             return Ok(order);
@@ -6492,13 +6547,102 @@ impl FileSyncController {
         Ok(())
     }
 
+    /// The text of the merge base of `path`; empty when there is none.
+    async fn base_text(&self, canonical: &CanonicalPath, rel_path: &Path) -> String {
+        match self.last_projection.get(canonical) {
+            Some(last) if !last.is_empty() => last.clone(),
+            _ => self.booted_base_for(canonical, rel_path).await,
+        }
+    }
+
+    /// The page row to store for a file whose own is `disk`: each side's change
+    /// since the base, or `None` where Holon changed nothing or no base says
+    /// so. `landed` is Holon's text that may be in the file beside the base.
+    async fn merge_page(
+        &self,
+        path: &Path,
+        rel_path: &Path,
+        disk: &Block,
+        store: &Block,
+        landed: Option<&str>,
+    ) -> Result<Option<MergedPage>> {
+        let base_text = self.base_text(&CanonicalPath::new(path), rel_path).await;
+        if base_text.is_empty() {
+            return Ok(None);
+        }
+        let format = self.adapter(path)?;
+        let page_of = |text: &str| -> Result<Block> {
+            let parsed = format
+                .parse(path, text, &EntityUri::no_parent(), &self.root_dir)
+                .with_context(|| format!("parse the page of the base of {}", path.display()))?;
+            Ok(as_page(parsed.document, store))
+        };
+        let doc = &store.id;
+        let disk = as_page(disk.clone(), store);
+        let mut base = page_of(&base_text)?;
+        let mut text_merge = self.text_merge.as_deref();
+        if let Some(landed) = landed.map(page_of).transpose()? {
+            if format.content_differs(&disk, &base) && format.content_differs(&landed, &base) {
+                if format.content_differs(&disk, &landed) {
+                    // An edit of one of the two, and a text merge from the
+                    // wrong one applies Holon's change twice.
+                    text_merge = None;
+                } else {
+                    base = landed;
+                }
+            }
+        }
+        let before = self.in_file_terms(path, doc, &base)?;
+        let held = self.in_file_terms(path, doc, store)?;
+        let positional = format.positional_property_keys();
+        if !fields_differ(&before, &held, positional) {
+            return Ok(None);
+        }
+        let (mut row, mut conflicts) = merge_adopted(
+            Some(&before),
+            &self.in_file_terms(path, doc, &disk)?,
+            &held,
+            positional,
+            text_merge,
+            OnConflict::TakeStore,
+        )
+        .with_context(|| format!("merge page {doc} of {} with the store", path.display()))?;
+        // The layout of a page rendered alone is not that of its file.
+        let changed = layout_updates(&disk, &base);
+        row.properties.retain(|key, _| !key.starts_with('_'));
+        for (side, from_file) in [(&disk, true), (store, false)] {
+            for (key, value) in &side.properties {
+                if key.starts_with('_') && changed.contains_key(key.as_str()) == from_file {
+                    row.properties.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        conflicts.extend(
+            format
+                .merge_page_carriers(&base, &disk, store, &mut row)
+                .with_context(|| format!("merge the head of page {doc} of {}", path.display()))?,
+        );
+        Ok(Some(MergedPage {
+            row,
+            disk,
+            conflicts,
+        }))
+    }
+
     /// `block` as the format writes and re-reads it, so a field the file
     /// cannot carry never reads as an edit.
     fn in_file_terms(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<Block> {
         let text = self.block_file_text(path, doc, block)?;
-        self.adapter(path)?
+        let parsed = self
+            .adapter(path)?
             .parse(path, &text, &EntityUri::no_parent(), &self.root_dir)
-            .with_context(|| format!("re-read block {} as {} writes it", block.id, path.display()))?
+            .with_context(|| {
+                format!("re-read block {} as {} writes it", block.id, path.display())
+            })?;
+        if block.id == *doc {
+            return Ok(as_page(parsed.document, block));
+        }
+        parsed
             .blocks
             .into_iter()
             .find(|b| b.id == block.id)
@@ -7735,7 +7879,10 @@ impl FileSyncController {
         // taken the path since: then its base and hash say nothing here.
         let recorded = self.last_projection_doc.get(&canonical).cloned();
         let row_of_other_page = recorded.as_ref().is_some_and(|doc| *doc != document_uri);
-        let recorded_file_of_page = recorded.as_ref() == Some(&document_uri);
+        // A page that this read made has no text of Holon.
+        let page_differs = !doc_was_created
+            && ingest_adapter.write_tier() != WriteTier::ReadOnly
+            && ingest_adapter.sync_document_metadata(&new_parse.document, &mut document.clone());
         self.note_doc_home(&document_uri, path, membership)?;
         // Until the stored texts are safe this is not the page's recorded
         // file: the next try would overrule them without a copy.
@@ -7839,9 +7986,16 @@ impl FileSyncController {
                 // Without a base no one can tell whether the user wrote a text
                 // in Holon or took it out of the file. A read-only file has no
                 // renderer to keep it with.
-                if !recorded_file_of_page && !self.is_read_only_path(path) {
-                    self.keep_unheld_texts(path, &document, &stored, &new_parse.blocks)
-                        .await?;
+                if !self.is_read_only_path(path) {
+                    let page_of_file = page_differs.then_some(&new_parse.document);
+                    let (in_store, in_file) = self.texts_of_both(
+                        path,
+                        &document,
+                        page_of_file,
+                        &stored,
+                        &new_parse.blocks,
+                    )?;
+                    Box::pin(self.keep_unheld_texts(path, &document, &in_store, &in_file)).await?;
                 }
                 stored.into_iter().map(|b| (b.id.clone(), b)).collect()
             } else {
@@ -7906,16 +8060,33 @@ impl FileSyncController {
         // diff meets it as new once the copy resolves.
         let old_blocks = without_subtrees(old_blocks, &self.copies_held_by(&canonical));
 
-        // The ingest contract for document metadata: the adapter's parsed
-        // document title and property bag reach the persisted document block,
-        // on this ingest and every re-ingest. `sync_document_metadata`'s
-        // default IS that contract (`holon_core::apply_document_metadata`);
-        // org overrides it to route the same two things through its header and
-        // file-level drawer.
+        // The ingest contract for document metadata: the title and property
+        // bag of the file's page, merged with what Holon changed since the
+        // base, reach the persisted document block on every ingest.
+        // `sync_document_metadata`'s default IS that contract
+        // (`holon_core::apply_document_metadata`); org overrides it to route
+        // the same two things through its header and file-level drawer.
         let mut doc = document;
         let stored_title = doc.properties.get(holon_core::DOCUMENT_TITLE_KEY).cloned();
         let mut title_refused = false;
-        if ingest_adapter.sync_document_metadata(&new_parse.document, &mut doc) {
+        // Boxed: the stack frame of this function is at its limit.
+        let merged_page = if page_differs && !row_of_other_page {
+            Box::pin(self.merge_page(
+                path,
+                rel_path,
+                &new_parse.document,
+                &doc,
+                maybe_landed.as_deref(),
+            ))
+            .await?
+            .map(Box::new)
+        } else {
+            None
+        };
+        let page_to_store = merged_page
+            .as_ref()
+            .map_or(&new_parse.document, |page| &page.row);
+        if ingest_adapter.sync_document_metadata(page_to_store, &mut doc) {
             // A block share's container title is this device's own: an
             // edit of it is refused, and the render writes it back below.
             if mount == MountBase::Ingest(crate::sync_ports::MountKind::BlockShare)
@@ -8738,7 +8909,7 @@ impl FileSyncController {
         // Set when the store keeps a change made in Holon that this file does
         // not hold, so the file must be written even when nothing structural
         // changed.
-        let mut keeps_holon_change = false;
+        let mut keeps_holon_change = merged_page.is_some();
         let mut created_ids: Vec<String> = Vec::new();
         let mut updated_via_conflict_ids: Vec<String> = Vec::new();
 
@@ -9719,6 +9890,20 @@ impl FileSyncController {
                 }
             }
         }
+        if let Some(page) = merged_page.filter(|page| !page.conflicts.is_empty()) {
+            let MergedPage {
+                disk, conflicts, ..
+            } = *page;
+            Box::pin(self.disclose_fields_overruled(
+                path,
+                &document_uri,
+                &disk,
+                conflicts,
+                &disk_content,
+                &mut conflict_copy,
+            ))
+            .await?;
+        }
         for block in &new_blocks_vec {
             if let Some(fields) = field_conflicts.remove(&block.id) {
                 self.disclose_fields_overruled(
@@ -10414,21 +10599,33 @@ impl FileSyncController {
 
     /// The base the previous run left for `canonical`, read from
     /// `.holon/bases/` only now, because this file's bytes no longer hash to
-    /// what its row recorded. Empty when there is none to TRUST — no row hash,
-    /// no sidecar, or a sidecar the row does not vouch for — which is
+    /// what its row recorded. Without one to TRUST — no row hash, no sidecar,
+    /// or a sidecar the row does not vouch for — a file that still has the
+    /// recorded bytes is its own base. Else empty, and a base that is gone is
     /// disclosed, because the ingest then diffs against the store instead.
     async fn booted_base_for(&self, canonical: &CanonicalPath, rel_path: &Path) -> String {
-        let Some(expected) = self.booted_base_hash.get(canonical) else {
-            return String::new();
-        };
-        let row = EntityUri::file(&rel_path.to_string_lossy());
-        let found = self.base_sidecars.get(&row, expected).await;
-        let why = match found {
-            Ok(Some(base)) => return base,
-            Ok(None) => {
-                "the merge base is missing or does not match the hash its row recorded".to_string()
+        let why = match self.booted_base_hash.get(canonical) {
+            Some(expected) => {
+                let row = EntityUri::file(&rel_path.to_string_lossy());
+                match self.base_sidecars.get(&row, expected).await {
+                    Ok(Some(base)) => return base,
+                    Ok(None) => Some(
+                        "the merge base is missing or does not match the hash its row recorded"
+                            .to_string(),
+                    ),
+                    Err(e) => Some(format!("the merge base could not be read: {e}")),
+                }
             }
-            Err(e) => format!("the merge base could not be read: {e}"),
+            None => None,
+        };
+        // A file that cannot be read here is no base; its ingest reports it.
+        if let Ok(text) = self.fs.read_to_string(canonical.as_path_buf()).await {
+            if self.is_recorded_text(canonical, &text) {
+                return text;
+            }
+        }
+        let Some(why) = why else {
+            return String::new();
         };
         if let Some(disclosure) = &self.writeback_disclosure {
             disclosure.writeback_degraded(&format!(
@@ -14893,6 +15090,49 @@ struct KeptFromDelete {
     ids: HashSet<EntityUri>,
     /// Those of `ids` that Holon changed, or the closest above such a block.
     changed: HashSet<EntityUri>,
+}
+
+/// The row of a page that its file and Holon changed since the base.
+struct MergedPage {
+    row: Block,
+    /// The page as the file holds it.
+    disk: Block,
+    /// The fields both sides changed apart: Holon's value is in `row`.
+    conflicts: Vec<String>,
+}
+
+/// `parsed`, the document of a file, as the stored `page`: the id and the
+/// first line are the store's, because neither is text of the file's page.
+fn as_page(mut parsed: Block, page: &Block) -> Block {
+    let body = parsed.content.split_once('\n').map(|(_, body)| body);
+    parsed.content = match body {
+        Some(body) => format!("{}\n{body}", page.title()),
+        None => page.title(),
+    };
+    parsed.id = page.id.clone();
+    parsed
+}
+
+/// The `_`-prefixed layout of `file` that `store` does not hold as it stands
+/// there, with the removal of what `file` does not have.
+fn layout_updates(file: &Block, store: &Block) -> holon_api::StorageEntity {
+    let layout = |block: &Block| -> std::collections::BTreeMap<String, Value> {
+        block
+            .properties
+            .iter()
+            .filter(|(key, _)| key.starts_with('_') && *key != ROUTING_DOC_URI_KEY)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    let (file, store) = (layout(file), layout(store));
+    file.keys()
+        .chain(store.keys())
+        .filter(|key| file.get(*key) != store.get(*key))
+        .map(|key| {
+            let value = file.get(key).cloned().unwrap_or(Value::REMOVED);
+            (key.as_str().into(), value)
+        })
+        .collect()
 }
 
 fn marked_text(block: &Block) -> MarkedText {

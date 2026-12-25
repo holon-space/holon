@@ -109,14 +109,14 @@ pub const DOCUMENT_TITLE_KEY: &str = "title";
 
 /// The ingest contract for document metadata, in one place for every format.
 ///
-/// The persisted document block's property bag becomes EXACTLY what the parse
-/// declares: `parsed.properties` verbatim, plus the declared title under
+/// The persisted document block's property bag becomes EXACTLY that of
+/// `parsed`: `parsed.properties` verbatim, plus the declared title under
 /// [`DOCUMENT_TITLE_KEY`]. Returns whether `persisted` changed, so the caller
 /// writes only when there is something to write.
 ///
-/// The file is the authority in both directions — a key the user deleted from
-/// it is removed here, or the block would keep serving metadata the file does
-/// not have, with nothing to disclose it.
+/// `parsed` is the page of the file or, where Holon changed the page since the
+/// merge base, the merge of both. A key it lacks is removed here, or the block
+/// would keep serving metadata that the user deleted from the file.
 ///
 /// The block's name is left alone: the sync controller re-resolves a document
 /// by its path-derived name chain on every later ingest, so a renamed block is
@@ -277,8 +277,9 @@ pub trait FileFormatAdapter: Send + Sync {
     /// excluded — it is derived from document position, not a per-block field.
     fn content_differs(&self, a: &Block, b: &Block) -> bool;
 
-    /// Reconcile document-header metadata from a freshly-parsed document block
-    /// onto the persisted document entity. Mutates `persisted` in place and
+    /// Reconcile document-header metadata from the document block of a file, or
+    /// from its merge with Holon's changes, onto the persisted document entity.
+    /// Mutates `persisted` in place and
     /// returns whether it changed; the controller persists via
     /// `update_metadata` only when `true`.
     ///
@@ -288,6 +289,22 @@ pub trait FileFormatAdapter: Send + Sync {
     /// its file-level drawer).
     fn sync_document_metadata(&self, parsed: &Block, persisted: &mut Block) -> bool {
         apply_document_metadata(parsed, persisted)
+    }
+
+    /// Merge what a page holds in `_`-prefixed properties: `merged` has each of
+    /// them whole, from the side that changed it, and gets the entries of both
+    /// sides. Returns the names of the entries both sides changed apart, where
+    /// `store` stands. `file`, `store` and `merged` have the text they hold.
+    ///
+    /// The default is for a format whose `_` properties are layout only.
+    fn merge_page_carriers(
+        &self,
+        _base: &Block,
+        _file: &Block,
+        _store: &Block,
+        _merged: &mut Block,
+    ) -> Result<Vec<String>> {
+        Ok(Vec::new())
     }
 
     /// The format's name, as a reader of an error or a degraded banner would

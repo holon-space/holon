@@ -14,8 +14,11 @@ use holon_api::link_parser::LinkTargetClassifier;
 use holon_core::file_format::FileFormatAdapter;
 use holon_core::file_format::FileFormatParseResult;
 use holon_core::file_format::WriteTier;
+use holon_org_format::FileKeyword;
+use holon_org_format::declares_page_keyword;
 
 use crate::block_params::build_block_params;
+use crate::models::KeywordLine;
 use crate::models::OrgBlockExt;
 use crate::models::OrgDocumentExt;
 use crate::org_renderer::OrgRenderer;
@@ -39,6 +42,202 @@ impl OrgFormatAdapter {
     pub fn with_classifier(classifier: LinkTargetClassifier) -> Self {
         Self { classifier }
     }
+}
+
+/// Whose value of one entry a merge takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Taken {
+    File,
+    Store,
+    /// Both changed it apart.
+    Conflict,
+}
+
+fn take<T: PartialEq>(base: &T, file: &T, store: &T) -> Taken {
+    if store == base || store == file {
+        Taken::File
+    } else if file == base {
+        Taken::Store
+    } else {
+        Taken::Conflict
+    }
+}
+
+/// The file-level drawer of `merged`, key by key: the keys of the file in its
+/// order, then those only the store has.
+fn merge_drawer(
+    base: &Block,
+    file: &Block,
+    store: &Block,
+    merged: &mut Block,
+) -> Result<Vec<String>> {
+    let (base, file, store) = (
+        base.file_drawer()?,
+        file.file_drawer()?,
+        store.file_drawer()?,
+    );
+    let present = match take(&base.is_some(), &file.is_some(), &store.is_some()) {
+        Taken::File => file.is_some(),
+        Taken::Store | Taken::Conflict => store.is_some(),
+    };
+    let [base, file, store] = [base, file, store].map(Option::unwrap_or_default);
+    let mut drawer = serde_json::Map::new();
+    let mut conflicts = Vec::new();
+    let of_store = store.keys().filter(|key| !file.contains_key(*key));
+    let gone = base
+        .keys()
+        .filter(|key| !file.contains_key(*key) && !store.contains_key(*key));
+    for key in file.keys().chain(of_store).chain(gone) {
+        let (ours, theirs) = (store.get(key), file.get(key));
+        let taken = take(&base.get(key), &theirs, &ours);
+        if taken == Taken::Conflict {
+            conflicts.push(format!("page property {key}"));
+        }
+        let value = if taken == Taken::File { theirs } else { ours };
+        if let Some(value) = value {
+            drawer.insert(key.clone(), value.clone());
+        }
+    }
+    merged.set_file_drawer((present || !drawer.is_empty()).then_some(drawer));
+    Ok(conflicts)
+}
+
+/// The keyword of a keyword line, `#+AUTHOR` of `#+author: x`.
+fn keyword_of(line: &KeywordLine) -> String {
+    let line = line.raw.trim();
+    line.split_once(':')
+        .map_or(line, |(keyword, _)| keyword)
+        .to_ascii_uppercase()
+}
+
+/// Whether the page has the value of `line` as a field: its title, its task
+/// keywords or its id.
+fn holds_a_field(line: &str) -> bool {
+    use FileKeyword::*;
+    match FileKeyword::of(line) {
+        Some((keyword, _)) => matches!(keyword, Title | TypTodo | Todo | SeqTodo),
+        None => declares_page_keyword(line),
+    }
+}
+
+/// The lines of a page's text; the first line of its content is its name.
+fn text_lines(page: &Block) -> Vec<&str> {
+    page.content.split('\n').skip(1).collect()
+}
+
+/// The keyword lines of `merged` before the first headline, all lines of one
+/// keyword as one entry. A line keeps its place in the text: it stands before
+/// the same line of text as in the version it comes from.
+fn merge_header_lines(
+    base: &Block,
+    file: &Block,
+    store: &Block,
+    merged: &mut Block,
+) -> Result<Vec<String>> {
+    let (of_base, of_file, of_store) = (
+        base.header_keyword_lines()?,
+        file.header_keyword_lines()?,
+        store.header_keyword_lines()?,
+    );
+    let of_keyword = |lines: &[KeywordLine], keyword: &str| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|line| keyword_of(line) == keyword)
+            .map(|line| line.raw.trim().to_string())
+            .collect()
+    };
+    let mut conflicts = Vec::new();
+    let mut from_store = std::collections::BTreeSet::new();
+    let keywords: std::collections::BTreeSet<String> =
+        of_file.iter().chain(&of_store).map(keyword_of).collect();
+    for keyword in keywords {
+        let [before, theirs, ours] =
+            [&of_base, &of_file, &of_store].map(|lines| of_keyword(lines, &keyword));
+        match take(&before, &theirs, &ours) {
+            Taken::File => {}
+            // The title, the task keywords and the id are fields of their own,
+            // and the renderer writes them into these lines.
+            Taken::Conflict if theirs.iter().any(|line| holds_a_field(line)) => {}
+            taken => {
+                if taken == Taken::Conflict {
+                    conflicts.push(format!("header line {keyword}"));
+                }
+                from_store.insert(keyword);
+            }
+        }
+    }
+
+    let text = text_lines(merged);
+    let place = |line: &KeywordLine, of: &Block| KeywordLine {
+        before_line: moved_place(line.before_line, &text_lines(of), &text),
+        ..line.clone()
+    };
+    let mut lines: Vec<KeywordLine> = of_file
+        .iter()
+        .filter(|line| !from_store.contains(&keyword_of(line)))
+        .map(|line| place(line, file))
+        .collect();
+    for (at, line) in of_store.iter().enumerate() {
+        if !from_store.contains(&keyword_of(line)) {
+            continue;
+        }
+        // An edit of the text in Holon leaves the numbers of the base.
+        let numbered_by = if of_base.iter().any(|b| b.before_line == line.before_line) {
+            base
+        } else {
+            store
+        };
+        let after = of_store[..at].iter().rev().find_map(|above| {
+            let keyword = keyword_of(above);
+            lines.iter().rposition(|line| keyword_of(line) == keyword)
+        });
+        lines.insert(after.map_or(0, |at| at + 1), place(line, numbered_by));
+    }
+    lines.sort_by_key(|line| line.before_line);
+    merged.set_header_keyword_lines(lines);
+    Ok(conflicts)
+}
+
+/// Where a line that stands before line `place` of `from` stands in `to`:
+/// before the same line of text. Where that line changed, as many lines above
+/// the next unchanged one, but below the last unchanged one.
+fn moved_place(place: usize, from: &[&str], to: &[&str]) -> usize {
+    if place == 0 {
+        return 0;
+    }
+    let head = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+    if place < head {
+        return place;
+    }
+    let (from, to, place) = (&from[head..], &to[head..], place - head);
+    let mut common = vec![vec![0u32; to.len() + 1]; from.len() + 1];
+    for i in (0..from.len()).rev() {
+        for j in (0..to.len()).rev() {
+            common[i][j] = if from[i] == to[j] {
+                common[i + 1][j + 1] + 1
+            } else {
+                common[i + 1][j].max(common[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut changed_from) = (0, 0, 0);
+    while i < from.len() && j < to.len() {
+        if from[i] == to[j] {
+            if i >= place {
+                break;
+            }
+            (i, j) = (i + 1, j + 1);
+            changed_from = j;
+        } else if common[i + 1][j] >= common[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    if i < place || i == from.len() || j == to.len() {
+        (i, j) = (from.len(), to.len());
+    }
+    head + j.saturating_sub(i - place).max(changed_from)
 }
 
 impl FileFormatAdapter for OrgFormatAdapter {
@@ -255,6 +454,18 @@ impl FileFormatAdapter for OrgFormatAdapter {
             changed = true;
         }
         changed
+    }
+
+    fn merge_page_carriers(
+        &self,
+        base: &Block,
+        file: &Block,
+        store: &Block,
+        merged: &mut Block,
+    ) -> Result<Vec<String>> {
+        let mut conflicts = merge_drawer(base, file, store, merged)?;
+        conflicts.extend(merge_header_lines(base, file, store, merged)?);
+        Ok(conflicts)
     }
 
     fn writeback_drops(
