@@ -7657,6 +7657,33 @@ mod half_born_node_tests {
 }
 
 #[cfg(test)]
+mod mount_role_tests {
+    use super::*;
+    use crate::shared_tree::KindRecord;
+    use crate::shared_tree::MountInfo;
+
+    #[test]
+    fn a_delete_refused_for_a_missing_role_warns_before_unsharing() {
+        let info = MountInfo {
+            shared_tree_id: "tree-a".to_string().try_into().unwrap(),
+            shared_root: TreeID::new(1, 0),
+            kind: KindRecord::Unrecorded,
+            role: None,
+        };
+        let refused = LoroBackend::mount_role(&info, &EntityUri::block("shared-page"))
+            .expect_err("no role is recorded")
+            .to_string();
+        assert!(
+            refused.contains("block:shared-page")
+                && refused.contains("Unsharing deletes")
+                && refused.contains("copy")
+                && !refused.contains("unshare"),
+            "{refused}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod stable_id_lookup_tests {
     use std::sync::Arc;
 

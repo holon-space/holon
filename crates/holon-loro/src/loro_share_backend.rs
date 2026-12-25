@@ -8133,10 +8133,10 @@ mod tests {
 
     /// R4: a share made before share kinds were recorded carries no record in
     /// its doc. Accepting it is refused before anything is placed, and the
-    /// refusal says why and what the owner does about it.
+    /// refusal says why and warns that unsharing deletes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn accepting_a_share_without_a_kind_record_names_the_remedy() {
+    async fn accepting_a_share_without_a_kind_record_warns_before_unsharing() {
         let fixture = PageShareFixture::shared().await;
         let doc = fixture.a.manager.get_doc(&fixture.shared_tree_id).unwrap();
         shared_tree::erase_share_record(&doc).unwrap();
@@ -8153,8 +8153,10 @@ mod tests {
         let message = format!("{refused:#}");
         assert!(
             message.contains("carries no share record")
-                && message.contains("Ask the owner to unshare it and share it again"),
-            "the refusal names the missing record and the remedy: {message}"
+                && message.contains("Unsharing deletes")
+                && message.contains("copy")
+                && !message.contains("unshare"),
+            "the refusal names the missing record and warns before unsharing: {message}"
         );
         assert_eq!(fixture.mounts_on_b().await, 0, "nothing is placed");
         fixture.close().await;
@@ -8318,6 +8320,31 @@ mod tests {
         assert_eq!(fixture.mounts_on_b().await, 0);
         assert!(fixture.sql_b.get("block:shared-page").is_none());
         assert!(fixture.sql_b.get("block:p-child").is_none());
+        fixture.close().await;
+    }
+
+    /// The refused internal id names the page, and does not send the person on
+    /// to unshare that page without the warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn unshare_of_the_internal_id_warns_before_unsharing() {
+        let fixture = PageShareFixture::accepted().await;
+        let mount = mount_id_on(&fixture.b, &fixture.shared_tree_id).await;
+        let refused = fixture
+            .b
+            .unshare(mount.as_str())
+            .await
+            .map(|_| ())
+            .expect_err("the internal id is no handle of the share");
+        let message = format!("{refused:#}");
+        assert!(
+            message.contains("block:shared-page")
+                && message.contains("Unsharing deletes")
+                && message.contains("copy")
+                && !message.contains("unshare "),
+            "{message}"
+        );
+        assert_eq!(fixture.mounts_on_b().await, 1, "nothing is unshared");
         fixture.close().await;
     }
 

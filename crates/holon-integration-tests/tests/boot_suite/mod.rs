@@ -11,6 +11,7 @@ mod a_held_page_merges_like_a_free_one;
 mod a_page_keeps_its_blocks_and_its_own_lines;
 mod a_page_keeps_its_file_without_its_id_line;
 mod a_pages_file_follows_its_page;
+mod an_edit_of_a_shared_blocks_place_says_what_to_do;
 mod boot_projector_gated_on_scan;
 mod boot_scan_bad_file_survives;
 mod boot_seed_outcome;
