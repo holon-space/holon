@@ -3,7 +3,7 @@ id: 2026-10-03-undo-of-a-content-edit-on-a-source-block-is-refused
 date: 2026-10-03
 gap: COVERAGE
 secondary: null
-status: OPEN
+status: FIXED
 summary: >-
   A plain content edit of a source-typed block is accepted, but its recorded inverse always
   goes through the marked-content write, which refuses source blocks, so the undo fails.
@@ -19,9 +19,6 @@ person. The test edited a block, then called `session.undo()`. The undo returned
 earlier inverses already applied): undo/redo replay of 'set_field' failed: Failed to update
 marked content: Internal error: Failed to update block marked: update_block_marked: source
 blocks cannot carry inline marks`
-
-This is a second failure shape of the same test as the registered
-`undo-prod-session-stale-dropped` row (`KeystoneKnownReds.md`).
 
 ## Root cause
 
@@ -44,13 +41,11 @@ The test is intermittent because `pick_target` takes the first match from an uno
 
 ## Missing piece
 
-No generated or pinned case undoes a content edit on a source-typed block. The keystone catalog
-was not checked for such a transition; this entry does not claim that none exists. The test's
-subject selection is also non-deterministic, so the defect shows as a flake.
+No generated or pinned case undid a content edit on a source-typed block. The test's subject selection
+is also non-deterministic, so the defect showed as a flake.
 
 ## Remedy
 
-OPEN. Options, not decided: the inverse for a source block restores with a text-only
-`set_field`; or `update_block_marked` accepts empty `marks` on a source block. Either is a
-behaviour change and needs the `holon-feature` red-first test. Until then the registry row
-`undo-prod-session-source-block-marks` classifies the shape.
+`update_block_marked` takes a text with an empty list of marks for a source block, and still refuses
+marks. Held by `a_source_block_takes_a_text_without_marks_only` and by the source blocks that
+`every_typed_step_comes_back_with_loro` draws.
