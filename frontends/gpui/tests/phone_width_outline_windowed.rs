@@ -1420,12 +1420,13 @@ impl Win<'_> {
         )
     }
 
-    /// Click the text of `id` and wait until it edits.
+    /// Click past the last glyph of `id`, where no link is, and wait until it
+    /// edits.
     fn edit(&self, id: &str, width: f32) -> Vec<RenderedElement> {
         let uri = EntityUri::block(id);
         let els = self.elements();
         let read = self.text_rect(&els, id, width);
-        self.click(read.x + TEXT_PAD + 4.0, read.y + 8.0);
+        self.click(read.x + read.width - TEXT_PAD - 4.0, read.y + 8.0);
         self.frame_until(
             || format!("at {width}px a click on {uri} painted no editable_text"),
             |els| painted(els, &uri, "editable_text").is_some(),
@@ -1572,13 +1573,13 @@ fn fixed_pitch_cases(width: f32) -> Vec<PitchCase> {
         Slot::Marked(MARKED[2]),
         Slot::Wrapped,
     ];
-    [None, Some(0), Some(1)]
+    [0, 1, 2]
         .into_iter()
         .map(|edited| PitchCase {
             width,
             slots: slots.clone(),
             keyword: "TODO".to_string(),
-            edited,
+            edited: Some(edited),
         })
         .collect()
 }
@@ -1708,13 +1709,19 @@ impl<'a> Pitch<'a> {
         mode: &str,
     ) -> Vec<String> {
         let want = expected_pitch(width);
+        let pitches: Vec<f32> = pairs
+            .iter()
+            .map(|(upper, lower)| {
+                self.win.text_rect(els, lower, width).y - self.win.text_rect(els, upper, width).y
+            })
+            .collect();
+        eprintln!("[pitch] width={width} mode={mode} pitches={pitches:?} want={want}");
         pairs
             .iter()
-            .filter_map(|(upper, lower)| {
-                let pitch = self.win.text_rect(els, lower, width).y
-                    - self.win.text_rect(els, upper, width).y;
-                ((pitch - want).abs() > slack(width))
-                    .then(|| format!("{upper} starts {pitch}px above {lower} ({mode})"))
+            .zip(pitches)
+            .filter(|(_, pitch)| (pitch - want).abs() > slack(width))
+            .map(|((upper, lower), pitch)| {
+                format!("{upper} starts {pitch}px above {lower} ({mode})")
             })
             .collect()
     }

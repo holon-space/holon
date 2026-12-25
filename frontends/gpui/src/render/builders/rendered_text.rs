@@ -90,7 +90,7 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
         // at the clicked offset (identity styled→buffer map). This closes the
         // long-standing "click in the middle of a block, caret lands elsewhere"
         // dogfood bug for plain blocks.
-        plain_caret_click(&el_id, &content, block_uri, services)
+        plain_caret_click(&el_id, &content, block_uri, services, ctx)
     };
 
     // The menu belongs to the editor, which this row does not paint yet.
@@ -155,6 +155,7 @@ fn plain_caret_click(
     content: &str,
     block: EntityUri,
     services: std::sync::Arc<dyn holon_frontend::reactive::BuilderServices>,
+    ctx: &GpuiRenderContext,
 ) -> AnyElement {
     let styled = StyledText::new(SharedString::from(content.to_string()));
     // Clone the layout handle (shared `Rc`) BEFORE the element is consumed, so

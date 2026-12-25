@@ -46,7 +46,7 @@ pub fn parse_render_dsl(source: &str) -> Result<RenderExpr> {
     // Try JSON first (backwards compat)
     if let Ok(expr) = serde_json::from_str::<RenderExpr>(trimmed) {
         validate_dotted_names(&expr)?;
-        validate_colour_args(&expr)?;
+        validate_call_args(&expr)?;
         return Ok(expr);
     }
 
@@ -54,7 +54,7 @@ pub fn parse_render_dsl(source: &str) -> Result<RenderExpr> {
     let expr = RenderAst
         .block(ast.statements())
         .with_context(|| format!("render DSL '{trimmed}'"))?;
-    validate_colour_args(&expr)?;
+    validate_call_args(&expr)?;
     Ok(expr)
 }
 
@@ -99,7 +99,7 @@ pub fn parse_predicate(source: &str) -> Result<crate::predicate::Predicate> {
 /// deserialized from a prop (`render_expr`, `tmpl_*`) bypasses that path, so a
 /// producer of such a prop must call this itself.
 pub fn validate_render_expr(expr: &RenderExpr) -> Result<()> {
-    validate_colour_args(expr)
+    validate_call_args(expr)
 }
 
 /// Argument names whose value names a theme colour.
@@ -109,7 +109,8 @@ const COLOUR_ARGS: &[&str] = &["color", "accent"];
 /// a fixed `mt` would not follow the text padding of the window width.
 const FIRST_LINE_WIDGETS: &[&str] = &["icon", "state_toggle"];
 
-/// Refuse a colour the theme does not define, when the doc is LOADED.
+/// Refuse a colour the theme does not define, and an `mt` on a
+/// [`FIRST_LINE_WIDGETS`] widget, when the doc is LOADED.
 ///
 /// The check lives here rather than only in the widget builders because the
 /// builders are not the only way a widget gets its props: for the props-only
@@ -121,9 +122,8 @@ const FIRST_LINE_WIDGETS: &[&str] = &["icon", "state_toggle"];
 ///
 /// Only literal names are checked. A non-literal (`color: col("x")`) names no
 /// colour yet, so there is nothing to refuse here; the value is resolved per
-/// row and checked where it is consumed. An `mt` on a [`FIRST_LINE_WIDGETS`]
-/// widget is refused whatever its value.
-fn validate_colour_args(expr: &RenderExpr) -> Result<()> {
+/// row and checked where it is consumed. An `mt` is refused whatever its value.
+fn validate_call_args(expr: &RenderExpr) -> Result<()> {
     match expr {
         RenderExpr::FunctionCall { name, args } => {
             for arg in args {
@@ -144,33 +144,33 @@ fn validate_colour_args(expr: &RenderExpr) -> Result<()> {
                     crate::theme_token::ThemeToken::parse(raw)
                         .map_err(|e| anyhow::anyhow!("{name}(#{{{arg_name}: {raw:?}}}): {e}"))?;
                 }
-                validate_colour_args(&arg.value)?;
+                validate_call_args(&arg.value)?;
             }
             Ok(())
         }
         RenderExpr::BinaryOp { left, right, .. } => {
-            validate_colour_args(left)?;
-            validate_colour_args(right)
+            validate_call_args(left)?;
+            validate_call_args(right)
         }
-        RenderExpr::Not { operand } => validate_colour_args(operand),
+        RenderExpr::Not { operand } => validate_call_args(operand),
         RenderExpr::If {
             condition,
             then,
             otherwise,
         } => {
-            validate_colour_args(condition)?;
-            validate_colour_args(then)?;
-            validate_colour_args(otherwise)
+            validate_call_args(condition)?;
+            validate_call_args(then)?;
+            validate_call_args(otherwise)
         }
         RenderExpr::Array { items } => {
             for item in items {
-                validate_colour_args(item)?;
+                validate_call_args(item)?;
             }
             Ok(())
         }
         RenderExpr::Object { fields } => {
             for value in fields.values() {
-                validate_colour_args(value)?;
+                validate_call_args(value)?;
             }
             Ok(())
         }
