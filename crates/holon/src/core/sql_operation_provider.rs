@@ -472,10 +472,14 @@ impl SqlOperationProvider {
     ///
     /// If params already contains a `properties` field, its JSON content is
     /// merged with the extra properties bucket.
+    ///
+    /// `is_source` is the kind that the written block has after this write; it
+    /// decides the stored form of `content`.
     #[allow(clippy::type_complexity)]
     fn partition_params(
         &self,
         params: &StorageEntity,
+        is_source: bool,
     ) -> Result<(
         Vec<(String, String)>,
         std::collections::HashMap<String, Value>,
@@ -495,12 +499,6 @@ impl SqlOperationProvider {
             .into());
         }
         let mut edge_field_params: Vec<(EdgeFieldDescriptor, Vec<String>)> = Vec::new();
-
-        // First-line headline trimming only applies to text blocks; source
-        // blocks preserve content verbatim. Look up `content_type` from the
-        // params so `trimmed_content` can branch correctly. Defaults to
-        // text when absent — the common case.
-        let is_source = params.get("content_type").and_then(|v| v.as_string()) == Some("source");
 
         let partitioned = self.write_schema.partition(
             &self.entity_name,
@@ -1414,7 +1412,10 @@ impl SqlOperationProvider {
                 .or_insert_with(|| Value::Integer(now_ms));
         }
 
-        let (mut sql_fields, extra_props, edge_field_params) = self.partition_params(&params)?;
+        // A create without a kind makes a text block.
+        let is_source = params.get("content_type").and_then(|v| v.as_string()) == Some("source");
+        let (mut sql_fields, extra_props, edge_field_params) =
+            self.partition_params(&params, is_source)?;
 
         if !extra_props.is_empty() {
             // `Value::REMOVED` props are removal sentinels (see
@@ -1532,7 +1533,18 @@ impl SqlOperationProvider {
         // end of this function still keeps no-op UPDATEs from firing
         // spurious CDC.
 
-        let (sql_fields, extra_props, edge_field_params) = self.partition_params(params)?;
+        let kind = match params.get("content_type") {
+            Some(kind) => kind.clone(),
+            None if self.entity_name == holon_api::schema::block::RELATION
+                && params.contains_key("content") =>
+            {
+                self.read_field_old_value(id, "content_type").await?
+            }
+            None => Value::Null,
+        };
+        let is_source = kind.as_string() == Some("source");
+        let (sql_fields, extra_props, edge_field_params) =
+            self.partition_params(params, is_source)?;
 
         // TRACE: any non-standard custom property being written via update path
         const STANDARD_PROP_KEYS: &[&str] = &[
@@ -3647,6 +3659,8 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 } else {
                     value.reject_quantity_cell(field)?;
                     value
+                        .with_canonical_json()
+                        .map_err(|e| format!("set_field('{field}'): no JSON document: {e}"))?
                 };
                 // Deferred: a removal has no SQL literal at all, and the
                 // `json_remove` branch below never asks for one.
@@ -3874,15 +3888,15 @@ impl OriginTaggedWrites for SqlOperationProvider {
                     );
                 }
 
-                // Inverse = set_field back to the pre-write value. Only COLUMN
-                // fields carry a staleness fingerprint: the reader reads
-                // columns only, so a `properties`-backed field (e.g.
-                // `task_state`) gets an empty precondition (single-writer safe)
-                // but still a real inverse. A `Value::REMOVED` old-value on a
+                // Inverse = set_field back to the pre-write value. Of the
+                // `properties`-backed fields the undo's state reader reads only
+                // a block's. A `Value::REMOVED` old-value on a
                 // property drives the inverse `json_remove`, restoring "absent"
                 // faithfully; a `Value::Null` old-value restores the stored
                 // null.
-                let changes = if self.write_schema.is_column(field) {
+                let changes = if self.write_schema.is_column(field)
+                    || self.entity_name == holon_api::schema::block::RELATION
+                {
                     vec![FieldDelta::new(
                         id.to_string(),
                         field.to_string(),

@@ -7,7 +7,8 @@
 //!   `max_size` and re-verified at replay, which is what makes it safe.
 //! - [`SqlUndoStateReader`] reads the current projected value of an (entity,
 //!   field) from the write table of the entity's type, chosen by its URI
-//!   scheme, so a stored [`Precondition`](holon_core::Precondition) can be
+//!   scheme, and a block's id, text, parent and properties from its write
+//!   authority, so a stored [`Precondition`](holon_core::Precondition) can be
 //!   checked against live state before an inverse replays (staleness policy).
 
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use holon_api::EntityUri;
 use holon_api::Value;
 use holon_core::UndoStateReader;
 use holon_core::UndoStore;
+use holon_core::WriteAuthorityReads;
 use holon_profiles::TypeRegistry;
 use holon_turso::turso_adapter::TursoAdapter;
 
@@ -89,14 +91,21 @@ impl UndoStore for SqlUndoStore {
 /// type for staleness verification.
 pub struct SqlUndoStateReader {
     db: DbHandle,
+    block_authority: Arc<dyn WriteAuthorityReads>,
     block_table: String,
     types: Arc<TypeRegistry>,
 }
 
 impl SqlUndoStateReader {
-    pub fn new(db: DbHandle, block_table: impl Into<String>, types: Arc<TypeRegistry>) -> Self {
+    pub fn new(
+        db: DbHandle,
+        block_authority: Arc<dyn WriteAuthorityReads>,
+        block_table: impl Into<String>,
+        types: Arc<TypeRegistry>,
+    ) -> Self {
         Self {
             db,
+            block_authority,
             block_table: block_table.into(),
             types,
         }
@@ -126,6 +135,22 @@ fn assert_identifier(name: &str, kind: &str) -> Result<()> {
 #[async_trait]
 impl UndoStateReader for SqlUndoStateReader {
     async fn field_value(&self, entity: &EntityUri, field: &str) -> Result<Option<Value>> {
+        // The block table can be a projection that lands after the write, and
+        // an undo right behind an edit must see that edit.
+        let property = !holon_api::schema::BLOCK.columns().contains(&field);
+        if entity.is_block() && (property || matches!(field, "id" | "content" | "parent_id")) {
+            let block = self
+                .block_authority
+                .block(entity)
+                .await
+                .map_err(|e| anyhow::anyhow!("undo reader: {field} of {entity}: {e}"))?;
+            return Ok(block.map(|b| match field {
+                "id" => Value::String(b.id.to_string()),
+                "content" => Value::String(b.content),
+                "parent_id" => Value::String(b.parent_id.to_string()),
+                _ => b.get_property(field).unwrap_or(Value::REMOVED),
+            }));
+        }
         let table = self.table_of(entity)?;
         assert_identifier(field, "field")?;
         assert_identifier(&table, "table")?;

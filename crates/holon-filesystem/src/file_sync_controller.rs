@@ -64,6 +64,7 @@ use crate::fs_port::SlotText;
 use crate::fs_port::StampedRead;
 use crate::fs_port::WriteBack;
 use crate::ingest_progress;
+use crate::post_write_command::PostWriteCommand;
 use crate::sync_ports::AliasRegistrar;
 use crate::sync_ports::BlockMatchStrategy;
 use crate::sync_ports::BlockReader;
@@ -84,6 +85,8 @@ use crate::vault_path::PathCollisionKey;
 use crate::vault_path::VaultPath;
 use crate::vault_path::why_two_files_name_one_page;
 
+#[cfg(all(test, unix))]
+mod post_write_command_tests;
 mod writeback;
 
 /// Bump when the org renderer changes in a way that alters the canonical
@@ -1007,8 +1010,8 @@ pub struct FileSyncController {
     /// documents may not be written.
     read_only_docs: Option<Arc<ReadOnlyDocuments>>,
 
-    /// Shell command to run after each org file write (from holon.toml).
-    post_write_hook: Option<String>,
+    /// The user's command after each file write (from holon.toml).
+    post_write_command: Option<PostWriteCommand>,
 
     /// Binary image data provider (Loro-backed). Used to materialize image
     /// files to disk on render and ingest them from disk on parse.
@@ -1446,7 +1449,7 @@ impl FileSyncController {
             alias_registrar: None,
             doc_home: DocHomes::default(),
             read_only_docs: None,
-            post_write_hook: None,
+            post_write_command: None,
             image_data: None,
             formats,
             ordering,
@@ -2003,8 +2006,8 @@ impl FileSyncController {
         self
     }
 
-    pub fn with_post_write_hook(mut self, cmd: String) -> Self {
-        self.post_write_hook = Some(cmd);
+    pub fn with_post_write_command(mut self, command: PostWriteCommand) -> Self {
+        self.post_write_command = Some(command);
         self
     }
 
@@ -13085,47 +13088,11 @@ impl FileSyncController {
         Ok(target.into_path_buf())
     }
 
-    /// Run the post-org-write hook (fire-and-forget).
+    /// Tell the user's command that Holon wrote or removed `path`.
     fn run_post_write_hook(&self, path: &Path) {
-        let Some(ref cmd) = self.post_write_hook else {
-            return;
-        };
-        let cmd = cmd.clone();
-        let root_dir = self.root_dir.clone();
-        let file_path = path.to_path_buf();
-        tokio::spawn(async move {
-            let result = tokio::process::Command::new("sh")
-                .arg("-l")
-                .arg("-c")
-                .arg(&cmd)
-                .current_dir(&root_dir)
-                .env("HOLON_FILE", &file_path)
-                .output()
-                .await;
-            match result {
-                Ok(output) if output.status.success() => {
-                    info!(
-                        "[FileSyncController] post_write hook succeeded for {}",
-                        file_path.display()
-                    );
-                }
-                Ok(output) => {
-                    tracing::warn!(
-                        "[FileSyncController] post_write hook failed (exit={}) for {}: {}",
-                        output.status,
-                        file_path.display(),
-                        String::from_utf8_lossy(&output.stderr),
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[FileSyncController] post_write hook spawn failed for {}: {}",
-                        file_path.display(),
-                        e,
-                    );
-                }
-            }
-        });
+        if let Some(command) = &self.post_write_command {
+            command.wanted(path);
+        }
     }
 
     /// Fork B B1' / ADR 0025: compute the ungrounded drops a block-driven

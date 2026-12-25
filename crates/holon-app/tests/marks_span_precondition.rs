@@ -19,6 +19,10 @@ use holon_loro::loro_backend::LoroBackend;
 use holon_loro::loro_document::LoroDocument;
 
 async fn backend_with_block(id: &str) -> Arc<LoroBackend> {
+    backend_with(id, holon_api::BlockContent::text("short")).await
+}
+
+async fn backend_with(id: &str, content: holon_api::BlockContent) -> Arc<LoroBackend> {
     let doc = LoroDocument::new("marks-precondition".to_string()).expect("loro doc");
     let backend = Arc::new(LoroBackend::from_document(
         Arc::new(doc),
@@ -28,7 +32,7 @@ async fn backend_with_block(id: &str) -> Arc<LoroBackend> {
     backend
         .create_block(
             holon_api::EntityUri::from_raw(&root),
-            holon_api::BlockContent::text("short"),
+            content,
             Some(holon_api::EntityUri::from_raw(id)),
         )
         .await
@@ -81,4 +85,25 @@ async fn span_inside_the_installed_text_still_applies() {
         &[MarkSpan::new(2, 14, InlineMark::Bold)],
         "the mark set must survive the write it was validated against"
     );
+}
+
+/// An undo writes a text together with the marks it had; a source block had
+/// none. By example: the rule has these two arms, and the undo PBT draws the
+/// texts (`undo_of_typing_restores_every_step`).
+#[tokio::test]
+async fn a_source_block_takes_a_text_without_marks_only() {
+    let id = "block:code";
+    let backend = backend_with(id, holon_api::BlockContent::source("python", "old")).await;
+
+    backend
+        .update_block_marked(id, "  new", &[])
+        .await
+        .expect("a text without marks is a plain write");
+    backend
+        .update_block_marked(id, "marked", &[MarkSpan::new(0, 2, InlineMark::Bold)])
+        .await
+        .expect_err("a source block carries no mark");
+
+    let block = backend.get_block(id).await.expect("read back");
+    assert_eq!(block.content, "  new");
 }

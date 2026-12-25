@@ -164,10 +164,7 @@ impl PropertyKinds {
                                 source,
                             }
                         })?;
-                        Value::Json(
-                            serde_json::to_string(&json)
-                                .expect("a value that came from JSON must serialize"),
-                        )
+                        Value::canonical_json(json)
                     }
                 };
                 Ok((key, restored))

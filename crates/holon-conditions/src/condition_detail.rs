@@ -116,6 +116,11 @@ impl ConditionKind {
                  kept in Holon and reach your peers; the file keeps what it held"
             )),
 
+            Self::PostWriteCommandFailed { command, cause } => ConditionDetail::prose(format!(
+                "The command `{command}`, which Holon runs in {subject} after it writes a file: \
+                 {cause}"
+            )),
+
             Self::ShareFileHeld {
                 reason,
                 of: HeldFor::NoBase,

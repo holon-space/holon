@@ -423,11 +423,13 @@ worst case is not "LWW per field": create the container with its node
     an illegal one. A read that waits for the projection to catch up is not a
     substitute: it turns lag into a timeout. A block the authority does not
     hold is refused with the typed `BlockNotInWriteAuthority`. The
-    structural ops, the `move_block` guard and the task-keyword read comply;
+    structural ops, the `move_block` guard, the task-keyword reads and the
+    staleness check of an undo for a block's id, text, parent and properties
+    comply;
     pinned by `just projector-lag-lock`. NOT YET: the `SqlOperationProvider`
     planners (`block_to_page_plan`, `merge_blocks_plan`, `page_chain_plan`),
-    the `OperationEngine` reads through `SqlUndoStateReader` (undo staleness,
-    identity collision, task-keyword prior state, proposals) and the MCP
+    the `OperationEngine` reads through `SqlUndoStateReader` (undo staleness
+    of other block columns, the properties of a proposal) and the MCP
     `dense_patch` read-back still decide on the projection. The M5 plan
     lists each one and moves it before SqlOnly moves onto Loro.
 19. **A delete is a record; deadness is derived** (ruling DELREC1650,

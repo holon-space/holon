@@ -53,6 +53,7 @@ use holon_api::KeyChord;
 use holon_api::Value;
 use holon_frontend::geometry::GeometryProvider;
 use holon_frontend::reactive::BuilderServices;
+use holon_frontend::reactive::ReactiveEngine;
 use holon_frontend::user_driver::UserDriver;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
@@ -147,18 +148,37 @@ static ONE_WINDOWED_APP_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(
 /// land in separate undo steps.
 const KEY_GAP_PAST_MERGE_WINDOW: Duration = Duration::from_millis(700);
 
-/// One arm of the rung. `loro` picks the storage mode; `suffix` keys the row
-/// ids so the two arms never share a `local_edit_epoch` entry; `key_gap` is
-/// the pause between the typed keys; `expected_presses` is the number of
-/// cmd+z presses the undo takes, where the gap fixes it.
-fn drive_undo_then_blur(
-    loro: bool,
+/// Where the editor commits its text.
+#[derive(Clone, Copy, PartialEq)]
+enum Editor {
+    /// The SQL table, by operations.
+    Sql,
+    /// The text cell of the Loro document.
+    LoroCell,
+    /// The Loro document, by operations; the shipped desktop.
+    LoroOperations,
+}
+
+struct Rig<'a> {
+    app: &'a HeadlessAppContext,
+    env: &'a TestEnvironment,
+    engine: &'a Arc<ReactiveEngine>,
+    bounds: &'a BoundsRegistry,
+    driver: &'a SimUserDriver,
+    edit_id: &'a str,
+    blur_id: &'a str,
+}
+
+/// Boots the app with one window, runs `body` on its two painted rows, and
+/// shuts it down. `suffix` keys the row ids so that no two arms share a
+/// `local_edit_epoch` entry.
+fn with_two_painted_rows(
+    editor: Editor,
     suffix: &str,
     window_title: &'static str,
-    rebuild_rowset_first: bool,
-    key_gap: Duration,
-    expected_presses: Option<usize>,
+    body: impl FnOnce(&Rig),
 ) {
+    let loro = editor != Editor::Sql;
     let _serialized = ONE_WINDOWED_APP_AT_A_TIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -176,7 +196,7 @@ fn drive_undo_then_blur(
     let env = futures::executor::block_on(async { TestEnvironment::new(runtime.clone()).unwrap() });
     // Mode BEFORE boot: the wiring is read once at `start_app`.
     env.set_enable_loro(loro);
-    if loro {
+    if editor == Editor::LoroCell {
         env.enable_block_cell_registry();
     }
     futures::executor::block_on(async { env.start_app(true).await.expect("start_app") });
@@ -262,14 +282,50 @@ fn drive_undo_then_blur(
         interaction_tx,
     );
 
+    body(&Rig {
+        app: &app,
+        env: &env,
+        engine: &engine,
+        bounds: &bounds,
+        driver: &driver,
+        edit_id: &edit_id,
+        blur_id: &blur_id,
+    });
+
+    drop(driver);
+    drop(rebind);
+    app.update(|cx| cx.shutdown());
+    app.run_until_parked();
+    std::mem::forget(app);
+}
+
+/// One arm of the rung. `key_gap` is the pause between the typed keys;
+/// `expected_presses` is the number of cmd+z presses the undo takes, where the
+/// gap fixes it.
+fn undo_then_blur(
+    rig: &Rig,
+    rebuild_rowset_first: bool,
+    key_gap: Duration,
+    expected_presses: Option<usize>,
+) {
+    let Rig {
+        app,
+        env,
+        engine,
+        bounds,
+        driver,
+        edit_id,
+        blur_id,
+    } = *rig;
+    let edit_element = format!("block:{edit_id}");
     // ALLOW(entity_uri_from_raw): the seed grafts these bare ids; schemed here.
-    let edit_target = EntityUri::from_raw(&edit_id);
-    let blur_target = EntityUri::from_raw(&blur_id);
+    let edit_target = EntityUri::from_raw(edit_id);
+    let blur_target = EntityUri::from_raw(blur_id);
     let root_id = holon_api::root_layout_block_uri();
     let root_tree = engine.snapshot_reactive(&root_id);
 
     assert_eq!(
-        stored_content(&env, &edit_id),
+        stored_content(env, edit_id),
         UNDO_EDIT_CONTENT,
         "precondition: the grafted row starts at its seeded content"
     );
@@ -281,13 +337,13 @@ fn drive_undo_then_blur(
     if rebuild_rowset_first {
         futures::executor::block_on(driver.click_entity(&blur_target, "main"))
             .expect("pre-click the sibling row to rebuild the row set");
-        settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
+        settle_frame(app, bounds, env, SETTLE_DEADLINE);
     }
 
     // ── append `QQ` through a REAL click + REAL keystrokes ────────────────
     futures::executor::block_on(driver.click_entity(&edit_target, "main"))
         .expect("click the edit target row's painted text");
-    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
     futures::executor::block_on(driver.send_raw_keystroke("end", &[]))
         .expect("caret to the end of the row");
     let keys = ["Q", "Q"];
@@ -298,11 +354,11 @@ fn drive_undo_then_blur(
         futures::executor::block_on(driver.send_raw_keystroke(key, &[]))
             .unwrap_or_else(|e| panic!("typing {key:?} into the edit target row: {e}"));
     }
-    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
 
     let typed = format!("{UNDO_EDIT_CONTENT}{}", keys.concat());
     assert_eq!(
-        stored_content(&env, &edit_id),
+        stored_content(env, edit_id),
         typed,
         "the typed suffix must reach the store — otherwise the undo below has nothing to take \
          back and every assertion after it is vacuous"
@@ -327,9 +383,9 @@ fn drive_undo_then_blur(
             Default::default(),
         ))
         .expect("cmd+z pressed into the edited row");
-        settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
+        settle_frame(app, bounds, env, SETTLE_DEADLINE);
         presses += 1;
-        let after = stored_content(&env, &edit_id);
+        let after = stored_content(env, edit_id);
         assert!(
             after.len() < stored.len()
                 && stored.starts_with(&after)
@@ -345,7 +401,7 @@ fn drive_undo_then_blur(
             "the undo took {presses} cmd+z presses, the key gap fixes it at {expected}"
         );
     }
-    let after_undo = painted_texts(&bounds, &edit_element);
+    let after_undo = painted_texts(bounds, &edit_element);
     assert!(
         !after_undo.is_empty(),
         "the row painted no text after undo — the next assertion would be vacuous"
@@ -360,7 +416,7 @@ fn drive_undo_then_blur(
     // carries the pre-undo buffer, the undo is silently thrown away.
     futures::executor::block_on(driver.click_entity(&blur_target, "main"))
         .expect("click the sibling row to blur the edited one");
-    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
 
     // NON-VACUITY: the whole finding is about what a blur commits, so a click
     // that never moved focus would make the assertion below pass for the wrong
@@ -373,18 +429,92 @@ fn drive_undo_then_blur(
     );
 
     assert_eq!(
-        stored_content(&env, &edit_id),
+        stored_content(env, edit_id),
         UNDO_EDIT_CONTENT,
         "F1: clicking away from an UNDONE row must not resurrect the undone text — the open \
          editor's stale buffer committed over the restored store (the row paints {:?})",
-        painted_texts(&bounds, &edit_element)
+        painted_texts(bounds, &edit_element)
     );
+}
 
-    drop(driver);
-    drop(rebind);
-    app.update(|cx| cx.shutdown());
-    app.run_until_parked();
-    std::mem::forget(app);
+#[derive(PartialEq)]
+enum Pace {
+    /// Keys can wait and go to the store together.
+    Burst,
+    EachKeyStored,
+}
+
+/// Types the last of `steps`, takes it back with cmd+z, brings it back with
+/// cmd+shift+z and types one more key. `steps` is the text behind the seeded
+/// content after each step.
+fn undo_and_redo_typing(rig: &Rig, pace: Pace, steps: &[&str]) {
+    let Rig {
+        app,
+        env,
+        engine,
+        bounds,
+        driver,
+        edit_id,
+        ..
+    } = *rig;
+    let edit_element = format!("block:{edit_id}");
+    // ALLOW(entity_uri_from_raw): the seed grafts this bare id; schemed here.
+    let edit_target = EntityUri::from_raw(edit_id);
+    let root_id = holon_api::root_layout_block_uri();
+    let root_tree = engine.snapshot_reactive(&root_id);
+
+    futures::executor::block_on(driver.click_entity(&edit_target, "main"))
+        .expect("click the row's painted text");
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
+    futures::executor::block_on(driver.send_raw_keystroke("end", &[]))
+        .expect("caret to the end of the row");
+    let last = steps.len() - 1;
+    for key in steps[last].chars() {
+        let key = match key {
+            ' ' => "space".to_string(),
+            letter => letter.to_string(),
+        };
+        futures::executor::block_on(driver.send_raw_keystroke(&key, &[]))
+            .unwrap_or_else(|e| panic!("typing {key:?}: {e}"));
+        if pace == Pace::EachKeyStored {
+            settle_frame(app, bounds, env, SETTLE_DEADLINE);
+        }
+    }
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
+
+    let holds = |step: &str, after: &str| {
+        let text = format!("{UNDO_EDIT_CONTENT}{step}");
+        assert_eq!(stored_content(env, edit_id), text, "stored after {after}");
+        let painted = painted_texts(bounds, &edit_element);
+        assert!(
+            !painted.is_empty() && painted.iter().all(|t| t.trim_end() == text),
+            "after {after} the row paints {painted:?}, the store holds {text:?}"
+        );
+    };
+    let press = |keys: &[Key]| {
+        futures::executor::block_on(driver.send_key_chord(
+            &root_id,
+            &root_tree,
+            &edit_target,
+            &KeyChord::new(keys),
+            Default::default(),
+        ))
+        .expect("the chord reaches the row");
+        settle_frame(app, bounds, env, SETTLE_DEADLINE);
+    };
+
+    holds(steps[last], "typing");
+    for (n, step) in steps[..last].iter().rev().enumerate() {
+        press(&[Key::Cmd, Key::Char('z')]);
+        holds(step, &format!("undo {}", n + 1));
+    }
+    for (n, step) in steps[1..].iter().enumerate() {
+        press(&[Key::Cmd, Key::Shift, Key::Char('z')]);
+        holds(step, &format!("redo {}", n + 1));
+    }
+    futures::executor::block_on(driver.send_raw_keystroke("x", &[])).expect("a key after the redo");
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
+    holds(&format!("{}x", steps[last]), "the key x");
 }
 
 /// THE ARM THE FINDING IS ABOUT: SqlOnly. A focused SqlOnly editor
@@ -392,13 +522,11 @@ fn drive_undo_then_blur(
 /// subscription and the undo/redo re-seed.
 #[test]
 fn undone_content_edit_survives_clicking_another_row_sqlonly() {
-    drive_undo_then_blur(
-        false,
+    with_two_painted_rows(
+        Editor::Sql,
         "sqlonly",
         "Holon-TestPlatform-UndoBlur-SqlOnly",
-        false,
-        Duration::ZERO,
-        None,
+        |rig| undo_then_blur(rig, false, Duration::ZERO, None),
     );
 }
 
@@ -407,13 +535,11 @@ fn undone_content_edit_survives_clicking_another_row_sqlonly() {
 /// re-seed is the row's only remaining convergence channel.
 #[test]
 fn undone_content_edit_survives_clicking_another_row_sqlonly_after_rebuild() {
-    drive_undo_then_blur(
-        false,
+    with_two_painted_rows(
+        Editor::Sql,
         "sqlonly-rebuilt",
         "Holon-TestPlatform-UndoBlur-SqlOnly-Rebuilt",
-        true,
-        Duration::ZERO,
-        None,
+        |rig| undo_then_blur(rig, true, Duration::ZERO, None),
     );
 }
 
@@ -421,38 +547,97 @@ fn undone_content_edit_survives_clicking_another_row_sqlonly_after_rebuild() {
 /// no row-set rebuild orphans — the dogfood observed this arm behaving.
 #[test]
 fn undone_content_edit_survives_clicking_another_row_loro() {
-    drive_undo_then_blur(
-        true,
+    with_two_painted_rows(
+        Editor::LoroCell,
         "loro",
         "Holon-TestPlatform-UndoBlur-Loro",
-        false,
-        Duration::ZERO,
-        None,
+        |rig| undo_then_blur(rig, false, Duration::ZERO, None),
     );
 }
 
 /// The keys land in separate undo steps.
 #[test]
 fn undone_content_edit_survives_clicking_another_row_loro_keys_past_merge_window() {
-    drive_undo_then_blur(
-        true,
+    with_two_painted_rows(
+        Editor::LoroCell,
         "loro-gap",
         "Holon-TestPlatform-UndoBlur-Loro-Gap",
-        false,
-        KEY_GAP_PAST_MERGE_WINDOW,
-        Some(2),
+        |rig| undo_then_blur(rig, false, KEY_GAP_PAST_MERGE_WINDOW, Some(2)),
     );
 }
 
 /// SqlOnly undo does not group by time: one press takes back both keys.
 #[test]
 fn undone_content_edit_survives_clicking_another_row_sqlonly_keys_past_merge_window() {
-    drive_undo_then_blur(
-        false,
+    with_two_painted_rows(
+        Editor::Sql,
         "sqlonly-gap",
         "Holon-TestPlatform-UndoBlur-SqlOnly-Gap",
-        false,
-        KEY_GAP_PAST_MERGE_WINDOW,
-        Some(1),
+        |rig| undo_then_blur(rig, false, KEY_GAP_PAST_MERGE_WINDOW, Some(1)),
+    );
+}
+
+/// One word comes back in several pieces, and all of them are painted.
+#[test]
+fn one_typed_word_comes_back_whole_loro_operations() {
+    with_two_painted_rows(
+        Editor::LoroOperations,
+        "word-loro",
+        "Holon-TestPlatform-UndoWord-Loro",
+        |rig| undo_and_redo_typing(rig, Pace::Burst, &["", "one"]),
+    );
+}
+
+/// The shipped desktop: each word with its space is one step.
+#[test]
+fn five_typed_words_come_back_one_by_one_loro_operations() {
+    with_two_painted_rows(
+        Editor::LoroOperations,
+        "words-loro",
+        "Holon-TestPlatform-UndoWords-Loro",
+        |rig| {
+            undo_and_redo_typing(
+                rig,
+                Pace::Burst,
+                &[
+                    "",
+                    "one",
+                    "one two",
+                    "one two three",
+                    "one two three four",
+                    "one two three four five",
+                ],
+            )
+        },
+    );
+}
+
+/// The table stores no space at the end, so the letter behind a space arrives
+/// together with it and is a step of its own. Keys that go to the table in one
+/// write are one step, so here each key is stored before the next one.
+#[test]
+fn five_typed_words_come_back_step_by_step_sqlonly() {
+    with_two_painted_rows(
+        Editor::Sql,
+        "words-sqlonly",
+        "Holon-TestPlatform-UndoWords-SqlOnly",
+        |rig| {
+            undo_and_redo_typing(
+                rig,
+                Pace::EachKeyStored,
+                &[
+                    "",
+                    "one",
+                    "one t",
+                    "one two",
+                    "one two t",
+                    "one two three",
+                    "one two three f",
+                    "one two three four",
+                    "one two three four f",
+                    "one two three four five",
+                ],
+            )
+        },
     );
 }

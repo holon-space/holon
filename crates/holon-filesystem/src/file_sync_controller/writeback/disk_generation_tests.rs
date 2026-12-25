@@ -155,18 +155,25 @@ struct Vault {
     docs: Vec<(EntityUri, CanonicalPath, PathBuf)>,
 }
 
-async fn vault() -> Vault {
-    let dir = tempfile::tempdir().expect("a temp vault");
+/// A controller over `dir` whose collaborators no caller here reaches.
+pub(in crate::file_sync_controller) fn controller_over(
+    dir: &std::path::Path,
+) -> FileSyncController {
     let unused = Arc::new(Unused);
-    let mut controller = FileSyncController::with_formats(
+    FileSyncController::with_formats(
         unused.clone(),
         unused.clone(),
-        crate::file_sync_controller::SyncFolders::of_org_folder(dir.path().to_path_buf()),
+        crate::file_sync_controller::SyncFolders::of_org_folder(dir.to_path_buf()),
         Arc::new(FormatRegistry::new(Vec::new()).expect("no adapter claims an extension twice")),
         unused,
         Arc::new(RealFileSystem),
         Arc::new(holon_api::TestClock::new(0)),
-    );
+    )
+}
+
+async fn vault() -> Vault {
+    let dir = tempfile::tempdir().expect("a temp vault");
+    let mut controller = controller_over(dir.path());
     let mut docs = Vec::new();
     for doc in DOCS {
         let path = controller.root_dir.join(format!("{}.org", &doc[4..]));

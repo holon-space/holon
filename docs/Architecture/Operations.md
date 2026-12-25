@@ -135,7 +135,7 @@ pub enum UndoAction {
 
 **Undo does not survive a restart.** The boot reads the old snapshot only to count its entries, clears it, and discloses the count (`DispatchingOperationEngine::new_persistent`). Loro's text-undo manager starts empty at each boot, so a restored stack would replay out of the order in which the user worked.
 
-Only an operation with `OpOrigin::User` gets an entry. A write that changes nothing gets none. Before a replay, `SqlUndoStateReader` checks the entry's `Precondition` against live state: a stale entry is dropped with an error, never replayed. No other operation of the engine runs between the check and the replay. `undo_log` is per replica DB and does not sync.
+Only an operation with `OpOrigin::User` gets an entry. A write that changes nothing gets none. Before a replay, `SqlUndoStateReader` (a block's id, text, parent and properties come from the write authority) checks the entry's `Precondition` against live state: a stale entry is dropped with an error, never replayed. No other operation of the engine runs between the check and the replay. `undo_log` is per replica DB and does not sync.
 
 ```rust
 pub struct UndoStack {

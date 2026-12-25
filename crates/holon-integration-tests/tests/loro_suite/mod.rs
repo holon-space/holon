@@ -33,3 +33,4 @@ mod projection_harness;
 mod read_model_second_writer_census;
 mod stored_block_column_shapes;
 mod template_instantiation_stored_columns;
+mod undo_of_typing_restores_every_step;

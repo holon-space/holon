@@ -522,6 +522,13 @@ pub trait RefBlockTreeMut: RefBlockTree {
         holon_org_format::TaskKeywordVocabulary::default()
     }
 
+    /// Commit an editor buffer that holds plain text. Differs from
+    /// [`Self::set_block_content`] for a reference that models the undo step a
+    /// keystroke makes.
+    fn commit_editor_text(&mut self, id: &EntityUri, text: &str) {
+        self.set_block_content(id, text);
+    }
+
     /// Commit an editor buffer through the SOURCE channel: parse `source` under
     /// the block's own vocabulary and land `content` AND `task_state` from it,
     /// clearing the task state when the source carries no keyword.
@@ -3862,7 +3869,7 @@ where
     if ref_commits_through_source_channel(state, &block_id, &surface, &text) {
         state.commit_editor_source(&block_id, &text);
     } else {
-        state.set_block_content(&block_id, &text);
+        state.commit_editor_text(&block_id, &text);
     }
     // The store canonicalizes what it stored (`TODO  milk` is the task `milk`),
     // and the editor converges onto that canonical surface — except for the one
