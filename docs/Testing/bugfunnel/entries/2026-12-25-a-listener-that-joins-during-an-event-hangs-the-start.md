@@ -13,20 +13,20 @@ summary: >-
 
 ## Bug
 Seen twice by chance: a start test of Holon was red under load in two lanes
-(#1257 and #2366). The log showed a panic in the library, at
-`subscription.rs:336`, `unwrap_left` on a `Right`. Card: #2477.
+(#1257 and #2366). The log showed a panic in the library, `unwrap_left` on a
+`Right`. Card: #2477.
 
 ## Root cause
-In `crates/loro-internal/src/utils/subscription.rs` of our copy of the library,
-at rev `d302b153`:
+In our copy of the library, at rev `d302b153`
+(https://github.com/nightscape/loro/blob/d302b153/crates/loro-internal/src/utils/subscription.rs#L336):
 
 - `retain` takes the listeners of a document out of the shared set while it
   calls them, and leaves only the id of its thread there.
 - `insert` expected the listeners at that place and panicked. A listener that
   joins from another thread or from inside a callback finds the thread id.
 - The panic then hangs its own thread: `insert` still holds the lock of the set,
-  and the drop of the new subscription takes the same lock. So no panic handler
-  and no notice runs.
+  and the drop of the new subscription takes the same lock. The
+  thread never ends, so nobody who waits for it hears of the panic.
 - A second way to the same end: a listener that panics leaves the thread id in
   the set. The next event of another thread then waits for ever.
 
@@ -36,7 +36,7 @@ at rev `d302b153`:
   library's loom tests joined their listeners before the threads started.
 - Model UNMODELLED: the fault is the order of two threads, but no `Models:` line
   names the library's set of listeners. `ShareBootWriteback.tla` has the start
-  with its rehydration, but there "to listen" is one step that cannot fail.
+  with its rehydration, but no step in which a part starts to listen.
 - No spec candidate: the whole hand-over is one lock and one map inside the
   library. Loom runs the real code through the orders of two threads there, so a
   spec would repeat it on a copy of the code.
@@ -50,8 +50,9 @@ FIXED in the library at rev `606fd068`; Holon's two workspaces pin it.
 
 Tests:
 
-- Library, drawn: `listener_during_event.rs`. Threads commit, join and drop,
-  also from inside a callback. Each listener must hear exactly the events from
+- Library, drawn:
+  https://github.com/nightscape/loro/blob/606fd068/crates/loro-internal/tests/listener_during_event.rs.
+  Threads commit, join and drop, also from inside a callback. Each listener must hear exactly the events from
   its join to its drop.
 - Library, loom: `subscribing_while_an_event_is_sent`.
 - Holon: `a_listener_that_joins_during_an_event_hears_each_later_write_once` in
