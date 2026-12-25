@@ -7666,7 +7666,7 @@ mod mount_role_tests {
     fn a_delete_refused_for_a_missing_role_warns_before_unsharing() {
         let info = MountInfo {
             shared_tree_id: "tree-a".to_string().try_into().unwrap(),
-            shared_root: TreeID::new(1, 0),
+            shared_root: loro::TreeID::new(1, 0),
             kind: KindRecord::Unrecorded,
             role: None,
         };
