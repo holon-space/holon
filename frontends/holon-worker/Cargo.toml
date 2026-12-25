@@ -87,8 +87,8 @@ symlink = { path = "patches/symlink" }
 # the workspace root of the build in progress, and this worker is its own
 # workspace, so without these lines it resolves the registry packages next to
 # the fork's. Keep the source equal to the root's.
-loro = { git = "https://github.com/nightscape/loro.git", rev = "d302b153" }
-loro_fractional_index = { git = "https://github.com/nightscape/loro.git", rev = "d302b153" }
+loro = { git = "https://github.com/nightscape/loro.git", rev = "606fd068" }
+loro_fractional_index = { git = "https://github.com/nightscape/loro.git", rev = "606fd068" }
 
 [build-dependencies]
 napi-build = "=2.3.2"
