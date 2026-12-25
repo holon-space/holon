@@ -291,18 +291,20 @@ pub trait FileFormatAdapter: Send + Sync {
         apply_document_metadata(parsed, persisted)
     }
 
-    /// Merge what a page holds in `_`-prefixed properties: `merged` has each of
-    /// them whole, from the side that changed it, and gets the entries of both
-    /// sides. Returns the names of the entries both sides changed apart, where
-    /// `store` stands. `file`, `store` and `merged` have the text they hold.
+    /// Merge what a page holds in `_`-prefixed properties. The parameters are
+    /// `base`, `file`, `store` and `merged`, in this order. `merged` has each
+    /// of these properties whole, from the side that changed it, and gets the
+    /// entries of both sides. Returns the names of the entries both sides
+    /// changed apart, where `store` stands. `file`, `store` and `merged` have
+    /// the text they hold.
     ///
     /// The default is for a format whose `_` properties are layout only.
     fn merge_page_carriers(
         &self,
-        _base: &Block,
-        _file: &Block,
-        _store: &Block,
-        _merged: &mut Block,
+        _: &Block,
+        _: &Block,
+        _: &Block,
+        _: &mut Block,
     ) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
