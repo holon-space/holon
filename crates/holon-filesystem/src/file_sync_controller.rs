@@ -940,6 +940,9 @@ pub struct FileSyncController {
     /// Pages whose refused file reads again: a rename that waited for it is
     /// due.
     readable_again: Vec<EntityUri>,
+    /// The user gave a file a new name and its page still has the old title,
+    /// so no page moves to the file of its title.
+    title_follows_file: bool,
 
     /// The `file` rows could not be read at startup, so no file this session
     /// has not ingested itself is known to hold a page.
@@ -1437,6 +1440,7 @@ impl FileSyncController {
             persisted_read_only_blocks: HashMap::new(),
             persisted_refusals: HashMap::new(),
             readable_again: Vec::new(),
+            title_follows_file: false,
             recorded_homes_unknown: false,
             disk_signatures: HashMap::new(),
             base_store: SyncBaseStore::in_memory(),
@@ -4199,7 +4203,10 @@ impl FileSyncController {
         // even when a rename coincides with a content edit that re-ingests.
         // A refusal of `to` is disclosed by that ingest and does not stop the
         // retitle: the file moved even though its bytes are refused.
-        let refusal = match self.on_file_changed(to).await {
+        self.title_follows_file = true;
+        let ingested = self.on_file_changed(to).await;
+        self.title_follows_file = false;
+        let refusal = match ingested {
             Ok(_) => None,
             Err(e) if e.downcast_ref::<AdapterRefusal>().is_some() => Some(e),
             Err(e) => return Err(e),

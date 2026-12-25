@@ -426,7 +426,7 @@ impl FileSyncController {
     /// file conditions in step with the `Refused` place.
     pub async fn drive_writeback_net(&mut self) -> Result<()> {
         self.run_net().await?;
-        if !self.in_initial_scan() && !self.holds_ended.is_empty() {
+        if !self.in_initial_scan() && !self.title_follows_file && !self.holds_ended.is_empty() {
             self.run_owed_moves().await;
             self.run_net().await?;
         }
@@ -442,7 +442,10 @@ impl FileSyncController {
             let requests = self.net.step().map_err(stopped)?;
             if requests.is_empty() {
                 self.lift_refusals_back_at_base().await?;
-                if self.readable_again.is_empty() || self.in_initial_scan() {
+                if self.readable_again.is_empty()
+                    || self.in_initial_scan()
+                    || self.title_follows_file
+                {
                     return Ok(());
                 }
                 self.apply_waiting_renames().await;

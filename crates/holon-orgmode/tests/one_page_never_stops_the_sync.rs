@@ -1916,13 +1916,25 @@ fn a_save_after_a_file_was_moved_is_in_holon() {
 }
 
 #[test]
-#[ignore = "known red: #2399"]
 fn a_file_moved_after_a_refused_save_keeps_its_new_name() {
     let pages = check(&[
         Step::Save(0, Text::Unreadable),
         Step::SaveUnderNewName(0, 0, OldName::Moved),
     ]);
     assert!(pages[0].path.ends_with("New0.org"), "{:?}", pages[0].path);
+}
+
+/// The stat of the refused file fails too, so Holon has no record of the
+/// refusal.
+#[test]
+fn a_file_removed_after_an_unrecorded_refusal_keeps_its_new_name() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        let pages = check(&[
+            Step::SaveUnanswered(0, Text::Unreadable, fails),
+            Step::SaveUnderNewName(0, 0, OldName::Removed),
+        ]);
+        assert!(pages[0].path.ends_with("New0.org"), "{:?}", pages[0].path);
+    }
 }
 
 /// The words are kept when Holon undoes the new name.
@@ -1969,7 +1981,6 @@ fn a_line_deleted_after_a_file_was_moved_is_not_in_the_file() {
 }
 
 #[test]
-#[ignore = "known red: #2420"]
 fn a_line_copied_before_the_new_name_comes_again_is_kept() {
     check(&[
         Step::Save(0, Text::Unreadable),
@@ -2136,7 +2147,6 @@ fn a_line_whose_old_file_is_read_late_writes_nothing_in_it() {
 /// Holon took the new name of the file back but kept it as the title, and the
 /// file gives no answer at the next start.
 #[test]
-#[ignore = "known red: #2422"]
 fn a_start_makes_no_second_file_for_a_page() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         check(&[
