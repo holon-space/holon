@@ -2210,41 +2210,12 @@ impl DispatchingOperationEngine {
         op: &str,
         id: &str,
     ) -> Result<(String, Option<String>)> {
-        let reader = self.reader.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "{op} needs a live-state reader to resolve the block's current task state; this \
-                 engine was built without one"
-            )
-        })?;
-        // ALLOW(entity_uri_from_raw): `id` is the operation's own `id` param.
-        let uri = holon_api::EntityUri::from_raw(id);
-        if reader.field_value(&uri, "id").await?.is_none() {
-            bail!("{op}: block {id} does not exist");
-        }
-        let content = reader
-            .field_value(&uri, "content")
+        let block = self
+            .stored_block(id)
             .await?
-            .and_then(|v| v.as_string().map(str::to_string))
-            .unwrap_or_default();
-        let keyword = match reader.field_value(&uri, "properties").await? {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(map)) => map
-                .get("task_state")
-                .and_then(|v| v.as_string().map(str::to_string)),
-            Some(Value::String(json)) | Some(Value::Json(json)) if !json.trim().is_empty() => {
-                let parsed: serde_json::Value = serde_json::from_str(&json)
-                    .map_err(|e| anyhow::anyhow!("{op}: corrupt properties JSON on {id}: {e}"))?;
-                parsed
-                    .get("task_state")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            }
-            Some(Value::String(_)) | Some(Value::Json(_)) => None,
-            Some(other) => {
-                bail!("{op}: block {id} has a non-object `properties` value {other:?}")
-            }
-        };
-        Ok((content, keyword))
+            .ok_or_else(|| anyhow::anyhow!("{op}: block {id} does not exist"))?;
+        let keyword = task_keyword_of(&block);
+        Ok((block.content, keyword))
     }
 
     /// `params` with the category the block's own document ring gives the

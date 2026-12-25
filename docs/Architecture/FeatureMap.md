@@ -497,8 +497,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `undo-create-sibling-order`
 - `undo-leaves-equal-letters-of-two-writers`
 - `undo-prod-session-did-not-revert`
-- `undo-prod-session-source-block-marks`
-- `undo-prod-session-stale-dropped`
 - `undone-option-delete-predicted-at-the-end`
 - `vault-scale-main-panel-delivery`
 - `view-order-ignores-query-order-and-direction`

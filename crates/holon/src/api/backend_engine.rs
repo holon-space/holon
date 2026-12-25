@@ -1824,6 +1824,7 @@ impl BackendEngine {
         ensure_undo_log(&self.db_handle).await?;
         let reader = Arc::new(SqlUndoStateReader::new(
             self.db_handle.clone(),
+            self.block_write_authority.clone(),
             crate::storage::BLOCK_WRITE_TABLE,
             types,
         ));
