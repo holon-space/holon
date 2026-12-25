@@ -165,7 +165,7 @@ fn plain_caret_click(
         .w_full()
         .min_w(px(0.0))
         .px(px(12.0))
-        .py(px(8.0))
+        .py(px(ctx.style().block_text_py))
         .text_sm()
         .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .cursor_pointer()
@@ -235,7 +235,7 @@ fn styled_run_render(
         .w_full()
         .min_w(px(0.0))
         .px(px(12.0))
-        .py(px(8.0))
+        .py(px(ctx.style().block_text_py))
         .text_sm()
         .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .cursor_pointer()
@@ -282,12 +282,12 @@ fn styled_run_render(
 /// `text_sm`, and `line_height` 1.25rem. We mirror those exactly here so
 /// the swap from `rendered_text` → `editable_text` doesn't shift x/y or
 /// resize the glyphs.
-fn static_inner(content: &str, _: &GpuiRenderContext) -> Div {
+fn static_inner(content: &str, ctx: &GpuiRenderContext) -> Div {
     let mut el = div()
         .w_full()
         .min_w(px(0.0))
         .px(px(12.0))
-        .py(px(8.0))
+        .py(px(ctx.style().block_text_py))
         .text_sm()
         .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .child(content.to_string());
