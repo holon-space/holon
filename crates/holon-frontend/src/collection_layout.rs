@@ -57,7 +57,8 @@ pub enum LayoutShape {
 pub struct LayoutSpec {
     pub name: String,
     pub shape: LayoutShape,
-    /// Gap (px) between items when the call site names no `gap:`.
+    /// Gap (px) between items on the desktop layout when the call site names
+    /// no `gap:`. [`Self::default_gap_at`] gives the one for a window.
     pub default_gap: f32,
     /// Whether the layout can lay its items side by side, i.e. accepts
     /// `horizontal:` and `wrap:`.
@@ -80,6 +81,19 @@ impl LayoutSpec {
             shape: LayoutShape::Hierarchical,
             default_gap,
             flows: false,
+        }
+    }
+
+    /// Gap (px) between items when the call site names no `gap:`, in a window
+    /// `window_width` px wide (`None`: no window yet, laid out as a desktop).
+    /// The rows of a tree or an outline follow each other without one on a
+    /// phone.
+    pub fn default_gap_at(&self, window_width: Option<f32>) -> f32 {
+        let phone = window_width.is_some_and(holon_api::perspective::is_phone_width);
+        if phone && self.shape == LayoutShape::Hierarchical {
+            0.0
+        } else {
+            self.default_gap
         }
     }
 

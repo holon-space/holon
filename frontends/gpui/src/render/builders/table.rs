@@ -191,7 +191,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
         .as_ref()
         .and_then(|view| view.layout())
         .expect("a columnar table is a collection with a layout")
-        .gap;
+        .gap_at(None);
     let mut container = div()
         .flex()
         .flex_col()

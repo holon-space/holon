@@ -25,6 +25,7 @@ use crate::navigation_state::NavigationState;
 use crate::render::builders::GpuiRenderContext;
 use crate::render::builders::live_query_key;
 use crate::render::builders::named_source_key;
+use crate::render::builders::style::window_width;
 use crate::render::builders::{self};
 use crate::views::RenderEntityView;
 
@@ -805,7 +806,8 @@ impl Render for ReactiveShell {
                 if layout.as_ref().is_some_and(|l| l.flow.is_horizontal()) {
                     return builders::eager_collection_div(view, &gpui_ctx).into_any_element();
                 }
-                let gap_px = px(layout.map_or(2.0, |l| l.gap));
+                let gap_px =
+                    px(layout.map_or(2.0, |l| l.gap_at(window_width(gpui_ctx.services()))));
                 let mut container = div().flex().flex_col().w_full().children(
                     view.notice
                         .get_cloned()
@@ -943,7 +945,8 @@ impl Render for ReactiveShell {
             .as_ref()
             .expect("collection-mode render path requires reactive_view")
             .layout();
-        let row_gap_px: Pixels = px(variant.map_or(2.0, |l| l.gap));
+        let row_gap_px: Pixels =
+            px(variant.map_or(2.0, |l| l.gap_at(window_width(&*self.services))));
 
         if std::env::var_os("HOLON_GPUI_RENDER_PROBE").is_some()
             && self.render_probe_last.get() != self.items.len()

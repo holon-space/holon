@@ -37,7 +37,7 @@ holon_macros::widget_builder! {
             Ok(rules) => rules,
             Err(msg) => return ViewModel::error("columns", msg),
         };
-        let gap = layout.gap;
+        let gap = layout.gap_at(None);
 
         // Branch A — positional children.
         //
