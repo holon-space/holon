@@ -37,6 +37,7 @@ use holon_api::SnapshotBlock;
 use holon_api::Value;
 use holon_api::block::Block;
 use holon_api::capability::Consolidator;
+use holon_api::content_canonical::compared_text;
 use holon_conditions::HolonChange;
 use holon_core::CanonicalPath;
 use holon_core::DownstreamProjection;
@@ -6318,6 +6319,9 @@ impl FileSyncController {
     fn text_without_id(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<String> {
         let mut block = block.clone();
         block.id = EntityUri::block("any");
+        let MarkedText { text, marks } = compared(&block);
+        block.content = text;
+        block.marks = (!marks.is_empty()).then_some(marks);
         self.block_file_text(path, doc, &block)
     }
 
@@ -8100,7 +8104,7 @@ impl FileSyncController {
                         id: b.id.clone(),
                         parent: b.parent_id.clone(),
                         seq,
-                        content: b.content.clone(),
+                        content: compared(b).text,
                     }
                 })
                 .collect();
@@ -8118,7 +8122,7 @@ impl FileSyncController {
                     } else {
                         b.parent_id.clone()
                     },
-                    content: b.content.clone(),
+                    content: compared(b).text,
                     minted: minted.contains(b.id.id()),
                 })
                 .collect();
@@ -9228,8 +9232,10 @@ impl FileSyncController {
             }
             if let Some(old_block) = old_blocks.get(id) {
                 let file_text = marked_text(new_block);
-                let file_changed_text = file_text != marked_text(old_block);
-                if !file_changed_text && !ingest_adapter.content_differs(old_block, new_block) {
+                let file_changed_text = !same_text(old_block, new_block);
+                if !file_changed_text
+                    && !block_differs(ingest_adapter.as_ref(), old_block, new_block)
+                {
                     continue;
                 }
                 let parent_id = &parents[id];
@@ -9277,8 +9283,8 @@ impl FileSyncController {
                     let before = self.in_file_terms(path, &document_uri, old_block)?;
                     let disk = self.in_file_terms(path, &document_uri, new_block)?;
                     let mut store = self.in_file_terms(path, &document_uri, store_block)?;
-                    let holon_text = marked_text(&store);
-                    if holon_text != marked_text(&before) {
+                    let holon_version = store.clone();
+                    if !same_text(&before, &holon_version) {
                         base_text = marked_text(old_block);
                     }
                     if upstream {
@@ -9325,11 +9331,10 @@ impl FileSyncController {
                         layout(key.as_ref()) || (in_place && positional.contains(&key.as_ref()))
                     }));
                     params = merged_params;
-                    let merged_text = marked_text(&merged);
-                    text = if merged_text == holon_text {
+                    text = if same_text(&merged, &holon_version) {
                         marked_text(store_block)
                     } else {
-                        merged_text
+                        marked_text(&merged)
                     };
                 }
                 if upstream {
@@ -9677,11 +9682,13 @@ impl FileSyncController {
         }
         for (new_block, base, file) in text_merges {
             let id = &new_block.id;
+            let is_source = is_source(new_block) || old_blocks.get(id).is_some_and(is_source);
             let merger = self.text_merge.clone();
             let mut outcome = None;
             self.ordering
                 .merge_content(id, &mut |current| {
-                    let text = merge_text(Some(&base), &file, current, merger.as_deref())?;
+                    let text =
+                        merge_text(Some(&base), &file, current, is_source, merger.as_deref())?;
                     let written = match &text {
                         MergedText::Disk => Some(file.clone()),
                         MergedText::Merged(merged) => Some(merged.as_str().into()),
@@ -14930,6 +14937,33 @@ fn marked_text(block: &Block) -> MarkedText {
     }
 }
 
+fn is_source(block: &Block) -> bool {
+    block.content_type == holon_api::ContentType::Source
+}
+
+/// The text of `block` in the one form in which base, file, row and live text
+/// are compared.
+fn compared(block: &Block) -> MarkedText {
+    compared_text(&marked_text(block), is_source(block))
+}
+
+fn same_text(a: &Block, b: &Block) -> bool {
+    let is_source = is_source(a) || is_source(b);
+    compared_text(&marked_text(a), is_source) == compared_text(&marked_text(b), is_source)
+}
+
+/// Whether the format finds a change between two versions of a block that is
+/// more than the blanks [`same_text`] passes over.
+fn block_differs(format: &dyn FileFormatAdapter, a: &Block, b: &Block) -> bool {
+    format.content_differs(a, b)
+        && (!same_text(a, b) || {
+            let mut b = b.clone();
+            b.content = a.content.clone();
+            b.marks = a.marks.clone();
+            format.content_differs(a, &b)
+        })
+}
+
 /// What a merge makes of one block's text with its marks.
 #[derive(Debug, PartialEq)]
 enum MergedText {
@@ -14943,18 +14977,26 @@ enum MergedText {
 /// The 3-way rule for a block's text. Its marks index into it, so the two are
 /// one field, and only text without marks is merged: merged text matches
 /// neither side's marks. `base` is the text both sides last agreed on, never
-/// the store's current text; without it the two must agree.
+/// the store's current text; without it the two must agree. A side that differs
+/// only in the blanks [`compared_text`] drops did not change.
 fn merge_text(
     base: Option<&MarkedText>,
     disk: &MarkedText,
     store: &MarkedText,
+    is_source: bool,
     merger: Option<&dyn ThreeWayTextMerge>,
 ) -> Result<MergedText> {
-    if base == Some(disk) {
+    let [disk_form, store_form] = [disk, store].map(|text| compared_text(text, is_source));
+    let base_form = base.map(|base| compared_text(base, is_source));
+    if base_form.as_ref() == Some(&disk_form) {
         return Ok(MergedText::Store);
     }
-    if base == Some(store) || disk == store {
+    if base_form.as_ref() == Some(&store_form) || disk == store {
         return Ok(MergedText::Disk);
+    }
+    // The live text can hold a blank that a person just typed.
+    if disk_form == store_form {
+        return Ok(MergedText::Store);
     }
     let (Some(base), Some(merger)) = (base, merger) else {
         return Ok(MergedText::Conflict("text"));
@@ -15065,7 +15107,7 @@ fn base_per_block(
     format: &dyn FileFormatAdapter,
 ) -> (HashMap<EntityUri, Block>, Vec<EntityUri>) {
     let same = |a: Option<&Block>, b: Option<&Block>| match (a, b) {
-        (Some(a), Some(b)) => !format.content_differs(a, b),
+        (Some(a), Some(b)) => !block_differs(format, a, b),
         (a, b) => a.is_none() && b.is_none(),
     };
     let mut intent: HashMap<EntityUri, Block> =
@@ -15285,8 +15327,7 @@ fn fields_differ(a: &Block, b: &Block, positional: &[&str]) -> bool {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     };
-    a.content != b.content
-        || a.marks != b.marks
+    !same_text(a, b)
         || a.content_type != b.content_type
         || a.source_language != b.source_language
         || a.source_name != b.source_name
@@ -15369,6 +15410,7 @@ fn merge_adopted(
         base.map(marked_text).as_ref(),
         &disk_text,
         &store_text,
+        is_source(disk) || is_source(store),
         merger,
     )
     .with_context(|| format!("the text of block {}", disk.id))?
@@ -16686,7 +16728,7 @@ mod three_way_merge_tests {
             Some(&ConflictMerge),
         ];
         for merger in mergers {
-            let merged = merge_text(base, echo, echo, merger).unwrap();
+            let merged = merge_text(base, echo, echo, false, merger).unwrap();
             proptest::prop_assert!(
                 matches!(merged, MergedText::Disk | MergedText::Store),
                 "{:?} on both sides over base {:?} gave {:?}",
@@ -16862,24 +16904,35 @@ mod three_way_merge_tests {
 
     /// Every way three versions can agree or differ, text and marks: the side
     /// that changed wins, and only two different changes without marks reach
-    /// the merger.
+    /// the merger. A blank at the end is no change, and the store's stays.
     #[test]
     fn the_side_that_changed_wins_and_two_changes_merge() {
-        let texts: Vec<MarkedText> = ["abc", "Xabc", "abcY"]
-            .into_iter()
-            .flat_map(|text| [false, true].map(|bold| marked_text(&text_block(text, bold))))
-            .collect();
+        let mut texts: Vec<(&str, MarkedText)> = Vec::new();
+        for text in ["abc", "Xabc", "abcY"] {
+            for end in ["", " ", "\t", "\n\n"] {
+                for bold in [false, true] {
+                    texts.push((text, marked(&format!("{text}{end}"), bold)));
+                }
+            }
+        }
+        let same =
+            |a: &(&str, MarkedText), b: &(&str, MarkedText)| a.0 == b.0 && a.1.marks == b.1.marks;
         for base in &texts {
             for file in &texts {
                 for current in &texts {
-                    let got = merge_text(Some(base), file, current, Some(&StubMerge)).unwrap();
-                    let without_merger = merge_text(Some(base), file, current, None).unwrap();
-                    if file == base {
+                    let merge = |merger| {
+                        merge_text(Some(&base.1), &file.1, &current.1, false, merger).unwrap()
+                    };
+                    let got = merge(Some(&StubMerge as &dyn ThreeWayTextMerge));
+                    let without_merger = merge(None);
+                    if same(file, base) {
                         assert_eq!(got, MergedText::Store);
-                    } else if current == base || current == file {
+                    } else if same(current, base) || current.1 == file.1 {
                         assert_eq!(got, MergedText::Disk);
+                    } else if same(current, file) {
+                        assert_eq!(got, MergedText::Store);
                     } else {
-                        let marked = [base, file, current].iter().any(|t| !t.marks.is_empty());
+                        let marked = [base, file, current].iter().any(|t| !t.1.marks.is_empty());
                         assert_eq!(matches!(got, MergedText::Conflict(_)), marked, "{got:?}");
                         assert_eq!(matches!(got, MergedText::Merged(_)), !marked, "{got:?}");
                         assert!(matches!(without_merger, MergedText::Conflict(_)));

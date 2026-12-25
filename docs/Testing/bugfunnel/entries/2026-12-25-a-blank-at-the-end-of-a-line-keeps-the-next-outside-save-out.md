@@ -1,0 +1,53 @@
+---
+id: 2026-12-25-a-blank-at-the-end-of-a-line-keeps-the-next-outside-save-out
+date: 2026-12-25
+gap: COVERAGE
+secondary: null
+model: none
+status: FIXED
+summary: >-
+  When a program saves a page whose text line ends with a blank, Holon takes
+  the next save in only in part: the title and the text stay old, and each save
+  makes a conflict copy, although nobody edited the page in Holon.
+---
+
+## Bug
+Seen in the running app. Card: #2450.
+
+A program writes one page file again and again. It cuts a text after a number of
+characters, so a line can end with a blank. From the next save on, the title and
+the text in Holon stay old. The drawer goes in, and a conflict copy appears for
+each save.
+
+## Root cause
+- With Loro the live text keeps the blank. The row in the store and the file
+  that Holon writes back do not have it.
+- The common text of the three-way comparison comes from the row. So the live
+  text differed from it, and Holon took the blank for an edit by a person.
+- The next save changed the same text, so both sides had an edit: a conflict.
+- Without Loro the same happened when a save came during Holon's own write.
+
+## Missing piece
+- Litmus COVERAGE: no test saved a file with a blank at the end of a text.
+- Model: none. The order of the events is right; the values were compared in two
+  forms.
+
+## Remedy
+FIXED. `compared_text` makes the form in which the store reads a text back. Each
+comparison of the file, the common text, the row and the live text of one block
+uses this form. It is a rule for comparing only: a blank that a person just typed
+stays in the live text.
+
+Tests:
+- `org_suite::a_series_of_outside_saves_arrives`: fixed and drawn series of saves
+  with and without Loro.
+- `org_suite::a_typed_blank_stays_under_an_outside_save`: the live text and the
+  caret of a block that a person types in.
+- `a_blank_at_a_texts_end_is_no_change` in holon-orgmode: a stop during the
+  write-back, a deleted line, a line without an ID, a mark that org cannot write.
+
+## Known limits
+- Two real edits of one block (the title in Holon, the last word outside) beside
+  a blank go to the merger with their raw texts and can still be a conflict.
+- A stop after the store took a save and before Holon noted that it came from the
+  file: the next different save is a conflict. It needs no blank.

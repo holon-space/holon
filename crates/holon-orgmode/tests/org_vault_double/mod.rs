@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use async_trait::async_trait;
 use holon_api::block::Block;
 use holon_api::capability::Consolidator;
+use holon_api::content_canonical::canonicalize_stored_content;
 use holon_api::entity_uri::EntityUri;
 use holon_core::block_ordering::BlockOrdering;
 use holon_core::traits::Result as OrderingResult;
@@ -87,6 +88,15 @@ struct ApplyingOrdering {
     refuses_ingests: Arc<AtomicBool>,
     refuses_after_the_page: Arc<AtomicBool>,
     power: Power,
+}
+
+fn is_property(key: &str) -> bool {
+    let schema = holon_api::schema::BLOCK;
+    !schema.columns().contains(&key)
+        && !schema.edge_sets().contains(&key)
+        && key != holon_api::POSITION_AFTER_BLOCK_ID_PARAM
+        && !key.starts_with("_routing_")
+        && !key.starts_with("_expected_")
 }
 
 fn params_id(params: &holon_api::StorageEntity) -> EntityUri {
@@ -163,7 +173,7 @@ impl BlockOrdering for ApplyingOrdering {
         let mut block = Block::new_text(
             id.clone(),
             parent_id.clone(),
-            content.as_text().unwrap_or(""),
+            canonicalize_stored_content(content.as_text().unwrap_or(""), false),
         );
         block.properties = properties.clone();
         edges.apply_to(&mut block);
@@ -185,7 +195,18 @@ impl BlockOrdering for ApplyingOrdering {
         let mut store = self.store.lock().unwrap();
         if let Some(existing) = store.get_mut(&id) {
             if let Some(text) = params.get("content").and_then(|v| v.as_string()) {
-                existing.content = text.to_string();
+                existing.content = canonicalize_stored_content(text, false);
+            }
+            if let Some(marks) = params.get("marks") {
+                existing.marks = marks
+                    .as_string()
+                    .map(|json| holon_api::marks_from_json(json).expect("the marks of a write"));
+            }
+            for (key, value) in params.iter().filter(|(key, _)| is_property(key)) {
+                match *value == holon_api::Value::REMOVED {
+                    true => existing.properties.remove(key.as_ref()),
+                    false => existing.properties.insert(key.to_string(), value.clone()),
+                };
             }
         }
         Ok(())
