@@ -698,6 +698,12 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
     // Two `UndoManager::new(&doc)` handoffs. The manager is a long-lived
     // observer registered on the document, the same shape as a subscription.
     ("crates/holon-loro/tests/undo_history_trim_probe.rs", 2),
+    // The root subscriptions of the first listener and of the one that joins
+    // while a write holds the document.
+    (
+        "crates/holon-loro/tests/a_listener_joins_during_an_event.rs",
+        2,
+    ),
     // The reader's root subscription, registered as the projection registers
     // its own.
     (
