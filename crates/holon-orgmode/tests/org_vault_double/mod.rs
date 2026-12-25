@@ -443,9 +443,23 @@ pub struct Disclosures(
     AtomicUsize,
 );
 
+const NEXT_PROCESS: &str = "Holon starts again";
+
 impl Disclosures {
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// Holon starts again: its notices live in memory only.
+    pub fn end_with_the_process(&self) {
+        self.0.lock().unwrap().push(NEXT_PROCESS.to_string());
+    }
+
+    /// The calls of the process that runs now.
+    pub fn calls_since_the_start(&self) -> Vec<String> {
+        let mut calls = self.calls();
+        let start = calls.iter().rposition(|call| call == NEXT_PROCESS);
+        calls.split_off(start.map_or(0, |start| start + 1))
     }
 
     /// Each ambiguous-crash-write condition as `<path>: <block ids>`.

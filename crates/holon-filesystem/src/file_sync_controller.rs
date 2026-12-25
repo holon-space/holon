@@ -13000,7 +13000,9 @@ impl FileSyncController {
             }
             let basis = read_basis(&self.fs, &path).await;
             let text = basis.as_ref().ok().and_then(|b| b.content.as_ref());
-            if text.is_some_and(|c| !c.is_empty()) {
+            let holds_other_text = text.is_some_and(|c| !c.is_empty());
+            let was_its_file = self.last_projection_doc.get(&canonical) == Some(&doc_id);
+            if holds_other_text && (!was_its_file || self.doc_home.contains_key(&doc_id)) {
                 continue;
             }
             let rendered = match self.render_doc_blocks(&doc_id, &path, &blocks).await {
@@ -13026,6 +13028,21 @@ impl FileSyncController {
             // its pristine asset render as the post-boot copy-on-write baseline
             // and skip the write. `disk` is empty here (checked above).
             if self.gate_virtual_seed_write(&doc_id, &canonical, &rendered, false) {
+                continue;
+            }
+            // An edit of the last run is not in the file. From the Base of that
+            // run the net sets the page aside again, with its notice.
+            if holds_other_text {
+                let rel_path = path
+                    .strip_prefix(&self.root_dir)
+                    .expect("a VaultPath is inside the vault");
+                let base = self.booted_base_for(&canonical, rel_path).await;
+                if base.is_empty() || base == rendered {
+                    continue;
+                }
+                self.last_projection.insert(canonical.clone(), base);
+                self.note_doc_home(&doc_id, &path, HomeMembership::Untouched)?;
+                self.owe_render(&doc_id, &canonical, rendered, true);
                 continue;
             }
             let written = match &basis {

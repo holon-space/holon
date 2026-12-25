@@ -368,8 +368,13 @@ struct Page {
     refused: bool,
     /// The file holds the text of another page.
     foreign: bool,
+    /// The start of Holon in which the file got that text.
+    foreign_since: usize,
     /// Holon has a change of the page that is not in its file.
     owes: bool,
+    /// The page became a line since the last start, while Holon had a change of
+    /// it that was not in the file with the text of another page.
+    owed_as_line: bool,
     /// Holon took no text since it refused one, so it has not compared its
     /// text of the page with the file.
     unconfirmed: bool,
@@ -421,6 +426,7 @@ async fn usual<T>(what: &str, work: impl Future<Output = T>) -> T {
 
 async fn boot(v: &mut Vault, fs: &Arc<CountedReads>) {
     fs.starts.fetch_add(1, Ordering::SeqCst);
+    v.disclosures.end_with_the_process();
     v.controller = v.restart_over(fs.clone());
     v.controller.initialize().await.expect("initialize");
     v.controller.begin_initial_scan();
@@ -1063,6 +1069,7 @@ impl Page {
         let line = Block::new_text(self.id.clone(), notes.clone(), "a line now");
         v.put(line.clone());
         self.is_line = true;
+        self.owed_as_line = self.foreign && self.owes;
         changed(
             v,
             &notes,
@@ -1178,7 +1185,8 @@ impl Page {
 
     fn is_page_again(&mut self, v: &Vault, before: usize) {
         self.follow_title(v);
-        if self.refused {
+        // Nothing of the page is in a file with the text of another page.
+        if self.refused || self.foreign {
             self.owes = true;
             return;
         }
@@ -1204,6 +1212,15 @@ impl Page {
         self.unconfirmed = self.refused;
         self.refused = false;
         self.foreign = true;
+        self.foreign_since = self.fs.starts();
+    }
+
+    /// The words of a line are in the file of `Notes`, so after a start nothing
+    /// of the line waits for its old file.
+    fn waits_in_no_file(&mut self, v: &Vault) {
+        let notes = std::fs::read_to_string(&v.path).unwrap();
+        assert!(notes.contains(&self.words), "{:?}: {notes}", self.words);
+        self.owes = false;
     }
 
     /// The change is in the file, or the user has a notice that it is not.
@@ -1249,6 +1266,14 @@ impl Page {
 
     fn has_words_of_holon(&self) -> bool {
         self.on_disk.contains(&format!("* {}\n", self.words))
+    }
+
+    fn has_words_of_base(&self) -> bool {
+        self.on_disk.contains(self.id.id()) && self.on_disk.contains(&format!("* {}\n", self.base))
+    }
+
+    fn first_edit_after_a_start(&self) -> bool {
+        self.foreign && !self.owes && self.foreign_since < self.fs.starts()
     }
 
     fn has_text_of_another_page(&self) -> bool {
@@ -1363,7 +1388,7 @@ fn assert_says_why(notice: &str, path: &Path) {
 fn open_notice(v: &Vault, path: &Path, begin: &str, end: &str) -> Option<String> {
     let begin = format!("{begin} {}: ", path.display());
     let end = format!("{end} {}", path.display());
-    let calls = v.disclosures.calls();
+    let calls = v.disclosures.calls_since_the_start();
     let last = calls
         .iter()
         .rfind(|c| c.starts_with(&begin) || **c == end)?;
@@ -1556,7 +1581,9 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
             is_line: false,
             refused: false,
             foreign: false,
+            foreign_since: 0,
             owes: false,
+            owed_as_line: false,
             unconfirmed: false,
             words: String::new(),
             base: String::new(),
@@ -1668,6 +1695,12 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
         if fs.starts() != starts {
             for page in &mut pages {
                 page.at_start = page.on_disk.clone();
+                page.owed_as_line = false;
+                // A start compares its render of the page with the Base.
+                page.unconfirmed = false;
+                if page.is_line && page.foreign {
+                    page.waits_in_no_file(&v);
+                }
             }
         }
         for page in &mut pages {
@@ -1679,8 +1712,16 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
 }
 
 /// The card of the last of `steps`, when it is a known red. For #2430 the steps
-/// of the page decide; the others are a start at which one file gives no
-/// answer, in one of three states:
+/// of the page decide. Two are a step of a page whose file holds or held the
+/// text of another page:
+/// - #2440: Holon started since the file got that text, and has no edit of the
+///   page yet.
+/// - #2439: the page became a line while its edit waited, and the user saved
+///   the words that the file had before.
+///
+/// The others are a start at which one file gives no answer, in one of four
+/// states:
+/// - #2442: the file of the other page holds the text of this page.
 /// - #2422: the title of the page in Holon does not follow the new name of its
 ///   file, whose old name was reported as removed.
 /// - #2427: a new name reported like that cut a line out of the file of the
@@ -1689,11 +1730,27 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
 ///   its file under the old name too, with the same words.
 fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Option<&'static str> {
     let (p, readable, fails) = match *steps.last().unwrap() {
-        Step::MakePage(p) => return loses_the_edit_of_a_line(steps, p).then_some("#2430"),
+        Step::Edit(p, _) if !pages[p].is_line => {
+            return pages[p].first_edit_after_a_start().then_some("#2440");
+        }
+        Step::MakePage(p) if pages[p].is_line => {
+            return if loses_the_edit_of_a_line(steps, p) {
+                Some("#2430")
+            } else if pages[p].first_edit_after_a_start() {
+                Some("#2440")
+            } else if pages[p].owed_as_line && pages[p].has_words_of_base() {
+                Some("#2439")
+            } else {
+                None
+            };
+        }
         Step::SavedWhileClosed(p, text, fails) => (p, matches!(text, Text::Line(_)), fails),
         Step::EditUnanswered(p, _, Some(fails)) => (p, true, fails),
         _ => return None,
     };
+    if !pages[p].is_line && pages[1 - p].foreign {
+        return Some("#2442");
+    }
     let title = v.store.lock().unwrap()[&pages[p].id].content.clone();
     let has_old_title = !pages[p].is_line
         && pages[p].old_name_removed
@@ -1718,26 +1775,50 @@ fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Op
     }
 }
 
-/// The steps of `a_line_edited_beside_a_file_that_came_back_keeps_the_edit`.
-/// Between them only steps that do nothing to the page `p`.
+/// The state of `a_line_edited_beside_a_file_that_came_back_keeps_the_edit`:
+/// the line `p` has an edit from after the loss of its file, the file came back
+/// refused before the last start, and the user saved a good text since.
 fn loses_the_edit_of_a_line(steps: &[Step], p: usize) -> bool {
-    let done = steps.iter().fold(0, |done, step| match (done, *step) {
-        (0, Step::MakeLine(q)) if q == p => 1,
-        (1, Step::Lose(q)) if q == p => 2,
-        (2, Step::Save(q, Text::Unreadable)) if q == p => 3,
-        (3, Step::Edit(q, _)) if q == p => 4,
-        (4, Step::Restart) => 5,
-        (5, Step::Save(q, Text::Line(_))) if q == p => 6,
-        (6, Step::MakePage(q)) if q == p => 7,
-        (done, Step::MakeLine(_) | Step::Poll) => done,
-        (done, Step::Save(q, _) | Step::Edit(q, _) | Step::Lose(q) | Step::MakePage(q))
-            if q != p =>
-        {
-            done
+    #[derive(Clone, Copy, Default)]
+    struct Line {
+        lost: bool,
+        edited: bool,
+        refused: bool,
+        started: bool,
+        saved: bool,
+    }
+    let mut line = None;
+    for &step in &steps[..steps.len() - 1] {
+        let Some(at) = &mut line else {
+            line = matches!(step, Step::MakeLine(q) if q == p).then(Line::default);
+            continue;
+        };
+        match step {
+            Step::Lose(q) if q == p => {
+                *at = Line {
+                    lost: true,
+                    edited: at.edited,
+                    ..Line::default()
+                }
+            }
+            Step::Edit(q, _) if q == p => at.edited |= at.lost,
+            Step::Save(q, Text::Unreadable) if q == p => {
+                at.refused = at.lost;
+                at.saved = false;
+            }
+            Step::Save(q, Text::Line(_)) if q == p => {
+                at.saved = at.started;
+                at.refused &= at.started;
+            }
+            Step::MakePage(q) if q == p => line = None,
+            Step::Restart | Step::SavedWhileClosed(..) | Step::EditUnanswered(_, _, Some(_)) => {
+                at.started = at.refused;
+                at.saved = false;
+            }
+            _ => {}
         }
-        _ => 0,
-    });
-    done == 7
+    }
+    line.is_some_and(|at| at.edited && at.saved)
 }
 
 fn check(steps: &[Step]) -> Vec<Page> {
@@ -2679,7 +2760,87 @@ fn a_page_whose_name_is_taken_stops_no_other_page() {
 
 #[test]
 fn a_page_that_is_set_aside_waits_again_after_a_restart() {
-    page_1_gets_the_text_of_a_line(&[], &[Step::Edit(1, 7), Step::Restart]);
+    let start = [Step::Edit(1, 7), Step::Restart];
+    page_1_gets_the_text_of_a_line(&[], &start);
+    for next in [
+        Step::Restart,
+        Step::Edit(1, 1),
+        Step::Save(1, Text::Line(1)),
+    ] {
+        page_1_gets_the_text_of_a_line(&[], &[&start[..], &[next]].concat());
+    }
+}
+
+/// The page is a line while its file holds the text of another page: its words
+/// are in `Notes`. A page again, it waits for its file.
+#[test]
+fn a_line_whose_old_file_holds_another_text_waits_as_a_page_again() {
+    let [line, page] = [Step::MakeLine(1), Step::MakePage(1)];
+    let edit = Step::Edit(1, 7);
+    for steps in [
+        &[line, page][..],
+        &[edit, line, page],
+        &[line, edit, page],
+        &[edit, Step::Restart, line, page],
+        &[edit, line, Step::Restart],
+        &[
+            edit,
+            line,
+            Step::Restart,
+            Step::Save(1, Text::Line(0)),
+            page,
+        ],
+        &[edit, line, Step::Save(1, Text::Line(2)), page],
+    ] {
+        page_1_gets_the_text_of_a_line(&[], steps);
+    }
+}
+
+#[test]
+#[ignore = "known red: #2439"]
+fn an_edit_that_waited_when_the_page_became_a_line_is_in_the_file_of_the_page() {
+    page_1_gets_the_text_of_a_line(
+        &[],
+        &[
+            Step::Edit(1, 7),
+            Step::MakeLine(1),
+            Step::Save(1, Text::Line(0)),
+            Step::MakePage(1),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "known red: #2440"]
+fn an_edit_after_a_start_over_the_text_of_another_page_waits_with_a_notice() {
+    page_1_gets_the_text_of_a_line(&[], &[Step::Restart, Step::Edit(1, 7)]);
+}
+
+#[test]
+#[ignore = "known red: #2440"]
+fn a_line_that_is_a_page_again_after_a_start_over_the_text_of_another_page_is_not_refused() {
+    let steps = [Step::Restart, Step::MakeLine(1), Step::MakePage(1)];
+    page_1_gets_the_text_of_a_line(&[], &steps);
+}
+
+/// The file of the other page has older words of this page.
+#[test]
+#[ignore = "known red: #2442"]
+fn a_start_without_the_file_of_a_page_does_not_read_the_file_of_another_page_for_it() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        check(&[
+            Step::MakeLine(0),
+            Step::Lose(0),
+            Step::SaveOther {
+                into: 1,
+                of: 0,
+                words: 0,
+            },
+            Step::Save(0, Text::Line(1)),
+            Step::MakePage(0),
+            Step::SavedWhileClosed(0, Text::Unreadable, fails),
+        ]);
+    }
 }
 
 #[test]
