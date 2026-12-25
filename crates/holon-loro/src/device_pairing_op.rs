@@ -157,10 +157,10 @@ pub enum PairingRefused {
     /// store and silently drop them. Each share is named by the id the user
     /// knows it by: a shared page by the page, a shared block by its container.
     #[error(
-        "this device holds {} share(s) and cannot be paired while it holds them: {}. {}",
+        "this device holds {} share(s) and cannot be paired while it holds them. {} The shares: {}",
         shares.len(),
-        shares.join(", "),
-        holon_conditions::condition_detail::UNSHARING_DELETES
+        holon_conditions::condition_detail::UNSHARING_DELETES,
+        shares.join(", ")
     )]
     ReceiverHoldsMounts { shares: Vec<String> },
 
@@ -1884,6 +1884,8 @@ mod tests {
             msg.contains("Unsharing deletes") && msg.contains("copy") && !msg.contains("unshare"),
             "{msg}"
         );
+        // A toast cuts the end of a long refusal.
+        assert!(msg.find("copy") < msg.find("tree-a"), "{msg}");
     }
 
     fn current_thread() -> tokio::runtime::Runtime {

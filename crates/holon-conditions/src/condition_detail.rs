@@ -490,13 +490,18 @@ impl ConditionKind {
                  keychain prompt to let it continue"
             )),
 
-            Self::NestedShareLoaded { mount } => ConditionDetail::prose(format!(
-                "shared tree {subject} contains another share (mount {mount}). Holon does not \
-                 support a share inside a share, so pages in it may not resolve. Only \
-                 separate shares of its parts work. {UNSHARING_DELETES}"
-            )),
+            // The warning is a BODY line: with real ids the cap would cut it.
+            Self::NestedShareLoaded { mount } => ConditionDetail::with_body(
+                format!(
+                    "shared tree {subject} contains another share (mount {mount}). Holon does not \
+                     support a share inside a share, so pages in it may not resolve. Only \
+                     separate shares of its parts work."
+                ),
+                vec![UNSHARING_DELETES.to_string()],
+            ),
 
-            // Block ids are BODY lines: the user finds them by id.
+            // The warning and the block ids are BODY lines: the cap would cut
+            // the one, and the user finds the mounts by the other.
             Self::DuplicateMount {
                 canonical,
                 duplicates,
@@ -504,12 +509,15 @@ impl ConditionKind {
                 format!(
                     "shared tree {subject} is mounted more than once, because two of your devices \
                      accepted it before they synced. Holon shows it at {canonical}. Keep all of \
-                     them: deleting one as a block ends the share for all of them. \
-                     {UNSHARING_DELETES} The mounts:"
+                     them: deleting one as a block ends the share for all of them."
                 ),
-                std::iter::once(canonical.clone())
-                    .chain(duplicates.iter().cloned())
-                    .collect(),
+                [
+                    format!("{UNSHARING_DELETES} The mounts:"),
+                    canonical.clone(),
+                ]
+                .into_iter()
+                .chain(duplicates.iter().cloned())
+                .collect(),
             ),
 
             Self::VaultBacklogIngesting { done, total } => ConditionDetail::with_body(

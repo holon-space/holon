@@ -3177,8 +3177,8 @@ impl LoroBackend {
     ) -> Result<crate::shared_tree::MountRole, ApiError> {
         info.role.ok_or_else(|| ApiError::InvalidOperation {
             message: format!(
-                "{handle} is shared, and this device has no record whether it owns the share \
-                 or joined it, so Holon does not remove it. {UNSHARING_DELETES}"
+                "{handle} is shared. {UNSHARING_DELETES} Holon does not remove it, because this \
+                 device has no record whether it owns the share or joined it."
             ),
         })
     }
@@ -7678,6 +7678,11 @@ mod mount_role_tests {
                 && refused.contains("Unsharing deletes")
                 && refused.contains("copy")
                 && !refused.contains("unshare"),
+            "{refused}"
+        );
+        // A toast cuts the end of a long refusal.
+        assert!(
+            refused.find("copy") < refused.find("no record"),
             "{refused}"
         );
     }
