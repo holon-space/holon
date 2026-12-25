@@ -11,7 +11,9 @@
 //! typing edits on the SAME (entity, field) coalesce into the open group; a
 //! non-alphanumeric character is included and CLOSES the group;
 //! single-character deletions coalesce into their own runs; any structural op
-//! is its own entry and closes the open group. Deterministic — no clocks.
+//! is its own entry and closes the open group. Keys that come joined in one
+//! write count like single keys, except across a word border. Deterministic —
+//! no clocks.
 
 use async_trait::async_trait;
 use holon_api::BEFORE_TEXT_PARAM;
@@ -467,7 +469,7 @@ impl UndoEntry {
             .unwrap_or("")
     }
 
-    /// If this entry is a single-character text edit on one (entity, field),
+    /// If this entry is a text edit of one (entity, field),
     /// return `(entity, field, old_text, new_text)`. Only such entries
     /// participate in word-boundary coalescing.
     fn coalescible_edit(&self) -> Option<(EntityUri, String, String, String)> {
@@ -540,16 +542,19 @@ enum GroupMode {
     Deleting,
 }
 
-/// The single alphanumeric/other classification of an `old -> new` edit.
+/// What an `old -> new` edit means for a run of typing. Keys that waited for
+/// each other come joined in one write, which counts like its keys.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum EditDelta {
-    /// Exactly one alphanumeric char inserted.
+    /// Alphanumeric chars inserted at one place.
     InsertAlnum,
-    /// Exactly one non-alphanumeric char inserted (closes the group).
+    /// One non-alphanumeric char inserted, alone or behind alphanumeric ones
+    /// (closes the group).
     InsertOther,
     /// Exactly one char deleted.
     DeleteOne,
-    /// Anything else (multi-char, paste, replacement): not coalescible.
+    /// Anything else (a replacement, an insert across a word border): not
+    /// coalescible.
     Other,
 }
 
@@ -557,35 +562,38 @@ enum EditDelta {
 fn classify_delta(old: &str, new: &str) -> EditDelta {
     let o: Vec<char> = old.chars().collect();
     let n: Vec<char> = new.chars().collect();
-    let prefix = o.iter().zip(n.iter()).take_while(|(a, b)| a == b).count();
-    if n.len() == o.len() + 1 {
-        // one char inserted: common prefix + common suffix must cover `old`
-        let suffix = o[prefix..]
-            .iter()
-            .rev()
-            .zip(n[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        if prefix + suffix == o.len() {
-            let inserted = n[prefix];
-            return if inserted.is_alphanumeric() {
-                EditDelta::InsertAlnum
-            } else {
-                EditDelta::InsertOther
-            };
-        }
-    } else if o.len() == n.len() + 1 {
-        let suffix = n[prefix..]
-            .iter()
-            .rev()
-            .zip(o[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        if prefix + suffix == n.len() {
-            return EditDelta::DeleteOne;
-        }
+    let prefix = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let suffix = o
+        .iter()
+        .rev()
+        .zip(n.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if prefix + suffix < o.len().min(n.len()) {
+        return EditDelta::Other;
     }
-    EditDelta::Other
+    if o.len() == n.len() + 1 {
+        return EditDelta::DeleteOne;
+    }
+    if n.len() <= o.len() {
+        return EditDelta::Other;
+    }
+    // "the " typed in front of "tree" reads as "he t" one letter further on,
+    // so every place that gives the same text counts.
+    let added = n.len() - o.len();
+    (o.len() - suffix..=prefix)
+        .find_map(|at| {
+            let (last, letters) = n[at..at + added].split_last()?;
+            letters
+                .iter()
+                .all(|c| c.is_alphanumeric())
+                .then_some(if last.is_alphanumeric() {
+                    EditDelta::InsertAlnum
+                } else {
+                    EditDelta::InsertOther
+                })
+        })
+        .unwrap_or(EditDelta::Other)
 }
 
 /// Grouping state for the top-of-stack open group.
@@ -1182,7 +1190,8 @@ mod tests_original {
         assert_eq!(classify_delta("ab", "ab "), EditDelta::InsertOther);
         assert_eq!(classify_delta("abc", "ab"), EditDelta::DeleteOne);
         assert_eq!(classify_delta("abc", "axc"), EditDelta::Other);
-        assert_eq!(classify_delta("ab", "abcd"), EditDelta::Other);
+        assert_eq!(classify_delta("ab", "abcd"), EditDelta::InsertAlnum);
+        assert_eq!(classify_delta("ab", "abc d"), EditDelta::Other);
     }
 
     // ── Composite-undo grouping (Inc1) ──────────────────────────────────
@@ -1474,5 +1483,149 @@ mod stored_text_comparison {
             let other = format!("{typed}z");
             prop_assert!(is_stale("block:a", "content", "text", &word, &other));
         }
+    }
+}
+
+#[cfg(test)]
+mod joined_keys {
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+    use proptest::test_runner::TestCaseError;
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+
+    /// Words typed one after the other at one place of a text, and the writes
+    /// that carry their keys.
+    #[derive(Debug, Clone)]
+    struct Typed {
+        front: String,
+        behind: String,
+        writes: Vec<String>,
+    }
+
+    fn typed(front: &str, behind: &str, writes: &[&str]) -> Typed {
+        Typed {
+            front: front.to_string(),
+            behind: behind.to_string(),
+            writes: writes.iter().map(|w| w.to_string()).collect(),
+        }
+    }
+
+    /// Left out, because the steps differ from those of the single keys by
+    /// ruling: a write over the border of two words ("e f"), and joined
+    /// deletions. A word pasted directly behind a typed word is the same write
+    /// as its joined keys, so it goes on with that word.
+    fn typing() -> impl Strategy<Value = Typed> {
+        let word = (
+            "[a-c1\u{e9}]{0,5}",
+            "[ .\n-]",
+            prop::collection::vec(any::<bool>(), 6),
+        );
+        (
+            "[a-c ]{0,4}",
+            "[a-c ]{0,4}",
+            prop::collection::vec(word, 1..5),
+            any::<bool>(),
+        )
+            .prop_map(|(front, behind, words, last_word_is_open)| {
+                let last = words.len() - 1;
+                let mut writes: Vec<String> = Vec::new();
+                for (at, (letters, end, joins)) in words.into_iter().enumerate() {
+                    let end = Some(end).filter(|_| at != last || !last_word_is_open);
+                    let keys = format!("{letters}{}", end.unwrap_or_default());
+                    for (at, (key, joins)) in keys.chars().zip(joins).enumerate() {
+                        match writes.last_mut() {
+                            Some(write) if joins && at > 0 => write.push(key),
+                            _ => writes.push(key.to_string()),
+                        }
+                    }
+                }
+                Typed {
+                    front,
+                    behind,
+                    writes,
+                }
+            })
+    }
+
+    fn entry(before: &str, after: &str, inverse_of_own_letters: bool) -> UndoEntry {
+        let write = |value: &str, was: &str, typed: bool| {
+            let mut params: std::collections::HashMap<String, Value> =
+                [("id", "block:a"), ("field", "content"), ("value", value)]
+                    .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+                    .into();
+            if typed {
+                params.insert(BEFORE_TEXT_PARAM.into(), Value::String(was.to_string()));
+            }
+            Operation::new("block", "set_field", "Edit", params)
+        };
+        let text = |t: &str| Value::String(t.to_string());
+        let changes = [FieldDelta::new(
+            "block:a",
+            "content",
+            text(before),
+            text(after),
+        )];
+        UndoEntry::of_ops(
+            vec![write(after, before, true)],
+            vec![write(before, after, inverse_of_own_letters)],
+            OpOrigin::User,
+            0,
+            Precondition::forward(&changes),
+            Precondition::inverse(&changes),
+        )
+    }
+
+    /// The text before and after each undo step.
+    fn steps(case: &Typed, writes: &[String], inverse_of_own_letters: bool) -> Vec<[Value; 2]> {
+        let mut stack = UndoStack::new();
+        let mut front = case.front.clone();
+        for write in writes {
+            let before = format!("{front}{}", case.behind);
+            front.push_str(write);
+            let after = format!("{front}{}", case.behind);
+            stack.push(entry(&before, &after, inverse_of_own_letters));
+        }
+        let text = |p: &Precondition| p.fields[0].expected.clone();
+        stack
+            .undo
+            .iter()
+            .map(|e| [text(&e.redo_precondition), text(&e.precondition)])
+            .collect()
+    }
+
+    fn check(case: &Typed) -> Result<(), TestCaseError> {
+        let keys: Vec<String> = case.writes.concat().chars().map(String::from).collect();
+        for own_letters in [true, false] {
+            prop_assert_eq!(
+                steps(case, &case.writes, own_letters),
+                steps(case, &keys, own_letters),
+                "joined, then key by key; inverse of the own letters: {}",
+                own_letters
+            );
+        }
+        Ok(())
+    }
+
+    /// Which keys share a write depends on the speed of the machine, so it
+    /// must not change what one undo takes back.
+    #[test]
+    fn joined_keys_make_the_steps_of_the_single_keys() {
+        for case in [
+            typed("abc", "", &["d", "e "]),
+            typed("", "", &["the ", "qu", "ick"]),
+            // "n " can also be read as " n" one letter further on.
+            typed("a ", "now", &["i", "n ", "it "]),
+        ] {
+            check(&case).unwrap_or_else(|e| panic!("{case:?}\n{e}"));
+        }
+        TestRunner::new(Config {
+            cases: 512,
+            failure_persistence: None,
+            ..Config::default()
+        })
+        .run(&typing(), |case| check(&case))
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 }
