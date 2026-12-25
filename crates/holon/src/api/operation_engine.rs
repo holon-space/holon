@@ -576,7 +576,8 @@ fn stamp_params(
 /// Build the history events for one completed op — one per field delta, with
 /// provenance ids derived from `origin` via [`ProvenanceStamp`] so the stream
 /// and the block stamp never disagree. Pure and clock-free (unit-testable).
-/// A change of a block property gives no event.
+/// A change of a block property gives no event, and neither does a write that
+/// leaves the value as it was.
 fn history_events_for(
     entity_name: &str,
     op_name: &str,
@@ -593,7 +594,7 @@ fn history_events_for(
     };
     changes
         .iter()
-        .filter(|delta| !is_property(delta))
+        .filter(|delta| !is_property(delta) && delta.old_value != delta.new_value)
         .map(|delta| HistoryEvent {
             entity_name: entity_name.to_string(),
             block_id: delta.entity_id.clone(),
@@ -1435,8 +1436,8 @@ impl DispatchingOperationEngine {
     /// Whether a set of replayed field deltas PROVES the operation changed
     /// nothing: at least one delta was reported AND every reported delta is
     /// vacuous (`old_value == new_value`). An empty delta set is NOT provably
-    /// vacuous — property/edge writes report no column deltas yet are real
-    /// changes — so it conservatively reads as "changed" (single-writer safe).
+    /// vacuous — a write of an edge field can report none yet is a real change
+    /// — so it conservatively reads as "changed" (single-writer safe).
     /// Column set_field always reports a delta, so an identical-content write
     /// (the poison entry this classifier exists to catch) is provably vacuous.
     fn changes_are_vacuous(changes: &[FieldDelta]) -> bool {

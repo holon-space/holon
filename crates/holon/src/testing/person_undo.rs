@@ -8,8 +8,8 @@
 //! value was changed by another writer since is dropped with `StaleDropped`;
 //! the block stays as the other writer left it.
 //!
-//! The history has one row for each write of a column, and none for a property
-//! or for an undo.
+//! The history has one row for each write that changes a column, and none for a
+//! property or for an undo.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -195,7 +195,7 @@ struct Model {
     doc: Doc,
     undo: Vec<Own>,
     redo: Vec<Own>,
-    /// Field, old and new value of each write of a column.
+    /// Field, old and new value of each write that changed a column.
     history: Vec<[String; 3]>,
     /// The top step is a word the person still types.
     word_open: bool,
@@ -205,7 +205,7 @@ impl Model {
     /// Writes the field and gives the value before it.
     fn write(&mut self, field: Field, after: Value) -> Value {
         let before = std::mem::replace(self.doc.at(field), after.clone());
-        if matches!(field, Field::Parent | Field::Content) {
+        if before != after && matches!(field, Field::Parent | Field::Content) {
             let text = |value: &Value| value.as_string_owned().expect("a column of text");
             self.history
                 .push([field.name().into(), text(&before), text(&after)]);
@@ -509,6 +509,10 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
         (
             "a pick of the present keyword is no step".into(),
             vec![Step::Click, Step::Pick("TODO"), Step::Undo],
+        ),
+        (
+            "a write of the present text or parent leaves no history row".into(),
+            vec![Step::Paste(TEXTS[0]), Step::Move(PARENTS[0])],
         ),
         (
             "three clicks after an agent's edit are three steps".into(),
