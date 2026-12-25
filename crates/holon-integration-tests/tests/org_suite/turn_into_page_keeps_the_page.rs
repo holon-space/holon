@@ -243,6 +243,7 @@ impl Stop {
 struct PathPage {
     stop: Stop,
     name: String,
+    path: String,
     id: String,
     parent: String,
 }
@@ -393,6 +394,7 @@ impl Scenario {
             out.push(PathPage {
                 stop: *stop,
                 name,
+                path: path.clone(),
                 id: id.clone(),
                 parent: std::mem::replace(&mut parent, id),
             });
@@ -687,10 +689,11 @@ async fn judge_path(
             there.insert(page.note());
         }
     }
-    let nothing_left = |now: &Seen, holds: &BTreeSet<String>, what: &str| {
+    let nothing_left = |now: &Seen, holds: &BTreeSet<String>, stays: &[String], what: &str| {
         assert_holds(holds, &all_as_made, what);
         assert_eq!(ids(now), there, "{what}: the blocks of the store");
-        let changed = difference(&before, now);
+        let mut changed = difference(&before, now);
+        changed.retain(|change| !stays.contains(change));
         let lost: Vec<_> = changed.iter().filter(|c| c.starts_with('-')).collect();
         assert!(lost.is_empty(), "{what}: lost {lost:#?}");
         assert!(
@@ -698,6 +701,18 @@ async fn judge_path(
             "{what}: changed {changed:#?}"
         );
     };
+    // A page that gets its first title gets a file. When undo takes the title
+    // back, any command leaves that file, with the id line alone.
+    let files_that_stay: Vec<String> = pages
+        .iter()
+        .filter(|page| page.stop.page == Page::Empty && !page.stop.titled)
+        .map(|page| {
+            let file = page.path.clone() + ".org";
+            let file = session.org_root().join(file);
+            let id = page.id.trim_start_matches("block:");
+            format!("+ {}: #+ID: {id}", file.display())
+        })
+        .collect();
     let refused = pages.iter().enumerate().find(|(i, page)| {
         let has_page_below = pages.get(i + 1).is_some_and(|below| below.stop.at_place());
         match page.stop.page {
@@ -711,7 +726,7 @@ async fn judge_path(
     match (outcome, refused) {
         (Err(notice), Some((_, page))) => {
             let what = format!("{what}: {notice:#}");
-            nothing_left(&now, &holds, &what);
+            nothing_left(&now, &holds, &[], &what);
             assert_eq!(history(session).await, could, "{what}: the undo list");
             assert!(
                 format!("{notice:#}").contains(&page.name),
@@ -750,7 +765,8 @@ async fn judge_path(
             } else {
                 undo(session, what).await;
                 let now = seen(session).await;
-                nothing_left(&now, &held(session).await, &format!("{what}: after undo"));
+                let what = format!("{what}: after undo");
+                nothing_left(&now, &held(session).await, &files_that_stay, &what);
             }
         }
         (outcome, refused) => {
