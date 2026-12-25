@@ -393,6 +393,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `fs-watcher-rename-no-pair-in-seen-list`
 - `fs-watcher-stall`
 - `fts-query-block-watch-view-create-fails`
+- `half-born-node-never-settles`
 - `hand-authored-renamed-recipe-refusal-not-disclosed-load`
 - `identity-transfer-in-place-edit-misbound-load`
 - `indent-writes-no-loro-op`
