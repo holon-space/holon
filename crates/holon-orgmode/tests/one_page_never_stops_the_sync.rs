@@ -85,7 +85,8 @@ enum Step {
     SavedWhileClosed(usize, Text, Answer),
     /// Holon changes the line of the page and one of another page, and only the
     /// pass over all files writes them. The file of the page does not answer.
-    EditUnanswered(usize, Answer),
+    /// With a second answer Holon starts again before the file answers.
+    EditUnanswered(usize, Answer, Option<Answer>),
     /// The user makes three files that no watcher reports; the second does not
     /// answer at first.
     NewFiles(Answer),
@@ -905,7 +906,14 @@ impl Page {
 
     /// The pass over all files writes a change of another page while this file
     /// gives no answer, and the change of this page when it does.
-    async fn edit_unanswered(&mut self, v: &mut Vault, fs: &CountedReads, n: usize, fails: Answer) {
+    async fn edit_unanswered(
+        &mut self,
+        v: &mut Vault,
+        fs: &Arc<CountedReads>,
+        n: usize,
+        fails: Answer,
+        at_start: Option<Answer>,
+    ) {
         self.words = format!("in all files {n}");
         let notes = format!("of the pass {n}");
         for (line, words) in [
@@ -924,14 +932,21 @@ impl Page {
             file.contains(&notes),
             "the pass stops at the file of another page: {file}"
         );
+        if let Some(at_start) = at_start {
+            fs.fails.lock().unwrap().insert(self.path.clone(), at_start);
+            boot(v, fs).await;
+        }
         for _ in 0..POLLS {
             poll(v).await;
         }
-        if fails == Answer::NoRead {
+        if at_start.unwrap_or(fails) == Answer::NoRead {
             open_stall(v, &self.path).expect("no notice for a file that gives no answer");
         }
         fs.fails.lock().unwrap().clear();
         poll(v).await;
+        if at_start.is_some() {
+            self.follow_undone_name(v);
+        }
         self.on_disk = std::fs::read_to_string(&self.path).unwrap();
         assert!(self.on_disk.contains(&self.words), "{}", self.on_disk);
         self.base = self.words.clone();
@@ -1607,10 +1622,11 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                     page.save_unanswered(&mut v, &fs, p, text, fails, true)
                         .await
                 }
-                Step::EditUnanswered(p, _)
+                Step::EditUnanswered(p, ..)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
-                Step::EditUnanswered(p, fails) => {
-                    pages[p].edit_unanswered(&mut v, &fs, n, fails).await
+                Step::EditUnanswered(p, fails, at_start) => {
+                    let page = &mut pages[p];
+                    page.edit_unanswered(&mut v, &fs, n, fails, at_start).await
                 }
                 Step::NewFiles(fails) => new_files(&mut v, &fs, n, fails).await,
                 Step::NewPages(fails) => new_pages(&mut v, &fs, n, fails).await,
@@ -1689,7 +1705,8 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(p, t, f)| Step::SavedWhileClosed(p, t, f)),
         1 => (fails.clone(), prop::sample::select(&AGAIN[..]))
             .prop_map(|(f, again)| Step::NewNames(f, again)),
-        1 => (0..PAGES, fails.clone()).prop_map(|(p, f)| Step::EditUnanswered(p, f)),
+        2 => (0..PAGES, fails.clone(), prop::option::of(fails.clone()))
+            .prop_map(|(p, f, start)| Step::EditUnanswered(p, f, start)),
         1 => fails.clone().prop_map(Step::NewFiles),
         1 => fails.prop_map(Step::NewPages),
         2 => (0..PAGES, 0..COPIES.len()).prop_map(|(p, form)| Step::TakeLine(p, form)),
@@ -1892,7 +1909,7 @@ fn a_file_moved_after_a_refused_save_keeps_its_text() {
         let moved = Step::SaveUnderNewName(0, w, OldName::Moved);
         check(&[refused, moved, Step::Poll, Step::Restart]);
         for page in 0..PAGES {
-            let all_files = Step::EditUnanswered(page, Answer::NoRead);
+            let all_files = Step::EditUnanswered(page, Answer::NoRead, None);
             check(&[refused, moved, all_files, Step::Restart]);
             check(&[refused, moved, all_files, Step::Save(0, Text::Line(1))]);
         }
@@ -2046,7 +2063,7 @@ fn a_file_moved_after_a_restart_and_a_line_keeps_its_line() {
 fn a_page_again_whose_file_gives_no_answer_waits_only_with_an_edit() {
     for edit in [None, Some(Step::Edit(0, 1))] {
         let steps = [
-            Some(Step::EditUnanswered(0, Answer::NoStat)),
+            Some(Step::EditUnanswered(0, Answer::NoStat, None)),
             Some(Step::MakeLine(0)),
             edit,
             Some(Step::MakePageUnanswered(0, Answer::NoRead)),
@@ -2055,37 +2072,28 @@ fn a_page_again_whose_file_gives_no_answer_waits_only_with_an_edit() {
     }
 }
 
-/// An edit waits for a file that gives no answer when Holon stops. The file
-/// gives none at the next start either, and then it does.
-#[tokio::test]
-async fn an_edit_that_waits_over_a_start_is_in_the_file() {
-    for at_start in [None, Some(Answer::NoRead), Some(Answer::NoStat)] {
-        let mut v = vault();
-        let fs = Arc::new(CountedReads::default());
-        v.controller = v.restart_over(fs.clone());
-        let row = page_row(0);
-        v.put(row.clone());
-        let path = v.path.with_file_name("Old0.org");
-        std::fs::write(&path, text(0, Text::Line(0))).unwrap();
-        assert!(read(&mut v, &path).await, "the page is refused");
-        let fails = |answer| fs.fails.lock().unwrap().insert(path.clone(), answer);
-        fails(Answer::NoRead);
-        let child = EntityUri::block(&format!("{}c", row.id.id()));
-        let waits = "an edit that waits";
-        v.store.lock().unwrap().get_mut(&child).unwrap().content = waits.into();
-        v.controller
-            .re_render_all_tracked(&HashSet::new())
-            .await
-            .unwrap();
-        fs.fails.lock().unwrap().clear();
-        at_start.map(fails);
-        boot(&mut v, &fs).await;
-        poll(&mut v).await;
-        fs.fails.lock().unwrap().clear();
-        poll(&mut v).await;
-        let file = std::fs::read_to_string(&path).unwrap();
-        let notices = v.disclosures.calls();
-        assert!(file.contains(waits), "{at_start:?}: {file}, {notices:#?}");
+/// An edit waits for a file that gives no answer when Holon stops, and the file
+/// gives none at the next start either.
+#[test]
+fn an_edit_that_waits_over_a_start_is_in_the_file() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        for at_start in [Answer::NoRead, Answer::NoStat] {
+            check(&[Step::EditUnanswered(0, fails, Some(at_start))]);
+        }
+    }
+}
+
+/// The poll disclosed that a new file gives no answer. The notice of the next
+/// failed read of the same file stays open.
+#[test]
+fn a_file_that_gives_no_answer_twice_has_a_notice_twice() {
+    for text in [Text::Unreadable, Text::Line(1)] {
+        for at_start in [Answer::NoRead, Answer::NoStat] {
+            check(&[
+                Step::SavedWhileClosed(0, Text::Line(0), at_start),
+                Step::SaveUnanswered(0, text, Answer::NoRead),
+            ]);
+        }
     }
 }
 
@@ -2211,7 +2219,7 @@ fn the_pass_over_all_files_goes_past_a_file_that_gives_no_answer() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         // The pass takes the files in the order of a hash map.
         for _ in 0..8 {
-            check(&[Step::EditUnanswered(0, fails)]);
+            check(&[Step::EditUnanswered(0, fails, None)]);
         }
     }
 }

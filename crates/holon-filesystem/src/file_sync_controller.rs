@@ -7404,6 +7404,11 @@ impl FileSyncController {
                         }
                         self.trace_mount_step("Boot", path).await?;
                         self.last_projection.insert(canonical.clone(), disk_content);
+                        // The pass over all files of the start is over, so no
+                        // other write brings an edit made before the start.
+                        if !self.in_initial_scan() {
+                            self.write_owed.insert(root.clone());
+                        }
                         return Ok(IngestOutcome::Ingested);
                     }
                 }
@@ -12081,7 +12086,10 @@ impl FileSyncController {
             .lock()
             .expect("failure_disclosed poisoned")
             .remove(&(batch_file_key(path), NO_ANSWER_SITE));
-        if let (true, Some(disclosure)) = (failed, &self.writeback_disclosure) {
+        // The write-back net ends its own notice of the same file.
+        let file = CanonicalPath::new(path);
+        let stalled = (self.stall_disclosed.values()).any(|(p, _)| CanonicalPath::new(p) == file);
+        if let (true, Some(disclosure)) = (failed && !stalled, &self.writeback_disclosure) {
             disclosure.writeback_resumed(path);
         }
     }
