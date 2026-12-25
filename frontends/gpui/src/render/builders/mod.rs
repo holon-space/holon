@@ -201,11 +201,7 @@ impl GpuiRenderContext {
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) -> Self {
-        // No viewport yet means no window width: desktop-first, as `if_space`.
-        let layout_style = match services.viewport_snapshot() {
-            Some(viewport) => style::LayoutStyle::for_width(viewport.width_px),
-            None => style::LayoutStyle::default(),
-        };
+        let layout_style = style::LayoutStyle::for_window(&*services);
         Self {
             ctx,
             services,

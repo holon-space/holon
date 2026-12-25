@@ -109,7 +109,10 @@ pub(crate) fn eager_collection_div(view: &ReactiveView, ctx: &GpuiRenderContext)
     // row's line. The default stacks them full-width — what a page tree or
     // outline wants.
     let layout = view.layout();
-    let gap = px(layout.as_ref().map(|l| l.gap).unwrap_or(0.0));
+    let gap = px(layout
+        .as_ref()
+        .map(|l| l.gap_at(super::style::window_width(ctx.services())))
+        .unwrap_or(0.0));
     let mut list_div = match layout.as_ref().map(|l| l.flow).unwrap_or_default() {
         ItemFlow::Stacked => div().flex().flex_col().w_full().gap(gap),
         ItemFlow::Row => div().flex().flex_row().items_center().gap(gap),
@@ -170,11 +173,12 @@ fn push_content_child(container: Div, child: &ReactiveViewModel, ctx: &GpuiRende
         container.child(super::view_mode_switcher::render_content_height(child, ctx))
     } else if child.slot.is_some() {
         // A slot node (`live_query`, `live_block`) mints a `ReactiveShell` at
-        // `ctx.placement`, and the `Panel` shape claims `height: relative(1.0)`.
-        // This container is content-sized, so that percentage has no definite
-        // parent, resolves to 0 px, and takes the whole section with it. The
-        // class is routed here rather than a per-widget list, so a new
-        // shell-bearing widget cannot silently reintroduce the 0-px collapse.
+        // `ctx.placement`, and the `Panel` shape claims `height:
+        // relative(1.0)`. This container is content-sized, so that percentage
+        // has no definite parent, resolves to 0 px, and takes the whole section
+        // with it. The class is routed here rather than a per-widget list, so a
+        // new shell-bearing widget cannot silently reintroduce the 0-px
+        // collapse.
         container.child(super::render(child, &ctx.nested()))
     } else {
         container.child(super::render(child, ctx))
@@ -318,8 +322,8 @@ pub(crate) fn render_accordion_split(
     ctx: &GpuiRenderContext,
 ) -> AnyElement {
     // MAIN region: `flex_1 min_h_0` gives the outline a definite viewport; the
-    // virtualized `gpui::list` inside `render_main_body` OWNS its own scroll, so
-    // there is deliberately NO `overflow_y_scroll` here (a double scroll
+    // virtualized `gpui::list` inside `render_main_body` OWNS its own scroll,
+    // so there is deliberately NO `overflow_y_scroll` here (a double scroll
     // viewport would inflate the list's measured size and zero out scroll_max).
     let mut main = div()
         .flex_1()

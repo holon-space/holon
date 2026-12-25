@@ -1,6 +1,14 @@
+use holon_frontend::reactive::BuilderServices;
+
 /// Line height of a block's text, as text and in the editor: the one that
 /// gpui-component's `Input` applies.
 pub const BLOCK_TEXT_LINE_HEIGHT: gpui::Rems = gpui::Rems(1.25);
+
+/// The logical width (px) of the window `services` lays out for; `None` before
+/// there is one.
+pub fn window_width(services: &dyn BuilderServices) -> Option<f32> {
+    services.viewport_snapshot().map(|v| v.width_px)
+}
 
 /// Configurable layout and typography settings for the GPUI renderer.
 /// All builders read from this struct instead of using hardcoded constants.
@@ -95,6 +103,12 @@ impl LayoutStyle {
     /// rem is `rem_size` px.
     pub fn first_line_offset(&self, glyph_height: f32, rem_size: f32) -> f32 {
         self.block_text_py + (BLOCK_TEXT_LINE_HEIGHT.0 * rem_size - glyph_height) / 2.0
+    }
+
+    /// The style for the window `services` lays out for.
+    pub fn for_window(services: &dyn BuilderServices) -> Self {
+        // No window yet: desktop-first, as `if_space`.
+        window_width(services).map_or_else(Self::default, Self::for_width)
     }
 
     /// The style for a window `width_px` logical px wide: the desktop default

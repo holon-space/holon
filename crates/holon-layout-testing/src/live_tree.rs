@@ -189,6 +189,6 @@ mod tests {
         let variant = extract_collection_variant(&expr, &services, &ctx)
             .expect("prod draws the collection")
             .expect("the source names a collection");
-        assert_eq!((variant.name(), variant.gap), ("list", 9.0));
+        assert_eq!((variant.name(), variant.gap), ("list", Some(9.0)));
     }
 }
