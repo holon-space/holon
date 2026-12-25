@@ -223,8 +223,8 @@ pub struct HooksConfig {
     /// removes a file. One run at a time: writes during a run are followed by
     /// one more run. HOLON_FILES holds the paths of all writes since the start
     /// of the last run, one per line, and HOLON_FILE the newest one. Holon
-    /// cannot wait for a command that you or another program starts by hand
-    /// in the same repository at the same moment.
+    /// cannot wait for a command, such as `jj`, that you or another program
+    /// starts by hand in the same repository at the same moment.
     #[cfg_attr(
         not(target_arch = "wasm32"),
         arg(long = "hooks-post-org-write", env = "HOLON_HOOKS_POST_ORG_WRITE")
