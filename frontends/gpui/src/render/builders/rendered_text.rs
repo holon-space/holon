@@ -277,10 +277,10 @@ fn styled_run_render(
 /// when focus changes.
 ///
 /// `Input::render` (gpui-component) — even with `appearance(false)` —
-/// always applies `input_px(self.size)`, `input_py(self.size)`,
-/// `input_text_size(self.size)`, and `line_height(Rems(1.25))`. For the
-/// default `Size::Medium` that is `px(12)` horizontal, `px(8)` vertical,
-/// `text_sm`, and `line_height` 1.25rem. We mirror those exactly here so
+/// always applies `input_px(self.size)`, `input_text_size(self.size)`, and
+/// `line_height(Rems(1.25))`. For the default `Size::Medium` that is `px(12)`
+/// horizontal, `text_sm`, and `line_height` 1.25rem; the editor sets
+/// `block_text_py` as its vertical padding. We mirror those exactly here so
 /// the swap from `rendered_text` → `editable_text` doesn't shift x/y or
 /// resize the glyphs.
 fn static_inner(content: &str, ctx: &GpuiRenderContext) -> Div {

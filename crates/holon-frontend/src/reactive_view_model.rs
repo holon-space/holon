@@ -239,10 +239,8 @@ impl CollectionVariant {
     }
 
     /// Look up a registered layout by name and pair it with a stated gap, or
-    /// with `None` for the layout's default. Panics
-    /// in tests / fixtures when the name isn't registered — production
-    /// callers that consume user-supplied names should use
-    /// `from_name_optional` instead.
+    /// with `None` for the layout's default. `None` when the name isn't
+    /// registered.
     pub fn from_name(name: &str, gap: impl Into<Option<f32>>) -> Option<Self> {
         crate::collection_layout::lookup_layout(name).map(|spec| Self {
             spec,
