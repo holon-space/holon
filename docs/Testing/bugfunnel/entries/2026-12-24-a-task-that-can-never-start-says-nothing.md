@@ -33,8 +33,8 @@ like the row of each other open task.
 
 - `waiting_notices` raises one condition for each of the three reasons and
   takes it back when the reason ends.
-- `row_notice()` in the block profile shows the words of the condition under
-  the text of the row.
+- The widget for the notice on a row, in the block profile, shows the words of
+  the condition under the text of the row.
 - `the_notices_follow_the_org_text` (holon-app) compares the conditions with
   each commit of the store, `each_row_has_the_words_of_the_bus`
   (holon-frontend) the words of each row with the conditions, and
