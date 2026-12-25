@@ -1650,6 +1650,89 @@ impl DispatchingOperationEngine {
         ))
     }
 
+    /// The block that holds the page id `id` now, for a plan that puts the page
+    /// under `parent`. Read from the write authority: a projection can lag
+    /// behind text typed into the page.
+    async fn standing_page(
+        &self,
+        op: &str,
+        id: &EntityUri,
+        parent: &str,
+    ) -> Result<Option<crate::core::block_to_page_plan::StandingPage>> {
+        let authority = self.block_authority(op)?;
+        let unread = |e| anyhow::anyhow!("{op}: reading page {id}: {e}");
+        let Some(held) = authority.block(id).await.map_err(unread)? else {
+            return Ok(None);
+        };
+        let moved_to = if held.parent_id.as_str() == parent {
+            None
+        } else if held.parent_id.is_no_parent() {
+            Some("the top level".to_string())
+        } else {
+            let above = authority
+                .block(&held.parent_id)
+                .await
+                .map_err(unread)?
+                .ok_or_else(|| anyhow::anyhow!("{op}: the parent of page {id} is missing"))?;
+            Some(format!(
+                "\"{}\"",
+                holon_api::block::title_of(&above.content)
+            ))
+        };
+        Ok(Some(crate::core::block_to_page_plan::StandingPage {
+            children: authority.children(id).await.map_err(unread)?.len(),
+            page: held,
+            moved_to,
+        }))
+    }
+
+    /// The writes that make the `missing` pages of a path, root→leaf. Every
+    /// page is looked up here, so a refusal comes before the first write.
+    async fn path_page_ops(
+        &self,
+        op: &str,
+        command: &str,
+        missing: &[crate::core::block_to_page_plan::PlanSegment],
+        origin: &OpOrigin,
+    ) -> Result<Vec<(&'static str, StorageEntity)>> {
+        use crate::core::block_to_page_plan::PageIdCheck;
+        use crate::core::block_to_page_plan::check_page_id;
+
+        let mut ops = Vec::new();
+        for seg in missing {
+            // ALLOW(entity_uri_from_raw): a page id the planner derived.
+            let id = EntityUri::from_raw(&seg.id);
+            let holder = self.standing_page(op, &id, &seg.parent_id).await?;
+            let name = Value::String(seg.name.clone());
+            let tags = Value::Array(vec![Value::String(holon_api::PAGE_TAG.to_string())]);
+            let check = holder
+                .map(|held| check_page_id(command, &seg.name, &held))
+                .transpose()?;
+            match check {
+                None => {
+                    let mut p = StorageEntity::new();
+                    p.insert("id".into(), Value::String(seg.id.clone()));
+                    p.insert("content".into(), name);
+                    p.insert("parent_id".into(), Value::String(seg.parent_id.clone()));
+                    p.insert("tags".into(), tags);
+                    ops.push(("create", self.stamp_provenance("create", p, origin)?));
+                }
+                // Field by field, so that undo keeps the page.
+                Some(PageIdCheck::Untitled) => {
+                    for (field, value) in [("content", name), ("tags", tags)] {
+                        let mut p = StorageEntity::new();
+                        p.insert("id".into(), Value::String(seg.id.clone()));
+                        p.insert("field".into(), Value::String(field.into()));
+                        p.insert("value".into(), value);
+                        ops.push(("set_field", p));
+                    }
+                }
+                Some(PageIdCheck::Titled { .. }) => {}
+            }
+        }
+        Ok(ops)
+    }
+
     /// Execute [`CREATE_PAGE_FROM_LINK_OP`]. Params: `target` (the `/`-joined
     /// wiki-link target). Returns the leaf page id. Records no undo entry:
     /// undoing a chain creation would leave the healed links dangling again.
@@ -1658,8 +1741,6 @@ impl DispatchingOperationEngine {
         params: &StorageEntity,
         origin: &OpOrigin,
     ) -> Result<Option<Value>> {
-        use holon_api::PAGE_TAG;
-
         use crate::core::page_chain_plan::PageChainPlan;
 
         let block = EntityName::new("block");
@@ -1680,25 +1761,21 @@ impl DispatchingOperationEngine {
             .map_err(|e| anyhow::anyhow!("create_page_from_link: {e}"))?;
 
         let mut all_changes = Vec::new();
-        for seg in &plan.missing {
-            let mut p = StorageEntity::new();
-            p.insert("id".into(), Value::String(seg.id.clone()));
-            p.insert("content".into(), Value::String(seg.name.clone()));
-            p.insert("parent_id".into(), Value::String(seg.parent_id.clone()));
-            p.insert(
-                "tags".into(),
-                Value::Array(vec![Value::String(PAGE_TAG.to_string())]),
-            );
-            let p = self.stamp_provenance("create", p, origin)?;
+        let path_ops = self
+            .path_page_ops(
+                CREATE_PAGE_FROM_LINK_OP,
+                "Create page",
+                &plan.missing,
+                origin,
+            )
+            .await?;
+        for (name, p) in path_ops {
+            let page = p.get("id").cloned();
             let result = self
-                .dispatch_constituent_op("create", p, origin)
+                .dispatch_constituent_op(name, p, origin)
                 .await
                 .map_err(|e| {
-                    anyhow::anyhow!(
-                        "create_page_from_link: creating page {:?} ({}) failed: {e}",
-                        seg.name,
-                        seg.id
-                    )
+                    anyhow::anyhow!("create_page_from_link: {name} of page {page:?} failed: {e}")
                 })?;
             all_changes.extend(result.changes);
         }
@@ -1742,7 +1819,7 @@ impl DispatchingOperationEngine {
 
         use crate::core::block_to_page_plan::BlockToPagePlan;
         use crate::core::block_to_page_plan::PageWrite;
-        use crate::core::block_to_page_plan::StandingPage;
+        use crate::core::block_to_page_plan::TURN_INTO_PAGE;
 
         // Runs under its admission fence, so no other write lands between the
         // plan's read and the composite entry's journal.
@@ -1773,32 +1850,9 @@ impl DispatchingOperationEngine {
         // page id.
         let page = EntityUri::from_raw(&plan.page_id);
         let authority = self.block_authority(CONVERT_BLOCK_TO_PAGE_OP)?;
-        let unread = |e| anyhow::anyhow!("convert_block_to_page: reading page {page}: {e}");
-        let holder = match authority.block(&page).await.map_err(unread)? {
-            None => None,
-            Some(held) => {
-                let moved_to = if held.parent_id.as_str() == plan.destination_parent_id {
-                    None
-                } else if held.parent_id.is_no_parent() {
-                    Some("the top level".to_string())
-                } else {
-                    let parent = authority
-                        .block(&held.parent_id)
-                        .await
-                        .map_err(unread)?
-                        .ok_or_else(|| anyhow::anyhow!("the parent of page {page} is missing"))?;
-                    Some(format!(
-                        "\"{}\"",
-                        holon_api::block::title_of(&parent.content)
-                    ))
-                };
-                Some(StandingPage {
-                    children: authority.children(&page).await.map_err(unread)?.len(),
-                    page: held,
-                    moved_to,
-                })
-            }
-        };
+        let holder = self
+            .standing_page(CONVERT_BLOCK_TO_PAGE_OP, &page, &plan.destination_parent_id)
+            .await?;
         // ALLOW(entity_uri_from_raw): the id the planner read the line by.
         let line = EntityUri::from_raw(&plan.origin_id);
         let line_marks = authority
@@ -1809,6 +1863,14 @@ impl DispatchingOperationEngine {
             .marks
             .unwrap_or_default();
         let page_write = plan.page_write(holder.as_ref(), &line_marks)?;
+        let path_ops = self
+            .path_page_ops(
+                CONVERT_BLOCK_TO_PAGE_OP,
+                TURN_INTO_PAGE,
+                &plan.missing_segments,
+                origin,
+            )
+            .await?;
 
         // P declares the ring of the document it leaves, so its children keep
         // their keywords' ring.
@@ -1835,17 +1897,7 @@ impl DispatchingOperationEngine {
         // C1 must land before C2), and delete the hierarchy leaf→root.
         let page_tag = || Value::Array(vec![Value::String(PAGE_TAG.to_string())]);
 
-        // 2. Create any missing destination-hierarchy pages, root→leaf. Each is
-        //    an invertible `create` (inverse: delete).
-        let mut seg_params = Vec::new();
-        for seg in &plan.missing_segments {
-            let mut p = StorageEntity::new();
-            p.insert("id".into(), Value::String(seg.id.clone()));
-            p.insert("content".into(), Value::String(seg.name.clone()));
-            p.insert("parent_id".into(), Value::String(seg.parent_id.clone()));
-            p.insert("tags".into(), page_tag());
-            seg_params.push(self.stamp_provenance("create", p, origin)?);
-        }
+        // 2. The missing destination-hierarchy pages, root→leaf: `path_ops`.
 
         // 3. Create the new page P, moving the origin's content (+ marks) onto
         //    it. `create` inverse = delete(P) (leaf-exact: its children are
@@ -1966,7 +2018,8 @@ impl DispatchingOperationEngine {
                 p.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
             )
         };
-        let mut plan_ops: Vec<Operation> = seg_params.iter().map(|p| as_op("create", p)).collect();
+        let mut plan_ops: Vec<Operation> =
+            path_ops.iter().map(|(name, p)| as_op(name, p)).collect();
         plan_ops.extend(page_ops.iter().map(|(name, p)| as_op(name, p)));
         plan_ops.extend(move_params.iter().map(|p| as_op("move_block", p)));
         plan_ops.push(as_op("set_field", &sf));
@@ -1991,8 +2044,8 @@ impl DispatchingOperationEngine {
                 let mut page_invs: Vec<Operation> = Vec::new();
                 let mut child_invs: Vec<Operation> = Vec::new();
                 let mut all_changes: Vec<FieldDelta> = Vec::new();
-                for p in seg_params {
-                    let (fwd, inv, ch) = self.dispatch_constituent("create", p, origin).await?;
+                for (name, p) in path_ops {
+                    let (fwd, inv, ch) = self.dispatch_constituent(name, p, origin).await?;
                     forwards.push(fwd);
                     seg_invs.push(inv);
                     all_changes.extend(ch);
