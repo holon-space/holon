@@ -12976,8 +12976,9 @@ impl FileSyncController {
                 continue;
             }
             let basis = read_basis(&self.fs, &path).await;
-            let text = basis.as_ref().ok().and_then(|b| b.content.as_ref());
-            let holds_other_text = text.is_some_and(|c| !c.is_empty());
+            let holds_other_text = basis
+                .as_ref()
+                .is_ok_and(|b| b.content.as_ref().is_some_and(|c| !c.is_empty()));
             let was_its_file = self.last_projection_doc.get(&canonical) == Some(&doc_id);
             if holds_other_text && (!was_its_file || self.doc_home.contains_key(&doc_id)) {
                 continue;

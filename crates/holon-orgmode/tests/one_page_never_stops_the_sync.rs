@@ -408,6 +408,8 @@ struct Page {
     foreign: bool,
     /// The start of Holon in which the file got that text.
     foreign_since: usize,
+    /// The page was a line when its old file got that text.
+    foreign_as_line: bool,
     /// Holon has a change of the page that is not in its file.
     owes: bool,
     /// The page became a line since the last start, while Holon had a change of
@@ -1321,6 +1323,7 @@ impl Page {
         self.refused = false;
         self.foreign = true;
         self.foreign_since = self.fs.starts();
+        self.foreign_as_line = self.is_line;
     }
 
     /// The words of a line are in the file of `Notes`, so after a start nothing
@@ -1386,6 +1389,15 @@ impl Page {
 
     fn first_edit_after_a_start(&self) -> bool {
         self.foreign && !self.owes && self.foreign_since < self.fs.starts()
+    }
+
+    fn a_page_again_after_a_start(&self) -> Option<&'static str> {
+        let card = if self.foreign_as_line {
+            "#2467"
+        } else {
+            "#2440"
+        };
+        self.first_edit_after_a_start().then_some(card)
     }
 
     fn has_text_of_another_page(&self) -> bool {
@@ -1693,6 +1705,7 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
             refused: false,
             foreign: false,
             foreign_since: 0,
+            foreign_as_line: false,
             owes: false,
             owed_as_line: false,
             unconfirmed: false,
@@ -1837,10 +1850,11 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
 }
 
 /// The card of the last of `steps`, when it is a known red. For #2430 the steps
-/// of the page decide. Two are a step of a page whose file holds or held the
+/// of the page decide. Three are a step of a page whose file holds or held the
 /// text of another page:
 /// - #2440: Holon started since the file got that text, and has no edit of the
 ///   page yet.
+/// - #2467: the same, and the page was a line when its old file got that text.
 /// - #2439: the page became a line while its edit waited, and the user saved
 ///   the words that the file had before.
 ///
@@ -1858,7 +1872,8 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
 /// - #2427: a new name reported like that cut a line out of the file of the
 ///   other page since the last start.
 /// - #2435: the page got a new file name while it was a line, and an undo wrote
-///   its file under the old name too, with the same words.
+///   its file under the old name too. When the words of the two files differ,
+///   only a save or an edit after the start is red.
 fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Option<&'static str> {
     let (p, readable, fails) = match *steps.last().unwrap() {
         Step::Edit(p, _) if !pages[p].is_line => {
@@ -1867,8 +1882,8 @@ fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Op
         Step::MakePage(p) if pages[p].is_line => {
             return if loses_the_edit_of_a_line(steps, p) {
                 Some("#2430")
-            } else if pages[p].first_edit_after_a_start() {
-                Some("#2440")
+            } else if let Some(card) = pages[p].a_page_again_after_a_start() {
+                Some(card)
             } else if pages[p].owed_as_line && pages[p].has_words_of_base() {
                 Some("#2439")
             } else if pages[p].words != pages[p].base
@@ -1878,6 +1893,9 @@ fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Op
             } else {
                 None
             };
+        }
+        Step::MakePageUnanswered(p, _) | Step::MakePageBesideSave(p, _) if pages[p].is_line => {
+            return pages[p].a_page_again_after_a_start();
         }
         Step::SaveUnderNewName(p, _, OldName::GoneThenMoved) => {
             let page = &pages[p];
@@ -1900,12 +1918,15 @@ fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Op
     let has_old_title = !pages[p].is_line
         && pages[p].old_name_removed
         && !pages[p].path.ends_with(format!("{title}.org"));
-    let line = format!("* {}\n", pages[p].base);
+    let of_the_page = match steps.last() {
+        Some(Step::SavedWhileClosed(..)) => format!("* {}\n", pages[p].base),
+        _ => format!(":ID: {}\n", pages[p].id.id()),
+    };
     let has_two_files = !pages[p].is_line
-        && pages[p].on_disk.contains(&line)
+        && pages[p].on_disk.contains(&of_the_page)
         && pages[p].old_paths.iter().any(|old| {
             *old != pages[p].path
-                && std::fs::read_to_string(old).is_ok_and(|text| text.contains(&line))
+                && std::fs::read_to_string(old).is_ok_and(|text| text.contains(&of_the_page))
         });
     let other = &pages[1 - p];
     let reads_no_cut = fails == Answer::NoRead && !other.is_line;
@@ -2440,6 +2461,26 @@ fn a_save_after_a_start_and_a_new_name_is_in_holon() {
             Step::SaveUnderNewName(1, 0, OldName::Removed),
             Step::SavedWhileClosed(1, Text::Line(2), fails, Reported::Poll),
         ]);
+    }
+}
+
+/// An undo of a line whose file got a new name leaves two files of the page,
+/// here with different words. The start takes the words of the wrong one.
+#[test]
+#[ignore = "known red: #2435"]
+fn a_save_or_an_edit_after_a_start_with_two_files_of_the_page_is_in_holon() {
+    let two_files = [
+        Step::MakeLine(1),
+        Step::SaveUnderNewName(1, 1, OldName::Moved),
+        Step::MakePage(1),
+    ];
+    let fails = Answer::NoRead;
+    for step in [
+        Step::SavedAfterStart(1, 0, fails),
+        Step::EditUnanswered(1, fails, Some(fails), Reported::Poll),
+        Step::EditBesideSave(1, fails, Beside::SaveThenStart, Reported::Poll),
+    ] {
+        check(&[&two_files[..], &[step]].concat());
     }
 }
 
@@ -3025,6 +3066,23 @@ fn a_line_that_is_a_page_again_after_a_start_over_the_text_of_another_page_is_no
     page_1_gets_the_text_of_a_line(&[], &steps);
 }
 
+#[test]
+#[ignore = "known red: #2467"]
+fn a_line_whose_old_file_got_another_text_before_a_start_is_a_page_again() {
+    check(&[
+        Step::MakeLine(0),
+        Step::Lose(0),
+        Step::MakeLine(1),
+        Step::SaveOther {
+            into: 1,
+            of: 0,
+            words: 0,
+        },
+        Step::Restart,
+        Step::MakePage(1),
+    ]);
+}
+
 /// An edit waits for a file that gives no answer, at the next start neither,
 /// and that start has no merge base. The step Restart keeps the bases.
 #[tokio::test]
@@ -3107,6 +3165,17 @@ fn no_page_stops_the_sync_of_the_others() {
         Step::Save(1, Text::Unreadable),
         Step::MakeLine(0),
         Step::MakeLine(1),
+        Step::Lose(0),
+        Step::SaveOther {
+            into: 1,
+            of: 0,
+            words: 0,
+        },
+    ]);
+    // The drawn cases seldom reach a page that waits beside the text of a line.
+    check(&[
+        Step::Save(1, Text::Unreadable),
+        Step::MakeLine(0),
         Step::Lose(0),
         Step::SaveOther {
             into: 1,
