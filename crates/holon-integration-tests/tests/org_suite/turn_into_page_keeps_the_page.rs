@@ -625,17 +625,21 @@ async fn check(rt: Arc<tokio::runtime::Runtime>, loro: bool, scenarios: &[Scenar
             builder = builder.with_org_file(path, text);
         }
     }
+    let started = std::time::Instant::now();
     let session = builder.build(rt).await.expect("boot");
     session.settle().await;
+    eprintln!("[turn-into-page] start took {:.1?}", started.elapsed());
     // Each scenario has a page of its own, so one red hides no other.
     let mut reds = Vec::new();
     for (n, scenario) in scenarios.iter().enumerate() {
         let what = format!("loro={loro} #{n} {scenario:?}");
         eprintln!("[turn-into-page] {what}");
+        let started = std::time::Instant::now();
         let judged = AssertUnwindSafe(judge(&session, n, scenario, loro, &what));
         if judged.catch_unwind().await.is_err() {
             reds.push(what);
         }
+        eprintln!("[turn-into-page] #{n} took {:.1?}", started.elapsed());
     }
     assert!(reds.is_empty(), "red scenarios: {reds:#?}");
 }
@@ -826,15 +830,51 @@ fn hold_the_projection_back() {
     unsafe { std::env::set_var("HOLON_TEST_PROJECTOR_LAG_MS", "600") };
 }
 
-#[test]
-fn each_kind_of_page_on_a_path_with_loro() {
-    hold_the_projection_back();
-    run(true, &path_members());
+/// Every name is one part of `path_members()` and one test for each storage,
+/// so that no single test needs the time of the whole list.
+macro_rules! path_parts {
+    ($($part:ident)+) => {
+        const PATH_PARTS: &[&str] = &[$(stringify!($part)),+];
+
+        mod each_kind_of_page_on_a_path_with_loro {
+            $(#[test]
+            fn $part() {
+                super::hold_the_projection_back();
+                super::run(true, &super::path_part(stringify!($part)));
+            })+
+        }
+
+        mod each_kind_of_page_on_a_path_without_loro {
+            $(#[test]
+            fn $part() {
+                super::run(false, &super::path_part(stringify!($part)));
+            })+
+        }
+    };
 }
 
+// An odd number, so each part has both kinds: every second case goes by a link.
+path_parts!(part_1 part_2 part_3 part_4 part_5);
+
+fn path_part(name: &str) -> Vec<Scenario> {
+    let part = PATH_PARTS.iter().position(|part| *part == name);
+    path_members()
+        .into_iter()
+        .skip(part.expect("a part of the list"))
+        .step_by(PATH_PARTS.len())
+        .collect()
+}
+
+/// A fixed list has no input to draw, so this is no property test.
 #[test]
-fn each_kind_of_page_on_a_path_without_loro() {
-    run(false, &path_members());
+fn the_parts_of_the_path_list_hold_each_case_once() {
+    let sorted = |scenarios: Vec<Scenario>| {
+        let mut cases: Vec<_> = scenarios.iter().map(|s| format!("{s:?}")).collect();
+        cases.sort();
+        cases
+    };
+    let parts = PATH_PARTS.iter().flat_map(|part| path_part(part)).collect();
+    assert_eq!(sorted(parts), sorted(path_members()));
 }
 
 proptest! {
