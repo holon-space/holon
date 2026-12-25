@@ -13675,8 +13675,10 @@ fn a_move_beside_a_deletion_of_the_user_is_undone_in_its_known_form_only() {
 }
 
 /// d is a page and becomes a line again. The user saves its old file with a
-/// line that Holon cannot read, and then without that fault. A fixed case,
-/// because few random cases hold these steps in this order.
+/// line that Holon cannot read, and then without that fault. Holon keeps its
+/// line d and leaves the save in the old file; the one notice names that file
+/// and the conflict copy of the save. A fixed case, because few random cases
+/// hold these steps in this order.
 #[test]
 fn a_readable_save_after_an_unreadable_one_in_an_old_page_file_comes_to_rest() {
     const D: usize = 3;
@@ -13697,7 +13699,25 @@ fn a_readable_save_after_an_unreadable_one_in_an_old_page_file_comes_to_rest() {
             wait: 100,
         },
     ];
-    on_a_fresh_rig(&steps).unwrap();
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        let end = run_on(&vault, &steps, &errors).await;
+        report(&vault, &format!("the end: {end:?}"));
+        assert!(kept_exactly(&end, &["d in d.org"]), "{end:?}");
+        let d = EntityUri::block("d");
+        let d_org = canonical(&vault.files()[&d]);
+        let saved = std::fs::read_to_string(&d_org).unwrap();
+        assert!(
+            ids_in(&saved).contains(&EntityUri::block("by-user0")),
+            "the old file lost the line of the user: {saved:?}"
+        );
+        let overrules = vault.conditions.overrules.lock().unwrap().clone();
+        assert!(
+            matches!(&overrules[..], [o] if holds_the_text(o, &d_org, &saved, &d)),
+            "not one notice that names d.org and a copy of the save: {overrules:?}"
+        );
+        stop(&vault).await;
+    });
 }
 
 /// The user saves a file that Holon cannot read, and does each [`Then`] after

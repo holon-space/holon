@@ -426,7 +426,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `mount-save-after-exchange-loses-holon-change`
 - `multiline-property-create-block-missing-load`
 - `no-proptest-regressions-seed-file-under-load`
-- `old-page-file-keeps-its-line-after-a-refused-save`
 - `open-tab-panel-keeps-empty-cursor-subtree`
 - `org-deep-text-ratio-under-load`
 - `org-render-not-fixed-point-rationale-read-back`
