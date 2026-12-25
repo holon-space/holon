@@ -1,0 +1,345 @@
+//! A program saves one page again and again while nobody edits it in Holon:
+//! at rest the block and the file hold the last save, and no conflict copy
+//! exists.
+//!
+//! @pbt kind harness
+//! @pbt covers outside-save-series — each save of a file reaches the block
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use holon_filesystem::FileSystem as _;
+use holon_integration_tests::TestEnvironment;
+use holon_integration_tests::TestEnvironmentBuilder;
+use proptest::prelude::*;
+use proptest::strategy::ValueTree as _;
+use proptest::test_runner::TestRunner;
+
+const FILE: &str = "Agents/session.org";
+
+/// What the title or the text line is made of, beside its number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Words {
+    Plain,
+    /// Two slashes that org reads as italics.
+    Path,
+    Bold,
+    Link,
+    Tag,
+    /// Cut after a number of characters, which leaves a space at the end.
+    Cut,
+}
+
+const WORDS: [Words; 6] = [
+    Words::Plain,
+    Words::Path,
+    Words::Bold,
+    Words::Link,
+    Words::Tag,
+    Words::Cut,
+];
+
+impl Words {
+    fn text(self, what: &str, n: usize) -> String {
+        match self {
+            Self::Plain => format!("{what} {n} — plain words"),
+            Self::Path => format!("{what} {n} from=\"uds:/run/socks/{n}.sock\" name"),
+            Self::Bold => format!("{what} {n} is *heavy* here"),
+            Self::Link => format!("{what} {n} see [[https://example.org/{n}][page]]"),
+            Self::Tag => format!("{what} {n} <note> <id>x{n}</id> <sum>Event: \"part"),
+            Self::Cut => format!("{what} {n} is cut after the "),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pause {
+    /// Until Holon is at rest.
+    Rest,
+    Millis(u64),
+}
+
+#[derive(Clone, Debug)]
+struct Save {
+    title: Option<Words>,
+    drawer: Option<Words>,
+    text: Option<Words>,
+    by_rename: bool,
+    /// Before the next save.
+    pause: Pause,
+}
+
+#[derive(Clone, Debug)]
+struct Series {
+    /// Holon starts again on the first version before the saves.
+    restarted: bool,
+    keyword: bool,
+    first: Words,
+    saves: Vec<Save>,
+}
+
+struct Page {
+    keyword: &'static str,
+    title: String,
+    stamp: usize,
+    prompt: String,
+    text: String,
+}
+
+impl Page {
+    fn org(&self) -> String {
+        let Self {
+            keyword,
+            title,
+            stamp,
+            prompt,
+            text,
+        } = self;
+        format!(
+            "#+ID: session-page\n* {keyword}{title}\n:PROPERTIES:\n:ID: session-block\n\
+             :STATE: working\n:UPDATED-AT: 2026-01-01T00:00:{stamp:02}Z\n\
+             :LAST-PROMPT: {prompt}\n:END:\n{text}\n"
+        )
+    }
+}
+
+async fn save(app: &TestEnvironment, text: &str, by_rename: bool) {
+    if !by_rename {
+        app.write_org_file(FILE, text).await.expect("save");
+        return;
+    }
+    let temporary = app.org_file_path("Agents/session.org.tmp");
+    app.org_fs
+        .write(&temporary, text.as_bytes())
+        .await
+        .expect("write the temporary file");
+    app.org_fs
+        .rename_file(&temporary, &app.org_file_path(FILE))
+        .expect("replace the page's file");
+}
+
+/// Org writes no space at the end of a line.
+fn trimmed(text: &str) -> Vec<&str> {
+    text.lines().map(str::trim_end).collect()
+}
+
+async fn wrong_at_rest(app: &TestEnvironment, page: &Page) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let file = app
+        .org_fs
+        .read_to_string(&app.org_file_path(FILE))
+        .await
+        .expect("read the page's file");
+    if trimmed(&file) != trimmed(&page.org()) {
+        wrong.push(format!("FILE holds {file:?}"));
+    }
+    let sql = "SELECT content, properties FROM block_raw WHERE id = 'block:session-block'";
+    let rows = app.query_sql(sql).await.expect("read the block");
+    let row = format!("{:?}", rows[0]);
+    let content = rows[0]["content"].as_string().expect("text");
+    let start = |line: &str| {
+        line.split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for line in [&page.title, &page.text] {
+        if !content.contains(&start(line)) {
+            wrong.push(format!("STORE lacks {:?}: {content:?}", start(line)));
+        }
+    }
+    if !row.contains(&format!("00:00:{:02}Z", page.stamp)) {
+        wrong.push(format!("STORE lacks the stamp {}: {row}", page.stamp));
+    }
+    let scanned = app.org_fs.scan_directory(app.org_root()).await;
+    for path in scanned.expect("scan the vault").files {
+        if holon_core::conflict_copy::is_conflict_copy(&path) {
+            let copy = app.org_fs.read_to_string(&path).await.expect("read");
+            wrong.push(format!("COPY {copy:?}"));
+        }
+    }
+    wrong
+}
+
+async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, series: &Series) -> Vec<String> {
+    let mut page = Page {
+        keyword: if series.keyword { "TODO " } else { "" },
+        title: series.first.text("Title", 0),
+        stamp: 0,
+        prompt: series.first.text("Prompt", 0),
+        text: series.first.text("Text", 0),
+    };
+    let mut builder = TestEnvironmentBuilder::new().with_org_file(FILE, page.org());
+    if !loro {
+        builder = builder.without_loro();
+    }
+    let mut app = builder.build(rt.clone()).await.expect("first boot");
+    app.settle().await;
+    if series.restarted {
+        app.stop_app().await.expect("stop");
+        app.start_app(true).await.expect("start");
+        app.settle().await;
+    }
+    let mut wrong = Vec::new();
+    for (index, step) in series.saves.iter().enumerate() {
+        let n = index + 1;
+        if let Some(words) = step.title {
+            page.title = words.text("Title", n);
+            if series.keyword {
+                page.keyword = ["TODO ", "DONE "][n % 2];
+            }
+        }
+        if let Some(words) = step.drawer {
+            page.stamp = n;
+            page.prompt = words.text("Prompt", n);
+        }
+        if let Some(words) = step.text {
+            page.text = words.text("Text", n);
+        }
+        save(&app, &page.org(), step.by_rename).await;
+        match step.pause {
+            Pause::Rest => {
+                app.settle().await;
+                let found = wrong_at_rest(&app, &page).await;
+                wrong.extend(found.iter().map(|w| format!("after save {n}: {w}")));
+                if !wrong.is_empty() {
+                    break;
+                }
+            }
+            Pause::Millis(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+        }
+    }
+    if wrong.is_empty() {
+        app.settle().await;
+        let found = wrong_at_rest(&app, &page).await;
+        wrong.extend(found.iter().map(|w| format!("at the end: {w}")));
+    }
+    app.stop_app().await.expect("stop");
+    wrong
+}
+
+fn whole(words: Words, pause: Pause) -> Save {
+    Save {
+        title: Some(words),
+        drawer: Some(words),
+        text: Some(words),
+        by_rename: true,
+        pause,
+    }
+}
+
+fn fixed() -> Vec<Series> {
+    let mut cases = Vec::new();
+    for words in WORDS {
+        for restarted in [false, true] {
+            cases.push(Series {
+                restarted,
+                keyword: false,
+                first: words,
+                saves: vec![whole(words, Pause::Rest); 5],
+            });
+        }
+    }
+    // One part of the block is cut, and the last save has nothing cut.
+    for part in 0..3 {
+        let cut = Save {
+            title: Some([Words::Cut, Words::Plain, Words::Plain][part]),
+            drawer: Some([Words::Plain, Words::Cut, Words::Plain][part]),
+            text: Some([Words::Plain, Words::Plain, Words::Cut][part]),
+            by_rename: true,
+            pause: Pause::Rest,
+        };
+        cases.push(Series {
+            restarted: false,
+            keyword: false,
+            first: Words::Plain,
+            saves: vec![cut, whole(Words::Plain, Pause::Rest)],
+        });
+    }
+    for millis in [0, 5, 50] {
+        cases.push(Series {
+            restarted: false,
+            keyword: true,
+            first: Words::Plain,
+            saves: vec![
+                whole(Words::Plain, Pause::Millis(millis)),
+                whole(Words::Plain, Pause::Rest),
+                whole(Words::Plain, Pause::Millis(millis)),
+                whole(Words::Plain, Pause::Rest),
+            ],
+        });
+    }
+    cases
+}
+
+fn series() -> impl Strategy<Value = Series> {
+    let words = || proptest::sample::select(WORDS.to_vec());
+    let pause = prop_oneof![
+        Just(Pause::Rest),
+        (0u64..400).prop_map(Pause::Millis),
+        (0u64..20).prop_map(Pause::Millis),
+    ];
+    let save = (
+        proptest::option::of(words()),
+        proptest::option::of(words()),
+        proptest::option::of(words()),
+        any::<bool>(),
+        pause,
+    )
+        .prop_map(|(title, drawer, text, by_rename, pause)| Save {
+            title,
+            // Each save changes something.
+            drawer: drawer.or((title.is_none() && text.is_none()).then_some(Words::Plain)),
+            text,
+            by_rename,
+            pause,
+        });
+    (
+        any::<bool>(),
+        any::<bool>(),
+        words(),
+        proptest::collection::vec(save, 2..=6),
+    )
+        .prop_map(|(restarted, keyword, first, saves)| Series {
+            restarted,
+            keyword,
+            first,
+            saves,
+        })
+}
+
+fn check(loro: bool) {
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    let drawn: usize = std::env::var("PROPTEST_CASES").map_or(8, |n| n.parse().expect("a number"));
+    let mut runner = TestRunner::default();
+    let mut cases = fixed();
+    cases.extend((0..drawn).map(|_| series().new_tree(&mut runner).expect("a case").current()));
+    let mut red = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let wrong = rt.block_on(run(&rt, loro, case));
+        let colour = if wrong.is_empty() { "green" } else { "RED" };
+        println!("[case] loro {loro} {index} {colour} {case:?}");
+        for w in &wrong {
+            println!("[case]     {w}");
+        }
+        if !wrong.is_empty() {
+            red.push(index);
+        }
+    }
+    assert!(
+        red.is_empty(),
+        "{} of {} cases are red: {red:?}",
+        red.len(),
+        cases.len()
+    );
+}
+
+#[test]
+fn loro() {
+    check(true);
+}
+
+#[test]
+fn store() {
+    check(false);
+}
