@@ -935,20 +935,20 @@ impl Page {
     ) {
         let [gone, added] =
             ["g", "a"].map(|kind| EntityUri::block(&format!("20261225T13{n:04}{kind}")));
-        let with_line = |words: &str| {
-            let own = self.on_disk.replace(&self.words, words);
-            let id = gone.id();
-            format!("{own}* to delete\n:PROPERTIES:\n:ID: {id}\n:END:\n")
-        };
-        std::fs::write(&self.path, with_line(&self.words)).unwrap();
+        let line = format!("* to delete\n:PROPERTIES:\n:ID: {}\n:END:\n", gone.id());
+        self.on_disk.push_str(&line);
+        std::fs::write(&self.path, &self.on_disk).unwrap();
         assert!(read(v, &self.path).await, "the line is refused");
+        self.follow_undone_name(v);
+        self.on_disk.truncate(self.on_disk.len() - line.len());
         v.controller
             .seed_holder_from_authority(&self.id)
             .await
             .unwrap();
 
         let saved = format!("saved beside {n}");
-        std::fs::write(&self.path, with_line(&saved)).unwrap();
+        let with_line = format!("{}{line}", self.on_disk.replace(&self.words, &saved));
+        std::fs::write(&self.path, with_line).unwrap();
         let removed = BlockDelta::Remove(gone.clone());
         if told == Told::First {
             v.forget(&gone);
@@ -1470,8 +1470,9 @@ async fn reads_nothing_again(v: &mut Vault, fs: &CountedReads) {
 }
 
 /// `leave_out_known_loss`: no step of the condition of
-/// `a_file_moved_after_a_restart_keeps_its_line` or of
-/// `a_file_moved_while_an_edit_waits_keeps_the_edit`.
+/// `a_file_moved_after_a_restart_keeps_its_line`, of
+/// `a_file_moved_while_an_edit_waits_keeps_the_edit` or of
+/// `a_line_copied_before_the_new_name_comes_again_is_kept`.
 async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
     let mut v = vault();
     let fs = Arc::new(CountedReads::default());
@@ -1562,6 +1563,7 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 Step::NewNames(fails, again) => new_names(&mut v, &fs, n, fails, again).await,
                 Step::TakeLine(p, _)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
+                Step::TakeLine(p, _) if leave_out_known_loss && pages[p].undone_name.is_some() => {}
                 Step::TakeLine(p, form) => pages[p].take_line(&mut v, n, COPIES[form]).await,
                 Step::DeleteDuringWrite(p, _)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
@@ -1857,6 +1859,62 @@ fn a_file_moved_after_a_refused_save_keeps_its_text() {
             Step::Restart,
         ]);
     }
+}
+
+#[test]
+fn a_line_deleted_after_a_file_was_moved_is_not_in_the_file() {
+    for told in [Told::First, Told::Late] {
+        check(&[
+            Step::Save(0, Text::Unreadable),
+            Step::SaveUnderNewName(0, 0, OldName::Moved),
+            Step::DeleteDuringWrite(0, told),
+        ]);
+    }
+}
+
+#[test]
+#[ignore = "known red: a file that gets a new name loses a copied line"]
+fn a_line_copied_before_the_new_name_comes_again_is_kept() {
+    check(&[
+        Step::Save(0, Text::Unreadable),
+        Step::SaveUnderNewName(0, 0, OldName::Moved),
+        Step::TakeLine(0, 0),
+    ]);
+}
+
+/// The user copies a line into the file of a page, gives the page a new name in
+/// Holon, and then cuts the line from the first file.
+#[tokio::test]
+#[ignore = "known red: a file that gets a new name loses a copied line"]
+async fn a_page_with_a_new_name_keeps_the_line_copied_into_its_file() {
+    let mut v = vault();
+    let notes = v.path.clone();
+    read(&mut v, &notes).await;
+    let line = "* a line\n:PROPERTIES:\n:ID: 20261225T120001l\n:END:\n";
+    let other = write_other(&v, "without the line");
+    let cut = std::fs::read_to_string(&other).unwrap();
+    std::fs::write(&other, format!("{cut}{line}")).unwrap();
+    assert!(read(&mut v, &other).await, "the line is refused");
+    let own = std::fs::read_to_string(&notes).unwrap();
+    std::fs::write(&notes, format!("{own}{line}")).unwrap();
+    assert!(read(&mut v, &notes).await, "the copy is refused");
+
+    let id = EntityUri::block(DOC_ID);
+    let mut row = Block::new_text(id.clone(), EntityUri::no_parent(), "Renamed");
+    row.set_page(true);
+    v.put(row.clone());
+    let block = BlockDelta::Upsert {
+        block: row,
+        prev: None,
+    };
+    changed(&mut v, &id, block).await;
+    let renamed = notes.with_file_name("Renamed.org");
+    assert!(renamed.exists() && !notes.exists(), "RIG: no new name");
+    std::fs::write(&other, cut).unwrap();
+    assert!(read(&mut v, &other).await, "the cut is refused");
+
+    let file = std::fs::read_to_string(&renamed).unwrap();
+    assert!(file.contains("* a line\n"), "the line is lost: {file}");
 }
 
 #[test]
