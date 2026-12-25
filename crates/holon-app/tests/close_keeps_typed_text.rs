@@ -465,8 +465,8 @@ fn first_failures(injector: &fluxdi::Injector) -> Vec<String> {
 
 /// Not a PBT: the property above draws the answers of the store; this shows
 /// that the shipped wiring gives the quit its session and its folder, that text
-/// on the way still reaches the page file, and that the next start names the
-/// file.
+/// on the way and text that waits behind it still reach the page file, and that
+/// the next start names the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shipped_app_keeps_text_typed_just_before_the_quit() {
     let vault = tempfile::tempdir().expect("a vault dir");
@@ -477,12 +477,21 @@ async fn the_shipped_app_keeps_text_typed_just_before_the_quit() {
 
     let (injector, session) = boot(vault.path(), state.path()).await;
     assert_eq!(first_failures(&injector), Vec::<String>::new());
-    let on_the_way = type_text(&session, "block:close-child", "Before", "Before the quit");
+    let letters = ["Before", "Before t", "Before the q", "Before the quit"];
+    let typed: Vec<_> = letters
+        .windows(2)
+        .map(|pair| type_text(&session, "block:close-child", pair[0], pair[1]))
+        .collect();
+    assert_eq!(
+        session.held_back_writes(),
+        2,
+        "the first letters are on the way, the later ones wait at the quit"
+    );
     let refused = type_text(&session, "block:never-made", "", "No place for this");
     holon_app::shutdown_session(&injector)
         .await
         .expect("the quit succeeds");
-    drop((on_the_way, refused, session, injector));
+    drop((typed, refused, session, injector));
 
     let on_disk = std::fs::read_to_string(&page).expect("read the page");
     assert!(on_disk.contains("** Before the quit"), "{on_disk}");
