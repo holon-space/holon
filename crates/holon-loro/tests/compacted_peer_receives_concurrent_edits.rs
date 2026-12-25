@@ -253,6 +253,30 @@ fn static_examples() -> Vec<Case> {
                 Op::Edit { peer: 1 },
             ],
         ),
+        // Peer 0 wrote the last edit both hold and goes on in the same
+        // session, so its own head continues the head of the floor.
+        Case::adopted(
+            Topology::Pair,
+            vec![
+                Op::Sync { from: 0, to: 1 },
+                Op::Edit { peer: 0 },
+                Op::Edit { peer: 0 },
+                Op::Restart { peer: 0 },
+            ],
+        ),
+        // One op after the last sync: Loro panics on peer 1's edit when peer 0
+        // cuts at that op.
+        Case::adopted(
+            Topology::Pair,
+            vec![
+                Op::Edit { peer: 0 },
+                Op::Sync { from: 0, to: 1 },
+                Op::Sync { from: 0, to: 1 },
+                Op::Edit { peer: 0 },
+                Op::Edit { peer: 1 },
+                Op::Restart { peer: 0 },
+            ],
+        ),
         // Peer 2 joins after peer 0 trimmed, without adopting its history.
         Case {
             topology: Topology::Star3,
@@ -374,10 +398,6 @@ impl Peer {
 
     fn version(&self) -> Result<VersionVector> {
         self.doc.with_read(|d| Ok(d.oplog_vv()))
-    }
-
-    fn trimmed_below(&self) -> Result<VersionVector> {
-        self.doc.with_read(|d| Ok(d.shallow_since_vv().to_vv()))
     }
 
     fn is_shallow(&self) -> Result<bool> {
@@ -536,12 +556,12 @@ fn trim_violations(peers: &[Peer], adopted: usize) -> Result<Vec<String>> {
         if d >= adopted {
             continue;
         }
-        let trimmed = peer.trimmed_below()?;
+        let trimmed = peer.trimmed_at()?;
         for (e, other) in peers.iter().enumerate().take(adopted) {
-            if e != d && !other.version()?.includes_vv(&trimmed) {
+            let version = other.version()?;
+            if e != d && !trimmed.iter().all(|id| version.includes_id(id)) {
                 violations.push(format!(
-                    "peer {d} trimmed below {trimmed:?}, which peer {e} at {:?} lacks",
-                    other.version()?
+                    "peer {d} trimmed at {trimmed:?}, which peer {e} at {version:?} lacks"
                 ));
             }
         }
