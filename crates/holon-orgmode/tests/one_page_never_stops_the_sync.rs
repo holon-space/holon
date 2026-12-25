@@ -84,6 +84,9 @@ enum Step {
     /// The same while Holon is closed; it starts while the file does not
     /// answer.
     SavedWhileClosed(usize, Text, Answer),
+    /// Holon starts while the file of the page does not answer. Then it
+    /// answers, and the watcher reports that the user saves these words in it.
+    SavedAfterStart(usize, u8, Answer),
     /// Holon changes the line of the page and one of another page, and only the
     /// pass over all files writes them. The file of the page does not answer.
     /// With a second answer Holon starts again before the file answers.
@@ -335,6 +338,7 @@ impl Step {
             | Step::SaveUnderNewName(p, ..)
             | Step::SaveUnanswered(p, ..)
             | Step::SavedWhileClosed(p, ..)
+            | Step::SavedAfterStart(p, ..)
             | Step::DeleteDuringWrite(p, _)
             | Step::TakeLine(p, _) => p == page,
             Step::SaveOther { into, .. } => into == page,
@@ -1639,6 +1643,19 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                     page.save_unanswered(&mut v, &fs, p, text, fails, true)
                         .await
                 }
+                Step::SavedAfterStart(p, ..)
+                    if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
+                Step::SavedAfterStart(p, w, fails) => {
+                    fs.fails
+                        .lock()
+                        .unwrap()
+                        .insert(pages[p].path.clone(), fails);
+                    boot(&mut v, &fs).await;
+                    fs.fails.lock().unwrap().clear();
+                    pages[p].save(&mut v, p, Text::Line(w)).await;
+                    // The try that ends the notice comes one backoff later.
+                    poll(&mut v).await
+                }
                 Step::EditUnanswered(p, ..)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
                 Step::EditUnanswered(p, fails, at_start) => {
@@ -1741,6 +1758,7 @@ fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Op
             return (edit_waits && has_step).then_some("#2405");
         }
         Step::SavedWhileClosed(p, text, fails) => (p, matches!(text, Text::Line(_)), fails),
+        Step::SavedAfterStart(p, _, fails) => (p, true, fails),
         Step::EditUnanswered(p, _, Some(fails)) => (p, true, fails),
         _ => return None,
     };
@@ -1807,7 +1825,10 @@ fn loses_the_edit_of_a_line(steps: &[Step], p: usize) -> bool {
                 at.refused &= at.started;
             }
             Step::MakePage(q) if q == p => line = None,
-            Step::Restart | Step::SavedWhileClosed(..) | Step::EditUnanswered(_, _, Some(_)) => {
+            Step::Restart
+            | Step::SavedWhileClosed(..)
+            | Step::SavedAfterStart(..)
+            | Step::EditUnanswered(_, _, Some(_)) => {
                 at.started = at.refused;
                 at.saved = false;
             }
@@ -1841,6 +1862,7 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(p, t, f)| Step::SaveUnanswered(p, t, f)),
         1 => (0..PAGES, text, fails.clone())
             .prop_map(|(p, t, f)| Step::SavedWhileClosed(p, t, f)),
+        1 => (0..PAGES, 0u8..3, fails.clone()).prop_map(|(p, w, f)| Step::SavedAfterStart(p, w, f)),
         1 => (fails.clone(), prop::sample::select(&AGAIN[..]))
             .prop_map(|(f, again)| Step::NewNames(f, again)),
         2 => (0..PAGES, fails.clone(), prop::option::of(fails.clone()))
@@ -2444,6 +2466,17 @@ fn a_line_whose_old_file_is_read_late_writes_nothing_in_it() {
 
 /// Holon took the new name of the file back but kept it as the title, and the
 /// file gives no answer at the next start.
+/// The text that Holon owed the file before the save is not written over it.
+#[test]
+fn a_save_after_a_start_at_which_the_file_gave_no_answer_stays_in_the_file() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        let saved = Step::SavedAfterStart(0, 1, fails);
+        check(&[saved]);
+        check(&[Step::Edit(0, 7), saved, Step::Restart]);
+        check(&[Step::Save(0, Text::Line(2)), saved, Step::Edit(0, 7)]);
+    }
+}
+
 #[test]
 fn a_start_makes_no_second_file_for_a_page() {
     for fails in [Answer::NoRead, Answer::NoStat] {

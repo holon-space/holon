@@ -301,12 +301,14 @@ impl FileSyncController {
     }
 
     /// [`record_base`](Self::record_base) for the document homed at
-    /// `canonical`, after an ingest outside the net.
+    /// `canonical`, after an ingest or a write outside the net. A render that
+    /// was owed before it lacks the text of the file.
     pub(super) fn sync_base_at(&mut self, canonical: &CanonicalPath) {
         let Some(doc) = self.last_projection_doc.get(canonical).cloned() else {
             return;
         };
         if self.doc_home.get(&doc) == Some(canonical) {
+            self.owed.remove(&doc);
             self.record_base(&doc, canonical);
         }
     }
@@ -596,6 +598,9 @@ impl FileSyncController {
             && matches!(&result, EffectResult::Done(outputs) if rests_unrendered(outputs));
         if let EffectResult::Done(outputs) = &mut result {
             let subject = &request.subject;
+            if transition == wn::CATCH_UP_WRITE {
+                self.follow_written_mark(&doc, outputs);
+            }
             if wn::USER_ANSWERS.contains(&transition) {
                 outputs.push(wn::nothing_tried(subject));
             } else if transition == wn::CATCH_UP_INGEST
@@ -610,6 +615,19 @@ impl FileSyncController {
             }
         }
         result
+    }
+
+    /// `Authority` follows the render that a write put in the `Base`. A failed
+    /// write leaves it, as a moved input would end the wait for the next try.
+    fn follow_written_mark(&mut self, doc: &EntityUri, outputs: &[Output]) {
+        let Some(written) = outputs.iter().find(|o| &*o.place == wn::BASE) else {
+            return;
+        };
+        let mark = field(&written.content, "authority");
+        if self.net_token(wn::AUTHORITY, doc, "hash").as_deref() != Some(mark) {
+            self.net
+                .write(wn::AUTHORITY, doc.as_str(), wn::content([("hash", mark)]));
+        }
     }
 
     async fn read_disk(
@@ -854,12 +872,7 @@ impl FileSyncController {
             },
         };
         // A read may have changed the store since its last render.
-        let mark = BaseSidecars::hash(&rendered);
-        if mark != authority {
-            self.net
-                .write(wn::AUTHORITY, doc.as_str(), wn::content([("hash", &mark)]));
-        }
-        let authority = &*mark;
+        let authority = &*BaseSidecars::hash(&rendered);
         let unchanged = || EffectResult::Done(vec![base(subject, base_hash, authority)]);
         let rendered = match self.keep_copies(&path, &canonical, &rendered, &disk_text) {
             Ok(r) => r,
