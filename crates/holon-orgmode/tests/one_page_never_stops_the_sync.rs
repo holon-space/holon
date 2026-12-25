@@ -804,6 +804,7 @@ impl Page {
 
     /// The other pages go on while the file of this page gives no answer, and
     /// Holon takes the text when it does.
+    #[allow(clippy::too_many_arguments)]
     async fn save_unanswered(
         &mut self,
         v: &mut Vault,
@@ -1315,7 +1316,8 @@ impl Page {
             "Holon refused {:?}",
             self.on_disk
         );
-        self.unconfirmed = self.refused;
+        // A page that became a line has no file of its own, so nothing waits.
+        self.unconfirmed = self.refused && !self.is_line;
         self.refused = false;
         self.foreign = true;
         self.foreign_since = self.fs.starts();
@@ -3023,6 +3025,56 @@ fn a_line_that_is_a_page_again_after_a_start_over_the_text_of_another_page_is_no
     page_1_gets_the_text_of_a_line(&[], &steps);
 }
 
+/// An edit waits for a file that gives no answer, at the next start neither,
+/// and that start has no merge base. The step Restart keeps the bases.
+#[tokio::test]
+#[ignore = "known red: #1935"]
+async fn an_edit_that_waits_over_a_start_without_a_merge_base_is_kept() {
+    for saved in [None, Some("saved")] {
+        let mut v = vault();
+        let fs = Arc::new(CountedReads::default());
+        v.controller = v.restart_over(fs.clone());
+        let (path, notes) = (v.path.clone(), EntityUri::block(DOC_ID));
+        read(&mut v, &path).await;
+        let mut line = v.store.lock().unwrap()[&EntityUri::block(WITNESS_LINE)].clone();
+        let before = std::mem::replace(&mut line.content, "edited".to_string());
+        v.put(line.clone());
+        fs.fails
+            .lock()
+            .unwrap()
+            .insert(path.clone(), Answer::NoRead);
+        let edit = BlockDelta::Upsert {
+            block: line.clone(),
+            prev: None,
+        };
+        if let Err(e) = v.controller.on_block_changed(&notes, &edit).await {
+            assert!(format!("{e:#}").contains("not landed"), "{e:#}");
+        }
+        let root = path.parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(root.join(".holon/bases")).expect("Holon stores merge bases");
+        boot(&mut v, &fs).await;
+        if let Some(words) = saved {
+            let file = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, file.replace(&before, words)).unwrap();
+        }
+        fs.fails.lock().unwrap().clear();
+        for _ in 0..POLLS {
+            poll(&mut v).await;
+        }
+        let holon = v.store.lock().unwrap()[&line.id].content.clone();
+        let in_a_file = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.is_file())
+            .any(|p| std::fs::read_to_string(p).unwrap().contains("edited"));
+        assert!(
+            holon == "edited" || in_a_file,
+            "the edit is in no file and not in Holon ({saved:?}): {holon:?}, {:?}",
+            v.disclosures.calls()
+        );
+    }
+}
+
 /// The file of the other page has older words of this page.
 #[test]
 #[ignore = "known red: #2442"]
@@ -3050,6 +3102,18 @@ fn a_page_that_is_set_aside_goes_on_after_a_good_save() {
 
 #[test]
 fn no_page_stops_the_sync_of_the_others() {
+    // A line whose old file was refused gets the text of another line there.
+    check(&[
+        Step::Save(1, Text::Unreadable),
+        Step::MakeLine(0),
+        Step::MakeLine(1),
+        Step::Lose(0),
+        Step::SaveOther {
+            into: 1,
+            of: 0,
+            words: 0,
+        },
+    ]);
     proptest!(ProptestConfig {
         cases: 48,
         failure_persistence: None,
