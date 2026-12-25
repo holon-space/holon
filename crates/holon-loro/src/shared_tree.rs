@@ -633,8 +633,9 @@ pub fn record_share_kind(tree: &LoroTree, mount: TreeID, kind: &ShareKind) -> Re
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NestedShareRefusal {
     #[error(
-        "cannot share {id}: it contains the shared subtree mounted at {mount}. Stop sharing \
-         that subtree first; shares cannot nest."
+        "cannot share {id}: it contains {mount}, which is already shared, and a share cannot \
+         contain another share. {}",
+        holon_conditions::condition_detail::UNSHARING_DELETES
     )]
     ContainsShare { id: String, mount: String },
     #[error(

@@ -5,8 +5,9 @@ gap: ORACLE
 model: none
 status: FIXED
 summary: >-
-  Six messages named unsharing as the next step, and unsharing deletes the
-  shared page or block on the device that does it, without undo.
+  Messages named ending a share as the next step ("unshare", "stop sharing"),
+  and that deletes the shared page or block on the device that does it, without
+  undo.
 ---
 
 ## Bug
@@ -21,6 +22,13 @@ line of a shared block in its file. The notice in the condition list says
 - The same advice stood in the notice about a peer that joined with the ticket,
   the pairing refusal, the refusal of a share without a kind record, the refusal
   of a delete without a recorded role, and the refusal of an internal id.
+- Two more said it with the words "stop sharing": the notice about a share
+  inside a share (`NestedShareLoaded`) and the refusal to share a page that
+  holds a share (`NestedShareRefusal::ContainsShare`). A search for the word
+  "unshare" does not find them.
+- One gave the same loss without a word for ending a share: the notice about a
+  share in two places (`DuplicateMount`) said to delete the other places as
+  blocks. The delete of one place ends the share for all of them.
 
 ## Missing piece
 
@@ -33,12 +41,33 @@ line of a shared block in its file. The notice in the condition list says
 ## Remedy
 
 - The notice says where to edit and that the change is still in the file. The
-  five others say what stopped and warn before unsharing, with one shared
-  sentence, `UNSHARING_DELETES`.
+  others say what stopped and warn before unsharing, with one shared sentence,
+  `UNSHARING_DELETES`.
 - `an_edit_of_a_shared_blocks_place_says_what_to_do` reads the notice after an
-  edit of the file. The tests named `*_warns_before_unsharing` read the others.
+  edit of the file. The tests named `*_warns_before_unsharing` and the module
+  `ending_a_share_is_warned_of` read the others.
+
+## Search by meaning
+
+Words: unshare, stop sharing, leave, revoke, end the share, remove from the
+share, and delete, remove, drop, forget or discard a share, mount, peer or
+device. Read by hand: each message, operation description and frontend text.
+
+- Warn with `UNSHARING_DELETES`: `BearerTicketEnrollment`, `NestedShareLoaded`,
+  `DuplicateMount`, `PairingRefused::ReceiverHoldsMounts`, `NestedShareRefusal::ContainsShare`,
+  the refusals in `mount_role`, `accept_shared_subtree` and `unshare`.
+- Say "delete" themselves, so the person knows what goes: `ShareExitRefused` and
+  the refusal in `refuse_removing_shares`.
+- Tell what happened, no next step: `LeftSharedPage`, `DeletedSharedPage`,
+  `NestedShareRefusal::InsideShare`, the texts of an irreversible delete, the
+  errors inside the teardown and the revoke of a peer.
+- The description of the operation `unshare` names what it deletes: the mount,
+  the rows and the snapshot. It is no advice.
+- Frontends: no text about ending a share.
+- About an account and not a share: the revoke advice in `oauth_bootstrap`.
 
 ## Not repaired here
 
 - Unsharing still deletes the page on the device of its owner. Card: holon-work
   #2126.
+- The delete of one of two places of a share still ends the share.

@@ -492,22 +492,20 @@ impl ConditionKind {
 
             Self::NestedShareLoaded { mount } => ConditionDetail::prose(format!(
                 "shared tree {subject} contains another share (mount {mount}). Holon does not \
-                 support a share inside a share, so pages in it may not resolve. To fix it, \
-                 stop sharing {subject} and share its parts one by one"
+                 support a share inside a share, so pages in it may not resolve. Only \
+                 separate shares of its parts work. {UNSHARING_DELETES}"
             )),
 
-            // Block ids are BODY lines: the user finds and deletes them by id.
-            // The remedy names no mount to delete, so it stays right while the
-            // user works through the list.
+            // Block ids are BODY lines: the user finds them by id.
             Self::DuplicateMount {
                 canonical,
                 duplicates,
             } => ConditionDetail::with_body(
                 format!(
                     "shared tree {subject} is mounted more than once, because two of your devices \
-                     accepted it before they synced. Holon shows it at {canonical}. To fix it, \
-                     keep one of these mounts and delete the others as blocks; unsharing one \
-                     stops the share for all of them:"
+                     accepted it before they synced. Holon shows it at {canonical}. Keep all of \
+                     them: deleting one as a block ends the share for all of them. \
+                     {UNSHARING_DELETES} The mounts:"
                 ),
                 std::iter::once(canonical.clone())
                     .chain(duplicates.iter().cloned())
