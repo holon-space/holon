@@ -79,18 +79,22 @@ enum Step {
     /// words of the page's line in it.
     SaveUnderNewName(usize, u8, OldName),
     /// The user saves a text that no watcher reports, and the file system does
-    /// not `answer` for the file until one poll is over.
-    SaveUnanswered(usize, Text, Answer),
+    /// not `answer` for the file until some polls are over.
+    SaveUnanswered(usize, Text, Answer, Reported),
     /// The same while Holon is closed; it starts while the file does not
     /// answer.
-    SavedWhileClosed(usize, Text, Answer),
+    SavedWhileClosed(usize, Text, Answer, Reported),
     /// Holon starts while the file of the page does not answer. Then it
     /// answers, and the watcher reports that the user saves these words in it.
     SavedAfterStart(usize, u8, Answer),
     /// Holon changes the line of the page and one of another page, and only the
     /// pass over all files writes them. The file of the page does not answer.
-    /// With a second answer Holon starts again before the file answers.
-    EditUnanswered(usize, Answer, Option<Answer>),
+    /// With a second answer Holon starts again before the file answers. Then
+    /// the disk is full for some polls.
+    EditUnanswered(usize, Answer, Option<Answer>, Reported),
+    /// Holon changes the line of the page while the file does not answer, and
+    /// the user saves a new line in the file.
+    EditBesideSave(usize, Answer, Beside, Reported),
     /// The user makes three files that no watcher reports; the second does not
     /// answer at first.
     NewFiles(Answer),
@@ -153,6 +157,30 @@ enum Answer {
     NoStat,
 }
 
+/// How Holon hears that a file answers again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reported {
+    Poll,
+    Watcher,
+}
+
+/// When Holon starts in [`Step::EditBesideSave`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Beside {
+    NoStart,
+    StartThenSave,
+    SaveThenStart,
+    /// The file answers at this start.
+    SaveThenGoodStart,
+}
+
+const BESIDE: [Beside; 4] = [
+    Beside::NoStart,
+    Beside::StartThenSave,
+    Beside::SaveThenStart,
+    Beside::SaveThenGoodStart,
+];
+
 /// What the user changes in `Notes` while a line there becomes a page.
 #[derive(Clone, Copy, Debug)]
 enum UserLine {
@@ -195,6 +223,8 @@ pub(crate) struct CountedReads {
     fails: Mutex<HashMap<PathBuf, Answer>>,
     /// The file that the disk takes no write of.
     disk_full: Mutex<Option<PathBuf>>,
+    /// The writes that the full disk did not take.
+    refused_writes: AtomicUsize,
     /// Runs before each read of a file.
     at_read: Mutex<Option<AtRead>>,
 }
@@ -214,10 +244,11 @@ impl CountedReads {
     }
 
     fn write_of(&self, path: &Path) -> std::io::Result<()> {
-        match self.disk_full.lock().unwrap().as_deref() == Some(path) {
-            true => Err(std::io::ErrorKind::StorageFull.into()),
-            false => Ok(()),
+        if self.disk_full.lock().unwrap().as_deref() != Some(path) {
+            return Ok(());
         }
+        self.refused_writes.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::ErrorKind::StorageFull.into())
     }
 
     fn read_of(&self, path: &Path) -> std::io::Result<()> {
@@ -339,6 +370,7 @@ impl Step {
             | Step::SaveUnanswered(p, ..)
             | Step::SavedWhileClosed(p, ..)
             | Step::SavedAfterStart(p, ..)
+            | Step::EditBesideSave(p, ..)
             | Step::DeleteDuringWrite(p, _)
             | Step::TakeLine(p, _) => p == page,
             Step::SaveOther { into, .. } => into == page,
@@ -388,6 +420,9 @@ struct Page {
     words: String,
     /// The words Holon and the file had when they last were the same.
     base: String,
+    /// The start of Holon in which an edit made the words that a conflict copy
+    /// already had.
+    repeats_copy_in: Option<usize>,
     /// The page as Holon had it before it became a line.
     undo: Block,
     /// The readable texts the user saved since the page is a line.
@@ -777,6 +812,7 @@ impl Page {
         saved: Text,
         fails: Answer,
         while_closed: bool,
+        reported: Reported,
     ) {
         let text = self.titled(n, text(n, saved));
         let known = std::mem::replace(&mut self.on_disk, text);
@@ -802,8 +838,7 @@ impl Page {
                 "no notice for a file that gives no answer"
             );
         }
-        fs.fails.lock().unwrap().clear();
-        poll(v).await;
+        self.answers_again(v, reported).await;
         if while_closed && self.follow_left_file(v) {
             return;
         }
@@ -891,6 +926,7 @@ impl Page {
         n: usize,
         fails: Answer,
         at_start: Option<Answer>,
+        reported: Reported,
     ) {
         self.words = format!("in all files {n}");
         let notes = format!("of the pass {n}");
@@ -920,20 +956,90 @@ impl Page {
         if at_start.unwrap_or(fails) == Answer::NoRead {
             open_stall(v, &self.path).expect("no notice for a file that gives no answer");
         }
-        fs.fails.lock().unwrap().clear();
-        if at_start.is_some() {
-            *fs.disk_full.lock().unwrap() = Some(self.path.clone());
+        *fs.disk_full.lock().unwrap() = Some(self.path.clone());
+        fs.refused_writes.store(0, Ordering::SeqCst);
+        self.answers_again(v, reported).await;
+        for _ in 0..POLLS {
             poll(v).await;
-            let file = std::fs::read_to_string(&self.path).unwrap();
-            assert!(
-                file.contains(&self.words) || open_stall(v, &self.path).is_some(),
-                "no notice for an edit that is not in the file"
-            );
-            *fs.disk_full.lock().unwrap() = None;
         }
+        let file = std::fs::read_to_string(&self.path).unwrap();
+        assert!(
+            file.contains(&self.words) || open_stall(v, &self.path).is_some(),
+            "no notice for an edit that is not in the file"
+        );
+        let tries = fs.refused_writes.load(Ordering::SeqCst);
+        assert!(
+            tries <= 1 + POLLS + 2,
+            "Holon writes to a full disk without a pause: {tries} tries"
+        );
+        *fs.disk_full.lock().unwrap() = None;
         poll(v).await;
         self.on_disk = std::fs::read_to_string(&self.path).unwrap();
         assert!(self.on_disk.contains(&self.words), "{}", self.on_disk);
+        self.base = self.words.clone();
+    }
+
+    async fn answers_again(&self, v: &mut Vault, reported: Reported) {
+        self.fs.fails.lock().unwrap().clear();
+        if reported == Reported::Watcher {
+            read(v, &self.path).await;
+        }
+        poll(v).await;
+    }
+
+    /// The edit in Holon and the line of the user stand in Holon and in the
+    /// file.
+    async fn edit_beside_save(
+        &mut self,
+        v: &mut Vault,
+        fs: &Arc<CountedReads>,
+        n: usize,
+        fails: Answer,
+        beside: Beside,
+        reported: Reported,
+    ) {
+        let line = EntityUri::block(&format!("20261225T13{n:04}u"));
+        let of_user = format!("of the user {n}");
+        self.words = format!("beside a save {n}");
+        let mut child = v.store.lock().unwrap()[&self.child()].clone();
+        child.content = self.words.clone();
+        v.store
+            .lock()
+            .unwrap()
+            .insert(child.id.clone(), child.clone());
+        fs.fails.lock().unwrap().insert(self.path.clone(), fails);
+        let edit = BlockDelta::Upsert {
+            block: child,
+            prev: None,
+        };
+        if let Err(e) = v.controller.on_block_changed(&self.id, &edit).await {
+            assert!(format!("{e:#}").contains("not landed"), "{e:#}");
+        }
+        if beside == Beside::StartThenSave {
+            boot(v, fs).await;
+        }
+        let in_file = std::fs::read_to_string(&self.path).unwrap();
+        let drawer = format!(":PROPERTIES:\n:ID: {}\n:END:\n", line.id());
+        let saved = format!("{in_file}* {of_user}\n{drawer}");
+        std::fs::write(&self.path, saved).unwrap();
+        if beside == Beside::SaveThenGoodStart {
+            fs.fails.lock().unwrap().clear();
+        }
+        if matches!(beside, Beside::SaveThenStart | Beside::SaveThenGoodStart) {
+            boot(v, fs).await;
+        }
+        self.answers_again(v, reported).await;
+        poll(v).await;
+        self.on_disk = std::fs::read_to_string(&self.path).unwrap();
+        for (line, words) in [(self.child(), &self.words), (line, &of_user)] {
+            let in_holon = v.store.lock().unwrap().get(&line).cloned();
+            assert_eq!(in_holon.map(|b| b.content).as_ref(), Some(words));
+            assert!(
+                self.on_disk.contains(&format!("* {words}\n")),
+                "{words:?} is not in the file: {}",
+                self.on_disk
+            );
+        }
         self.base = self.words.clone();
     }
 
@@ -1228,6 +1334,10 @@ impl Page {
         let mut line = v.store.lock().unwrap()[&self.child()].clone();
         line.content = format!("holon {w}");
         self.words = line.content.clone();
+        let copies = self.copies().concat();
+        self.repeats_copy_in = copies
+            .contains(&format!("* {}\n", self.words))
+            .then(|| self.fs.starts());
         // `put` would move the line behind its siblings.
         v.store
             .lock()
@@ -1586,6 +1696,7 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
             unconfirmed: false,
             words: String::new(),
             base: String::new(),
+            repeats_copy_in: None,
             undo: row,
             saved_as_line: Vec::new(),
             old_name_removed: false,
@@ -1633,14 +1744,14 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 Step::SaveUnderNewName(p, w, old) => {
                     pages[p].save_under_new_name(&mut v, p, w, old).await
                 }
-                Step::SaveUnanswered(p, text, fails) => {
+                Step::SaveUnanswered(p, text, fails, by) => {
                     let page = &mut pages[p];
-                    page.save_unanswered(&mut v, &fs, p, text, fails, false)
+                    page.save_unanswered(&mut v, &fs, p, text, fails, false, by)
                         .await
                 }
-                Step::SavedWhileClosed(p, text, fails) => {
+                Step::SavedWhileClosed(p, text, fails, by) => {
                     let page = &mut pages[p];
-                    page.save_unanswered(&mut v, &fs, p, text, fails, true)
+                    page.save_unanswered(&mut v, &fs, p, text, fails, true, by)
                         .await
                 }
                 Step::SavedAfterStart(p, ..)
@@ -1658,9 +1769,17 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 }
                 Step::EditUnanswered(p, ..)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
-                Step::EditUnanswered(p, fails, at_start) => {
+                Step::EditUnanswered(p, fails, at_start, by) => {
                     let page = &mut pages[p];
-                    page.edit_unanswered(&mut v, &fs, n, fails, at_start).await
+                    page.edit_unanswered(&mut v, &fs, n, fails, at_start, by)
+                        .await
+                }
+                Step::EditBesideSave(p, ..)
+                    if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
+                Step::EditBesideSave(p, fails, beside, by) => {
+                    let page = &mut pages[p];
+                    page.edit_beside_save(&mut v, &fs, n, fails, beside, by)
+                        .await
                 }
                 Step::NewFiles(fails) => new_files(&mut v, &fs, n, fails).await,
                 Step::NewPages(fails) => new_pages(&mut v, &fs, n, fails).await,
@@ -1726,6 +1845,9 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
 /// #2405: the page has an edit that waits, and the watcher says that its old
 /// file is gone before it reports the new name.
 ///
+/// #2459: the page is a line, and the last edit of it, made before the last
+/// start, has the words of a conflict copy.
+///
 /// The others are a start at which one file gives no answer, in one of four
 /// states:
 /// - #2442: the file of the other page holds the text of this page.
@@ -1747,6 +1869,10 @@ fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Op
                 Some("#2440")
             } else if pages[p].owed_as_line && pages[p].has_words_of_base() {
                 Some("#2439")
+            } else if pages[p].words != pages[p].base
+                && pages[p].repeats_copy_in.is_some_and(|s| s < fs.starts())
+            {
+                Some("#2459")
             } else {
                 None
             };
@@ -1757,9 +1883,12 @@ fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Op
             let has_step = !page.foreign && !page.on_disk.is_empty();
             return (edit_waits && has_step).then_some("#2405");
         }
-        Step::SavedWhileClosed(p, text, fails) => (p, matches!(text, Text::Line(_)), fails),
+        Step::SavedWhileClosed(p, text, fails, _) => (p, matches!(text, Text::Line(_)), fails),
         Step::SavedAfterStart(p, _, fails) => (p, true, fails),
-        Step::EditUnanswered(p, _, Some(fails)) => (p, true, fails),
+        Step::EditUnanswered(p, _, Some(fails), _) => (p, true, fails),
+        Step::EditBesideSave(p, fails, Beside::StartThenSave | Beside::SaveThenStart, _) => {
+            (p, true, fails)
+        }
         _ => return None,
     };
     if !pages[p].is_line && pages[1 - p].foreign {
@@ -1828,7 +1957,7 @@ fn loses_the_edit_of_a_line(steps: &[Step], p: usize) -> bool {
             Step::Restart
             | Step::SavedWhileClosed(..)
             | Step::SavedAfterStart(..)
-            | Step::EditUnanswered(_, _, Some(_)) => {
+            | Step::EditUnanswered(_, _, Some(_), _) => {
                 at.started = at.refused;
                 at.saved = false;
             }
@@ -1846,6 +1975,7 @@ fn check(steps: &[Step]) -> Vec<Page> {
 fn step() -> impl Strategy<Value = Step> {
     let text = prop_oneof![Just(Text::Unreadable), (0u8..3).prop_map(Text::Line),];
     let fails = prop_oneof![Just(Answer::NoRead), Just(Answer::NoStat)];
+    let by = prop_oneof![Just(Reported::Poll), Just(Reported::Watcher)];
     prop_oneof![
         5 => (0..PAGES, text.clone()).prop_map(|(p, t)| Step::Save(p, t)),
         3 => (0..PAGES).prop_map(Step::MakeLine),
@@ -1858,15 +1988,17 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(p, w, old)| Step::SaveUnderNewName(p, w, old)),
         3 => (0..PAGES, 0..PAGES, 0u8..3)
             .prop_map(|(into, of, words)| Step::SaveOther { into, of, words }),
-        1 => (0..PAGES, text.clone(), fails.clone())
-            .prop_map(|(p, t, f)| Step::SaveUnanswered(p, t, f)),
-        1 => (0..PAGES, text, fails.clone())
-            .prop_map(|(p, t, f)| Step::SavedWhileClosed(p, t, f)),
+        1 => (0..PAGES, text.clone(), fails.clone(), by.clone())
+            .prop_map(|(p, t, f, by)| Step::SaveUnanswered(p, t, f, by)),
+        1 => (0..PAGES, text, fails.clone(), by.clone())
+            .prop_map(|(p, t, f, by)| Step::SavedWhileClosed(p, t, f, by)),
         1 => (0..PAGES, 0u8..3, fails.clone()).prop_map(|(p, w, f)| Step::SavedAfterStart(p, w, f)),
         1 => (fails.clone(), prop::sample::select(&AGAIN[..]))
             .prop_map(|(f, again)| Step::NewNames(f, again)),
-        2 => (0..PAGES, fails.clone(), prop::option::of(fails.clone()))
-            .prop_map(|(p, f, start)| Step::EditUnanswered(p, f, start)),
+        2 => (0..PAGES, fails.clone(), prop::option::of(fails.clone()), by.clone())
+            .prop_map(|(p, f, start, by)| Step::EditUnanswered(p, f, start, by)),
+        2 => (0..PAGES, fails.clone(), prop::sample::select(&BESIDE[..]), by)
+            .prop_map(|(p, f, beside, by)| Step::EditBesideSave(p, f, beside, by)),
         1 => fails.clone().prop_map(Step::NewFiles),
         1 => fails.prop_map(Step::NewPages),
         2 => (0..PAGES, 0..COPIES.len()).prop_map(|(p, form)| Step::TakeLine(p, form)),
@@ -1908,15 +2040,18 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(part, 1..10).prop_map(|parts| without_known_red(&parts.concat()))
 }
 
-/// `steps` with a restart before the first save or move of a file with a new
-/// name, when the old name was reported as removed: Holon does not take that
-/// text, see `a_save_after_a_save_under_a_new_name_is_in_holon`.
+/// `steps` with a restart before the first save, move or refused write of a
+/// file with a new name, when the old name was reported as removed (#2387):
+/// Holon still compares the file with its text under the old name.
 fn without_known_red(steps: &[Step]) -> Vec<Step> {
     let mut named = [false; PAGES];
     let mut out = Vec::new();
     for &step in steps {
         let removed = matches!(step, Step::SaveUnderNewName(.., OldName::Removed));
-        if !removed && (0..PAGES).any(|p| named[p] && step.saves_file_of(p)) {
+        let compares = |p| {
+            step.saves_file_of(p) || matches!(step, Step::EditUnanswered(q, _, None, _) if q == p)
+        };
+        if !removed && (0..PAGES).any(|p| named[p] && compares(p)) {
             out.push(Step::Restart);
             named = [false; PAGES];
         }
@@ -2018,7 +2153,7 @@ fn the_same_edit_after_a_save_under_a_new_name_is_in_the_file() {
 #[test]
 fn a_page_with_a_new_name_keeps_it_and_its_text() {
     let refused = Step::Save(0, Text::Unreadable);
-    let late = Step::SaveUnanswered(0, Text::Unreadable, Answer::NoRead);
+    let late = Step::SaveUnanswered(0, Text::Unreadable, Answer::NoRead, Reported::Poll);
     let edit = Step::Edit(0, 7);
     let line = Step::MakeLine(0);
     let save = Step::Save(0, Text::Line(0));
@@ -2026,7 +2161,7 @@ fn a_page_with_a_new_name_keeps_it_and_its_text() {
     for old in OLD_NAMES {
         let named = |w| Step::SaveUnderNewName(0, w, old);
         let start = [named(0), Step::Restart];
-        let closed = |w| Step::SavedWhileClosed(0, Text::Line(w), Answer::NoRead);
+        let closed = |w| Step::SavedWhileClosed(0, Text::Line(w), Answer::NoRead, Reported::Poll);
         check(&[named(0), edit, line, save, page]);
         check(&[named(0), edit, line, save, Step::Restart, page]);
         check(&[&start[..], &[edit, line, save, Step::Restart, page]].concat());
@@ -2054,7 +2189,7 @@ fn a_file_moved_after_a_refused_save_keeps_its_new_name() {
 fn a_file_removed_after_an_unrecorded_refusal_keeps_its_new_name() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         let pages = check(&[
-            Step::SaveUnanswered(0, Text::Unreadable, fails),
+            Step::SaveUnanswered(0, Text::Unreadable, fails, Reported::Poll),
             Step::SaveUnderNewName(0, 0, OldName::Removed),
         ]);
         assert!(pages[0].path.ends_with("New0.org"), "{:?}", pages[0].path);
@@ -2069,7 +2204,7 @@ fn a_file_moved_after_a_refused_save_keeps_its_text() {
         let moved = Step::SaveUnderNewName(0, w, OldName::Moved);
         check(&[refused, moved, Step::Poll, Step::Restart]);
         for page in 0..PAGES {
-            let all_files = Step::EditUnanswered(page, Answer::NoRead, None);
+            let all_files = Step::EditUnanswered(page, Answer::NoRead, None, Reported::Poll);
             check(&[refused, moved, all_files, Step::Restart]);
             check(&[refused, moved, all_files, Step::Save(0, Text::Line(1))]);
         }
@@ -2279,6 +2414,17 @@ fn a_save_after_a_save_under_a_new_name_is_in_holon() {
     }
 }
 
+/// The full disk refuses the write of an edit. When the disk has room again,
+/// the edit does not come into the file before the next save or start.
+#[test]
+#[ignore = "known red: #2387"]
+fn an_edit_on_a_full_disk_after_a_new_name_is_in_the_file() {
+    check(&[
+        Step::SaveUnderNewName(1, 0, OldName::Removed),
+        Step::EditUnanswered(1, Answer::NoRead, None, Reported::Poll),
+    ]);
+}
+
 /// Holon started since it refused a text of the file, and the title of the page
 /// does not follow the new name. The next start makes a second file when the
 /// file gives no answer.
@@ -2290,7 +2436,7 @@ fn a_save_after_a_start_and_a_new_name_is_in_holon() {
             Step::Save(1, Text::Unreadable),
             Step::Restart,
             Step::SaveUnderNewName(1, 0, OldName::Removed),
-            Step::SavedWhileClosed(1, Text::Line(2), fails),
+            Step::SavedWhileClosed(1, Text::Line(2), fails, Reported::Poll),
         ]);
     }
 }
@@ -2305,9 +2451,25 @@ fn a_save_after_the_undo_of_a_line_with_a_new_file_name_is_in_holon() {
             Step::MakeLine(1),
             Step::SaveUnderNewName(1, 0, old),
             Step::MakePage(1),
-            Step::SavedWhileClosed(1, Text::Line(2), Answer::NoStat),
+            Step::SavedWhileClosed(1, Text::Line(2), Answer::NoStat, Reported::Poll),
         ]);
     }
+}
+
+/// The second edit has the same words as the first, which stands in a copy.
+#[test]
+#[ignore = "known red: #2459"]
+fn an_edit_with_the_words_of_an_earlier_copy_is_kept_over_a_start() {
+    check(&[
+        Step::Save(0, Text::Unreadable),
+        Step::Edit(0, 7),
+        Step::Save(0, Text::Line(0)),
+        Step::SaveUnderNewName(0, 0, OldName::Removed),
+        Step::MakeLine(0),
+        Step::Edit(0, 7),
+        Step::Restart,
+        Step::MakePage(0),
+    ]);
 }
 
 /// The user deletes the old file of a line, and the file comes back. Holon
@@ -2337,7 +2499,7 @@ fn a_file_with_a_new_name_is_read_at_a_start_without_the_file_of_another_page() 
         check(&[
             Step::TakeLine(1, 0),
             Step::SaveUnderNewName(1, 0, OldName::Removed),
-            Step::SavedWhileClosed(0, save, Answer::NoRead),
+            Step::SavedWhileClosed(0, save, Answer::NoRead, Reported::Poll),
         ]);
     }
 }
@@ -2347,7 +2509,7 @@ fn a_file_with_a_new_name_is_read_at_a_start_without_the_file_of_another_page() 
 fn a_file_moved_after_a_save_a_line_and_a_page_keeps_its_line() {
     for (saved, fails) in [(1, Answer::NoRead), (2, Answer::NoStat)] {
         for edit in [None, Some(Step::Edit(0, 7))] {
-            let first = Step::SavedWhileClosed(0, Text::Line(saved), fails);
+            let first = Step::SavedWhileClosed(0, Text::Line(saved), fails, Reported::Poll);
             let rest = [
                 Step::MakeLine(0),
                 Step::Save(0, Text::Line(0)),
@@ -2418,7 +2580,12 @@ fn a_file_moved_after_a_restart_and_a_line_keeps_its_line() {
 fn a_page_again_whose_file_gives_no_answer_waits_only_with_an_edit() {
     for edit in [None, Some(Step::Edit(0, 1))] {
         let steps = [
-            Some(Step::EditUnanswered(0, Answer::NoStat, None)),
+            Some(Step::EditUnanswered(
+                0,
+                Answer::NoStat,
+                None,
+                Reported::Poll,
+            )),
             Some(Step::MakeLine(0)),
             edit,
             Some(Step::MakePageUnanswered(0, Answer::NoRead)),
@@ -2433,7 +2600,7 @@ fn a_page_again_whose_file_gives_no_answer_waits_only_with_an_edit() {
 fn an_edit_that_waits_over_a_start_is_in_the_file() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         for at_start in [Answer::NoRead, Answer::NoStat] {
-            let edit = Step::EditUnanswered(0, fails, Some(at_start));
+            let edit = Step::EditUnanswered(0, fails, Some(at_start), Reported::Poll);
             check(&[edit]);
             check(&[Step::Edit(0, 0), edit]);
         }
@@ -2447,8 +2614,8 @@ fn a_file_that_gives_no_answer_twice_has_a_notice_twice() {
     for text in [Text::Unreadable, Text::Line(1)] {
         for at_start in [Answer::NoRead, Answer::NoStat] {
             check(&[
-                Step::SavedWhileClosed(0, Text::Line(0), at_start),
-                Step::SaveUnanswered(0, text, Answer::NoRead),
+                Step::SavedWhileClosed(0, Text::Line(0), at_start, Reported::Poll),
+                Step::SaveUnanswered(0, text, Answer::NoRead, Reported::Poll),
             ]);
         }
     }
@@ -2459,13 +2626,11 @@ fn a_file_that_gives_no_answer_twice_has_a_notice_twice() {
 #[test]
 fn a_line_whose_old_file_is_read_late_writes_nothing_in_it() {
     for at_start in [Answer::NoRead, Answer::NoStat] {
-        let saved = Step::SavedWhileClosed(0, Text::Line(0), at_start);
+        let saved = Step::SavedWhileClosed(0, Text::Line(0), at_start, Reported::Poll);
         check(&[Step::MakeLine(0), saved]);
     }
 }
 
-/// Holon took the new name of the file back but kept it as the title, and the
-/// file gives no answer at the next start.
 /// The text that Holon owed the file before the save is not written over it.
 #[test]
 fn a_save_after_a_start_at_which_the_file_gave_no_answer_stays_in_the_file() {
@@ -2478,12 +2643,25 @@ fn a_save_after_a_start_at_which_the_file_gave_no_answer_stays_in_the_file() {
 }
 
 #[test]
+fn an_edit_beside_a_save_of_an_unanswered_file_keeps_both() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        for beside in BESIDE {
+            for by in [Reported::Poll, Reported::Watcher] {
+                check(&[Step::EditBesideSave(0, fails, beside, by)]);
+            }
+        }
+    }
+}
+
+/// Holon took the new name of the file back but kept it as the title, and the
+/// file gives no answer at the next start.
+#[test]
 fn a_start_makes_no_second_file_for_a_page() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         check(&[
             Step::Save(1, Text::Unreadable),
             Step::SaveUnderNewName(1, 0, OldName::Moved),
-            Step::SavedWhileClosed(1, Text::Unreadable, fails),
+            Step::SavedWhileClosed(1, Text::Unreadable, fails, Reported::Poll),
         ]);
     }
 }
@@ -2497,7 +2675,7 @@ fn a_start_without_the_file_of_a_page_takes_its_other_file() {
             Step::MakeLine(1),
             Step::SaveUnderNewName(1, 1, OldName::Moved),
             Step::MakePageUnanswered(1, Answer::NoStat),
-            Step::SavedWhileClosed(1, saved, Answer::NoStat),
+            Step::SavedWhileClosed(1, saved, Answer::NoStat, Reported::Poll),
         ]);
     }
 }
@@ -2595,7 +2773,12 @@ fn a_file_that_gives_no_answer_stops_no_other_page() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         // The poll takes the files in the order of a hash map.
         for _ in 0..8 {
-            check(&[Step::SaveUnanswered(0, Text::Line(1), fails)]);
+            check(&[Step::SaveUnanswered(
+                0,
+                Text::Line(1),
+                fails,
+                Reported::Poll,
+            )]);
         }
     }
 }
@@ -2605,7 +2788,7 @@ fn the_pass_over_all_files_goes_past_a_file_that_gives_no_answer() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         // The pass takes the files in the order of a hash map.
         for _ in 0..8 {
-            check(&[Step::EditUnanswered(0, fails, None)]);
+            check(&[Step::EditUnanswered(0, fails, None, Reported::Poll)]);
         }
     }
 }
@@ -2625,15 +2808,23 @@ fn a_new_page_whose_path_gives_no_answer_stops_no_other_page() {
 #[test]
 fn a_file_that_gives_no_answer_at_the_start_stops_no_other_page() {
     for fails in [Answer::NoRead, Answer::NoStat] {
-        check(&[Step::SavedWhileClosed(0, Text::Line(1), fails)]);
+        check(&[Step::SavedWhileClosed(
+            0,
+            Text::Line(1),
+            fails,
+            Reported::Poll,
+        )]);
         // The start after a crash finds an edit of Holon whose file has no
         // recorded hash.
         for edited in 0..PAGES {
-            let start = Step::SavedWhileClosed(0, Text::Line(1), fails);
+            let start = Step::SavedWhileClosed(0, Text::Line(1), fails, Reported::Poll);
             check(&[Step::Edit(edited, 7), start, Step::Restart]);
         }
         for text in [Text::Line(0), Text::Line(1), Text::Unreadable] {
-            check(&[Step::MakeLine(0), Step::SavedWhileClosed(0, text, fails)]);
+            check(&[
+                Step::MakeLine(0),
+                Step::SavedWhileClosed(0, text, fails, Reported::Poll),
+            ]);
         }
     }
 }
@@ -2847,7 +3038,7 @@ fn a_start_without_the_file_of_a_page_does_not_read_the_file_of_another_page_for
             },
             Step::Save(0, Text::Line(1)),
             Step::MakePage(0),
-            Step::SavedWhileClosed(0, Text::Unreadable, fails),
+            Step::SavedWhileClosed(0, Text::Unreadable, fails, Reported::Poll),
         ]);
     }
 }
@@ -2884,4 +3075,55 @@ async fn a_new_file_that_holon_refuses_is_read_once() {
         poll(&mut v).await;
     }
     assert_eq!(fs.count(), known, "Holon reads the refused file again");
+}
+
+/// A save that the watcher tells after a start at which the file gave no
+/// answer stands in Holon and in its file.
+async fn a_save_told_after_a_start(before: bool, fails: Answer, polls: usize) {
+    let mut v = vault();
+    let fs = Arc::new(CountedReads::default());
+    v.controller = v.restart_over(fs.clone());
+    let notes = v.path.clone();
+    read(&mut v, &notes).await;
+    let page = page_row(0);
+    v.put(page.clone());
+    let path = v.path.with_file_name("Old0.org");
+    std::fs::write(&path, text(0, Text::Line(0))).unwrap();
+    assert!(read(&mut v, &path).await);
+
+    let saved = text(0, Text::Line(1));
+    if before {
+        std::fs::write(&path, &saved).unwrap();
+    }
+    fs.fails.lock().unwrap().insert(path.clone(), fails);
+    boot(&mut v, &fs).await;
+    for _ in 0..polls {
+        poll(&mut v).await;
+    }
+    fs.fails.lock().unwrap().clear();
+    std::fs::write(&path, &saved).unwrap();
+    assert!(read(&mut v, &path).await);
+    poll(&mut v).await;
+    let line = EntityUri::block(&format!("{}c", page.id.id()));
+    assert_eq!(v.store.lock().unwrap()[&line].content, words(1));
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(file, saved, "Holon wrote over the user's text");
+}
+
+fn told_after_a_start(before: bool, fails: Answer, polls: usize) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(a_save_told_after_a_start(before, fails, polls));
+}
+
+fn save_told_after_a_start() -> impl Strategy<Value = (bool, Answer, usize)> {
+    let fails = prop::sample::select(&[Answer::NoRead, Answer::NoStat][..]);
+    (any::<bool>(), fails, 0..=2 * POLLS)
+}
+
+#[test]
+fn a_save_told_after_a_start_without_an_answer_stays_in_its_file() {
+    told_after_a_start(false, Answer::NoRead, 0);
+    proptest!(ProptestConfig::with_cases(24), |((before, fails, polls) in save_told_after_a_start())| {
+        told_after_a_start(before, fails, polls);
+    });
 }
