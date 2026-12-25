@@ -1,9 +1,10 @@
 //! A condition raised or cleared on the session bus reaches the toast stack
 //! through the window's condition bridge. Settling the window must not return
 //! before a frame shows every raise and clear, also while every tokio worker
-//! is held: a held worker is how a loaded host delays a tokio hop. Changes the
-//! bridge falls too far behind to read are disclosed by a toast. The
-//! pending-write and oracle-status bridges are drawn the same way.
+//! is held: a held worker is how a loaded host delays a tokio hop. After more
+//! changes than the bus keeps for the bridge, the stack shows exactly the
+//! conditions in effect, each with its latest text, and no toast about lost
+//! changes. The pending-write and oracle-status bridges are drawn the same way.
 //!
 //! The row bridges have the same property in
 //! `settle_waits_for_late_row_bridge`; this one holds the condition bridge.
@@ -60,9 +61,6 @@ const SUBJECTS: [&str; 2] = ["probe-alpha", "probe-bravo"];
 /// More changes than the bus holds for a reader that falls behind.
 const BUS_OVERFLOW: usize = 70;
 
-/// The toast that discloses changes the bridge could not read.
-const CHANGES_LOST: &str = "Condition changes lost";
-
 /// More pending-write events than their bus holds for a reader that falls
 /// behind.
 const PENDING_OVERFLOW: usize = 300;
@@ -82,6 +80,8 @@ enum Change {
     RaiseOffThread(usize),
     /// `BUS_OVERFLOW` raise-clear pairs of a subject, with no frame between.
     Flood(usize),
+    /// The window settles, so the stack shows what is raised so far.
+    Settle,
     /// A connector write queued for approval on the pending-write store.
     PendingWrite,
     /// `PENDING_OVERFLOW` writes queued, with no frame between.
@@ -115,14 +115,22 @@ fn oracle_violations(on: bool) -> Vec<Finding> {
     }
 }
 
-fn condition(subject: usize) -> Condition {
+/// `version` makes the text of a repeated raise differ from the one before.
+fn condition(subject: usize, version: usize) -> Condition {
     Condition {
         subject: format!("integration:{}", SUBJECTS[subject]),
         reason: ConditionKind::IntegrationConnectFailed {
             integration: SUBJECTS[subject].to_string(),
-            error: "sidecar not found".to_string(),
+            error: format!("sidecar {version} not found"),
         },
     }
+}
+
+fn toast(subject: usize, version: usize) -> String {
+    format!(
+        "⛔  Integration unavailable — {}: sidecar {version} not found",
+        SUBJECTS[subject]
+    )
 }
 
 /// One window booted, settled, then every worker blocked until `hold_ms`
@@ -192,18 +200,18 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
         pause(HANG_DEADLINE.at_most(Duration::from_millis(hold_ms)));
         drop(held);
     });
-    let mut raised = BTreeSet::new();
+    let mut raised = BTreeMap::new();
     let mut during_settle = Vec::new();
     let mut writes = 0;
     let mut violation = false;
-    for change in changes {
+    for (version, change) in changes.iter().enumerate() {
         match *change {
             Change::Raise(s) => {
-                bus.emit(condition(s));
-                raised.insert(s);
+                bus.emit(condition(s, version));
+                raised.insert(s, version);
             }
             Change::Clear(s) => {
-                bus.clear(&condition(s).condition_key());
+                bus.clear(&condition(s, version).condition_key());
                 raised.remove(&s);
             }
             Change::RaiseOffThread(s) => {
@@ -211,16 +219,19 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
                 let (go, started) = std::sync::mpsc::channel::<()>();
                 let emitter = std::thread::spawn(move || {
                     started.recv().expect("the settle signals its start");
-                    bus.emit(condition(s));
+                    bus.emit(condition(s, version));
                 });
-                during_settle.push((s, go, emitter));
+                during_settle.push((s, version, go, emitter));
             }
             Change::Flood(s) => {
                 for _ in 0..BUS_OVERFLOW {
-                    bus.emit(condition(s));
-                    bus.clear(&condition(s).condition_key());
+                    bus.emit(condition(s, version));
+                    bus.clear(&condition(s, version).condition_key());
                 }
                 raised.remove(&s);
+            }
+            Change::Settle => {
+                settle();
             }
             Change::PendingWrite => {
                 writes += 1;
@@ -239,14 +250,18 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
         }
     }
     // Every in-order change precedes the off-thread raises.
-    raised.extend(during_settle.iter().map(|(s, _, _)| *s));
+    raised.extend(
+        during_settle
+            .iter()
+            .map(|(s, version, _, _)| (*s, *version)),
+    );
     let mut emitters = Some(during_settle);
     settle_window(
         &app,
         &bounds,
         engine.ui_watermark(),
         &mut || {
-            for (_, go, emitter) in emitters.take().into_iter().flatten() {
+            for (_, _, go, emitter) in emitters.take().into_iter().flatten() {
                 go.send(()).expect("the emitter waits for the settle");
                 emitter.join().expect("the emitting thread");
             }
@@ -268,17 +283,6 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
     std::mem::forget(app);
     std::mem::forget(bundle);
 
-    // The bus keeps fewer changes than a flood, and the window reads none of
-    // them until the settle: the reader must fall behind.
-    let lost = changes.iter().any(|c| matches!(c, Change::Flood(_)));
-    prop_assert_eq!(
-        painted.contains(CHANGES_LOST),
-        lost,
-        "after {:?} in one frame, the settled toast stack {} the lost-changes toast: {:?}",
-        changes,
-        if lost { "lacks" } else { "shows" },
-        painted
-    );
     let writes_lost = changes.iter().any(|c| matches!(c, Change::PendingFlood));
     prop_assert_eq!(
         painted.contains(WRITE_EVENTS_LOST),
@@ -305,27 +309,20 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
         hold_ms,
         if violation { "lacks" } else { "paints" }
     );
-    // A lost change may leave a subject stale; the toast above discloses it.
-    if lost {
-        return Ok(());
-    }
-    for (s, subject) in SUBJECTS.iter().enumerate() {
-        let shown = painted.contains(subject);
-        prop_assert_eq!(
-            shown,
-            raised.contains(&s),
-            "after {:?} with every tokio worker held {} ms, the settled toast stack {} {}: {:?}",
-            changes,
-            hold_ms,
-            if shown {
-                "still shows"
-            } else {
-                "does not show"
-            },
-            subject,
-            painted
-        );
-    }
+    let shown: BTreeSet<String> = painted
+        .split(" · ")
+        .filter(|t| !t.is_empty() && !t.contains(WRITE_PENDING) && !t.contains(WRITE_EVENTS_LOST))
+        .map(str::to_string)
+        .collect();
+    let in_effect: BTreeSet<String> = raised.iter().map(|(s, v)| toast(*s, *v)).collect();
+    prop_assert_eq!(
+        shown,
+        in_effect,
+        "after {:?} with every tokio worker held {} ms, the settled toast stack (left) is not \
+         the conditions in effect (right)",
+        changes,
+        hold_ms
+    );
     Ok(())
 }
 
@@ -334,15 +331,35 @@ fn change() -> impl Strategy<Value = Change> {
         (0..SUBJECTS.len()).prop_map(Change::Raise),
         (0..SUBJECTS.len()).prop_map(Change::Clear),
         (0..SUBJECTS.len()).prop_map(Change::RaiseOffThread),
+        (0..SUBJECTS.len()).prop_map(Change::Flood),
+        Just(Change::Settle),
     ]
 }
 
 #[test]
 fn settle_waits_for_the_condition_bridge() {
-    let found: [(&[Change], u64); 7] = [
+    let found: [(&[Change], u64); 9] = [
         (&[Change::Raise(0)], 500),
         (&[Change::Raise(0), Change::Raise(1), Change::Clear(0)], 300),
         (&[Change::Raise(0), Change::Flood(1)], 0),
+        (
+            &[
+                Change::Raise(0),
+                Change::Settle,
+                Change::Clear(0),
+                Change::Flood(1),
+            ],
+            0,
+        ),
+        (
+            &[
+                Change::Raise(0),
+                Change::Settle,
+                Change::Raise(0),
+                Change::Flood(1),
+            ],
+            0,
+        ),
         (&[Change::PendingWrite], 500),
         (&[Change::Violation(true)], 500),
         (&[Change::RaiseOffThread(0)], 0),
