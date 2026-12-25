@@ -187,6 +187,8 @@ pub(crate) struct CountedReads {
     before: AtomicUsize,
     starts: AtomicUsize,
     fails: Mutex<HashMap<PathBuf, Answer>>,
+    /// The file that the disk takes no write of.
+    disk_full: Mutex<Option<PathBuf>>,
     /// Runs before each read of a file.
     at_read: Mutex<Option<Box<dyn Fn(&Path) + Send>>>,
 }
@@ -203,6 +205,13 @@ impl CountedReads {
 
     fn begin_step(&self) {
         self.before.store(self.count(), Ordering::SeqCst);
+    }
+
+    fn write_of(&self, path: &Path) -> std::io::Result<()> {
+        match self.disk_full.lock().unwrap().as_deref() == Some(path) {
+            true => Err(std::io::ErrorKind::StorageFull.into()),
+            false => Ok(()),
+        }
     }
 
     fn read_of(&self, path: &Path) -> std::io::Result<()> {
@@ -244,6 +253,7 @@ impl FileSystem for CountedReads {
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
         self.power.take()?;
+        self.write_of(path)?;
         RealFileSystem
             .write_if_unchanged(path, expected, contents)
             .await
@@ -255,6 +265,7 @@ impl FileSystem for CountedReads {
         slot: SlotBefore,
     ) -> std::io::Result<Option<String>> {
         self.power.take()?;
+        self.write_of(path)?;
         RealFileSystem.write_swapping(path, contents, slot).await
     }
     async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -943,6 +954,16 @@ impl Page {
             open_stall(v, &self.path).expect("no notice for a file that gives no answer");
         }
         fs.fails.lock().unwrap().clear();
+        if at_start.is_some() {
+            *fs.disk_full.lock().unwrap() = Some(self.path.clone());
+            poll(v).await;
+            let file = std::fs::read_to_string(&self.path).unwrap();
+            assert!(
+                file.contains(&self.words) || open_stall(v, &self.path).is_some(),
+                "no notice for an edit that is not in the file"
+            );
+            *fs.disk_full.lock().unwrap() = None;
+        }
         poll(v).await;
         if at_start.is_some() {
             self.follow_undone_name(v);
@@ -1948,7 +1969,7 @@ fn a_line_deleted_after_a_file_was_moved_is_not_in_the_file() {
 }
 
 #[test]
-#[ignore = "known red: a file that gets a new name loses a copied line"]
+#[ignore = "known red: #2420"]
 fn a_line_copied_before_the_new_name_comes_again_is_kept() {
     check(&[
         Step::Save(0, Text::Unreadable),
@@ -1960,7 +1981,7 @@ fn a_line_copied_before_the_new_name_comes_again_is_kept() {
 /// The user copies a line into the file of a page, gives the page a new name in
 /// Holon, and then cuts the line from the first file.
 #[tokio::test]
-#[ignore = "known red: a file that gets a new name loses a copied line"]
+#[ignore = "known red: #2420"]
 async fn a_page_with_a_new_name_keeps_the_line_copied_into_its_file() {
     let mut v = vault();
     let notes = v.path.clone();
@@ -2081,7 +2102,9 @@ fn a_page_again_whose_file_gives_no_answer_waits_only_with_an_edit() {
 fn an_edit_that_waits_over_a_start_is_in_the_file() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         for at_start in [Answer::NoRead, Answer::NoStat] {
-            check(&[Step::EditUnanswered(0, fails, Some(at_start))]);
+            let edit = Step::EditUnanswered(0, fails, Some(at_start));
+            check(&[edit]);
+            check(&[Step::Edit(0, 0), edit]);
         }
     }
 }
@@ -2113,7 +2136,7 @@ fn a_line_whose_old_file_is_read_late_writes_nothing_in_it() {
 /// Holon took the new name of the file back but kept it as the title, and the
 /// file gives no answer at the next start.
 #[test]
-#[ignore = "known red: a start makes a second file for a page"]
+#[ignore = "known red: #2422"]
 fn a_start_makes_no_second_file_for_a_page() {
     for fails in [Answer::NoRead, Answer::NoStat] {
         check(&[

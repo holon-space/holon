@@ -4306,7 +4306,16 @@ impl FileSyncController {
                 .remove(&doc)
                 .unwrap_or(Ok(IngestOutcome::Ingested));
         }
-        let outcome = self.on_file_changed_unpersisted(path).await;
+        let read_late = !self.in_initial_scan()
+            && (self.booted_base_hash.contains_key(&canonical)
+                || self.last_projection_hash.contains_key(&canonical));
+        let outcome = match self.on_file_changed_unpersisted(path).await {
+            Ok(IngestOutcome::Ingested) if read_late => self
+                .owe_edit_from_before_start(&canonical)
+                .await
+                .map(|()| IngestOutcome::Ingested),
+            outcome => outcome,
+        };
         let outcome = match (outcome, self.persist_undone_deletions().await) {
             (outcome, Ok(())) => outcome,
             (Ok(_), Err(persist)) => Err(persist),
@@ -4328,6 +4337,20 @@ impl FileSyncController {
             self.file_answers(path);
         }
         outcome
+    }
+
+    /// The start's pass over all files is over when a file that Holon knew
+    /// before is read, so no other write brings an edit from before the start
+    /// into it. The old file of a line takes no write.
+    async fn owe_edit_from_before_start(&mut self, canonical: &CanonicalPath) -> Result<()> {
+        let Some(doc) = self.last_projection_doc.get(canonical).cloned() else {
+            return Ok(());
+        };
+        let row = self.block_reader.get_block_authoritative(&doc).await?;
+        if row.is_some_and(|row| row.is_page()) {
+            self.write_owed.insert(doc);
+        }
+        Ok(())
     }
 
     /// The undone-deletions record could not be read: it is moved aside for
@@ -7404,15 +7427,6 @@ impl FileSyncController {
                         }
                         self.trace_mount_step("Boot", path).await?;
                         self.last_projection.insert(canonical.clone(), disk_content);
-                        // The pass over all files of the start is over, so no
-                        // other write brings an edit made before the start. The
-                        // old file of a line takes none.
-                        if !self.in_initial_scan() {
-                            let row = self.block_reader.get_block_authoritative(root).await?;
-                            if row.is_some_and(|row| row.is_page()) {
-                                self.write_owed.insert(root.clone());
-                            }
-                        }
                         return Ok(IngestOutcome::Ingested);
                     }
                 }
