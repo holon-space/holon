@@ -47,21 +47,29 @@ agent over MCP. For a link, each click on a link with a path does.
   stores draws the late page.
 
 ## Remedy
-FIXED. Before the first write, both commands read each missing page of the path
-from the write authority. `check_page_id` (`block_to_page_plan.rs`) answers for
-the page of the title and for the pages of a path:
+FIXED for the erased text. Before the first write, both commands read each page
+of the path that SQL calls missing from the write authority, by the id that the
+path gives it. `check_page_id` (`block_to_page_plan.rs`) answers for the page of
+the title and for the pages of a path:
 
-- No page: create it.
-- A page with the title: use it, its content stays.
-- An untitled page without content: give it the title, field by field, so that
-  undo keeps the page.
-- An untitled page with text, tags, properties or blocks, or a page that stands
-  elsewhere: refuse. The notice names the page. Nothing was written.
+- The id is free: create the page.
+- The id is held by a page with the title: use it, its content stays.
+- The id is held by an untitled page without content: give it the title,
+  field by field, so that undo keeps the page.
+- The id is held by an untitled page with text, tags, properties or blocks, or
+  by a page that stands elsewhere: refuse. The notice names the page. Nothing was
+  written.
 
 Tests: `org_suite::turn_into_page_keeps_the_page` draws paths of 0 to 2 pages,
 for both commands, with and without Loro.
 
 ## Known limits
+- While SQL is late, a page of the path that has another id is not found: the
+  command makes a second, empty page beside it (#2437). Its text stays in the
+  store, but its org file can hold only the empty page.
+- A page that SQL finds at an old place or with an old title is not looked up in
+  the write authority: the new page can land below a renamed or moved page, and a
+  link can answer with a deleted one (#2437).
 - Other places create at a held id without this check, among them
   `create_forcing_id` (`loro_seams.rs`, `turso_seams.rs`).
 - Undo of the first title of a page leaves its org file with the id line alone.

@@ -1,7 +1,11 @@
 //! "Turn into page" on a line whose title belongs to a page that exists: a
 //! page of that title with content stays as it is and the command refuses, an
-//! empty page is filled, and one undo takes each success back. The same holds
-//! for each page of a destination path, also when a link makes the path.
+//! empty page is filled, and one undo takes each success back.
+//!
+//! On a destination path, also when a link makes the path, a page that holds
+//! the id of its path keeps its content. At its place with its title it is
+//! used; without a title and with content the command refuses. One undo takes
+//! "Turn into page" back; a link has no undo entry.
 //!
 //! @pbt kind harness
 //! @pbt covers turn-into-page-keeps-the-page — convert_block_to_page never
@@ -9,7 +13,8 @@
 //!   without Loro
 //! @pbt covers pages-of-a-path-keep-their-content — convert_block_to_page with
 //!   a destination path and create_page_from_link look at each page of the path
-//!   in the write authority before the first write
+//!   that SQL calls missing, by its derived id, in the write authority before
+//!   the first write
 
 #![cfg(feature = "pbt")]
 
