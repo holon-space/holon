@@ -4,6 +4,7 @@ use futures::StreamExt;
 use futures_signals::signal::Mutable;
 use futures_signals::signal::SignalExt;
 use gpui::Entity;
+use gpui::ScrollHandle;
 use gpui::Subscription;
 use gpui::Task;
 use gpui::Window;
@@ -36,6 +37,10 @@ use super::prelude::*;
 /// answer goes to the `Outbox`, which outlives this view.
 pub struct InputBoxView {
     input: Entity<InputState>,
+    /// So many layouts of the input are still to be followed by a scroll to its
+    /// caret, see `NEW_TEXT_LAYOUTS`.
+    caret_unseen: u8,
+    strips_scroll: ScrollHandle,
     bounds: crate::geometry::BoundsRegistry,
     draft: Mutable<String>,
     outbox: Mutable<Outbox>,
@@ -46,6 +51,10 @@ pub struct InputBoxView {
     _subscriptions: [Subscription; 2],
     _outbox_task: Task<()>,
 }
+
+/// The input scrolls to the line of its caret first, and only once that line is
+/// laid out to the row of the caret in it.
+const NEW_TEXT_LAYOUTS: u8 = 2;
 
 impl InputBoxView {
     // Renders from many independently-owned pieces of view state; grouping them
@@ -77,7 +86,12 @@ impl InputBoxView {
         // Not `InputEvent::Change`: a composition (dead key, input method)
         // notifies without that event, and its text is in the box too.
         let follow = cx.observe(&input, |this, input, cx| {
-            this.draft.set_neq(input.read(cx).value().to_string());
+            let text = input.read(cx).value().to_string();
+            if *this.draft.lock_ref() != text {
+                this.draft.set(text);
+                this.caret_unseen = NEW_TEXT_LAYOUTS;
+                cx.notify();
+            }
         });
         // Reached only in `multiline` mode — the plain-Enter gesture is
         // captured before `InputState` sees it (see `render`). There, Enter has
@@ -116,6 +130,8 @@ impl InputBoxView {
 
         Self {
             input,
+            caret_unseen: NEW_TEXT_LAYOUTS,
+            strips_scroll: ScrollHandle::new(),
             bounds,
             draft,
             outbox,
@@ -141,11 +157,12 @@ impl InputBoxView {
     /// Fire the wired operation with the text of the box as `modified_param`.
     /// Inert on an empty box (nothing to send) and while a message is on its
     /// way.
-    fn submit(&self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+    fn submit(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         let boxed = self.input.read(cx).value();
         let Some(message) = self.outbox.lock_mut().send(&boxed) else {
             return;
         };
+        self.strips_scroll.scroll_to_bottom();
         self.set_text("", window, cx);
 
         let mut params = self.wiring.descriptor.bound_params.clone();
@@ -283,7 +300,15 @@ impl InputBoxView {
     /// compose box's own status line, not a message in the transcript. It never
     /// sends by itself — the transport is `retry_safe:false`, so a second
     /// dispatch is a second message in a live session.
-    fn status_strip(&self, strip: SendStrip, cx: &mut gpui::Context<Self>) -> AnyElement {
+    fn status_strip(
+        &self,
+        strip: SendStrip,
+        window: &Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> AnyElement {
+        let mut small = window.text_style();
+        small.font_size = gpui::rems(0.75).into();
+        let six_lines = small.line_height_in_pixels(window.rem_size()) * 6.0;
         let (hue, saturation, alpha) = match strip.kind {
             SendStripKind::Sending => (0.0, 0.0, 0.5),
             SendStripKind::Unconfirmed => (0.11, 0.9, 0.9),
@@ -304,6 +329,8 @@ impl InputBoxView {
         let painted = format!("{}\n{}", strip.headline, strip.detail);
         let el = div()
             .w_full()
+            .flex_none()
+            .max_h(strips_height(window))
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -314,6 +341,7 @@ impl InputBoxView {
             .bg(gpui::hsla(hue, saturation, 0.5, tint_alpha))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -322,11 +350,21 @@ impl InputBoxView {
                     .children(put_back)
                     .children(dismiss),
             )
-            .child(self.tracked(
-                "send_text",
-                strip.id.as_str(),
-                div().text_xs().child(strip.detail),
-            ))
+            .child(
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "send_text#{}",
+                        strip.id.as_str()
+                    )))
+                    .min_h_0()
+                    .max_h(six_lines)
+                    .overflow_y_scroll()
+                    .child(self.tracked(
+                        "send_text",
+                        strip.id.as_str(),
+                        div().text_xs().child(strip.detail),
+                    )),
+            )
             .into_any_element();
         let tag = strip.kind.widget_type();
         crate::geometry::TransparentTracker::new(
@@ -341,11 +379,24 @@ impl InputBoxView {
 }
 
 impl gpui::Render for InputBoxView {
-    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        if let Some(left) = self.caret_unseen.checked_sub(1) {
+            self.caret_unseen = left;
+            let input = self.input.clone();
+            window.defer(cx, move |_, cx| {
+                input.update(cx, |input, cx| {
+                    // Setting the caret would end a selection, also the one of
+                    // an input method inside its composition.
+                    if input.selected_value().is_empty() {
+                        input.set_cursor_offset(input.cursor(), cx);
+                    }
+                });
+            });
+        }
         let strips = self.outbox.lock_ref().strips();
         let strips: Vec<_> = strips
             .into_iter()
-            .map(|strip| self.status_strip(strip, cx))
+            .map(|strip| self.status_strip(strip, window, cx))
             .collect();
         let view = cx.entity_id().to_string();
         let text = self.tracked("input_box_text", &view, Input::new(&self.input));
@@ -368,9 +419,26 @@ impl gpui::Render for InputBoxView {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .children(strips)
+            .children((!strips.is_empty()).then(|| {
+                div()
+                    .id("input-box-strips")
+                    .w_full()
+                    .max_h(strips_height(window))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.strips_scroll)
+                    .children(strips)
+            }))
             .child(root.child(div().flex_1().child(text)).child(submit))
     }
+}
+
+/// The strips take at most this much, so that the box below them stays in the
+/// window.
+fn strips_height(window: &Window) -> gpui::Pixels {
+    window.viewport_size().height / 3.0
 }
 
 /// Wall-clock time of day, for the "sent, not acknowledged" strip. A strip
