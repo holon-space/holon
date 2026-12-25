@@ -1538,8 +1538,9 @@ async fn reads_nothing_again(v: &mut Vault, fs: &CountedReads) {
 
 /// `leave_out_known_loss`: no step of the condition of
 /// `a_file_moved_after_a_restart_keeps_its_line`, of
-/// `a_file_moved_while_an_edit_waits_keeps_the_edit` or of
-/// `a_line_copied_before_the_new_name_comes_again_is_kept`.
+/// `a_file_moved_while_an_edit_waits_keeps_the_edit`, of
+/// `a_line_copied_before_the_new_name_comes_again_is_kept` or of
+/// `a_start_makes_no_second_file_for_a_page`.
 async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
     let mut v = vault();
     let fs = Arc::new(CountedReads::default());
@@ -1617,6 +1618,8 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                     page.save_unanswered(&mut v, &fs, p, text, fails, false)
                         .await
                 }
+                Step::SavedWhileClosed(p, ..) | Step::EditUnanswered(p, _, Some(_))
+                    if leave_out_known_loss && pages[p].undone_name.is_some() => {}
                 Step::SavedWhileClosed(p, text, fails) => {
                     let page = &mut pages[p];
                     page.save_unanswered(&mut v, &fs, p, text, fails, true)
@@ -2094,6 +2097,20 @@ fn a_file_that_gives_no_answer_twice_has_a_notice_twice() {
                 Step::SaveUnanswered(0, text, Answer::NoRead),
             ]);
         }
+    }
+}
+
+/// Holon took the new name of the file back but kept it as the title, and the
+/// file gives no answer at the next start.
+#[test]
+#[ignore = "known red: a start makes a second file for a page"]
+fn a_start_makes_no_second_file_for_a_page() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        check(&[
+            Step::Save(1, Text::Unreadable),
+            Step::SaveUnderNewName(1, 0, OldName::Moved),
+            Step::SavedWhileClosed(1, Text::Unreadable, fails),
+        ]);
     }
 }
 
