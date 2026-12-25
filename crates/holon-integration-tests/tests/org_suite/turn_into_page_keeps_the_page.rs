@@ -1,19 +1,26 @@
 //! "Turn into page" on a line whose title belongs to a page that exists: a
 //! page of that title with content stays as it is and the command refuses, an
-//! empty page is filled, and one undo takes each success back.
+//! empty page is filled, and one undo takes each success back. The same holds
+//! for each page of a destination path, also when a link makes the path.
 //!
 //! @pbt kind harness
 //! @pbt covers turn-into-page-keeps-the-page — convert_block_to_page never
 //!   writes over the page of the line's title that has content, with and
-//!   without Loro (pages of a destination path are not checked)
+//!   without Loro
+//! @pbt covers pages-of-a-path-keep-their-content — convert_block_to_page with
+//!   a destination path and create_page_from_link look at each page of the path
+//!   in the write authority before the first write
 
 #![cfg(feature = "pbt")]
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use futures::FutureExt;
+use holon_api::EntityName;
+use holon_api::OpOrigin;
 use holon_api::Value;
 use holon_api::link_parser::PageId;
 use holon_filesystem::FileSystem;
@@ -51,6 +58,16 @@ const PAGES: [Page; 8] = [
 const OTHER_TITLE: &str = "Other plan";
 const SPELLINGS: [&str; 4] = [TITLE, "bIG pLAN", "Big  Plan", OTHER_TITLE];
 
+/// What stands at one page of a destination path before the command.
+#[derive(Clone, Copy, Debug)]
+struct Stop {
+    page: Page,
+    /// A page without a title has a blank first line.
+    titled: bool,
+    /// Loro has the page and SQL not yet.
+    late: bool,
+}
+
 /// One line in a page of its own, and the page that may hold its title.
 #[derive(Clone, Copy, Debug)]
 struct Scenario {
@@ -61,9 +78,43 @@ struct Scenario {
     line_has_text: bool,
     line_has_child: bool,
     twice: bool,
+    /// The pages of the destination path, root first; none = no path is given.
+    path: [Option<Stop>; 2],
+    /// A link makes the path, instead of "Turn into page".
+    from_link: bool,
 }
 
-fn scenario() -> impl Strategy<Value = Scenario> {
+fn stop() -> impl Strategy<Value = Stop> {
+    (
+        prop::sample::select(PAGES.to_vec()),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(|(page, titled, late)| Stop { page, titled, late })
+}
+
+/// A page stands below the first one only when that one is at its place, and
+/// SQL cannot have a page before the page above it.
+fn path_of(first: Stop, second: Option<Stop>) -> [Option<Stop>; 2] {
+    let second = second.map(|mut second| {
+        if second.at_place() && !first.at_place() {
+            second.page = Page::Absent;
+        }
+        second.late |= second.at_place() && first.late;
+        second
+    });
+    [Some(first), second]
+}
+
+fn no_path() -> impl Strategy<Value = [Option<Stop>; 2]> {
+    Just([None, None])
+}
+
+fn some_path() -> impl Strategy<Value = [Option<Stop>; 2]> {
+    (stop(), proptest::option::of(stop())).prop_map(|(first, second)| path_of(first, second))
+}
+
+fn scenario(path: impl Strategy<Value = [Option<Stop>; 2]>) -> impl Strategy<Value = Scenario> {
     (
         prop::sample::select(PAGES.to_vec()),
         any::<bool>(),
@@ -71,15 +122,21 @@ fn scenario() -> impl Strategy<Value = Scenario> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        path,
+        any::<bool>(),
     )
         .prop_map(
-            |(page, derived_id, line, line_has_text, line_has_child, twice)| Scenario {
-                page,
-                derived_id,
-                line,
-                line_has_text,
-                line_has_child,
-                twice,
+            |(page, derived_id, line, line_has_text, line_has_child, twice, path, from_link)| {
+                Scenario {
+                    page,
+                    derived_id,
+                    line,
+                    line_has_text,
+                    line_has_child,
+                    twice,
+                    path,
+                    from_link,
+                }
             },
         )
 }
@@ -92,6 +149,8 @@ fn members() -> Vec<Scenario> {
         line_has_text: false,
         line_has_child: true,
         twice: false,
+        path: [None, None],
+        from_link: false,
     };
     let mut out: Vec<Scenario> = PAGES.into_iter().map(same).collect();
     out.extend(SPELLINGS.map(|line| Scenario {
@@ -130,7 +189,217 @@ fn members() -> Vec<Scenario> {
     out
 }
 
+/// Each kind of page at each place of the path, for both commands.
+fn path_members() -> Vec<Scenario> {
+    let stop = |page, titled, late| Stop { page, titled, late };
+    let mut paths = Vec::new();
+    for late in [false, true] {
+        for page in PAGES {
+            paths.push([Some(stop(page, false, late)), None]);
+        }
+        paths.push([Some(stop(Page::Text, true, late)), None]);
+        let above = stop(Page::Tag, true, false);
+        for page in [Page::Empty, Page::Text] {
+            paths.push(path_of(above, Some(stop(page, false, late))));
+        }
+        // The second page is refused when the first is not there yet.
+        let absent = stop(Page::Absent, true, false);
+        paths.push(path_of(absent, Some(stop(Page::MovedAway, true, late))));
+    }
+    let of = |path, from_link| Scenario {
+        page: Page::Absent,
+        derived_id: true,
+        line: TITLE,
+        line_has_text: false,
+        line_has_child: true,
+        twice: false,
+        path,
+        from_link,
+    };
+    paths
+        .into_iter()
+        .flat_map(|path| [of(path, false), of(path, true)])
+        .collect()
+}
+
+impl Stop {
+    fn at_place(&self) -> bool {
+        !matches!(
+            self.page,
+            Page::Absent | Page::MovedAway | Page::EmptyMovedAway
+        )
+    }
+
+    fn content(&self, name: &str) -> String {
+        let title = if self.titled { name } else { "" };
+        match self.page {
+            Page::Text | Page::MovedAway => format!("{title}\nA sentence of the person."),
+            _ => title.to_string(),
+        }
+    }
+}
+
+/// One page of the path of a scenario, with its derived id.
+struct PathPage {
+    stop: Stop,
+    name: String,
+    id: String,
+    parent: String,
+}
+
+impl PathPage {
+    fn note(&self) -> String {
+        format!("{}-note", self.id)
+    }
+
+    async fn make(&self, session: &TestEnvironment) {
+        let text = |s: &str| Value::String(s.to_string());
+        if self.stop.page == Page::Absent {
+            return;
+        }
+        let parent = match self.stop.at_place() {
+            true => self.parent.as_str(),
+            false => "block:elsewhere",
+        };
+        let page = vec![
+            ("id", text(&self.id)),
+            ("parent_id", text(parent)),
+            ("content", text(&self.stop.content(&self.name))),
+            ("tags", Value::Array(vec![text("Page")])),
+        ];
+        prepare(session, "create", page).await;
+        if self.stop.page == Page::Child {
+            let note = vec![
+                ("id", text(&self.note())),
+                ("parent_id", text(&self.id)),
+                ("content", text("Own note")),
+            ];
+            prepare(session, "create", note).await;
+        }
+        if self.stop.at_place() {
+            finish(session, self.stop.page, &self.id).await;
+        }
+    }
+
+    /// What the store holds of this page, in the words of [`held`].
+    fn facts(&self, content: &str) -> Vec<String> {
+        if self.stop.page == Page::Absent {
+            return Vec::new();
+        }
+        let mut facts = vec![
+            format!("{} text {content:?}", self.id),
+            format!("{} tag Page", self.id),
+        ];
+        match self.stop.page {
+            Page::Tag => facts.push(format!("{} tag work", self.id)),
+            Page::Property => facts.push(format!("{} effort", self.id)),
+            Page::Child => facts.push(format!("{} under {}", self.note(), self.id)),
+            _ => {}
+        }
+        facts
+    }
+}
+
+/// Text, place, tags and effort of every row.
+async fn held(session: &TestEnvironment) -> BTreeSet<String> {
+    let rows = |sql: &'static str| async move { session.query_sql(sql).await.expect(sql) };
+    let mut out = BTreeSet::new();
+    for row in rows("SELECT id, parent_id, content, properties FROM block_raw").await {
+        let get = |key: &str| {
+            let text = row.get(key).and_then(|v| v.as_string());
+            text.unwrap_or_default().to_string()
+        };
+        let id = get("id");
+        out.insert(format!("{id} text {:?}", get("content")));
+        out.insert(format!("{id} under {}", get("parent_id")));
+        if format!("{:?}", row.get("properties")).contains("effort") {
+            out.insert(format!("{id} effort"));
+        }
+    }
+    for row in rows("SELECT block_id, tag FROM block_tags").await {
+        let get = |key: &str| {
+            let text = row.get(key).and_then(|v| v.as_string());
+            text.expect(key).to_string()
+        };
+        out.insert(format!("{} tag {}", get("block_id"), get("tag")));
+    }
+    out
+}
+
+fn ids(seen: &Seen) -> BTreeSet<String> {
+    seen.rows.iter().map(|[id, ..]| id.clone()).collect()
+}
+
+fn assert_holds(held: &BTreeSet<String>, wanted: &[String], what: &str) {
+    let gone: Vec<_> = wanted.iter().filter(|fact| !held.contains(*fact)).collect();
+    assert!(gone.is_empty(), "{what}: gone from the store: {gone:#?}");
+}
+
+/// The step runs as an agent, so the undo list holds only the command.
+async fn prepare(session: &TestEnvironment, op: &str, params: Vec<(&str, Value)>) {
+    let params = params.into_iter().map(|(k, v)| (Arc::from(k), v)).collect();
+    let agent = OpOrigin::Agent {
+        session_id: "prepare".to_string(),
+        tool_call_id: op.to_string(),
+    };
+    session
+        .engine()
+        .execute_operation(&EntityName::new("block"), op, params, agent)
+        .await
+        .expect("prepare the page");
+}
+
+/// What a file or a create does not carry into the page is written by an
+/// operation.
+async fn finish(session: &TestEnvironment, page: Page, id: &str) {
+    let text = |s: &str| Value::String(s.to_string());
+    let (op, mut params) = match page {
+        Page::Tag => (
+            "set_field",
+            vec![
+                ("field", text("tags")),
+                ("value", Value::Array(vec![text("Page"), text("work")])),
+            ],
+        ),
+        Page::Property => (
+            "set_field",
+            vec![("field", text("effort")), ("value", text("3"))],
+        ),
+        Page::MovedAway | Page::EmptyMovedAway => {
+            ("move_block", vec![("parent_id", text("block:elsewhere"))])
+        }
+        Page::Absent | Page::Empty | Page::Text | Page::Child => return,
+    };
+    params.push(("id", text(id)));
+    prepare(session, op, params).await;
+}
+
 impl Scenario {
+    fn path_pages(&self, n: usize) -> Vec<PathPage> {
+        let mut parent = "sentinel:no_parent".to_string();
+        let mut path = String::new();
+        let mut out = Vec::new();
+        for (stop, name) in self.path.iter().zip(["Area", "Sub"]) {
+            let Some(stop) = stop else { break };
+            let name = format!("{name}{n}");
+            path = match path.is_empty() {
+                true => name.clone(),
+                false => format!("{path}/{name}"),
+            };
+            let id = PageId::for_path(&path)
+                .expect("page id")
+                .as_str()
+                .to_string();
+            out.push(PathPage {
+                stop: *stop,
+                name,
+                id: id.clone(),
+                parent: std::mem::replace(&mut parent, id),
+            });
+        }
+        out
+    }
+
     fn page_id(&self, n: usize) -> String {
         if !self.derived_id {
             return format!("own-{n}");
@@ -171,38 +440,6 @@ impl Scenario {
             format!("#+ID: {}\n{body}", self.page_id(n)),
         ));
         files
-    }
-
-    /// What a file does not carry into the page is written by an operation.
-    async fn finish_page(&self, session: &TestEnvironment, n: usize) {
-        let text = |s: &str| Value::String(s.to_string());
-        let (op, params) = match self.page {
-            Page::Tag => (
-                "set_field",
-                vec![
-                    ("field", text("tags")),
-                    ("value", Value::Array(vec![text("Page"), text("work")])),
-                ],
-            ),
-            Page::Property => (
-                "set_field",
-                vec![("field", text("effort")), ("value", text("3"))],
-            ),
-            Page::MovedAway | Page::EmptyMovedAway => {
-                ("move_block", vec![("parent_id", text("block:elsewhere"))])
-            }
-            Page::Absent | Page::Empty | Page::Text | Page::Child => return,
-        };
-        let id = text(&format!("block:{}", self.page_id(n)));
-        let params = params
-            .into_iter()
-            .chain([("id", id)])
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
-        session
-            .execute_operation("block", op, params)
-            .await
-            .expect("prepare the page");
     }
 
     fn refused(&self) -> bool {
@@ -388,7 +625,7 @@ async fn check(rt: Arc<tokio::runtime::Runtime>, loro: bool, scenarios: &[Scenar
     for (n, scenario) in scenarios.iter().enumerate() {
         let what = format!("loro={loro} #{n} {scenario:?}");
         eprintln!("[turn-into-page] {what}");
-        let judged = AssertUnwindSafe(judge(&session, n, scenario, &what));
+        let judged = AssertUnwindSafe(judge(&session, n, scenario, loro, &what));
         if judged.catch_unwind().await.is_err() {
             reds.push(what);
         }
@@ -396,8 +633,140 @@ async fn check(rt: Arc<tokio::runtime::Runtime>, loro: bool, scenarios: &[Scenar
     assert!(reds.is_empty(), "red scenarios: {reds:#?}");
 }
 
-async fn judge(session: &TestEnvironment, n: usize, scenario: &Scenario, what: &str) {
-    scenario.finish_page(session, n).await;
+/// Run the command of a scenario with a path. Whatever it answers, each page
+/// of the path keeps its content; a refusal and an undo leave nothing behind.
+async fn judge_path(
+    session: &TestEnvironment,
+    n: usize,
+    scenario: &Scenario,
+    loro: bool,
+    what: &str,
+) {
+    let pages = scenario.path_pages(n);
+    let late = |page: &PathPage| loro && page.stop.late && page.stop.page != Page::Absent;
+    for page in pages.iter().filter(|page| !late(page)) {
+        page.make(session).await;
+    }
+    let before = seen(session).await;
+    for page in pages.iter().filter(|page| late(page)) {
+        page.make(session).await;
+    }
+    let could = history(session).await;
+    for page in pages.iter().filter(|page| late(page)) {
+        let sql = format!("SELECT id FROM block_raw WHERE id = '{}'", page.id);
+        let rows = session.query_sql(&sql).await.expect("read the page row");
+        assert!(rows.is_empty(), "{what}: SQL has the page already");
+    }
+
+    let names: Vec<_> = pages.iter().map(|page| page.name.as_str()).collect();
+    let path = names.join("/");
+    let (op, params) = match scenario.from_link {
+        true => ("create_page_from_link", vec![("target", path.clone())]),
+        false => (
+            "convert_block_to_page",
+            vec![
+                ("target", format!("block:line-{n}")),
+                ("destination_path", path.clone()),
+            ],
+        ),
+    };
+    let params = params
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), Value::String(v)))
+        .collect();
+    let outcome = session.execute_operation("block", op, params).await;
+
+    let now = seen(session).await;
+    let holds = held(session).await;
+    let as_made = |page: &PathPage| page.facts(&page.stop.content(&page.name));
+    let all_as_made: Vec<String> = pages.iter().flat_map(as_made).collect();
+    let mut there = ids(&before);
+    for page in pages.iter().filter(|page| late(page)) {
+        there.insert(page.id.clone());
+        if page.stop.page == Page::Child {
+            there.insert(page.note());
+        }
+    }
+    let nothing_left = |now: &Seen, holds: &BTreeSet<String>, what: &str| {
+        assert_holds(holds, &all_as_made, what);
+        assert_eq!(ids(now), there, "{what}: the blocks of the store");
+        let changed = difference(&before, now);
+        let lost: Vec<_> = changed.iter().filter(|c| c.starts_with('-')).collect();
+        assert!(lost.is_empty(), "{what}: lost {lost:#?}");
+        assert!(
+            pages.iter().any(late) || changed.is_empty(),
+            "{what}: changed {changed:#?}"
+        );
+    };
+    let refused = pages.iter().enumerate().find(|(i, page)| {
+        let has_page_below = pages.get(i + 1).is_some_and(|below| below.stop.at_place());
+        match page.stop.page {
+            Page::Absent => false,
+            // SQL shows the id free, or held at another place.
+            Page::MovedAway | Page::EmptyMovedAway => late(page),
+            Page::Empty => !page.stop.titled && has_page_below,
+            Page::Text | Page::Tag | Page::Property | Page::Child => !page.stop.titled,
+        }
+    });
+    match (outcome, refused) {
+        (Err(notice), Some((_, page))) => {
+            let what = format!("{what}: {notice:#}");
+            nothing_left(&now, &holds, &what);
+            assert_eq!(history(session).await, could, "{what}: the undo list");
+            assert!(
+                format!("{notice:#}").contains(&page.name),
+                "{what}: the notice names {}",
+                page.name
+            );
+        }
+        (Ok(()), None) => {
+            for page in &pages {
+                let content = match (page.stop.page, page.stop.titled) {
+                    (Page::Empty, false) => page.name.clone(),
+                    _ => page.stop.content(&page.name),
+                };
+                assert_holds(&holds, &page.facts(&content), what);
+            }
+            if pages
+                .iter()
+                .all(|p| p.stop.at_place() || p.stop.page == Page::Absent)
+            {
+                let mut wanted = there.clone();
+                for page in &pages {
+                    wanted.insert(page.id.clone());
+                    let place = format!("{} under {}", page.id, page.parent);
+                    assert_holds(&holds, &[place, format!("{} tag Page", page.id)], what);
+                }
+                if !scenario.from_link {
+                    let made = PageId::for_page_under(&path, scenario.line).expect("page id");
+                    let above = &pages.last().expect("a path has a page").id;
+                    assert_holds(&holds, &[format!("{} under {above}", made.as_str())], what);
+                    wanted.insert(made.as_str().to_string());
+                }
+                assert_eq!(ids(&now), wanted, "{what}: the blocks of the store");
+            }
+            if scenario.from_link {
+                assert_eq!(history(session).await, could, "{what}: the undo list");
+            } else {
+                undo(session, what).await;
+                let now = seen(session).await;
+                nothing_left(&now, &held(session).await, &format!("{what}: after undo"));
+            }
+        }
+        (outcome, refused) => {
+            assert_holds(&holds, &all_as_made, &format!("{what}: {outcome:?}"));
+            let refused = refused.map(|(_, page)| &page.name);
+            panic!("{what}: must refuse {refused:?}, got {outcome:?}");
+        }
+    }
+}
+
+async fn judge(session: &TestEnvironment, n: usize, scenario: &Scenario, loro: bool, what: &str) {
+    if scenario.path[0].is_some() {
+        return judge_path(session, n, scenario, loro, what).await;
+    }
+    let id = format!("block:{}", scenario.page_id(n));
+    finish(session, scenario.page, &id).await;
     let refused = scenario.refused();
     let has_child = scenario.line_has_child;
     command_and_back(session, n, scenario, refused, has_child, what).await;
@@ -429,6 +798,24 @@ fn each_kind_of_page_and_each_spelling_without_loro() {
     run(false, &members());
 }
 
+/// Holds the projection to SQL back, so that a page just made is late.
+fn hold_the_projection_back() {
+    // SAFETY: nextest gives each test a process, and no thread of a session
+    // runs yet.
+    unsafe { std::env::set_var("HOLON_TEST_PROJECTOR_LAG_MS", "600") };
+}
+
+#[test]
+fn each_kind_of_page_on_a_path_with_loro() {
+    hold_the_projection_back();
+    run(true, &path_members());
+}
+
+#[test]
+fn each_kind_of_page_on_a_path_without_loro() {
+    run(false, &path_members());
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 4,
@@ -439,8 +826,17 @@ proptest! {
     #[test]
     fn a_page_with_content_is_never_written_over(
         loro in any::<bool>(),
-        scenarios in proptest::collection::vec(scenario(), 3..8)
+        scenarios in proptest::collection::vec(scenario(no_path()), 3..8)
     ) {
+        run(loro, &scenarios);
+    }
+
+    #[test]
+    fn a_page_of_a_path_with_content_is_never_written_over(
+        loro in any::<bool>(),
+        scenarios in proptest::collection::vec(scenario(some_path()), 3..8)
+    ) {
+        hold_the_projection_back();
         run(loro, &scenarios);
     }
 }
