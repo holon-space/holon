@@ -51,6 +51,6 @@ run_checks() {
     # A check can be a function of the recipe.
     # shellcheck disable=SC2046 # one word per function
     export -f $(compgen -A function)
-    # The default must stay above the longest green run of a check: model-checking with no result in its cache.
+    # A time limit is higher than the longest green run of what it limits; here that is model-checking with an empty cache.
     exec ./scripts/side-by-side.py "${0##*/}" "$1" "${2:-14400}" "$side_by_side_rows" "${side_by_side_checks[@]}"
 }
