@@ -4,6 +4,8 @@ use futures::StreamExt;
 use futures_signals::signal::Mutable;
 use futures_signals::signal::SignalExt;
 use gpui::Entity;
+use gpui::EntityInputHandler;
+use gpui::Focusable;
 use gpui::ScrollHandle;
 use gpui::Subscription;
 use gpui::Task;
@@ -14,6 +16,8 @@ use gpui_component::input::Enter;
 use gpui_component::input::Input;
 use gpui_component::input::InputEvent;
 use gpui_component::input::InputState;
+use gpui_component::input::Redo;
+use gpui_component::input::Undo;
 use holon_api::Value;
 use holon_api::effect_id::ComposeId;
 use holon_api::render_types::OperationWiring;
@@ -22,6 +26,7 @@ use holon_frontend::ReactiveViewModel;
 use holon_frontend::operations::OperationIntent;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive_view_model::Outbox;
+use holon_frontend::reactive_view_model::PutBack;
 use holon_frontend::reactive_view_model::Refusal;
 use holon_frontend::reactive_view_model::SendAnswer;
 use holon_frontend::reactive_view_model::SendStrip;
@@ -40,7 +45,11 @@ pub struct InputBoxView {
     /// So many layouts of the input are still to be followed by a scroll to its
     /// caret, see `NEW_TEXT_LAYOUTS`.
     caret_unseen: u8,
+    undos: Vec<Swap>,
+    /// What undo took since the last act of the person, the newest last.
+    redos: Vec<Undone>,
     strips_scroll: ScrollHandle,
+    placeholder: String,
     bounds: crate::geometry::BoundsRegistry,
     draft: Mutable<String>,
     outbox: Mutable<Outbox>,
@@ -55,6 +64,43 @@ pub struct InputBoxView {
 /// The input scrolls to the line of its caret first, and only once that line is
 /// laid out to the row of the caret in it.
 const NEW_TEXT_LAYOUTS: u8 = 2;
+
+/// A refused message that went into the box or, undone, out of it. Each side
+/// has an `InputState` of its own: one undo history over both would group the
+/// move with the letters typed just before it.
+struct Swap {
+    put_back: PutBack,
+    /// The input that the box does not show now.
+    other: Entity<InputState>,
+}
+
+/// One undo that a redo takes back.
+enum Undone {
+    /// A step in the history of the input that the box showed then.
+    Own,
+    PutBack(Swap),
+}
+
+/// An input that holds `text`, the caret `after_caret` bytes before its end.
+fn new_input(
+    placeholder: &str,
+    text: &str,
+    after_caret: usize,
+    window: &mut Window,
+    cx: &mut gpui::Context<InputBoxView>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        let mut input = InputState::new(window, cx)
+            // Auto-grow (a multi-line mode) even for a single-line compose
+            // box: the box grows with the message, and the single-line
+            // shaper cannot represent a wrapped draft at all.
+            .auto_grow(1, 8)
+            .placeholder(placeholder.to_string())
+            .default_value(text.to_string());
+        input.set_cursor_offset(text.len() - after_caret, cx);
+        input
+    })
+}
 
 impl InputBoxView {
     // Renders from many independently-owned pieces of view state; grouping them
@@ -72,35 +118,8 @@ impl InputBoxView {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> Self {
-        let seed = draft.get_cloned();
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                // Auto-grow (a multi-line mode) even for a single-line compose
-                // box: the box grows with the message, and the single-line
-                // shaper cannot represent a wrapped draft at all.
-                .auto_grow(1, 8)
-                .placeholder(placeholder)
-                .default_value(&seed)
-        });
-
-        // Not `InputEvent::Change`: a composition (dead key, input method)
-        // notifies without that event, and its text is in the box too.
-        let follow = cx.observe(&input, |this, input, cx| {
-            let text = input.read(cx).value().to_string();
-            if *this.draft.lock_ref() != text {
-                this.draft.set(text);
-                this.caret_unseen = NEW_TEXT_LAYOUTS;
-                cx.notify();
-            }
-        });
-        // Reached only in `multiline` mode — the plain-Enter gesture is
-        // captured before `InputState` sees it (see `render`). There, Enter has
-        // already opened a new paragraph and only the secondary chord sends.
-        let press_enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if let InputEvent::PressEnter { secondary: true } = event {
-                this.submit(window, cx);
-            }
-        });
+        let input = new_input(&placeholder, &draft.get_cloned(), 0, window, cx);
+        let subscriptions = Self::follow(&input, window, cx);
 
         // The first item is the state the node already has, so a refusal that
         // came while there was no view is looked at here too.
@@ -114,10 +133,12 @@ impl InputBoxView {
                 let shown = this.update_in(cx, |this, window, cx| {
                     // `lock_mut` is a change by itself and wakes this loop.
                     if this.outbox.lock_ref().has_new_refusal() {
-                        let boxed = this.input.read(cx).value();
-                        let returned = this.outbox.lock_mut().return_to_box(&boxed);
-                        if let Some(text) = returned {
-                            this.set_text(&text, window, cx);
+                        // A text that comes in by itself would cut off what a
+                        // redo still brings back.
+                        let free = this.input.read(cx).value().is_empty() && this.redos.is_empty();
+                        let returned = this.outbox.lock_mut().return_to_box(free);
+                        if let Some(put_back) = returned {
+                            this.bring_back(put_back, window, cx);
                         }
                     }
                     cx.notify();
@@ -131,7 +152,10 @@ impl InputBoxView {
         Self {
             input,
             caret_unseen: NEW_TEXT_LAYOUTS,
+            undos: Vec::new(),
+            redos: Vec::new(),
             strips_scroll: ScrollHandle::new(),
+            placeholder,
             bounds,
             draft,
             outbox,
@@ -139,19 +163,114 @@ impl InputBoxView {
             services,
             submit_label,
             multiline,
-            _subscriptions: [follow, press_enter],
+            _subscriptions: subscriptions,
             _outbox_task: outbox_task,
         }
     }
 
-    /// Replace the whole text of the box, the caret at its end. Unlike
-    /// `InputState::set_value` this is an entry in the undo history, so an undo
-    /// never applies older edits to a text they were not made on.
-    fn set_text(&self, text: &str, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        self.input.update(cx, |input, cx| {
-            let all = 0..input.value().encode_utf16().count();
-            input.replace_text_in_range_silent(Some(all), text, window, cx);
+    fn follow(
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> [Subscription; 2] {
+        // Not `InputEvent::Change`: a composition (dead key, input method)
+        // notifies without that event, and its text is in the box too.
+        let follow = cx.observe(input, |this, _, cx| {
+            if this.take_text(cx) {
+                this.redos.clear();
+            }
         });
+        // Reached only in `multiline` mode — the plain-Enter gesture is
+        // captured before `InputState` sees it (see `render`). There, Enter has
+        // already opened a new paragraph and only the secondary chord sends.
+        let press_enter = cx.subscribe_in(input, window, |this, _, event, window, cx| {
+            if let InputEvent::PressEnter { secondary: true } = event {
+                this.submit(window, cx);
+            }
+        });
+        [follow, press_enter]
+    }
+
+    /// Bring the text of the input into the draft. Whether it was new.
+    fn take_text(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+        let text = self.input.read(cx).value().to_string();
+        let new = *self.draft.lock_ref() != text;
+        if new {
+            self.draft.set(text);
+            self.caret_unseen = NEW_TEXT_LAYOUTS;
+            cx.notify();
+        }
+        new
+    }
+
+    /// Show `input` in the box and return the one that was there.
+    fn swap_input(
+        &mut self,
+        input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Entity<InputState> {
+        let focused = self.input.focus_handle(cx).is_focused(window);
+        // A composition ends here; one left open would swallow the next letter
+        // when this input comes back.
+        self.input
+            .update(cx, |input, cx| input.unmark_text(window, cx));
+        self._subscriptions = Self::follow(&input, window, cx);
+        self.draft.set_neq(input.read(cx).value().to_string());
+        let left = std::mem::replace(&mut self.input, input);
+        if focused {
+            self.keep_typing(window, cx);
+        }
+        cx.notify();
+        left
+    }
+
+    fn bring_back(&mut self, put_back: PutBack, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        // The new text ends with the old one, so the caret keeps its place there.
+        let boxed = self.input.read(cx);
+        let after_caret = boxed.value().len() - boxed.cursor();
+        let input = new_input(&self.placeholder, &put_back.text, after_caret, window, cx);
+        let other = self.swap_input(input, window, cx);
+        self.caret_unseen = NEW_TEXT_LAYOUTS;
+        self.redos.clear();
+        self.undos.push(Swap { put_back, other });
+    }
+
+    /// Undo of "Put back", when the box is as that left it. Any other undo is
+    /// the input's own.
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let boxed = self.input.read(cx).value();
+        let Some(Swap { put_back, other }) =
+            self.undos.pop_if(|last| *last.put_back.text == *boxed)
+        else {
+            // Runs after the input's own undo and before `follow` hears of it,
+            // which would take the new text for an edit.
+            cx.defer_in(window, |this, _, cx| {
+                if this.take_text(cx) {
+                    this.redos.push(Undone::Own);
+                }
+            });
+            return;
+        };
+        self.outbox.lock_mut().undo_put_back(put_back.clone());
+        let other = self.swap_input(other, window, cx);
+        self.redos.push(Undone::PutBack(Swap { put_back, other }));
+        cx.stop_propagation();
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let Some(Undone::PutBack(Swap { put_back, other })) = self.redos.pop() else {
+            // As in `undo`.
+            cx.defer_in(window, |this, _, cx| {
+                this.take_text(cx);
+            });
+            return;
+        };
+        let boxed = self.input.read(cx).value();
+        let put_back = self.outbox.lock_mut().redo_put_back(put_back, &boxed);
+        let other = self.swap_input(other, window, cx);
+        self.undos.push(Swap { put_back, other });
+        cx.stop_propagation();
     }
 
     /// Fire the wired operation with the text of the box as `modified_param`.
@@ -162,8 +281,15 @@ impl InputBoxView {
         let Some(message) = self.outbox.lock_mut().send(&boxed) else {
             return;
         };
+        self.undos.clear();
+        self.redos.clear();
         self.strips_scroll.scroll_to_bottom();
-        self.set_text("", window, cx);
+        // Unlike `InputState::set_value` this is an entry in the undo history,
+        // so an undo never applies older edits to a text they were not made on.
+        self.input.update(cx, |input, cx| {
+            let all = 0..input.value().encode_utf16().count();
+            input.replace_text_in_range_silent(Some(all), "", window, cx);
+        });
 
         let mut params = self.wiring.descriptor.bound_params.clone();
         params.insert(
@@ -244,16 +370,16 @@ impl InputBoxView {
 }
 
 impl InputBoxView {
-    fn put_back(&self, id: &ComposeId, window: &mut Window, cx: &mut gpui::Context<Self>) {
+    fn put_back(&mut self, id: &ComposeId, window: &mut Window, cx: &mut gpui::Context<Self>) {
         let boxed = self.input.read(cx).value();
-        let text = self.outbox.lock_mut().put_back(id, &boxed);
-        if let Some(text) = text {
-            self.set_text(&text, window, cx);
+        let put_back = self.outbox.lock_mut().put_back(id, &boxed);
+        if let Some(put_back) = put_back {
+            self.bring_back(put_back, window, cx);
         }
         self.keep_typing(window, cx);
     }
 
-    fn dismiss(&self, id: &ComposeId, window: &mut Window, cx: &mut gpui::Context<Self>) {
+    fn dismiss(&mut self, id: &ComposeId, window: &mut Window, cx: &mut gpui::Context<Self>) {
         self.outbox.lock_mut().dismiss(id);
         self.keep_typing(window, cx);
     }
@@ -281,7 +407,7 @@ impl InputBoxView {
         tag: &'static str,
         label: &'static str,
         id: &ComposeId,
-        act: fn(&Self, &ComposeId, &mut Window, &mut gpui::Context<Self>),
+        act: fn(&mut Self, &ComposeId, &mut Window, &mut gpui::Context<Self>),
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let el_id = format!("{tag}#{}", id.as_str());
@@ -308,7 +434,11 @@ impl InputBoxView {
     ) -> AnyElement {
         let mut small = window.text_style();
         small.font_size = gpui::rems(0.75).into();
-        let six_lines = small.line_height_in_pixels(window.rem_size()) * 6.0;
+        // As the text element does it; `line_height_in_pixels` is a rounded one.
+        let line = small
+            .line_height
+            .to_pixels(small.font_size, window.rem_size());
+        let six_lines = window.pixel_snap(line) * 6.0;
         let (hue, saturation, alpha) = match strip.kind {
             SendStripKind::Sending => (0.0, 0.0, 0.5),
             SendStripKind::Unconfirmed => (0.11, 0.9, 0.9),
@@ -405,6 +535,9 @@ impl gpui::Render for InputBoxView {
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         let submit = self.tracked("input_box_submit", &view, submit);
         let mut root = div().w_full().flex().flex_row().items_end().gap(px(6.0));
+        root = root
+            .capture_action(cx.listener(Self::undo))
+            .capture_action(cx.listener(Self::redo));
         // Capture phase: an ancestor of the `InputState` element, so a
         // single-line compose box consumes Enter as SEND before the input can
         // insert a newline into the draft.

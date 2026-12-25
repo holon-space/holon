@@ -564,11 +564,24 @@ pub struct Outbox {
     on_its_way: Option<ComposedMessage>,
     /// Refused or not confirmed, oldest first. Only the person takes one out.
     kept: Vec<Kept>,
+    /// The entries of `kept` whose text went back into the box. They have no
+    /// strip, and an undo gives it back to them until the next send.
+    in_box: Vec<ComposeId>,
     /// The entry of `kept` whose refusal the box has not looked at yet.
     just_refused: Option<ComposeId>,
     /// The refused message whose text is back in the box. Sent again
     /// unchanged it is the same submission, so it keeps its id.
     returned: Option<(ComposedMessage, Refusal)>,
+}
+
+/// A refused message whose text goes back into the box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutBack {
+    pub id: ComposeId,
+    /// The new text of the whole box.
+    pub text: String,
+    /// What `Outbox::returned` was before.
+    returned_before: Option<(ComposedMessage, Refusal)>,
 }
 
 impl Outbox {
@@ -579,6 +592,9 @@ impl Outbox {
             return None;
         }
         self.just_refused = None;
+        let in_box = std::mem::take(&mut self.in_box);
+        self.kept
+            .retain(|kept| !in_box.contains(&kept.message().id));
         let message = match self.returned.take() {
             Some((message, _)) if message.text == text => message,
             _ => ComposedMessage {
@@ -611,30 +627,59 @@ impl Outbox {
         self.just_refused.is_some()
     }
 
-    /// The box looks at a new refusal: an empty box gets the text back, a box
-    /// with text leaves it in the strip.
-    pub fn return_to_box(&mut self, boxed: &str) -> Option<String> {
+    /// The box looks at a new refusal: a `free` box, one that holds nothing
+    /// and owes nothing to a redo, gets the text back. Any other box leaves it
+    /// in the strip.
+    pub fn return_to_box(&mut self, free: bool) -> Option<PutBack> {
         let id = self.just_refused.take()?;
-        if !boxed.is_empty() {
-            return None;
-        }
-        self.put_back(&id, boxed)
+        free.then(|| self.put_back(&id, ""))?
     }
 
-    /// The new text of a box that holds `boxed` when the refused message `id`
-    /// goes back into it. `None` when it is no longer kept: a double click acts
-    /// twice on a strip that the screen still shows.
-    pub fn put_back(&mut self, id: &ComposeId, boxed: &str) -> Option<String> {
-        let at = self.kept.iter().position(|kept| kept.message().id == *id)?;
-        let Kept::Refused(message, refusal) = self.kept.remove(at) else {
+    /// The refused message `id` goes back into a box that holds `boxed`.
+    /// `None` when it has no strip any more: a double click acts twice on a
+    /// strip that the screen still shows.
+    pub fn put_back(&mut self, id: &ComposeId, boxed: &str) -> Option<PutBack> {
+        let kept = self.in_strips().find(|kept| kept.message().id == *id)?;
+        let Kept::Refused(message, refusal) = kept.clone() else {
             panic!("an unconfirmed message may have arrived and is never put back");
         };
-        if !boxed.is_empty() {
-            return Some(format!("{}\n{boxed}", message.text));
+        self.in_box.push(id.clone());
+        let returned_before = self.returned.clone();
+        let text = if boxed.is_empty() {
+            let text = message.text.clone();
+            self.returned = Some((message, refusal));
+            text
+        } else {
+            format!("{}\n{boxed}", message.text)
+        };
+        Some(PutBack {
+            id: id.clone(),
+            text,
+            returned_before,
+        })
+    }
+
+    /// The message is in its strip again, as before `put_back`.
+    pub fn undo_put_back(&mut self, put_back: PutBack) {
+        self.in_box.retain(|id| *id != put_back.id);
+        self.returned = put_back.returned_before;
+    }
+
+    /// Do `put_back` again after its undo. A dismissed message has no strip to
+    /// leave, its text comes back into the box all the same.
+    pub fn redo_put_back(&mut self, put_back: PutBack, boxed: &str) -> PutBack {
+        let returned_before = self.returned.clone();
+        self.put_back(&put_back.id, boxed);
+        PutBack {
+            returned_before,
+            ..put_back
         }
-        let text = message.text.clone();
-        self.returned = Some((message, refusal));
-        Some(text)
+    }
+
+    fn in_strips(&self) -> impl Iterator<Item = &Kept> {
+        self.kept
+            .iter()
+            .filter(|kept| !self.in_box.contains(&kept.message().id))
     }
 
     pub fn dismiss(&mut self, id: &ComposeId) {
@@ -643,7 +688,7 @@ impl Outbox {
 
     /// What the box shows above itself, from top to bottom.
     pub fn strips(&self) -> Vec<SendStrip> {
-        let kept = self.kept.iter().map(|kept| match kept {
+        let kept = self.in_strips().map(|kept| match kept {
             Kept::Refused(message, refusal) => SendStrip {
                 kind: SendStripKind::Refused,
                 id: message.id.clone(),

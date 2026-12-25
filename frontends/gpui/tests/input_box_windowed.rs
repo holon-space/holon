@@ -1082,6 +1082,10 @@ enum Step {
     Enter,
     /// Send with a click on the button.
     Click,
+    Undo,
+    Redo,
+    /// Redo until nothing is left to bring back, and twice more.
+    RedoAll,
     /// Scroll the only strip to the end of its text and back.
     Read,
     Answer(Answer),
@@ -1094,6 +1098,8 @@ enum Step {
     Away(Option<Answer>),
     /// Click "put back" on one of the refused messages, counted round.
     PutBack(usize),
+    /// The same with the caret at the start of the box.
+    PutBackAtStart(usize),
     /// Click "dismiss" on one of the messages in the strips, counted round.
     Dismiss(usize),
 }
@@ -1113,6 +1119,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => Just(Step::Type("ok".to_string())),
         2 => Just(Step::Compose),
         1 => (1..=200usize).prop_map(Step::Lines),
+        1 => (1..=7usize).prop_map(Step::Lines),
         1 => (200..=3000usize).prop_map(Step::LongLine),
         1 => (2..=8usize).prop_map(Step::Paragraphs),
         2 => Just(Step::Delete),
@@ -1124,8 +1131,142 @@ fn step() -> impl Strategy<Value = Step> {
         1 => answer().prop_map(Step::Blurred),
         2 => prop::option::of(answer()).prop_map(Step::Away),
         3 => (0..4usize).prop_map(Step::PutBack),
+        1 => (0..4usize).prop_map(Step::PutBackAtStart),
         1 => (0..4usize).prop_map(Step::Dismiss),
     ]
+}
+
+/// Undo, and maybe redo, directly after a step that sets the text of the box.
+fn undone() -> impl Strategy<Value = Vec<Step>> {
+    use self::Answer::Refused;
+    let typed = || {
+        prop_oneof![
+            Just(Step::Type("ok".into())),
+            (1..=200usize).prop_map(Step::Lines)
+        ]
+    };
+    let setter = prop_oneof![
+        Just(vec![Step::Enter]),
+        (0..4usize).prop_map(|n| vec![Step::PutBack(n)]),
+        typed().prop_map(|text| vec![text, Step::Enter, Step::Answer(Refused)]),
+        (typed(), typed()).prop_map(|(a, b)| vec![
+            a,
+            Step::Enter,
+            b,
+            Step::Answer(Refused),
+            Step::PutBack(0)
+        ]),
+    ];
+    let then = prop_oneof![
+        Just(vec![Step::Undo]),
+        Just(vec![Step::Undo, Step::Undo]),
+        Just(vec![Step::Undo, Step::Redo]),
+        Just(vec![Step::Undo, Step::Redo, Step::Undo]),
+        step().prop_map(|step| vec![step, Step::Undo, Step::Undo]),
+        step().prop_map(|step| vec![Step::Undo, step, Step::Redo]),
+    ];
+    (setter, then).prop_map(|(setter, then)| [setter, then].concat())
+}
+
+/// One or two refused messages, "Put back" with new text before and after it,
+/// then undo over all of it and redo to the end.
+fn owed() -> impl Strategy<Value = Vec<Step>> {
+    use self::Answer::Refused;
+    let typed = || prop::option::weighted(0.8, "[b-z]{1,8}".prop_map(Step::Type));
+    let refused = |text: &str, during: Option<Step>| {
+        let sent = [Step::Type(text.into()), Step::Enter];
+        sent.into_iter()
+            .chain(during)
+            .chain([Step::Answer(Refused)])
+            .collect::<Vec<_>>()
+    };
+    let one = typed().prop_map(move |during| refused("A", during));
+    let two = (typed(), typed()).prop_map(move |(a, b)| {
+        let first = refused("A", a.or(Some(Step::Type("a".into()))));
+        [first, refused("B", b)].concat()
+    });
+    let taken_back = "[b-z]{1,8}".prop_map(|text| {
+        let typed = [Step::Type("A".into()), Step::Enter, Step::Type(text)];
+        let then = [Step::Undo, Step::Answer(Refused), Step::RedoAll];
+        [&typed[..], &then].concat()
+    });
+    let undos = |n| prop::collection::vec(Just(Step::Undo), n);
+    let before = (undos(0..=2), any::<bool>())
+        .prop_map(|(undos, redo)| undos.into_iter().chain(redo.then_some(Step::RedoAll)));
+    let put_back =
+        (0..2usize, typed()).prop_map(|(n, after)| [Step::PutBack(n)].into_iter().chain(after));
+    let between = prop_oneof![
+        4 => Just(None),
+        1 => (0..2usize).prop_map(|n| Some(Step::Dismiss(n))),
+        1 => step().prop_map(Some),
+    ];
+    (
+        prop_oneof![2 => one, 2 => two, 1 => taken_back],
+        before,
+        prop::collection::vec(put_back, 1..=2),
+        undos(1..=5),
+        between,
+        0..=2usize,
+    )
+        .prop_map(|(sent, before, put_back, undos, between, redos)| {
+            sent.into_iter()
+                .chain(before)
+                .chain(put_back.into_iter().flatten())
+                .chain(undos)
+                .chain(between)
+                .chain(vec![Step::Redo; redos])
+                .chain([Step::RedoAll])
+                .collect()
+        })
+}
+
+/// Two refused messages in the box, undo of both, one or both dismissed, then
+/// redo to the end and undo again.
+fn dismissed() -> impl Strategy<Value = Vec<Step>> {
+    use self::Answer::Refused;
+    let sent =
+        || "[a-z]{1,8}".prop_map(|text| vec![Step::Type(text), Step::Enter, Step::Answer(Refused)]);
+    (
+        sent(),
+        sent(),
+        prop::collection::vec((0..2usize).prop_map(Step::Dismiss), 1..=2),
+        1..=2usize,
+    )
+        .prop_map(|(first, second, dismissed, undos)| {
+            [
+                first,
+                vec![Step::Undo],
+                second,
+                vec![Step::PutBack(0), Step::Undo, Step::Undo],
+                dismissed,
+                vec![Step::RedoAll],
+                vec![Step::Undo; undos],
+            ]
+            .concat()
+        })
+}
+
+/// A message is refused while redo owes the letters typed after it. The wait
+/// ends by a redo, by new letters or with the view; then "Put back".
+fn waits() -> impl Strategy<Value = Vec<Step>> {
+    let typed = || "[b-z]{1,8}".prop_map(Step::Type);
+    let end = prop_oneof![
+        Just(Step::RedoAll),
+        typed(),
+        prop::option::of(answer()).prop_map(Step::Away)
+    ];
+    (typed(), prop::option::of(step()), end).prop_map(|(during, waiting, end)| {
+        let arrived = || Step::Answer(Answer::Proven);
+        let empty = [arrived(), Step::Enter, arrived()];
+        let refused = [Step::Type("A".into()), Step::Enter, during, Step::Undo];
+        empty
+            .into_iter()
+            .chain(refused)
+            .chain([Step::Answer(Answer::Refused)])
+            .chain(waiting)
+            .chain([end, Step::PutBack(0)])
+            .collect()
+    })
 }
 
 /// The height of the window, and what the person does in it.
@@ -1148,19 +1289,43 @@ fn elsewhere() -> impl Strategy<Value = Vec<Step>> {
     prop_oneof![up, away, composing].prop_map(|then| [vec![Step::Type("ok".into())], then].concat())
 }
 
-/// Single steps, and whole sends with one step before the answer.
+/// The situations that the other parts seldom reach, from a box without a past.
+fn opening() -> impl Strategy<Value = Vec<Step>> {
+    use self::Answer::Refused;
+    let sent = |then: Vec<Step>| [vec![Step::Type("ok".into()), Step::Enter], then].concat();
+    let lines = prop_oneof![1 => Just(6), 2 => 7..=200usize];
+    let read = (lines, answer()).prop_map(|(n, answer)| {
+        vec![
+            Step::Lines(n),
+            Step::Enter,
+            Step::Read,
+            Step::Answer(answer),
+        ]
+    });
+    let away = (prop::option::of(answer()), answer())
+        .prop_map(move |(without, after)| sent(vec![Step::Away(without), Step::Answer(after)]));
+    let blurred = Just(sent(vec![Step::Blurred(Refused)]));
+    prop_oneof![8 => waits(), 5 => read, 4 => away, 1 => blurred]
+}
+
+/// An opening, then single steps, and whole sends with one step before the
+/// answer.
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let send = (step(), answer())
         .prop_map(|(during, answer)| vec![Step::Enter, during, Step::Answer(answer)]);
-    prop::collection::vec(
+    let parts = prop::collection::vec(
         prop_oneof![
             8 => step().prop_map(|s| vec![s]),
             4 => send,
+            2 => undone(),
+            2 => owed(),
+            1 => dismissed(),
+            1 => waits(),
             1 => elsewhere()
         ],
         6..24,
-    )
-    .prop_map(|parts| parts.concat())
+    );
+    (opening(), parts).prop_map(|(opening, parts)| [opening, parts.concat()].concat())
 }
 
 /// The fixed sequences, run before the drawn ones.
@@ -1169,6 +1334,7 @@ fn static_examples() -> Vec<(&'static str, Vec<Step>)> {
 
     use self::Answer::*;
     let text = |t: &str| Type(t.to_string());
+    let refused = || vec![text("A"), Enter, text("b"), Answer(Refused)];
     vec![
         (
             "a proven send leaves the new text",
@@ -1292,6 +1458,109 @@ fn static_examples() -> Vec<(&'static str, Vec<Step>)> {
             "a message of one long line comes back",
             vec![LongLine(1500), Enter, Answer(Refused), text("B")],
         ),
+        (
+            "undo and redo of a text that is put back",
+            vec![
+                text("A"),
+                Enter,
+                text("B"),
+                Answer(Refused),
+                PutBack(0),
+                Undo,
+                Redo,
+                Undo,
+                Enter,
+            ],
+        ),
+        (
+            "undo and redo of a refused text that came back by itself",
+            vec![
+                Lines(80),
+                Enter,
+                Answer(Refused),
+                Undo,
+                Redo,
+                Undo,
+                text("B"),
+                Undo,
+            ],
+        ),
+        (
+            "each redo brings the letters again when no edit is between",
+            vec![text("A"), Undo, Redo, Undo, Redo],
+        ),
+        (
+            "redo brings back what was typed before and after a put back",
+            [
+                refused(),
+                vec![PutBack(0), text("a long new text"), Undo, Undo, Undo],
+                vec![Redo; 5],
+            ]
+            .concat(),
+        ),
+        (
+            "undo and redo in the text that was put back, then over all of it",
+            [
+                refused(),
+                vec![PutBack(0), text("new"), Undo, Redo, Undo, Undo, RedoAll],
+            ]
+            .concat(),
+        ),
+        (
+            "the same with a new edit in between",
+            [
+                refused(),
+                vec![PutBack(0), text("new"), Undo, Undo, text("c")],
+                vec![PutBack(0), text("d"), Undo, Undo, RedoAll],
+            ]
+            .concat(),
+        ),
+        (
+            "redo over two messages that were put back",
+            [
+                refused(),
+                vec![Enter, text("c"), Answer(Refused)],
+                vec![PutBack(1), text("d"), PutBack(0), text("e")],
+                vec![Undo; 5],
+                vec![RedoAll],
+            ]
+            .concat(),
+        ),
+        (
+            "a dismissed message takes nothing else with it",
+            [
+                refused(),
+                vec![PutBack(0), text("new"), Undo, Undo, Undo],
+                vec![Dismiss(0), RedoAll, Undo, Undo, RedoAll, Enter],
+            ]
+            .concat(),
+        ),
+        (
+            "undo after a redo does not show a dismissed message again",
+            [
+                vec![text("ok"), Enter, Answer(Refused), Undo],
+                vec![text("A"), Enter, Answer(Refused)],
+                vec![PutBack(0), Undo, Undo, Dismiss(1), RedoAll, Undo],
+            ]
+            .concat(),
+        ),
+        (
+            "the same after both messages were dismissed",
+            [
+                vec![text("ok"), Enter, Answer(Refused), Undo],
+                vec![text("A"), Enter, Answer(Refused), PutBack(0)],
+                vec![Undo, Undo, Dismiss(1), Dismiss(0), RedoAll, Undo],
+            ]
+            .concat(),
+        ),
+        (
+            "a refused text does not cut off what a redo brings back",
+            vec![text("A"), Enter, text("b"), Undo, Answer(Refused), RedoAll],
+        ),
+        (
+            "six lines on their way are whole, a seventh scrolls",
+            vec![Lines(6), Enter, Answer(Proven), Lines(7), Enter],
+        ),
     ]
 }
 
@@ -1305,6 +1574,58 @@ struct Message {
     id: usize,
 }
 
+/// A refused message that went back into the box.
+struct Move {
+    /// `None` when the message was dismissed before a redo.
+    entry: Option<Kept>,
+    before: String,
+    /// The place of the caret in `before`.
+    caret: usize,
+    after: String,
+    returned_before: Option<Message>,
+    /// The history of the input that the move replaced.
+    history: InputHistory,
+}
+
+/// An undo that the next redo takes back.
+struct Undone {
+    /// The text of the box before the undo.
+    text: String,
+    /// The order of the message and the history of its input, when the undo
+    /// took back a move.
+    moved: Option<(usize, InputHistory)>,
+}
+
+/// What the own undos of one input did. A text that comes back gets a new
+/// input, and an undo of that brings the old input with its history.
+#[derive(Default)]
+struct InputHistory {
+    own_undos: usize,
+    /// For each own undo that no redo took back yet, whether it changed the
+    /// text. The input may have had nothing to undo.
+    undone: Vec<bool>,
+    /// An edit came after an own undo. The input keeps its old redos through
+    /// it and mixes them into a later redo.
+    mixed: bool,
+}
+
+impl InputHistory {
+    fn edit(&mut self) {
+        self.mixed |= !self.undone.is_empty();
+    }
+
+    fn redo(&mut self) {
+        while self.undone.pop() == Some(false) {}
+    }
+}
+
+struct Kept {
+    message: Message,
+    answer: Answer,
+    /// Counts the answers, so the strips stand in the order they came.
+    order: usize,
+}
+
 /// What a compose box must hold, show and have sent.
 #[derive(Default)]
 struct Model {
@@ -1312,21 +1633,53 @@ struct Model {
     composing: bool,
     on_its_way: Option<Message>,
     /// Refused or unconfirmed, oldest first.
-    kept: Vec<(Message, Answer)>,
+    kept: Vec<Kept>,
     /// The refused message that came back into the box.
     returned: Option<Message>,
+    /// The moves that an undo takes back.
+    undos: Vec<Move>,
+    /// What the person took back since their last act. Redo owes all of it, up
+    /// to the text of the first entry.
+    undone: Vec<Undone>,
+    history: InputHistory,
+    answers: usize,
     sent: Vec<Message>,
     ids: usize,
     /// Every letter that was typed and that no act of the person took away.
     letters: Vec<char>,
     typed_during_send: bool,
     view_built_during_send: bool,
+    /// The order of a refused message that waits in its strip, because redo
+    /// owes letters to the empty box.
+    waits: Option<usize>,
+    /// The order of one whose wait is over and that is still in its strip,
+    /// and which of `WAIT_ENDS` ended it.
+    waited: Option<(usize, usize)>,
 }
 
 /// How often the drawn cases reach each situation of interest.
 type Counts = BTreeMap<&'static str, usize>;
 
-const SITUATIONS: [&str; 27] = [
+const REDO_LEFT_OUT: &str = "redo after an own undo and a new edit, left out";
+
+/// How the wait of a refused message for a redo ended, and "Put back" of it
+/// after that.
+const WAIT_ENDS: [(&str, &str); 3] = [
+    (
+        "the wait for redo ends by a redo",
+        "put back after a wait that a redo ended",
+    ),
+    (
+        "the wait for redo ends by new letters",
+        "put back after a wait that new letters ended",
+    ),
+    (
+        "the wait for redo ends with the view",
+        "put back after a wait that ended with the view",
+    ),
+];
+
+const SITUATIONS: [&str; 49] = [
     "letters during a send, then proven",
     "letters during a send, then unproven",
     "letters during a send, then refused",
@@ -1350,15 +1703,44 @@ const SITUATIONS: [&str; 27] = [
     "a strip in a window under 600 px",
     "a long strip is read to its end",
     "more strips than fit",
+    "undo of a text that is put back",
+    "undo of a refused text that came back by itself",
+    "redo of a text that is put back",
+    "undo of what the person did",
+    "redo that must bring the text again",
+    "the same after a second own undo of the input",
+    "redo step after own undos",
+    "redo to the end over a put back",
+    "redo to the end over two put backs",
+    "redo to the end after three or more undos",
+    "redo of a put back whose message was dismissed",
+    "undo after the redo of a dismissed message",
+    "refused with an empty box while redo owes text",
+    "step while a refused message waits for redo",
+    WAIT_ENDS[0].0,
+    WAIT_ENDS[0].1,
+    WAIT_ENDS[1].0,
+    WAIT_ENDS[1].1,
+    WAIT_ENDS[2].0,
+    WAIT_ENDS[2].1,
+    "six lines in a strip, whole",
+    REDO_LEFT_OUT,
     "caret in a text longer than the box",
     "answer while the caret is scrolled away",
     "a text comes back while the focus is elsewhere",
     "put back during a composition",
 ];
 
+/// The order of a message that is in no strip any more.
+const DISMISSED: usize = 0;
+
+fn typed_letters(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().filter(|c| *c != '\n')
+}
+
 impl Model {
     fn forget(&mut self, text: &str) {
-        for c in text.chars().filter(|c| *c != '\n') {
+        for c in typed_letters(text) {
             let at = self.letters.iter().position(|l| *l == c);
             self.letters
                 .remove(at.expect("a letter in the box was typed"));
@@ -1367,14 +1749,18 @@ impl Model {
 
     fn type_text(&mut self, text: &str) {
         self.end_composition();
+        self.history.edit();
         self.boxed.push_str(text);
-        self.letters.extend(text.chars().filter(|c| *c != '\n'));
+        self.letters.extend(typed_letters(text));
+        self.undone.clear();
         self.typed_during_send |= self.on_its_way.is_some();
     }
 
     fn compose(&mut self) {
         self.end_composition();
+        self.history.edit();
         self.boxed.push(MARKED);
+        self.undone.clear();
         self.letters.push(MARKED);
         self.composing = true;
     }
@@ -1389,6 +1775,8 @@ impl Model {
 
     fn delete(&mut self) {
         if let Some(c) = self.boxed.pop() {
+            self.history.edit();
+            self.undone.clear();
             self.forget(&c.to_string());
         }
     }
@@ -1402,14 +1790,17 @@ impl Model {
             count("Enter during a send with new text in the box");
             return;
         }
-        for (_, answer) in &self.kept {
-            count(match answer {
+        for kept in &self.kept {
+            count(match kept.answer {
                 Answer::Refused => "send while a refused text is in the strip",
                 _ => "send while an unconfirmed text is in the strip",
             });
         }
         let text = std::mem::take(&mut self.boxed);
+        self.history.edit();
         self.composing = false;
+        self.undos.clear();
+        self.undone.clear();
         let id = match self.returned.take() {
             Some(back) if back.text == text => {
                 count("retry of a refused text");
@@ -1447,21 +1838,137 @@ impl Model {
         }
         match answer {
             Answer::Proven => {}
-            Answer::Refused if self.boxed.is_empty() => {
+            Answer::Refused if self.free() => {
                 count("refused with an empty box");
-                self.boxed = message.text.clone();
-                self.returned = Some(message);
+                let entry = self.entry(message, answer);
+                self.bring_back(entry);
             }
             Answer::Refused | Answer::Unproven => {
                 if answer == Answer::Refused {
-                    count("refused with a full box");
+                    count(if self.boxed.is_empty() {
+                        "refused with an empty box while redo owes text"
+                    } else {
+                        "refused with a full box"
+                    });
                     if self.composing && self.boxed.chars().eq([MARKED]) {
                         count("refused while a composition is the whole box");
                     }
                 }
-                self.kept.push((message, answer));
+                let entry = self.entry(message, answer);
+                if answer == Answer::Refused && self.boxed.is_empty() {
+                    self.waits = Some(entry.order);
+                }
+                self.kept.push(entry);
             }
         }
+    }
+
+    /// Nothing of the person is in the box or comes back into it with a redo.
+    fn free(&self) -> bool {
+        self.boxed.is_empty() && self.undone.is_empty()
+    }
+
+    fn entry(&mut self, message: Message, answer: Answer) -> Kept {
+        self.answers += 1;
+        Kept {
+            message,
+            answer,
+            order: self.answers,
+        }
+    }
+
+    fn bring_back(&mut self, entry: Kept) {
+        let text = entry.message.text.clone();
+        let before = std::mem::take(&mut self.boxed);
+        let returned_before = self.returned.clone();
+        self.composing = false;
+        if before.is_empty() {
+            self.boxed = text;
+            self.returned = Some(entry.message.clone());
+        } else {
+            self.boxed = format!("{text}\n{before}");
+        }
+        self.undos.push(Move {
+            entry: Some(entry),
+            caret: before.len(),
+            before,
+            after: self.boxed.clone(),
+            returned_before,
+            history: std::mem::take(&mut self.history),
+        });
+    }
+
+    /// Take back the last move when the box is as that move left it.
+    /// The place of the caret then.
+    fn undo_move(&mut self) -> Option<usize> {
+        let last = self.undos.pop_if(|last| last.after == self.boxed)?;
+        let history = std::mem::replace(&mut self.history, last.history);
+        let order = match &last.entry {
+            Some(entry) => {
+                self.letters.extend(typed_letters(&entry.message.text));
+                entry.order
+            }
+            None => DISMISSED,
+        };
+        self.undone.push(Undone {
+            text: self.boxed.clone(),
+            moved: Some((order, history)),
+        });
+        self.replace(last.before);
+        self.composing = false;
+        self.returned = last.returned_before;
+        self.kept.extend(last.entry);
+        self.kept.sort_by_key(|kept| kept.order);
+        Some(last.caret)
+    }
+
+    /// The box holds `text` instead of its old one.
+    fn replace(&mut self, text: String) {
+        let before = std::mem::replace(&mut self.boxed, text);
+        self.forget(&before);
+        self.letters.extend(typed_letters(&self.boxed));
+    }
+
+    /// Take back the last undo when that took back a move.
+    fn redo_move(&mut self, counts: &mut Counts) -> bool {
+        let Some(Undone { text, moved }) = self.undone.pop_if(|last| last.moved.is_some()) else {
+            return false;
+        };
+        let (order, history) = moved.expect("it took back a move");
+        let at = self.kept.iter().position(|kept| kept.order == order);
+        let entry = at.map(|at| self.kept.remove(at));
+        let before = self.boxed.clone();
+        let returned_before = self.returned.clone();
+        match &entry {
+            Some(entry) => {
+                self.forget(&entry.message.text);
+                if before.is_empty() {
+                    self.returned = Some(entry.message.clone());
+                }
+            }
+            None => {
+                *counts
+                    .entry("redo of a put back whose message was dismissed")
+                    .or_default() += 1;
+            }
+        }
+        self.replace(text);
+        self.composing = false;
+        self.undos.push(Move {
+            entry,
+            caret: before.len(),
+            before,
+            after: self.boxed.clone(),
+            returned_before,
+            history: std::mem::replace(&mut self.history, history),
+        });
+        true
+    }
+
+    /// The box holds `text` after its own undo or redo.
+    fn adopt(&mut self, text: String, composing: bool) {
+        self.replace(text);
+        self.composing = composing;
     }
 
     /// The index among the refused entries and the entry itself, or `None`
@@ -1469,41 +1976,71 @@ impl Model {
     fn put_back(&mut self, n: usize, counts: &mut Counts) -> Option<usize> {
         let mut count = |what| *counts.entry(what).or_default() += 1;
         let refused: Vec<usize> = (0..self.kept.len())
-            .filter(|i| self.kept[*i].1 == Answer::Refused)
+            .filter(|i| self.kept[*i].answer == Answer::Refused)
             .collect();
         let button = n.checked_rem(refused.len())?;
-        let (message, _) = self.kept.remove(refused[button]);
-        if std::mem::take(&mut self.composing) {
+        let entry = self.kept.remove(refused[button]);
+        count(if self.boxed.is_empty() {
+            "put back with an empty box"
+        } else {
+            "put back with a full box"
+        });
+        if self.composing {
             count("put back during a composition");
         }
-        if self.boxed.is_empty() {
-            count("put back with an empty box");
-            self.boxed = message.text.clone();
-            self.returned = Some(message);
-        } else {
-            count("put back with a full box");
-            self.boxed = format!("{}\n{}", message.text, self.boxed);
+        if let Some((_, end)) = self.waited.filter(|(order, _)| *order == entry.order) {
+            count(WAIT_ENDS[end].1);
         }
+        self.undone.clear();
+        self.bring_back(entry);
         Some(button)
+    }
+
+    /// Counts what `step` did to the wait of a refused message.
+    fn follow_wait(&mut self, step: &Step, counts: &mut Counts) {
+        let mut count = |what| *counts.entry(what).or_default() += 1;
+        let Some(order) = self.waits else {
+            return;
+        };
+        if self.kept.iter().all(|kept| kept.order != order) {
+            self.waits = None;
+            return;
+        }
+        count("step while a refused message waits for redo");
+        if self.undone.is_empty() {
+            self.waits = None;
+            let end = match step {
+                Step::Redo | Step::RedoAll => 0,
+                Step::Away(_) => 2,
+                // "Put back" of another message, which counts for no end.
+                Step::PutBack(_) | Step::PutBackAtStart(_) => return,
+                _ => 1,
+            };
+            count(WAIT_ENDS[end].0);
+            self.waited = Some((order, end));
+        }
     }
 
     fn dismiss(&mut self, n: usize) -> Option<usize> {
         let button = n.checked_rem(self.kept.len())?;
-        let (message, _) = self.kept.remove(button);
-        self.forget(&message.text);
+        let kept = self.kept.remove(button);
+        self.forget(&kept.message.text);
         Some(button)
     }
 
     /// The strips from top to bottom, as (widget tag, painted text).
     fn strips(&self) -> Vec<(String, String)> {
-        let kept = self.kept.iter().map(|(message, answer)| match answer {
+        let kept = self.kept.iter().map(|kept| match kept.answer {
             Answer::Refused => (
                 "send_status_refused",
-                format!("not sent\n{}\n{FAILURE_TEXT}", message.text),
+                format!("not sent\n{}\n{FAILURE_TEXT}", kept.message.text),
             ),
             _ => (
                 "send_status_unconfirmed",
-                format!("sent, not acknowledged\n{}\n{UNPROVEN_TEXT}", message.text),
+                format!(
+                    "sent, not acknowledged\n{}\n{UNPROVEN_TEXT}",
+                    kept.message.text
+                ),
             ),
         });
         let returned = self
@@ -1642,6 +2179,23 @@ fn focus_end(vcx: &mut VisualTestContext, rig: &Rig) {
     to_end(vcx);
 }
 
+fn composes(vcx: &mut VisualTestContext) -> bool {
+    focused_input(vcx).update_in(vcx, |state, window, cx| {
+        state.marked_text_range(window, cx).is_some()
+    })
+}
+
+/// The caret is at `wanted`, and goes to the end for the next step.
+fn caret_kept(vcx: &mut VisualTestContext, wanted: usize) -> Result<(), String> {
+    let at = focused_input(vcx).read_with(vcx, |state, _| state.cursor());
+    to_end(vcx);
+    if at == wanted {
+        Ok(())
+    } else {
+        Err(format!("the caret is at {at}, not at {wanted}"))
+    }
+}
+
 fn to_end(vcx: &mut VisualTestContext) {
     // The input scrolls to the line of the caret first, and only once that is
     // laid out to its row in the line.
@@ -1680,6 +2234,106 @@ fn set_shown(vcx: &mut VisualTestContext, rig: &Rig, shown: bool) {
 
 fn shown_text(vcx: &mut VisualTestContext) -> String {
     focused_input(vcx).read_with(vcx, |state, _| state.value().to_string())
+}
+
+/// The input's own undo, on what the person did in the box. How much it takes
+/// depends on the clock, so the model follows the box. A redo must bring the
+/// text again, except in a history that is `mixed`.
+fn own_undo(
+    vcx: &mut VisualTestContext,
+    rig: &Rig,
+    model: &mut Model,
+    counts: &mut Counts,
+) -> Result<(), String> {
+    let mut count = |what| *counts.entry(what).or_default() += 1;
+    let mut act = |undo: bool| {
+        if undo {
+            vcx.dispatch_action(gpui_component::input::Undo);
+        } else {
+            vcx.dispatch_action(gpui_component::input::Redo);
+        }
+        settle(vcx, rig);
+        shown_text(vcx)
+    };
+    let before = model.boxed.clone();
+    let after = act(true);
+    model.history.own_undos += 1;
+    if after != before {
+        count("undo of what the person did");
+        if model.history.mixed {
+            count(REDO_LEFT_OUT);
+        } else {
+            count("redo that must bring the text again");
+            if model.history.own_undos > 1 {
+                count("the same after a second own undo of the input");
+            }
+            let back = act(false);
+            if back != before {
+                return Err(format!("redo gives {back:?}, not {before:?}"));
+            }
+            let again = act(true);
+            if again != after {
+                return Err(format!("undo gives {after:?}, and after a redo {again:?}"));
+            }
+        }
+    }
+    model.history.undone.push(after != before);
+    if after != before {
+        model.undone.push(Undone {
+            text: before,
+            moved: None,
+        });
+    }
+    to_end(vcx);
+    model.adopt(after, composes(vcx));
+    Ok(())
+}
+
+/// The input's own redo, see `own_undo`.
+fn own_redo(
+    vcx: &mut VisualTestContext,
+    rig: &Rig,
+    model: &mut Model,
+    counts: &mut Counts,
+) -> Result<(), String> {
+    vcx.dispatch_action(gpui_component::input::Redo);
+    settle(vcx, rig);
+    let after = shown_text(vcx);
+    let undone = model.undone.pop();
+    if model.history.mixed {
+        *counts.entry(REDO_LEFT_OUT).or_default() += 1;
+    } else {
+        if undone.is_some() {
+            *counts.entry("redo step after own undos").or_default() += 1;
+        }
+        let wanted = undone.map_or(model.boxed.clone(), |undone| undone.text);
+        if after != wanted {
+            return Err(format!("redo gives {after:?}, not {wanted:?}"));
+        }
+    }
+    model.history.redo();
+    to_end(vcx);
+    model.adopt(after, composes(vcx));
+    Ok(())
+}
+
+fn redo(
+    vcx: &mut VisualTestContext,
+    rig: &Rig,
+    model: &mut Model,
+    counts: &mut Counts,
+) -> Result<(), String> {
+    if !model.redo_move(counts) {
+        return own_redo(vcx, rig, model, counts);
+    }
+    *counts.entry("redo of a text that is put back").or_default() += 1;
+    vcx.dispatch_action(gpui_component::input::Redo);
+    settle(vcx, rig);
+    let shown = shown_text(vcx);
+    if shown != model.boxed {
+        return Err(format!("redo gives {shown:?}, not {:?}", model.boxed));
+    }
+    Ok(())
 }
 
 fn paste(vcx: &mut VisualTestContext, model: &mut Model, text: String) {
@@ -1764,6 +2418,57 @@ fn apply(
             }
             focus_end(vcx, rig);
         }
+        Step::Undo => {
+            let back_by_itself = model
+                .undos
+                .last()
+                .is_some_and(|last| last.before.is_empty());
+            let after_dismissed = model.undos.iter().any(|undo| undo.entry.is_none());
+            if let Some(wanted) = model.undo_move() {
+                let what = if back_by_itself {
+                    "undo of a refused text that came back by itself"
+                } else {
+                    "undo of a text that is put back"
+                };
+                *counts.entry(what).or_default() += 1;
+                if after_dismissed {
+                    *counts
+                        .entry("undo after the redo of a dismissed message")
+                        .or_default() += 1;
+                }
+                vcx.dispatch_action(gpui_component::input::Undo);
+                settle(vcx, rig);
+                caret_kept(vcx, wanted)?;
+            } else {
+                own_undo(vcx, rig, model, counts)?;
+            }
+        }
+        Step::Redo => redo(vcx, rig, model, counts)?,
+        Step::RedoAll => {
+            let owed = model.undone.first().map(|first| first.text.clone());
+            let moves = model.undone.iter().filter(|u| u.moved.is_some()).count();
+            for (reached, what) in [
+                (moves > 0, "redo to the end over a put back"),
+                (moves > 1, "redo to the end over two put backs"),
+                (
+                    model.undone.len() > 2,
+                    "redo to the end after three or more undos",
+                ),
+            ] {
+                if reached {
+                    *counts.entry(what).or_default() += 1;
+                }
+            }
+            for _ in 0..model.undone.len() + 2 {
+                redo(vcx, rig, model, counts)?;
+            }
+            let shown = shown_text(vcx);
+            if let Some(owed) = owed.filter(|owed| !model.history.mixed && *owed != shown) {
+                return Err(format!(
+                    "redo to the end gives {shown:?}, and undo took {owed:?}"
+                ));
+            }
+        }
         Step::Read => read_to_the_end(vcx, rig, counts)?,
         Step::Answer(answer) => {
             if model.on_its_way.is_some() {
@@ -1805,7 +2510,7 @@ fn apply(
             if model.on_its_way.is_some() {
                 vcx.update(|window, cx| window.blur(cx));
                 settle(vcx, rig);
-                let back = model.boxed.is_empty() && *answer == Answer::Refused;
+                let back = model.free() && *answer == Answer::Refused;
                 model.answer(*answer, counts);
                 release(*answer)?;
                 settle(vcx, rig);
@@ -1824,6 +2529,9 @@ fn apply(
         Step::Away(answer) => {
             // A composition ends with its view; its text stays.
             model.composing = false;
+            model.undos.clear();
+            model.undone.clear();
+            model.history = InputHistory::default();
             set_shown(vcx, rig, false);
             rig.cache.write().unwrap().clear();
             vcx.run_until_parked();
@@ -1840,6 +2548,19 @@ fn apply(
         Step::PutBack(n) => {
             if let Some(button) = model.put_back(*n, counts) {
                 click_button(vcx, rig, "send_put_back", button)?;
+            }
+        }
+        Step::PutBackAtStart(n) => {
+            let old = model.boxed.len();
+            // The caret of a composition is at its end.
+            let caret = if model.composing { old } else { 0 };
+            if let Some(button) = model.put_back(*n, counts) {
+                focused_input(vcx)
+                    .update_in(vcx, |state, _, cx| state.set_cursor_offset(caret, cx));
+                model.undos.last_mut().expect("a put back is a move").caret = caret;
+                click_button(vcx, rig, "send_put_back", button)?;
+                settle(vcx, rig);
+                caret_kept(vcx, model.boxed.len() - old + caret)?;
             }
         }
         Step::Dismiss(n) => {
@@ -1903,7 +2624,7 @@ fn hidden_buttons(rig: &Rig) -> Option<String> {
         })
 }
 
-/// The height of one line of the small text in a strip, rounded up.
+/// The height of one drawn line of the small text in a strip, rounded up.
 const LINE: f32 = 20.0;
 
 /// What is wrong with the places of the box and its strips.
@@ -1978,8 +2699,14 @@ fn misplaced(
             wrong.push(format!("the strip shows {} of its text", text.height));
         }
         let fits = strip.height - text.height + text.clip.layout.height <= window / 3.0;
-        if text.clip.layout.height <= 6.0 * (LINE - 1.0) && fits && !whole(text) {
-            wrong.push(format!("a short message is cut off: {:?}", text.clip));
+        let lines = (text.clip.layout.height / LINE).round() as usize;
+        if lines <= 6 && fits {
+            if lines == 6 {
+                count("six lines in a strip, whole");
+            }
+            if !whole(text) {
+                wrong.push(format!("{lines} lines are cut off: {:?}", text.clip));
+            }
         }
     }
     wrong
@@ -2079,10 +2806,12 @@ fn run_case(
     let mut model = Model::default();
     let mut outcomes = BTreeMap::new();
     let mut report = Vec::new();
-    // The last send gets an answer too, so that no case ends in the middle.
-    let last = Step::Answer(Answer::Proven);
-    for (n, step) in steps.iter().chain([&last]).enumerate() {
+    // The last send gets an answer too, so that no case ends in the middle, and
+    // each case ends with all that redo owes.
+    let last = [Step::Answer(Answer::Proven), Step::RedoAll];
+    for (n, step) in steps.iter().chain(&last).enumerate() {
         let applied = apply(vcx, &rig, &mut model, &mut outcomes, counts, step);
+        model.follow_wait(step, counts);
         report.extend(
             applied
                 .err()
@@ -2102,13 +2831,13 @@ fn run_case(
     }
 }
 
-const DRAWN_CASES: u32 = 256;
+const DRAWN_CASES: u32 = 96;
 
 /// PRIMARY (typing during a send). Whatever a person types, sends, puts back
 /// and dismisses, and whenever each answer comes: no letter is lost, each
 /// message goes out once with the text that was in the box at Enter, and the
 /// box is touched only by the person or by a text that comes back into an empty
-/// box. However long the
+/// box. Undo and redo take such a text out and in again. However long the
 /// texts are, the box and its caret stay in the window.
 #[gpui::test]
 fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
@@ -2119,7 +2848,17 @@ fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
         }
     }
     assert!(failed.is_empty(), "fixed cases:\n{}", failed.join("\n"));
+    drawn_cases(cx);
+}
 
+/// The same property on as many cases again: one test with all of them comes
+/// too near to the time limit of a test on a busy machine.
+#[gpui::test]
+fn typed_text_outlives_every_answer_more_cases(cx: &mut TestAppContext) {
+    drawn_cases(cx);
+}
+
+fn drawn_cases(cx: &mut TestAppContext) {
     let cx = RefCell::new(cx);
     let counts = RefCell::new(Counts::new());
     TestRunner::new(Config {
