@@ -230,26 +230,13 @@ fn lines_of(log: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Waits until each started run has ended and nothing new starts for
-/// `quiet` looks, 50 ms apart.
-async fn at_rest(log: &Path, quiet: usize) -> Vec<String> {
-    let mut seen = Vec::new();
-    let mut still = 0;
-    for _ in 0..600 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let now = lines_of(log);
-        let of = |word: &str| now.iter().filter(|l| l.starts_with(word)).count();
-        still = if now == seen && of("start") == of("end") {
-            still + 1
-        } else {
-            0
-        };
-        seen = now;
-        if still == quiet {
-            return seen;
-        }
-    }
-    panic!("the runs do not come to rest: {seen:#?}");
+/// Asks the command until no run goes and none is owed, then reads the log.
+async fn at_rest(command: &PostWriteCommand, log: &Path) -> Vec<String> {
+    command.finish(Duration::from_secs(30)).await;
+    let lines = lines_of(log);
+    let of = |word: &str| lines.iter().filter(|l| l.starts_with(word)).count();
+    assert_eq!(of("start"), of("end"), "a run still goes: {lines:#?}");
+    lines
 }
 
 /// Each path once, in the order of its last write.
@@ -339,7 +326,7 @@ proptest! {
                     at_quit = Some(lines_of(&log));
                 }
             }
-            (at_rest(&log, 8).await, at_quit, notices.seen())
+            (at_rest(&command, &log).await, at_quit, notices.seen())
         });
         if let Some(lines) = at_quit {
             let last = lines.last().expect("a write");
@@ -433,7 +420,7 @@ async fn jj_new_after_each_write_never_puts_older_bytes_back() {
         log = log.display(),
         config = config.display(),
     );
-    let (controller, _, _) = vault(&root, &command);
+    let (controller, command, _) = vault(&root, &command);
 
     let mut older = Vec::new();
     let mut look = |when: String, newest: &[usize; PAGES]| {
@@ -454,7 +441,7 @@ async fn jj_new_after_each_write_never_puts_older_bytes_back() {
             controller.run_post_write_hook(&page(n));
             look(format!("burst {burst}, after page {n}"), &newest);
         }
-        lines = at_rest(&log, 3).await;
+        lines = at_rest(&command, &log).await;
         look(format!("at rest after burst {burst}"), &newest);
     }
     let failed = lines
