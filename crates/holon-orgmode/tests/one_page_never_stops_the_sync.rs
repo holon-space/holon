@@ -372,6 +372,8 @@ struct Page {
     taken_in: usize,
     /// The new name that Holon took back while its title of the page stayed.
     undone_name: Option<PathBuf>,
+    /// The text the file had after the last start of Holon.
+    at_start: String,
 }
 
 fn page_id(n: usize) -> String {
@@ -426,6 +428,10 @@ async fn boot(v: &mut Vault, fs: &Arc<CountedReads>) {
         .await
         .expect("finish the scan");
     v.controller.materialize_missing_page_files().await.unwrap();
+    v.controller
+        .re_render_all_tracked(&HashSet::new())
+        .await
+        .unwrap();
 }
 
 /// The file changed; false when Holon refused its text.
@@ -820,9 +826,49 @@ impl Page {
         }
         fs.fails.lock().unwrap().clear();
         poll(v).await;
+        if while_closed && self.follow_left_file(v) {
+            return;
+        }
         if known != self.on_disk {
             self.saved(v, saved, before);
         }
+    }
+
+    /// The page may have two files, see [`follow_title`](Self::follow_title). A
+    /// start at which its own file gives no answer takes the other one; the
+    /// text of the page is in a copy, and a notice names the file it had.
+    fn follow_left_file(&mut self, v: &Vault) -> bool {
+        let in_holon = v.store.lock().unwrap()[&self.child()].content.clone();
+        let line = format!("* {in_holon}\n");
+        let left = self.old_paths.iter().find_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            text.contains(&line).then(|| (path.clone(), text))
+        });
+        let Some((left, text)) = left.filter(|_| in_holon != self.words) else {
+            return false;
+        };
+        let copies = self.copies().concat();
+        assert!(
+            copies.contains(&self.words),
+            "{:?} is lost: the copies {copies:?}",
+            self.words
+        );
+        let own = std::mem::replace(&mut self.path, left);
+        let notices = v.disclosures.calls();
+        assert!(
+            notices.iter().any(|n| is_about(n, own.to_str().unwrap())),
+            "no notice for the file {own:?}: {notices:?}"
+        );
+        let file = std::fs::read_to_string(&own).unwrap();
+        assert_eq!(file, self.on_disk, "Holon wrote over the user's text");
+        self.old_paths.push(own);
+        self.on_disk = text;
+        self.words = in_holon;
+        self.base = self.words.clone();
+        self.refused = false;
+        self.unconfirmed = false;
+        self.owes = false;
+        true
     }
 
     /// The page and its file have one text now: the one of Holon or the one
@@ -1068,7 +1114,9 @@ impl Page {
         for _ in 0..POLLS {
             poll(v).await;
         }
-        if fails == Answer::NoRead {
+        // Nothing waits for a file that has the text of the page.
+        let waits = self.refused || !self.has_words_of_holon();
+        if fails == Answer::NoRead && waits {
             open_stall(v, &self.path).expect("no notice for a file that gives no answer");
         }
         fs.fails.lock().unwrap().clear();
@@ -1207,6 +1255,10 @@ impl Page {
         }
     }
 
+    fn has_words_of_holon(&self) -> bool {
+        self.on_disk.contains(&format!("* {}\n", self.words))
+    }
+
     fn has_text_of_another_page(&self) -> bool {
         self.refused && !self.on_disk.contains(self.id.id())
     }
@@ -1263,7 +1315,7 @@ impl Page {
         }
         if !self.is_line {
             assert!(
-                self.on_disk.contains(&format!("* {}\n", self.words))
+                self.has_words_of_holon()
                     || self.foreign
                     || (self.refused && v.disclosures.calls().iter().any(|n| self.is_named_in(n))),
                 "Holon has {:?}, the file of the page has {}",
@@ -1500,6 +1552,7 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
             saved_as_line: Vec::new(),
             taken_in: 0,
             undone_name: None,
+            at_start: String::new(),
         };
         page.save(&mut v, n, Text::Line(0)).await;
         pages.push(page);
@@ -1539,6 +1592,7 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 Step::SaveUnderNewName(p, _, OldName::GoneThenMoved)
                     if leave_out_known_loss
                         && (pages[p].taken_in != fs.starts()
+                            || pages[p].on_disk == pages[p].at_start
                             || pages[p].owes && !pages[p].is_line) => {}
                 Step::SaveUnderNewName(p, w, old) => {
                     pages[p].save_under_new_name(&mut v, p, w, old).await
@@ -1597,6 +1651,7 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
         if fs.starts() != starts {
             for page in &mut pages {
                 page.follow_undone_name(&v);
+                page.at_start = page.on_disk.clone();
             }
         }
         for page in &mut pages {
@@ -1957,6 +2012,19 @@ fn a_file_moved_while_an_edit_waits_keeps_the_edit() {
     }
 }
 
+/// The same when Holon took a text since its start, and the file has the text
+/// of the start again.
+#[test]
+#[ignore = "known red: #2397"]
+fn a_file_moved_with_the_text_of_the_start_keeps_its_line() {
+    check(&[
+        Step::Restart,
+        Step::Save(0, Text::Line(1)),
+        Step::Save(0, Text::Line(0)),
+        Step::SaveUnderNewName(0, 0, OldName::GoneThenMoved),
+    ]);
+}
+
 /// The same when the page was a line since the start, and its file was saved.
 #[test]
 #[ignore = "known red: #2397"]
@@ -1968,6 +2036,69 @@ fn a_file_moved_after_a_restart_and_a_line_keeps_its_line() {
             Step::Save(0, Text::Line(words)),
             Step::MakePage(0),
             Step::SaveUnderNewName(0, 0, OldName::GoneThenMoved),
+        ]);
+    }
+}
+
+/// The file of a page again has the text of the page already, so no notice says
+/// that the page waits for it. With an edit in Holon there is one.
+#[test]
+fn a_page_again_whose_file_gives_no_answer_waits_only_with_an_edit() {
+    for edit in [None, Some(Step::Edit(0, 1))] {
+        let steps = [
+            Some(Step::EditUnanswered(0, Answer::NoStat)),
+            Some(Step::MakeLine(0)),
+            edit,
+            Some(Step::MakePageUnanswered(0, Answer::NoRead)),
+        ];
+        check(&steps.into_iter().flatten().collect::<Vec<_>>());
+    }
+}
+
+/// An edit waits for a file that gives no answer when Holon stops. The file
+/// gives none at the next start either, and then it does.
+#[tokio::test]
+async fn an_edit_that_waits_over_a_start_is_in_the_file() {
+    for at_start in [None, Some(Answer::NoRead), Some(Answer::NoStat)] {
+        let mut v = vault();
+        let fs = Arc::new(CountedReads::default());
+        v.controller = v.restart_over(fs.clone());
+        let row = page_row(0);
+        v.put(row.clone());
+        let path = v.path.with_file_name("Old0.org");
+        std::fs::write(&path, text(0, Text::Line(0))).unwrap();
+        assert!(read(&mut v, &path).await, "the page is refused");
+        let fails = |answer| fs.fails.lock().unwrap().insert(path.clone(), answer);
+        fails(Answer::NoRead);
+        let child = EntityUri::block(&format!("{}c", row.id.id()));
+        let waits = "an edit that waits";
+        v.store.lock().unwrap().get_mut(&child).unwrap().content = waits.into();
+        v.controller
+            .re_render_all_tracked(&HashSet::new())
+            .await
+            .unwrap();
+        fs.fails.lock().unwrap().clear();
+        at_start.map(fails);
+        boot(&mut v, &fs).await;
+        poll(&mut v).await;
+        fs.fails.lock().unwrap().clear();
+        poll(&mut v).await;
+        let file = std::fs::read_to_string(&path).unwrap();
+        let notices = v.disclosures.calls();
+        assert!(file.contains(waits), "{at_start:?}: {file}, {notices:#?}");
+    }
+}
+
+/// A page has two files, and its own gives no answer at a start: Holon takes
+/// the text of the other one, and the text it had is in a copy.
+#[test]
+fn a_start_without_the_file_of_a_page_takes_its_other_file() {
+    for saved in [Text::Unreadable, Text::Line(2)] {
+        check(&[
+            Step::MakeLine(1),
+            Step::SaveUnderNewName(1, 1, OldName::Moved),
+            Step::MakePageUnanswered(1, Answer::NoStat),
+            Step::SavedWhileClosed(1, saved, Answer::NoStat),
         ]);
     }
 }
