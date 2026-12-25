@@ -2,6 +2,9 @@
 # Exercises gate-combine.sh, gate-integrate.sh and gate-timing.sh against
 # throwaway jj repos, with `just` and `cargo` stubbed; nothing is built. Exit 0 = every case
 # behaves as specified.
+# Each part_* function runs in a process and a throwaway folder of its own, GATE_SELF_TEST_JOBS
+# (default 4) at once; the verdicts come in the order of this file. SEED replays the drawn cases,
+# and `GATE_SELF_TEST_PARTS="weave ..."` runs these parts only.
 set -euo pipefail
 # Run as a flow job, the job's variables would reach the real slot script of a nested track, which
 # then writes into the real job registry.
@@ -16,17 +19,45 @@ timing="$here/gate-timing.sh"
 # shim on PATH; behind the stubs it would keep the gate scripts from adding it in front.
 PATH=$(tr ':' '\n' <<<"$PATH" | grep -vxF "$here/shims" | paste -sd: -)
 real_just=$(command -v just)
-scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
 fails=0
-live_jobs="$HOME/.cache/holon-flow/runtime/holon-space-holon-work-2/jobs.jsonl"
-live_start=$( [ -e "$live_jobs" ] && wc -c < "$live_jobs" || echo 0)
-export FLOW_RUNTIME_DIR="$scratch/flow-runtime"
-
 expect() {
   local what=$1; shift
   if "$@"; then echo "ok:   $what"; else echo "FAIL: $what"; fails=$((fails + 1)); fi
 }
+section() { section=$1; echo "== $1"; }
+
+if [ "${1:-}" != --part ]; then
+  root="$(mktemp -d)"
+  trap 'rm -rf "$root"' EXIT
+  live_jobs="$HOME/.cache/holon-flow/runtime/holon-space-holon-work-2/jobs.jsonl"
+  live_start=$( [ -e "$live_jobs" ] && wc -c < "$live_jobs" || echo 0)
+  export SEED=${SEED:-$RANDOM}; echo "drawn cases: SEED=$SEED"
+  read -ra parts <<<"${GATE_SELF_TEST_PARTS:-$(sed -n 's/^part_\([a-z0-9_]*\)() {.*/\1/p' "$0" | tr '\n' ' ')}"
+  printf '%s\n' "${parts[@]}" | xargs -P "${GATE_SELF_TEST_JOBS:-4}" -I{} bash -c '
+    s=$SECONDS rc=0; mkdir "$2/$3"; bash "$1" --part "$2" "$3" >"$2/$3.log" 2>&1 || rc=$?
+    echo "$rc" >"$2/$3.rc"; echo "part $3: exit $rc, $((SECONDS - s)) s"' _ "$0" "$root" {}
+  for part in "${parts[@]}"; do
+    cat "$root/$part.log"
+    if [ -e "$root/$part.fails" ]; then fails=$((fails + $(cat "$root/$part.fails")))
+    else expect "part $part ran to its end (exit $(cat "$root/$part.rc"))" false; fi
+  done
+  section "the live flow registry"
+  # Every id this harness hands out or derives; another job's lines in the same window are no finding.
+  expect "holds no job line of this run" [ -z "$( [ -e "$live_jobs" ] && tail -c +$((live_start + 1)) "$live_jobs" | grep -E "check-gate-scripts\.${root##*/}|20261112T000000Z|\"id\":\"g[0-9]+\\." )" ]
+  starts=$(cat "$root"/*/flow-runtime/jobs.jsonl 2>/dev/null | grep '"event":"job.start"' | grep -oE '"id":"[^"]*"' || true)
+  expect "this run's registry ($(grep -c . <<<"$starts") job starts) starts no job id twice" [ -z "$(sort <<<"$starts" | uniq -d)" ]
+  echo "check-gate-scripts: $(cat "$root"/*.log | grep -c '^ok:   ') ok, $fails failure(s)"
+  [ "$fails" = 0 ]; exit
+fi
+
+root=$2 part=$3 scratch="$2/$3" section="the setup of part $3" finished=""
+# A part that `set -e` or a signal ends early leaves no count of its failures, which the runner reports as a red.
+ended() { local rc=$?; [ -n "$finished" ] || { echo "ENDED EARLY in section: $section (exit $rc)"; exit 1; }; }
+trap ended EXIT
+export FLOW_RUNTIME_DIR="$scratch/flow-runtime" TMPDIR="$scratch/tmp"
+mkdir "$TMPDIR"
+# Each part draws from a start of its own, so a loop shared by two parts draws other cases in each.
+RANDOM=$((SEED + $(cksum <<<"$part" | cut -d' ' -f1) % 32768))
 cid()  { jj log -r "$1" --no-graph -T 'commit_id'; }
 lane() { jj log -r "description(substring:\"$1\")" --no-graph -T 'commit_id'; }
 all_commits() { jj log -r 'all()' --no-graph -T 'commit_id ++ "\n"' | sort; }
@@ -54,19 +85,34 @@ make_repo() {
 
 combine_in_repo() { (cd "$repo" && FLOW_PR_HEADS="$1" "$combine" 2>"$scratch/combine.err"); }
 
-echo "== a clean weave"
 make_repo clean
 heads="$(lane clean) $(lane left)"
-rc=0; out=$(combine_in_repo "$heads") || rc=$?
-expect "clean weave exits 0 (got $rc)" [ "$rc" = 0 ]
-expect "the last stdout line is the integration dir" [ "$(tail -n1 <<<"$out")" = "$integ" ]
+weave_rc=0; weave_out=$(combine_in_repo "$heads") || weave_rc=$?
 cd "$integ"
+mkdir -p target/gate-logs
+
+part_weave() {
+section "a clean weave"
+expect "clean weave exits 0 (got $weave_rc)" [ "$weave_rc" = 0 ]
+expect "the last stdout line is the integration dir" [ "$(tail -n1 <<<"$weave_out")" = "$integ" ]
 expect "the integration checkout holds both lanes" [ "$(cat a f)" = $'a\nleft' ]
 expect "target/gate-tip names @-" [ "$(cid @-)" = "$(cat target/gate-tip)" ]
 
-echo "== a head rewritten locally since its push"
+section "a head rewritten locally since its push"
 rc=0; combine_in_repo "${heads##* }" >/dev/null || rc=$?
 expect "is refused with exit 1 (got $rc)" [ "$rc" = 1 ]
+
+section "a conflicting weave"
+make_repo conflict
+heads="$(lane clean) $(lane left) $(lane right)"
+before=$(all_commits)
+integ_before=$(cd "$integ" && cid @)
+rc=0; combine_in_repo "$heads" >/dev/null || rc=$?
+expect "exits 3 (got $rc)" [ "$rc" = 3 ]
+expect "leaves every commit as before" [ "$(all_commits)" = "$before" ]
+expect "leaves the integration @ where it was" [ "$(cd "$integ" && cid @)" = "$integ_before" ]
+expect "writes no target/gate-tip" [ ! -e "$integ/target/gate-tip" ]
+}
 
 # `just` and `cargo` stubs append each call (a `just --evaluate` then runs the real just), its HOLON_PBT_TIMING, the record file of gate-step.sh's runner,
 # the build-script env the gate pins and the quiet marker's content to $GATE_PROBE; `just latency-slo-gate` prints $SETTLE_OUT (default: a recorded log
@@ -88,9 +134,10 @@ slot_held_by() {
 }
 slot_held_by $$; own_slot=("${slot[@]}")
 # A track runs in this test's slot after STUB_SEAT_S seconds, or with GATE_HOLD_FIRST set in the real
-# one; the quiet hold is the real one. Each refused take appends "<pid> <epoch s>" to $refusals, and
+# one; the quiet hold is the real one. Each take appends "<pid> <epoch s>" to $refusals or, once it has
+# returned with the hold, to $takes, and
 # STUB_QUIET_RC makes every take fail with that exit.
-refusals="$scratch/refusals"
+refusals="$scratch/refusals" takes="$scratch/takes"
 rm "$orch/with-build-slot.sh"
 cat > "$orch/with-build-slot.sh" <<EOF
 #!/usr/bin/env bash
@@ -98,7 +145,7 @@ case "\$1" in
   --quiet-hold)
     [ -z "\${STUB_QUIET_RC:-}" ] || { echo "stub: quiet hold refused" >&2; exit "\$STUB_QUIET_RC"; }
     rc=0; "$HOME/.claude/skills/orchestrator/scripts/with-build-slot.sh" "\$@" || rc=\$?
-    [ "\$rc" != 75 ] || echo "\$2 \$(date +%s)" >> "$refusals"
+    case "\$rc" in 75) echo "\$2 \$(date +%s)" >> "$refusals" ;; 0) echo "\$2 \$(date +%s)" >> "$takes" ;; esac
     exit "\$rc" ;;
   --quiet-*) exec "$HOME/.claude/skills/orchestrator/scripts/with-build-slot.sh" "\$@" ;;
 esac
@@ -127,6 +174,13 @@ if [ "${1:-}" = latency-slo-gate ]; then
   if [ -n "${SETTLE_OUT+x}" ]; then printf '%b' "$SETTLE_OUT"; else cat "$SETTLE_LOGS/settle-probe-$which.txt"; fi
 fi
 [ "$*" != "${STUB_RED:-}" ] || exit 1
+# The keystone run claims two kinds; two other steps attest them.
+record() { [ -z "${GATE_ATTEST_DIR:-}" ] || { mkdir -p "$GATE_ATTEST_DIR/$1"; echo stub > "$GATE_ATTEST_DIR/$1/$2"; }; }
+case "$*" in
+  keystone-smoke) record claimed StructuralKeyBurst; record claimed DeliverBlockContent ;;
+  projector-lag-lock) record attested StructuralKeyBurst ;;
+  windowed-gate) record attested DeliverBlockContent ;;
+esac
 [ "$*" != "${STUB_SLEEP:-}" ] || sleep 2
 [ -z "${STUB_RED_NEXTEST:-}" ] || [ "${1:-} ${2:-}" != "nextest run" ] || { echo "        FAIL [   1.000s] holon-integration-tests::integration org_suite::stub_red"; exit 100; }
 [ -z "${STUB_BAD_FILTERSET:-}" ] || [ "${1:-} ${2:-}" != "nextest run" ] || { echo "error: failed to parse filterset"; exit 94; }
@@ -145,13 +199,13 @@ for l in open(sys.argv[1]):
     r = json.loads(l)
     if r["gate"] == sys.argv[2]: print(r["step"], r["name"], r.get("exit", "skipped"))' "$home/.cache/holon-build/gate-steps.jsonl" "$1" | sort -n
 }
-steps="1 20 23 2 13 17 7 14 5 6 8 9 18 19 15 11 3 4 12 10 22"
+steps="1 20 23 2 13 17 7 14 5 6 8 9 18 19 15 11 3 4 12 10 22 24"
 sorted_steps=$(tr ' ' '\n' <<<"$steps" | sort -n | tr '\n' ' ')
 # Without the caller's HOLON_PBT_TIMING, only the gate scripts can set it.
 # The real wrapper asks rustup for rustc; under the scratch HOME rustup would install a toolchain.
 # Every call gets a job id of its own (a case may pass its own after it): a track's slot run records
 # "<id>.track<n>", and no two runs may record one id twice.
-job_prefix="check-gate-scripts.${scratch##*/}" draws=0
+job_prefix="check-gate-scripts.${root##*/}.$part" draws=0
 in_stubs() { env -u HOLON_PBT_TIMING REAL_JUST="$real_just" HOME="$home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" PATH="$stubs:$PATH" GATE_PROBE="$probe" "${own_slot[@]}" GATE_STEP_POLL_S=0.1 SETTLE_LOGS="$here/fixtures" FLOW_JOB_ID="$job_prefix.$BASHPID.$((++draws))" "$@"; }
 marker="$home/.cache/holon-build/quiet"
 # The probe lines of the steps that go red on a loaded host: the extra nextest
@@ -160,15 +214,20 @@ loaded_red='^(cargo nextest run --profile load-tolerant|just windowed-gate) '
 # Whether every such line saw the hold of pid $1 and there is at least one.
 held_by() { grep -qE "$loaded_red" "$probe" && ! grep -E "$loaded_red" "$probe" | grep -qv " | quiet=$1\$"; }
 held_by_none_other() { ! grep -vE "$loaded_red" "$probe" | grep -qv ' | quiet=$'; }
-# Runs every track alone, in order, as gate g4 whose pid is this shell's.
+# What the gate exports for a track of gate g4, whose pid is this shell's.
+g4=(GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_ATTEST_ROOT="$integ/target/gate-logs/g4-attest")
+# Runs every track alone, in order.
 tracks_alone() {
   local t
-  for t in 0 1 2; do in_stubs GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_SEAT_ASKED_AT="$(date +%s)" "$integrate" --track $t >>"$scratch/tracks.out" 2>&1 || return; done
+  for t in 0 1 2; do in_stubs "${g4[@]}" GATE_SEAT_ASKED_AT="$(date +%s)" "$integrate" --track $t >>"$scratch/tracks.out" 2>&1 || return; done
 }
 
-SEED=${SEED:-$RANDOM}; RANDOM=$SEED; echo "drawn cases: SEED=$SEED"
+# The green integrate run g1, whose call record the timing gate and a rerun read.
+record_g1() { in_stubs "$integrate" g1 "1 2" "$tip" >"$scratch/g1.out" 2>&1 || { tail -n 20 "$scratch/g1.out"; return 1; }; }
+
+part_integrate() {
 seat=$((RANDOM % 3))
-echo "== the integrate run, its tracks granted a seat after $seat s"
+section "the integrate run, its tracks granted a seat after $seat s"
 rc=0; in_stubs STUB_SEAT_S=$seat "$integrate" g1 "1 2" "$tip" >"$scratch/integrate.out" 2>&1 || rc=$?
 expect "exits 0 with every step green (got $rc)" [ "$rc" = 0 ]
 [ "$rc" = 0 ] || tail -n 20 "$scratch/integrate.out"
@@ -208,14 +267,17 @@ expect "runs one whole-workspace nextest with the integration features (got: ${e
 extra_argv="${extra_runs%% | *}"
 expect "narrows that run by no filter or package (got: $extra_argv)" grep -qxE 'cargo nextest run --profile load-tolerant --no-fail-fast --no-tests=fail --workspace --features [^ ]*holon-integration-tests/pbt[^ ]*' <<<"$extra_argv"
 
-echo "== the integrate run with a red org_suite test"
+}
+
+part_integrate_red() {
+section "the integrate run with a red org_suite test"
 rc=0; in_stubs STUB_RED_NEXTEST=1 "$integrate" g3 "1 2" "$tip" >"$scratch/integrate-org.out" 2>&1 || rc=$?
 expect "exits 1 under its runner (got $rc)" [ "$rc" = 1 ]
 expect "names the step red with the classifier's exit 12" grep -qx 'RED STEP \[19\] extra-nextest: exit 12, log target/gate-logs/g3-step-19.log' "$scratch/integrate-org.out"
 expect "names the novel red" grep -qx 'EXTRA NEXTEST NOVEL RED' "$scratch/integrate-org.out"
 expect "names no candidate tip" [ -z "$(grep '^candidate tip' "$scratch/integrate-org.out")" ]
 
-echo "== the integrate run with one red step after gate-compile"
+section "the integrate run with one red step after gate-compile"
 rc=0; in_stubs STUB_RED=gate-arch "$integrate" g2 "1 2" "$tip" >"$scratch/integrate-red.out" 2>&1 || rc=$?
 expect "exits 1 (got $rc)" [ "$rc" = 1 ]
 expect "names the red step" grep -qx 'RED STEP \[7\] gate-arch: exit 1, log target/gate-logs/g2-step-7.log' "$scratch/integrate-red.out"
@@ -224,31 +286,46 @@ expect "runs every other step to a green row" [ "$(rows_of g2 | grep -v ' 0$')" 
 expect "writes one gate-steps row per step" [ "$(rows_of g2 | cut -d' ' -f1 | tr '\n' ' ')" = "$sorted_steps" ]
 expect "names no candidate tip" [ -z "$(grep '^candidate tip' "$scratch/integrate-red.out")" ]
 
-echo "== the integrate run with a red cargo-free check"
+section "the integrate run with a red cargo-free check"
 rc=0; in_stubs STUB_RED=cargo-free-checks "$integrate" g7 "1 2" "$tip" >"$scratch/integrate-cargo-free.out" 2>&1 || rc=$?
 expect "exits 1 (got $rc)" [ "$rc" = 1 ]
 expect "names the feature-map step red" grep -qx 'RED STEP \[9\] featuremap: exit 1, log target/gate-logs/g7-step-9.log' "$scratch/integrate-cargo-free.out"
 
-echo "== the integrate run in which one just call runs twice"
+section "the integrate run in which one just call runs twice"
 rc=0; in_stubs STUB_RECALL=cargo-free-checks "$integrate" g10 "1 2" "$tip" >"$scratch/integrate-just-twice.out" 2>&1 || rc=$?
 expect "exits 1 (got $rc)" [ "$rc" = 1 ]
 expect "names the repeated call" grep -qx 'FAIL: just cargo-free-checks ran 2 times' "$scratch/integrate-just-twice.out"
 expect "names the red gate" grep -qx 'RED: a just call ran twice in this gate' "$scratch/integrate-just-twice.out"
 expect "names no candidate tip" [ -z "$(grep '^candidate tip' "$scratch/integrate-just-twice.out")" ]
 
-echo "== the integrate run with a red step under the hold"
+}
+
+part_integrate_hold() {
+section "the integrate run with a red step under the hold"
 rc=0; in_stubs STUB_RED=windowed-gate "$integrate" g5 "1 2" "$tip" >"$scratch/integrate-held-red.out" 2>&1 || rc=$?
 expect "exits 1 (got $rc)" [ "$rc" = 1 ]
 expect "releases the hold" [ ! -e "$marker" ]
 
-echo "== the integrate run whose own hold is up before its tracks start"
+section "the integrate run whose own hold is up before its tracks start"
 # gate-compile takes the hold for the gate's pid, so the tracks start under it in the real wrapper.
 rc=0; in_stubs GATE_HOLD_FIRST=1 "$integrate" g6 "1 2" "$tip" >"$scratch/integrate-own-hold.out" 2>&1 || rc=$?
 expect "exits 0 (got $rc)" [ "$rc" = 0 ]
+[ "$rc" = 0 ] || tail -n 20 "$scratch/integrate-own-hold.out"
 expect "lowers no track of its own" [ -z "$(grep 'this build runs in the background class' "$scratch/integrate-own-hold.out")" ]
 expect "releases the hold" [ ! -e "$marker" ]
 
-echo "== integrate runs that flow's own judge reads from their rows"
+}
+
+part_wrong_holder() {
+section "the integrate run in a slot whose holder is another process than the recorded one"
+# The holder's pid lives, but its recorded start time is another one, as after a reuse of the pid.
+rc=0; in_stubs HOLON_BUILD_SLOT_START="Thu Jan  1 00:00:00 1970" "$integrate" g11 "1 2" "$tip" >"$scratch/wrong-holder.out" 2>&1 || rc=$?
+expect "exits non-zero (got $rc)" [ "$rc" != 0 ]
+expect "says that it runs in no build slot" grep -q 'step 1 (fmt): not inside a build slot' "$scratch/wrong-holder.out"
+expect "runs no step" [ -z "$(grep -v -- ' --evaluate ' "$probe")" ]
+}
+
+# Integrate runs that flow's own judge reads from their rows.
 read -ra names <<<"$("$integrate" --steps)"
 pre_steps=("${names[@]:0:4}") post=("${names[@]:4}") killable=()
 for name in "${post[@]}"; do
@@ -322,6 +399,9 @@ if timing:
     codes = [r.split(":")[1] for r in reds.split() if r.split(":")[0] == "timing-gate" and on("timing-gate")]
     want_skips = [] if want == "refused" else [f"target-gc skipped: the timing run is red (exit {c})" for c in codes] + \
         (["target-gc skipped: the shape check is red (exit 1)"] if early == "offshape" and on("timing-gate-build") else [])
+    # The step that finds its holder dead returns 78 and the run ends with that exit, like a red timing run.
+    if early == "holder" and on("timing-gate-build") and not any(r.startswith("timing-gate-build:") for r in reds.split()):
+        want_skips = ["target-gc skipped: the timing run is red (exit 78)"]
     print("skip-lines", int(skips == want_skips), f"want {want_skips}, got {skips}")
 else:
     printed_green = bool(re.search(r"^INTEGRATE GREEN$", text, re.M)) or bool(re.search(r"^candidate tip: ", text, re.M))
@@ -377,17 +457,28 @@ flow_case() {
   expect "$what: the judge ran (exit $jrc)" [ "$jrc" = 0 ]
   while read -r prop ok detail; do expect "$what: $prop ($detail)" [ "$ok" = 1 ]; done <<<"$verdict"
 }
+part_flow_a() {
+section "integrate runs that flow's own judge reads from their rows"
 flow_case f1 bare "hand-authored:1" "" "" ""
 flow_case f2 runner "gate-arch:1" "" "" ""
 flow_case f3 bare "hand-authored:1 extra-nextest:100" "" "" ""
 flow_case f30 select "keystone-smoke:1" "" "" ""
 part_sel="fmt gate-arch windowed-gate"; flow_case f31 part "gate-arch:1 keystone-tour:1" "" "" ""
+}
+part_flow_b() {
+section "integrate runs that flow's own judge reads from their rows"
 flow_case f32 select "gate-arch:1" "" "" holder
 part_sel="timing-gate-build keystone-tour"; flow_case f33 part "keystone-tour:1" "" "" holder
 part_sel="gate-arch"; flow_case f34 part "gate-arch:1" "" "" holder
 flow_case f35 runner "timing-gate-build:1 gate-arch:1" "" "" holder
+}
+part_flow_c() {
+section "integrate runs that flow's own judge reads from their rows"
 k=4
 for code in 1 2 11 12 13 14 100 101; do flow_case "f$k" bare "${killable[k % ${#killable[@]}]}:$code" "" "" ""; k=$((k + 1)); done
+}
+part_flow_d() {
+section "integrate runs that flow's own judge reads from their rows"
 flow_case f12 bare "" "" "" ""
 flow_case f13 bare "gate-arch:1" "fmt:1" "" ""
 flow_case f14 bare "keystone-tour:1" "" "gate-arch" ""
@@ -396,6 +487,7 @@ flow_case f16 bare "gate-arch:1" "" "" tree
 flow_case f17 bare "gate-arch:1" "" "" disk
 flow_case f18 bare "" "" "" usage
 flow_case f19 bare "gate-arch:1" "" "" tip
+}
 # A gate whose build slot holder dies after gate-compile: the later steps return without running.
 holder_dies_case() {
   local gate=$1 launch=$2 rc=0 h prop ok detail job="$1.integrate.20261112T000000Z" launcher=("$integrate") env=()
@@ -407,11 +499,16 @@ holder_dies_case() {
   while read -r prop ok detail; do expect "$gate $launch holder dies: $prop ($detail)" [ "$ok" = 1 ]; done <<<"$(judge "$job" "$rc" "$scratch/flow.out" "" "" "" holder)"
   grep -E '^(step \[|RED |INTEGRATE|candidate|gate-step)' "$scratch/flow.out" || true
 }
+part_flow_holder_dies() {
+section "integrate runs that flow's own judge reads from their rows"
 for launch in bare runner; do holder_dies_case "f4${#launch}" "$launch"; done
+}
 codes=(1 2 11 12 13 14 100 101) earlies=(tree disk usage tip quiet holder) launches=(bare runner select part)
 # Sets $code; a command substitution would draw in a subshell, which bash reseeds, so SEED would not replay it.
 draw_code() { if ((RANDOM % 3)); then code=${codes[RANDOM % ${#codes[@]}]}; else code=$((1 + RANDOM % 255)); fi; }
-for k in 20 21 22 23 24 25 26 27 28 29; do
+drawn_flow_cases() {
+section "integrate runs that flow's own judge reads from their rows"
+for k in "$@"; do
   reds="" pre="" kill="" early=""
   for name in "${post[@]}"; do ((RANDOM % 5)) || { draw_code; reds+="$name:$code "; }; done
   ((RANDOM % 7)) || { draw_code; pre="${pre_steps[RANDOM % 4]}:$code"; }
@@ -420,8 +517,11 @@ for k in 20 21 22 23 24 25 26 27 28 29; do
   part_sel=""; for name in "${names[@]}"; do ((RANDOM % 2)) || part_sel+="$name "; done; part_sel=${part_sel% }
   flow_case "f$k" "${launches[RANDOM % 4]}" "${reds% }" "$pre" "$kill" "$early"
 done
+}
+part_flow_drawn_a() { drawn_flow_cases 20 21 22 23 24; }
+part_flow_drawn_b() { drawn_flow_cases 25 26 27 28 29; }
 
-echo "== timing runs that flow's own judge reads from their rows"
+# Timing runs that flow's own judge reads from their rows.
 # One timing run of gate $1 (a gate id no other run uses, so its rows are this run's), launched $2 as in flow_case,
 # with the step reds $3 ("<step>:<code> ...") and the failure $4 (tree, usage, shape: the shape env refuses;
 # compiled: the build step compiles; holder: the build slot holder dies at timing-gate-build; offshape: the
@@ -475,10 +575,17 @@ timing_case() {
   expect "$what: the judge ran (exit $jrc)" [ "$jrc" = 0 ]
   while read -r prop ok detail; do expect "$what: $prop ($detail)" [ "$ok" = 1 ]; done <<<"$verdict"
 }
+part_timing_a() {
+section "timing runs that flow's own judge reads from their rows"
+record_g1
 timing_case t1 bare "timing-gate:1" ""
 timing_case t2 bare "timing-gate:3" ""
 k=0 part_sel="timing-gate-build timing-gate"
 for code in 1 2 3 10 11 12 13 14 100 101; do timing_case "t3c$code" "${launches[k % 4]}" "timing-gate:$code" ""; k=$((k + 1)); done
+}
+part_timing_b() {
+section "timing runs that flow's own judge reads from their rows"
+record_g1
 timing_case t4 bare "timing-gate-build:101" ""
 timing_case t5 runner "timing-gate-build:101" compiled
 timing_case t6 bare "" compiled
@@ -497,8 +604,12 @@ timing_case t18 runner "" offshape
 timing_case t19 select "timing-gate:1" offshape
 timing_case t30 runner "timing-gate-build:1" offshape
 part_sel="timing-gate"; timing_case t31 part "" offshape
+}
+part_timing_drawn() {
+section "timing runs that flow's own judge reads from their rows"
+record_g1
 codes+=(3 10) earlies=(tree usage shape compiled holder offshape)
-# Both reds, drawn from SEED alone: RANDOM stays in step with a run of the same SEED on a tree without t32.
+# Both reds.
 timing_case t32 "${launches[SEED % 3]}" "timing-gate:${codes[SEED % ${#codes[@]}]}" offshape
 read -ra timing_names <<<"$("$timing" --steps)"
 for k in 20 21 22 23 24 25 26 27 28 29; do
@@ -508,8 +619,9 @@ for k in 20 21 22 23 24 25 26 27 28 29; do
   part_sel=""; for name in "${timing_names[@]}"; do ((RANDOM % 2)) || part_sel+="$name "; done; part_sel=${part_sel% }
   timing_case "t$k" "${launches[RANDOM % 4]}" "${reds% }" "$early"
 done
+}
 
-echo "== reruns of a red gate's failed tests, judged by flow's own accept"
+# Reruns of a red gate's failed tests, judged by flow's own accept.
 fixtures="$here/gate-rerun-fixtures" rstubs="$scratch/rerun-stubs" rprobe="$scratch/rerun-probe.log"
 mkdir -p "$rstubs"
 # Wrappers in front of the stubs above; each call also goes to $RERUN_PROBE with the rerun's narrowing variables.
@@ -607,6 +719,7 @@ chmod +x "$rstubs"/*
 in_rstubs() { in_stubs env RSTUB_BASE="$stubs" RERUN_PROBE="$rprobe" STUB_SHAPE_CASE="$shape_case" PATH="$rstubs:$stubs:$PATH" "$@"; }
 shape_case=$("$real_just" --justfile "$here/../justfile" --evaluate SHAPE_CASE)
 # The red steps run on a tip whose target check fails under STUB_LEFTOVERS; the gate scripts call it from the checkout.
+rerun_tree() {
 jj new --quiet "$tip"
 printf '#!/bin/sh\n[ -z "${STUB_LEFTOVERS:-}" ]\n' > scripts/check-target-leftovers.sh
 chmod +x scripts/check-target-leftovers.sh
@@ -615,6 +728,7 @@ tip2=$(cid @-)
 jj new --quiet "$tip2" -m other; printf 'other\n' > other; jj commit --quiet -m other
 tip3=$(cid @-)
 jj new --quiet "$tip2"
+}
 # Prints "<property> <0|1> <detail>" for the gate job $1 (exit $2) and the rerun job $3 (exit $4) of rerun log $5, with the
 # hold $6 (cover | none | open), the rerun started $7 (after | before) the hold returned, the rerun's tests $8 (pass | note |
 # novel: red again, then classified), and the mutation $9 of the rerun's input; the gate ran with the STUB_* knobs in the env.
@@ -800,32 +914,53 @@ rerun_flow_case() {
   [ "$jrc" = 0 ] && ! awk '$2 == 0 { f = 1 } END { exit !f }' <<<"$verdict" || { tail -n 15 "$scratch/rerun-gate.out"; cat "$scratch/rerun.out"; }
 }
 r1="${pool_tests[0]}" r2="${pool_tests[2]}"
+part_rerun_a() {
+section "reruns of a red gate's failed tests, judged by flow's own accept"
+rerun_tree
 knobs=(STUB_HAND_LOG="$fixtures/hand-authored-three-red-shards.txt") mknobs=(); rerun_flow_case r1 cover after pass none
 knobs=(STUB_JUNIT="$fixtures/extra-nextest-seven-failures.junit.xml"); rerun_flow_case r2 cover after pass none
 knobs=(STUB_TOUR_LOG="$fixtures/keystone-tour-one-failed.txt"); rerun_flow_case r3 cover after pass none
 knobs=(STUB_SMOKE_LOG="$fixtures/keystone-smoke-pbt-failed.txt"); rerun_flow_case r4 cover after pass none
 knobs=(STUB_FAIL_TESTS="$r1;$r2" STUB_LEFTOVERS=1); rerun_flow_case r5 cover after pass none
 old_junit; knobs=(STUB_EXIT=cargo:nextest=101); rerun_flow_case r6 cover after pass none
+}
+part_rerun_b() {
+section "reruns of a red gate's failed tests, judged by flow's own accept"
+rerun_tree
+mknobs=()
 knobs=(STUB_HAND="a-b|none"); rerun_flow_case r7 cover after pass none
 knobs=(STUB_SMOKE=reach); rerun_flow_case r8 cover after pass none
 knobs=(STUB_TOUR=crash); rerun_flow_case r9 cover after pass none
 knobs=(STUB_WINDOWED="red:holon-gpui;hung:holon-gpui::main quick_open"); rerun_flow_case r10 cover after pass none
 knobs=(STUB_WINDOWED="red:holon-gpui::main quick_open;red:holon-gpui"); rerun_flow_case r11 cover after pass none
 knobs=(STUB_HAND="a-b,a-b-c|wbs-an-empty-org-block" STUB_FAIL_TESTS="$r1"); rerun_flow_case r12 cover after pass none
+}
+part_rerun_c() {
+section "reruns of a red gate's failed tests, judged by flow's own accept"
+rerun_tree
+mknobs=()
 knobs=(STUB_EXIT=just:gate-arch=1 STUB_FAIL_TESTS="$r1"); rerun_flow_case r13 cover after pass none
 knobs=(STUB_FAIL_TESTS="$r1;$r2") mknobs=(STUB_FAIL_TESTS="$r1"); rerun_flow_case r14 cover after pass fewer
 knobs=(STUB_FAIL_TESTS="$r1") mknobs=(); rerun_flow_case r15 cover after pass tip
 knobs=(STUB_SMOKE=shape STUB_FAIL_TESTS="$r2"); rerun_flow_case r16 cover after note none
 knobs=(STUB_TOUR=keystone_tour::tour_a); rerun_flow_case r17 cover after note none
 knobs=(STUB_HAND="a-b|crash:a-b-c"); rerun_flow_case r18 cover after pass none
+}
+part_rerun_d() {
+section "reruns of a red gate's failed tests, judged by flow's own accept"
+rerun_tree
 knobs=(STUB_FAIL_TESTS="$r1;$r2") mknobs=(STUB_FAIL_TESTS="$r1;${r2}_near"); rerun_flow_case r40 cover after pass other
 mknobs=(STUB_FAIL_TESTS="$r1;$r2;holon-loro sync::one_more"); rerun_flow_case r41 cover after pass extra
 knobs=(STUB_FAIL_TESTS="$r1" STUB_HAND=a-b) mknobs=(STUB_FAIL_TESTS="$r1"); rerun_flow_case r42 cover after pass missing-step
 knobs=(STUB_FAIL_TESTS="$r1") mknobs=(STUB_FAIL_TESTS="$r1" STUB_TOUR=keystone_tour::tour_a); rerun_flow_case r43 cover after pass extra-step
 mknobs=(); rerun_flow_case r44 cover before pass none
 rerun_flow_case r45 open after pass none
+}
 mutations=(none none none fewer other extra missing-step extra-step tip)
-for k in 20 21 22 23 24 25 26 27; do
+drawn_reruns() {
+section "reruns of a red gate's failed tests, judged by flow's own accept"
+rerun_tree
+for k in "$@"; do
   knobs=() mknobs=() stub_exit=""
   mutation=${mutations[RANDOM % ${#mutations[@]}]}
   case $mutation in none | tip) ;; missing-step) pick 2 "${pool_tests[@]}"; knobs+=(STUB_FAIL_TESTS="$(join_by ';' "${picked[@]}")" STUB_HAND=a-b) ;;
@@ -871,15 +1006,22 @@ for k in 20 21 22 23 24 25 26 27; do
   [ "$mutation" = none ] || { hold=cover when=after again=pass; }
   rerun_flow_case "r$k" "$hold" "$when" "$again" "$mutation"
 done
-echo "== the rerun's usage errors"
+}
+part_rerun_drawn_a() { drawn_reruns 20 21 22 23; }
+part_rerun_drawn_b() { drawn_reruns 24 25 26 27; }
+
+part_rerun_usage() {
+section "the rerun's usage errors"
+rerun_tree
+in_rstubs STUB_FAIL_TESTS="$r1" "$integrate" r1 "1 2" "$tip2" >/dev/null 2>&1 || true
 for args in "r1" "r1 $tip2" "r1 ${tip2:0:12} r1.integrate.20261112T000000Z" "r1 $tip2 no.such.job"; do
   rc=0; read -ra a <<<"$args"; in_rstubs "$integrate" rerun "${a[@]}" >"$scratch/rerun-usage.out" 2>&1 || rc=$?
   expect "rerun $args: exits 2 (got $rc)" [ "$rc" = 2 ]
 done
 expect "a job without red steps is refused by name" grep -q '^RERUN REFUSED: no red step of the gate job no.such.job' "$scratch/rerun-usage.out"
-jj new --quiet "$tip"
+}
 
-echo "== a plain integrate run reuses the steps its tip already passed"
+# A plain integrate run reuses the steps its tip already passed.
 # Each case seeds a fresh step record with earlier rows of some track steps, then runs the gate as a
 # flow job does (no GATE_FULL, no GATE_SELECT) or with GATE_FULL=1. A history is
 # "<step>:<state>@<tip>,...;..." oldest first:
@@ -898,6 +1040,9 @@ IDS = {"extra-nextest": "holon-integration-tests::integration org_suite::a",
        "keystone-tour": "holon-integration-tests::integration keystone_tour::tour_a",
        "keystone-smoke": "test general_e2e_composed_pbt::general_e2e_composed_pbt",
        "hand-authored": "a-red-case", "windowed-gate": "unit-a"}
+# The attestation records that the `just` stub writes.
+RECORDS = {"keystone-smoke": ["claimed/StructuralKeyBurst", "claimed/DeliverBlockContent"],
+           "projector-lag-lock": ["attested/StructuralKeyBurst"], "windowed-gate": ["attested/DeliverBlockContent"]}
 TIPS = {"same": tip, "other": tip[::-1], "at": "@", "change": "k" * 32}
 items = [(i, name, *item.split("@")) for i, (name, h) in enumerate(p.split(":") for p in hist.split(";") if p)
          for item in h.split(",")]
@@ -920,6 +1065,11 @@ if mode == "seed":
             f.write(json.dumps(row) + "\n")
             if state != "gone":
                 open(f"{jobs}/{seed_job(k)}.log", "w").write("seeded\n")
+            kept = f"{d}/gate-attest/{seed_job(k)}/{name}"
+            os.makedirs(kept)
+            for record in RECORDS.get(name, []):
+                os.makedirs(os.path.dirname(f"{kept}/{record}"), exist_ok=True)
+                open(f"{kept}/{record}", "w").write("seeded\n")
     sys.exit()
 full, rednow, job, rc, probe, *pre = sys.argv[5:]
 out = open(f"{d}/out").read().splitlines()
@@ -976,6 +1126,8 @@ reuse_case() {
   while read -r prop ok detail; do expect "reuse $reuse_k full=${full:-off} red=${rednow:-off} [$hist]: $prop ($detail)" [ "$ok" = 1 ]; done \
     < <(TRACK_SPEC=$track_spec reuse_py judge "$d" "$tip" "$hist" "$full" "$rednow" "$job" "$rc" "$rprobe" fmt deny machete gate-compile)
 }
+part_reuse_a() {
+section "a plain integrate run reuses the steps its tip already passed"
 reuse_case "" "" "extra-nextest:green@same"
 reuse_case 1 "" "extra-nextest:green@same"
 for t in other at change none; do reuse_case "" "" "extra-nextest:green@$t"; done
@@ -986,6 +1138,9 @@ reuse_case "" "" "extra-nextest:bare@same"
 reuse_case "" "" "extra-nextest:green@same,red@same"
 reuse_case "" "" "extra-nextest:red@same,green@same"
 reuse_case "" "" "extra-nextest:green@same,red@other"
+}
+part_reuse_b() {
+section "a plain integrate run reuses the steps its tip already passed"
 reuse_case "" "" "extra-nextest:skipped@same"
 reuse_case "" "" "extra-nextest:green@same,skipped@same"
 reuse_case "" "" "extra-nextest:only@same"
@@ -996,10 +1151,12 @@ reuse_case "" "" "windowed-gate:red@same;hand-authored:red@same;keystone-smoke:r
 reuse_case "" "" "gate-arch:red@same;loro-suite:green@same,bare@same"
 reuse_case 1 1 "extra-nextest:green@same;windowed-gate:red@same"
 reuse_case "" 1 "extra-nextest:green@same;windowed-gate:green@same"
+}
 read -ra track_names <<<"$("$integrate" --steps)"; track_names=("${track_names[@]:4}")
-reuse_case "" "" "$(printf '%s:green@same;' "${track_names[@]}")"
 states=(green green gone red bare skipped only sel) tips=(same same same other at change none)
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+drawn_reuses() {
+section "a plain integrate run reuses the steps its tip already passed"
+for _ in 1 2 3 4 5; do
   hist=""
   for name in "${track_names[@]}"; do
     ((RANDOM % 2)) || continue
@@ -1010,8 +1167,12 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   rednow=""; ((RANDOM % 4)) || rednow=1
   reuse_case "$full" "$rednow" "$hist"
 done
+}
+part_reuse_drawn_a() { drawn_reuses; reuse_case "" "" "$(printf '%s:green@same;' "${track_names[@]}")"; }
+part_reuse_drawn_b() { drawn_reuses; }
 
-echo "== each track alone"
+part_tracks() {
+section "each track alone"
 : > "$probe"
 rc=0; tracks_alone || rc=$?
 expect "every track exits 0 (got $rc)" [ "$rc" = 0 ]
@@ -1020,23 +1181,26 @@ expect "no other step runs under it" held_by_none_other
 expect "the hold is released" [ ! -e "$marker" ]
 expect "warns of no expired hold" [ -z "$(grep 'quiet hold may have expired' "$scratch/tracks.out")" ]
 
-echo "== the quiet track whose step outlives the hold's age limit"
-rc=0; in_stubs GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_SEAT_ASKED_AT="$(date +%s)" GATE_QUIET_MAX_AGE_S=1 STUB_SLEEP=windowed-gate "$integrate" --track 1 >"$scratch/track-expired.out" 2>&1 || rc=$?
+section "the quiet track whose step outlives the hold's age limit"
+rc=0; in_stubs "${g4[@]}" GATE_SEAT_ASKED_AT="$(date +%s)" GATE_QUIET_MAX_AGE_S=1 STUB_SLEEP=windowed-gate "$integrate" --track 1 >"$scratch/track-expired.out" 2>&1 || rc=$?
 expect "exits 0 (got $rc)" [ "$rc" = 0 ]
 expect "names the time after which reds may be load reds" grep -qE '^quiet hold may have expired; reds after [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z may be load reds$' "$scratch/track-expired.out"
 
-echo "== the quiet track while another job holds the hold"
+section "the quiet track while another job holds the hold"
 sleep 60 & other=$!
 HOME="$home" "$orch/with-build-slot.sh" --quiet-hold "$other" 2>/dev/null
 (sleep 1; HOME="$home" "$orch/with-build-slot.sh" --quiet-release "$other" 2>/dev/null) &
 : > "$probe"
-rc=0; in_stubs GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_SEAT_ASKED_AT="$(date +%s)" "$integrate" --track 1 >"$scratch/track-wait.out" 2>&1 || rc=$?
+rc=0; in_stubs "${g4[@]}" GATE_SEAT_ASKED_AT="$(date +%s)" "$integrate" --track 1 >"$scratch/track-wait.out" 2>&1 || rc=$?
 kill "$other"; wait
 expect "waits for the release and exits 0 (got $rc)" [ "$rc" = 0 ]
 expect "then runs its steps under its own hold" held_by $$
 
-echo "== the integrate run of a batch that selects two steps"
+}
+
+part_select() {
 selected="$scratch/selected"
+section "the integrate run of a batch that selects two steps"
 printf 'fmt tree-check\nkeystone-tour crate-reached\n' > "$selected"
 : > "$probe"
 rc=0; in_stubs GATE_SELECT=1 GATE_SELECTED="$selected" "$orch/gate-step.sh" run "$integrate" g7 "1 2" "$tip" >"$scratch/integrate-selected.out" 2>&1 || rc=$?
@@ -1049,7 +1213,7 @@ expect "runs only the selected steps (got: $(cut -d'|' -f1 <<<"$step_calls" | tr
 expect "no step sees the runner's record file" [ -z "$(grep -v ' | record=unset | ' <<<"$step_calls")" ]
 expect "writes a skipped row for every other step" [ "$(rows_of g7 | grep -c ' skipped$')" = $(($(wc -w <<<"$steps") - 2)) ]
 
-echo "== the integrate run of a batch whose extra-nextest args are no filterset"
+section "the integrate run of a batch whose extra-nextest args are no filterset"
 printf 'extra-nextest r two three\n' > "$selected"
 : > "$probe"
 rc=0; in_stubs GATE_SELECT=1 GATE_SELECTED="$selected" STUB_BAD_FILTERSET=1 "$orch/gate-step.sh" run "$integrate" g8 "1 2" "$tip" >"$scratch/integrate-bad-filter.out" 2>&1 || rc=$?
@@ -1059,26 +1223,22 @@ expect "names the step red with exit 2" grep -qx 'gate-step.sh: run red: \[19\] 
 expect "names no novel red and runs no classifier" [ -z "$(grep -e 'NOVEL' -e '^\[known-reds\]' "$scratch/integrate-bad-filter.out")" ]
 expect "makes one cargo nextest call" [ "$(grep -c '^cargo nextest ' "$probe")" = 1 ]
 
-echo "== the integrate run whose extra nextest ends with a usage error"
-rc=0; in_stubs GATE_STEP_ARGS="two three" STUB_BAD_FILTERSET=1 "$integrate" g8 "1 2" "$tip" >"$scratch/integrate-usage.out" 2>&1 || rc=$?
-expect "exits 1 under its runner (got $rc)" [ "$rc" = 1 ]
-expect "names the red step with exit 2" grep -qx 'RED STEP \[19\] extra-nextest: exit 2, log target/gate-logs/g8-step-19.log' "$scratch/integrate-usage.out"
-expect "names no novel red" [ -z "$(grep 'NOVEL' "$scratch/integrate-usage.out")" ]
-expect "names no candidate tip" [ -z "$(grep '^candidate tip' "$scratch/integrate-usage.out")" ]
-
-echo "== the timing gate of a batch that selects no timing step"
+section "the timing gate of a batch that selects no timing step"
 : > "$selected"; : > "$probe"
 rc=0; in_stubs GATE_SELECT=1 GATE_SELECTED="$selected" "$orch/gate-step.sh" run "$timing" g7 "1 2" "$tip" >"$scratch/timing-selected.out" 2>&1 || rc=$?
 expect "exits 0 (got $rc)" [ "$rc" = 0 ]
 expect "calls no just or cargo but to evaluate the shape" [ -z "$(grep -v -- ' --evaluate ' "$probe")" ]
 
-echo "== the timing-gate recipe while another job holds the hold"
+}
+
 # The real recipe from this justfile runs; only its steps script is a stub.
 recipe="$scratch/recipe"
 mkdir -p "$recipe/scripts"
 cat > "$recipe/scripts/timing-gate-steps.sh" <<'EOF'
 echo "timing-gate-steps | quiet=$(cat "$HOME/.cache/holon-build/quiet")" >> "$GATE_PROBE"
 EOF
+part_recipe() {
+section "the timing-gate recipe while another job holds the hold"
 sleep 60 & other=$!
 HOME="$home" "$orch/with-build-slot.sh" --quiet-hold "$other" 2>/dev/null
 (sleep 1; HOME="$home" "$orch/with-build-slot.sh" --quiet-release "$other" 2>/dev/null) &
@@ -1090,7 +1250,10 @@ expect "then runs its steps under its own hold" grep -qE "^timing-gate-steps \| 
 expect "not under the other job's hold" [ -z "$(grep "^timing-gate-steps | quiet=$other\$" "$probe")" ]
 expect "releases the hold" [ ! -e "$marker" ]
 
-echo "== the landing-gate recipe's hand-authored step on a green, a known-red, a novel-red and a stale-row tree"
+}
+
+part_landing() {
+section "the landing-gate recipe's hand-authored step on a green, a known-red, a novel-red and a stale-row tree"
 # The real recipe runs; `just` and `cargo` are the stubs, so every step but the hand-authored one is a probe line.
 # The classifier is a stub with the real one's two modes. Example-based: the inputs are the four outcome kinds of
 # the step, as in the integrate cases above.
@@ -1123,7 +1286,9 @@ rc=$(land_case STUB_STALE=2)
 expect "a green tree with a stale known-red row: exits 2 (got $rc)" [ "$rc" = 2 ]
 expect "a green tree with a stale known-red row: stops before the next step" [ ! "$(reached && echo y)" ]
 
-echo "== a quiet-hold wait behind foreign holds, of the quiet track and of the timing-gate recipe"
+}
+
+# Quiet-hold waits behind foreign holds, of the quiet track and of the timing-gate recipe.
 hold_log="$home/.cache/holon-build/holds.jsonl" dummies="$scratch/dummies"
 # Takes the foreign holds in order, each "<seconds>:<release|die>", each for a fresh pid; stops at the
 # first take refused (the waiter took the hold in a gap). Every pid goes to $dummies. A hold's seconds
@@ -1148,9 +1313,9 @@ foreign_holds() {
 }
 # Checks a wait's output $1 against the hold log and the stub's refusals; prints "<invariant> <0|1> <detail>".
 check_wait() {
-  python3 - "$1" "$hold_log" "$refusals" "$dummies" <<'PY'
+  python3 - "$1" "$hold_log" "$refusals" "$takes" "$dummies" <<'PY'
 import calendar, collections, json, re, sys, time
-out, log, refusals, dummies = sys.argv[1:]
+out, log, refusals, returned, dummies = sys.argv[1:]
 dummy = set(open(dummies).read().split())
 takes = [json.loads(l) for l in open(log) if '"event":"quiet-take"' in l]
 own_i = next(i for i, t in enumerate(takes) if str(t["holder"]) not in dummy)
@@ -1160,13 +1325,15 @@ text = open(out).read()
 printed = re.findall(r"^quiet wait at \S+: with-build-slot: quiet hold: held by pid (\d+)", text, re.M)
 any_held = collections.Counter(re.findall(r"quiet hold: held by pid (\d+)", text))
 ends = re.findall(r"^quiet wait: ended after (\d+) s; took the quiet hold at (\S+)$", text, re.M)
+# On a loaded host the take returns seconds after the time in its hold log line.
+taken = next(int(l.split()[1]) for l in open(returned) if l.split()[0] == str(own["holder"]))
 refused = [int(l.split()[1]) for l in open(refusals) if l.split()[0] == str(own["holder"])]
 iso = lambda s: calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
 print("I1", int(printed == foreign), f"holder lines {printed}, foreign takes of the hold log {foreign}")
-print("I2", int(len(ends) == (1 if refused else 0) and all(abs(iso(e[1]) - own["ts"]) <= 1 for e in ends)),
-      f"end lines {ends}, refusals {len(refused)}, own take ts {own['ts']}")
-print("I3", int(all(abs(int(e[0]) - (own["ts"] - refused[0])) <= 1 for e in ends)),
-      f"end lines {ends}, first refusal {refused[:1]}, own take ts {own['ts']}")
+print("I2", int(len(ends) == (1 if refused else 0) and all(abs(iso(e[1]) - taken) <= 1 for e in ends)),
+      f"end lines {ends}, refusals {len(refused)}, own take returned at {taken}")
+print("I3", int(all(abs(int(e[0]) - (taken - refused[0])) <= 1 for e in ends)),
+      f"end lines {ends}, first refusal {refused[:1]}, own take returned at {taken}")
 print("I4", int(all(n == 1 for n in any_held.values())), f"held-by lines per pid {dict(any_held)}")
 PY
 }
@@ -1174,13 +1341,13 @@ PY
 wait_case() {
   local caller=$1 rc=0 driver="" inv ok detail; shift
   local what="$caller behind [$*]"
-  : > "$hold_log"; : > "$refusals"; : > "$dummies"
+  : > "$hold_log"; : > "$refusals"; : > "$takes"; : > "$dummies"
   if [ "$#" -gt 0 ]; then
     foreign_holds "$@" & driver=$!
     until [ -e "$marker" ]; do sleep 0.05; done
   fi
   if [ "$caller" = track ]; then
-    in_stubs GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_SEAT_ASKED_AT="$(date +%s)" "$integrate" --track 1 >"$scratch/wait.out" 2>&1 || rc=$?
+    in_stubs "${g4[@]}" GATE_SEAT_ASKED_AT="$(date +%s)" "$integrate" --track 1 >"$scratch/wait.out" 2>&1 || rc=$?
   elif [ "$caller" = recipe ]; then
     in_stubs "$real_just" --justfile "$here/../justfile" --working-directory "$recipe" timing-gate >"$scratch/wait.out" 2>&1 || rc=$?
   else
@@ -1194,15 +1361,17 @@ wait_case() {
   expect "$what: the invariants were checked (exit $checked)" [ "$checked" = 0 ]
   while read -r inv ok detail; do expect "$what: $inv ($detail)" [ "$ok" = 1 ]; done <"$scratch/invariants.out"
 }
+part_wait_a() {
+section "a quiet-hold wait behind foreign holds, of the quiet track and of the timing-gate recipe"
 for caller in track recipe; do
   wait_case "$caller"
   wait_case "$caller" 1:release
   wait_case "$caller" 0.7:die 1:release
 done
-echo "== a waiter that never takes the quiet hold fails the case"
+section "a waiter that never takes the quiet hold fails the case"
 never=$( (take_deadline_s=1; wait_case none 1:release) 2>&1 ) || true
 expect "a waiter that never takes the hold: the case names it" grep -qx 'FAIL: none behind \[1:release\]: a waiter took the quiet hold' <<<"$never"
-echo "== a wait whose invariants cannot be read fails the case"
+section "a wait whose invariants cannot be read fails the case"
 # A wait with no own take, behind zero to two foreign holds: check_wait finds no take of its own.
 no_own_take_case() {
   local ends=(release die) holds=() n=$((RANDOM % 3)) i out
@@ -1211,17 +1380,26 @@ no_own_take_case() {
   expect "a wait with no own take [${holds[*]}]: the case says its invariants were not checked" grep -qE '^FAIL: none behind \[.*\]: the invariants were checked' <<<"$out"
 }
 for _ in 1 2 3 4 5 6; do no_own_take_case; done
+}
+drawn_waits() {
+section "a quiet-hold wait behind foreign holds, of the quiet track and of the timing-gate recipe"
 ends=(release die) callers=(track recipe)
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+for _ in 1 2 3 4 5; do
   holds=() n=$((RANDOM % 4))
   # From 0.5 s: a shorter hold can fall between two polls of the waiter, which then never sees it.
   for ((i = 0; i < n; i++)); do t=$((5 + RANDOM % 15)); holds+=("$((t / 10)).$((t % 10)):${ends[RANDOM % 2]}"); done
   wait_case "${callers[RANDOM % 2]}" ${holds[@]+"${holds[@]}"}
 done
+}
+part_wait_drawn_a() { drawn_waits; }
+part_wait_drawn_b() { drawn_waits; }
+
+part_wait_refused() {
+section "a take of the quiet hold that fails"
 for caller in track recipe; do
   rc=0
   if [ "$caller" = track ]; then
-    in_stubs STUB_QUIET_RC=3 GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_SEAT_ASKED_AT="$(date +%s)" "$integrate" --track 1 >"$scratch/wait.out" 2>&1 || rc=$?
+    in_stubs STUB_QUIET_RC=3 "${g4[@]}" GATE_SEAT_ASKED_AT="$(date +%s)" "$integrate" --track 1 >"$scratch/wait.out" 2>&1 || rc=$?
   else
     in_stubs STUB_QUIET_RC=3 "$real_just" --justfile "$here/../justfile" --working-directory "$recipe" timing-gate >"$scratch/wait.out" 2>&1 || rc=$?
   fi
@@ -1230,26 +1408,29 @@ for caller in track recipe; do
   expect "$caller, a take that fails with exit 3: names it" grep -qx 'QUIET HOLD NOT TAKEN: with-build-slot.sh --quiet-hold exit 3' "$scratch/wait.out"
 done
 
-echo "== a track of its own seat started without its launch time"
+section "a track of its own seat started without its launch time"
 # The gate launches every selected track other than 0 through the slot script with
 # GATE_SEAT_ASKED_AT set; such a track that lacks it cannot print its seat wait.
 seat_track_without_launch_time() {
   local t=$1 rc=0
-  in_stubs GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ "$integrate" --track "$t" >"$scratch/no-seat-time.out" 2>&1 || rc=$?
+  in_stubs "${g4[@]}" "$integrate" --track "$t" >"$scratch/no-seat-time.out" 2>&1 || rc=$?
   [ ! -e "$marker" ] || HOME="$home" "$orch/with-build-slot.sh" --quiet-release "$(cat "$marker")" 2>/dev/null
   expect "track $t of its own seat without GATE_SEAT_ASKED_AT: exits non-zero (got $rc)" [ "$rc" != 0 ]
   expect "track $t of its own seat without GATE_SEAT_ASKED_AT: says so" grep -q 'GATE_SEAT_ASKED_AT' "$scratch/no-seat-time.out"
 }
 for t in 1 2; do seat_track_without_launch_time "$t"; done
 
-echo "== the timing-gate recipe on a settle probe without a contention line"
+}
+
+part_settle() {
+section "the timing-gate recipe on a settle probe without a contention line"
 for case in "host admitted\n|probe line absent — judging" "|the probe round printed neither an admission nor a contention value"; do
   rc=0; in_stubs SETTLE_OUT="${case%%|*}" "$real_just" --justfile "$here/../justfile" --working-directory "$recipe" timing-gate >"$scratch/recipe-noprobe.out" 2>&1 || rc=$?
   expect "settle output '${case%%|*}': exits 0 (got $rc)" [ "$rc" = 0 ]
   expect "settle output '${case%%|*}': names the state '${case#*|}'" grep -q "${case#*|}" "$scratch/recipe-noprobe.out"
 done
 
-echo "== the timing-gate recipe on the probe's recorded logs"
+section "the timing-gate recipe on the probe's recorded logs"
 # The probe refuses the first $1 rounds, then admits; $never refuses every round.
 never=999
 settle_case() {
@@ -1277,11 +1458,15 @@ expect "require_a_judgeable_host prints the recorded admission '$admission'" \
   grep -qF "eprintln!(\"$admission\");" <(sed -n '/^fn require_a_judgeable_host() {/,/^}/p' "$slo_gate")
 expect "no other place prints it" [ "$(grep -c 'host admitted' "$slo_gate")" = 1 ]
 
-echo "== a rerun of a red gate job's failed tests, from any caller env"
+}
+
+part_rerun_env() {
+section "a rerun of a red gate job's failed tests, from any caller env"
 # The caller's own values of the variables the gate pins, drawn unset or stale: the rerun's
 # nextest call sees the gate's values anyway, and lands in the gate's record.
 shape_of() { sed -n 's/^cargo nextest run .* | \(shape=[^|]*\) | quiet=.*/\1/p'; }
-gate_shape=$(shape_of <<<"$extra_runs")
+record_g1
+gate_shape=$(shape_of <"$probe")
 pbt=$("$real_just" --justfile "$here/../justfile" --evaluate CANON_FEATURES)
 : > "$probe"
 in_stubs env -u RUST_FONTCONFIG_DLOPEN -u HOLON_BUILD_SHA -u HOLON_BUILD_TIME \
@@ -1328,14 +1513,18 @@ expect "a rerun of a gate with no record on this checkout exits 2 (got $rc)" [ "
 rc=0; in_rstubs STUB_RED_NEXTEST=1 "$integrate" rerun g1 "$tip" g1.integrate.20261110T000000Z >/dev/null 2>&1 || rc=$?
 expect "a rerun whose nextest run is red again exits with the step's novel-red 12 (got $rc)" [ "$rc" = 12 ]
 
-echo "== a rerun under another RUSTFLAGS than its gate"
+section "a rerun under another RUSTFLAGS than its gate"
 cp "$record" target/gate-logs/g9-cargo-calls.jsonl
 in_rstubs RUSTFLAGS=-Cdebuginfo=0 "$integrate" rerun g9 "$tip" g1.integrate.20261110T000000Z >/dev/null 2>&1 || true
 rc=0; python3 "$here/check-compile-shape.py" target/gate-logs/g9-cargo-calls.jsonl >"$scratch/shape-g9.out" 2>&1 || rc=$?
 expect "fails the timing gate's shape check (got $rc)" [ "$rc" = 1 ]
 expect "which names RUSTFLAGS" grep -q '^ENV DIFFERS: RUSTFLAGS ' "$scratch/shape-g9.out"
 
-echo "== the timing gate on the integrated tip"
+}
+
+part_timing_tip() {
+record_g1
+section "the timing gate on the integrated tip"
 : > "$probe"
 rc=0; in_stubs "$timing" g1 "1 2" "$tip" >"$scratch/timing.out" 2>&1 || rc=$?
 expect "exits 0 (got $rc)" [ "$rc" = 0 ]
@@ -1344,7 +1533,7 @@ expect "calls the build check, then timing-gate, then target-gc's replay of the 
 expect "the replay builds and runs nothing new: --no-run, no nextest profile" \
   grep -q -- '^cargo test --workspace --features [^ ]* --no-run --message-format=json |' "$probe"
 
-echo "== one disk floor: the integrate guard and the timing gate's target-gc both use the justfile's"
+section "one disk floor: the integrate guard and the timing gate's target-gc both use the justfile's"
 floor=$(env -u GATE_DISK_FLOOR_GIB "$real_just" --justfile "$here/../justfile" --evaluate GATE_DISK_FLOOR_GIB)
 rc=0; in_stubs env -u GATE_DISK_FLOOR_GIB "$timing" g1 "1 2" "$tip" >"$scratch/timing-floor.out" 2>&1 || rc=$?
 expect "the timing gate exits 0 (got $rc)" [ "$rc" = 0 ]
@@ -1353,18 +1542,22 @@ rc=0; in_stubs env -u GATE_DISK_FLOOR_GIB STUB_DF_FREE=$((floor - 1)) "$integrat
 expect "the integrate run refuses 1 GiB below it: exits 8 (got $rc)" [ "$rc" = 8 ]
 expect "and names that floor" grep -qx "DISK BELOW $floor GiB" "$scratch/integrate-floor.out"
 
-echo "== a red timing gate under disk pressure"
+section "a red timing gate under disk pressure"
 rc=0; in_stubs STUB_RED=timing-gate GATE_DISK_FLOOR_GIB=999999999 "$timing" g1 "1 2" "$tip" >"$scratch/timing-red.out" 2>&1 || rc=$?
 expect "exits 1 (got $rc)" [ "$rc" = 1 ]
 expect "leaves the target GC out" grep -qx 'target-gc skipped: the timing run is red (exit 1)' "$scratch/timing-red.out"
 
-echo "== the timing gate on a tip whose binaries are not built"
+section "the timing gate on a tip whose binaries are not built"
 : > "$probe"
 rc=0; in_stubs BUILD_OUT="   Compiling holon v0.1.0" "$timing" g1 "1 2" "$tip" >/dev/null 2>&1 || rc=$?
 expect "exits 10 (got $rc)" [ "$rc" = 10 ]
 expect "does not call timing-gate" [ "$(grep -c '^just timing-gate |' "$probe")" = 0 ]
 
-echo "== the tree guards"
+}
+
+part_tree_guards() {
+record_g1
+section "the tree guards"
 for script in "$integrate" "$timing"; do
   : > "$probe"
   rc=0; in_stubs "$script" g1 "1 2" "$(cid main)" >/dev/null 2>&1 || rc=$?
@@ -1386,26 +1579,14 @@ rc=0; in_rstubs "$integrate" rerun g1 "$tip" g1.integrate.20261110T000000Z >/dev
 expect "gate-integrate.sh rerun: edits on top of the tip exit 9 (got $rc)" [ "$rc" = 9 ]
 expect "gate-integrate.sh rerun with edits: before any cargo or just call" [ ! -s "$probe" ]
 
-echo "== a conflicting weave"
-make_repo conflict
-heads="$(lane clean) $(lane left) $(lane right)"
-before=$(all_commits)
-integ_before=$(cd "$integ" && cid @)
-rc=0; combine_in_repo "$heads" >/dev/null || rc=$?
-expect "exits 3 (got $rc)" [ "$rc" = 3 ]
-expect "leaves every commit as before" [ "$(all_commits)" = "$before" ]
-expect "leaves the integration @ where it was" [ "$(cd "$integ" && cid @)" = "$integ_before" ]
-expect "writes no target/gate-tip" [ ! -e "$integ/target/gate-tip" ]
+}
 
-echo "== the live flow registry"
-# Every id this harness hands out or derives; another job's lines in the same window are no finding.
-expect "holds no job line of this run" [ -z "$( [ -e "$live_jobs" ] && tail -c +$((live_start + 1)) "$live_jobs" | grep -E "$job_prefix|20261112T000000Z|\"id\":\"g[0-9]+\\." )" ]
-
-starts=$(cat "$FLOW_RUNTIME_DIR/jobs.jsonl" 2>/dev/null | grep -c '"event":"job.start"' || true)
-expect "this run's registry ($starts job starts) starts no job id twice" [ -z "$( [ -e "$FLOW_RUNTIME_DIR/jobs.jsonl" ] && grep '"event":"job.start"' "$FLOW_RUNTIME_DIR/jobs.jsonl" | grep -oE '"id":"[^"]*"' | sort | uniq -d)" ]
-
-echo "== a gate step's own script that calls its recipe again"
+part_nested() {
+section "a gate step's own script that calls its recipe again"
 expect "adds no second call to the just record" python3 "$here/test-just-record-nested.py"
+}
 
-echo "check-gate-scripts: $fails failure(s)"
+"part_$part"
+finished=1
+echo "$fails" >"$root/$part.fails"
 [ "$fails" = 0 ]

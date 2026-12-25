@@ -35,7 +35,7 @@ def run(recipe, script):
         with open(rec, "w") as f:
             f.write(json.dumps({"argv": [recipe]}) + "\n")
         env = {**os.environ, "HOLON_JUST_RECORD": rec, "PATH": SHIMS + ":" + os.environ["PATH"]}
-        subprocess.run([os.path.join(REPO, "scripts", script)], cwd=REPO, env=env, capture_output=True)
+        subprocess.run([sys.executable, os.path.join(REPO, "scripts", script)], cwd=REPO, env=env, capture_output=True)
         r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "check-just-calls-once.py"), rec],
                            capture_output=True, text=True)
         assert r.returncode == 0, f"{recipe} -> {script}: {r.stdout.strip()}"
