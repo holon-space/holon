@@ -5537,7 +5537,7 @@ impl FileSyncController {
             self.released = released;
             for adopter in adopters {
                 let adopter_path = adopter.as_path_buf().clone();
-                match Box::pin(self.ingest_file(&adopter_path)).await {
+                match self.ingest_file(&adopter_path).await {
                     Ok(IngestOutcome::Ingested) => {
                         self.settle_ingest(&adopter, &IngestOutcome::Ingested)
                             .await?
@@ -7223,11 +7223,21 @@ impl FileSyncController {
         Ok(copy)
     }
 
+    /// Boxed: each caller of an ingest would hold its large future in its own
+    /// frame, and a debug build then has no room on a 2 MiB thread.
+    fn ingest_file<'a>(
+        &'a mut self,
+        path: &'a Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IngestOutcome>> + Send + 'a>>
+    {
+        Box::pin(self.ingest_file_unboxed(path))
+    }
+
     /// Echo suppression: if disk content matches last_projection, skip.
     /// Otherwise, diff against last_projection to compute create/update/delete
     /// ops.
     #[tracing::instrument(skip(self), name = "org.ingest_file", fields(path = %path.display()))]
-    async fn ingest_file(&mut self, path: &Path) -> Result<IngestOutcome> {
+    async fn ingest_file_unboxed(&mut self, path: &Path) -> Result<IngestOutcome> {
         // Model.md invariant 11: skip (only) a byte-syncer conflict artifact
         // that appears at runtime — ingesting it would create a duplicate-ID
         // document. Disclosed, never silent; normal files are unaffected.
@@ -8101,7 +8111,8 @@ impl FileSyncController {
                     path.display(),
                     holder.as_path_buf().display(),
                 );
-                let outcome = Box::pin(self.ingest_file(holder.as_path_buf()))
+                let outcome = self
+                    .ingest_file(holder.as_path_buf())
                     .await
                     .with_context(|| {
                         format!(
@@ -11551,13 +11562,12 @@ impl FileSyncController {
                         .owner_deleted = true;
                     for file in files {
                         let path = file.as_path_buf().clone();
-                        let outcome =
-                            Box::pin(self.ingest_file(&path)).await.with_context(|| {
-                                format!(
-                                    "ingest {} to bring back block {id}, deleted in Holon",
-                                    path.display()
-                                )
-                            })?;
+                        let outcome = self.ingest_file(&path).await.with_context(|| {
+                            format!(
+                                "ingest {} to bring back block {id}, deleted in Holon",
+                                path.display()
+                            )
+                        })?;
                         self.settle_ingest(&file, &outcome).await?;
                         if !matches!(outcome, IngestOutcome::Ingested) {
                             tracing::warn!(

@@ -269,9 +269,11 @@ impl Rig {
     async fn edit_arrives(&mut self, n: usize, words: &str, bulk: bool, runs: bool) {
         let mut block = self.v.store.lock().unwrap()[&line(n)].clone();
         block.content = words.to_string();
-        let mut store = self.v.store.lock().unwrap();
-        store.insert(block.id.clone(), block.clone());
-        drop(store);
+        let store = &self.v.store;
+        store
+            .lock()
+            .unwrap()
+            .insert(block.id.clone(), block.clone());
         if runs {
             let doc = EntityUri::block(DOC_ID);
             let c = &mut self.v.controller;
@@ -842,11 +844,66 @@ fn a_share_renamed_before_its_file_goes_keeps_its_base() {
 
             let returned = lines_with(Text::OneLineChanged);
             std::fs::write(&path, text_of(&returned)).unwrap();
-            let read = rig.v.controller.on_file_changed(&path).await;
-            read.unwrap_or_else(|e| panic!("{share:?} {restarts}: {e:#}"));
+            if let Err(e) = rig.v.controller.on_file_changed(&path).await {
+                panic!("{share:?} {restarts}: {e:#}");
+            }
             let mut merged = returned;
             merged[0].1 = "edited there".to_string();
             assert_eq!(rig.held(), merged, "{share:?} {restarts}");
         });
     }
+}
+
+/// An edit of the other person comes when the file is back and not read yet:
+/// it does not go into that file before Holon has read it. Not random: these
+/// are all the inputs.
+#[test]
+fn an_edit_waits_for_the_read_of_the_returned_file() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut red = Vec::new();
+    for (share, text) in [Share::Page, Share::Block, Share::Below]
+        .into_iter()
+        .flat_map(|share| {
+            [Text::Same, Text::OneLineChanged, Text::OneLineLess].map(|text| (share, text))
+        })
+    {
+        rt.block_on(async {
+            let mut rig = Rig::new(share);
+            rig.start().await;
+            rig.v.controller.stamp_written_hashes().await.unwrap();
+            rig.shared.store(true, Ordering::SeqCst);
+            rig.start().await;
+            let path = rig.v.path.clone();
+            std::fs::remove_file(&path).unwrap();
+            assert!(rig.event().await);
+
+            let returned = lines_with(text);
+            std::fs::write(&path, text_of(&returned)).unwrap();
+            rig.edit_arrives(0, "edited there", false, true).await;
+            if std::fs::read_to_string(&path).unwrap() != text_of(&returned) {
+                red.push(format!("{share:?} {text:?}: written before the read"));
+            }
+            assert!(rig.event().await);
+            let mut merged = returned;
+            merged[0].1 = "edited there".to_string();
+            if rig.held() != merged {
+                red.push(format!("{share:?} {text:?}: Holon has {:?}", rig.held()));
+            }
+            if !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("edited there")
+            {
+                red.push(format!("{share:?} {text:?}: the edit is not in the file"));
+            }
+            let gone = holon_conditions::ConditionKind::SHARED_PAGE_FILE_GONE;
+            let calls = rig.v.disclosures.calls_since_the_start();
+            if !calls
+                .iter()
+                .any(|c| c.starts_with("cleared") && c.ends_with(gone))
+            {
+                red.push(format!("{share:?} {text:?}: the notice stands"));
+            }
+        });
+    }
+    assert!(red.is_empty(), "{}", red.join("\n"));
 }

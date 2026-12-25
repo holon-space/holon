@@ -616,7 +616,7 @@ async fn lines_stay(shared: Shared, recipients_file: bool, step: Step, more: usi
         }
     };
     let typing = async {
-        for typed in 1.. {
+        for typed in 1..=u32::MAX {
             if step != Step::GoesWhileTyping {
                 break;
             }
@@ -795,7 +795,7 @@ async fn a_delete_in_holon_stays_here(shared: Shared, recipient_deletes: bool, m
         near.op("block", "delete_subtree", &[("id", &page)]).await;
     };
     let typing = async {
-        for typed in 1.. {
+        for typed in 1..=u32::MAX {
             far.edit("note-2", &format!("Typed {typed}"))
                 .await
                 .unwrap_or_else(|e| panic!("edit {typed} on the other device: {e:#}"));
