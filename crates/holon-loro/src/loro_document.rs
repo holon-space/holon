@@ -453,67 +453,113 @@ impl LoroDocument {
                 .set_next_commit_origin(&WriteOrigin::SnapshotFlush.as_origin());
             self.doc.commit();
             let frontiers = self.doc.oplog_frontiers();
+            let vv = self.doc.oplog_vv();
             let trim_at = match kind {
-                SaveExport::CompactSnapshot => Some(frontiers.clone()),
-                SaveExport::CompactSnapshotBelow(peers) => self.trim_frontiers(peers),
+                SaveExport::CompactSnapshot => Some((frontiers.clone(), vv.clone())),
+                SaveExport::CompactSnapshotBelow(peers) => {
+                    let floor = peers.intersection(&vv);
+                    self.trim_frontiers(&floor).map(|at| (at, floor))
+                }
                 SaveExport::Snapshot | SaveExport::UpdatesSince(_) => None,
             };
-            let bytes = match (kind, &trim_at) {
+            let bytes = match (kind, trim_at) {
                 (SaveExport::UpdatesSince(vv), _) => {
                     self.doc.export(loro::ExportMode::updates(vv))?
                 }
-                (_, Some(at)) => self.loadable_shallow_snapshot(at)?,
+                (_, Some((at, floor))) => self.shallow_snapshot_within(&at, &floor)?,
                 (_, None) => self.doc.export(loro::ExportMode::Snapshot)?,
             };
             Ok(SaveExported {
                 bytes,
-                vv: self.doc.oplog_vv(),
+                vv,
                 frontiers,
             })
         })
     }
 
-    /// A snapshot without the history before `at`, or the full snapshot when
-    /// a fresh doc refuses it, so a save never writes a file the next load
-    /// cannot import.
+    /// A snapshot without the history before `at`, or the full snapshot when a
+    /// fresh doc refuses the trimmed one or loads other content from it, or
+    /// when its start is not in `floor` or not below every later op. So a save
+    /// never writes a file that the next load reads differently, nor one that
+    /// lacks history a holder of `floor` still builds on.
     #[cfg(not(target_arch = "wasm32"))]
-    fn loadable_shallow_snapshot(&self, at: &loro::Frontiers) -> Result<Vec<u8>> {
+    fn shallow_snapshot_within(
+        &self,
+        at: &loro::Frontiers,
+        floor: &loro::VersionVector,
+    ) -> Result<Vec<u8>> {
         let bytes = self.doc.export(loro::ExportMode::shallow_snapshot(at))?;
-        match LoroDoc::new().import(&bytes) {
-            Ok(_) => Ok(bytes),
-            Err(refused) => {
-                tracing::warn!(
-                    "{}: a fresh doc refuses the snapshot trimmed at {at:?} ({refused}); saving the full history, the next compaction trims again",
-                    self.doc_id
-                );
-                Ok(self.doc.export(loro::ExportMode::Snapshot)?)
+        let loaded = LoroDoc::new();
+        let reason = match loaded.import(&bytes) {
+            Err(refused) => format!("a fresh doc refuses it ({refused})"),
+            Ok(_) => {
+                let start = loaded.shallow_since_frontiers();
+                let version = self
+                    .doc
+                    .frontiers_to_vv(&start)
+                    .expect("the oplog holds the start of its own export");
+                if !floor.includes_vv(&version) {
+                    format!("it starts at {start:?}, outside {floor:?}")
+                } else if !self.common_base(&version).includes_vv(&version) {
+                    format!("it starts at {start:?}, beside a later op")
+                } else if loaded.get_deep_value() != self.doc.get_deep_value() {
+                    tracing::error!(
+                        "{}: the snapshot trimmed at {at:?} loads with other content; saving the full history",
+                        self.doc_id
+                    );
+                    return Ok(self.doc.export(loro::ExportMode::Snapshot)?);
+                } else {
+                    return Ok(bytes);
+                }
             }
-        }
+        };
+        tracing::warn!(
+            "{}: not saving the snapshot trimmed at {at:?}: {reason}; saving the full history, the next compaction trims again",
+            self.doc_id
+        );
+        Ok(self.doc.export(loro::ExportMode::Snapshot)?)
     }
 
-    /// Where a compaction below `peers` starts: the heads of the meet of
-    /// `peers` and this doc's version, plus the doc's own heads. Loro reduces
-    /// these heads to a start; concurrent roots with no merge above them can
-    /// give a start that a fresh doc refuses, which `export_for_save` catches.
-    /// `None` when the meet keeps all history, or when the doc is already
-    /// trimmed at or above it.
+    /// Where a compaction below `floor`, a version this doc includes, starts:
+    /// the newest op in `floor` that every later op builds on. Loro replays the
+    /// later ops on the state at the start, and places a concurrent op whose
+    /// base is trimmed away elsewhere in the text.
+    /// `None` when that keeps all history the doc has.
     #[cfg(not(target_arch = "wasm32"))]
-    fn trim_frontiers(&self, peers: &loro::VersionVector) -> Option<loro::Frontiers> {
-        let floor = peers.intersection(&self.doc.oplog_vv());
+    fn trim_frontiers(&self, floor: &loro::VersionVector) -> Option<loro::Frontiers> {
         let trimmed = self.doc.shallow_since_vv().to_vv();
-        if floor.is_empty() || !floor.includes_vv(&trimmed) || floor == trimmed {
-            return None;
-        }
-        let mut heads = self.doc.vv_to_frontiers(&floor);
-        if heads == self.doc.shallow_since_frontiers() {
-            return None;
-        }
-        for id in self.doc.oplog_frontiers().iter() {
-            if !heads.contains(&id) {
-                heads.push(id);
+        let mut version = floor.clone();
+        while !version.is_empty() && version.includes_vv(&trimmed) && version != trimmed {
+            let base = self.common_base(&version);
+            if base.includes_vv(&version) {
+                let start = self.doc.vv_to_frontiers(&version);
+                return (start != self.doc.shallow_since_frontiers()).then_some(start);
             }
+            version = base;
         }
-        Some(heads)
+        None
+    }
+
+    /// The part of `version` that each of its heads and each op outside it
+    /// builds on: all of `version` exactly when it has one head and no op is
+    /// concurrent with that head.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn common_base(&self, version: &loro::VersionVector) -> loro::VersionVector {
+        let heads = self.doc.vv_to_frontiers(version);
+        let vv = self.doc.oplog_vv();
+        let first_outside = vv
+            .sub_iter(version)
+            .map(|span| loro::ID::new(span.peer, span.counter.start));
+        heads
+            .iter()
+            .chain(first_outside)
+            .fold(version.clone(), |base, id| {
+                let builds_on = self
+                    .doc
+                    .frontiers_to_vv(&id.into())
+                    .expect("the oplog holds the id");
+                base.intersection(&builds_on)
+            })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
