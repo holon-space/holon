@@ -571,6 +571,7 @@ fn import_peer_delta(primary: &holon_loro::LoroDocument, peer: &loro::LoroDoc) {
     if !delta.is_empty() {
         primary
             .apply_update_with_origin(holon_loro::WriteOrigin::SyncImport, &delta)
+            .and_then(|outcome| outcome.all_visible())
             .expect("Failed to import peer delta");
     }
 }

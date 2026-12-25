@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 use anyhow::Context;
 use anyhow::Result;
 use holon_loro::container_registry::ContainerRegistry;
+use holon_loro::container_registry::RegisteredContainer;
 use holon_loro::sync_transport::BlobKind;
 use holon_loro::sync_transport::BlobSig;
 use holon_loro::sync_transport::ContainerLogId;
@@ -32,6 +33,8 @@ use holon_loro::sync_transport::Envelope;
 use holon_loro::sync_transport::MembershipProof;
 use holon_loro::sync_transport::StablePeerId;
 use holon_loro::sync_transport::SyncTransport;
+use holon_loro::waiting_edits::WaitingRange;
+use holon_loro::waiting_edits::WaitingState;
 
 use crate::acceptor::AcceptorContext;
 use crate::acceptor::AdmitDecision;
@@ -63,7 +66,23 @@ pub struct OutboundAuth {
 struct ContainerSyncState {
     /// Version vector at the last successful push; `None` = never published.
     last_pushed: Option<loro::VersionVector>,
+    /// Every envelope before it is settled: refused, or its edits can be seen.
     cursor: Cursor,
+    /// How far the log was read. Beyond `cursor` while envelopes wait.
+    read_to: Cursor,
+    waiting: Vec<WaitingEnvelope>,
+}
+
+/// An envelope with edits that cannot be seen yet.
+#[derive(Clone)]
+struct WaitingEnvelope {
+    /// The position that reads this envelope first.
+    before: Cursor,
+    sender: StablePeerId,
+    edits: WaitingRange,
+    /// The document's version after its last import. Until the version changes,
+    /// importing it again changes nothing.
+    tried_at: loro::VersionVector,
 }
 
 /// One side's durable-enough sync position across all containers. Held by the
@@ -108,6 +127,20 @@ pub struct SyncReport {
     /// to attach. A typed, reported skip — the relay is untrusted, so state
     /// must never leave this device under an unproven claim.
     pub unauthorized: Vec<ContainerLogId>,
+    /// Containers holding edits that cannot be seen yet because they build on
+    /// history that did not arrive. Listed in every round while they wait.
+    pub waiting: Vec<WaitingEdits>,
+}
+
+/// Edits of one container that wait for missing history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingEdits {
+    pub container: ContainerLogId,
+    /// Who sent the first envelope that waits.
+    pub sender: StablePeerId,
+    /// The edits are too large to keep in memory, so they are read again from
+    /// the log once other history arrived.
+    pub over_limit: bool,
 }
 
 impl SyncReport {
@@ -119,6 +152,7 @@ impl SyncReport {
         self.refusals.extend(other.refusals);
         self.unmounted.extend(other.unmounted);
         self.unauthorized.extend(other.unauthorized);
+        self.waiting.extend(other.waiting);
     }
 }
 
@@ -203,7 +237,15 @@ pub async fn push_once(
     Ok(report)
 }
 
+fn version(container: &RegisteredContainer) -> Result<loro::VersionVector> {
+    container.doc.with_read(|doc| Ok(doc.oplog_vv()))
+}
+
 /// The read-and-admit half of a round.
+///
+/// Envelopes whose edits wait for missing history stay behind the cursor. They
+/// are read again only when the document does not keep them and its version
+/// changed since, so each repetition follows new history.
 pub async fn pull_once(
     registry: &ContainerRegistry,
     transport: &dyn SyncTransport,
@@ -223,17 +265,23 @@ pub async fn pull_once(
 
     for container in containers {
         let log = ContainerLogId(container.id.clone());
-        let cursor = session.states.entry(log.clone()).or_default().cursor;
-        let (batch, next) = transport
-            .pull(&log, cursor)
-            .await
-            .with_context(|| format!("pulling container `{log}` from cursor {}", cursor.0))?;
+        let state = session.states.entry(log.clone()).or_default();
+        let mut from = state.read_to;
+        loop {
+            let (batch, next) = transport
+                .pull(&log, from)
+                .await
+                .with_context(|| format!("pulling container `{log}` from cursor {}", from.0))?;
 
-        for envelope in batch {
-            match admit(&envelope, ctx) {
-                AdmitDecision::Import { .. } => {
-                    let bytes = envelope.payload.len();
-                    container
+            let mut before = from;
+            for envelope in batch {
+                let after = Cursor(envelope.seq.with_context(|| {
+                    format!("the transport gave an envelope of `{log}` without its position")
+                })?);
+                match admit(&envelope, ctx) {
+                    AdmitDecision::Import { .. } => {
+                        let bytes = envelope.payload.len();
+                        let outcome = container
                         .doc
                         .apply_update_with_origin(
                             holon_loro::WriteOrigin::SyncImport,
@@ -247,12 +295,50 @@ pub async fn pull_once(
                                 envelope.seq
                             )
                         })?;
-                    report.imported.push((log.clone(), bytes));
+                        report.imported.push((log.clone(), bytes));
+                        state.waiting.retain(|w| w.before != before);
+                        if let Some(edits) = outcome.waiting {
+                            state.waiting.push(WaitingEnvelope {
+                                before,
+                                sender: envelope.sender,
+                                edits,
+                                tried_at: version(&container)?,
+                            });
+                        }
+                    }
+                    refusal => report.refusals.push((log.clone(), refusal)),
                 }
-                refusal => report.refusals.push((log.clone(), refusal)),
+                before = after;
             }
+            state.read_to = next;
+
+            // Only now: an envelope can wait for a later one of the same pull.
+            let now = version(&container)?;
+            let mut read_again = false;
+            let mut still_waiting = Vec::new();
+            for envelope in &state.waiting {
+                match container.doc.waiting_state(&envelope.edits)? {
+                    WaitingState::Visible => continue,
+                    WaitingState::Kept => {}
+                    WaitingState::NotKept => read_again |= envelope.tried_at != now,
+                }
+                still_waiting.push(envelope.clone());
+            }
+            still_waiting.sort_by_key(|envelope| envelope.before.0);
+            state.cursor = still_waiting.first().map_or(next, |first| first.before);
+            state.waiting = still_waiting;
+            if !read_again {
+                break;
+            }
+            from = state.cursor;
         }
-        session.states.entry(log).or_default().cursor = next;
+        if let Some(first) = state.waiting.first() {
+            report.waiting.push(WaitingEdits {
+                container: log,
+                sender: first.sender,
+                over_limit: state.waiting.iter().any(|w| w.edits.over_limit),
+            });
+        }
     }
 
     for log in transport

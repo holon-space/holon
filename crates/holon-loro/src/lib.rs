@@ -161,6 +161,7 @@ mod tree_event_delivery_probe;
 mod tree_watch;
 /// The append-only update log beside each document snapshot.
 pub mod update_log;
+pub mod waiting_edits;
 pub mod write_origin;
 
 pub use capability::CapabilityProfile;

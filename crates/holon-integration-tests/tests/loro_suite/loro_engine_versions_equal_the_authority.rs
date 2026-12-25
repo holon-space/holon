@@ -134,7 +134,8 @@ impl Writer {
         self.record(history)?;
         let update = peer.with_read(|d| Ok(d.export(loro::ExportMode::updates(&before))?))?;
         self.doc
-            .apply_update_with_origin(WriteOrigin::Probe("engine_version_law"), &update)?;
+            .apply_update_with_origin(WriteOrigin::Probe("engine_version_law"), &update)?
+            .all_visible()?;
         self.record(history)?;
         Ok(kept)
     }

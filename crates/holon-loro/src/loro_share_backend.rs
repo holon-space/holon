@@ -64,6 +64,7 @@ use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
 use crate::loro_document_store::DocScope;
 use crate::loro_document_store::LoroDocumentStore;
 use crate::owner_identity::OwnerIdentityKey;
+use crate::peer_import::PeerEditsWait;
 use crate::peer_import::PeerReadAccess;
 use crate::roster_sidecar::RosterSidecar;
 use crate::roster_sidecar::RosterSidecarBody;
@@ -1906,6 +1907,9 @@ impl LoroShareBackend {
             .map_err(|e| err(format!("cannot sync share {shared_tree_id}: {e:#}")))?;
         let alpn_bytes = make_alpn(ALPN_PREFIX, shared_tree_id);
         let advertiser_ep = identity.advertiser().endpoint_for(shared_tree_id).await;
+        crate::loro_document::LoroDocument::from_existing(doc.clone(), shared_tree_id.as_str())
+            .tell_waiting_edits(&self.degraded_bus, shared_tree_id)
+            .map_err(|e| err(format!("waiting edits of {shared_tree_id}: {e:#}")))?;
         let mut synced = 0usize;
         for addr in peers {
             let ep = match advertiser_ep.clone() {
@@ -2765,6 +2769,12 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
             .endpoint_for(&shared_tree_id)
             .await
             .ok_or_else(|| err("advertiser endpoint missing right after start_share"))?;
+        crate::loro_document::LoroDocument::from_existing(
+            shared_arc.clone(),
+            shared_tree_id.as_str(),
+        )
+        .tell_waiting_edits(&self.degraded_bus, &shared_tree_id)
+        .map_err(|e| err(format!("waiting edits of {shared_tree_id}: {e:#}")))?;
         // The ticket author owns the subtree we just accepted, so it authors
         // into our copy. We prove the ticket's capability to it before any
         // bytes move; a forged ticket gets no further than this dial.
@@ -2778,13 +2788,21 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
             Capabilities::read_write(),
             None,
         );
-        let conn = timeout(CONNECT_TIMEOUT, initiate)
+        let author = match timeout(CONNECT_TIMEOUT, initiate)
             .await
             .map_err(|_| err("initial sync timed out"))?
-            .map_err(|e| {
+        {
+            Ok(conn) => peer_fingerprint(&conn),
+            Err(e) => {
                 disclose_sync_refusal(&self.degraded_bus, &shared_tree_id, &e);
-                err(format!("initial sync failed: {e:#}"))
-            })?;
+                match e.downcast_ref::<PeerEditsWait>() {
+                    // An author whose missing history is lost for ever must
+                    // not make the share impossible to accept.
+                    Some(left) => left.peer,
+                    None => return Err(err(format!("initial sync failed: {e:#}"))),
+                }
+            }
+        };
 
         // Pin the author we just dialed. QUIC authenticated it as the node key
         // the ticket named and it accepted our capability proof, so its later
@@ -2806,11 +2824,10 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
         {
             let mut guard = live_roster.lock().await;
             guard
-                .pin_dialed(peer_fingerprint(&conn))
+                .pin_dialed(author)
                 .map_err(|e| err(format!("pin the share author into our roster: {e}")))?;
         }
         self.persist_roster(&identity, &shared_tree_id).await?;
-        let _conn = conn;
 
         // Persist the shared snapshot BEFORE creating a mount node in
         // the global tree. If save fails, no mount node has been
@@ -4880,6 +4897,223 @@ mod tests {
             dir_a,
             dir_b,
         )
+    }
+
+    /// Serve one sync round of `shared_tree_id` as its author, with `delta` as
+    /// the author's edits whatever the dialer holds.
+    async fn serve_round(
+        ep: &crate::iroh_advertiser::Endpoint,
+        ticket: &Ticket,
+        author: &LoroDoc,
+        delta: Vec<u8>,
+    ) {
+        async fn send(stream: &mut iroh::endpoint::SendStream, body: &[u8]) {
+            stream
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(body).await.unwrap();
+        }
+        async fn receive(stream: &mut iroh::endpoint::RecvStream) {
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            stream.read_exact(&mut body).await.unwrap();
+        }
+        let conn = ep.accept().await.unwrap().await.unwrap();
+        let mut roster = crate::share_enrollment::ShareRoster::new(
+            ticket.shared_tree_id.as_str(),
+            ticket.capability.clone(),
+            ticket.expires_at,
+            4,
+        );
+        crate::share_enrollment::acceptor_enroll(
+            &conn,
+            &mut roster,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        receive(&mut rx).await;
+        send(&mut tx, &delta).await;
+        let mut hello = b"holon-sync/2\n".to_vec();
+        serde_json::to_writer(
+            &mut hello,
+            &crate::peer_versions::Hello::untracked(&author.oplog_vv()),
+        )
+        .unwrap();
+        send(&mut tx, &hello).await;
+        receive(&mut rx).await;
+        tx.finish().unwrap();
+        conn.closed().await;
+    }
+
+    fn waiting_notices(backend: &LoroShareBackend) -> Vec<String> {
+        backend
+            .degraded_bus
+            .current()
+            .into_iter()
+            .filter(|c| matches!(c.reason, ConditionKind::PeerEditsWaiting { .. }))
+            .map(|c| c.subject)
+            .collect()
+    }
+
+    /// Example-based: the generated rounds of `tests/waiting_peer_edits.rs`
+    /// cover the sync itself; only the accept around it is new here.
+    ///
+    /// The author holds the full history of the share. A share made by
+    /// `share_subtree` starts at a state-only base, and without that base
+    /// nothing of an update shows, the share record neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_share_whose_author_sends_edits_without_their_history_is_accepted() {
+        let (backend_a, _dir_a) = make_backend();
+        let (backend_b, _dir_b) = make_backend();
+        seed_block(&backend_a, "root-a", None, "root-a").await;
+        seed_block(&backend_a, "shared-parent", Some("root-a"), "Shared").await;
+        seed_block(&backend_b, "root-b", None, "root-b").await;
+        let author = {
+            let global = backend_a.global_doc().await.unwrap();
+            global
+                .with_read(|global| {
+                    let root =
+                        find_tree_id_by_stable_id(global, &EntityUri::block("shared-parent"))
+                            .unwrap();
+                    shared_tree::extract_subtree(global, root, HistoryRetention::Full)
+                })
+                .unwrap()
+                .shared_doc
+        };
+        let kind = share_kind_from_root_tag(&author).unwrap();
+        shared_tree::write_share_record(&author, &kind).unwrap();
+        let share = backend_a
+            .share_subtree("block:shared-parent", Retention::None)
+            .await
+            .unwrap();
+        let share: serde_json::Value = match share.response.unwrap() {
+            Value::String(s) => serde_json::from_str(&s).unwrap(),
+            other => panic!("unexpected response type: {other:?}"),
+        };
+        let mut ticket = Ticket::decode(share["ticket"].as_str().unwrap()).unwrap();
+        let shared_tree_id = ticket.shared_tree_id.clone();
+
+        author.set_peer_id(77).unwrap();
+        let before = author.oplog_vv();
+        for edit in ["first", "second"] {
+            author.get_map("late").insert(edit, 1).unwrap();
+            author.commit();
+        }
+        let mut spans: Vec<loro::IdSpan> = before
+            .iter()
+            .map(|(peer, end)| loro::IdSpan::new(*peer, 0, *end))
+            .collect();
+        spans.push(loro::IdSpan::new(77, 1, 2));
+        let without_first = author
+            .export(loro::ExportMode::updates_in_range(spans))
+            .unwrap();
+        let whole = author.export(loro::ExportMode::all_updates()).unwrap();
+
+        let ep = create_endpoint(vec![make_alpn(ALPN_PREFIX, &shared_tree_id)])
+            .await
+            .unwrap();
+        ticket.addr = ep.addr();
+        let wire = holon_api::Secret::new(ticket.encode().unwrap());
+        let (accepted, ()) = tokio::join!(
+            backend_b.accept_shared_subtree("block:root-b", wire),
+            serve_round(&ep, &ticket, &author, without_first.clone()),
+        );
+        accepted.expect("waiting edits do not stop the accept");
+
+        let late = || {
+            let doc = backend_b.manager.get_doc(&shared_tree_id).unwrap();
+            doc.get_map("late").len()
+        };
+        assert_eq!(
+            waiting_notices(&backend_b),
+            vec![shared_tree_id.to_string()]
+        );
+        assert_eq!(late(), 0);
+
+        // The share is opened again, as by a restart, so only a dial has seen
+        // this document.
+        let saved = backend_b
+            .manager
+            .get_doc(&shared_tree_id)
+            .unwrap()
+            .export(loro::ExportMode::Snapshot)
+            .unwrap();
+        backend_b.manager.register(
+            shared_tree_id.to_string(),
+            LoroDoc::from_snapshot(&saved).unwrap(),
+        );
+        let (synced, ()) = tokio::join!(
+            backend_b.sync_with_peers(&shared_tree_id),
+            serve_round(&ep, &ticket, &author, without_first),
+        );
+        assert_eq!(synced.expect("the round that repeats the fault"), 0);
+        assert_eq!(
+            waiting_notices(&backend_b),
+            vec![shared_tree_id.to_string()]
+        );
+
+        let (synced, ()) = tokio::join!(
+            backend_b.sync_with_peers(&shared_tree_id),
+            serve_round(&ep, &ticket, &author, whole),
+        );
+        assert_eq!(synced.expect("the round with the history"), 1);
+        assert_eq!(late(), 2);
+        assert_eq!(waiting_notices(&backend_b), Vec::<String>::new());
+    }
+
+    /// Example-based: one order of two accepts, the only one in which an
+    /// accept finds a notice of its share.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn an_accept_ends_the_notice_that_a_refused_accept_left() {
+        let (backend_a, _dir_a) = make_backend();
+        let (backend_b, _dir_b) = make_backend();
+        seed_block(&backend_a, "shared-parent", None, "Shared").await;
+        seed_block(&backend_b, "root-b", None, "root-b").await;
+        let share = backend_a
+            .share_subtree("block:shared-parent", Retention::None)
+            .await
+            .unwrap();
+        let share: serde_json::Value = match share.response.unwrap() {
+            Value::String(s) => serde_json::from_str(&s).unwrap(),
+            other => panic!("unexpected response type: {other:?}"),
+        };
+        let mut ticket = Ticket::decode(share["ticket"].as_str().unwrap()).unwrap();
+        let shared_tree_id = ticket.shared_tree_id.clone();
+        let author = backend_a.manager.get_doc(&shared_tree_id).unwrap();
+        let without_base = author.export(loro::ExportMode::all_updates()).unwrap();
+        let whole = author.export(loro::ExportMode::Snapshot).unwrap();
+
+        let ep = create_endpoint(vec![make_alpn(ALPN_PREFIX, &shared_tree_id)])
+            .await
+            .unwrap();
+        ticket.addr = ep.addr();
+        let accept = || {
+            backend_b.accept_shared_subtree(
+                "block:root-b",
+                holon_api::Secret::new(ticket.encode().unwrap()),
+            )
+        };
+        let (refused, ()) =
+            tokio::join!(accept(), serve_round(&ep, &ticket, &author, without_base));
+        let refused = refused.expect_err("nothing of the share can be seen");
+        assert!(
+            refused.to_string().contains("carries no share record"),
+            "{refused}"
+        );
+        assert_eq!(
+            waiting_notices(&backend_b),
+            vec![shared_tree_id.to_string()]
+        );
+
+        let (accepted, ()) = tokio::join!(accept(), serve_round(&ep, &ticket, &author, whole));
+        accepted.expect("the whole share arrived");
+        assert_eq!(waiting_notices(&backend_b), Vec::<String>::new());
     }
 
     /// A read backend wired over B's global doc + B's share manager (the peer's

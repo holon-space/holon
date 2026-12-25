@@ -3,10 +3,11 @@
 //!
 //! Each sync handshake carries the sender's own version vector and its map
 //! `device -> last known version vector` ([`Hello`]). The receiver merges both
-//! into its own map, per device the larger vector. Every entry is a version the
-//! receiver itself holds after the round, so the meet of the map
-//! ([`PeerVersions::floor`]) and the own version is history every device
-//! already has: an
+//! into its own map, per device the larger vector, but only when every edit of
+//! the round can be seen: edits that wait for missing history are not held.
+//! Every entry is a version the receiver itself holds after the round, so the
+//! meet of the map ([`PeerVersions::floor`]) and the own version is history
+//! every device already has: an
 //! update any of them sends later depends only on ops above it.
 
 use std::collections::BTreeMap;
@@ -42,6 +43,24 @@ impl Hello {
 
     pub fn version(&self) -> Result<VersionVector> {
         VersionVector::decode(&self.vv).context("decode the version vector of a sync hello")
+    }
+
+    /// The versions of this hello that `own` reaches, or `None` when the
+    /// sender's is not one of them.
+    pub fn held_in(&self, own: &VersionVector) -> Result<Option<Self>> {
+        if !own.includes_vv(&self.version()?) {
+            return Ok(None);
+        }
+        let mut held = self.clone();
+        held.known.clear();
+        for (device, bytes) in &self.known {
+            let version = VersionVector::decode(bytes)
+                .with_context(|| format!("decode device {device} in a sync hello"))?;
+            if own.includes_vv(&version) {
+                held.known.push((*device, bytes.clone()));
+            }
+        }
+        Ok(Some(held))
     }
 }
 
@@ -124,8 +143,8 @@ impl PeerVersions {
         }
     }
 
-    /// Merge what `hello` says into the map. Call it only after the round
-    /// imported the sender's delta: an entry is history this device holds.
+    /// Merge what `hello` says into the map. An entry is history this device
+    /// holds, so a hello from the wire goes through [`Hello::held_in`] first.
     pub fn record(&self, hello: &Hello) -> Result<()> {
         let Some(sender) = hello.device else {
             return Ok(());

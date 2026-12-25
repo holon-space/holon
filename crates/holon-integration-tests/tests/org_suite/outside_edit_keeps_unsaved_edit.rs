@@ -639,6 +639,7 @@ impl Vault {
                 .export(loro::ExportMode::updates(&before))
                 .expect("export the peer's edit"),
         )
+        .and_then(|outcome| outcome.all_visible())
         .expect("import the peer's edit");
     }
 

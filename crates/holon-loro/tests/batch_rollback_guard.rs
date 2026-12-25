@@ -173,6 +173,8 @@ async fn a_peers_write_inside_the_window_survives_and_the_peer_converges() {
         Arc::new(LoroDocument::new_with_peer_id("peer".to_string(), Some(THEIR_PEER)).unwrap());
     let sync = |from: &LoroDocument, to: &LoroDocument| {
         to.apply_update_with_origin(WriteOrigin::SyncImport, &from.export_snapshot().unwrap())
+            .unwrap()
+            .all_visible()
             .unwrap();
     };
     sync(&doc, &peer_doc);

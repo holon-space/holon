@@ -710,6 +710,9 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
         "crates/holon-loro/tests/stable_id_duplicates_resolve_alike.rs",
         2,
     ),
+    // The dial takes the document's own `Arc`: its lock and its account of
+    // waiting edits are keyed by that address.
+    ("crates/holon-loro/tests/waiting_peer_edits.rs", 1),
     // A subscription that records each commit's origin, so the measurement can
     // show a failed batch's ops carrying the origin of the batch that made
     // them. Registration only — the callback never reads the doc.

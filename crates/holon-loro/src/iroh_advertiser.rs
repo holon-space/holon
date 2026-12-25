@@ -36,6 +36,7 @@ use crate::iroh_sync_adapter::create_endpoint_with_key;
 use crate::iroh_sync_adapter::disclose_sync_refusal;
 use crate::iroh_sync_adapter::make_alpn;
 use crate::iroh_sync_adapter::sync_doc_handle_connection;
+use crate::loro_document::LoroDocument;
 use crate::peer_import::AdmittedPeer;
 use crate::peer_import::PeerReadAccess;
 use crate::peer_import::authorize_peer_read;
@@ -487,9 +488,15 @@ async fn accept_loop(
             if let Some(ref cb) = cb {
                 cb(&access, remote);
             }
-            if let Err(e) =
+            let synced = async {
+                if let Some(bus) = &bus {
+                    LoroDocument::from_existing(doc.clone(), id.clone())
+                        .tell_waiting_edits(bus, &id)?;
+                }
                 sync_doc_handle_connection(conn, &doc, &access, versions.as_deref()).await
-            {
+            }
+            .await;
+            if let Err(e) = synced {
                 match bus.as_deref() {
                     Some(bus) if disclose_sync_refusal(bus, &id, &e) => {}
                     _ => warn!("[advertiser:{id}] sync connection failed: {e:#}"),

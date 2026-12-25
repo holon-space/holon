@@ -1895,6 +1895,7 @@ impl SutPairSides for TwoInstanceHandle {
                 .unwrap_or_else(|e| panic!("the {name} instance has no global Loro doc: {e:#}"));
             let before = oplog_vv(&doc, name);
             doc.apply_update_with_origin(holon_loro::WriteOrigin::SyncImport, &update)
+                .and_then(|outcome| outcome.all_visible())
                 .unwrap_or_else(|e| panic!("the {name} import of the reloaded rescue: {e:#}"));
             assert!(
                 rescues.is_empty() || oplog_vv(&doc, name) != before,

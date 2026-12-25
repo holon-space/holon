@@ -3,12 +3,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
+use holon_conditions::ConditionBus;
 use loro::LoroDoc;
 use loro::PeerID;
 use tracing::debug;
 use tracing::info;
 
 use crate::doc_lock::DocLock;
+use crate::waiting_edits;
+use crate::waiting_edits::ImportOutcome;
+use crate::waiting_edits::WaitingRange;
+use crate::waiting_edits::WaitingState;
 use crate::write_origin::WriteOrigin;
 
 pub struct LoroDocument {
@@ -76,10 +81,21 @@ impl<'a> WriteTxn<'a> {
     /// The ops in `update` belong to whichever peer authored them; the origin
     /// labels the local application of them, which is what a subscriber keys
     /// on.
-    pub fn import(&self, update: &[u8]) -> Result<()> {
-        self.doc.import_with(update, &self.origin.as_origin())?;
+    pub fn import(&self, update: &[u8]) -> Result<ImportOutcome> {
+        let outcome = waiting_edits::import(self.doc, &self.origin.as_origin(), update)?;
         self.doc.set_next_commit_origin(&self.origin.as_origin());
-        Ok(())
+        Ok(outcome)
+    }
+
+    /// [`Self::import`] an update that `peer` sent, and tell the user when
+    /// edits of it wait. Told here because the end of a sync round can be
+    /// skipped: the connection breaks, or a time limit drops the round.
+    pub fn import_from(&self, peer: &str, update: &[u8]) -> Result<ImportOutcome> {
+        let outcome = self.import(update)?;
+        if outcome.waiting.is_some() {
+            waiting_edits::tell(self.doc, peer);
+        }
+        Ok(outcome)
     }
 }
 
@@ -211,15 +227,38 @@ impl LoroDocument {
         })
     }
 
+    /// Import an update that must stand on history this doc has.
     pub fn apply_update(&self, update: &[u8]) -> Result<()> {
-        self.apply_update_with_origin(WriteOrigin::Reconcile, update)
+        self.apply_update_with_origin(WriteOrigin::Reconcile, update)?
+            .all_visible()
     }
 
-    pub fn apply_update_with_origin(&self, origin: WriteOrigin, update: &[u8]) -> Result<()> {
+    pub fn apply_update_with_origin(
+        &self,
+        origin: WriteOrigin,
+        update: &[u8],
+    ) -> Result<ImportOutcome> {
         self.lock.write(&self.doc_id, || {
-            self.doc.import_with(update, &origin.as_origin())?;
+            let outcome = waiting_edits::import(&self.doc, &origin.as_origin(), update)?;
             debug!("Applied update of {} bytes", update.len());
+            Ok(outcome)
+        })
+    }
+
+    /// From now on, tell the user on `bus` when edits a peer sent wait in this
+    /// doc, under `subject`, and take it back once they can be seen.
+    pub fn tell_waiting_edits(&self, bus: &Arc<ConditionBus>, subject: &str) -> Result<()> {
+        self.lock.read(&self.doc_id, || {
+            waiting_edits::tell_on(&self.doc, bus.clone(), subject);
             Ok(())
+        })
+    }
+
+    /// Where the edits `left` of an earlier import are now.
+    pub fn waiting_state(&self, left: &WaitingRange) -> Result<WaitingState> {
+        self.lock.read(&self.doc_id, || {
+            let slot = crate::doc_lock::waiting_edits_of(&self.doc);
+            Ok(waiting_edits::state_of(&self.doc, &slot, left))
         })
     }
 
@@ -929,7 +968,9 @@ mod tests {
 
         let target = LoroDocument::new("scope-origin-target".to_string())?;
         let (seen, _sub) = watch_origins(&target);
-        target.with_write(WriteOrigin::DevicePairing, |txn| txn.import(&updates))?;
+        target.with_write(WriteOrigin::DevicePairing, |txn| {
+            txn.import(&updates)?.all_visible()
+        })?;
 
         assert_eq!(target.get_text("content")?, "from the owner");
         let got = seen.lock().unwrap().clone();

@@ -823,11 +823,7 @@ impl DevicePairing {
         self.flush_projection("wipe").await?;
 
         let doc = self.store.get_doc(DocScope::Global).await?;
-        doc.with_write(WriteOrigin::DevicePairing, |txn| {
-            txn.import(&updates)
-                .map_err(|e| anyhow::anyhow!("importing the owner's history: {e}"))?;
-            Ok(())
-        })?;
+        import_owner_history(&doc, &updates)?;
         self.flush_projection("adopted store").await
     }
 
@@ -1441,6 +1437,16 @@ impl OperationProvider for DevicePairing {
     }
 }
 
+/// The owner's history has to be complete: edits that wait would be missing
+/// from the adopted store without a word.
+fn import_owner_history(doc: &crate::LoroDocument, updates: &[u8]) -> anyhow::Result<()> {
+    doc.with_write(WriteOrigin::DevicePairing, |txn| {
+        txn.import(updates)
+            .and_then(|outcome| outcome.all_visible())
+            .map_err(|e| anyhow::anyhow!("importing the owner's history: {e}"))
+    })
+}
+
 /// A wire value the decoder refuses, and the credential inside it: as raw
 /// text, or as a JSON string that serde would quote in its error.
 #[cfg(test)]
@@ -1478,6 +1484,28 @@ mod unreached_pairing_parts;
 mod tests {
     use super::unreached_pairing_parts::UnreachedParts;
     use super::*;
+
+    /// Example-based: one call with one refusal; the orders of updates are
+    /// generated in `tests/waiting_peer_edits.rs`.
+    #[test]
+    fn an_owner_history_with_a_gap_is_refused() {
+        let owner = loro::LoroDoc::new();
+        owner.get_map("m").insert("first", 1).unwrap();
+        owner.commit();
+        let first = owner.oplog_vv();
+        owner.get_map("m").insert("second", 1).unwrap();
+        owner.commit();
+        let import = |mode| {
+            let joiner = crate::LoroDocument::new("joiner".into()).unwrap();
+            import_owner_history(&joiner, &owner.export(mode).unwrap())
+        };
+        import(loro::ExportMode::all_updates()).unwrap();
+        let refused = import(loro::ExportMode::updates(&first)).unwrap_err();
+        assert!(
+            refused.to_string().contains("history this document lacks"),
+            "{refused:#}"
+        );
+    }
 
     fn snap(id: &str, parent: &str, content: &str) -> (String, holon_api::SnapshotBlock) {
         let mut block = holon_api::block::Block {

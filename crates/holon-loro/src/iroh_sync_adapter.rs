@@ -59,6 +59,7 @@ mod adapter {
     use tracing::warn;
 
     use crate::peer_import::AdmittedPeer;
+    use crate::peer_import::PeerEditsWait;
     use crate::peer_import::PeerReadAccess;
     use crate::peer_import::PeerUpdateRefused;
     use crate::peer_import::authorize_peer_read;
@@ -68,6 +69,9 @@ mod adapter {
     use crate::share_enrollment::PeerFingerprint;
     use crate::share_enrollment::peer_fingerprint;
     use crate::shared_tree::SharedTreeStore;
+    use crate::waiting_edits::Claim;
+    use crate::waiting_edits::WaitingRange;
+    use crate::waiting_edits::claim_of;
 
     const MAX_MSG_SIZE: usize = 10 * 1024 * 1024;
 
@@ -110,7 +114,8 @@ mod adapter {
     }
 
     /// Raise on `bus` the condition a failed sync stands for, when it is a
-    /// refused peer update or a protocol mismatch. Returns whether it was one.
+    /// refused peer update or a protocol mismatch. Returns whether the user is
+    /// told; edits that wait are told at their import.
     pub fn disclose_sync_refusal(bus: &ConditionBus, subject: &str, err: &anyhow::Error) -> bool {
         let reason = if let Some(refused) = err.downcast_ref::<PeerUpdateRefused>() {
             ConditionKind::PeerUpdateRefused {
@@ -122,7 +127,7 @@ mod adapter {
                 peer: format!("{:?}", mismatch.peer),
             }
         } else {
-            return false;
+            return err.is::<PeerEditsWait>();
         };
         warn!("[sync] {subject}: {err:#}");
         bus.emit(Condition {
@@ -130,6 +135,37 @@ mod adapter {
             reason,
         });
         true
+    }
+
+    /// A recorded version counts as history this device holds, so only the
+    /// document decides, never the round: its delta can be empty.
+    fn record_if_held(versions: Option<&PeerVersions>, hello: &Hello, doc: &LoroDoc) -> Result<()> {
+        if let Some(versions) = versions
+            && let Some(held) = hello.held_in(&doc.oplog_vv())?
+        {
+            versions.record(&held)?;
+        }
+        Ok(())
+    }
+
+    /// The error of a round that left edits `waiting`, or whose peer claims
+    /// edits that an earlier round left waiting.
+    fn edits_wait(
+        doc: &Arc<LoroDoc>,
+        admitted: &AdmittedPeer,
+        hello: &Hello,
+        waiting: Option<WaitingRange>,
+    ) -> Result<Option<PeerEditsWait>> {
+        let over_limit = match (waiting, claim_of(doc, &hello.version()?)) {
+            (Some(left), _) => left.over_limit,
+            (None, Claim::Waits { over_limit }) => over_limit,
+            (None, Claim::Held | Claim::Missing) => return Ok(None),
+        };
+        Ok(Some(PeerEditsWait {
+            peer: admitted.peer(),
+            container: admitted.container().to_string(),
+            over_limit,
+        }))
     }
 
     /// Upper bound on any single acceptor-side network await. The initiator is
@@ -410,13 +446,15 @@ mod adapter {
         let peer_hello = decode_hello(&peer_hello_frame, admitted.peer())?;
         debug!("[init] got hello, importing delta...");
 
-        if !peer_delta.is_empty() {
+        let waiting = if peer_delta.is_empty() {
+            None
+        } else {
             import_peer_delta(doc, admitted, &peer_delta)
-                .context("[init] Failed to import peer delta")?;
-        }
-        if let Some(versions) = versions {
-            versions.record(&peer_hello)?;
-        }
+                .context("[init] Failed to import peer delta")?
+                .waiting
+        };
+        record_if_held(versions, &peer_hello, doc)?;
+        let waits = edits_wait(doc, admitted, &peer_hello, waiting)?;
 
         let peer_vv = peer_hello.version()?;
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "init")?;
@@ -442,7 +480,10 @@ mod adapter {
         conn.close(0u32.into(), b"sync complete");
         debug!("[init] done");
 
-        Ok(conn)
+        match waits {
+            Some(waits) => Err(waits.into()),
+            None => Ok(conn),
+        }
     }
 
     /// Acceptor side: handle ONE incoming sync connection for a LoroDoc, with
@@ -555,14 +596,15 @@ mod adapter {
             .await
             .context("[accept] Failed to read peer delta")?;
         debug!("[accept] got peer delta ({} bytes)", peer_delta.len());
-        if !peer_delta.is_empty() {
+        let waiting = if peer_delta.is_empty() {
+            None
+        } else {
             import_peer_delta(doc, admitted, &peer_delta)
-                .context("[accept] Failed to import peer delta")?;
-            debug!("Applied {} bytes from peer", peer_delta.len());
-        }
-        if let Some(versions) = versions {
-            versions.record(&peer_hello)?;
-        }
+                .context("[accept] Failed to import peer delta")?
+                .waiting
+        };
+        record_if_held(versions, &peer_hello, doc)?;
+        let waits = edits_wait(doc, admitted, &peer_hello, waiting)?;
 
         send.finish()?;
         debug!("[accept] send finished, draining recv until peer EOF...");
@@ -592,7 +634,10 @@ mod adapter {
             our_delta.len(),
             peer_delta.len()
         );
-        Ok(())
+        match waits {
+            Some(waits) => Err(waits.into()),
+            None => Ok(()),
+        }
     }
 
     // -- SyncBackend trait --
