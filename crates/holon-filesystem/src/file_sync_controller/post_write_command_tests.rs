@@ -4,10 +4,11 @@
 //!
 //! @pbt kind harness
 //! @pbt covers post-write-command — one run at a time, no write without a
-//! later run, one notice per failure, against the start and end lines the
-//! command itself writes @pbt overlaps general_e2e_composed_pbt — kept: the
-//! keystone sets no command
+//! later run, each written page named once and the newest last, one notice
+//! per failure, against the start and end lines the command itself writes
+//! @pbt overlaps general_e2e_composed_pbt — kept: the keystone sets no command
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
@@ -180,9 +181,11 @@ fn expected_notices(log: &[String]) -> Vec<String> {
 #[derive(Debug, Clone)]
 struct Write {
     pause_ms: u64,
-    /// The start of the file name; a name need not be UTF-8.
-    name: &'static [u8],
+    page: usize,
 }
+
+/// The file names of the pages; a name need not be UTF-8.
+const PAGE_NAMES: [&[u8]; 4] = [b"p.org", b"caf\xe9.org", b"caf\xc3\xa9.org", b"50%25.org"];
 
 #[derive(Debug, Clone)]
 struct Run {
@@ -194,10 +197,10 @@ fn writes() -> impl Strategy<Value = Vec<Write>> {
     prop::collection::vec(
         (
             prop_oneof![3 => Just(0), 2 => 1..60u64],
-            prop::sample::select(vec![&b"p"[..], b"caf\xe9", b"caf\xc3\xa9", b"50%25"]),
+            0..PAGE_NAMES.len(),
         )
-            .prop_map(|(pause_ms, name)| Write { pause_ms, name }),
-        1..12,
+            .prop_map(|(pause_ms, page)| Write { pause_ms, page }),
+        1..14,
     )
 }
 
@@ -249,26 +252,43 @@ async fn at_rest(log: &Path, quiet: usize) -> Vec<String> {
     panic!("the runs do not come to rest: {seen:#?}");
 }
 
+/// Each path once, in the order of its last write.
+fn each_once<'a>(writes: &[&'a str]) -> Vec<&'a str> {
+    let mut paths: Vec<&str> = Vec::new();
+    for path in writes {
+        paths.retain(|p| p != path);
+        paths.push(path);
+    }
+    paths
+}
+
 /// The rules the lines of one case break.
 fn broken(log: &[String]) -> Vec<&'static str> {
     let mut broken = Vec::new();
     let mut running: Vec<&str> = Vec::new();
-    let mut wanted: Vec<&str> = Vec::new();
+    let mut writes: Vec<&str> = Vec::new();
+    // How many writes the runs have taken. The line of a write stands before
+    // its hand-over, so with one page written again more than one count fits.
+    let mut taken = BTreeSet::from([0]);
     for line in log {
         let words: Vec<&str> = line.split(' ').collect();
         match words[..] {
-            ["write", path] => wanted.push(path),
+            ["write", path] => writes.push(path),
             ["start", pid, files, newest] => {
                 if !running.is_empty() {
                     broken.push("two runs at once");
                 }
                 running.push(pid);
                 let files: Vec<&str> = files.split(',').filter(|f| !f.is_empty()).collect();
-                if files.is_empty() || !wanted.starts_with(&files) || files.last() != Some(&newest)
-                {
+                taken = taken
+                    .iter()
+                    .flat_map(|from| (from + 1..=writes.len()).map(move |to| (*from, to)))
+                    .filter(|(from, to)| each_once(&writes[*from..*to]) == files)
+                    .map(|(_, to)| to)
+                    .collect();
+                if taken.is_empty() || files.last() != Some(&newest) {
                     broken.push("a run does not name the writes since the last start");
                 }
-                wanted.drain(..files.len().min(wanted.len()));
             }
             ["end", pid, _] => running.retain(|r| *r != pid),
             _ => panic!("no line of this test: {line:?}"),
@@ -278,7 +298,7 @@ fn broken(log: &[String]) -> Vec<&'static str> {
     if last("start") < last("write") {
         broken.push("no run after the last write");
     }
-    if !wanted.is_empty() {
+    if !taken.contains(&writes.len()) {
         broken.push("a write that no run names");
     }
     broken.sort();
@@ -295,7 +315,7 @@ proptest! {
     })]
 
     #[test]
-    fn the_command_runs_alone_and_after_the_last_write(writes in writes(), runs in runs(), quit_after in 0..12usize) {
+    fn the_command_runs_alone_and_after_the_last_write(writes in writes(), runs in runs(), quit_after in 0..14usize) {
         let dir = tempfile::tempdir().expect("a temp vault");
         let root = dir.path();
         let plan: String = runs
@@ -310,9 +330,9 @@ proptest! {
             let mut at_quit = None;
             for (n, write) in writes.iter().enumerate() {
                 tokio::time::sleep(Duration::from_millis(write.pause_ms)).await;
-                let name = [write.name, format!("{n}.org").as_bytes()].concat();
-                append(&log, &[b"write ", &name[..]].concat());
-                let path = PathBuf::from(OsString::from_vec(name));
+                let name = PAGE_NAMES[write.page];
+                append(&log, &[b"write ", name].concat());
+                let path = PathBuf::from(OsString::from_vec(name.to_vec()));
                 controller.run_post_write_hook(&path);
                 if n == quit_after {
                     command.finish(QUIT_WAITS).await;
