@@ -10,24 +10,30 @@
 //! `builders::render` pipeline: click the box to focus it, type, press Enter,
 //! and observe what reached `BuilderServices::dispatch_intent_awaitable`.
 //!
-//! The three properties under test:
+//! The properties under test:
 //!   1. submit fires the wired op with the draft text bound to `modified_param`
-//!   2. a successful dispatch CLEARS the draft
-//!   3. a failed dispatch KEEPS it — the user never loses typed text
+//!   2. a successful dispatch leaves the box empty
+//!   3. a failed dispatch gives the text back — the user never loses typed text
+//!   4. what is typed while a send is on its way stays what it is, whatever the
+//!      answer (`typed_text_outlives_every_answer`)
 //!
 //! Run: cargo test -p holon-gpui --features pbt --test
 //! main input_box_windowed:: -- --test-threads=1
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use gpui::EntityInputHandler;
 use gpui::TestAppContext;
 use gpui::VisualTestContext;
 use gpui::prelude::*;
 use gpui::px;
+use gpui_component::WindowExt;
 use holon_api::EntityUri;
 use holon_api::QueryLanguage;
 use holon_api::Value;
@@ -46,6 +52,12 @@ use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::navigation_state::NavigationState;
 use holon_gpui::render::builders::GpuiRenderContext;
 use holon_gpui::render::builders::{self};
+use holon_pbt_core::content_generators::extended_char;
+use proptest::prelude::*;
+use proptest::test_runner::Config;
+use proptest::test_runner::TestCaseError;
+use proptest::test_runner::TestRunner;
+use tokio::sync::oneshot;
 
 /// A compose box wired to a harmless stub operation. `navigation.focus` stands
 /// in for the real send op (later increment); what matters is that a declared
@@ -75,9 +87,30 @@ const UNPROVEN_TEXT: &str =
 
 // ── Recording services ─────────────────────────────────────────────────
 
+/// What the provider says about one send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Answer {
+    Proven,
+    Unproven,
+    Refused,
+}
+
+impl Answer {
+    fn into_result(self) -> anyhow::Result<holon_core::Delivery> {
+        match self {
+            Answer::Proven => Ok(holon_core::Delivery::Proven),
+            Answer::Unproven => Ok(holon_core::Delivery::Unproven {
+                detail: UNPROVEN_TEXT.to_string(),
+            }),
+            Answer::Refused => Err(anyhow::anyhow!(FAILURE_TEXT)),
+        }
+    }
+}
+
 /// `BuilderServices` that records every awaited dispatch and can be armed to
-/// fail the next one. The eight required trait methods delegate to the shared
-/// `StubBuilderServices`; only the dispatch seam is ours.
+/// fail the next one, or to hold each one until the test answers it. The eight
+/// required trait methods delegate to the shared `StubBuilderServices`; only
+/// the dispatch seam is ours.
 struct RecordingServices {
     inner: holon_frontend::reactive::StubBuilderServices,
     /// The widget hands its dispatch to `runtime_handle()`; the stub's shared
@@ -87,6 +120,9 @@ struct RecordingServices {
     dispatched: Mutex<Vec<OperationIntent>>,
     fail: AtomicBool,
     unproven: AtomicBool,
+    hold: AtomicBool,
+    /// The held dispatches, by their index in `dispatched`.
+    held: Mutex<BTreeMap<usize, oneshot::Sender<Answer>>>,
 }
 
 impl RecordingServices {
@@ -100,6 +136,8 @@ impl RecordingServices {
             dispatched: Mutex::new(Vec::new()),
             fail: AtomicBool::new(false),
             unproven: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            held: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -129,17 +167,27 @@ impl RecordingServices {
         self.dispatched.lock().unwrap().clone()
     }
 
-    fn record(&self, intent: OperationIntent) -> anyhow::Result<holon_core::Delivery> {
+    fn hold_answers(&self) {
+        self.hold.store(true, Ordering::SeqCst);
+    }
+
+    /// Answer the oldest held dispatch and return its index; `None` when no
+    /// dispatch is held.
+    fn answer(&self, answer: Answer) -> Option<usize> {
+        let (index, hold) = self.held.lock().unwrap().pop_first()?;
+        hold.send(answer).expect("the dispatch awaits its answer");
+        Some(index)
+    }
+
+    fn record(&self, intent: OperationIntent) -> Answer {
         self.dispatched.lock().unwrap().push(intent);
         if self.fail.swap(false, Ordering::SeqCst) {
-            anyhow::bail!(FAILURE_TEXT);
+            Answer::Refused
+        } else if self.unproven.swap(false, Ordering::SeqCst) {
+            Answer::Unproven
+        } else {
+            Answer::Proven
         }
-        if self.unproven.swap(false, Ordering::SeqCst) {
-            return Ok(holon_core::Delivery::Unproven {
-                detail: UNPROVEN_TEXT.to_string(),
-            });
-        }
-        Ok(holon_core::Delivery::Proven)
     }
 }
 
@@ -214,7 +262,14 @@ impl BuilderServices for RecordingServices {
             dyn std::future::Future<Output = anyhow::Result<holon_core::Delivery>> + Send + 'static,
         >,
     > {
-        Box::pin(std::future::ready(self.record(intent)))
+        let armed = self.record(intent);
+        if !self.hold.load(Ordering::SeqCst) {
+            return Box::pin(std::future::ready(armed.into_result()));
+        }
+        let (hold, answer) = oneshot::channel();
+        let index = self.dispatched.lock().unwrap().len() - 1;
+        self.held.lock().unwrap().insert(index, hold);
+        Box::pin(async move { answer.await?.into_result() })
     }
     fn present_op(
         &self,
@@ -237,6 +292,8 @@ struct ComposeFixture {
     bounds: BoundsRegistry,
     cache: holon_gpui::entity_view_registry::EntityCache,
     src: &'static str,
+    /// Off: the node is there, but nothing renders it.
+    shown: bool,
 }
 
 impl ComposeFixture {
@@ -274,7 +331,7 @@ impl gpui::Render for ComposeFixture {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(builders::render(&self.vm, &gctx))
+            .children(self.shown.then(|| builders::render(&self.vm, &gctx)))
     }
 }
 
@@ -319,6 +376,7 @@ fn mount_src<'a>(
                 bounds,
                 cache,
                 src,
+                shown: true,
             });
             *slot.borrow_mut() = Some(fixture.clone());
             gpui_component::Root::new(fixture, window, cx)
@@ -466,8 +524,7 @@ fn submit_dispatches_wired_op_with_typed_text_as_modified_param(cx: &mut TestApp
     );
 }
 
-/// A successful dispatch clears the compose buffer — the box is ready for the
-/// next message.
+/// A successful dispatch leaves the box empty, ready for the next message.
 #[gpui::test]
 fn successful_submit_clears_the_draft(cx: &mut TestAppContext) {
     let (rig, vcx) = mount(cx);
@@ -889,8 +946,8 @@ fn an_unproven_ack_renders_as_a_pending_send_strip(cx: &mut TestAppContext) {
 
     assert_eq!(
         draft(&rig),
-        Some(TYPED.to_string()),
-        "an unproven send must keep the typed text — the user has no other copy"
+        Some(String::new()),
+        "an unproven message is in its strip, not in the box, where Enter would send it again"
     );
 }
 
@@ -909,7 +966,7 @@ fn the_three_send_outcomes_render_distinctly(cx: &mut TestAppContext) {
     assert_eq!(
         draft(&delivered),
         Some(String::new()),
-        "only a proven delivery clears the draft"
+        "a proven delivery leaves the box empty"
     );
 
     let (unproven, vcx) = mount(cx);
@@ -1005,4 +1062,708 @@ fn no_send_state_offers_a_retry(cx: &mut TestAppContext) {
             "the {arm} state must offer no retry affordance; found {labels:?}"
         );
     }
+}
+
+// ── Typing while a send is on its way ──────────────────────────────────
+
+#[derive(Clone, Debug)]
+enum Step {
+    /// Type at the end of the box. The first letter replaces a composition.
+    Type(String),
+    /// Start a composition (dead key, input method) at the end of the box.
+    Compose,
+    Delete,
+    Enter,
+    Answer(Answer),
+    /// The view goes away, the send in flight may get its answer without it,
+    /// and the box is built again from the node.
+    Away(Option<Answer>),
+    /// Click "put back" on one of the refused messages, counted round.
+    PutBack(usize),
+    /// Click "dismiss" on one of the messages in the strips, counted round.
+    Dismiss(usize),
+}
+
+fn answer() -> impl Strategy<Value = Answer> {
+    prop_oneof![
+        1 => Just(Answer::Proven),
+        1 => Just(Answer::Unproven),
+        2 => Just(Answer::Refused),
+    ]
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        5 => prop::collection::vec(extended_char(), 1..=3)
+            .prop_map(|chars| Step::Type(chars.into_iter().collect())),
+        2 => Just(Step::Type("ok".to_string())),
+        2 => Just(Step::Compose),
+        2 => Just(Step::Delete),
+        6 => Just(Step::Enter),
+        5 => answer().prop_map(Step::Answer),
+        2 => prop::option::of(answer()).prop_map(Step::Away),
+        3 => (0..4usize).prop_map(Step::PutBack),
+        1 => (0..4usize).prop_map(Step::Dismiss),
+    ]
+}
+
+/// Single steps, and whole sends with one step before the answer.
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let send = (step(), answer())
+        .prop_map(|(during, answer)| vec![Step::Enter, during, Step::Answer(answer)]);
+    prop::collection::vec(
+        prop_oneof![2 => step().prop_map(|s| vec![s]), 1 => send],
+        6..24,
+    )
+    .prop_map(|parts| parts.concat())
+}
+
+/// The fixed sequences, run before the drawn ones.
+fn static_examples() -> Vec<(&'static str, Vec<Step>)> {
+    use Step::*;
+
+    use self::Answer::*;
+    let text = |t: &str| Type(t.to_string());
+    vec![
+        (
+            "a proven send leaves the new text",
+            vec![text("A"), Enter, text("B"), Answer(Proven), Enter],
+        ),
+        (
+            "a refused text is not joined to the new text",
+            vec![text("A"), Enter, text("B"), Answer(Refused), Enter],
+        ),
+        (
+            "a refused text outlives the next send",
+            vec![
+                text("A"),
+                Enter,
+                text("B"),
+                Answer(Refused),
+                Enter,
+                Answer(Proven),
+                PutBack(0),
+                Enter,
+            ],
+        ),
+        (
+            "an unconfirmed text outlives the next send",
+            vec![
+                text("A"),
+                Enter,
+                Answer(Unproven),
+                text("B"),
+                Enter,
+                Answer(Proven),
+                Dismiss(0),
+            ],
+        ),
+        (
+            "a retry keeps its id, an edited text gets a new one",
+            vec![
+                text("A"),
+                Enter,
+                Answer(Refused),
+                Enter,
+                Answer(Refused),
+                text("B"),
+                Enter,
+            ],
+        ),
+        (
+            "two refused texts are two entries, and both go in front",
+            vec![
+                text("A"),
+                Enter,
+                text("B"),
+                Answer(Refused),
+                Enter,
+                text("C"),
+                Answer(Refused),
+                PutBack(1),
+                PutBack(0),
+                text("D"),
+                Enter,
+            ],
+        ),
+        (
+            "Enter during a send takes nothing",
+            vec![text("A"), Enter, text("B"), Enter, Answer(Proven), Enter],
+        ),
+        (
+            "an answer reaches the view that is built again",
+            vec![
+                text("A"),
+                Enter,
+                text("B"),
+                Away(None),
+                Answer(Refused),
+                Delete,
+                PutBack(0),
+                text("C"),
+            ],
+        ),
+        (
+            "an answer without a view waits in the node",
+            vec![text("A"), Enter, Away(Some(Refused)), text("B"), Enter],
+        ),
+        (
+            "a composition is text in the box",
+            vec![
+                text("A"),
+                Enter,
+                Compose,
+                Answer(Refused),
+                text("é"),
+                Enter,
+                Answer(Proven),
+                PutBack(0),
+            ],
+        ),
+        (
+            "a composition goes out with its message and outlives its view",
+            vec![text("A"), Compose, Away(None), Compose, Enter, text("B")],
+        ),
+    ]
+}
+
+/// The marked text of a composition: a dead key.
+const MARKED: char = '´';
+
+#[derive(Clone, Debug)]
+struct Message {
+    text: String,
+    /// Two sends carry the same compose id exactly when these are equal.
+    id: usize,
+}
+
+/// What a compose box must hold, show and have sent.
+#[derive(Default)]
+struct Model {
+    boxed: String,
+    composing: bool,
+    on_its_way: Option<Message>,
+    /// Refused or unconfirmed, oldest first.
+    kept: Vec<(Message, Answer)>,
+    /// The refused message that came back into the box.
+    returned: Option<Message>,
+    sent: Vec<Message>,
+    ids: usize,
+    /// Every letter that was typed and that no act of the person took away.
+    letters: Vec<char>,
+    typed_during_send: bool,
+    view_built_during_send: bool,
+}
+
+/// How often the drawn cases reach each situation of interest.
+type Counts = BTreeMap<&'static str, usize>;
+
+const SITUATIONS: [&str; 15] = [
+    "letters during a send, then proven",
+    "letters during a send, then unproven",
+    "letters during a send, then refused",
+    "Enter during a send with new text in the box",
+    "answer after the view was built again",
+    "answer while there is no view",
+    "refused with an empty box",
+    "refused with a full box",
+    "refused while a composition is the whole box",
+    "send while a refused text is in the strip",
+    "send while an unconfirmed text is in the strip",
+    "put back with an empty box",
+    "put back with a full box",
+    "retry of a refused text",
+    "send of an edited refused text",
+];
+
+impl Model {
+    fn forget(&mut self, text: &str) {
+        for c in text.chars().filter(|c| *c != '\n') {
+            let at = self.letters.iter().position(|l| *l == c);
+            self.letters
+                .remove(at.expect("a letter in the box was typed"));
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.end_composition();
+        self.boxed.push_str(text);
+        self.letters.extend(text.chars());
+        self.typed_during_send |= self.on_its_way.is_some();
+    }
+
+    fn compose(&mut self) {
+        self.end_composition();
+        self.boxed.push(MARKED);
+        self.letters.push(MARKED);
+        self.composing = true;
+    }
+
+    /// The text that a composition ends with replaces its marked text.
+    fn end_composition(&mut self) {
+        if std::mem::take(&mut self.composing) {
+            self.boxed.pop();
+            self.forget(&MARKED.to_string());
+        }
+    }
+
+    fn delete(&mut self) {
+        if let Some(c) = self.boxed.pop() {
+            self.forget(&c.to_string());
+        }
+    }
+
+    fn enter(&mut self, counts: &mut Counts) {
+        let mut count = |what| *counts.entry(what).or_default() += 1;
+        if self.boxed.is_empty() {
+            return;
+        }
+        if self.on_its_way.is_some() {
+            count("Enter during a send with new text in the box");
+            return;
+        }
+        for (_, answer) in &self.kept {
+            count(match answer {
+                Answer::Refused => "send while a refused text is in the strip",
+                _ => "send while an unconfirmed text is in the strip",
+            });
+        }
+        let text = std::mem::take(&mut self.boxed);
+        self.composing = false;
+        let id = match self.returned.take() {
+            Some(back) if back.text == text => {
+                count("retry of a refused text");
+                back.id
+            }
+            other => {
+                if other.is_some() {
+                    count("send of an edited refused text");
+                }
+                self.ids += 1;
+                self.ids
+            }
+        };
+        let message = Message { text, id };
+        self.sent.push(message.clone());
+        self.on_its_way = Some(message);
+        self.typed_during_send = false;
+        self.view_built_during_send = false;
+    }
+
+    fn answer(&mut self, answer: Answer, counts: &mut Counts) {
+        let mut count = |what| *counts.entry(what).or_default() += 1;
+        let Some(message) = self.on_its_way.take() else {
+            return;
+        };
+        if self.typed_during_send {
+            count(match answer {
+                Answer::Proven => "letters during a send, then proven",
+                Answer::Unproven => "letters during a send, then unproven",
+                Answer::Refused => "letters during a send, then refused",
+            });
+        }
+        if self.view_built_during_send {
+            count("answer after the view was built again");
+        }
+        match answer {
+            Answer::Proven => {}
+            Answer::Refused if self.boxed.is_empty() => {
+                count("refused with an empty box");
+                self.boxed = message.text.clone();
+                self.returned = Some(message);
+            }
+            Answer::Refused | Answer::Unproven => {
+                if answer == Answer::Refused {
+                    count("refused with a full box");
+                    if self.composing && self.boxed.chars().eq([MARKED]) {
+                        count("refused while a composition is the whole box");
+                    }
+                }
+                self.kept.push((message, answer));
+            }
+        }
+    }
+
+    /// The index among the refused entries and the entry itself, or `None`
+    /// when nothing is refused.
+    fn put_back(&mut self, n: usize, counts: &mut Counts) -> Option<usize> {
+        let mut count = |what| *counts.entry(what).or_default() += 1;
+        let refused: Vec<usize> = (0..self.kept.len())
+            .filter(|i| self.kept[*i].1 == Answer::Refused)
+            .collect();
+        let button = n.checked_rem(refused.len())?;
+        let (message, _) = self.kept.remove(refused[button]);
+        self.composing = false;
+        if self.boxed.is_empty() {
+            count("put back with an empty box");
+            self.boxed = message.text.clone();
+            self.returned = Some(message);
+        } else {
+            count("put back with a full box");
+            self.boxed = format!("{}\n{}", message.text, self.boxed);
+        }
+        Some(button)
+    }
+
+    fn dismiss(&mut self, n: usize) -> Option<usize> {
+        let button = n.checked_rem(self.kept.len())?;
+        let (message, _) = self.kept.remove(button);
+        self.forget(&message.text);
+        Some(button)
+    }
+
+    /// The strips from top to bottom, as (widget tag, painted text).
+    fn strips(&self) -> Vec<(String, String)> {
+        let kept = self.kept.iter().map(|(message, answer)| match answer {
+            Answer::Refused => (
+                "send_status_refused",
+                format!("not sent\n{}\n{FAILURE_TEXT}", message.text),
+            ),
+            _ => (
+                "send_status_unconfirmed",
+                format!("sent, not acknowledged\n{}\n{UNPROVEN_TEXT}", message.text),
+            ),
+        });
+        let returned = self
+            .returned
+            .iter()
+            .map(|_| ("send_status_returned", format!("not sent\n{FAILURE_TEXT}")));
+        let sending = self
+            .on_its_way
+            .iter()
+            .map(|message| ("send_status_sending", format!("sending…\n{}", message.text)));
+        kept.chain(returned)
+            .chain(sending)
+            .map(|(tag, text)| (tag.to_string(), text))
+            .collect()
+    }
+}
+
+/// The painted elements of the widget types that `wanted` accepts, from top to
+/// bottom.
+fn painted(rig: &Rig, wanted: impl Fn(&str) -> bool) -> Vec<holon_frontend::geometry::ElementInfo> {
+    let mut found: Vec<_> = rig
+        .bounds
+        .all_elements()
+        .into_iter()
+        .map(|(_, info)| info)
+        .filter(|info| wanted(&info.widget_type))
+        .collect();
+    found.sort_by(|a, b| a.y.total_cmp(&b.y));
+    found
+}
+
+/// The strips on screen, without the clock time of an unconfirmed one.
+fn painted_strips(rig: &Rig) -> Vec<(String, String)> {
+    painted(rig, |t| t.starts_with("send_status"))
+        .into_iter()
+        .map(|info| {
+            let text = info.displayed_text.as_deref().expect("a strip has a text");
+            let (headline, rest) = text.split_once('\n').expect("a strip has two lines");
+            let headline = headline.split(" — ").next().expect("a first part");
+            (info.widget_type.to_string(), format!("{headline}\n{rest}"))
+        })
+        .collect()
+}
+
+fn click_button(vcx: &mut VisualTestContext, rig: &Rig, tag: &str, n: usize) -> Result<(), String> {
+    let buttons = painted(rig, |t| t == tag);
+    let info = buttons
+        .get(n)
+        .ok_or_else(|| format!("no `{tag}` button {n}; {} on screen", buttons.len()))?;
+    let at = gpui::point(
+        px(info.x + info.width / 2.0),
+        px(info.y + info.height / 2.0),
+    );
+    vcx.simulate_mouse_move(at, None, Default::default());
+    // A double click with no frame between: the second one meets a strip whose
+    // message is already gone.
+    vcx.update(|window, cx| {
+        for click_count in [1, 2] {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position: at,
+                    click_count,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: gpui::MouseButton::Left,
+                    position: at,
+                    click_count,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+    });
+    Ok(())
+}
+
+/// Focus the box with a click on its last line, the caret at its end.
+fn focus_end(vcx: &mut VisualTestContext, rig: &Rig) {
+    let info = painted(rig, |t| t == "input_box").remove(0);
+    let at = gpui::point(
+        px(info.x + info.width / 3.0),
+        px(info.y + info.height - 14.0),
+    );
+    vcx.simulate_mouse_move(at, None, Default::default());
+    vcx.simulate_click(at, Default::default());
+    vcx.run_until_parked();
+    let input = focused_input(vcx);
+    input.update_in(vcx, |state, _, cx| {
+        state.set_cursor_offset(state.value().len(), cx)
+    });
+}
+
+fn focused_input(vcx: &mut VisualTestContext) -> gpui::Entity<gpui_component::input::InputState> {
+    vcx.update(|window, cx| window.focused_input(cx))
+        .expect("the compose box has the focus")
+}
+
+fn set_shown(vcx: &mut VisualTestContext, rig: &Rig, shown: bool) {
+    vcx.update(|_, cx| {
+        rig.fixture.update(cx, |f, cx| {
+            f.shown = shown;
+            f.reinterpret();
+            cx.notify();
+        })
+    });
+    vcx.run_until_parked();
+    rig.bounds.flush();
+}
+
+/// One step on the model and on the real box. `outcomes` holds the answer of
+/// each dispatch that has one.
+fn apply(
+    vcx: &mut VisualTestContext,
+    rig: &Rig,
+    model: &mut Model,
+    outcomes: &mut BTreeMap<usize, Answer>,
+    counts: &mut Counts,
+    step: &Step,
+) -> Result<(), String> {
+    let mut release = |answer: Answer| {
+        let index = rig
+            .services
+            .answer(answer)
+            .ok_or("no dispatch waits for an answer")?;
+        outcomes.insert(index, answer);
+        Ok::<(), String>(())
+    };
+    match step {
+        Step::Type(text) => {
+            model.type_text(text);
+            for c in text.chars() {
+                let key = if c == ' ' {
+                    "space".to_string()
+                } else {
+                    c.to_string()
+                };
+                vcx.simulate_keystrokes(&key);
+            }
+        }
+        Step::Compose => {
+            model.compose();
+            focused_input(vcx).update_in(vcx, |state, window, cx| {
+                state.replace_and_mark_text_in_range(None, &MARKED.to_string(), None, window, cx)
+            });
+        }
+        // An input method takes the backspace of a composition for itself.
+        Step::Delete if model.composing => {}
+        Step::Delete => {
+            model.delete();
+            vcx.simulate_keystrokes("backspace");
+        }
+        Step::Enter => {
+            model.enter(counts);
+            press_enter(vcx);
+        }
+        Step::Answer(answer) => {
+            if model.on_its_way.is_some() {
+                model.answer(*answer, counts);
+                release(*answer)?;
+            }
+        }
+        Step::Away(answer) => {
+            // A composition ends with its view; its text stays.
+            model.composing = false;
+            set_shown(vcx, rig, false);
+            rig.cache.write().unwrap().clear();
+            vcx.run_until_parked();
+            if let (Some(answer), Some(_)) = (answer, &model.on_its_way) {
+                *counts.entry("answer while there is no view").or_default() += 1;
+                model.answer(*answer, counts);
+                release(*answer)?;
+                settle(vcx, rig);
+            }
+            model.view_built_during_send = true;
+            set_shown(vcx, rig, true);
+            focus_end(vcx, rig);
+        }
+        Step::PutBack(n) => {
+            if let Some(button) = model.put_back(*n, counts) {
+                click_button(vcx, rig, "send_put_back", button)?;
+            }
+        }
+        Step::Dismiss(n) => {
+            if let Some(button) = model.dismiss(*n) {
+                click_button(vcx, rig, "send_dismiss", button)?;
+            }
+        }
+    }
+    settle(vcx, rig);
+    Ok(())
+}
+
+/// Everything that is wrong with the real box after a step.
+fn violations(
+    vcx: &mut VisualTestContext,
+    rig: &Rig,
+    model: &Model,
+    outcomes: &BTreeMap<usize, Answer>,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let boxed = draft(rig).expect("the box has a draft");
+    let on_screen = focused_input(vcx).read_with(vcx, |state, _| state.value().to_string());
+    let strips = painted_strips(rig);
+    let dispatched = rig.services.dispatched();
+    let sent: Vec<String> = dispatched
+        .iter()
+        .map(|intent| match intent.params.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            other => panic!("a send carries its text, got {other:?}"),
+        })
+        .collect();
+
+    // Independent of the model's idea of WHERE a letter is.
+    let mut places = on_screen.clone();
+    for (index, text) in sent.iter().enumerate() {
+        if matches!(outcomes.get(&index), None | Some(Answer::Proven)) {
+            places.push_str(text);
+        }
+    }
+    for (_, text) in strips.iter().filter(|(t, _)| t != "send_status_sending") {
+        let (_headline, rest) = text.split_once('\n').expect("a strip has two lines");
+        // The provider's words would stand in for a letter that is gone.
+        places.push_str(&rest.replace(FAILURE_TEXT, "").replace(UNPROVEN_TEXT, ""));
+    }
+    let mut places: Vec<char> = places.chars().collect();
+    let mut lost = String::new();
+    for letter in &model.letters {
+        match places.iter().position(|c| c == letter) {
+            Some(at) => drop(places.swap_remove(at)),
+            None => lost.push(*letter),
+        }
+    }
+    if !lost.is_empty() {
+        wrong.push(format!("typed letters that are nowhere: {lost:?}"));
+    }
+
+    if on_screen != model.boxed {
+        wrong.push(format!(
+            "the box shows {on_screen:?}, not {:?}",
+            model.boxed
+        ));
+    }
+    if boxed != on_screen {
+        wrong.push(format!("the node holds {boxed:?}, the box {on_screen:?}"));
+    }
+    let expected_sent: Vec<&String> = model.sent.iter().map(|m| &m.text).collect();
+    if !sent.iter().eq(expected_sent.iter().copied()) {
+        wrong.push(format!("sent {sent:?}, not {expected_sent:?}"));
+    } else {
+        let ids: Vec<String> = dispatched.iter().map(compose_id_of).collect();
+        for (i, a) in model.sent.iter().enumerate() {
+            for (j, b) in model.sent.iter().enumerate().skip(i + 1) {
+                if (ids[i] == ids[j]) != (a.id == b.id) {
+                    wrong.push(format!(
+                        "sends {i} {:?} and {j} {:?}: same id is {}, must be {}",
+                        a.text,
+                        b.text,
+                        ids[i] == ids[j],
+                        a.id == b.id
+                    ));
+                }
+            }
+        }
+    }
+    let expected = model.strips();
+    if strips != expected {
+        wrong.push(format!("the strips are {strips:?}, not {expected:?}"));
+    }
+    wrong
+}
+
+/// Run one sequence to its end and report every step that went wrong.
+fn run_case(cx: &mut TestAppContext, steps: &[Step], counts: &mut Counts) -> Result<(), String> {
+    let (rig, vcx) = mount(cx);
+    rig.services.hold_answers();
+    focus_end(vcx, &rig);
+    let mut model = Model::default();
+    let mut outcomes = BTreeMap::new();
+    let mut report = Vec::new();
+    // The last send gets an answer too, so that no case ends in the middle.
+    let last = Step::Answer(Answer::Proven);
+    for (n, step) in steps.iter().chain([&last]).enumerate() {
+        let applied = apply(vcx, &rig, &mut model, &mut outcomes, counts, step);
+        report.extend(
+            applied
+                .err()
+                .into_iter()
+                .chain(violations(vcx, &rig, &model, &outcomes))
+                .map(|wrong| format!("  after step {n} {step:?}: {wrong}")),
+        );
+    }
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    if report.is_empty() {
+        Ok(())
+    } else {
+        Err(report.join("\n"))
+    }
+}
+
+const DRAWN_CASES: u32 = 256;
+
+/// PRIMARY (typing during a send). Whatever a person types, sends, puts back
+/// and dismisses, and whenever each answer comes: no letter is lost, each
+/// message goes out once with the text that was in the box at Enter, and the
+/// box is touched only by the person or by a text that comes back into an empty
+/// box.
+#[gpui::test]
+fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
+    let mut failed = Vec::new();
+    for (name, steps) in static_examples() {
+        if let Err(report) = run_case(cx, &steps, &mut Counts::new()) {
+            failed.push(format!("{name}\n{report}"));
+        }
+    }
+    assert!(failed.is_empty(), "fixed cases:\n{}", failed.join("\n"));
+
+    let cx = RefCell::new(cx);
+    let counts = RefCell::new(Counts::new());
+    TestRunner::new(Config {
+        cases: DRAWN_CASES,
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&steps(), |steps| {
+        run_case(&mut cx.borrow_mut(), &steps, &mut counts.borrow_mut())
+            .map_err(TestCaseError::fail)
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    let counts = counts.into_inner();
+    for what in SITUATIONS {
+        println!("{:>5}  {what}", counts.get(what).copied().unwrap_or(0));
+    }
+    let never: Vec<_> = SITUATIONS
+        .iter()
+        .filter(|what| !counts.contains_key(*what))
+        .collect();
+    assert!(never.is_empty(), "no drawn case reached {never:?}");
 }
