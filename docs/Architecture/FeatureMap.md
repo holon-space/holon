@@ -426,6 +426,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `mount-save-after-exchange-loses-holon-change`
 - `multiline-property-create-block-missing-load`
 - `no-proptest-regressions-seed-file-under-load`
+- `old-page-file-keeps-its-line-after-a-refused-save`
 - `open-tab-panel-keeps-empty-cursor-subtree`
 - `org-deep-text-ratio-under-load`
 - `org-render-not-fixed-point-rationale-read-back`
@@ -520,7 +521,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `windowed-setfield-popup-pre-warm-timeout`
 - `windowed-shape-gate-split-anchor-not-simulated`
 - `windowed-splitblock-no-editable-surface`
-- `write-back-never-rests-after-an-unreadable-save`
 - `writeback-churning-file-stall-disclosed-twice`
 - `writeback-undone-deletion-prune-deadline-load-flake`
 - `writeorgfile-sql-reads-budget`
