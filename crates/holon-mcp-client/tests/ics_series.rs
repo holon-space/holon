@@ -12,7 +12,7 @@
 //! - `RDATE` (ranking-6) and entries that the decoder refuses (ranking-5);
 //! - a timed series with an entry at a skipped local time, or at a repeated one
 //!   on a day whose midnight is repeated too: the `rrule` crate does not follow
-//!   RFC 5545, 3.3.10 there (no step yet).
+//!   RFC 5545, 3.3.10 there.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -882,7 +882,11 @@ fn fixed_cases() -> Vec<(String, Calendar)> {
     cases
 }
 
-fn check_all(cases: &[(String, Calendar)], decoded: Vec<Result<Vec<Row>, String>>, what: &str) {
+fn check_all(
+    cases: &[(String, Calendar)],
+    decoded: Vec<Result<Vec<Row>, String>>,
+    what: &str,
+) -> Result<(), String> {
     assert_eq!(
         cases.len(),
         decoded.len(),
@@ -897,7 +901,10 @@ fn check_all(cases: &[(String, Calendar)], decoded: Vec<Result<Vec<Row>, String>
         })
         .collect();
     println!("{what}: {} cases, {} red", cases.len(), red.len());
-    assert!(red.is_empty(), "{what}:\n{}", red.join("\n"));
+    match red.is_empty() {
+        true => Ok(()),
+        false => Err(format!("{what}:\n{}", red.join("\n"))),
+    }
 }
 
 // --- counts ----------------------------------------------------------------
@@ -1026,18 +1033,37 @@ fn each_series_is_shown_until_its_last_day() {
         .iter()
         .map(|(_, calendar)| decode_rows(&calendar.text(), calendar.now))
         .collect();
-    check_all(&fixed, decoded, "fixed cases");
+    let fixed = check_all(&fixed, decoded, "fixed cases");
 
-    let counts = RefCell::new(Counts::new());
-    runner(1024)
-        .run(&calendar(), |calendar| {
-            counts.borrow_mut().see(&calendar);
-            calendar
-                .check(decode_rows(&calendar.text(), calendar.now))
-                .map_err(|why| TestCaseError::fail(format!("{why}\n{}", calendar.text())))
-        })
-        .unwrap_or_else(|why| panic!("{why}"));
-    counts.borrow().print();
+    let check = |calendar: Calendar| {
+        calendar
+            .check(decode_rows(&calendar.text(), calendar.now))
+            .map_err(|why| TestCaseError::fail(format!("{why}\n{}", calendar.text())))
+    };
+    let mut counts = Counts::new();
+    let mut runner = runner(2048);
+    let (cases, mut red, mut first_red) = (runner.config().cases, 0, None);
+    for _ in 0..cases {
+        let drawn = calendar().new_tree(&mut runner).expect("a drawn calendar");
+        counts.see(&drawn.current());
+        if check(drawn.current()).is_err() {
+            red += 1;
+            first_red.get_or_insert(drawn);
+        }
+    }
+    println!("drawn cases: {cases} cases, {red} red");
+    let smallest = first_red.map(|drawn| {
+        runner
+            .run_one(drawn, check)
+            .expect_err("a red case stays red")
+    });
+    assert!(
+        fixed.is_ok() && smallest.is_none(),
+        "{}\n{}",
+        fixed.err().unwrap_or_default(),
+        smallest.map(|why| why.to_string()).unwrap_or_default()
+    );
+    counts.print();
 }
 
 /// A row id is `uid`, or `uid@` and the UTC moment of the entry: another id is
@@ -1150,7 +1176,8 @@ fn the_zone_of_the_machine_changes_no_row() {
             .into_iter()
             .map(|rows| rows.map(|rows| rows.iter().map(row_of).collect()))
             .collect();
-        check_all(&cases, decoded, &format!("machine zone {zone}"));
+        check_all(&cases, decoded, &format!("machine zone {zone}"))
+            .unwrap_or_else(|why| panic!("{why}"));
     }
 }
 

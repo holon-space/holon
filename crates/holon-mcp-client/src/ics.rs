@@ -18,10 +18,15 @@
 //! unresolvable `TZID`) fails the WHOLE feed by name. A `VALARM` and any other
 //! component nested inside a `VEVENT` carries no row and is ignored, which is
 //! not a skip: nothing was going to be recorded for it either way.
+//!
+//! A series is shown up to and with its last day or moment, which `UNTIL`
+//! names in the zone of the series, never in the zone of the machine. A series
+//! that ends before its start has no occurrence, and that is not an error.
 
 use anyhow::Result;
 use anyhow::bail;
 use chrono::DateTime;
+use chrono::LocalResult;
 use chrono::NaiveDate;
 use chrono::NaiveDateTime;
 use chrono::SecondsFormat;
@@ -296,13 +301,20 @@ fn expand(
     window_start: DateTime<Utc>,
     window_end: DateTime<Utc>,
 ) -> Result<Vec<DateTime<Utc>>> {
-    let unvalidated: RRule<Unvalidated> = rrule.parse().map_err(|e| {
+    let (rule, until) = split_until(ev, rrule)?;
+    let mut unvalidated: RRule<Unvalidated> = rule.parse().map_err(|e| {
         anyhow::anyhow!(
             "iCalendar line {}: RRULE '{rrule}' on '{}' does not parse: {e}",
             ev.line,
             ev.uid
         )
     })?;
+    if let Some(until) = until {
+        if until < ev.start.utc {
+            return Ok(Vec::new());
+        }
+        unvalidated = unvalidated.until(until.with_timezone(&RruleTz::UTC));
+    }
     let validated = unvalidated.validate(ev.start.zoned).map_err(|e| {
         anyhow::anyhow!(
             "iCalendar line {}: RRULE '{rrule}' on '{}' is not satisfiable from its DTSTART: {e}",
@@ -379,6 +391,73 @@ fn expand(
         }
     }
     Ok(kept)
+}
+
+/// `rrule` without its `UNTIL`, and the last moment of the series.
+///
+/// The `rrule` crate must not see `UNTIL`: it reads a value without `Z` in the
+/// zone of the machine.
+fn split_until(ev: &Event, rrule: &str) -> Result<(String, Option<DateTime<Utc>>)> {
+    let mut rest = Vec::new();
+    let mut until = None;
+    for part in rrule.split(';') {
+        match part.split_once('=') {
+            Some((key, value)) if key.trim().eq_ignore_ascii_case("UNTIL") => {
+                if until.replace(parse_until(ev, value.trim())?).is_some() {
+                    bail!(
+                        "iCalendar line {}: RRULE '{rrule}' on '{}' has more than one UNTIL",
+                        ev.line,
+                        ev.uid
+                    );
+                }
+            }
+            _ => rest.push(part),
+        }
+    }
+    Ok((rest.join(";"), until))
+}
+
+/// The last moment that `UNTIL` includes. For an all-day series that is the end
+/// of the date as written, also when the value carries a time.
+fn parse_until(ev: &Event, raw: &str) -> Result<DateTime<Utc>> {
+    let tz = ev.start.zoned.timezone();
+    let end_of_day = |date: NaiveDate| {
+        let last = date.and_hms_opt(23, 59, 59).expect("a time of each day");
+        last_reading(tz, last).latest()
+    };
+    let end = if !raw.contains('T') {
+        let date = NaiveDate::parse_from_str(raw, "%Y%m%d").map_err(|e| {
+            anyhow::anyhow!(
+                "iCalendar line {}: UNTIL '{raw}' on '{}' is not a valid DATE: {e}",
+                ev.line,
+                ev.uid
+            )
+        })?;
+        end_of_day(date)
+    } else {
+        let utc = raw.strip_suffix('Z');
+        let naive = parse_naive(utc.unwrap_or(raw), ev.line, "UNTIL", raw)?;
+        if ev.start.all_day {
+            end_of_day(naive.date())
+        } else if utc.is_some() {
+            return Ok(naive.and_utc());
+        } else {
+            last_reading(tz, naive).earliest()
+        }
+    };
+    Ok(end
+        .expect("last_reading never returns None")
+        .with_timezone(&Utc))
+}
+
+/// `naive` in `tz`, or the last minute before it that the clocks do not skip.
+fn last_reading(tz: RruleTz, mut naive: NaiveDateTime) -> LocalResult<DateTime<RruleTz>> {
+    loop {
+        match tz.from_local_datetime(&naive) {
+            LocalResult::None => naive -= chrono::Duration::minutes(1),
+            found => return found,
+        }
+    }
 }
 
 /// Does EXDATE `i` name this occurrence?
@@ -942,6 +1021,29 @@ mod tests {
                 "weekly@example.com@2026-09-30T10:00:00Z",
             ]
         );
+    }
+
+    /// Example-based: the readable ends are drawn in `tests/ics_series.rs`, and
+    /// this is the short list of ends that no series can have.
+    #[test]
+    fn an_end_that_cannot_be_read_is_refused_by_name() {
+        for (end, reason) in [
+            ("UNTIL=2026", "not a valid DATE"),
+            ("UNTIL=20261301", "not a valid DATE"),
+            ("UNTIL=20261002T250000Z", "not a valid DATE-TIME"),
+            ("UNTIL=20261002;until=20261009", "more than one UNTIL"),
+        ] {
+            let why = decode_err(&cal(
+                "Europe/Berlin",
+                &format!(
+                    "UID:end@example.com\nDTSTART;VALUE=DATE:20260928\nRRULE:FREQ=DAILY;{end}\n{DTSTAMP}"
+                ),
+            ));
+            assert!(
+                why.contains(reason) && why.contains("UNTIL"),
+                "{end}: {why}"
+            );
+        }
     }
 
     /// The COMMON shape in a real feed: a rule with no COUNT and no UNTIL,
