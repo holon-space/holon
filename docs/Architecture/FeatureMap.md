@@ -429,6 +429,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `org-render-not-fixed-point-rationale-read-back`
 - `org-render-not-fixed-point-rationale-read-back-timeout`
 - `org-writeback-stream-dies-at-delete-document`
+- `outside-save-replaced-by-page-write-back`
 - `owner-heavy-indent-join-receiver-not-converged`
 - `pairing-conflict-badge-conflict-copy-content-unpainted`
 - `pairing-conflict-badge-long-copy-content-unpainted`
