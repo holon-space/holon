@@ -2100,6 +2100,16 @@ fn a_file_that_gives_no_answer_twice_has_a_notice_twice() {
     }
 }
 
+/// The old file of a line is read after the start, and Holon writes nothing in
+/// it.
+#[test]
+fn a_line_whose_old_file_is_read_late_writes_nothing_in_it() {
+    for at_start in [Answer::NoRead, Answer::NoStat] {
+        let saved = Step::SavedWhileClosed(0, Text::Line(0), at_start);
+        check(&[Step::MakeLine(0), saved]);
+    }
+}
+
 /// Holon took the new name of the file back but kept it as the title, and the
 /// file gives no answer at the next start.
 #[test]

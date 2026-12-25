@@ -7405,9 +7405,13 @@ impl FileSyncController {
                         self.trace_mount_step("Boot", path).await?;
                         self.last_projection.insert(canonical.clone(), disk_content);
                         // The pass over all files of the start is over, so no
-                        // other write brings an edit made before the start.
+                        // other write brings an edit made before the start. The
+                        // old file of a line takes none.
                         if !self.in_initial_scan() {
-                            self.write_owed.insert(root.clone());
+                            let row = self.block_reader.get_block_authoritative(root).await?;
+                            if row.is_some_and(|row| row.is_page()) {
+                                self.write_owed.insert(root.clone());
+                            }
                         }
                         return Ok(IngestOutcome::Ingested);
                     }
