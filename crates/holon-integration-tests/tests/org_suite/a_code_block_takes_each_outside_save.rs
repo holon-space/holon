@@ -1,5 +1,5 @@
 //! A program saves a code block again and again, its lines end with blanks:
-//! each save arrives and no conflict copy exists. With Loro: see #2482.
+//! each save arrives and no conflict copy exists. With Loro: see #2368.
 //!
 //! @pbt kind harness
 //! @pbt covers code-line-blanks — a blank at the end of a code line is no edit
@@ -172,7 +172,7 @@ fn code_ends(loro: bool) {
 }
 
 #[test]
-#[ignore = "#2482: with Loro the store cuts a code block as a text"]
+#[ignore = "#2368: with Loro the store cuts a code block as a text"]
 fn loro() {
     code_ends(true);
 }

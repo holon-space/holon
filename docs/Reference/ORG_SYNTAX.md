@@ -348,7 +348,9 @@ place (a link across a list item line). A render the parser would refuse (a titl
 starts with `[#1]`) is not written at all, and the file keeps its old bytes.
 
 `:PROPERTIES:`, `:END:` and `-----` lines in block text read back as text, and
-the last line of a file keeps its trailing blanks.
+the last line of a file keeps its trailing blanks when it is read. When Holon
+writes a page, it can drop the blanks at the end of a title line and at the end
+of a block; the blanks at the end of an inner line of a text stay.
 
 Blank lines between a headline's drawer and its body, after a headline's
 section (before the next headline, or at the end of the file), before a

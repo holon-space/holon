@@ -32,19 +32,25 @@ struct Case {
     own_drawer: bool,
     /// The save ends the last line of the typed block with a blank.
     blank_in_file: bool,
+    /// The program adds the same word, without the blank, before Holon writes.
+    same_word: bool,
 }
 
 fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for blank in [" ", "\t", "  "] {
-        for bits in 0..16 {
-            cases.push(Case {
+        for bits in 0..32 {
+            let case = Case {
                 blank,
                 in_title: bits & 1 != 0,
                 written: bits & 2 != 0,
                 own_drawer: bits & 4 != 0,
                 blank_in_file: bits & 8 != 0,
-            });
+                same_word: bits & 16 != 0,
+            };
+            if !(case.written && case.same_word) {
+                cases.push(case);
+            }
         }
     }
     cases
@@ -117,6 +123,11 @@ fn a_typed_blank_stays_under_an_outside_save() {
             if case.blank_in_file {
                 assert_eq!(text.matches("\n* Other").count(), 1, "{before:?}");
                 text = text.replace("\n* Other", " \n* Other");
+            }
+            if case.same_word {
+                let line = if case.in_title { TITLE } else { BODY };
+                assert_eq!(text.matches(line).count(), 1, "{before:?}");
+                text = text.replace(line, &format!("{line} word"));
             }
             app.write_org_file(&file(n), &text).await.expect("save");
             app.settle().await;

@@ -38,8 +38,9 @@ the store reads a text back. Each comparison of the file, the common text, the
 row and the live text of one block uses this form. It is a rule for comparing
 only. When the live text differs from the common text only by such a blank, the
 merger puts the blank into the file's text, because a person can have typed it.
-The file's text goes in whole when the merger cannot: marks in the text, or the
-save changed the same word.
+The file's text goes in whole when the merger cannot, because the save changed
+the same word. In a text with marks the file's text goes in too, and the blanks
+that the person typed at its end are put behind it again.
 
 Tests:
 - `org_suite::a_series_of_outside_saves_arrives`: fixed and drawn series of saves
@@ -60,6 +61,12 @@ Tests:
   file: the next different save is a conflict. It needs no blank.
 - With Loro, a code block whose first line ends with a blank still takes in only
   the first save: the store cuts it as a text. Red in 10 of 12 cases on `main`
-  and in 8 of 12 here. Card: #2482.
-- A blank that a person typed goes when the save changes the word before it, or
-  when the text has marks. No copy is made then.
+  and in 8 of 12 here. Card: #2368.
+- A blank that a person typed can go when the save changes the word before it.
+  No copy is made then.
+- In a text with marks, a blank typed at the end of the first line or in the
+  middle still makes a conflict copy that holds the save, as before.
+- After a save whose last text line ends with a blank, Holon can write the file
+  once more only to drop that blank, with no other change. Card: #2493.
+- A save at the moment in which Holon writes the typed word makes a copy, or
+  doubles the word inside a line. Card: #2492.

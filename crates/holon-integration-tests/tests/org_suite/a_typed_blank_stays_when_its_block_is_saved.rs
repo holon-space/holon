@@ -438,7 +438,8 @@ fn a_blank_typed_before_a_mark() {
 }
 
 /// The other side: the program saves only a blank at the end of a line, the
-/// person has a real edit in the same block, and the program then types on.
+/// person has a real edit in the same block, and the program then types on. The
+/// store keeps a blank at the end of an inner line, so Holon's write does too.
 #[test]
 fn a_blank_that_the_program_adds_leaves_both_edits() {
     let rt = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
@@ -515,6 +516,7 @@ fn a_blank_that_the_program_adds_leaves_both_edits() {
             let ok = [&live, &saved]
                 .iter()
                 .all(|text| text.contains(" holon") && text.contains(&more))
+                && (kept || case.0 != Place::LineEnd)
                 && copies.is_empty();
             println!(
                 "[case] program {n} {} {case:?}: the file kept the blank {kept} {before:?}, live \
