@@ -189,6 +189,51 @@ fn is_about(notice: &holon_conditions::Condition, line: &str) -> bool {
     }
 }
 
+/// The line and the fields of each notice of an overruled edit of the probe or
+/// of `Other`.
+fn overruled_notices(
+    notices: &[holon_conditions::Condition],
+    at: usize,
+) -> Vec<(&'static str, Vec<String>)> {
+    use holon_conditions::ConditionKind::FileEditOverruled;
+    use holon_conditions::HolonChange;
+    let page_file = format!("/{}.org", page(at));
+    let mut told = Vec::new();
+    for line in ["probe", "other"] {
+        for notice in notices.iter().filter(|c| is_about(c, &id(at, line))) {
+            let FileEditOverruled { file, change, .. } = &notice.reason else {
+                continue;
+            };
+            if file.ends_with(&page_file) {
+                let fields = match change {
+                    HolonChange::Edited { fields } => fields.clone(),
+                    HolonChange::Deleted | HolonChange::Moved => Vec::new(),
+                };
+                told.push((line, fields));
+            }
+        }
+    }
+    told
+}
+
+/// Whether the notices tell of the conflict of `field`. Only a place can be in
+/// conflict for `Other` too.
+fn names_field(told: &[(&'static str, Vec<String>)], field: &str) -> bool {
+    told.iter()
+        .filter(|(line, _)| *line == "probe" || field == "place")
+        .any(|(_, fields)| fields.iter().any(|f| f.starts_with(field)))
+}
+
+/// Whether a notice can name `field` of `line`: the file changed it there.
+/// `ProbeAfterOther` swaps two lines, so either of them is the moved one.
+fn can_name(line: &str, field: &str, file: Place) -> bool {
+    match (field.starts_with("place"), file) {
+        (true, Place::ProbeAfterOther) => true,
+        (true, Place::OtherUnderProbe) => line == "other",
+        _ => line == "probe",
+    }
+}
+
 fn page(case: usize) -> String {
     format!("unsaved{case}")
 }
@@ -1051,19 +1096,11 @@ impl Vault {
             return Ok(());
         }
 
-        // A conflict of places can be about either of the two lines.
-        let page_file = format!("/{}.org\"", page(at));
-        let told: Vec<String> = self
-            .notices()
-            .iter()
-            .filter(|c| is_about(c, &id(at, "probe")) || is_about(c, &id(at, "other")))
-            .map(|c| format!("{c:?}"))
-            .filter(|c| c.contains("FileEditOverruled") && c.contains(&page_file))
-            .collect();
+        let told = overruled_notices(&self.notices(), at);
         let silent = want
             .conflicts
             .iter()
-            .filter(|field| !told.iter().any(|c| c.contains(&format!("\"{field}"))))
+            .filter(|field| !names_field(&told, field))
             .collect::<Vec<_>>();
         if !silent.is_empty() || told.is_empty() != want.conflicts.is_empty() {
             return Err(format!(
@@ -1071,10 +1108,15 @@ impl Vault {
                 want.conflicts
             ));
         }
+        for (line, fields) in &told {
+            if let Some(field) = fields.iter().find(|f| !can_name(line, f, file.place)) {
+                return Err(format!(
+                    "a notice about the wrong line, {line}, names {field}: {named:#?}"
+                ));
+            }
+        }
         for field in ["text", "task_state", "owner", "tags", "place"] {
-            if !want.conflicts.contains(field)
-                && told.iter().any(|c| c.contains(&format!("\"{field}")))
-            {
+            if !want.conflicts.contains(field) && names_field(&told, field) {
                 return Err(format!(
                     "{field} is no conflict, yet a condition: {told:#?}"
                 ));
@@ -2810,6 +2852,45 @@ proptest! {
             }
         }
     }
+}
+
+/// A line of the page and a field that only the probe has in conflict.
+fn line_and_field() -> impl Strategy<Value = (&'static str, &'static str)> {
+    let fields = vec!["text", "task_state", "owner"];
+    (
+        prop::sample::select(BLOCKS.to_vec()),
+        prop::sample::select(fields),
+    )
+}
+
+/// A notice about another line does not tell of a field that the probe lost.
+#[test]
+fn a_conflict_of_a_field_is_told_only_by_a_notice_about_its_line() {
+    let tells = |(line, field): (&'static str, &'static str)| {
+        let notice = holon_conditions::Condition {
+            subject: id(0, line),
+            reason: holon_conditions::ConditionKind::FileEditOverruled {
+                file: format!("/vault/{}.org", page(0)),
+                file_text: String::new(),
+                change: holon_conditions::HolonChange::Edited {
+                    fields: vec![field.to_string()],
+                },
+                conflict_copy: format!("/vault/{}.conflict.org", page(0)),
+            },
+        };
+        let told = names_field(&overruled_notices(&[notice], 0), field);
+        prop_assert_eq!(
+            told,
+            line == "probe",
+            "{} of the probe, notice about {}",
+            field,
+            line
+        );
+        Ok(())
+    };
+    tells(("probe", "text")).unwrap();
+    tells(("other", "text")).unwrap();
+    TestRunner::default().run(&line_and_field(), tells).unwrap();
 }
 
 /// The block that a notice is about. Its text holds each line of the page.
