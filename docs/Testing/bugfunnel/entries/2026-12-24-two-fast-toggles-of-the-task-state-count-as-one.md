@@ -4,7 +4,7 @@ date: 2026-12-24
 gap: ENVIRONMENT
 secondary: null
 model: UNMODELLED
-status: OPEN
+status: FIXED
 summary: >-
   In a Loro session the second of two fast clicks on the state toggle can be
   lost: the task shows DOING where two clicks from TODO give DONE.
@@ -15,12 +15,13 @@ summary: >-
 - Found by an agent with a probe
 
 ## Root cause
-- From reading the code only: `read_task_keyword_prior_state` (`operation_engine.rs`) reads the present keyword from the `properties` column of the SQL row
-- In a Loro session that row follows the document some milliseconds later, so the second click can compute the same next keyword as the first one
+- `read_task_keyword_prior_state` (`operation_engine.rs`) read the present keyword from the `properties` column of the SQL row
+- In a Loro session that row follows the document some milliseconds later, so the second click could compute the same next keyword as the first one
 
 ## Missing piece
-- Does the failing path run in the keystone: yes, but a keystone step waits until the row has settled; `person_undo` waits for the row before each click
+- Does the failing path run in the keystone: yes, but a keystone step waits until the row has settled
 
 ## Remedy
-- Open. The keyword has to come from the store that accepted the write, and the wait before a click in `person_undo` goes away then
-- A spec does not pay off: one reader moves to the store that accepted the write
+- The keyword comes from the store that accepted the write (#2366): the probe loses 0 of 200
+- `person_undo` clicks without a wait before each click
+- A spec does not pay off: one reader moved to the store that accepted the write
