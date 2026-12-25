@@ -14,7 +14,7 @@
 1 crates/holon-core/src/operation_wrapper.rs below
 2 crates/holon-frontend/src/editor_view_model.rs entry
 5 crates/holon-frontend/src/headless_editor_mirror.rs entry
-7 crates/holon-frontend/src/lib.rs entry
+4 crates/holon-frontend/src/lib.rs entry
 1 crates/holon-frontend/src/operations.rs entry
 14 crates/holon-frontend/src/reactive.rs entry — two log/error format strings name dispatch_intent(_awaiting_result), not calls
 5 crates/holon-frontend/src/user_driver.rs entry
