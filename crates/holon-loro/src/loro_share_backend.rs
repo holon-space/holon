@@ -5245,7 +5245,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{err}").contains("mount node"),
+            format!("{err}").contains("This is the place of a shared block"),
             "expected a mount-node rejection, got: {err}"
         );
 
