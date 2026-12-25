@@ -177,6 +177,9 @@ enum Boot {
     /// The app stops with the change not on disk, and the save happens before
     /// the next start.
     Restarts,
+    /// As `Restarts`, but a kill ends the app before it can record anything
+    /// about the change, and the app started on rows without a base.
+    KilledWithoutBase,
     /// The app runs during the save, and stops and starts after it.
     StartsAgain,
 }
@@ -262,6 +265,12 @@ fn can_name(line: &str, field: &str, holon: Place, file: Place) -> bool {
     let of_place = LINE_IN_CONFLICT[holon as usize][file as usize];
     let in_conflict = of_place.filter(|_| field.starts_with("place"));
     line == in_conflict.unwrap_or("probe")
+}
+
+impl Boot {
+    fn saves_while_closed(self) -> bool {
+        matches!(self, Boot::Restarts | Boot::KilledWithoutBase)
+    }
 }
 
 fn page(case: usize) -> String {
@@ -862,6 +871,19 @@ impl Vault {
         }
     }
 
+    /// Start on the rows of a vault whose bases Holon never stored.
+    async fn start_without_bases(&mut self) {
+        self.env.stop_app().await.expect("stop_app");
+        let db = TursoBackend::open_database(self.env.temp_path().join("test.db"));
+        let store = db.expect("open the store").connect(ConnectOpts::new());
+        let emptied = store
+            .expect("connect")
+            .execute("UPDATE file SET base_hash = ''");
+        emptied.expect("empty the bases");
+        self.env.start_app(true).await.expect("start");
+        self.env.settle().await;
+    }
+
     /// Stage `cases` on pages of their own and check each one.
     async fn run(&mut self, cases: &[Case], boot: Boot) -> Result<(), String> {
         let first = self.next_case.get();
@@ -879,6 +901,11 @@ impl Vault {
             }
             _ => None,
         };
+        if boot == Boot::KilledWithoutBase {
+            self.start_without_bases().await;
+            // Not even the base that a write starts from gets stored.
+            self.env.org_fs.fail_write_commits(0..usize::MAX);
+        }
         for (at, case) in &numbered {
             // The disk refuses Holon's write until the editor has saved, so the
             // change stays off disk for as long as the case needs it.
@@ -903,6 +930,10 @@ impl Vault {
             let e = format!("{e:#}");
             assert!(e.contains("refused the org write-back"), "stop_app: {e}");
         }
+        if boot == Boot::KilledWithoutBase {
+            self.env.kill_app().await.expect("kill_app");
+            self.env.org_fs.clear_failing_write_commits();
+        }
         for (at, case) in &numbered {
             assert_eq!(
                 self.disk(&self.path(*at)).await,
@@ -912,7 +943,7 @@ impl Vault {
             self.save(*at, &render_outside(*at, &case.outside)).await;
             self.env.org_fs.clear_write_faults(&self.path(*at));
         }
-        if boot == Boot::Restarts {
+        if boot.saves_while_closed() {
             self.env.start_app(true).await.expect("restart");
         }
         if held.is_some() {
@@ -1163,7 +1194,7 @@ impl Vault {
                 "conflict copies: want {want_copies:?}, found {copies:?}"
             ));
         }
-        let saved_nothing = boot == Boot::Restarts && *file == Fields::default();
+        let saved_nothing = boot.saves_while_closed() && *file == Fields::default();
         if saved_nothing {
             return Ok(());
         }
@@ -1513,7 +1544,7 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     let mut vault = rt.block_on(Vault::boot(rt.clone(), loro));
     // SqlOnly keeps no record of a delete: after a restart the file brings a
     // block back that the store does not hold.
-    let delete_is_known = loro || boot != Boot::Restarts;
+    let delete_is_known = loro || !boot.saves_while_closed();
     let known = |mut cases: Vec<Case>| {
         for case in &mut cases {
             case.deletes_other &= delete_is_known;
@@ -1542,7 +1573,7 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     let batches = match boot {
         _ if part + 1 < parts => 0,
         Boot::Runs => 3,
-        Boot::RunsAhead | Boot::Restarts | Boot::StartsAgain => 1,
+        Boot::RunsAhead | Boot::Restarts | Boot::KilledWithoutBase | Boot::StartsAgain => 1,
     };
     let mut runner = TestRunner::new(Config {
         cases: std::env::var("PROPTEST_CASES")
@@ -3119,6 +3150,16 @@ fn an_outside_save_and_a_later_restart_keep_an_unsaved_edit_loro() {
 #[test]
 fn an_outside_save_and_a_later_restart_keep_an_unsaved_edit_sqlonly() {
     keeps_both(false, Boot::StartsAgain, 0, 1);
+}
+
+#[test]
+fn an_outside_save_after_a_kill_keeps_an_unsaved_edit_loro() {
+    keeps_both(true, Boot::KilledWithoutBase, 0, 1);
+}
+
+#[test]
+fn an_outside_save_after_a_kill_keeps_an_unsaved_edit_sqlonly() {
+    keeps_both(false, Boot::KilledWithoutBase, 0, 1);
 }
 
 mod an_outside_save_before_a_restart_keeps_an_unsaved_edit {

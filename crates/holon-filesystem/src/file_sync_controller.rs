@@ -7523,6 +7523,14 @@ impl FileSyncController {
                             registrar.register_alias(root, path).await;
                         }
                         self.trace_mount_step("Boot", path).await?;
+                        // The store was at the bytes of this hash, so they are
+                        // the base, also of an edit that no write began.
+                        if !self.booted_base_hash.contains_key(&canonical)
+                            && !self.is_read_only_path(path)
+                        {
+                            self.record_missing_base(&canonical, &disk_hash, &disk_content)
+                                .await?;
+                        }
                         self.last_projection.insert(canonical.clone(), disk_content);
                         return Ok(IngestOutcome::Ingested);
                     }
@@ -10573,6 +10581,35 @@ impl FileSyncController {
             canonical, rel_path, &hash, &base_hash, doc_id, &members, None,
         )
         .await
+    }
+
+    /// Record `bytes`, which hash to `hash`, as the base of a file whose row
+    /// has the hash but no base.
+    async fn record_missing_base(
+        &mut self,
+        canonical: &CanonicalPath,
+        hash: &str,
+        bytes: &str,
+    ) -> Result<()> {
+        let path = canonical.as_path_buf();
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is outside the vault {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        let base_hash = self.store_base_or_disclose(rel_path, bytes).await;
+        if base_hash.is_empty() {
+            return Ok(());
+        }
+        let row = EntityUri::file(&rel_path.to_string_lossy());
+        self.block_reader
+            .record_file_hash(&row, hash, &base_hash)
+            .await
+            .with_context(|| format!("record the merge base in the file row {row}"))?;
+        self.booted_base_hash.insert(canonical.clone(), base_hash);
+        Ok(())
     }
 
     /// Store `projection` as the merge base of `rel_path` and return the hash
