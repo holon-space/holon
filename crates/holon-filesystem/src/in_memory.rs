@@ -38,6 +38,17 @@ use crate::fs_port::SlotBefore;
 use crate::fs_port::StampedRead;
 use crate::fs_port::WriteBack;
 
+type Save = Box<dyn FnOnce(&str) -> String + Send>;
+
+/// When another program saves a page that Holon just wrote.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SaveMoment {
+    /// The write-back is on disk, its writer has not read it back.
+    BeforeReadBack,
+    /// As soon as the writer has read it back.
+    AfterReadBack,
+}
+
 struct FileEntry {
     bytes: Vec<u8>,
     mtime_tick: u64,
@@ -76,6 +87,10 @@ struct State {
     failing: BTreeSet<PathBuf>,
     /// Armed by [`InMemoryFileSystem::lose_next_change`].
     losing: BTreeSet<PathBuf>,
+    /// Armed by [`InMemoryFileSystem::save_over_next_write_back`].
+    saving: BTreeMap<PathBuf, (SaveMoment, Save)>,
+    /// The write-back of a save after the read-back is on disk.
+    saving_after_read: BTreeMap<PathBuf, Save>,
     case: PathCase,
     /// [`PathCase::Insensitive`] only: every file and directory, keyed by its
     /// parent's stored spelling and the [`holon_api::caseless_fold`] of its
@@ -204,6 +219,8 @@ impl InMemoryFileSystem {
                 churning: BTreeSet::new(),
                 failing: BTreeSet::new(),
                 losing: BTreeSet::new(),
+                saving: BTreeMap::new(),
+                saving_after_read: BTreeMap::new(),
                 case,
                 folded: HashMap::new(),
             }),
@@ -345,6 +362,24 @@ impl InMemoryFileSystem {
         st.losing.insert(path);
     }
 
+    /// Another program saves `path` at `moment` of the next write-back to it:
+    /// `save` makes the new text of the page from the text just written.
+    pub fn save_over_next_write_back(
+        &self,
+        path: &Path,
+        moment: SaveMoment,
+        save: impl FnOnce(&str) -> String + Send + 'static,
+    ) {
+        let mut st = self.lock();
+        let path = st.spelled(&normalize(path));
+        let armed = st.saving.insert(path.clone(), (moment, Box::new(save)));
+        assert!(
+            armed.is_none(),
+            "save_over_next_write_back: {} is already armed",
+            path.display()
+        );
+    }
+
     fn send(&self, mut change: FileChange) {
         if self.lock().losing.remove(&change.path) {
             change.path = change.path.with_extension("lost-change");
@@ -418,15 +453,18 @@ impl InMemoryFileSystem {
                 && st.churning.is_empty()
                 && st.failing.is_empty()
                 && st.losing.is_empty()
+                && st.saving.is_empty()
+                && st.saving_after_read.is_empty()
                 && !*self.scans_held.borrow()
                 && self.reads_held.borrow().is_empty(),
             "copy_rebased: a fault is armed (failing commits {:?}, read-only {}, churning {:?}, failing \
-             {:?}, losing {:?}, scans held {}, reads held {:?})",
+             {:?}, losing {:?}, saving {:?}, scans held {}, reads held {:?})",
             st.failing_commits,
             st.read_only,
             st.churning,
             st.failing,
             st.losing,
+            st.saving.keys(),
             *self.scans_held.borrow(),
             *self.reads_held.borrow(),
         );
@@ -565,6 +603,13 @@ impl InMemoryFileSystem {
 
     /// The core of `write` and `write_if_unchanged`. The stamp check and the
     /// commit hold one lock, so here the check has no window at all.
+    fn save_over(&self, path: &Path, written: &[u8], save: Save) -> std::io::Result<()> {
+        let written = std::str::from_utf8(written).expect("a page is UTF-8");
+        let saved = self.replace(path, save(written).as_bytes(), None)?;
+        assert_eq!(saved, WriteBack::Written, "a save has no stamp to match");
+        Ok(())
+    }
+
     fn replace(
         &self,
         path: &Path,
@@ -697,12 +742,16 @@ impl FileSystem for InMemoryFileSystem {
 
     async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
         self.wait_until_readable(path).await;
-        let st = self.lock();
-        let path = st.spelled(&normalize(path));
-        st.files
-            .get(&path)
-            .map(|f| f.bytes.clone())
-            .ok_or_else(|| not_found(&path))
+        let (bytes, save) = {
+            let mut st = self.lock();
+            let path = st.spelled(&normalize(path));
+            let file = st.files.get(&path).ok_or_else(|| not_found(&path))?;
+            (file.bytes.clone(), st.saving_after_read.remove(&path))
+        };
+        if let Some(save) = save {
+            self.save_over(path, &bytes, save)?;
+        }
+        Ok(bytes)
     }
 
     async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
@@ -729,7 +778,25 @@ impl FileSystem for InMemoryFileSystem {
         expected: &FileStamp,
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
-        self.replace(path, contents, Some(expected))
+        let outcome = self.replace(path, contents, Some(expected))?;
+        if outcome == WriteBack::Written {
+            let save = {
+                let mut st = self.lock();
+                let path = st.spelled(&normalize(path));
+                match st.saving.remove(&path) {
+                    Some((SaveMoment::AfterReadBack, save)) => {
+                        st.saving_after_read.insert(path, save);
+                        None
+                    }
+                    Some((SaveMoment::BeforeReadBack, save)) => Some(save),
+                    None => None,
+                }
+            };
+            if let Some(save) = save {
+                self.save_over(path, contents, save)?;
+            }
+        }
+        Ok(outcome)
     }
 
     async fn write_swapping(

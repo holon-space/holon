@@ -9694,7 +9694,7 @@ impl FileSyncController {
                         merge_text(Some(&base), &file, current, is_source, merger.as_deref())?;
                     let written = match &text {
                         MergedText::Disk => Some(file.clone()),
-                        MergedText::Merged(merged) => Some(merged.as_str().into()),
+                        MergedText::Merged(merged) => Some(merged.clone()),
                         MergedText::Store | MergedText::Conflict(_) => None,
                     };
                     outcome = Some(text);
@@ -14936,7 +14936,7 @@ fn block_differs(format: &dyn FileFormatAdapter, a: &Block, b: &Block) -> bool {
 enum MergedText {
     Disk,
     Store,
-    Merged(String),
+    Merged(MarkedText),
     /// Both sides changed it apart. Names the field for the user.
     Conflict(&'static str),
 }
@@ -14969,14 +14969,17 @@ fn merge_text(
         .any(|t| !t.marks.is_empty());
     if base_form.as_ref() == Some(&store_form) {
         let holds_blank = base != Some(store) && store.text != store_form.text;
-        return Ok(match merger.filter(|_| holds_blank && !marked) {
+        if holds_blank && marked {
+            return Ok(with_typed_end(base, disk, store, &store_form));
+        }
+        return Ok(match merger.filter(|_| holds_blank) {
             // Over the form, so the merger only adds the blanks of the store.
             // The raw base can end with a blank that the store cut.
             Some(merger) => match merger
                 .merge_text(&store_form.text, &disk.text, &store.text)
                 .context("merge of the file's text with a blank in Holon's")?
             {
-                TextMergeOutcome::Merged(text) => MergedText::Merged(text),
+                TextMergeOutcome::Merged(text) => MergedText::Merged(text.as_str().into()),
                 TextMergeOutcome::TooLarge | TextMergeOutcome::Conflict => MergedText::Disk,
             },
             None => MergedText::Disk,
@@ -14997,7 +15000,7 @@ fn merge_text(
             .merge_text(&base.text, &disk.text, &store.text)
             .context("3-way merge of the file's text with Holon's")?
         {
-            TextMergeOutcome::Merged(text) => MergedText::Merged(text),
+            TextMergeOutcome::Merged(text) => MergedText::Merged(text.as_str().into()),
             TextMergeOutcome::TooLarge => {
                 MergedText::Conflict("text (the two edits are too large to merge)")
             }
@@ -15006,6 +15009,36 @@ fn merge_text(
             }
         },
     )
+}
+
+/// The file's text for a store that differs from `base` only in blanks, where
+/// a text has marks. Blanks typed at the end of the whole text go behind the
+/// file's text, where they move no mark; the file's own stay if they are as
+/// long. A blank typed at the end of the title has no such place.
+fn with_typed_end(
+    base: Option<&MarkedText>,
+    disk: &MarkedText,
+    store: &MarkedText,
+    store_form: &MarkedText,
+) -> MergedText {
+    let typed_from = store.text.trim_end();
+    let known = [Some(store_form), base];
+    if !known
+        .iter()
+        .flatten()
+        .any(|t| t.text.trim_end() == typed_from)
+    {
+        return MergedText::Conflict("text with its formatting");
+    }
+    let disk_from = disk.text.trim_end();
+    let typed = &store.text[typed_from.len()..];
+    if typed.chars().count() <= disk.text[disk_from.len()..].chars().count() {
+        return MergedText::Disk;
+    }
+    MergedText::Merged(MarkedText {
+        text: format!("{disk_from}{typed}"),
+        marks: disk.marks.clone(),
+    })
 }
 
 /// `store` with each element `disk` added to `base` or removed from it.
@@ -15405,7 +15438,7 @@ fn merge_adopted(
     {
         MergedText::Disk => disk_text,
         MergedText::Store => store_text,
-        MergedText::Merged(text) => text.as_str().into(),
+        MergedText::Merged(text) => text,
         MergedText::Conflict(field) => {
             picker.conflicts.push(field.to_string());
             if picker.take_store {
@@ -16893,7 +16926,8 @@ mod three_way_merge_tests {
     /// Every way three versions can agree or differ, text and marks: the side
     /// that changed wins, and only two different changes without marks reach
     /// the merger. A blank at the end is no change; the store's goes to the
-    /// merger and is never a conflict.
+    /// merger, or behind the file's text where one has marks, and is never a
+    /// conflict.
     #[test]
     fn the_side_that_changed_wins_and_two_changes_merge() {
         let mut texts: Vec<(&str, MarkedText)> = Vec::new();
@@ -16922,7 +16956,8 @@ mod three_way_merge_tests {
                         let expected = if live == current.0 || live == on_disk {
                             MergedText::Disk
                         } else {
-                            MergedText::Merged(format!("MERGED({}|{on_disk}|{live})", base.0))
+                            let merged = format!("MERGED({}|{on_disk}|{live})", base.0);
+                            MergedText::Merged(merged.as_str().into())
                         };
                         assert_eq!(got, expected);
                         for merger in [
@@ -16933,6 +16968,17 @@ mod three_way_merge_tests {
                             assert_eq!(merge(merger), MergedText::Disk);
                         }
                         continue;
+                    } else if same(current, base) && current.1 != base.1 && current.1 != file.1 {
+                        let end = |t: &(&str, MarkedText)| t.1.text[t.0.len()..].to_string();
+                        let expected = if end(current).len() > end(file).len() {
+                            MergedText::Merged(MarkedText {
+                                text: format!("{}{}", file.0, end(current)),
+                                marks: file.1.marks.clone(),
+                            })
+                        } else {
+                            MergedText::Disk
+                        };
+                        assert_eq!(got, expected);
                     } else if same(current, base) || current.1 == file.1 {
                         assert_eq!(got, MergedText::Disk);
                     } else if same(current, file) {
