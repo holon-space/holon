@@ -72,6 +72,7 @@ mod session_shutdown_stops_watchers;
 mod settings_ics_calendar_url_credential;
 mod settings_shopping_list_url_credential;
 mod settings_without_secret_store;
+mod shared_page_file_goes_on_one_of_two_devices;
 mod sharing_requires_crdt;
 mod shopping_pull_mock;
 mod shutdown_writes_back_every_edit;
