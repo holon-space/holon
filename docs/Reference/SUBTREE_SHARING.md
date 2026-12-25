@@ -381,8 +381,8 @@ subtree hangs here.
   the loaded shared doc, the workers, the projected rows and the local snapshot
   go, and a `left-shared-page` notice says so. The shared doc is never written,
   so the owner's page is unchanged. An owner's delete of `P` revokes the share
-  (below). A mount without a recorded role refuses the delete and names
-  `unshare`.
+  (below). A mount without a recorded role refuses the delete and warns that
+  unsharing deletes the page.
 - **Every delete that removes a mount goes through the share's exit**: a delete
   of the mount by its own id, of any block above it, or of the page it places,
   for either share kind and on either side. A recipient leaves the share, as

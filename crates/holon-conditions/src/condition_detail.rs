@@ -44,6 +44,11 @@ impl ConditionDetail {
     }
 }
 
+/// The warning of every message that must speak of ending a share: `unshare`
+/// removes the shared block with its text and has no undo.
+pub const UNSHARING_DELETES: &str = "Unsharing deletes the shared page or block on the device that \
+                                     does it, so make a copy of it first.";
+
 impl ConditionKind {
     /// What this instance says, given the subject it was raised against.
     ///
@@ -453,8 +458,8 @@ impl ConditionKind {
 
             Self::BearerTicketEnrollment { peer } => ConditionDetail::prose(format!(
                 "peer {peer} joined by presenting the share ticket. Anyone the ticket was \
-                 forwarded to could have joined instead — unshare, or revoke the peer, if that \
-                 was not intended"
+                 forwarded to could have joined instead. If that was not intended, revoke the \
+                 peer. {UNSHARING_DELETES}"
             )),
 
             Self::PeerUpdateRefused { peer, error } => ConditionDetail::with_body(

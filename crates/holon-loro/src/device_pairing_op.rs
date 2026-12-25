@@ -157,9 +157,10 @@ pub enum PairingRefused {
     /// store and silently drop them. Each share is named by the id the user
     /// knows it by: a shared page by the page, a shared block by its container.
     #[error(
-        "this device holds {} share(s) and cannot be paired; unshare or leave them first: {}",
+        "this device holds {} share(s) and cannot be paired while it holds them: {}. {}",
         shares.len(),
-        shares.join(", ")
+        shares.join(", "),
+        holon_conditions::condition_detail::UNSHARING_DELETES
     )]
     ReceiverHoldsMounts { shares: Vec<String> },
 

@@ -28,6 +28,7 @@ use holon_conditions::condition_bus::Condition;
 use holon_conditions::condition_bus::ConditionBus;
 use holon_conditions::condition_bus::ConditionKey;
 use holon_conditions::condition_bus::ConditionKind;
+use holon_conditions::condition_detail::UNSHARING_DELETES;
 use holon_core::DownstreamProjection;
 use holon_core::FieldDelta;
 use holon_core::MaybeSendSync;
@@ -2845,8 +2846,8 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
                     "shared tree {shared_tree_id} carries no share record, so this device cannot \
                      tell whether it shares a page or a block, and does not place it. The share \
                      was made before share kinds were recorded; a share gets its record only when \
-                     it is made, so updating either device does not add one. Ask the owner to \
-                     unshare it and share it again, then accept the new ticket."
+                     it is made, so updating either device does not add one. Only a new share \
+                     has one. {UNSHARING_DELETES}"
                 ))
             })?;
 
@@ -3047,8 +3048,8 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
                 })?;
                 if let Some(page) = info.placed_page() {
                     anyhow::bail!(
-                        "block {id} is the internal placement record of the shared page {page}; \
-                         unshare {page} instead"
+                        "block {id} is the internal placement record of the shared page {page}, \
+                         so nothing was unshared. {UNSHARING_DELETES}"
                     );
                 }
                 return Ok((tid, info));
