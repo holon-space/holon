@@ -1691,8 +1691,8 @@ cargo-free-checks *skip:
 # always; deny, archlint and the other cargo-free checks run only when the diff from the fork point of `base` reaches
 # them (scripts/lane-check-map.py), so a new advisory on an unchanged lock file stays the gate's. Each mapped check it
 # skips prints why. A diff that touches the map, its test, its recording or this file runs every check: a broken map
-# could skip its own test. The checks run side by side, those of cargo-free-checks too; the output of each one is
-# printed when it ends, and its log in target/gate-logs grows while it runs.
+# could skip its own test. The checks run side by side, those of cargo-free-checks too. The outputs come in the order
+# of the list, each after its check and all checks above it have ended; a log in target/gate-logs grows while its check runs.
 lane-checks base:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1734,8 +1734,8 @@ lane-checks base:
     check tree arch-validate target/gate-logs/lane-arch-validate.log 'Design validation passed*' just arch-validate
     check scoped deny target/gate-logs/lane-deny.log 'licenses ok' just deny
     check scoped archlint target/gate-logs/lane-archlint.log 'archlint: *, 0 new violation(s).' just analyze-arch
-    # cargo-free-checks limits each of its own checks.
-    run_checks "red checks" 14400
+    # Above the limit that cargo-free-checks gives each of its own checks, so that the inner one names the check.
+    run_checks "red checks" 18000
 
 # Architecture rules (archlint + the Rust-side structural tests). Its own
 # package, so `cargo nextest run --workspace` was the only thing that ran it and
