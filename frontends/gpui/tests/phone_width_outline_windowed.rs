@@ -698,12 +698,18 @@ fn check_inside_row(
     Ok(())
 }
 
-struct Wrap<'a> {
+/// One booted window and the gestures the properties of this file drive it
+/// with.
+struct Win<'a> {
     app: std::cell::RefCell<&'a mut HeadlessAppContext>,
     window: gpui::AnyWindowHandle,
     bounds: &'a BoundsRegistry,
     runtime: &'a tokio::runtime::Runtime,
     env: &'a TestEnvironment,
+}
+
+struct Wrap<'a> {
+    win: Win<'a>,
     sink: &'a FrameSink,
     tree: &'a WrapTree,
     /// What each slot holds now, so a case writes only what changed.
@@ -714,7 +720,30 @@ struct Wrap<'a> {
     wrapped_cases: std::cell::Cell<u32>,
 }
 
-impl Wrap<'_> {
+impl Win<'_> {
+    /// Resize the window and settle until the engine lays out for `width`.
+    fn resize(&self, width: f32, height: f32) {
+        let reported = resize_window(&mut self.app.borrow_mut(), self.window, width, height);
+        assert_eq!(
+            reported, width,
+            "the window reports {reported}px after a resize to {width}px"
+        );
+        self.settle();
+        let viewport = self
+            .env
+            .reactive_engine
+            .get()
+            .expect("reactive engine")
+            .ui_state()
+            .viewport()
+            .expect("the window pushed a viewport into UiState");
+        assert_eq!(
+            viewport.width_px, width,
+            "UiState viewport is {}px but the window is {width}px",
+            viewport.width_px
+        );
+    }
+
     fn elements(&self) -> Vec<RenderedElement> {
         let engine = self
             .env
@@ -871,16 +900,18 @@ impl Wrap<'_> {
              start inside the main panel"
         )
     }
+}
 
+impl Wrap<'_> {
     /// Click the park block, then wait until `slot` paints read mode.
     fn leave_edit(&self, slot: &EntityUri, width: f32) {
         let park_uri = EntityUri::block(self.tree.park);
-        let park = text_box(&self.reveal(&park_uri, width), &park_uri)
+        let park = text_box(&self.win.reveal(&park_uri, width), &park_uri)
             .expect("park painted")
             .clone();
-        self.click(park.x + 4.0, park.y + 4.0);
-        self.reveal(slot, width);
-        self.frame_until(
+        self.win.click(park.x + 4.0, park.y + 4.0);
+        self.win.reveal(slot, width);
+        self.win.frame_until(
             || format!("at {width}px {slot} did not leave its edit"),
             |els| painted(els, slot, "rendered_text").is_some(),
         );
@@ -890,47 +921,34 @@ impl Wrap<'_> {
     fn apply(&self, case: &WrapCase) {
         for (i, (id, is_task)) in self.tree.slots.iter().enumerate() {
             if self.current.borrow()[i] != case.contents[i] {
-                set_block_field(self.runtime, self.env, id, "content", &case.contents[i]);
+                set_block_field(
+                    self.win.runtime,
+                    self.win.env,
+                    id,
+                    "content",
+                    &case.contents[i],
+                );
                 self.current.borrow_mut()[i] = case.contents[i].clone();
             }
             if *is_task && *self.keyword.borrow() != case.keyword {
-                set_block_field(self.runtime, self.env, id, "task_state", &case.keyword);
+                set_block_field(
+                    self.win.runtime,
+                    self.win.env,
+                    id,
+                    "task_state",
+                    &case.keyword,
+                );
             }
         }
         *self.keyword.borrow_mut() = case.keyword.clone();
-        self.runtime.block_on(self.env.settle());
-        let reported = resize_window(
-            &mut self.app.borrow_mut(),
-            self.window,
-            case.width,
-            WRAP_WINDOW_H,
-        );
-        assert_eq!(
-            reported, case.width,
-            "the window reports {reported}px after a resize to {}px",
-            case.width
-        );
-        self.settle();
-        let engine = self
-            .env
-            .reactive_engine
-            .get()
-            .cloned()
-            .expect("reactive engine");
-        let viewport = engine
-            .ui_state()
-            .viewport()
-            .expect("the window pushed a viewport into UiState");
-        assert_eq!(
-            viewport.width_px, case.width,
-            "UiState viewport is {}px but the window is {}px",
-            viewport.width_px, case.width
-        );
+        self.win.runtime.block_on(self.win.env.settle());
+        self.win.resize(case.width, WRAP_WINDOW_H);
     }
 
     fn check(&self, case: &WrapCase) -> Result<(), TestCaseError> {
         let width = case.width;
         let engine = self
+            .win
             .env
             .reactive_engine
             .get()
@@ -948,7 +966,7 @@ impl Wrap<'_> {
         }
         self.apply(case);
         let park_uri = EntityUri::block(self.tree.park);
-        let park = text_box(&self.reveal(&park_uri, width), &park_uri)
+        let park = text_box(&self.win.reveal(&park_uri, width), &park_uri)
             .expect("park painted")
             .clone();
         if self.one_line_h.get().is_none() {
@@ -962,7 +980,7 @@ impl Wrap<'_> {
         let mut wrapped = false;
         for (i, (id, is_task)) in self.tree.slots.iter().enumerate() {
             let uri = EntityUri::block(id);
-            let elements = self.reveal(&uri, width);
+            let elements = self.win.reveal(&uri, width);
             let text = painted(&elements, &uri, "rendered_text").unwrap_or_else(|| {
                 panic!(
                     "vacuity: at {width}px slot {id} paints no rendered_text (it should not edit)"
@@ -1021,7 +1039,7 @@ impl Wrap<'_> {
                 chrome
             );
             check_inside_row(
-                self.bounds,
+                self.win.bounds,
                 &elements,
                 text,
                 width,
@@ -1037,14 +1055,14 @@ impl Wrap<'_> {
             .expect("four slots");
         let target_uri = EntityUri::block(self.tree.slots[target].0);
         let read = painted(
-            &self.reveal(&target_uri, width),
+            &self.win.reveal(&target_uri, width),
             &target_uri,
             "rendered_text",
         )
         .expect("the target paints read mode")
         .clone();
-        self.click(read.x + 4.0, read.y + 4.0);
-        let after = self.frame_until(
+        self.win.click(read.x + 4.0, read.y + 4.0);
+        let after = self.win.frame_until(
             || format!("at {width}px a click on {target_uri} painted no editable_text"),
             |els| painted(els, &target_uri, "editable_text").is_some(),
         );
@@ -1054,7 +1072,7 @@ impl Wrap<'_> {
             self.tree.path, read.x, read.width, edit.x, edit.width
         );
         check_inside_row(
-            self.bounds,
+            self.win.bounds,
             &after,
             edit,
             width,
@@ -1108,9 +1126,9 @@ impl Wrap<'_> {
             self.tree.path
         );
         for (id, _) in self.tree.slots {
-            set_block_field(self.runtime, self.env, id, "content", id);
+            set_block_field(self.win.runtime, self.win.env, id, "content", id);
         }
-        self.runtime.block_on(self.env.settle());
+        self.win.runtime.block_on(self.win.env.settle());
     }
 }
 
@@ -1166,11 +1184,13 @@ fn long_block_text_wraps_inside_the_row() {
             focus_main(&runtime, &env, &EntityUri::block(JOURNALS_ID));
         }
         Wrap {
-            app: std::cell::RefCell::new(&mut app),
-            window,
-            bounds: &bounds,
-            runtime: &runtime,
-            env: &env,
+            win: Win {
+                app: std::cell::RefCell::new(&mut app),
+                window,
+                bounds: &bounds,
+                runtime: &runtime,
+                env: &env,
+            },
             sink: &sink,
             tree,
             current: std::cell::RefCell::new(tree.slots.map(|(id, _)| id.to_string())),
@@ -1190,6 +1210,1462 @@ fn long_block_text_wraps_inside_the_row() {
     }
     .shutdown();
 }
+// Row pitch: the vertical room a one-line block takes.
+
+/// The fixed widths of the pitch properties: phones, both sides of the
+/// breakpoint, and a wide desktop.
+const PITCH_WIDTHS: [f32; 6] = [360.0, 393.0, 599.0, 600.0, 1200.0, 1512.0];
+const LEFT_SIDEBAR: &str = "block:default-left-sidebar";
+
+const PT_PLAIN_A: &str = "pt-plain-a";
+const PT_PLAIN_B: &str = "pt-plain-b";
+const PT_TASK_A: &str = "pt-task-a";
+const PT_TASK_B: &str = "pt-task-b";
+const PT_EMPTY: &str = "pt-empty";
+const PT_TWO_LINES: &str = "pt-two-lines";
+const PT_MARKED: &str = "pt-marked";
+const PT_CONFLICT: &str = "pt-conflict";
+const PT_QUERY: &str = "pt-query";
+const PT_QUERY_DATA: &str = "pt-query-data";
+const PT_IMAGE: &str = "pt-image";
+const PT_CODE: &str = "pt-code";
+const PT_PARK: &str = "pt-park";
+
+/// The text rows of the pitch page, top-level under the graft page, in
+/// order.
+const PT_TEXT_ROWS: [(&str, &str); 10] = [
+    (PT_PLAIN_A, "Alpha row"),
+    (PT_PLAIN_B, "Bravo row"),
+    (PT_TASK_A, "Charlie task"),
+    (PT_TASK_B, "Delta task"),
+    (PT_EMPTY, "empty"),
+    (PT_TWO_LINES, "First line\nSecond line"),
+    // The link names another page: on its own page the row would come back
+    // below as a linked reference, with the same bullet id.
+    (PT_MARKED, "**bold** and `code` and [[Journals]]"),
+    (PT_CONFLICT, "Conflict copy"),
+    (PT_QUERY, "Query head"),
+    (PT_PARK, PARK_CONTENT),
+];
+
+fn create_typed_block(
+    runtime: &tokio::runtime::Runtime,
+    env: &TestEnvironment,
+    id: &str,
+    parent: &str,
+    content_type: holon_api::ContentType,
+    content: &str,
+) {
+    let mut params: holon_api::StorageEntity = HashMap::new();
+    params.insert("id".into(), Value::String(EntityUri::block(id).to_string()));
+    params.insert(
+        "parent_id".into(),
+        Value::String(EntityUri::block(parent).to_string()),
+    );
+    params.insert("content".into(), Value::String(content.to_string()));
+    params.insert("content_type".into(), content_type.into());
+    runtime
+        .block_on(env.test_ctx().execute_op("block", "create", params))
+        .unwrap_or_else(|e| panic!("create {content_type:?} block {id}: {e:#}"));
+}
+
+/// The graft page with one row of each kind the pitch cases name, plus an
+/// image block and a code block between the query head and the park row.
+fn graft_pitch_page(runtime: &tokio::runtime::Runtime, env: &TestEnvironment) {
+    use holon_api::ContentType;
+    use holon_api::QueryLanguage;
+    use holon_api::SourceLanguage;
+    use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+    runtime
+        .block_on(graft_displayed_text_tree(env))
+        .expect("graft the main-panel tree");
+    let source = |id: &str, parent: &str, language: SourceLanguage, content: &str| {
+        runtime
+            .block_on(env.create_source_block(id, parent, language, content))
+            .unwrap_or_else(|e| panic!("graft source {id} under {parent}: {e:#}"));
+    };
+    for (id, content) in PT_TEXT_ROWS {
+        if id == PT_PARK {
+            create_typed_block(
+                runtime,
+                env,
+                PT_IMAGE,
+                GRAFT_PAGE_ID,
+                ContentType::Image,
+                "pitch-missing.png",
+            );
+            source(
+                PT_CODE,
+                GRAFT_PAGE_ID,
+                SourceLanguage::Other("python".to_string()),
+                "print('pitch')",
+            );
+        }
+        runtime
+            .block_on(env.create_block(id, GRAFT_PAGE_ID, content))
+            .unwrap_or_else(|e| panic!("graft {id}: {e:#}"));
+    }
+    for id in [PT_TASK_A, PT_TASK_B] {
+        set_block_field(runtime, env, id, "task_state", "TODO");
+    }
+    set_block_field(runtime, env, PT_EMPTY, "content", "");
+    set_block_field(
+        runtime,
+        env,
+        PT_CONFLICT,
+        "pairing_conflict_of",
+        &EntityUri::block(PT_PLAIN_A).to_string(),
+    );
+    runtime
+        .block_on(env.create_block(PT_QUERY_DATA, GRAFT_PAGE_ID, "Query data"))
+        .unwrap_or_else(|e| panic!("graft {PT_QUERY_DATA}: {e:#}"));
+    for i in 1..=2 {
+        source(
+            &format!("pt-query-row-{i}"),
+            PT_QUERY_DATA,
+            SourceLanguage::Other("qdata".to_string()),
+            &format!("QROW-{i}"),
+        );
+    }
+    source(
+        &format!("{PT_QUERY}::src::0"),
+        PT_QUERY,
+        SourceLanguage::Query(QueryLanguage::HolonSql),
+        &format!(
+            "SELECT id, content FROM block_raw WHERE parent_id = 'block:{PT_QUERY_DATA}' ORDER BY \
+             content"
+        ),
+    );
+    source(
+        &format!("{PT_QUERY}::render::0"),
+        PT_QUERY,
+        SourceLanguage::Render,
+        r#"list(#{sortkey: "content", item_template: rendered_text(col("content"))})"#,
+    );
+    runtime.block_on(env.settle());
+}
+
+impl Win<'_> {
+    fn layout(&self, el: &RenderedElement) -> holon_frontend::geometry::Rect {
+        layout_box(self.bounds, &el.el_id)
+    }
+
+    fn focused(&self) -> Option<EntityUri> {
+        self.env
+            .reactive_engine
+            .get()
+            .expect("reactive engine")
+            .ui_state()
+            .focused_block()
+    }
+
+    /// End every edit: the start state "nothing edited".
+    fn blur(&self) {
+        self.env
+            .reactive_engine
+            .get()
+            .expect("reactive engine")
+            .ui_state()
+            .focused_block_mutable()
+            .set(None);
+        self.settle();
+    }
+
+    fn set_left_sidebar_open(&self, open: bool) {
+        let services: Arc<dyn holon_frontend::reactive::BuilderServices> = self
+            .env
+            .reactive_engine
+            .get()
+            .cloned()
+            .expect("reactive engine");
+        services.set_widget_open(LEFT_SIDEBAR, open);
+        self.settle();
+    }
+
+    /// Settle until each of `ids` paints a text box, read mode unless it is
+    /// `editing`.
+    fn rows_painted(
+        &self,
+        ids: &[&str],
+        editing: Option<&str>,
+        width: f32,
+    ) -> Vec<RenderedElement> {
+        self.frame_until(
+            || format!("at {width}px the rows {ids:?} (editing {editing:?}) do not all paint"),
+            |els| {
+                ids.iter().all(|id| {
+                    let want = if Some(*id) == editing {
+                        "editable_text"
+                    } else {
+                        "rendered_text"
+                    };
+                    painted(els, &EntityUri::block(id), want).is_some()
+                })
+            },
+        )
+    }
+
+    /// The laid-out text box of `id`; a row that paints none is a fixture
+    /// error.
+    fn text_rect(
+        &self,
+        els: &[RenderedElement],
+        id: &str,
+        width: f32,
+    ) -> holon_frontend::geometry::Rect {
+        let uri = EntityUri::block(id);
+        self.layout(
+            text_box(els, &uri)
+                .unwrap_or_else(|| panic!("vacuity: at {width}px {uri} paints no text box")),
+        )
+    }
+
+    /// Click the text of `id` and wait until it edits.
+    fn edit(&self, id: &str, width: f32) -> Vec<RenderedElement> {
+        let uri = EntityUri::block(id);
+        let els = self.elements();
+        let read = self.text_rect(&els, id, width);
+        self.click(read.x + TEXT_PAD + 4.0, read.y + 8.0);
+        self.frame_until(
+            || format!("at {width}px a click on {uri} painted no editable_text"),
+            |els| painted(els, &uri, "editable_text").is_some(),
+        )
+    }
+
+    fn main_root(&self) -> EntityUri {
+        let rows = self
+            .runtime
+            .block_on(self.env.query_sql(ACTIVE_MAIN_ROOT_SQL))
+            .expect("read the active Main root");
+        let raw = rows
+            .first()
+            .and_then(|row| row.get("root_id"))
+            .and_then(|v| v.as_string())
+            .expect("the main region has a root");
+        EntityUri::parse(raw).expect("focus_roots.root_id is a block URI")
+    }
+}
+
+const ACTIVE_MAIN_ROOT_SQL: &str = "SELECT fr.root_id FROM focus_roots fr JOIN navigation_cursor \
+                                    nc ON nc.history_id = fr.history_id WHERE fr.region = 'main' \
+                                    AND nc.region = 'main'";
+
+/// The pitch of a one-line block on a phone.
+const PHONE_PITCH: f32 = 32.0;
+/// The pitch of the desktop layout; it does not change.
+const DESKTOP_PITCH: f32 = 42.0;
+/// The pitch of two page rows in the left sidebar.
+const PHONE_PAGE_ROW_PITCH: f32 = 32.0;
+const DESKTOP_PAGE_ROW_PITCH: f32 = 34.0;
+/// What the change must leave alone is compared without the rounding pixel.
+const UNCHANGED: f32 = 0.01;
+/// The widest free strip between the text boxes of two rows on a phone.
+const PHONE_STRIP_MAX: f32 = 4.0;
+
+fn expected_pitch(width: f32) -> f32 {
+    if width < PHONE_WIDTH_BREAKPOINT_PX {
+        PHONE_PITCH
+    } else {
+        DESKTOP_PITCH
+    }
+}
+
+/// How far a height may be off: a rounding pixel on a phone, nothing on the
+/// desktop layout.
+fn slack(width: f32) -> f32 {
+    if is_phone(width) {
+        TOLERANCE
+    } else {
+        UNCHANGED
+    }
+}
+
+fn is_phone(width: f32) -> bool {
+    width < PHONE_WIDTH_BREAKPOINT_PX
+}
+
+/// Adjacent top-level rows of the pitch page whose upper row is one line
+/// high and shows no notice or badge.
+const PT_ONE_LINE_PAIRS: [(&str, &str); 5] = [
+    (PT_PLAIN_A, PT_PLAIN_B),
+    (PT_PLAIN_B, PT_TASK_A),
+    (PT_TASK_A, PT_TASK_B),
+    (PT_TASK_B, PT_EMPTY),
+    (PT_EMPTY, PT_TWO_LINES),
+];
+
+/// Four adjacent top-level rows after the fixed ones; 1 and 3 are tasks.
+const PT_SLOTS: [&str; 4] = ["pt-slot-0", "pt-slot-1", "pt-slot-2", "pt-slot-3"];
+const MARKED: [&str; 3] = ["**bold** word", "`code` word", "[[Journals]] word"];
+
+#[derive(Clone, Debug)]
+enum Slot {
+    Empty,
+    OneLine(String),
+    Marked(&'static str),
+    Wrapped,
+}
+
+impl Slot {
+    fn content(&self) -> String {
+        match self {
+            Slot::Empty => String::new(),
+            Slot::OneLine(s) => s.clone(),
+            Slot::Marked(s) => s.to_string(),
+            Slot::Wrapped => [CARD_LEFT_SPACE; 3].join(" "),
+        }
+    }
+
+    fn one_line(&self) -> bool {
+        !matches!(self, Slot::Wrapped)
+    }
+}
+
+fn slot() -> impl proptest::strategy::Strategy<Value = Slot> {
+    use proptest::strategy::Just;
+    use proptest::strategy::Strategy;
+    proptest::prop_oneof![
+        Just(Slot::Empty),
+        "[A-Za-z]{1,8}( [A-Za-z]{1,6})?".prop_map(Slot::OneLine),
+        proptest::sample::select(MARKED.to_vec()).prop_map(Slot::Marked),
+        Just(Slot::Wrapped),
+    ]
+}
+
+#[derive(Clone, Debug)]
+struct PitchCase {
+    width: f32,
+    slots: [Slot; 4],
+    keyword: String,
+    edited: Option<usize>,
+}
+
+/// Task keywords a block with empty content takes (`?` needs text).
+fn slot_keywords() -> Vec<&'static str> {
+    holon_integration_tests::pbt::generators::MODEL_DEFAULT_ACTIVE_KEYWORDS
+        .iter()
+        .copied()
+        .filter(|k| *k != "?")
+        .collect()
+}
+
+fn pitch_case() -> impl proptest::strategy::Strategy<Value = PitchCase> {
+    use proptest::strategy::Strategy;
+    (
+        outline_width(),
+        proptest::array::uniform4(slot()),
+        proptest::sample::select(slot_keywords()),
+        proptest::option::of(0..PT_SLOTS.len()),
+    )
+        .prop_map(|(width, slots, keyword, edited)| PitchCase {
+            width,
+            slots,
+            keyword: keyword.to_string(),
+            edited,
+        })
+}
+
+fn fixed_pitch_cases(width: f32) -> Vec<PitchCase> {
+    let slots = [
+        Slot::OneLine("Echo".to_string()),
+        Slot::Empty,
+        Slot::Marked(MARKED[2]),
+        Slot::Wrapped,
+    ];
+    [None, Some(0), Some(1)]
+        .into_iter()
+        .map(|edited| PitchCase {
+            width,
+            slots: slots.clone(),
+            keyword: "TODO".to_string(),
+            edited,
+        })
+        .collect()
+}
+
+/// Runs every fixed example and then `cases` drawn ones, and panics at the
+/// end with every red, so one run shows each failing example of the part.
+fn run_part<T: std::fmt::Debug>(
+    part: &str,
+    examples: Vec<T>,
+    strategy: impl proptest::strategy::Strategy<Value = T>,
+    cases: u32,
+    counts: &Counts,
+    check: impl Fn(&T) -> Result<(), TestCaseError>,
+) {
+    let mut reds = Vec::new();
+    for example in examples {
+        if let Err(e) = check(&example) {
+            eprintln!("[red] {part}: static example {example:?}: {e}");
+            reds.push(format!("static example {example:?}: {e}"));
+        }
+    }
+    let mut runner = TestRunner::new(Config {
+        cases,
+        failure_persistence: None,
+        // Each case drives the window; a long shrink adds minutes, not
+        // information.
+        max_shrink_iters: 8,
+        ..Config::default()
+    });
+    if let Err(e) = runner.run(&strategy, |v| check(&v)) {
+        eprintln!("[red] {part}: drawn: {e}");
+        reds.push(format!("drawn: {e}"));
+    }
+    assert!(
+        reds.is_empty(),
+        "{part}: {} red:\n{}",
+        reds.len(),
+        reds.join("\n")
+    );
+    counts.assert_each(part);
+}
+
+/// How many cases judged each situation; a situation no case reached fails
+/// the run.
+struct Counts(std::cell::RefCell<std::collections::BTreeMap<&'static str, u32>>);
+
+impl Counts {
+    fn new(situations: &[&'static str]) -> Self {
+        Counts(std::cell::RefCell::new(
+            situations.iter().map(|s| (*s, 0)).collect(),
+        ))
+    }
+
+    fn hit(&self, situation: &'static str) {
+        *self
+            .0
+            .borrow_mut()
+            .get_mut(situation)
+            .unwrap_or_else(|| panic!("{situation} is not a counted situation")) += 1;
+    }
+
+    fn assert_each(&self, part: &str) {
+        let counts = self.0.borrow();
+        eprintln!("[counts] {part}: {counts:?}");
+        let empty: Vec<&&str> = counts
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(s, _)| s)
+            .collect();
+        assert!(
+            empty.is_empty(),
+            "vacuity: {part}: no case judged {empty:?}; counts {counts:?}"
+        );
+    }
+}
+
+struct Pitch<'a> {
+    win: Win<'a>,
+    current: std::cell::RefCell<[String; 4]>,
+    keyword: std::cell::RefCell<String>,
+    counts: Counts,
+}
+
+impl<'a> Pitch<'a> {
+    fn new(win: Win<'a>, situations: &[&'static str]) -> Self {
+        Pitch {
+            win,
+            current: std::cell::RefCell::new(PT_SLOTS.map(|id| id.to_string())),
+            keyword: std::cell::RefCell::new("TODO".to_string()),
+            counts: Counts::new(situations),
+        }
+    }
+
+    fn ids() -> Vec<&'static str> {
+        PT_ONE_LINE_PAIRS
+            .iter()
+            .flat_map(|(a, b)| [*a, *b])
+            .chain(PT_SLOTS)
+            .collect()
+    }
+
+    fn apply(&self, case: &PitchCase) {
+        let (runtime, env) = (self.win.runtime, self.win.env);
+        for (i, id) in PT_SLOTS.iter().enumerate() {
+            let content = case.slots[i].content();
+            if self.current.borrow()[i] != content {
+                set_block_field(runtime, env, id, "content", &content);
+                self.current.borrow_mut()[i] = content;
+            }
+            if i % 2 == 1 && *self.keyword.borrow() != case.keyword {
+                set_block_field(runtime, env, id, "task_state", &case.keyword);
+            }
+        }
+        *self.keyword.borrow_mut() = case.keyword.clone();
+        runtime.block_on(env.settle());
+        self.win.resize(case.width, WRAP_WINDOW_H);
+    }
+
+    /// Each upper row of `pairs` starts `expected_pitch` above its lower
+    /// neighbour. Read on the frame just painted: the boxes are looked up
+    /// live.
+    fn pitch_misses(
+        &self,
+        els: &[RenderedElement],
+        pairs: &[(&str, &str)],
+        width: f32,
+        mode: &str,
+    ) -> Vec<String> {
+        let want = expected_pitch(width);
+        pairs
+            .iter()
+            .filter_map(|(upper, lower)| {
+                let pitch = self.win.text_rect(els, lower, width).y
+                    - self.win.text_rect(els, upper, width).y;
+                ((pitch - want).abs() > slack(width))
+                    .then(|| format!("{upper} starts {pitch}px above {lower} ({mode})"))
+            })
+            .collect()
+    }
+
+    fn check(&self, case: &PitchCase) -> Result<(), TestCaseError> {
+        let width = case.width;
+        self.win.blur();
+        self.apply(case);
+        let ids = Self::ids();
+        let read = self.win.frame_until(
+            || format!("at {width}px the pitch rows do not all paint the case's text"),
+            |els| {
+                ids.iter()
+                    .all(|id| painted(els, &EntityUri::block(id), "rendered_text").is_some())
+                    && PT_SLOTS.iter().enumerate().all(|(i, id)| {
+                        let content = case.slots[i].content();
+                        content.contains(['[', '*', '`'])
+                            || painted(els, &EntityUri::block(id), "rendered_text")
+                                .and_then(|t| t.displayed_text.as_ref())
+                                .is_none_or(|shown| {
+                                    *shown
+                                        == holon_api::content_canonical::canonicalize_stored_content(
+                                            &content, false,
+                                        )
+                                })
+                    })
+            },
+        );
+        let one_line_h = self.win.text_rect(&read, PT_PLAIN_A, width).height;
+        let mut pairs: Vec<(&str, &str)> = PT_ONE_LINE_PAIRS.to_vec();
+        for i in 0..PT_SLOTS.len() - 1 {
+            if case.slots[i].one_line() {
+                pairs.push((PT_SLOTS[i], PT_SLOTS[i + 1]));
+            }
+        }
+        for (upper, _) in &pairs {
+            let h = self.win.text_rect(&read, upper, width).height;
+            let empty = *upper == PT_EMPTY
+                || PT_SLOTS
+                    .iter()
+                    .position(|s| s == upper)
+                    .is_some_and(|i| matches!(case.slots[i], Slot::Empty));
+            if empty {
+                proptest::prop_assert!(
+                    (h - one_line_h).abs() <= TOLERANCE,
+                    "R4 empty block at {}px: {} is {}px high, a one-line block {}px",
+                    width,
+                    upper,
+                    h,
+                    one_line_h
+                );
+                self.counts.hit("empty");
+            } else {
+                assert!(
+                    (h - one_line_h).abs() <= TOLERANCE,
+                    "fixture: at {width}px the one-line row {upper} is {h}px high, a one-line \
+                     block {one_line_h}px: its content wraps"
+                );
+            }
+        }
+        let mut misses = self.pitch_misses(&read, &pairs, width, "read");
+        self.counts
+            .hit(if is_phone(width) { "phone" } else { "desktop" });
+        self.counts.hit("task");
+        if case.slots.iter().any(|s| matches!(s, Slot::Wrapped)) {
+            self.counts.hit("wrapped");
+        }
+        if case.slots.iter().any(|s| matches!(s, Slot::Marked(_))) {
+            self.counts.hit("marked");
+        }
+        if let Some(i) = case.edited {
+            let id = PT_SLOTS[i];
+            let before = self.win.text_rect(&read, id, width);
+            let edit = self.win.edit(id, width);
+            let after = self.win.text_rect(&edit, id, width);
+            check_same_box(&before, &after, width, id)?;
+            if matches!(case.slots[i], Slot::Empty) {
+                proptest::prop_assert!(
+                    (after.height - one_line_h).abs() <= TOLERANCE,
+                    "R4 empty block at {}px: the editor of {} is {}px high, a one-line block {}px",
+                    width,
+                    id,
+                    after.height,
+                    one_line_h
+                );
+            }
+            misses.extend(self.pitch_misses(&edit, &pairs, width, &format!("editing {id}")));
+            self.counts.hit("edited");
+        }
+        assert_pitch(misses, width)
+    }
+
+    /// The window goes over the breakpoint while it is open, with and without
+    /// an edit.
+    fn resize_over_the_limit(&self) -> Result<(), TestCaseError> {
+        let pair = [(PT_PLAIN_A, PT_PLAIN_B)];
+        let mut misses = Vec::new();
+        // A desktop window whose outline list is as wide as the one of a phone
+        // window: a list keeps its row heights while its own width stays.
+        let list_width = |width: f32| {
+            self.win.resize(width, WRAP_WINDOW_H);
+            let els = self
+                .win
+                .rows_painted(&[PT_PLAIN_A, PT_PLAIN_B], None, width);
+            tree_row(&els, text_box(&els, &EntityUri::block(PT_PLAIN_A)).unwrap()).width
+        };
+        self.win.blur();
+        let phone = list_width(599.0);
+        let same_list = 1200.0 - list_width(1200.0) + phone;
+        proptest::prop_assert!(
+            same_list > PHONE_WIDTH_BREAKPOINT_PX
+                && (list_width(same_list) - phone).abs() < UNCHANGED,
+            "fixture: the list of a {}px window is not as wide as the {}px of a phone's",
+            same_list,
+            phone
+        );
+        for (from, to) in [
+            (599.0, 600.0),
+            (600.0, 599.0),
+            (599.0, same_list),
+            (same_list, 599.0),
+            (1200.0, 360.0),
+            (360.0, 1512.0),
+        ] {
+            self.win.blur();
+            self.win.resize(from, WRAP_WINDOW_H);
+            self.win.rows_painted(&[PT_PLAIN_A, PT_PLAIN_B], None, from);
+            self.win.resize(to, WRAP_WINDOW_H);
+            let read = self.win.rows_painted(&[PT_PLAIN_A, PT_PLAIN_B], None, to);
+            misses.extend(self.pitch_misses(
+                &read,
+                &pair,
+                to,
+                &format!("at {to}px resized from {from}px"),
+            ));
+            self.counts.hit("resize over the limit");
+
+            self.win.blur();
+            self.win.resize(from, WRAP_WINDOW_H);
+            self.win.rows_painted(&[PT_PLAIN_A, PT_PLAIN_B], None, from);
+            self.win.edit(PT_PLAIN_A, from);
+            self.win.resize(to, WRAP_WINDOW_H);
+            let edit = self
+                .win
+                .rows_painted(&[PT_PLAIN_A, PT_PLAIN_B], Some(PT_PLAIN_A), to);
+            let editor = self.win.text_rect(&edit, PT_PLAIN_A, to);
+            misses.extend(self.pitch_misses(
+                &edit,
+                &pair,
+                to,
+                &format!("at {to}px editing {PT_PLAIN_A}, resized from {from}px"),
+            ));
+            self.win.blur();
+            let read = self.win.rows_painted(&[PT_PLAIN_A, PT_PLAIN_B], None, to);
+            let text = self.win.text_rect(&read, PT_PLAIN_A, to);
+            check_same_box(
+                &text,
+                &editor,
+                to,
+                &format!("{PT_PLAIN_A} edited while resized from {from}px"),
+            )?;
+            self.counts.hit("resize during an edit");
+        }
+        proptest::prop_assert!(
+            misses.is_empty(),
+            "R1/R2 pitch after a resize over the breakpoint: {:?}",
+            misses
+        );
+        Ok(())
+    }
+}
+
+fn assert_pitch(misses: Vec<String>, width: f32) -> Result<(), TestCaseError> {
+    proptest::prop_assert!(
+        misses.is_empty(),
+        "R1/R2 pitch at {}px: the pitch for this width is {}px, but {:?}",
+        width,
+        expected_pitch(width),
+        misses
+    );
+    Ok(())
+}
+
+/// R3: the editor box has the x, y and width of the text box.
+fn check_same_box(
+    read: &holon_frontend::geometry::Rect,
+    edit: &holon_frontend::geometry::Rect,
+    width: f32,
+    what: &str,
+) -> Result<(), TestCaseError> {
+    proptest::prop_assert!(
+        (read.x - edit.x).abs() <= TOLERANCE
+            && (read.y - edit.y).abs() <= TOLERANCE
+            && (read.width - edit.width).abs() <= TOLERANCE,
+        "R3 editor box at {}px on {}: text box {} but editor box {}",
+        width,
+        what,
+        fmt_rect(read),
+        fmt_rect(edit)
+    );
+    Ok(())
+}
+
+fn fmt_rect(r: &holon_frontend::geometry::Rect) -> String {
+    format!("({}, {}, {}x{})", r.x, r.y, r.width, r.height)
+}
+
+/// Boot one window on the pitch page and hand it to `run`.
+fn with_pitch_page(title: &'static str, extra_slots: bool, run: impl FnOnce(Win<'_>)) {
+    use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+    let Booted {
+        mut app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    } = boot(title);
+    graft_pitch_page(&runtime, &env);
+    if extra_slots {
+        for id in PT_SLOTS {
+            runtime
+                .block_on(env.create_block(id, GRAFT_PAGE_ID, id))
+                .unwrap_or_else(|e| panic!("graft {id}: {e:#}"));
+        }
+        for id in [PT_SLOTS[1], PT_SLOTS[3]] {
+            set_block_field(&runtime, &env, id, "task_state", "TODO");
+        }
+        runtime.block_on(env.settle());
+    }
+    run(Win {
+        app: std::cell::RefCell::new(&mut app),
+        window,
+        bounds: &bounds,
+        runtime: &runtime,
+        env: &env,
+    });
+    Booted {
+        app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    }
+    .shutdown();
+}
+
+/// R1, R2, R4 and the resize case: two adjacent one-line blocks start 32px
+/// apart below the breakpoint and 42px apart from it on, as text and while
+/// one edits; an empty block is as high as a one-line block.
+#[test]
+fn one_line_rows_take_the_pitch_of_the_width() {
+    with_pitch_page("Holon-Row-Pitch", true, |win| {
+        let pitch = Pitch::new(
+            win,
+            &[
+                "phone", "desktop", "edited", "empty", "wrapped", "marked", "task",
+            ],
+        );
+        run_part(
+            "pitch",
+            PITCH_WIDTHS
+                .into_iter()
+                .flat_map(fixed_pitch_cases)
+                .collect(),
+            pitch_case(),
+            CASES,
+            &pitch.counts,
+            |case| pitch.check(case),
+        );
+    });
+}
+
+/// Resize: an open window that goes over the breakpoint in both directions
+/// has the pitch of its new width, as text and during an edit, and the
+/// editor follows the new width (R3).
+#[test]
+fn an_open_window_takes_the_pitch_of_its_new_width() {
+    with_pitch_page("Holon-Row-Pitch-Resize", false, |win| {
+        let pitch = Pitch::new(win, &["resize over the limit", "resize during an edit"]);
+        let reds = pitch.resize_over_the_limit();
+        pitch.counts.assert_each("resize");
+        reds.unwrap_or_else(|e| panic!("resize: {e}"));
+    });
+}
+
+/// Rows whose bullet (and task circle) R5 judges, with the situation each
+/// one counts.
+const MARK_ROWS: [(&str, &str); 7] = [
+    (PT_PLAIN_A, "one line"),
+    (PT_TASK_A, "task"),
+    (PT_EMPTY, "empty"),
+    (PT_TWO_LINES, "wrapped"),
+    (PT_MARKED, "marked"),
+    (PT_CONFLICT, "conflict copy"),
+    (PT_QUERY, "titled query block"),
+];
+/// The rows of [`MARK_ROWS`] a click puts in edit mode: a focused titled
+/// query block keeps its titled variant, so it has no edit mode.
+const EDITABLE_MARK_ROWS: usize = MARK_ROWS.len() - 1;
+
+/// The vertical middle of the tracked marker `el_id` drawn in the tree row of
+/// `text`.
+fn marker_middle(
+    win: &Win<'_>,
+    els: &[RenderedElement],
+    el_id: &str,
+    text: &RenderedElement,
+) -> Option<f32> {
+    let row = tree_row(els, text);
+    els.iter()
+        .find(|e| e.el_id == el_id && ancestors(els, e).iter().any(|a| a.el_id == row.el_id))
+        .map(|e| win.layout(e))
+        .map(|r| r.y + r.height / 2.0)
+}
+
+/// R5 on one frame: the bullet of each row of [`MARK_ROWS`], the circle of
+/// each task row and the bullet of the creation row sit on the middle of
+/// their first text line.
+fn check_marks(
+    win: &Win<'_>,
+    els: &[RenderedElement],
+    one_line_h: f32,
+    width: f32,
+    mode: &str,
+    counts: &Counts,
+) -> Result<(), TestCaseError> {
+    for (id, situation) in MARK_ROWS {
+        let line_middle = win.text_rect(els, id, width).y + one_line_h / 2.0;
+        let mut markers = vec![("bullet", holon_frontend::block_bullet_id_for(id))];
+        if id == PT_TASK_A {
+            markers.push(("task circle", holon_frontend::block_task_toggle_id_for(id)));
+        }
+        for (marker, el_id) in markers {
+            let text = text_box(els, &EntityUri::block(id)).expect("the row paints its text");
+            let middle = marker_middle(win, els, &el_id, text)
+                .unwrap_or_else(|| panic!("vacuity: at {width}px ({mode}) {el_id} is not painted"));
+            proptest::prop_assert!(
+                (middle - line_middle).abs() <= TOLERANCE,
+                "R5 at {}px ({}): the {} of {} ({}) has its middle at {}, the first text line at {}",
+                width,
+                mode,
+                marker,
+                id,
+                situation,
+                middle,
+                line_middle
+            );
+        }
+        counts.hit(situation);
+    }
+    let slot_uri = EntityUri::block(&format!(
+        "__virtual:{}",
+        holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID
+    ));
+    if let Some(slot) = els
+        .iter()
+        .find(|e| e.widget_type == "selectable" && e.entity_id.as_ref() == Some(&slot_uri))
+    {
+        let text = els
+            .iter()
+            .find(|e| {
+                e.widget_type == "text" && ancestors(els, e).iter().any(|a| a.el_id == slot.el_id)
+            })
+            .unwrap_or_else(|| panic!("at {width}px the creation row paints no text"));
+        let line_middle = win.layout(text).y + one_line_h / 2.0;
+        let el_id = SLOT_BULLET.to_string()
+            + holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+        let middle = marker_middle(win, els, &el_id, text)
+            .unwrap_or_else(|| panic!("vacuity: at {width}px {el_id} is not painted"));
+        proptest::prop_assert!(
+            (middle - line_middle).abs() <= TOLERANCE,
+            "R5 at {}px ({}): the creation row's bullet has its middle at {}, its text line at {}",
+            width,
+            mode,
+            middle,
+            line_middle
+        );
+        counts.hit("creation row");
+    }
+    counts.hit(if is_phone(width) { "phone" } else { "desktop" });
+    Ok(())
+}
+
+/// R3 and R5 at one width, read mode and then while `edited` edits.
+fn check_alignment(
+    win: &Win<'_>,
+    width: f32,
+    edited: Option<usize>,
+    counts: &Counts,
+) -> Result<(), TestCaseError> {
+    let ids: Vec<&str> = MARK_ROWS.iter().map(|(id, _)| *id).collect();
+    win.blur();
+    win.resize(width, WRAP_WINDOW_H);
+    let read = win.rows_painted(&ids, None, width);
+    let one_line_h = win.text_rect(&read, PT_PLAIN_A, width).height;
+    check_marks(win, &read, one_line_h, width, "read", counts)?;
+    if let Some(i) = edited {
+        let id = MARK_ROWS[i].0;
+        let before = win.text_rect(&read, id, width);
+        let edit = win.edit(id, width);
+        check_same_box(&before, &win.text_rect(&edit, id, width), width, id)?;
+        check_marks(
+            win,
+            &edit,
+            one_line_h,
+            width,
+            &format!("editing {id}"),
+            counts,
+        )?;
+        counts.hit("edited");
+    }
+    Ok(())
+}
+
+/// R3 and R5: the editor box has the x, y and width of the text box, and the
+/// bullet and the task circle sit on the middle of the first text line, for
+/// each kind of row, at each width.
+#[test]
+fn row_markers_sit_on_the_first_text_line() {
+    with_pitch_page("Holon-Row-Markers", false, |win| {
+        let mut situations: Vec<&'static str> = MARK_ROWS.iter().map(|(_, s)| *s).collect();
+        situations.extend(["creation row", "phone", "desktop", "edited"]);
+        let counts = Counts::new(&situations);
+        run_part(
+            "markers",
+            PITCH_WIDTHS
+                .into_iter()
+                .flat_map(|w| {
+                    std::iter::once(None)
+                        .chain((0..EDITABLE_MARK_ROWS).map(Some))
+                        .map(move |e| (w, e))
+                })
+                .collect(),
+            (outline_width(), proptest::option::of(0..EDITABLE_MARK_ROWS)),
+            CASES,
+            &counts,
+            |(width, edited)| check_alignment(&win, *width, *edited, &counts),
+        );
+    });
+}
+
+/// R6 on the base layout: (width, title row, image block, code block)
+/// heights, measured.
+const R6_BASE: [(f32, f32, f32, f32); 6] = [
+    (360.0, 52.0, 60.0, 32.0),
+    (393.0, 32.0, 60.0, 32.0),
+    (599.0, 32.0, 34.0, 32.0),
+    (600.0, 52.0, 60.0, 32.0),
+    (1200.0, 32.0, 34.0, 32.0),
+    (1512.0, 32.0, 34.0, 32.0),
+];
+
+/// The tree row `el` is drawn in.
+fn tree_row<'a>(els: &'a [RenderedElement], el: &RenderedElement) -> &'a RenderedElement {
+    ancestors(els, el)
+        .into_iter()
+        .find(|a| a.widget_type == "tree_item")
+        .unwrap_or_else(|| panic!("{} is not drawn in a tree row", el.el_id))
+}
+
+/// R6: the page title row, an image block and a code block on the pitch
+/// page are as high as on the base, at each fixed width.
+#[test]
+fn rows_without_a_bullet_keep_their_base_height() {
+    with_pitch_page("Holon-Row-Pitch-Others", false, |win| {
+        let title_id = format!(
+            "text-block:{}-content",
+            holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID
+        );
+        let mut reds = Vec::new();
+        for (width, title_h, image_h, code_h) in R6_BASE {
+            win.blur();
+            win.resize(width, WRAP_WINDOW_H);
+            let els = win.rows_painted(&[PT_PLAIN_A, PT_PARK], None, width);
+            let only = |what: &str, pred: &dyn Fn(&RenderedElement) -> bool| {
+                let hits: Vec<&RenderedElement> = els.iter().filter(|e| pred(e)).collect();
+                assert_eq!(
+                    hits.len(),
+                    1,
+                    "vacuity: at {width}px the {what} paints {} boxes",
+                    hits.len()
+                );
+                tree_row(&els, hits[0])
+            };
+            let title = only("title", &|e: &RenderedElement| e.el_id == title_id);
+            let image = only("image block", &|e: &RenderedElement| {
+                e.widget_type == "image"
+            });
+            let park = only("park row", &|e: &RenderedElement| {
+                e.entity_id == Some(EntityUri::block(PT_PARK)) && e.widget_type == "rendered_text"
+            });
+            // `graft_pitch_page` puts only the code block between the image
+            // block and the park row, and its row carries no entity id.
+            let (image_box, park_box) = (win.layout(image), win.layout(park));
+            let between: Vec<&RenderedElement> = els
+                .iter()
+                .filter(|e| {
+                    e.widget_type == "tree_item"
+                        && e.parent_id == image.parent_id
+                        && win.layout(e).y >= image_box.y + image_box.height
+                        && win.layout(e).y < park_box.y
+                })
+                .collect();
+            assert_eq!(
+                between.len(),
+                1,
+                "vacuity: at {width}px {} tree rows lie between the image block and the park row",
+                between.len()
+            );
+            let code = between[0];
+            let inside: Vec<String> = els
+                .iter()
+                .filter(|e| ancestors(&els, e).iter().any(|a| a.el_id == code.el_id))
+                .map(|e| format!("{}:{:?}", e.widget_type, e.displayed_text))
+                .collect();
+            let (title, image, code) = (
+                win.layout(title).height,
+                image_box.height,
+                win.layout(code).height,
+            );
+            eprintln!(
+                "[r6] width={width} title={title} image={image} code={code} code_row={inside:?}"
+            );
+            for (what, got, base) in [
+                ("title row", title, title_h),
+                ("image block", image, image_h),
+                ("code block", code, code_h),
+            ] {
+                if (got - base).abs() > UNCHANGED {
+                    reds.push(format!(
+                        "R6 at {width}px: the {what} is {got}px high, on the base {base}px"
+                    ));
+                }
+            }
+        }
+        assert!(reds.is_empty(), "{reds:#?}");
+    });
+}
+
+/// Three titled query blocks whose render is a tree with `gap: 2`, `gap: 0`
+/// and no gap, over three data rows each.
+const GAP_TEMPLATES: [(&str, Option<u32>); 3] = [("g2", Some(2)), ("g0", Some(0)), ("gd", None)];
+const GAP_ROWS: usize = 3;
+
+fn graft_gap_page(runtime: &tokio::runtime::Runtime, env: &TestEnvironment) {
+    use holon_api::QueryLanguage;
+    use holon_api::SourceLanguage;
+    use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+    runtime
+        .block_on(graft_displayed_text_tree(env))
+        .expect("graft the main-panel tree");
+    let source = |id: &str, parent: &str, language: SourceLanguage, content: &str| {
+        runtime
+            .block_on(env.create_source_block(id, parent, language, content))
+            .unwrap_or_else(|e| panic!("graft source {id} under {parent}: {e:#}"));
+    };
+    for (tag, gap) in GAP_TEMPLATES {
+        let data = format!("gap-{tag}-data");
+        runtime
+            .block_on(env.create_block(&data, GRAFT_PAGE_ID, &format!("Gap data {tag}")))
+            .unwrap_or_else(|e| panic!("graft {data}: {e:#}"));
+        for i in 1..=GAP_ROWS {
+            source(
+                &format!("gap-{tag}-row-{i}"),
+                &data,
+                SourceLanguage::Other("qdata".to_string()),
+                &format!("Gap {tag} row {i}"),
+            );
+        }
+        let head = format!("gap-{tag}");
+        runtime
+            .block_on(env.create_block(&head, GRAFT_PAGE_ID, &format!("Gap head {tag}")))
+            .unwrap_or_else(|e| panic!("graft {head}: {e:#}"));
+        source(
+            &format!("{head}::src::0"),
+            &head,
+            SourceLanguage::Query(QueryLanguage::HolonSql),
+            &format!(
+                "SELECT id, content, parent_id FROM block_raw WHERE parent_id = 'block:{data}' \
+                 ORDER BY content"
+            ),
+        );
+        let gap_arg = gap.map_or(String::new(), |g| format!("gap: {g}, "));
+        source(
+            &format!("{head}::render::0"),
+            &head,
+            SourceLanguage::Render,
+            &format!(
+                r#"tree(#{{{gap_arg}parent_id: col("parent_id"), sortkey: col("content"), item_template: rendered_text(col("content"))}})"#
+            ),
+        );
+    }
+    runtime.block_on(env.settle());
+}
+
+/// The space between the tree rows of the template `tag`, top to bottom.
+fn tree_gaps(win: &Win<'_>, els: &[RenderedElement], tag: &str) -> Vec<f32> {
+    let prefix = format!("block:gap-{tag}-row-");
+    let mut rows: Vec<holon_frontend::geometry::Rect> = els
+        .iter()
+        .filter(|e| {
+            e.widget_type == "rendered_text"
+                && e.entity_id
+                    .as_ref()
+                    .is_some_and(|u| u.as_str().starts_with(&prefix))
+        })
+        .map(|e| win.layout(tree_row(els, e)))
+        .collect();
+    rows.sort_by(|a, b| a.y.total_cmp(&b.y));
+    rows.windows(2)
+        .map(|p| p[1].y - (p[0].y + p[0].height))
+        .collect()
+}
+
+fn check_gaps(win: &Win<'_>, width: f32, counts: &Counts) -> Result<(), TestCaseError> {
+    use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+    win.resize(width, WRAP_WINDOW_H);
+    let row_painted = |tag: &str| {
+        let prefix = format!("block:gap-{tag}-row-");
+        move |els: &[RenderedElement]| {
+            els.iter()
+                .filter(|e| {
+                    e.widget_type == "rendered_text"
+                        && e.entity_id
+                            .as_ref()
+                            .is_some_and(|u| u.as_str().starts_with(&prefix))
+                })
+                .count()
+                == GAP_ROWS
+        }
+    };
+    let mut misses = Vec::new();
+    for (path, panel) in [
+        ("nested in the page", false),
+        ("the panel's own list", true),
+    ] {
+        for (tag, gap) in GAP_TEMPLATES {
+            if panel {
+                focus_main(
+                    win.runtime,
+                    win.env,
+                    &EntityUri::block(&format!("gap-{tag}")),
+                );
+            } else {
+                focus_main(win.runtime, win.env, &EntityUri::block(GRAFT_PAGE_ID));
+            }
+            win.settle();
+            let painted_rows = row_painted(tag);
+            let els = win.frame_until(
+                || format!("at {width}px ({path}) the rows of gap-{tag} do not all paint"),
+                |els| painted_rows(els),
+            );
+            let want = gap.map_or(if is_phone(width) { 0.0 } else { 2.0 }, |g| g as f32);
+            let gaps = tree_gaps(win, &els, tag);
+            eprintln!("[gap] width={width} path={path} template={tag} gaps={gaps:?} want={want}");
+            assert_eq!(gaps.len(), GAP_ROWS - 1, "vacuity: the rows of {tag}");
+            if gaps.iter().any(|g| (g - want).abs() > TOLERANCE) {
+                misses.push(format!(
+                    "{path}: the tree with {} draws its rows {gaps:?} apart, want {want}",
+                    gap.map_or("no gap:".to_string(), |g| format!("gap: {g}"))
+                ));
+            }
+            counts.hit(match (panel, gap) {
+                (false, Some(_)) => "nested, authored gap",
+                (false, None) => "nested, default gap",
+                (true, Some(_)) => "panel, authored gap",
+                (true, None) => "panel, default gap",
+            });
+        }
+    }
+    counts.hit(if is_phone(width) { "phone" } else { "desktop" });
+    proptest::prop_assert!(misses.is_empty(), "Gap at {}px: {:?}", width, misses);
+    Ok(())
+}
+
+/// Gap: a tree with `gap: 2` or `gap: 0` keeps its number on both sides of
+/// the breakpoint; a tree without `gap:` draws 0 below it and 2 from it on.
+/// Both window paths: a tree nested in a page row and the main panel's own
+/// list.
+#[test]
+fn tree_gap_follows_the_width_unless_authored() {
+    let Booted {
+        mut app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    } = boot("Holon-Tree-Gap");
+    graft_gap_page(&runtime, &env);
+    {
+        let win = Win {
+            app: std::cell::RefCell::new(&mut app),
+            window,
+            bounds: &bounds,
+            runtime: &runtime,
+            env: &env,
+        };
+        let counts = Counts::new(&[
+            "nested, authored gap",
+            "nested, default gap",
+            "panel, authored gap",
+            "panel, default gap",
+            "phone",
+            "desktop",
+        ]);
+        run_part(
+            "gap",
+            PITCH_WIDTHS.to_vec(),
+            outline_width(),
+            6,
+            &counts,
+            |width| check_gaps(&win, *width, &counts),
+        );
+    }
+    Booted {
+        app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    }
+    .shutdown();
+}
+
+/// Adjacent rows of the pitch page a tap is aimed at.
+const TAP_PAIRS: [(&str, &str); 2] = [(PT_PLAIN_B, PT_TASK_A), (PT_TASK_A, PT_TASK_B)];
+
+/// Points 2px inside the lower edge of the upper row, 2px inside the upper
+/// edge of the lower row, and the middle of the strip between them. Chained
+/// pairs reach both edges of the middle row.
+const TAP_POINTS: [&str; 3] = ["upper bottom", "strip", "lower top"];
+
+/// Each point is tapped from "nothing edited" and then again from "a row
+/// edits" (the one the first tap focused).
+fn check_taps(win: &Win<'_>, width: f32, counts: &Counts) -> Result<(), TestCaseError> {
+    win.set_left_sidebar_open(false);
+    win.resize(width, WRAP_WINDOW_H);
+    let mut wide_strips = Vec::new();
+    for (upper, lower) in TAP_PAIRS {
+        for point in TAP_POINTS {
+            win.blur();
+            let els = win.rows_painted(&[upper, lower], None, width);
+            let (u, l) = (
+                win.text_rect(&els, upper, width),
+                win.text_rect(&els, lower, width),
+            );
+            let strip = l.y - (u.y + u.height);
+            if is_phone(width) && strip > PHONE_STRIP_MAX + TOLERANCE {
+                wide_strips.push(format!("{upper}/{lower}: {strip}px"));
+            }
+            let (y, want): (f32, Vec<&str>) = match point {
+                "upper bottom" => (u.y + u.height - 2.0, vec![upper]),
+                "lower top" => (l.y + 2.0, vec![lower]),
+                _ => (u.y + u.height + strip / 2.0, vec![]),
+            };
+            for start in ["nothing edited", "a row edited"] {
+                let before = win.focused();
+                assert_eq!(
+                    before.is_some(),
+                    start == "a row edited",
+                    "the start state {start} does not hold: focused {before:?}"
+                );
+                // Right of both rows' task circles: a tap there toggles the
+                // task.
+                win.click(u.x.max(l.x) + TEXT_PAD + 4.0, y);
+                let focused = win.focused();
+                // A tap on the strip may end the edit; it opens no row.
+                let ok = want.iter().any(|id| focused == Some(EntityUri::block(id)))
+                    || (point == "strip" && (focused.is_none() || focused == before));
+                proptest::prop_assert!(
+                    ok,
+                    "Tap at {}px on {} of {}/{} (y {}, {}) focused {:?}, want {:?} (strip: no new row)",
+                    width,
+                    point,
+                    upper,
+                    lower,
+                    y,
+                    start,
+                    focused,
+                    want
+                );
+                counts.hit(if start == "nothing edited" {
+                    "tap, nothing edited"
+                } else {
+                    "tap, a row edited"
+                });
+                if focused.is_none() {
+                    win.edit(PT_PARK, width);
+                }
+            }
+        }
+    }
+    counts.hit(if is_phone(width) { "phone" } else { "desktop" });
+    proptest::prop_assert!(
+        wide_strips.is_empty(),
+        "Tap strip at {}px: the free strip between two rows is at most {}px, but {:?}",
+        width,
+        PHONE_STRIP_MAX,
+        wide_strips
+    );
+    Ok(())
+}
+/// The same taps on two neighbouring page rows of the left sidebar: a tap
+/// opens the page of its row. Before each tap Main shows a block that is
+/// neither of the two pages, so the root after it names the tapped row.
+fn check_page_row_taps(win: &Win<'_>, width: f32, counts: &Counts) -> Result<(), TestCaseError> {
+    let sidebar = EntityUri::parse(LEFT_SIDEBAR).expect("sidebar uri");
+    let away = EntityUri::block(PT_PARK);
+    let page_rows = |els: &[RenderedElement]| -> Vec<(EntityUri, holon_frontend::geometry::Rect)> {
+        let mut rows: Vec<(EntityUri, holon_frontend::geometry::Rect)> = els
+            .iter()
+            .filter(|e| {
+                e.widget_type == "selectable"
+                    && e.el_id.starts_with("selectable-block:")
+                    && ancestors(els, e)
+                        .iter()
+                        .any(|a| a.entity_id.as_ref() == Some(&sidebar))
+            })
+            .map(|e| {
+                (
+                    e.entity_id.clone().expect("a page row names its page"),
+                    win.layout(e),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        rows
+    };
+    win.blur();
+    win.set_left_sidebar_open(true);
+    let rows = page_rows(&win.elements());
+    proptest::prop_assert!(
+        rows.len() >= 2,
+        "vacuity: at {}px the sidebar shows {} page rows",
+        width,
+        rows.len()
+    );
+    let pitch = rows[1].1.y - rows[0].1.y;
+    let want_pitch = if is_phone(width) {
+        PHONE_PAGE_ROW_PITCH
+    } else {
+        DESKTOP_PAGE_ROW_PITCH
+    };
+    // The first two rows: each tap reopens the sidebar and moves Main away.
+    for pair in rows.windows(2).take(1) {
+        let ((upper, _), (lower, _)) = (&pair[0], &pair[1]);
+        for point in TAP_POINTS {
+            focus_main(win.runtime, win.env, &away);
+            win.blur();
+            win.set_left_sidebar_open(true);
+            let now = page_rows(&win.elements());
+            let rect = |uri: &EntityUri| {
+                now.iter()
+                    .find(|(u, _)| u == uri)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("at {width}px the sidebar row of {uri} went away"))
+            };
+            let (u, l) = (rect(upper), rect(lower));
+            let strip = l.y - (u.y + u.height);
+            let (y, want): (f32, &EntityUri) = match point {
+                "upper bottom" => (u.y + u.height - 2.0, upper),
+                "lower top" => (l.y + 2.0, lower),
+                _ => (u.y + u.height + strip / 2.0, &away),
+            };
+            let x = u.x.max(l.x) + 4.0;
+            win.click(x, y);
+            let root = win.main_root();
+            eprintln!(
+                "[tap-side] width={width} point={point} upper={upper} lower={lower} strip={strip} root={root}"
+            );
+            proptest::prop_assert!(
+                *want == root,
+                "Tap on page rows at {}px on {} of {}/{} (x {}, y {}) opened {}, want {}",
+                width,
+                point,
+                upper,
+                lower,
+                x,
+                y,
+                root,
+                want
+            );
+            counts.hit("tap on page rows");
+        }
+    }
+    win.set_left_sidebar_open(false);
+    focus_main(
+        win.runtime,
+        win.env,
+        &EntityUri::block(holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID),
+    );
+    win.settle();
+    proptest::prop_assert!(
+        (pitch - want_pitch).abs() <= slack(width),
+        "Page row pitch at {}px: two page rows start {}px apart, want {}px",
+        width,
+        pitch,
+        want_pitch
+    );
+    Ok(())
+}
+
+/// Tap: a tap within a row reaches this row and never its neighbour; on a
+/// phone the free strip between two rows is at most 4px.
+#[test]
+fn a_tap_reaches_the_row_it_lands_in() {
+    with_pitch_page("Holon-Row-Tap", false, |win| {
+        let counts = Counts::new(&[
+            "tap, nothing edited",
+            "tap, a row edited",
+            "phone",
+            "desktop",
+        ]);
+        run_part(
+            "tap",
+            PITCH_WIDTHS.to_vec(),
+            outline_width(),
+            3,
+            &counts,
+            |width| check_taps(&win, *width, &counts),
+        );
+    });
+}
+
+/// Tap: the same points on two neighbouring page rows of the left sidebar
+/// open the page of the row they land in, and the strip between them opens
+/// none. The rows start 32px apart on a phone and 34px on the desktop.
+#[test]
+fn a_tap_on_a_page_row_opens_that_page() {
+    with_pitch_page("Holon-Page-Row-Tap", false, |win| {
+        let counts = Counts::new(&["tap on page rows", "phone", "desktop"]);
+        run_part(
+            "page row tap",
+            PITCH_WIDTHS.to_vec(),
+            outline_width(),
+            3,
+            &counts,
+            |width| {
+                win.resize(*width, WRAP_WINDOW_H);
+                check_page_row_taps(&win, *width, &counts)?;
+                counts.hit(if is_phone(*width) { "phone" } else { "desktop" });
+                Ok(())
+            },
+        );
+    });
+}
+
 /// The node the real shadow builder emits for `dsl`, bound to one block row.
 fn fixture_node(
     dsl: &str,
