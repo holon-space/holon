@@ -1,3 +1,7 @@
+/// Line height of a block's text, as text and in the editor: the one that
+/// gpui-component's `Input` applies.
+pub const BLOCK_TEXT_LINE_HEIGHT: gpui::Rems = gpui::Rems(1.25);
+
 /// Configurable layout and typography settings for the GPUI renderer.
 /// All builders read from this struct instead of using hardcoded constants.
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +16,8 @@ pub struct LayoutStyle {
     // Text
     pub text_default_size: f32,
     pub text_line_height: f32,
+    /// Padding above and below a block's text, as text and in the editor.
+    pub block_text_py: f32,
 
     // Section headings
     pub section_title_size: f32,
@@ -54,6 +60,7 @@ impl Default for LayoutStyle {
 
             text_default_size: 15.0,
             text_line_height: 26.0,
+            block_text_py: 8.0,
 
             section_title_size: 28.0,
             section_title_weight: gpui::FontWeight::BOLD,
@@ -83,6 +90,13 @@ impl Default for LayoutStyle {
 }
 
 impl LayoutStyle {
+    /// Top margin that puts the middle of a `glyph_height` box on the middle
+    /// of a block's first text line, in a top-aligned row of a window whose
+    /// rem is `rem_size` px.
+    pub fn first_line_offset(&self, glyph_height: f32, rem_size: f32) -> f32 {
+        self.block_text_py + (BLOCK_TEXT_LINE_HEIGHT.0 * rem_size - glyph_height) / 2.0
+    }
+
     /// The style for a window `width_px` logical px wide: the desktop default
     /// at and above the phone breakpoint, a compact outline below it.
     pub fn for_width(width_px: f32) -> Self {
@@ -126,6 +140,45 @@ mod tests {
             }
             prop_assert!(style.tree_indent_px > 0.0);
             prop_assert!(style.tree_chevron_size > 0.0);
+        }
+    }
+
+    fn first_line_offset_puts_the_glyph_middle_on_the_line_middle(
+        width: f32,
+        glyph_height: f32,
+        rem_size: f32,
+    ) -> Result<(), TestCaseError> {
+        let style = LayoutStyle::for_width(width);
+        let line = super::BLOCK_TEXT_LINE_HEIGHT.0 * rem_size;
+        let glyph_middle = style.first_line_offset(glyph_height, rem_size) + glyph_height / 2.0;
+        let line_middle = style.block_text_py + line / 2.0;
+        prop_assert!(
+            (glyph_middle - line_middle).abs() < 1e-3,
+            "glyph middle {glyph_middle} != line middle {line_middle}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn first_line_offset_on_the_desktop_is_12_for_the_bullet_and_10_for_the_circle() {
+        let style = LayoutStyle::default();
+        assert_eq!(style.first_line_offset(12.0, 16.0), 12.0);
+        assert_eq!(style.first_line_offset(style.icon_size, 16.0), 10.0);
+        for (glyph, rem) in [(12.0, 16.0), (16.0, 16.0)] {
+            first_line_offset_puts_the_glyph_middle_on_the_line_middle(1200.0, glyph, rem).unwrap();
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn first_line_offset_follows_the_rem_size_and_the_glyph(
+            width in prop_oneof![Just(360.0f32), Just(1200.0f32), 1.0f32..3000.0],
+            glyph_height in 1.0f32..40.0,
+            rem_size in 8.0f32..32.0,
+        ) {
+            first_line_offset_puts_the_glyph_middle_on_the_line_middle(
+                width, glyph_height, rem_size,
+            )?;
         }
     }
 

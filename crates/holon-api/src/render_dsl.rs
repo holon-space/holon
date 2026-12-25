@@ -91,8 +91,9 @@ pub fn parse_predicate(source: &str) -> Result<crate::predicate::Predicate> {
         .with_context(|| format!("filter predicate is not a Predicate: {source:?}"))
 }
 
-/// Refuse a colour the theme does not define, for an expression that did not
-/// come through the parser.
+/// Refuse a colour the theme does not define, or an `mt` on a widget that
+/// aligns with `first_line`, for an expression that did not come through the
+/// parser.
 ///
 /// `parse_render_dsl` runs this on every doc it loads. A `RenderExpr` that was
 /// deserialized from a prop (`render_expr`, `tmpl_*`) bypasses that path, so a
@@ -103,6 +104,10 @@ pub fn validate_render_expr(expr: &RenderExpr) -> Result<()> {
 
 /// Argument names whose value names a theme colour.
 const COLOUR_ARGS: &[&str] = &["color", "accent"];
+
+/// Widgets that align to a block's first text line with `first_line: true`;
+/// a fixed `mt` would not follow the text padding of the window width.
+const FIRST_LINE_WIDGETS: &[&str] = &["icon", "state_toggle"];
 
 /// Refuse a colour the theme does not define, when the doc is LOADED.
 ///
@@ -116,12 +121,18 @@ const COLOUR_ARGS: &[&str] = &["color", "accent"];
 ///
 /// Only literal names are checked. A non-literal (`color: col("x")`) names no
 /// colour yet, so there is nothing to refuse here; the value is resolved per
-/// row and checked where it is consumed.
+/// row and checked where it is consumed. An `mt` on a [`FIRST_LINE_WIDGETS`]
+/// widget is refused whatever its value.
 fn validate_colour_args(expr: &RenderExpr) -> Result<()> {
     match expr {
         RenderExpr::FunctionCall { name, args } => {
             for arg in args {
                 let arg_name = arg.name.as_deref();
+                anyhow::ensure!(
+                    !(arg_name == Some("mt") && FIRST_LINE_WIDGETS.contains(&name.as_str())),
+                    "{name}(#{{mt: ...}}): `{name}` takes no `mt`; write `first_line: true` to \
+                     align it to the first text line"
+                );
                 let names_a_colour = arg_name.is_some_and(|n| COLOUR_ARGS.contains(&n));
                 let literal = match &arg.value {
                     RenderExpr::Literal {

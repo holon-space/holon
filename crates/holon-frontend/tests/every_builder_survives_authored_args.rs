@@ -1229,6 +1229,38 @@ fn every_typed_param_is_honoured_or_refused() {
     });
 }
 
+// ── `mt` on a widget that aligns with `first_line` is refused ──────────────
+
+#[test]
+fn mt_on_a_first_line_widget_is_refused_at_the_parse_whatever_its_value() {
+    let case = (
+        proptest::sample::select(&["icon", "state_toggle"][..]),
+        proptest::sample::select(PARAM_VALUES),
+        any::<bool>(),
+    );
+    run_property(case, |(builder, value, nested)| {
+        let call = format!("{builder}(#{{size: 12, mt: {value}}})");
+        let source = if nested {
+            format!(r#"row(text("a"), selectable({call}))"#)
+        } else {
+            call
+        };
+        let message = match holon_api::render_dsl::parse_render_dsl(&source) {
+            Ok(expr) => {
+                return Err(TestCaseError::fail(format!(
+                    "`{source}` must be refused at the parse, got {expr:?}"
+                )));
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        prop_assert!(
+            message.contains(builder) && message.contains("first_line: true"),
+            "`{source}`: the refusal must name `{builder}` and `first_line: true`: {message}"
+        );
+        Ok(())
+    });
+}
+
 // ── A view_mode_switcher draws the mode it marks active ────────────────────
 
 /// Each mode a switcher can offer, with the layout its template draws.

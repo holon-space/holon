@@ -168,6 +168,15 @@ fn state_toggle_unknown_appearance() {
 }
 
 #[test]
+fn state_toggle_first_line_not_a_bool() {
+    assert_error_names(
+        r#"state_toggle(#{first_line: 1})"#,
+        no_row(),
+        &["state_toggle", "first_line"],
+    );
+}
+
+#[test]
 fn state_toggle_unknown_binding() {
     assert_error_names(
         r#"state_toggle(#{binding: "maybe"})"#,
