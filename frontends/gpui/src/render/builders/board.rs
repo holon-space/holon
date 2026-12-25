@@ -63,8 +63,9 @@ struct BoardCard {
     /// Whether the card's lane lets it be dragged. `Sortable` enables drag per
     /// lane, so one card refused a drag holds its whole lane still.
     draggable: bool,
-    accent: Option<gpui::Hsla>,
-    accent_hex: u32,
+    /// The name, not its colour: `lane_state` keeps the first cards of a lane,
+    /// so a colour stored here would outlive the theme it came from.
+    accent: Option<ThemeToken>,
     lines: Vec<CardLine>,
 }
 
@@ -99,17 +100,6 @@ impl CardOffer {
 
 /// The offers of the persisted cards this render shows, by row id.
 type BoardOffers = std::sync::Arc<HashMap<EntityUri, CardOffer>>;
-
-/// The accent a card names, as a theme colour and as its packed form.
-///
-/// A card with no accent takes the theme's muted foreground, so the border and
-/// the tint still follow the active theme rather than a hardcoded constant.
-fn card_accent(ctx: &GpuiRenderContext, accent: Option<&str>) -> (Option<gpui::Hsla>, u32) {
-    match super::theme::optional_colour_prop(ctx, accent) {
-        Some(colour) => (Some(colour), super::theme::packed(colour)),
-        None => (None, super::theme::packed(tc(ctx, |t| t.muted_foreground))),
-    }
-}
 
 /// Tint `base` toward `accent` at ~15% blend. Mirrors `card.rs::tint_rgba` so
 /// drag/drop and non-drag card visuals stay aligned.
@@ -168,12 +158,14 @@ fn extract_lines(card_vm: &ReactiveViewModel) -> Vec<CardLine> {
 /// could only drag in a lie. The static path refuses the same rows one layer
 /// up (`shadow_builders::board::build_static_card`).
 fn extract_card(
-    ctx: &GpuiRenderContext,
     lane_index: usize,
     card_index: usize,
     card_vm: &ReactiveViewModel,
 ) -> Result<BoardCard, holon_api::RowIdUnusable> {
-    let (accent, accent_hex) = card_accent(ctx, card_vm.prop_str("accent").as_deref());
+    let accent = card_vm
+        .prop_str("accent")
+        .filter(|name| !name.is_empty())
+        .map(|name| super::theme::theme_token_from_prop(&name));
     // Static path attaches `row_id` / `parent_id` as card-level props.
     // Streaming path attaches the source row to `card_vm.data` (via
     // `flat_driver::interpret_and_attach`) — read both, props take
@@ -198,7 +190,6 @@ fn extract_card(
         parent_id,
         draggable: true,
         accent,
-        accent_hex,
         lines: extract_lines(card_vm),
     })
 }
@@ -396,19 +387,38 @@ fn lane_state(
     })
 }
 
-fn render_card(item: &BoardCard, _: usize, _: &gpui::Window, cx: &gpui::App) -> gpui::AnyElement {
-    let theme = cx.theme();
-    let accent = item.accent.unwrap_or(theme.primary);
-    let tinted = tint_rgba(item.accent_hex, CARD_BG);
+/// What one card paints with.
+#[derive(Clone, Copy)]
+pub(super) struct CardColours {
+    pub(super) ground: gpui::Hsla,
+    pub(super) stripe: gpui::Hsla,
+    pub(super) text: gpui::Hsla,
+    pub(super) muted_text: gpui::Hsla,
+}
 
+pub(super) fn card_colours(cx: &gpui::App, accent: Option<ThemeToken>) -> CardColours {
+    let theme = cx.theme();
+    let named = accent.map(|token| super::theme::token_color(cx, token));
+    CardColours {
+        ground: tint_rgba(
+            super::theme::packed(named.unwrap_or(theme.muted_foreground)),
+            CARD_BG,
+        ),
+        stripe: named.unwrap_or(theme.primary),
+        text: theme.foreground,
+        muted_text: theme.muted_foreground,
+    }
+}
+
+fn render_card(item: &BoardCard, colours: CardColours) -> gpui::AnyElement {
     let mut container = div()
         .id(("board-card", item.id))
         .w_full()
-        .bg(tinted)
+        .bg(colours.ground)
         .rounded(px(CARD_BORDER_RADIUS_PX))
         .shadow_sm()
         .border_l_4()
-        .border_color(accent)
+        .border_color(colours.stripe)
         .px(px(CARD_PAD_X_PX))
         .py(px(CARD_PAD_Y_PX))
         .flex()
@@ -419,9 +429,9 @@ fn render_card(item: &BoardCard, _: usize, _: &gpui::Window, cx: &gpui::App) -> 
 
     for line in &item.lines {
         let color = if line.muted {
-            theme.muted_foreground
+            colours.muted_text
         } else {
-            theme.foreground
+            colours.text
         };
         let mut text_el = div()
             .text_size(px(line.size))
@@ -525,7 +535,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
         let mut cards: Vec<BoardCard> = Vec::with_capacity(card_vms.len());
         let mut refusals: Vec<AnyElement> = Vec::new();
         for (card_index, card_vm) in card_vms.iter().enumerate() {
-            match extract_card(ctx, lane_index, card_index, card_vm) {
+            match extract_card(lane_index, card_index, card_vm) {
                 Ok(card) => {
                     if let Some(row_id) = &card.row_id {
                         offers.insert(row_id.clone(), CardOffer::of(card_vm));
@@ -563,7 +573,8 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
         let draw_card = {
             let bounds = ctx.bounds_registry.clone();
             let board = board_key_seed.to_string();
-            move |item: &BoardCard, ix: usize, window: &gpui::Window, cx: &gpui::App| {
+            move |item: &BoardCard, _: usize, _: &gpui::Window, cx: &gpui::App| {
+                let colours = card_colours(cx, item.accent);
                 let text = item
                     .lines
                     .iter()
@@ -574,9 +585,10 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
                     format!("{board}:card-{}", item.id),
                     "board_card",
                     bounds.clone(),
-                    render_card(item, ix, window, cx),
+                    render_card(item, colours),
                 )
                 .with_displayed_text(text)
+                .with_painted_colors(Some(colours.text), Some(colours.ground))
                 .into_any_element()
             }
         };

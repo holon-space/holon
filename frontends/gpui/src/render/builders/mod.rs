@@ -1,4 +1,6 @@
 mod columns;
+#[cfg(test)]
+mod contrast_tests;
 pub(crate) mod prelude;
 pub mod style;
 mod table;
@@ -32,7 +34,7 @@ pub(crate) mod switch_track;
 pub(crate) use switch_track::switch_track;
 
 holon_macros::builder_registry!("src/render/builders",
-    skip: [prelude, columns, style, switch_track, table, theme],
+    skip: [prelude, columns, contrast_tests, style, switch_track, table, theme],
     node_dispatch: AnyElement,
     context: GpuiRenderContext,
     transform: crate::render::builders::tag_node(ctx, __name, node, __inner),

@@ -22,30 +22,33 @@ impl gpui::Global for PrimaryMuted {}
 
 /// Resolve `token` against the ACTIVE theme.
 pub(crate) fn theme_token_color(ctx: &GpuiRenderContext, token: ThemeToken) -> Hsla {
-    ctx.with_gpui(|_window, cx| {
-        use gpui_component::theme::ActiveTheme;
-        let t = &cx.theme().colors;
-        match token {
-            ThemeToken::Accent => t.accent,
-            // `error` on purpose, not `danger`: a layout says what it MEANS,
-            // and the theme decides which slot carries it.
-            ThemeToken::Error => t.danger,
-            ThemeToken::Foreground => t.foreground,
-            ThemeToken::Info => t.info,
-            ThemeToken::Muted | ThemeToken::Secondary => t.muted_foreground,
-            ThemeToken::Primary => t.primary,
-            ThemeToken::PrimaryMuted => match cx.try_global::<PrimaryMuted>() {
-                Some(muted) => muted.0,
-                // No holon theme applied (a render fixture): that theme has no
-                // primaryMuted key, so the rule for theme files applies.
-                None => crate::rgba8_to_hsla(holon_frontend::theme::derive_primary_muted(
-                    crate::geometry::hsla_to_rgba8(t.primary),
-                )),
-            },
-            ThemeToken::Success => t.success,
-            ThemeToken::Warning => t.warning,
-        }
-    })
+    ctx.with_gpui(|_window, cx| token_color(cx, token))
+}
+
+/// [`theme_token_color`] for a paint callback, which holds only the app.
+pub(crate) fn token_color(cx: &gpui::App, token: ThemeToken) -> Hsla {
+    use gpui_component::theme::ActiveTheme;
+    let t = &cx.theme().colors;
+    match token {
+        ThemeToken::Accent => t.accent,
+        // `error` on purpose, not `danger`: a layout says what it MEANS,
+        // and the theme decides which slot carries it.
+        ThemeToken::Error => t.danger,
+        ThemeToken::Foreground => t.foreground,
+        ThemeToken::Info => t.info,
+        ThemeToken::Muted | ThemeToken::Secondary => t.muted_foreground,
+        ThemeToken::Primary => t.primary,
+        ThemeToken::PrimaryMuted => match cx.try_global::<PrimaryMuted>() {
+            Some(muted) => muted.0,
+            // No holon theme applied (a render fixture): that theme has no
+            // primaryMuted key, so the rule for theme files applies.
+            None => crate::rgba8_to_hsla(holon_frontend::theme::derive_primary_muted(
+                crate::geometry::hsla_to_rgba8(t.primary),
+            )),
+        },
+        ThemeToken::Success => t.success,
+        ThemeToken::Warning => t.warning,
+    }
 }
 
 /// The token a colour prop names, disclosing one that reached paint
