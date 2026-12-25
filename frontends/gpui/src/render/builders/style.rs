@@ -124,6 +124,7 @@ impl LayoutStyle {
         Self {
             content_padding_x: 12.0,
             tree_indent_px: 12.0,
+            block_text_py: 4.0,
             ..default
         }
     }
@@ -150,6 +151,7 @@ mod tests {
             } else {
                 prop_assert!(style.content_padding_x < default.content_padding_x);
                 prop_assert!(style.tree_indent_px < default.tree_indent_px);
+                prop_assert!(style.block_text_py < default.block_text_py);
                 prop_assert_eq!(style.tree_chevron_size, default.tree_chevron_size);
             }
             prop_assert!(style.tree_indent_px > 0.0);

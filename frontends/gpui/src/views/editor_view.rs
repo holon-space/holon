@@ -36,6 +36,7 @@ use holon_frontend::reactive::BuilderServices;
 
 use crate::geometry::BoundsRegistry;
 use crate::navigation_state::NavigationState;
+use crate::render::builders::style::LayoutStyle;
 use crate::share_ui::ShareTrigger;
 
 /// A persistent GPUI view for an editable text field.
@@ -1915,7 +1916,11 @@ impl Render for EditorView {
                     );
                 }
             })
-            .child(Input::new(&self.input).appearance(false))
+            .child(
+                Input::new(&self.input)
+                    .appearance(false)
+                    .py(px(LayoutStyle::for_window(&*self.services).block_text_py)),
+            )
             .when_some(popup_overlay, |d, overlay| d.child(overlay))
     }
 }
