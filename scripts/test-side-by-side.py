@@ -4,13 +4,14 @@
 Run: `scripts/test-side-by-side.py` (CASES=<n> draws n cases, default 12; SEED=<n> replays a run).
 Each case takes the real text of a recipe, puts 1 to 6 stand-in checks in the place of its check lines and runs it with
 limit 1 and with a limit from 2 to 4. For each run:
-- one `PASS <name>` or `FAIL <name> (exit N)` line per check, in list order; the recipe fails iff a check is red;
+- one `PASS <name>` or `FAIL <name> (exit N)` line per check, in list order; the recipe fails iff a check is red, and then
+  names every red check in one line;
 - a check is red when its exit is not 0, when a signal ends it, when it passes its time limit, or when it exits 0 and its
   last line is not its verdict line;
 - each log, and its place in the recipe's output, holds that check's whole output and no other's;
 - at most `limit` checks run at the same time, and never two of one row.
 EXAMPLES holds one case per behaviour, two checks that need each other to run, and the check lines that bash can lose.
-A recipe that gets INT or TERM ends, and no process of its checks is left.
+A recipe that gets INT, TERM or HUP ends red, and no process of its checks is left.
 """
 import os
 import random
@@ -44,6 +45,7 @@ BEHAVIOURS = {
     "verdict line missing": ("echo '@ began'", "@ began\n", 0),
     "verdict line not last": ("echo '@ all good'; echo '@ began again'", "@ all good\n@ began again\n", 0),
     "verdict line inside another": ("echo 'not @ all good'", "not @ all good\n", 0),
+    "leaves a process": ("sleep 600 & echo $! >>pids; echo '@ all good'", "@ all good\n", None),
     "hangs": ("sleep 600 & echo $! >>pids; wait", "", 124),
 }
 SILENT = {"no output"}
@@ -52,7 +54,8 @@ LOST = ["( {} ) || true", "if false; then {}; fi"]
 
 # Each stop lasts until the checks that ignore signals are killed, so the pairs are not crossed.
 STOPS = [("cargo-free-checks", "INT to the group", 1), ("cargo-free-checks", "TERM to just", 3),
-         ("gate-arch", "TERM to just", 1), ("gate-arch", "INT to the group", 3)]
+         ("gate-arch", "TERM to just", 1), ("gate-arch", "INT to the group", 3),
+         ("cargo-free-checks", "HUP to the helper", 2)]
 
 
 def stand_in(name, behaviour, pause):
@@ -116,6 +119,8 @@ class Run:
         return [int(pid) for pid in self.text("pids").split()]
 
     def left(self):
+        if any(alive(pid) for pid in self.pids()):
+            time.sleep(0.5)  # a process that got its end signal may need a moment to leave the process table
         return [pid for pid in self.pids() if alive(pid)]
 
     def wait(self, seconds):
@@ -167,6 +172,9 @@ def problems(scratch, recipe, checks, limit, row=()):
         bad.append(f"verdict lines {got}, want {verdicts}")
     if (rc != 0) != any(v.startswith("FAIL") for v in verdicts):
         bad.append(f"exit {rc} with the verdicts {verdicts}")
+    red = " ".join(name for name, (_, verdict) in want.items() if verdict.startswith("FAIL"))
+    if red and not any(re.fullmatch(f"{recipe}: red \\w+: {red}", line) for line in lines):
+        bad.append(f"no line names all red checks: {red}")
     printed = [line for line in lines if re.match(rf"(not )?({'|'.join(want)}) ", line)]
     whole = [line for out, _ in want.values() for line in out.splitlines() if line.strip()]
     if printed != whole:
@@ -203,11 +211,12 @@ def stop_problems(scratch, recipe, how, limit):
     time.sleep(0.3)
     if how == "INT to the group":
         os.killpg(run.proc.pid, signal.SIGINT)
-    else:
+    elif how == "TERM to just":
         os.kill(run.proc.pid, signal.SIGTERM)
+    else:  # each check leads its own group, and the helper is its parent
+        helper = subprocess.run(["ps", "-o", "ppid=", "-p", str(os.getpgid(run.pids()[0]))], check=True, stdout=subprocess.PIPE).stdout
+        os.kill(int(helper), signal.SIGHUP)
     rc = run.wait(15)
-    # A process that got its end signal may need a moment to leave the process table.
-    time.sleep(0.5)
     left = run.left()
     run.sweep()
     bad = []
@@ -218,6 +227,38 @@ def stop_problems(scratch, recipe, how, limit):
     if left:
         bad.append(f"{len(left)} process(es) of the checks are left")
     return bad
+
+
+# The longest green run of the step model-checking that a step log holds: 248 model checks one after the other, none cached.
+LONGEST_MODEL_CHECK = 7271
+CLOCK = 1000  # one second of the test stands for this many
+
+
+def draw_model_check_seconds(rng):
+    """How long the model checks of a diff take: from all cached to none cached."""
+    return rng.randrange(1, LONGEST_MODEL_CHECK + 1)
+
+
+def long_check_problems(scratch, seconds):
+    """The recipe's own line and function of model-checking, with a run.py that is green after `seconds` of a fast clock."""
+    recipe = "cargo-free-checks"
+    folder = Path(tempfile.mkdtemp(dir=scratch))
+    text = subprocess.run(["just", "--show", recipe], cwd=REPO, check=True, stdout=subprocess.PIPE, universal_newlines=True).stdout
+    line = next(row.strip() for row in text.splitlines() if re.match(r" *check \w+ model-checking ", row))
+    (folder / "justfile").write_text(recipe_text(recipe, [line], ""))
+    (folder / "scripts").symlink_to(REPO / "scripts")
+    tool = folder / "docs/Testing/ModelChecking/run.py"
+    tool.parent.mkdir(parents=True)
+    tool.write_text(f"import time\ntime.sleep({seconds / CLOCK})\nprint('numbers: stand-in')\n")
+    (folder / "clock").mkdir()
+    (folder / "clock/sitecustomize.py").write_text(f"import time\nreal = time.monotonic\ntime.monotonic = lambda: real() * {CLOCK}\n")
+    (folder / "changed").write_text("docs/a.md\n")
+    done = subprocess.run(["just", recipe], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          universal_newlines=True, timeout=RUN_SECONDS,
+                          env={**os.environ, "PYTHONPATH": str(folder / "clock"), "MODEL_CHECK_CHANGED": str(folder / "changed")})
+    if done.returncode or "PASS model-checking" not in done.stdout.splitlines():
+        return [f"a green check of {seconds} s: exit {done.returncode}: {done.stdout.splitlines()}"]
+    return []
 
 
 def draw(rng):
@@ -251,6 +292,8 @@ def main():
                 report(f"{recipe}, `{form.format('check ...')}`", lost_problems(scratch, recipe, form))
         for recipe, how, limit in STOPS:
             report(f"{recipe}, {how}, limit {limit}", stop_problems(scratch, recipe, how, limit))
+        for seconds in [LONGEST_MODEL_CHECK, 1] + [draw_model_check_seconds(rng) for _ in range(4)]:
+            report(f"model checks that take {seconds} s", long_check_problems(scratch, seconds))
         for _ in range(int(os.environ.get("CASES", "12"))):
             recipe, checks, limit, row = draw(rng)
             for at_once in (1, limit):
