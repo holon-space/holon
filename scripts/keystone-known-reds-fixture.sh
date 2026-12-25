@@ -1359,8 +1359,10 @@ expect_outcome fork-wrapper/libtest-known-primary 1 '^\[known-reds\] FAIL: 2 nov
 mkdir "$work/examples"
 python3 "$repo_root/scripts/known_reds_logs.py" write-examples "$work/examples" >"$work/examples.tsv" ||
     { echo "[fixture] ERROR examples: known_reds_logs.py write-examples failed" >&2; exit 2; }
+with_row=$(python3 "$repo_root/scripts/known_reds_logs.py" classifier-with-collateral-row "$repo_root/scripts/keystone-known-reds.sh" "$work/with-row") ||
+    { echo "[fixture] ERROR examples: no registry copy with the self-test row" >&2; exit 2; }
 while IFS=$'\t' read -r -u 3 name want_code want_line; do
-    expect_outcome "example/$name" "$want_code" "$want_line" "$work/examples/$name.log"
+    classifier="$with_row" expect_outcome "example/$name" "$want_code" "$want_line" "$work/examples/$name.log"
 done 3<"$work/examples.tsv"
 # Every external command the classifier runs is a stub that fails at call k.
 # Whichever call that is, the classifier must stop with exit 2 and an ERROR line

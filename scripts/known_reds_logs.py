@@ -40,7 +40,7 @@ INJECTED_MSG = "keystone boot fault: injected task panic"
 # The panic of the `ref-diverge-content` row, at the site the row names.
 KNOWN_SITE = "crates/holon-integration-tests/src/pbt/composed/harness.rs:1574:13"
 KNOWN_MSG = r'reconciled composed sequence diverged from the oracle: [("inv-blocks-match-ref/org", "[inv-blocks-match-ref/org] fields diverge from reference\n  field deltas (1):\n    block:a: content: sut=\"x\" ref=\"y\"\n")]'
-# The panic of the `loro-compaction-peer-trimmed-below-lacked` row, and the panics its collateral pairs name.
+# The panic of COLLATERAL_ROW, and the panics its collateral pairs name.
 ROW_SITE = "crates/holon-loro/tests/compacted_peer_receives_concurrent_edits.rs:789:5"
 ROW_MSG = 'generated (shrunk): Test failed: after Restart { peer: 0 }: ["peer 0 trimmed below VersionVector({1000: 2}), which peer 1 at VersionVector({1000: 1}) lacks"]'
 LORO = "/Users/u/.cargo/git/checkouts/loro-e88d0f38e94f7134/d302b15/crates/loro-internal/src"
@@ -1312,7 +1312,7 @@ NOTE_ONE = r"^\[known-reds\] NOTE: 1 panic[(]s[)] inside passing tests [(]ignore
 
 JOB_LOG_EXCERPT = Path(__file__).resolve().parent / "fixtures/job-log-crash-restore.txt"
 
-COMPACTION_EXCERPT = Path(__file__).resolve().parent.parent / "docs/Testing/known-red-evidence/loro-compaction-peer-trimmed-below-lacked/collateral-panics-excerpt.log.zst"
+COMPACTION_EXCERPT = Path(__file__).resolve().parent / "fixtures/collateral-panics-excerpt.log.zst"
 COMPACTION_UNIT = "holon-loro::main compacted_peer_receives_concurrent_edits::every_edit_reaches_every_peer_with_history_compaction"
 COMPACTION_PRIMARY = "    generated (shrunk): Test failed: after Restart { peer: 0 }:"
 
@@ -1701,8 +1701,31 @@ def registry_with(registry_text, rows):
     return registry_text.replace(REGISTRY_HEADER, REGISTRY_HEADER + added, 1)
 
 
+COLLATERAL_ROW = (
+    "| `self-test-row-with-collateral-pairs` | known-red "
+    r"| `peer [0-9]+ trimmed below VersionVector\(.*\), which peer [0-9]+ at VersionVector\(.*\) lacks` "
+    r"| `^crates/holon-loro/tests/compacted_peer_receives_concurrent_edits\.rs:789:5$` | self-test | self-test | #0 | #0 "
+    r"| —; collateral `^called .Result::unwrap\(\). on an .Err. value: \(\)$` at `/crates/loro-internal/src/oplog/pending_changes\.rs:338:62$`"
+    r"; collateral `^poisoned LoroMutex$` at `/crates/loro-internal/src/sync\.rs:34:31$` |" "\n")
+
+
+def classifier_with_collateral_row(classifier, tree):
+    """`classifier` in the new folder `tree`, whose registry also holds COLLATERAL_ROW, which no real row stands for."""
+    repo = classifier.resolve().parent.parent
+    registry = (repo / "docs/Testing/KeystoneKnownReds.md").read_text()
+    assert REGISTRY_HEADER in registry
+    (tree / "docs/Testing").mkdir(parents=True)
+    (tree / "scripts").symlink_to(repo / "scripts")
+    (tree / "docs/Testing/known-red-evidence").symlink_to(repo / "docs/Testing/known-red-evidence")
+    (tree / "docs/Testing/KeystoneKnownReds.md").write_text(registry.replace(REGISTRY_HEADER, REGISTRY_HEADER + COLLATERAL_ROW, 1))
+    return tree / "scripts" / classifier.name
+
+
 def main(argv):
-    assert len(argv) == 3 and argv[1] == "write-examples", "usage: known_reds_logs.py write-examples <dir>"
+    if len(argv) == 4 and argv[1] == "classifier-with-collateral-row":
+        print(classifier_with_collateral_row(Path(argv[2]), Path(argv[3])))
+        return
+    assert len(argv) == 3 and argv[1] == "write-examples", "usage: known_reds_logs.py write-examples <dir> | classifier-with-collateral-row <classifier> <new dir>"
     out = Path(argv[2])
     for name, text, want_exit, line in examples():
         (out / f"{name}.log").write_text(text)

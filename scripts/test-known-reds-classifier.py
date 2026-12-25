@@ -380,6 +380,7 @@ def twin_failures(work, rng, cases):
 
 
 def main():
+    global CLASSIFIER
     seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
     cases = int(os.environ.get("CASES", 100))
     rng = random.Random(seed)
@@ -387,6 +388,7 @@ def main():
     reached = Counter()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        CLASSIFIER = logs.classifier_with_collateral_row(CLASSIFIER, work / "with-collateral-row")
         for name, text, want_exit, line in logs.examples() + cut_off_examples():
             log = work / f"{name}.log"
             log.write_text(text)
