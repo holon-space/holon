@@ -9,13 +9,23 @@ use holon_frontend::view_model::StateToggleBinding;
 use super::prelude::*;
 use super::switch_track;
 
-pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
+pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
     let field = node
         .prop_str("field")
         .unwrap_or_else(|| "task_state".to_string());
     let states = node.prop_str("states").unwrap_or_default();
-    let mt = node.prop_f64("mt").unwrap_or(0.0) as f32;
     let appearance = node.state_toggle_appearance();
+    let mt = if node.prop_bool("first_line").unwrap_or(false) {
+        let rem_size = f32::from(ctx.with_gpui(|window, _| window.rem_size()));
+        let style = ctx.style();
+        let glyph_height = match appearance {
+            StateToggleAppearance::Switch => super::switch_track::TRACK_HEIGHT,
+            StateToggleAppearance::Task => style.icon_size,
+        };
+        style.first_line_offset(glyph_height, rem_size)
+    } else {
+        0.0
+    };
     let binding = node.state_toggle_binding();
 
     let row_id = node.row_id().map(|uri| uri.to_string());
@@ -39,7 +49,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
             // empty gutter before its text (dogfood PHASE 3 bug 8). A bool
             // binding has no such empty: `false` is a state to paint.
             if current.is_empty() {
-                return div().flex_shrink_0();
+                return div().flex_shrink_0().into_any_element();
             }
             let intent = state_toggle_intent(
                 &field,
@@ -55,7 +65,11 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
 
     let intent = match intent {
         Ok(intent) => intent,
-        Err(e) => return div().child(error_banner(&format!("state_toggle: {e}"), ctx)),
+        Err(e) => {
+            return div()
+                .child(error_banner(&format!("state_toggle: {e}"), ctx))
+                .into_any_element();
+        }
     };
 
     let (_label, semantic) = state_display(&current);
@@ -97,19 +111,24 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
                 .w(px(super::switch_track::TRACK_WIDTH))
                 .h(px(super::switch_track::TRACK_HEIGHT))
                 .opacity(0.4)
-                .child(switch_track(ctx, on)),
-            StateToggleAppearance::Task => div()
-                .flex_shrink_0()
-                .mt(px(mt))
-                .w(px(ctx.style().icon_size + ctx.style().icon_box_padding))
-                .h(px(ctx.style().icon_size))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(ctx.style().icon_size))
-                .line_height(px(ctx.style().icon_size))
-                .text_color(color)
-                .child(icon),
+                .child(switch_track(ctx, on))
+                .into_any_element(),
+            StateToggleAppearance::Task => track_task_box(
+                node,
+                ctx,
+                div()
+                    .flex_shrink_0()
+                    .mt(px(mt))
+                    .w(px(ctx.style().icon_size + ctx.style().icon_box_padding))
+                    .h(px(ctx.style().icon_size))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(ctx.style().icon_size))
+                    .line_height(px(ctx.style().icon_size))
+                    .text_color(color)
+                    .child(icon),
+            ),
         };
     };
 
@@ -131,27 +150,51 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
                     .cursor_pointer()
                     .child(switch_track(ctx, on))
                     .on_mouse_down(gpui::MouseButton::Left, click),
-            ),
+            )
+            .into_any_element(),
         // The outer div is sized exactly like icon::render (20×16) so the task
         // checkbox lines up with the orgmode bullet's box.
-        StateToggleAppearance::Task => div()
-            .flex_shrink_0()
-            .mt(px(mt))
-            .w(px(ctx.style().icon_size + ctx.style().icon_box_padding))
-            .h(px(ctx.style().icon_size))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id(hashed_id(&el_id))
-                    .cursor_pointer()
-                    .text_size(px(ctx.style().icon_size))
-                    .line_height(px(ctx.style().icon_size))
-                    .text_color(color)
-                    .child(icon)
-                    .on_mouse_down(gpui::MouseButton::Left, click),
-            ),
+        StateToggleAppearance::Task => track_task_box(
+            node,
+            ctx,
+            div()
+                .flex_shrink_0()
+                .mt(px(mt))
+                .w(px(ctx.style().icon_size + ctx.style().icon_box_padding))
+                .h(px(ctx.style().icon_size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id(hashed_id(&el_id))
+                        .cursor_pointer()
+                        .text_size(px(ctx.style().icon_size))
+                        .line_height(px(ctx.style().icon_size))
+                        .text_color(color)
+                        .child(icon)
+                        .on_mouse_down(gpui::MouseButton::Left, click),
+                ),
+        ),
+    }
+}
+
+/// The task circle's own box, registered under the row's id so its middle can
+/// be compared with the first text line; the row cannot report a child margin.
+fn track_task_box(node: &ReactiveViewModel, ctx: &GpuiRenderContext, el: Div) -> AnyElement {
+    match node.row_id() {
+        Some(row) => crate::geometry::tracked(
+            holon_frontend::block_task_toggle_id_for(row.as_str()),
+            el.into_any_element(),
+            &ctx.bounds_registry,
+            "block_task_toggle",
+            // No entity id: entity lookups (clicks) must keep finding the row.
+            None,
+            true,
+            None,
+        )
+        .into_any_element(),
+        None => el.into_any_element(),
     }
 }
 

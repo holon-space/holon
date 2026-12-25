@@ -13,6 +13,7 @@ use holon_frontend::link_segments::nav_focus;
 use holon_frontend::link_segments::wants_styled_render;
 
 use super::prelude::*;
+use super::style::BLOCK_TEXT_LINE_HEIGHT;
 use crate::render::builders::text::build_highlights;
 
 /// Read-only sibling of `editable_text`. Renders the block's content as
@@ -166,7 +167,7 @@ fn plain_caret_click(
         .px(px(12.0))
         .py(px(8.0))
         .text_sm()
-        .line_height(gpui::Rems(1.25))
+        .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .cursor_pointer()
         .child(styled)
         .on_mouse_down(
@@ -236,7 +237,7 @@ fn styled_run_render(
         .px(px(12.0))
         .py(px(8.0))
         .text_sm()
-        .line_height(gpui::Rems(1.25))
+        .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .cursor_pointer()
         .child(styled)
         .on_mouse_down(
@@ -288,13 +289,13 @@ fn static_inner(content: &str, _: &GpuiRenderContext) -> Div {
         .px(px(12.0))
         .py(px(8.0))
         .text_sm()
-        .line_height(gpui::Rems(1.25))
+        .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .child(content.to_string());
     if content.is_empty() {
         // An empty block paints no glyph, so nothing gives the row a line box:
         // reserve one explicitly, or the click target collapses to the padding
         // and the outline jumps when the row gains focus.
-        el = el.min_h(gpui::Rems(1.25));
+        el = el.min_h(BLOCK_TEXT_LINE_HEIGHT);
     }
     el
 }

@@ -5,7 +5,7 @@ holon_macros::widget_builder! {
         #[default = "circle"] name: String,
         #[default = 16.0] size: f32,
         #[default = ""] color: String,
-        #[default = 0.0] mt: f32,
+        #[default = false] first_line: bool,
         #[default = 1.0] opacity: f32,
     ) {
         // The props below are exactly what the macro's `resolve_props_from_args`
@@ -25,7 +25,7 @@ holon_macros::widget_builder! {
         __props.insert("name".to_string(), Value::String(name));
         __props.insert("size".to_string(), Value::Float(size as f64));
         __props.insert("color".to_string(), Value::String(color));
-        __props.insert("mt".to_string(), Value::Float(mt as f64));
+        __props.insert("first_line".to_string(), Value::Boolean(first_line));
         __props.insert("opacity".to_string(), Value::Float(opacity as f64));
         // The row lets a renderer name the bullet after its block
         // (`block_bullet_id_for`).
