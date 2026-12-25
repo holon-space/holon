@@ -122,10 +122,14 @@ crates/holon-app/tests/settings_ics_calendar_url_credential.rs	lower-bound	call.
 crates/holon-app/tests/stale_type_table_boots.rs	liveness	tokio::time::Instant::now() < deadline,
 crates/holon-app/tests/vault_file_delete_after_ingest.rs	liveness	assert!(start.elapsed() < DEADLINE, "the file was never ingested");
 crates/holon-app/tests/integration_state_projection.rs	liveness	assert!(Instant::now() < deadline, "never happened: {what}");
+crates/holon-app/tests/waiting_notices_pbt.rs	liveness	start.elapsed() < DEADLINE,
+crates/holon-app/tests/waiting_notices_pbt.rs	liveness	start.elapsed() < DEADLINE,
 crates/holon-frontend/tests/authored_builder_input_draws_error.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-frontend/tests/drawn_order_matches_store.rs	liveness	start.elapsed() <= GUARD,
 crates/holon-frontend/tests/drawn_order_matches_store.rs	liveness	start.elapsed() < GUARD,
 crates/holon-frontend/tests/driver_settle_schedule.rs	liveness	Instant::now() < deadline,
+crates/holon-frontend/tests/row_notice.rs	liveness	start.elapsed() < DEADLINE,
+crates/holon-frontend/tests/row_notice.rs	liveness	assert!(start.elapsed() < DEADLINE, "no notice was raised");
 crates/holon-integration-tests/tests/boot_suite/a_file_moved_outside_loses_no_text.rs	liveness	assert!(tokio::time::Instant::now() < late, "edit in Holon: {e:#}");
 crates/holon-integration-tests/tests/boot_suite/boot_seed_outcome.rs	liveness	tokio::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/boot_suite/failed_ingest_disclosed_across_restarts.rs	liveness	started.elapsed() < holon_app::session::WRITEBACK_SETTLE_BUDGET,
