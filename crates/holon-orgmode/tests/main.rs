@@ -1,3 +1,4 @@
+mod a_blank_at_a_texts_end_is_no_change;
 #[cfg(feature = "di")]
 mod a_change_in_holon_reaches_its_files_whole;
 mod a_deleted_page_leaves_no_file;
