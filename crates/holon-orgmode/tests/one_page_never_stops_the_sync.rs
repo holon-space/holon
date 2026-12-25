@@ -718,7 +718,9 @@ impl Page {
         self.on_disk = text(n, Text::Line(w)).replace(&old, &name);
         self.old_name_removed = how == OldName::Removed;
         let cut = self.old_name_removed && lines > self.on_disk.matches("\n* ").count();
-        self.cut_in = cut.then(|| self.fs.starts());
+        if cut {
+            self.cut_in = Some(self.fs.starts());
+        }
         let old = std::mem::replace(&mut self.path, v.path.with_file_name(format!("{name}.org")));
         std::fs::remove_file(&old).unwrap();
         std::fs::write(&self.path, &self.on_disk).unwrap();
@@ -1577,11 +1579,12 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
         println!("{what}");
         fs.begin_step();
         let starts = fs.starts();
+        let known = leave_out_known_loss
+            .then(|| known_red(&v, &fs, &pages, &steps[..=n]))
+            .flatten();
         usual(&what, async {
             match *step {
-                _ if leave_out_known_loss && is_known_red(&v, &fs, &pages, step) => {
-                    println!("left out, see is_known_red");
-                }
+                _ if known.is_some() => println!("left out: {}", known.unwrap()),
                 Step::Save(p, text) => pages[p].save(&mut v, p, text).await,
                 Step::MakeLine(p) if pages[p].is_line => {}
                 Step::MakeLine(p) => pages[p].make_line(&mut v).await,
@@ -1675,24 +1678,66 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
     pages
 }
 
-/// A start at which one file gives no answer, in one of two states:
+/// The card of the last of `steps`, when it is a known red. For #2430 the steps
+/// of the page decide; the others are a start at which one file gives no
+/// answer, in one of three states:
 /// - #2422: the title of the page in Holon does not follow the new name of its
 ///   file, whose old name was reported as removed.
 /// - #2427: a new name reported like that cut a line out of the file of the
 ///   other page since the last start.
-fn is_known_red(v: &Vault, fs: &CountedReads, pages: &[Page], step: &Step) -> bool {
-    let (p, readable, fails) = match *step {
+/// - #2435: the page got a new file name while it was a line, and an undo wrote
+///   its file under the old name too, with the same words.
+fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Option<&'static str> {
+    let (p, readable, fails) = match *steps.last().unwrap() {
+        Step::MakePage(p) => return loses_the_edit_of_a_line(steps, p).then_some("#2430"),
         Step::SavedWhileClosed(p, text, fails) => (p, matches!(text, Text::Line(_)), fails),
         Step::EditUnanswered(p, _, Some(fails)) => (p, true, fails),
-        _ => return false,
+        _ => return None,
     };
     let title = v.store.lock().unwrap()[&pages[p].id].content.clone();
     let has_old_title = !pages[p].is_line
         && pages[p].old_name_removed
         && !pages[p].path.ends_with(format!("{title}.org"));
+    let line = format!("* {}\n", pages[p].base);
+    let has_two_files = !pages[p].is_line
+        && pages[p].on_disk.contains(&line)
+        && pages[p].old_paths.iter().any(|old| {
+            *old != pages[p].path
+                && std::fs::read_to_string(old).is_ok_and(|text| text.contains(&line))
+        });
     let other = &pages[1 - p];
-    readable && has_old_title
-        || fails == Answer::NoRead && !other.is_line && other.cut_in == Some(fs.starts())
+    let reads_no_cut = fails == Answer::NoRead && !other.is_line;
+    if readable && has_old_title {
+        Some("#2422")
+    } else if readable && has_two_files {
+        Some("#2435")
+    } else if reads_no_cut && other.cut_in == Some(fs.starts()) {
+        Some("#2427")
+    } else {
+        None
+    }
+}
+
+/// The steps of `a_line_edited_beside_a_file_that_came_back_keeps_the_edit`.
+/// Between them only steps that do nothing to the page `p`.
+fn loses_the_edit_of_a_line(steps: &[Step], p: usize) -> bool {
+    let done = steps.iter().fold(0, |done, step| match (done, *step) {
+        (0, Step::MakeLine(q)) if q == p => 1,
+        (1, Step::Lose(q)) if q == p => 2,
+        (2, Step::Save(q, Text::Unreadable)) if q == p => 3,
+        (3, Step::Edit(q, _)) if q == p => 4,
+        (4, Step::Restart) => 5,
+        (5, Step::Save(q, Text::Line(_))) if q == p => 6,
+        (6, Step::MakePage(q)) if q == p => 7,
+        (done, Step::MakeLine(_) | Step::Poll) => done,
+        (done, Step::Save(q, _) | Step::Edit(q, _) | Step::Lose(q) | Step::MakePage(q))
+            if q != p =>
+        {
+            done
+        }
+        _ => 0,
+    });
+    done == 7
 }
 
 fn check(steps: &[Step]) -> Vec<Page> {
@@ -2147,21 +2192,52 @@ fn a_save_after_a_save_under_a_new_name_is_in_holon() {
     }
 }
 
-/// Holon started since the user saved the file, and the title of the page does
-/// not follow the new name. The next start makes a second file when the file
-/// gives no answer.
+/// Holon started since it refused a text of the file, and the title of the page
+/// does not follow the new name. The next start makes a second file when the
+/// file gives no answer.
 #[test]
 #[ignore = "known red: #2422"]
 fn a_save_after_a_start_and_a_new_name_is_in_holon() {
-    for before in [Text::Unreadable, Text::Line(1)] {
-        for fails in [Answer::NoStat, Answer::NoRead] {
-            check(&[
-                Step::Save(1, before),
-                Step::Restart,
-                Step::SaveUnderNewName(1, 0, OldName::Removed),
-                Step::SavedWhileClosed(1, Text::Line(2), fails),
-            ]);
-        }
+    for fails in [Answer::NoStat, Answer::NoRead] {
+        check(&[
+            Step::Save(1, Text::Unreadable),
+            Step::Restart,
+            Step::SaveUnderNewName(1, 0, OldName::Removed),
+            Step::SavedWhileClosed(1, Text::Line(2), fails),
+        ]);
+    }
+}
+
+/// The file gets its new name while the page is a line, so the undo leaves the
+/// page with two files.
+#[test]
+#[ignore = "known red: #2435"]
+fn a_save_after_the_undo_of_a_line_with_a_new_file_name_is_in_holon() {
+    for old in OLD_NAMES {
+        check(&[
+            Step::MakeLine(1),
+            Step::SaveUnderNewName(1, 0, old),
+            Step::MakePage(1),
+            Step::SavedWhileClosed(1, Text::Line(2), Answer::NoStat),
+        ]);
+    }
+}
+
+/// The user deletes the old file of a line, and the file comes back. Holon
+/// starts after an edit of the line, and an undo makes the line a page again.
+#[test]
+#[ignore = "known red: #2430"]
+fn a_line_edited_beside_a_file_that_came_back_keeps_the_edit() {
+    for words in [0, 1] {
+        check(&[
+            Step::MakeLine(1),
+            Step::Lose(1),
+            Step::Save(1, Text::Unreadable),
+            Step::Edit(1, 7),
+            Step::Restart,
+            Step::Save(1, Text::Line(words)),
+            Step::MakePage(1),
+        ]);
     }
 }
 
