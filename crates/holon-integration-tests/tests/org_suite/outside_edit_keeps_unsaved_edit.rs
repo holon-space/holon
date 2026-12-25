@@ -224,14 +224,37 @@ fn names_field(told: &[(&'static str, Vec<String>)], field: &str) -> bool {
         .any(|(_, fields)| fields.iter().any(|f| f.starts_with(field)))
 }
 
-/// Whether a notice can name `field` of `line`: the file changed it there.
-/// `ProbeAfterOther` swaps two lines, so either of them is the moved one.
-fn can_name(line: &str, field: &str, file: Place) -> bool {
-    match (field.starts_with("place"), file) {
-        (true, Place::ProbeAfterOther) => true,
-        (true, Place::OtherUnderProbe) => line == "other",
-        _ => line == "probe",
-    }
+const PLACES: [Place; 5] = [
+    Place::Base,
+    Place::ProbeUnderOther,
+    Place::ProbeAtTop,
+    Place::ProbeAfterOther,
+    Place::OtherUnderProbe,
+];
+
+/// The line whose place is in conflict: a row for each place of Holon, a
+/// column for each place of the file, both in the order of `PLACES`.
+#[rustfmt::skip]
+const LINE_IN_CONFLICT: [[Option<&str>; 5]; 5] = {
+    const NONE: Option<&str> = None;
+    const PROBE: Option<&str> = Some("probe");
+    const OTHER: Option<&str> = Some("other");
+    [
+        [NONE, NONE,  NONE,  NONE,  NONE],
+        [NONE, NONE,  PROBE, PROBE, OTHER],
+        [NONE, PROBE, NONE,  PROBE, NONE],
+        [NONE, PROBE, PROBE, NONE,  OTHER],
+        [NONE, PROBE, NONE,  OTHER, NONE],
+    ]
+};
+
+/// Whether a notice can name `field` of `line`. Without a conflict of two
+/// places only the probe can have one: the file puts it below the `Other` that
+/// Holon deleted.
+fn can_name(line: &str, field: &str, holon: Place, file: Place) -> bool {
+    let of_place = LINE_IN_CONFLICT[holon as usize][file as usize];
+    let in_conflict = of_place.filter(|_| field.starts_with("place"));
+    line == in_conflict.unwrap_or("probe")
 }
 
 fn page(case: usize) -> String {
@@ -1109,7 +1132,8 @@ impl Vault {
             ));
         }
         for (line, fields) in &told {
-            if let Some(field) = fields.iter().find(|f| !can_name(line, f, file.place)) {
+            let wrong = |f: &&String| !can_name(line, f, case.holon.place, file.place);
+            if let Some(field) = fields.iter().find(wrong) {
                 return Err(format!(
                     "a notice about the wrong line, {line}, names {field}: {named:#?}"
                 ));
@@ -1399,6 +1423,9 @@ fn static_examples(loro: bool) -> Vec<Case> {
         edits(place(Place::ProbeAtTop), place(Place::ProbeUnderOther)),
         edits(place(Place::OtherUnderProbe), place(Place::ProbeUnderOther)),
         edits(place(Place::ProbeUnderOther), place(Place::OtherUnderProbe)),
+        edits(place(Place::ProbeUnderOther), place(Place::ProbeAfterOther)),
+        edits(place(Place::ProbeAtTop), place(Place::ProbeAfterOther)),
+        edits(place(Place::OtherUnderProbe), place(Place::ProbeAfterOther)),
         Case {
             deletes_other: true,
             ..edits(base(), place(Place::ProbeUnderOther))
@@ -2891,6 +2918,97 @@ fn a_conflict_of_a_field_is_told_only_by_a_notice_about_its_line() {
     tells(("probe", "text")).unwrap();
     tells(("other", "text")).unwrap();
     TestRunner::default().run(&line_and_field(), tells).unwrap();
+}
+
+/// The place that Holon and the file give, where the two are in conflict.
+fn places_in_conflict() -> impl Strategy<Value = (Place, Place)> {
+    let places = || {
+        prop::sample::select(vec![
+            Place::ProbeUnderOther,
+            Place::ProbeAtTop,
+            Place::ProbeAfterOther,
+            Place::OtherUnderProbe,
+        ])
+    };
+    (places(), places()).prop_filter("no conflict of places", |(holon, file)| {
+        let at = |place| Fields {
+            place,
+            ..Fields::default()
+        };
+        let case = Case::new(at(*holon), Outside::Fields(at(*file)));
+        expected(0, &case, &at(*file)).conflicts.contains("place")
+    })
+}
+
+/// The lines that a side gives another place.
+fn moved_by(place: Place) -> &'static [&'static str] {
+    match place {
+        Place::Base => &[],
+        Place::ProbeUnderOther | Place::ProbeAtTop => &["probe"],
+        Place::ProbeAfterOther => &["probe", "other"],
+        Place::OtherUnderProbe => &["other"],
+    }
+}
+
+/// The line in conflict is the one that both sides gave another place. Where
+/// each side moved its own line, it is the line of the file.
+#[test]
+fn a_conflict_of_a_place_is_told_only_by_a_notice_about_its_line() {
+    let tells = |(holon, file): (Place, Place)| {
+        let both: Vec<_> = moved_by(file)
+            .iter()
+            .filter(|line| moved_by(holon).contains(line))
+            .collect();
+        for line in ["probe", "other"] {
+            let in_conflict = match both[..] {
+                [] => moved_by(file).contains(&line),
+                _ => both.contains(&&line),
+            };
+            prop_assert_eq!(
+                can_name(line, "place", holon, file),
+                in_conflict,
+                "notice about {}, Holon {:?}, file {:?}",
+                line,
+                holon,
+                file
+            );
+        }
+        Ok(())
+    };
+    tells((Place::ProbeAtTop, Place::ProbeUnderOther)).unwrap();
+    tells((Place::ProbeUnderOther, Place::OtherUnderProbe)).unwrap();
+    tells((Place::ProbeAtTop, Place::ProbeAfterOther)).unwrap();
+    TestRunner::default()
+        .run(&places_in_conflict(), tells)
+        .unwrap();
+}
+
+/// All pairs, not drawn ones: there are only 25.
+#[test]
+fn each_pair_of_places_has_the_line_in_conflict_of_the_table() {
+    for (row, holon) in PLACES.into_iter().enumerate() {
+        for (column, file) in PLACES.into_iter().enumerate() {
+            let at = |place| Fields {
+                place,
+                ..Fields::default()
+            };
+            let case = Case::new(at(holon), Outside::Fields(at(file)));
+            let conflict = expected(0, &case, &at(file)).conflicts.contains("place");
+            let of_file = moved_by(file);
+            let both = of_file.iter().any(|line| moved_by(holon).contains(line));
+            for line in ["probe", "other"] {
+                let moved = of_file.contains(&line) && (!both || moved_by(holon).contains(&line));
+                assert_eq!(
+                    LINE_IN_CONFLICT[row][column] == Some(line),
+                    conflict && moved,
+                    "{line}, Holon {holon:?}, file {file:?}"
+                );
+                if conflict {
+                    assert_eq!(can_name(line, "place", holon, file), moved);
+                }
+            }
+        }
+    }
 }
 
 /// The block that a notice is about. Its text holds each line of the page.
