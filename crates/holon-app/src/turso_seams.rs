@@ -9,6 +9,7 @@
 //! provider wiring; holon-orgmode itself stays backend-blind
 //! (`register_org_file_sync_core`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,8 +21,10 @@ use holon::core::queryable_cache::QueryableCache;
 use holon::core::sql_block_operations::SqlBlockOperations;
 use holon::storage::BLOCK_READ_TABLE;
 use holon::storage::BLOCK_WRITE_TABLE;
+use holon::storage::DbHandle;
 use holon::storage::HYDRATED_BLOCK_COLUMNS;
 use holon::storage::schema_module::SchemaModule;
+use holon_api::Change;
 use holon_api::EntityUri;
 use holon_api::block::Block;
 use holon_api::block::blocks_by_document;
@@ -171,6 +174,53 @@ impl CacheBlockReader {
                 })
             })
             .collect()
+    }
+}
+
+/// Drops from `changes` the deletion of each row whose page is or holds a
+/// share: its page stays when the file goes, and the row holds the base that a
+/// returning file is compared with.
+async fn keep_rows_of_shares(
+    changes: &mut Vec<Change<File>>,
+    rows: &DbHandle,
+    mounts: &dyn holon_filesystem::MountRegistry,
+) {
+    let mut kept = Vec::with_capacity(changes.len());
+    for change in changes.drain(..) {
+        if let Change::Deleted { id, .. } = &change {
+            match row_is_of_a_share(id, rows, mounts).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    tracing::error!(
+                        "[file cache feed] the row {id} of a missing file stays: {e:#}"
+                    );
+                    continue;
+                }
+            }
+        }
+        kept.push(change);
+    }
+    *changes = kept;
+}
+
+async fn row_is_of_a_share(
+    file: &str,
+    rows: &DbHandle,
+    mounts: &dyn holon_filesystem::MountRegistry,
+) -> anyhow::Result<bool> {
+    let params = HashMap::from([("id".to_string(), holon_api::Value::String(file.to_string()))]);
+    let found = rows
+        .query("SELECT document_id FROM file WHERE id = $id", params)
+        .await
+        .map_err(|e| anyhow::anyhow!("read the page of the row: {e}"))?;
+    match found.first().and_then(|row| row.get("document_id")) {
+        Some(holon_api::Value::String(page)) if !page.is_empty() => {
+            mounts
+                .holds_mount(&File::parse_document_id(page.as_str())?)
+                .await
+        }
+        _ => Ok(false),
     }
 }
 
@@ -513,6 +563,29 @@ impl BlockReader for CacheBlockReader {
         parent_dir: &str,
         projection: &holon_filesystem::FileProjection,
     ) -> anyhow::Result<()> {
+        if *projection == holon_filesystem::FileProjection::ended() {
+            let id = || vec![file_id.as_str().into()];
+            self.cache
+                .db_handle()
+                .transaction(vec![
+                    (
+                        "UPDATE file SET content_hash = '', document_id = NULL, \
+                         read_only_blocks = NULL, base_hash = '', exchange_inode = NULL \
+                         WHERE id = ? AND ingest_refusal IS NOT NULL"
+                            .to_string(),
+                        id(),
+                    ),
+                    (
+                        "DELETE FROM file WHERE id = ? AND ingest_refusal IS NULL".to_string(),
+                        id(),
+                    ),
+                ])
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("[CacheBlockReader] end the file row {file_id} failed: {e}")
+                })?;
+            return Ok(());
+        }
         let document_id = match &projection.document_id {
             Some(uri) => Some(File::document_id_text(uri)?),
             None => None,
@@ -1152,12 +1225,20 @@ impl Module for OrgModeModule {
                 {
                     let file_cache = resolver.resolve_async::<QueryableCache<File>>().await;
                     let mut file_rx = sync_provider.subscribe_files();
+                    let mounts = resolver
+                        .optional_resolve_async::<dyn holon_filesystem::MountRegistry>()
+                        .await;
+                    let rows = db_handle.clone();
                     tokio::spawn(async move {
                         loop {
                             match file_rx.recv().await {
                                 Ok(batch) => {
-                                    if let Err(e) = file_cache.apply_batch(&batch.inner, None).await
-                                    {
+                                    let mut changes = batch.inner;
+                                    if let Some(mounts) = &mounts {
+                                        keep_rows_of_shares(&mut changes, &rows, mounts.as_ref())
+                                            .await;
+                                    }
+                                    if let Err(e) = file_cache.apply_batch(&changes, None).await {
                                         error!("[file cache feed] apply_batch failed: {}", e);
                                     }
                                 }

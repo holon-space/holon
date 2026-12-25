@@ -806,6 +806,9 @@ impl holon_filesystem::MountRegistry for EachPageIsShared {
         let shared = self.0.load(std::sync::atomic::Ordering::SeqCst);
         Ok(shared.then_some(holon_filesystem::MountKind::PageShare))
     }
+    async fn holds_mount(&self, page: &EntityUri) -> anyhow::Result<bool> {
+        Ok(self.registered_mount(page).await?.is_some())
+    }
 }
 
 /// The headlines of each Base that Holon keeps below `root`.

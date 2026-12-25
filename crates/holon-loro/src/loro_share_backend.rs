@@ -1487,6 +1487,20 @@ impl LoroShareBackend {
         })?)
     }
 
+    /// Whether `block_id` is a registered mount or has one below it in the
+    /// global tree.
+    pub async fn holds_mount(&self, block_id: &EntityUri) -> Result<bool> {
+        if self.registered_mount(block_id.as_str()).await?.is_some() {
+            return Ok(true);
+        }
+        let collab = self.global_doc().await?;
+        Ok(collab.with_read(|doc| {
+            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+            Ok(find_tree_id_by_stable_id(doc, block_id)
+                .is_some_and(|node| !shared_tree::mounts_in_subtree(&tree, node).is_empty()))
+        })?)
+    }
+
     async fn global_doc(&self) -> Result<Arc<crate::loro_document::LoroDocument>> {
         let store = self.store.read().await;
         store

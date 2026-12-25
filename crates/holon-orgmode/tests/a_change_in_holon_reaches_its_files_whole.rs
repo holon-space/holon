@@ -5619,6 +5619,9 @@ impl WritebackDisclosure for Conditions {
         self.hear("ingest_recovered", &[path], &[], "");
         self.refused.lock().unwrap().remove(&canonical(path));
     }
+    fn shared_page_file_gone(&self, path: &Path) {
+        self.hear("shared_page_file_gone", &[path], &[], "");
+    }
     fn vault_file_emptied(&self, path: &Path, seen: &str) {
         self.hear("vault_file_emptied", &[path], &[], seen);
     }

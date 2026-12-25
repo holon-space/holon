@@ -46,6 +46,8 @@ pub struct Power {
     pub left: Arc<AtomicUsize>,
     /// So many of the next writes of a `file` row fail.
     pub rows_refused: Arc<AtomicUsize>,
+    /// The row writes that were refused so far.
+    pub rows_failed: Arc<AtomicUsize>,
 }
 
 impl Default for Power {
@@ -53,6 +55,7 @@ impl Default for Power {
         Self {
             left: Arc::new(AtomicUsize::new(usize::MAX)),
             rows_refused: Arc::default(),
+            rows_failed: Arc::default(),
         }
     }
 }
@@ -73,7 +76,10 @@ impl Power {
         let refused = self
             .rows_refused
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        anyhow::ensure!(refused.is_err(), "[double] the row is not written");
+        if refused.is_ok() {
+            self.rows_failed.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("[double] the row is not written");
+        }
         Ok(self.take()?)
     }
 }
@@ -305,7 +311,11 @@ impl BlockReader for StoreReader {
             self.clears_record_of(rows.get(file))?;
         }
         projection.take_page_from(rows.values_mut());
-        rows.insert(file.clone(), projection.clone());
+        if *projection == holon_filesystem::FileProjection::ended() {
+            rows.remove(file);
+        } else {
+            rows.insert(file.clone(), projection.clone());
+        }
         Ok(())
     }
     async fn record_file_hash(
@@ -425,9 +435,23 @@ pub struct Disclosures(
     AtomicUsize,
 );
 
+const NEXT_PROCESS: &str = "Holon starts again";
+
 impl Disclosures {
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// Holon starts again: its notices live in memory only.
+    pub fn end_with_the_process(&self) {
+        self.0.lock().unwrap().push(NEXT_PROCESS.to_string());
+    }
+
+    /// The calls of the process that runs now.
+    pub fn calls_since_the_start(&self) -> Vec<String> {
+        let mut calls = self.calls();
+        let start = calls.iter().rposition(|call| call == NEXT_PROCESS);
+        calls.split_off(start.map_or(0, |start| start + 1))
     }
 
     /// Each ambiguous-crash-write condition as `<path>: <block ids>`.
@@ -482,6 +506,10 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
         if let Some((_, text)) = save.take_if(|(file, _)| file == path) {
             std::fs::write(path, text).unwrap();
         }
+    }
+    fn shared_page_file_gone(&self, path: &std::path::Path) {
+        let mut calls = self.0.lock().unwrap();
+        calls.push(format!("no file for the share {}", path.display()));
     }
     fn vault_file_emptied(&self, path: &std::path::Path, _: &str) {
         self.0

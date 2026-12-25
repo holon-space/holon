@@ -111,6 +111,13 @@ impl ConditionKind {
                  kept in Holon and reach your peers; the file keeps what it held"
             )),
 
+            Self::SharedPageFileGone => ConditionDetail::prose(format!(
+                "{subject} is gone, so this page has no file on this device. The page is shared, \
+                 or holds a shared page: it stays in Holon and in the share, and Holon does not \
+                 write the file again. Put the file back to go on with it, or delete the page in \
+                 Holon"
+            )),
+
             Self::ShareFileHeld {
                 reason,
                 of: HeldFor::NoBase,

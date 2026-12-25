@@ -3972,6 +3972,7 @@ mod intermediate_ancestor_writeback_hole {
             fn writeback_resumed(&self, _: &std::path::Path) {}
             fn ingest_refused(&self, _: &std::path::Path, _: &str, _: &str) {}
             fn ingest_recovered(&self, _: &std::path::Path) {}
+            fn shared_page_file_gone(&self, _: &std::path::Path) {}
             fn vault_file_emptied(&self, _: &std::path::Path, _: &str) {}
             fn writeback_lossy(&self, _: &std::path::Path, _: &str) {}
             fn writeback_faithful(&self, _: &std::path::Path) {}
@@ -4112,6 +4113,7 @@ mod intermediate_ancestor_writeback_hole {
             }
             fn ingest_refused(&self, _: &std::path::Path, _: &str, _: &str) {}
             fn ingest_recovered(&self, _: &std::path::Path) {}
+            fn shared_page_file_gone(&self, _: &std::path::Path) {}
             fn vault_file_emptied(&self, _: &std::path::Path, _: &str) {}
             fn writeback_lossy(&self, _: &std::path::Path, _: &str) {}
             fn writeback_faithful(&self, _: &std::path::Path) {}
@@ -4275,6 +4277,7 @@ mod intermediate_ancestor_writeback_hole {
             fn writeback_resumed(&self, _: &std::path::Path) {}
             fn ingest_refused(&self, _: &std::path::Path, _: &str, _: &str) {}
             fn ingest_recovered(&self, _: &std::path::Path) {}
+            fn shared_page_file_gone(&self, _: &std::path::Path) {}
             fn vault_file_emptied(&self, _: &std::path::Path, _: &str) {}
             fn writeback_lossy(&self, _: &std::path::Path, _: &str) {}
             fn writeback_faithful(&self, _: &std::path::Path) {}
@@ -4570,6 +4573,7 @@ impl holon_filesystem::WritebackDisclosure for RefusalLog {
     fn ingest_recovered(&self, path: &std::path::Path) {
         self.1.lock().unwrap().push(path.to_path_buf());
     }
+    fn shared_page_file_gone(&self, _: &std::path::Path) {}
     fn vault_file_emptied(&self, _: &std::path::Path, _: &str) {}
     fn writeback_lossy(&self, _: &std::path::Path, _: &str) {}
     fn writeback_faithful(&self, _: &std::path::Path) {}

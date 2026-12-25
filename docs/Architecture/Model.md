@@ -197,6 +197,12 @@ worst case is not "LWW per field": create the container with its node
       held file, over the text that it read once; a later save stops
       it. Nothing else writes, moves or removes a held file: a new title moves
       it after the hold.
+    - **No file here.** When the file of a page that is or holds a share goes,
+      nothing is deleted and the share goes on: the component keeps the Base,
+      raises `shared-page-file-gone`, and does not write the file again. When
+      the file is back it is read against that Base, then one write brings in
+      the edits made meanwhile. Only an act in Holon deletes the page or ends
+      the share.
     - **Block share container.** The title of the container page of a block
       share is not shared content: an edit of it is refused with a warning and
       the title is rendered again; the rest of the save is ingested.

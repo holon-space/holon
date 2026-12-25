@@ -416,6 +416,15 @@ const MOUNT_SWAP_REFUSED: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const SHARED_PAGE_FILE_GONE: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Shared page has no file here",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::NextCleanIngest,
+    &[],
+);
+
 const CRASH_WRITE_AMBIGUOUS: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Check blocks an interrupted write touched",
@@ -1221,6 +1230,7 @@ impl ConditionKind {
             Self::RemovalNotAccepted { .. } => REMOVAL_NOT_ACCEPTED,
             Self::RewriteFromStoreFailed { .. } => REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => MOUNT_SWAP_REFUSED,
+            Self::SharedPageFileGone => SHARED_PAGE_FILE_GONE,
             Self::CrashWriteAmbiguous { .. } => CRASH_WRITE_AMBIGUOUS,
             Self::ContainerTitleRefused { .. } => CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld {

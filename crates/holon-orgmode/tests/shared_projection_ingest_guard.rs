@@ -268,6 +268,9 @@ impl MountRegistry for StubMountRegistry {
             .registered
             .then_some(holon_filesystem::MountKind::PageShare))
     }
+    async fn holds_mount(&self, page: &EntityUri) -> anyhow::Result<bool> {
+        Ok(self.registered_mount(page).await?.is_some())
+    }
 }
 
 /// Render a mount-page file exactly as the write-back would, so its content

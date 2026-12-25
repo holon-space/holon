@@ -58,4 +58,5 @@ them.
   write, and a row write or a flush that fails.
 - Open in holon-work#2118: the spec `ReturnedFile.tla` with a replay that is
   red on the design before the repair.
-- Open: the file of a shared page that comes back is treated as before.
+- Done in `2026-12-25-a-shared-page-leaves-the-share-when-its-file-goes`: the
+  file of a shared page.

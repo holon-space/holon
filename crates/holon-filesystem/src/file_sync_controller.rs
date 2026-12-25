@@ -1143,6 +1143,9 @@ pub struct FileSyncController {
     /// every write-back until its cause is disproven (see [`QuarantineCause`]).
     /// Keyed by the same `CanonicalPath` as `last_projection`.
     quarantined: HashMap<CanonicalPath, QuarantineCause>,
+    /// Files that went while their page is a share, or holds one. Each keeps
+    /// its base, which its next read is compared with, and gets no write.
+    away: HashSet<CanonicalPath>,
     /// Refused files back at their Base that keep their refusal, with the
     /// `OnDisk`, `Base` and `Authority` hashes of the look that said so.
     refused_at_rest: HashMap<CanonicalPath, [Option<String>; 3]>,
@@ -1469,6 +1472,7 @@ impl FileSyncController {
             in_backlog_ingest: false,
             ingest_writer: Some(IngestWriter(())),
             quarantined: HashMap::new(),
+            away: HashSet::new(),
             refused_at_rest: HashMap::new(),
             holds_ended: Vec::new(),
             readonly_rerender_skipped: HashSet::new(),
@@ -2084,7 +2088,14 @@ impl FileSyncController {
                             // claims no page.
                             let damaged =
                                 behind_store && self.is_read_only_path(canonical.as_path_buf());
-                            if let (Some(document), false) = (projection.document_id, damaged) {
+                            // The first write of this file did not land.
+                            let never_written = behind_store
+                                && !self.booted_base_hash.contains_key(&canonical)
+                                && !self.fs.exists(canonical.as_path_buf());
+                            let claims_no_page = damaged || never_written;
+                            if let (Some(document), false) =
+                                (projection.document_id, claims_no_page)
+                            {
                                 if contested_pages.contains(&document) {
                                     let row = if behind_store {
                                         RivalRow::Changed
@@ -2231,9 +2242,6 @@ impl FileSyncController {
                 continue;
             };
             let page = documents.get(row);
-            if page.is_none() && !self.booted_base_hash.contains_key(&canonical) {
-                continue;
-            }
             match self.fs.metadata(canonical.as_path_buf()).await {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 _ => continue,
@@ -2605,6 +2613,101 @@ impl FileSyncController {
         Ok(())
     }
 
+    /// Whether `page` is a share, or has one below it. A file that goes must
+    /// not delete such a page: that ends the share, and a sync before the end
+    /// carries the deletions to the other person.
+    async fn holds_a_share(&self, page: &EntityUri) -> Result<bool> {
+        match &self.mount_registry {
+            Some(registry) => registry.holds_mount(page).await,
+            None => Ok(false),
+        }
+    }
+
+    /// The file at `canonical` is gone and its page stays.
+    fn leave_away(&mut self, canonical: &CanonicalPath) {
+        // A file moved out and back has its old stamp, and is read all the
+        // same.
+        self.disk_signatures.remove(canonical);
+        if !self.away.insert(canonical.clone()) {
+            return;
+        }
+        info!(
+            "[FileSyncController] {} is gone; its page is or holds a share, so it stays",
+            canonical.as_path_buf().display()
+        );
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure.shared_page_file_gone(canonical);
+        }
+    }
+
+    fn is_home(&self, canonical: &CanonicalPath) -> bool {
+        !self.doc_home.docs_at(canonical).is_empty()
+    }
+
+    fn end_away(&mut self, canonical: &CanonicalPath) {
+        if self.away.remove(canonical) {
+            if let Some(disclosure) = &self.writeback_disclosure {
+                disclosure.file_condition_cleared(
+                    canonical,
+                    holon_conditions::ConditionKind::SHARED_PAGE_FILE_GONE,
+                );
+            }
+        }
+    }
+
+    /// The missing file whose shared page the file at `path` declares: that
+    /// file came back under this name.
+    async fn away_file_of_the_page_in(&self, path: &Path) -> Result<Option<CanonicalPath>> {
+        if self.away.is_empty() || !self.fs.exists(path) {
+            return Ok(None);
+        }
+        let text = self
+            .fs
+            .read_to_string(path)
+            .await
+            .with_context(|| format!("read the page id of {}", path.display()))?;
+        // The ingest of a text without a readable id says so itself.
+        let Ok(Some(page)) = self.adapter(path)?.doc_id_from_content(&text) else {
+            return Ok(None);
+        };
+        Ok(self
+            .away_file_of(&page)
+            .filter(|file| !self.fs.exists(file.as_path_buf())))
+    }
+
+    /// The missing file of `page`.
+    fn away_file_of(&self, page: &EntityUri) -> Option<CanonicalPath> {
+        let mut away = self.away.iter();
+        away.find(|file| self.last_projection_doc.get(*file) == Some(page))
+            .cloned()
+    }
+
+    /// A page that left Holon names no path, so the change that took it out
+    /// does not lead to its missing file.
+    async fn end_missing_files_without_a_page(&mut self) -> Result<()> {
+        let pages = self.last_projection_doc.iter();
+        let missing: Vec<(CanonicalPath, EntityUri)> = pages
+            .filter(|(file, _)| self.away.contains(*file))
+            .map(|(file, page)| (file.clone(), page.clone()))
+            .collect();
+        for (file, page) in missing {
+            let held = self.block_reader.get_block_authoritative(&page).await?;
+            if held.is_none() {
+                self.forget_file_state(&file).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The file at `canonical` is there again. The net reads nothing in when
+    /// its text is the base, so the edits made meanwhile are owed here.
+    fn file_is_back(&mut self, canonical: &CanonicalPath) {
+        self.end_away(canonical);
+        if let Some(doc) = self.net_owns(canonical) {
+            self.record_base(&doc, canonical);
+        }
+    }
+
     /// A deleted file drops the copies it held; an undone deletion that no
     /// copy file holds any more stands.
     async fn apply_standing_deletions(&mut self) -> Result<()> {
@@ -2777,6 +2880,17 @@ impl FileSyncController {
             return Ok(());
         }
 
+        if self.holds_a_share(&document_uri).await? {
+            // A held file has no projection, so only the home of its page says
+            // that the file moved there.
+            let home = self.doc_home.get(&document_uri).cloned();
+            if let Some(home) = home.filter(|h| h != canonical && self.fs.exists(h.as_path_buf())) {
+                return Box::pin(self.on_file_renamed(path, home.as_path_buf())).await;
+            }
+            self.leave_away(canonical);
+            return Ok(());
+        }
+
         // Deleting the file releases every block in it: the files holding
         // copies adopt theirs before the cascade, and the user's deletion is
         // their choice where a copy and the store were edited apart.
@@ -2803,14 +2917,12 @@ impl FileSyncController {
         // A deletion that fails half-way leaves a part of the page: a file that
         // is back by then is compared with the store. The path stays tracked,
         // so a poll tries again.
-        if !self.is_share_file(canonical).await? {
-            self.last_projection
-                .insert(canonical.clone(), String::new());
-            self.last_projection_hash.remove(canonical);
-            self.base_source.remove(canonical);
-            self.disk_signatures.remove(canonical);
-            self.base_is_empty(&document_uri);
-        }
+        self.last_projection
+            .insert(canonical.clone(), String::new());
+        self.last_projection_hash.remove(canonical);
+        self.base_source.remove(canonical);
+        self.disk_signatures.remove(canonical);
+        self.base_is_empty(&document_uri);
         info!(
             "[FileSyncController] File deleted externally: {} — cascade-deleting document {} ({} \
              blocks; authority: {authority})",
@@ -3818,8 +3930,9 @@ impl FileSyncController {
     /// End the open write and the recorded base of a path whose file goes, so
     /// that a later file there is a new one: with the old base, each of its
     /// lines reads as deleted in Holon. An open exchange keeps its base, as in
-    /// `FileProjection::take_page_from`, and so does the file of a share, which
-    /// is held without one.
+    /// `FileProjection::take_page_from`, and so does the file of a share: when
+    /// it is back, its lines are compared with that base, and without one they
+    /// would undo what the other person changed since.
     async fn end_base(&mut self, canonical: &CanonicalPath) -> Result<()> {
         self.drop_open_write(canonical).await?;
         if self.open_exchanges.contains_key(canonical) || self.is_share_file(canonical).await? {
@@ -3834,13 +3947,7 @@ impl FileSyncController {
             )
         })?;
         let (file_uri, name, parent_dir) = file_row_identity(rel_path);
-        let ended = crate::sync_ports::FileProjection {
-            content_hash: String::new(),
-            base_hash: String::new(),
-            document_id: None,
-            read_only_blocks: Vec::new(),
-            exchange_inode: None,
-        };
+        let ended = crate::sync_ports::FileProjection::ended();
         self.block_reader
             .persist_file_projection(&file_uri, &name, &parent_dir, &ended)
             .await
@@ -3956,6 +4063,7 @@ impl FileSyncController {
         // A deleted file must not leave a stale ingest-quarantine entry: if the
         // same path reappears it starts un-quarantined (fresh discovery).
         self.ingest_quarantine.remove(canonical);
+        self.end_away(canonical);
         self.quarantined.remove(canonical);
         self.quarantine_skip_logged
             .lock()
@@ -4042,6 +4150,7 @@ impl FileSyncController {
         if let Some(v) = self.seed_pristine.remove(from) {
             self.seed_pristine.insert(to.clone(), v);
         }
+        self.end_away(from);
         if let Some(cause) = self.quarantined.remove(from) {
             self.quarantined.insert(to.clone(), cause);
         }
@@ -4242,6 +4351,15 @@ impl FileSyncController {
     /// and ingests it when its bytes left the base.
     pub async fn on_file_changed(&mut self, path: &Path) -> Result<IngestOutcome> {
         let canonical = CanonicalPath::new(path);
+        if self.away.contains(&canonical) && self.fs.exists(path) {
+            self.file_is_back(&canonical);
+        }
+        if let Some(from) = self.away_file_of_the_page_in(path).await? {
+            Box::pin(self.on_file_renamed(from.as_path_buf(), path)).await?;
+            self.file_is_back(&canonical);
+            // A read of a half-written file can have held its text.
+            self.reread_if_held(&canonical);
+        }
         self.end_exchange_at_a_read(path).await;
         // Stamped before the read, as the poll does, so the next poll skips
         // bytes this ingest already read. A waiting file was stamped before
@@ -5419,7 +5537,7 @@ impl FileSyncController {
             self.released = released;
             for adopter in adopters {
                 let adopter_path = adopter.as_path_buf().clone();
-                match Box::pin(self.ingest_file(&adopter_path)).await {
+                match self.ingest_file(&adopter_path).await {
                     Ok(IngestOutcome::Ingested) => {
                         self.settle_ingest(&adopter, &IngestOutcome::Ingested)
                             .await?
@@ -7105,11 +7223,21 @@ impl FileSyncController {
         Ok(copy)
     }
 
+    /// Boxed: each caller of an ingest would hold its large future in its own
+    /// frame, and a debug build then has no room on a 2 MiB thread.
+    fn ingest_file<'a>(
+        &'a mut self,
+        path: &'a Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IngestOutcome>> + Send + 'a>>
+    {
+        Box::pin(self.ingest_file_unboxed(path))
+    }
+
     /// Echo suppression: if disk content matches last_projection, skip.
     /// Otherwise, diff against last_projection to compute create/update/delete
     /// ops.
     #[tracing::instrument(skip(self), name = "org.ingest_file", fields(path = %path.display()))]
-    async fn ingest_file(&mut self, path: &Path) -> Result<IngestOutcome> {
+    async fn ingest_file_unboxed(&mut self, path: &Path) -> Result<IngestOutcome> {
         // Model.md invariant 11: skip (only) a byte-syncer conflict artifact
         // that appears at runtime — ingesting it would create a duplicate-ID
         // document. Disclosed, never silent; normal files are unaffected.
@@ -7983,7 +8111,8 @@ impl FileSyncController {
                     path.display(),
                     holder.as_path_buf().display(),
                 );
-                let outcome = Box::pin(self.ingest_file(holder.as_path_buf()))
+                let outcome = self
+                    .ingest_file(holder.as_path_buf())
                     .await
                     .with_context(|| {
                         format!(
@@ -11433,13 +11562,12 @@ impl FileSyncController {
                         .owner_deleted = true;
                     for file in files {
                         let path = file.as_path_buf().clone();
-                        let outcome =
-                            Box::pin(self.ingest_file(&path)).await.with_context(|| {
-                                format!(
-                                    "ingest {} to bring back block {id}, deleted in Holon",
-                                    path.display()
-                                )
-                            })?;
+                        let outcome = self.ingest_file(&path).await.with_context(|| {
+                            format!(
+                                "ingest {} to bring back block {id}, deleted in Holon",
+                                path.display()
+                            )
+                        })?;
                         self.settle_ingest(&file, &outcome).await?;
                         if !matches!(outcome, IngestOutcome::Ingested) {
                             tracing::warn!(
@@ -11952,6 +12080,13 @@ impl FileSyncController {
             // dominated idle CPU before this).
             let meta = match self.fs.metadata(&path).await {
                 Ok(m) => m,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && self.away.contains(&canonical)
+                        && self.is_home(&canonical) =>
+                {
+                    continue;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // Backstop for a deletion the event watcher missed: a
                     // tracked file vanished — cascade-delete its document
@@ -12172,6 +12307,7 @@ impl FileSyncController {
         &mut self,
         sanctioned_removals: &HashSet<String>,
     ) -> Result<()> {
+        self.end_missing_files_without_a_page().await?;
         let keys: Vec<CanonicalPath> = self.last_projection.keys().cloned().collect();
 
         for canonical in keys {
@@ -12184,6 +12320,10 @@ impl FileSyncController {
             })?;
             let Some(mut disk_content) = basis.content.clone() else {
                 debug!("[re_render_all_tracked] File deleted: {}", path.display(),);
+                if self.away.contains(&canonical) {
+                    let page = self.last_projection_doc.get(&canonical).cloned();
+                    self.write_owed.extend(page);
+                }
                 continue;
             };
             let last = self
@@ -13825,6 +13965,8 @@ impl FileSyncController {
     /// `store_edit` is false for an ingest's normalization: it writes back what
     /// the file already held, so a share inlined there is not disclosed.
     ///
+    /// The file of a share that went is not written again either.
+    ///
     /// A page whose file is held is written by the exit of the hold only
     /// ([`write_page_file`](Self::write_page_file)): not to that file, and not
     /// to another name, which would give the page a second file.
@@ -13838,6 +13980,28 @@ impl FileSyncController {
     ) -> Result<ProjectionWrite> {
         let homes = self.prior_page_homes(doc_id).await?;
         if homes.iter().any(|home| self.is_held(home.as_path())) {
+            return Ok(ProjectionWrite::Held);
+        }
+        // The file went while Holon was closed, or no event told of it yet. The
+        // page can have another name since, so `vault_path` is not asked.
+        if basis.content.is_none() && self.holds_a_share(doc_id).await? {
+            let gone: Vec<CanonicalPath> = self
+                .last_projection_doc
+                .iter()
+                .filter(|(file, page)| *page == doc_id && !self.fs.exists(file.as_path_buf()))
+                .map(|(file, _)| file.clone())
+                .collect();
+            for file in &gone {
+                self.leave_away(file);
+            }
+            if !gone.is_empty() {
+                self.write_owed.insert(doc_id.clone());
+                return Ok(ProjectionWrite::Held);
+            }
+        }
+        let away = |home: &VaultPath| self.away.contains(&CanonicalPath::new(home.as_path()));
+        if away(vault_path) || homes.iter().any(away) {
+            self.write_owed.insert(doc_id.clone());
             return Ok(ProjectionWrite::Held);
         }
         self.write_page_file(doc_id, vault_path, basis, rendered, store_edit)
@@ -13985,6 +14149,8 @@ impl FileSyncController {
                 )
             });
         }
+        #[cfg(feature = "crash-injection")]
+        crate::crash_injection::reached("before_write_back");
         self.open_exchanges.insert(
             canonical.clone(),
             OpenExchange {
@@ -14512,7 +14678,7 @@ enum ProjectionWrite {
     SkippedReadOnly,
     /// A share mount file was not written: no atomic exchange here.
     SwapRefused,
-    /// The page's file is held.
+    /// The page's file is held, or it went and the page is or holds a share.
     Held,
 }
 

@@ -145,6 +145,12 @@ pub enum ConditionKind {
     ///
     /// All-clear: the next write of that file by an exchange.
     MountSwapRefused { cause: String },
+    /// The file of a page that is or holds a share is gone from the vault. The
+    /// page and the share stay, and Holon does not write the file again.
+    /// `subject` is the file.
+    ///
+    /// All-clear: the file is read again, or the page is deleted in Holon.
+    SharedPageFileGone,
     /// A crash left Holon's write of an ordinary file open, and each block in
     /// `blocks` was changed by that write and edited since. Holon cannot tell
     /// whether its write landed, so the boot read the file's text of those
@@ -972,6 +978,7 @@ impl ConditionKind {
     pub const REMOVAL_NOT_ACCEPTED: &'static str = "removal-not-accepted";
     pub const REWRITE_FROM_STORE_FAILED: &'static str = "rewrite-from-store-failed";
     pub const MOUNT_SWAP_REFUSED: &'static str = "mount-swap-refused";
+    pub const SHARED_PAGE_FILE_GONE: &'static str = "shared-page-file-gone";
     pub const CRASH_WRITE_AMBIGUOUS: &'static str = "crash-write-ambiguous";
     pub const CONTAINER_TITLE_REFUSED: &'static str = "container-title-refused";
     pub const SHARE_FILE_HELD: &'static str = "share-file-held";
@@ -1078,6 +1085,7 @@ impl ConditionKind {
             Self::RemovalNotAccepted { .. } => Self::REMOVAL_NOT_ACCEPTED,
             Self::RewriteFromStoreFailed { .. } => Self::REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => Self::MOUNT_SWAP_REFUSED,
+            Self::SharedPageFileGone => Self::SHARED_PAGE_FILE_GONE,
             Self::CrashWriteAmbiguous { .. } => Self::CRASH_WRITE_AMBIGUOUS,
             Self::ContainerTitleRefused { .. } => Self::CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld { .. } => Self::SHARE_FILE_HELD,
