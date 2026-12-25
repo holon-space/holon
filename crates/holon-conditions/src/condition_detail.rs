@@ -458,8 +458,8 @@ impl ConditionKind {
 
             Self::BearerTicketEnrollment { peer } => ConditionDetail::prose(format!(
                 "peer {peer} joined by presenting the share ticket. Anyone the ticket was \
-                 forwarded to could have joined instead. If that was not intended, revoke the \
-                 peer. {UNSHARING_DELETES}"
+                 forwarded to could have joined instead. The share works as before. \
+                 {UNSHARING_DELETES}"
             )),
 
             Self::PeerUpdateRefused { peer, error } => ConditionDetail::with_body(
