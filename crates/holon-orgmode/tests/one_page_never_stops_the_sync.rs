@@ -177,6 +177,8 @@ const POLLS: usize = 4;
 /// The reads one step may take; a pass that repeats itself takes more.
 const MOST_READS: usize = 500;
 
+type AtRead = Box<dyn Fn(&Path) + Send>;
+
 /// The real files, with a count of the page texts Holon read.
 #[derive(Default)]
 pub(crate) struct CountedReads {
@@ -191,7 +193,7 @@ pub(crate) struct CountedReads {
     /// The file that the disk takes no write of.
     disk_full: Mutex<Option<PathBuf>>,
     /// Runs before each read of a file.
-    at_read: Mutex<Option<Box<dyn Fn(&Path) + Send>>>,
+    at_read: Mutex<Option<AtRead>>,
 }
 
 impl CountedReads {
@@ -386,10 +388,6 @@ struct Page {
     undo: Block,
     /// The readable texts the user saved since the page is a line.
     saved_as_line: Vec<String>,
-    /// The start of Holon in which it last took a new text of the file.
-    taken_in: usize,
-    /// The text the file had after the last start of Holon.
-    at_start: String,
     /// The last new name of the file was reported as [`OldName::Removed`].
     old_name_removed: bool,
     /// The start of Holon in which such a new name came with a text that has
@@ -693,7 +691,6 @@ impl Page {
             }
             return;
         }
-        self.taken_in = self.fs.starts();
         let in_holon = v.store.lock().unwrap()[&self.child()].content.clone();
         if self.words == self.base {
             self.words = words(w);
@@ -1060,7 +1057,6 @@ impl Page {
         );
         self.words = saved;
         self.base = self.words.clone();
-        self.taken_in = self.fs.starts();
     }
 
     async fn make_line(&mut self, v: &mut Vault) {
@@ -1557,9 +1553,8 @@ async fn reads_nothing_again(v: &mut Vault, fs: &CountedReads) {
     assert_eq!(fs.count(), known, "Holon reads an unchanged file again");
 }
 
-/// `leave_out_known_loss`: no step of the condition of
-/// `a_file_moved_after_a_restart_keeps_its_line`, of
-/// `a_file_moved_while_an_edit_waits_keeps_the_edit`, of
+/// `leave_out_known_loss`: no step that [`known_red`] names, and none of the
+/// condition of
 /// `a_line_copied_before_the_new_name_comes_again_is_kept` or of
 /// `a_start_makes_no_second_file_for_a_page`.
 async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
@@ -1589,8 +1584,6 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
             base: String::new(),
             undo: row,
             saved_as_line: Vec::new(),
-            taken_in: 0,
-            at_start: String::new(),
             old_name_removed: false,
             cut_in: None,
         };
@@ -1633,11 +1626,6 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 }
                 Step::SaveUnderNewName(p, ..)
                     if pages[p].on_disk.is_empty() || pages[p].foreign => {}
-                Step::SaveUnderNewName(p, _, OldName::GoneThenMoved)
-                    if leave_out_known_loss
-                        && (pages[p].taken_in != fs.starts()
-                            || pages[p].on_disk == pages[p].at_start
-                            || pages[p].owes && !pages[p].is_line) => {}
                 Step::SaveUnderNewName(p, w, old) => {
                     pages[p].save_under_new_name(&mut v, p, w, old).await
                 }
@@ -1694,7 +1682,6 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
         .await;
         if fs.starts() != starts {
             for page in &mut pages {
-                page.at_start = page.on_disk.clone();
                 page.owed_as_line = false;
                 // A start compares its render of the page with the Base.
                 page.unconfirmed = false;
@@ -1718,6 +1705,9 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
 ///   page yet.
 /// - #2439: the page became a line while its edit waited, and the user saved
 ///   the words that the file had before.
+///
+/// #2405: the page has an edit that waits, and the watcher says that its old
+/// file is gone before it reports the new name.
 ///
 /// The others are a start at which one file gives no answer, in one of four
 /// states:
@@ -1743,6 +1733,12 @@ fn known_red(v: &Vault, fs: &CountedReads, pages: &[Page], steps: &[Step]) -> Op
             } else {
                 None
             };
+        }
+        Step::SaveUnderNewName(p, _, OldName::GoneThenMoved) => {
+            let page = &pages[p];
+            let edit_waits = page.owes && !page.is_line;
+            let has_step = !page.foreign && !page.on_disk.is_empty();
+            return (edit_waits && has_step).then_some("#2405");
         }
         Step::SavedWhileClosed(p, text, fails) => (p, matches!(text, Text::Line(_)), fails),
         Step::EditUnanswered(p, _, Some(fails)) => (p, true, fails),
@@ -2345,7 +2341,6 @@ fn a_file_moved_after_a_save_a_line_and_a_page_keeps_its_line() {
 /// Holon took no text of the page since its start when the watcher says that
 /// the old file is gone, then reports the move.
 #[test]
-#[ignore = "known red: #2397"]
 fn a_file_moved_after_a_restart_keeps_its_line() {
     for words in [0, 2] {
         check(&[
@@ -2372,7 +2367,6 @@ fn a_file_moved_while_an_edit_waits_keeps_the_edit() {
 /// The same when Holon took a text since its start, and the file has the text
 /// of the start again.
 #[test]
-#[ignore = "known red: #2397"]
 fn a_file_moved_with_the_text_of_the_start_keeps_its_line() {
     check(&[
         Step::Restart,
@@ -2384,7 +2378,6 @@ fn a_file_moved_with_the_text_of_the_start_keeps_its_line() {
 
 /// The same when the page was a line since the start, and its file was saved.
 #[test]
-#[ignore = "known red: #2397"]
 fn a_file_moved_after_a_restart_and_a_line_keeps_its_line() {
     for words in [0, 2] {
         check(&[
