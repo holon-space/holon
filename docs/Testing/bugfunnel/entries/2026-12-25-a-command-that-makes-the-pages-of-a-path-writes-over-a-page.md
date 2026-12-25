@@ -15,7 +15,7 @@ summary: >-
 Found by the verifier of #2352, by reading the code and with three tests, not
 by a person. Card: #2406.
 
-The path `Area/Sub` names two pages that the command makes when they are
+A path of "Area" and "Sub" names two pages that the command makes when they are
 missing. Two pages count as missing although they hold a text:
 
 - a page with a blank first line and a text below it;
