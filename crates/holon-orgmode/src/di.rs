@@ -367,6 +367,8 @@ pub struct OrgSyncIdleSignal {
     /// Requests to the watch loop to drop its ingest writer. Set once, at
     /// wiring; unset in a container whose loop is never built.
     backlog_seal: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<BacklogSealRequest>>,
+    /// Set at wiring when the user has a command after a file write.
+    post_write_command: std::sync::OnceLock<holon_filesystem::post_write_command::PostWriteCommand>,
 }
 
 const FOLD_RUNNING: &str = "the home_by fold is running";
@@ -436,6 +438,7 @@ impl OrgSyncIdleSignal {
             bulk_pending: std::sync::atomic::AtomicBool::new(false),
             writeback_fold: std::sync::OnceLock::new(),
             backlog_seal: std::sync::OnceLock::new(),
+            post_write_command: std::sync::OnceLock::new(),
             queued_renders: Arc::new(QueuedRenders::default()),
             writeback_feed: Arc::default(),
             writeback_net: holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
@@ -455,6 +458,13 @@ impl OrgSyncIdleSignal {
     /// Resolves at the next pass end or loop progress.
     pub fn progressed(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
+    }
+
+    /// The user's command after a file write, if there is one.
+    pub fn post_write_command(
+        &self,
+    ) -> Option<&holon_filesystem::post_write_command::PostWriteCommand> {
+        self.post_write_command.get()
     }
 
     /// The per-file write-back net the controller drives.
@@ -1116,9 +1126,6 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                     clock,
                 )
                 .with_seed_assets(&config.seed_assets);
-                if let Some(hook_cmd) = config.post_write_hook.clone() {
-                    controller = controller.with_post_write_hook(hook_cmd);
-                }
                 if let Some(downstream) = downstream {
                     controller = controller.with_downstream_projection(downstream);
                 }
@@ -1150,6 +1157,18 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                 // edits stop reaching disk while everything else keeps working.
                 if let Some(disclosure) = writeback_disclosure.clone() {
                     controller = controller.with_writeback_disclosure(disclosure);
+                }
+                if let Some(command) = config.post_write_hook.clone() {
+                    let command = holon_filesystem::post_write_command::PostWriteCommand::new(
+                        command,
+                        config.root_directory.clone(),
+                        writeback_disclosure.clone(),
+                    );
+                    idle_signal
+                        .post_write_command
+                        .set(command.clone())
+                        .unwrap_or_else(|_| panic!("the controller is built once per container"));
+                    controller = controller.with_post_write_command(command);
                 }
                 controller = controller.with_writeback_net(idle_signal.writeback_net.clone());
 

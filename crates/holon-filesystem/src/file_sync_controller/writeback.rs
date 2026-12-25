@@ -1238,4 +1238,4 @@ impl FileSyncController {
 }
 
 #[cfg(test)]
-mod disk_generation_tests;
+pub(super) mod disk_generation_tests;

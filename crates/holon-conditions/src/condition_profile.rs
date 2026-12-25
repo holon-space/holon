@@ -148,6 +148,7 @@ pub enum ClearingEvent {
     RewriteFromStore,
     GoHome,
     MountFileSwap,
+    PostWriteCommand,
 }
 
 /// The named moment that clears a condition.
@@ -418,6 +419,15 @@ const MOUNT_SWAP_REFUSED: ConditionProfile = ConditionProfile::new(
     icons::BLOCKED,
     ConditionPlacement::Toast,
     AllClear::NextSuccessOf(ClearingEvent::MountFileSwap),
+    &[],
+);
+
+const POST_WRITE_COMMAND_FAILED: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Command after a file write failed",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::NextSuccessOf(ClearingEvent::PostWriteCommand),
     &[],
 );
 
@@ -1253,6 +1263,7 @@ impl ConditionKind {
             Self::RemovalNotAccepted { .. } => REMOVAL_NOT_ACCEPTED,
             Self::RewriteFromStoreFailed { .. } => REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => MOUNT_SWAP_REFUSED,
+            Self::PostWriteCommandFailed { .. } => POST_WRITE_COMMAND_FAILED,
             Self::CrashWriteAmbiguous { .. } => CRASH_WRITE_AMBIGUOUS,
             Self::ContainerTitleRefused { .. } => CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld {

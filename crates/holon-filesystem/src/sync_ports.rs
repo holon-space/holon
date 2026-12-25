@@ -732,6 +732,14 @@ pub trait WritebackDisclosure: Send + Sync {
     // contract.
     fn mount_swap_refused(&self, _path: &Path, _cause: &str) {}
 
+    /// Signal that the user's `command` after a file write in the vault `root`
+    /// failed or runs for very long; `cause` says which. Keyed by `root`.
+    /// Lifted by [`file_condition_cleared`](Self::file_condition_cleared) at
+    /// the next run that succeeds.
+    // ALLOW(unused_param): trait default; the names document the override's
+    // contract.
+    fn post_write_command_failed(&self, _root: &Path, _command: &str, _cause: &str) {}
+
     /// Signal that a crash left Holon's write of `path` open, and each block
     /// in `blocks` was changed by that write and edited since: the boot read
     /// the file's text of them against what the file held before the write.

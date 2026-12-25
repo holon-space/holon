@@ -770,6 +770,16 @@ impl holon_filesystem::WritebackDisclosure for WritebackDegradedDisclosure {
         });
     }
 
+    fn post_write_command_failed(&self, root: &Path, command: &str, cause: &str) {
+        self.bus.emit(holon_conditions::Condition {
+            subject: file_subject(root),
+            reason: holon_conditions::ConditionKind::PostWriteCommandFailed {
+                command: command.to_string(),
+                cause: cause.to_string(),
+            },
+        });
+    }
+
     fn crash_write_ambiguous(&self, path: &Path, blocks: &[holon_api::EntityUri]) {
         self.bus.emit(holon_conditions::Condition {
             subject: file_subject(path),

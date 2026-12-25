@@ -68,6 +68,7 @@ holon-net.workspace = true
 holon-org-format.workspace = true
 proptest.workspace = true
 serde_yaml.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 # `io-util`/`net`: the shopping tests drive the real `rest` transport against a
 # hand-rolled local mock HTTP server, so no HTTP-server dependency is pulled in.

@@ -319,6 +319,14 @@ async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result
     let stopped = and_step(stopped, stop_share_workers(injector, teardown).await);
     let stopped = and_step(stopped, checkpoint_document(injector, teardown).await);
     let stopped = and_step(stopped, close_storage_actor(injector).await);
+    // The watchers above were the last writers. The command writes the vault,
+    // so the vault is still held here.
+    #[cfg(not(target_arch = "wasm32"))]
+    let stopped = match teardown {
+        Teardown::Quit => and_step(stopped, finish_post_write_command(injector, &vault).await),
+        #[cfg(feature = "crash-injection")]
+        Teardown::Kill => stopped,
+    };
     // Last, so the next writer may take the vault. A watcher that the error
     // names as stuck can still write it until the process ends.
     #[cfg(not(target_arch = "wasm32"))]
@@ -330,6 +338,27 @@ async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result
         tracing::info!("session shut down");
     }
     stopped
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn finish_post_write_command(
+    injector: &fluxdi::Injector,
+    vault: &crate::vault_lock::SessionVault,
+) -> Result<()> {
+    if matches!(vault, crate::vault_lock::SessionVault::Absent) {
+        return Ok(());
+    }
+    let idle = injector
+        .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
+        .map_err(|e| {
+            anyhow::anyhow!("shutdown: the org write-back idle signal does not resolve: {e}")
+        })?;
+    if let Some(command) = idle.post_write_command() {
+        command
+            .finish(holon_filesystem::post_write_command::QUIT_WAITS)
+            .await;
+    }
+    Ok(())
 }
 
 /// `stopped` and then `step`. A failure is in the log at once, because a later

@@ -34,7 +34,7 @@ planted-faults.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 # Native-only adapters: RealFileSystem (tokio::fs + gitignore-aware scan),
-# NotifyWatcher (notify), FileSyncController's post-write hook (tokio::process).
+# NotifyWatcher (notify), the command after a file write (tokio::process).
 # tokio refuses fs/process on wasm targets; the wasm surface of this crate is
 # the port traits + sync base store only (see lib.rs cfg gates).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -42,6 +42,7 @@ tokio = { workspace = true, features = ["fs", "process", "rt", "sync", "time"] }
 holon-net.workspace = true
 holon-net-shell.workspace = true
 ignore.workspace = true
+tempfile.workspace = true
 notify = "8.0"
 
 [target.'cfg(unix)'.dependencies]
@@ -49,6 +50,5 @@ libc = "0.2"
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 tracing-subscriber.workspace = true
