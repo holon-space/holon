@@ -12,7 +12,6 @@
 //! property or for an undo.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use holon_api::EntityName;
 use holon_api::OpOrigin;
@@ -375,18 +374,6 @@ async fn history(engine: &BackendEngine) -> Vec<[String; 3]> {
         .collect()
 }
 
-/// A person clicks the state they see, and the screen shows the SQL row.
-async fn until_the_person_sees(engine: &BackendEngine, doc: &Doc) {
-    let seen = async {
-        while projected(engine).await.as_ref() != Some(doc) {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), seen)
-        .await
-        .unwrap_or_else(|_| panic!("the row never showed {doc:?}"));
-}
-
 /// Runs `steps` on [`BLOCK`]; `read` gives the block as its store holds it.
 pub async fn undo_takes_back_own_steps(
     engine: &BackendEngine,
@@ -404,7 +391,6 @@ pub async fn undo_takes_back_own_steps(
         let before = model.doc.clone();
         let outcomes = match step {
             Step::Click => {
-                until_the_person_sees(engine, &model.doc).await;
                 let next = next_keyword(model.doc.state.as_string());
                 write(engine, "cycle_task_state", &[], OpOrigin::User).await;
                 model.person_writes(Field::State, next.into(), None);

@@ -22,6 +22,6 @@ summary: >-
 - Does the failing path run in the keystone: yes, but each keystone step waits until the row has settled, so no undo meets the lag
 
 ## Remedy
-- The reader takes the id, the parent, the text and the properties of a block from `WriteAuthorityReads`, the store that accepted the write
+- The reader takes the id, the parent, the text (#2366) and the properties of a block from `WriteAuthorityReads`, the store that accepted the write
 - `an_undo_does_not_depend_on_the_row_that_lags` puts the old row back by hand before each undo, so the lag is forced
 - A spec does not pay off: the undo has one reader now, and it does not depend on the projection
