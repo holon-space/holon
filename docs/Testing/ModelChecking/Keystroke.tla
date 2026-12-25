@@ -548,9 +548,10 @@ Next ==
 \* order. DeliverEcho, DeliverPanel: the LiveData row signal and the views'
 \* spawned loops. FollowFocus, ApplyStrip, ApplyDetachedCreate: the
 \* foreground tasks that run them. Answer: whoever waits for an answer polls
-\* every write on its way (typed_writes/queue.rs:WriteQueue::drive), so each
-\* block has its own fairness. The user, the external writer and a refusal
-\* get none.
+\* every write on its way
+\* (crates/holon-frontend/src/typed_writes/queue.rs:WriteQueue::drive), so
+\* each block has its own fairness. The user, the external writer and a
+\* refusal get none.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Apply) /\ WF_vars(DeliverEcho) /\ WF_vars(DeliverPanel)
