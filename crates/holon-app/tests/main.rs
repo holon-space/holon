@@ -21,6 +21,7 @@ mod file_row_document_id;
 mod file_sync_text_merge_keeps_deletes;
 mod fresh_db_boot_seed_smoke;
 mod guard_resolve_fails_loud_in_the_app;
+mod held_deletion;
 mod home_profile_lookup_latency;
 mod in_memory_secret_backend_boot;
 mod ingest_refusals_group_by_format;

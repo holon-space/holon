@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +38,9 @@ use holon_loro::share_credentials::ShareCredentials;
 use holon_loro::share_identity::IdentitySlot;
 use holon_loro::shared_tree::SharedTreeId;
 use holon_loro::shared_tree::SharedTreeStore;
+
+use crate::held_deletion::Hold;
+use crate::held_deletion::HoldingOrdering;
 
 const PAGE: &str = "block:notes-page";
 const INBOX: &str = "block:own-inbox";
@@ -97,6 +101,11 @@ enum Step {
     GoesWhileTyping,
     RestartThenGoes,
     GoesRestartBack,
+    /// Holon stands still after the first line it deletes, the devices sync,
+    /// and Holon goes on.
+    GoesWithASyncInside,
+    /// The control of the step above: it stands still, and nothing syncs.
+    GoesWithAStop,
 }
 
 struct Device {
@@ -109,6 +118,7 @@ struct Device {
 struct Booted {
     engine: Arc<holon::api::BackendEngine>,
     injector: fluxdi::Injector,
+    hold: Arc<Hold>,
     notices: holon_conditions::ConditionSubscription,
     _session: Arc<holon_frontend::FrontendSession>,
 }
@@ -143,6 +153,8 @@ impl Device {
         let notices = bus.subscribe();
         // One in-memory keychain per folder, which a restart finds again.
         let namespace = self.dir.to_string_lossy().to_string();
+        let hold = Arc::new(Hold::default());
+        let held = hold.clone();
         let (session, engine, injector) = holon_app::new_from_config_with_di(
             HolonConfig {
                 db_path: Some(state.join("holon.db")),
@@ -169,7 +181,7 @@ impl Device {
                         Arc::new(holon_secrets::DeviceKeychain(keys.clone()))
                     }),
                 );
-                Ok(())
+                HoldingOrdering::wrap_in(injector, held)
             },
             |injector| injector.clone(),
         )
@@ -188,6 +200,7 @@ impl Device {
         self.app = Some(Booted {
             engine,
             injector,
+            hold,
             notices,
             _session: session,
         });
@@ -269,6 +282,18 @@ impl Device {
         rows.iter()
             .map(|row| (field(row, "id"), field(row, "content")))
             .collect()
+    }
+
+    /// The page that Holon made on this device around a shared block.
+    async fn page_around(&self, block: &str) -> String {
+        let sql = format!("SELECT parent_id FROM block_raw WHERE id = '{block}'");
+        let engine = &self.app().engine;
+        let rows = engine
+            .execute_query(sql, HashMap::new(), None)
+            .await
+            .expect("read the parent");
+        let parent = rows[0].get("parent_id").and_then(|v| v.as_string());
+        parent.expect("a parent").to_string()
     }
 
     fn files(&self) -> BTreeMap<PathBuf, String> {
@@ -425,13 +450,14 @@ async fn exchange(a: &Device, b: &Device, tree: &SharedTreeId) -> String {
     dials
 }
 
-async fn lines_stay(shared: Shared, recipients_file: bool, step: Step, more: usize) {
-    let root = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(root.path())
-        .map(|p| (root, p))
-        .unwrap();
-    let mut a = Device::new(&root.1, "a", "Notes.org", &notes_org(more)).await;
-    let mut b = Device::new(&root.1, "b", "Inbox.org", INBOX_ORG).await;
+/// Two devices that share `shared`, and what each of them holds of it.
+async fn devices_with_a_share(
+    root: &Path,
+    shared: Shared,
+    more: usize,
+) -> (Device, Device, SharedTreeId, Held) {
+    let a = Device::new(root, "a", "Notes.org", &notes_org(more)).await;
+    let b = Device::new(root, "b", "Inbox.org", INBOX_ORG).await;
     let lines = &shared.lines(more);
 
     let answer = a
@@ -469,6 +495,14 @@ async fn lines_stay(shared: Shared, recipients_file: bool, step: Step, more: usi
         on_a && a.rows().await["block:note-2"] == "Edited on B",
         "PRECONDITION: an edit on B is on A"
     );
+    (a, b, tree, whole)
+}
+
+async fn lines_stay(shared: Shared, recipients_file: bool, step: Step, more: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (mut a, mut b, tree, whole) = devices_with_a_share(&root, shared, more).await;
+    let lines = &shared.lines(more);
 
     let near = if recipients_file { &mut b } else { &mut a };
     if step == Step::RestartThenGoes {
@@ -500,7 +534,24 @@ async fn lines_stay(shared: Shared, recipients_file: bool, step: Step, more: usi
         if step == Step::Stays {
             return "never".to_string();
         }
+        let stops = matches!(step, Step::GoesWithASyncInside | Step::GoesWithAStop);
+        if stops {
+            near.app().hold.arm();
+        }
         std::fs::remove_file(&file).unwrap();
+        if stops {
+            tokio::time::timeout(HANG, near.app().hold.reached())
+                .await
+                .expect("PRECONDITION: Holon deletes a line");
+            if step == Step::GoesWithASyncInside {
+                let reached = near.dial(&tree).await;
+                assert_eq!(
+                    reached, "1",
+                    "PRECONDITION: the sync reaches the other device"
+                );
+            }
+            near.app().hold.release();
+        }
         let began = Instant::now();
         while near.rows().await.contains_key("block:note-1") {
             if began.elapsed() > Duration::from_secs(20) {
@@ -585,12 +636,109 @@ async fn lines_stay(shared: Shared, recipients_file: bool, step: Step, more: usi
 }
 
 fn check(shared: Shared, recipients_file: bool, step: Step, more: usize) {
+    run(lines_stay(shared, recipients_file, step, more));
+}
+
+fn run(test: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .unwrap()
-        .block_on(lines_stay(shared, recipients_file, step, more));
+        .block_on(test);
+}
+
+/// A person deletes the shared page in Holon on one device while the other
+/// person types. The lines go here, and not one deletion goes into the shared
+/// document.
+async fn a_delete_in_holon_stays_here(shared: Shared, recipient_deletes: bool, more: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (a, b, tree, whole) = devices_with_a_share(&root, shared, more).await;
+    let lines = &shared.lines(more);
+    let (near, far) = if recipient_deletes {
+        (&b, &a)
+    } else {
+        (&a, &b)
+    };
+    near.quiet().await;
+    let trees = (*near.app().injector.resolve::<Arc<SharedTreeSyncManager>>()).clone();
+    let document = trees.get_doc(&tree).expect("the shared document");
+    let in_document = || {
+        holon_loro::loro_backend::snapshot_blocks_from_doc(&document)
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let before = in_document();
+    let page = match shared {
+        Shared::Page => PAGE.to_string(),
+        Shared::Block => near.page_around("block:note-1").await,
+    };
+
+    let deleted = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let arrived = near.rows().await["block:note-2"].clone();
+        assert!(
+            arrived.starts_with("Typed"),
+            "PRECONDITION: what is typed arrives here: {arrived:?}"
+        );
+        near.op("block", "delete_subtree", &[("id", &page)]).await;
+    };
+    let typing = async {
+        for typed in 1.. {
+            far.edit("note-2", &format!("Typed {typed}"))
+                .await
+                .unwrap_or_else(|e| panic!("edit {typed} on the other device: {e:#}"));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        () = deleted => {}
+        () = typing => unreachable!("the typing does not end"),
+    }
+    let dials = exchange(&a, &b, &tree).await;
+    let (here, there) = (near.held(lines).await, far.held(lines).await);
+    println!(
+        "S6 {shared:?} by={} lines={} | here {} there {} [{dials}]",
+        near.name,
+        lines.len(),
+        here.short(),
+        there.short()
+    );
+    assert_eq!(
+        in_document(),
+        before,
+        "a deletion is in the shared document"
+    );
+    assert!(
+        there == whole,
+        "LINES LOST: the other device {}",
+        there.short()
+    );
+    assert_eq!(
+        here.short(),
+        "loro 0 rows 0 files 0",
+        "the delete is done here"
+    );
+}
+
+macro_rules! deletes {
+    ($($name:ident: $shared:ident, $recipient:literal, $more:literal;)*) => {
+        $(#[test]
+        fn $name() {
+            run(a_delete_in_holon_stays_here(Shared::$shared, $recipient, $more));
+        })*
+    };
+}
+
+deletes! {
+    page_deleted_in_holon_by_the_owner: Page, false, 0;
+    page_deleted_in_holon_by_the_recipient: Page, true, 0;
+    page_deleted_in_holon_by_the_owner_300: Page, false, 300;
+    page_deleted_in_holon_by_the_recipient_300: Page, true, 300;
+    block_deleted_in_holon_by_the_owner_300: Block, false, 300;
+    block_deleted_in_holon_by_the_recipient_300: Block, true, 300;
 }
 
 macro_rules! cases {
@@ -603,6 +751,14 @@ macro_rules! cases {
 }
 
 cases! {
+    page_of_the_owner_goes_with_a_sync_inside: Page, false, GoesWithASyncInside, 0;
+    page_of_the_owner_goes_with_a_stop: Page, false, GoesWithAStop, 0;
+    page_of_the_recipient_goes_with_a_sync_inside: Page, true, GoesWithASyncInside, 0;
+    page_of_the_recipient_goes_with_a_stop: Page, true, GoesWithAStop, 0;
+    block_of_the_owner_goes_with_a_sync_inside: Block, false, GoesWithASyncInside, 0;
+    block_of_the_owner_goes_with_a_stop: Block, false, GoesWithAStop, 0;
+    block_of_the_recipient_goes_with_a_sync_inside: Block, true, GoesWithASyncInside, 0;
+    block_of_the_recipient_goes_with_a_stop: Block, true, GoesWithAStop, 0;
     page_of_the_owner_stays: Page, false, Stays, 0;
     page_of_the_owner_goes: Page, false, Goes, 0;
     page_of_the_owner_restart_then_goes: Page, false, RestartThenGoes, 0;
