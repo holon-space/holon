@@ -28,15 +28,23 @@ enum Words {
     Tag,
     /// Cut after a number of characters, which leaves a space at the end.
     Cut,
+    Tab,
+    /// Several lines with blanks at their ends, where the part can hold them.
+    Lines,
+    /// Empty lines at the end, where the part can hold them.
+    Empty,
 }
 
-const WORDS: [Words; 6] = [
+const WORDS: [Words; 9] = [
     Words::Plain,
     Words::Path,
     Words::Bold,
     Words::Link,
     Words::Tag,
     Words::Cut,
+    Words::Tab,
+    Words::Lines,
+    Words::Empty,
 ];
 
 impl Words {
@@ -48,6 +56,12 @@ impl Words {
             Self::Link => format!("{what} {n} see [[https://example.org/{n}][page]]"),
             Self::Tag => format!("{what} {n} <note> <id>x{n}</id> <sum>Event: \"part"),
             Self::Cut => format!("{what} {n} is cut after the "),
+            Self::Tab => format!("{what} {n} ends with a tab\t"),
+            Self::Lines if what == "Text" => {
+                format!("{what} {n} first \nsecond {n}\t\n\nlast {n} \t")
+            }
+            Self::Empty if what == "Text" => format!("{what} {n} before empty lines\n\n \n"),
+            Self::Lines | Self::Empty => format!("{what} {n} ends with blanks \t "),
         }
     }
 }
@@ -118,9 +132,9 @@ async fn save(app: &TestEnvironment, text: &str, by_rename: bool) {
         .expect("replace the page's file");
 }
 
-/// Org writes no space at the end of a line.
+/// Org writes no space at the end of a line, and no empty line at the end.
 fn trimmed(text: &str) -> Vec<&str> {
-    text.lines().map(str::trim_end).collect()
+    text.trim_end().lines().map(str::trim_end).collect()
 }
 
 async fn wrong_at_rest(app: &TestEnvironment, page: &Page) -> Vec<String> {
@@ -256,6 +270,57 @@ fn fixed() -> Vec<Series> {
             saves: vec![cut, whole(Words::Plain, Pause::Rest)],
         });
     }
+    let save = |title, drawer, text, by_rename, pause| Save {
+        title,
+        drawer,
+        text,
+        by_rename,
+        pause,
+    };
+    use Words::*;
+    cases.push(Series {
+        restarted: true,
+        keyword: false,
+        first: Plain,
+        saves: vec![
+            whole(Plain, Pause::Rest),
+            whole(Cut, Pause::Rest),
+            whole(Plain, Pause::Rest),
+        ],
+    });
+    // Without Loro only a save within Holon's own write meets the blank.
+    cases.push(Series {
+        restarted: false,
+        keyword: true,
+        first: Cut,
+        saves: vec![
+            save(Some(Bold), None, None, false, Pause::Millis(5)),
+            save(None, Some(Bold), Some(Bold), true, Pause::Rest),
+        ],
+    });
+    cases.push(Series {
+        restarted: true,
+        keyword: true,
+        first: Link,
+        saves: vec![
+            save(None, Some(Tag), Some(Plain), true, Pause::Rest),
+            save(Some(Plain), Some(Tag), Some(Cut), false, Pause::Millis(2)),
+            save(None, Some(Link), Some(Path), false, Pause::Millis(3)),
+            save(Some(Tag), None, Some(Link), true, Pause::Rest),
+        ],
+    });
+    cases.push(Series {
+        restarted: false,
+        keyword: true,
+        first: Plain,
+        saves: vec![
+            save(None, Some(Plain), None, true, Pause::Rest),
+            save(Some(Path), Some(Link), Some(Cut), false, Pause::Millis(12)),
+            save(None, Some(Plain), None, false, Pause::Millis(12)),
+            save(Some(Bold), Some(Cut), Some(Path), false, Pause::Millis(173)),
+            save(Some(Plain), None, None, false, Pause::Millis(207)),
+        ],
+    });
     for millis in [0, 5, 50] {
         cases.push(Series {
             restarted: false,
