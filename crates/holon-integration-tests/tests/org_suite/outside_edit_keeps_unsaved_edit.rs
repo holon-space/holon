@@ -23,12 +23,17 @@ use holon_api::InlineMark;
 use holon_api::Value;
 use holon_filesystem::DocumentManager;
 use holon_filesystem::FileSystem;
+use holon_filesystem::RENDERER_VERSION;
+use holon_filesystem::base_sidecar::BaseSidecars;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::polling;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
+use holon_org_format::org_props;
 use holon_org_format::parser::parse_org_file;
+use holon_turso::turso::ConnectOpts;
+use holon_turso::turso::TursoBackend;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
@@ -3692,4 +3697,311 @@ fn a_page_keeps_the_change_of_each_side_loro() {
 #[test]
 fn a_page_keeps_the_change_of_each_side_sqlonly() {
     a_page_keeps_the_change_of_each_side(false);
+}
+
+/// Where the file of a page has a space at the end of a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Space {
+    No,
+    Headline,
+    LastLineOfABlock,
+    PageText,
+}
+
+/// A page that an older version of Holon left in the vault.
+#[derive(Debug, Clone, Copy)]
+struct OldPage {
+    /// Whether the page's row holds the drawer of the file.
+    drawer: bool,
+    /// Whether it holds the lines between the drawer and the text.
+    header_lines: bool,
+    base: bool,
+    space: Space,
+}
+
+/// Who changed the page's line since the older version wrote the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangedBy {
+    Nobody,
+    Holon,
+    File,
+}
+
+impl OldPage {
+    fn all() -> impl Iterator<Item = OldPage> {
+        let spaces = [
+            Space::No,
+            Space::Headline,
+            Space::LastLineOfABlock,
+            Space::PageText,
+        ];
+        let bits = || [true, false].into_iter();
+        spaces.into_iter().flat_map(move |space| {
+            bits().flat_map(move |drawer| {
+                bits().flat_map(move |header_lines| {
+                    bits().map(move |base| OldPage {
+                        drawer,
+                        header_lines,
+                        base,
+                        space,
+                    })
+                })
+            })
+        })
+    }
+
+    fn file(self, case: usize) -> String {
+        let page = page(case);
+        let end = |at: Space| if self.space == at { " " } else { "" };
+        format!(
+            ":PROPERTIES:\n:ID: {page}\n:kind: base\n:END:\n#+TITLE: Base title\n#+AUTHOR: me\n\
+             Alpha{}\n* Line{}\n:PROPERTIES:\n:ID: {page}-line\n:END:\nBelow{}\n",
+            end(Space::PageText),
+            end(Space::Headline),
+            end(Space::LastLineOfABlock),
+        )
+    }
+}
+
+impl Vault {
+    /// The hash that the renderer `version` recorded for `file`.
+    fn recorded_hash(&self, version: u32, file: &str) -> String {
+        let consolidator = if self.loro { "Upstream" } else { "Store" };
+        BaseSidecars::hash(&format!("{version}\0{consolidator}\0{file}"))
+    }
+
+    /// Clears `field` of the page's row. Only the read of a file may write the
+    /// fields of its layout.
+    async fn clear_as_a_read_does(&self, case: usize, field: &str) {
+        let params = [
+            ("id", Value::String(format!("block:{}", page(case)))),
+            ("field", Value::String(field.into())),
+            ("value", Value::REMOVED),
+        ];
+        let params = params.map(|(key, value)| (Arc::from(key), value));
+        let origin = holon_api::OpOrigin::Ingest;
+        self.env
+            .engine()
+            .execute_operation(
+                &"block".to_string().into(),
+                "set_field",
+                params.into(),
+                origin,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("clear {field}: {e:#}"));
+    }
+
+    async fn content_hash(&self, case: usize) -> String {
+        let rows = self
+            .env
+            .query_sql(&format!(
+                "SELECT content_hash FROM file WHERE name = '{}.org'",
+                page(case)
+            ))
+            .await
+            .expect("query file");
+        let hash = rows.first().expect("the file's row").get("content_hash");
+        hash.and_then(|v| v.as_string())
+            .expect("a hash")
+            .to_string()
+    }
+
+    async fn every_file(&self) -> BTreeMap<PathBuf, String> {
+        let scan = self.env.org_fs.scan_directory(self.env.org_root()).await;
+        let mut files = BTreeMap::new();
+        for path in scan.expect("scan the vault").files {
+            let text = self.disk(&path).await;
+            files.insert(path, text);
+        }
+        files
+    }
+
+    /// Leaves `pages` as the version before this one left them, starts this
+    /// version for the first time, and tells what is wrong then.
+    async fn first_start(&mut self, pages: &[(OldPage, ChangedBy)]) -> Vec<String> {
+        let current: u32 = RENDERER_VERSION.parse().expect("a number");
+        let first = self.next_case.get();
+        self.next_case.set(first + pages.len());
+        let numbered: Vec<_> = (first..).zip(pages.iter().copied()).collect();
+        for (at, (old, _)) in &numbered {
+            self.save(*at, &old.file(*at)).await;
+        }
+        self.saved().await;
+        for (at, (old, by)) in &numbered {
+            let file = old.file(*at);
+            let read = self.disk(&self.path(*at)).await;
+            if read != file {
+                println!("STAGE loro={} {old:?}: {file:?} became {read:?}", self.loro);
+            }
+            let mut lacks = Vec::new();
+            if !old.drawer {
+                lacks.push(org_props::FILE_PROPERTIES);
+            }
+            if !old.header_lines {
+                lacks.extend([org_props::HEADER_LINES, org_props::HEADER_PLACES]);
+            }
+            for field in lacks {
+                self.clear_as_a_read_does(*at, field).await;
+            }
+            if *by == ChangedBy::Holon {
+                let line = self.row(*at, "line").await.expect("the line").content;
+                let line = line.replacen("Line", "Line of Holon", 1);
+                self.op(
+                    "set_field",
+                    &[
+                        ("id", Value::String(id(*at, "line"))),
+                        ("field", Value::String("content".into())),
+                        ("value", Value::String(line)),
+                    ],
+                )
+                .await;
+            }
+        }
+        self.env.settle().await;
+        for (at, (old, by)) in &numbered {
+            let (_, row) = self.page_row(*at).await;
+            let holds = |field: &str| row.get(field).is_some_and(|v| *v != Value::Null);
+            let line = self.row(*at, "line").await.expect("the line").content;
+            assert!(
+                (old.drawer || !holds(org_props::FILE_PROPERTIES))
+                    && (old.header_lines || !holds(org_props::HEADER_LINES))
+                    && line.contains("Line of Holon") == (*by == ChangedBy::Holon),
+                "case {at} {old:?} {by:?} is not staged: {line:?} {row:?}"
+            );
+        }
+        self.env.stop_app().await.expect("stop_app");
+
+        // Holon wrote the changed rows into the files: put each file back.
+        let bases = BaseSidecars::new(self.env.org_root(), self.env.org_fs.clone());
+        let mut want = self.every_file().await;
+        for (at, (old, by)) in &numbered {
+            let (path, file) = (self.path(*at), old.file(*at));
+            self.save(*at, &file).await;
+            want.insert(path.clone(), file.clone());
+            let name = format!("{}.org", page(*at));
+            let row = EntityUri::file(&name);
+            let mut base = bases.put(&row, &file).await.expect("store the base");
+            if !old.base {
+                base.clear();
+            }
+            // A stop with an open change records no hash.
+            let hash = match by {
+                ChangedBy::Holon => String::new(),
+                _ => self.recorded_hash(current - 1, &file),
+            };
+            let db = TursoBackend::open_database(self.env.temp_path().join("test.db"));
+            let store = db.expect("open the store").connect(ConnectOpts::new());
+            let changed = store.expect("connect").execute(format!(
+                "UPDATE file SET content_hash = '{hash}', base_hash = '{base}' WHERE id = '{row}'"
+            ));
+            changed.expect("record the older version");
+            let by = match by {
+                ChangedBy::Nobody => continue,
+                ChangedBy::Holon => "Line of Holon",
+                ChangedBy::File => "Line of the file",
+            };
+            let changed = file.replacen("* Line", &format!("* {by}"), 1);
+            if by == "Line of the file" {
+                self.save(*at, &changed).await;
+            }
+            want.insert(path, changed);
+        }
+
+        self.env.start_app(true).await.expect("the first start");
+        self.saved().await;
+        let mut found = self.every_file().await;
+        let mut wrong = Vec::new();
+        for (at, (old, by)) in &numbered {
+            let mut faults = Vec::new();
+            let path = self.path(*at);
+            let (want, disk) = (want.remove(&path), found.remove(&path));
+            if disk != want {
+                faults.push(format!("FILE want {want:?}, found {disk:?}"));
+            }
+            let want = want.expect("the page's file");
+            let hash = self.content_hash(*at).await;
+            // The hash of a file that this start wrote comes at the stop.
+            let owed = *by == ChangedBy::Holon && hash.is_empty();
+            if !owed && hash != self.recorded_hash(current, &want) {
+                faults.push(format!("NOT READ, the row records {hash:?}"));
+            }
+            if let Err(e) = self.holds_each_field(*at, &want).await {
+                faults.push(format!("FIELD {e}"));
+            }
+            let line = self.row(*at, "line").await.expect("the line").content;
+            let headline = want.lines().find_map(|l| l.strip_prefix("* "));
+            if line.lines().next().map(str::trim_end) != headline.map(str::trim_end) {
+                faults.push(format!("LINE {line:?}"));
+            }
+            let copies = self.conflict_copies(*at).await;
+            if !copies.is_empty() {
+                faults.push(format!("COPIES {copies:?}"));
+                let page = format!("{}.", page(*at));
+                found.retain(|path, _| {
+                    let name = path.file_name().and_then(|n| n.to_str());
+                    !name.expect("a name").starts_with(&page)
+                });
+            }
+            let told = self.conditions(*at);
+            if !told.is_empty() {
+                faults.push(format!("NOTICES {told:?}"));
+            }
+            if !faults.is_empty() {
+                wrong.push(format!(
+                    "WRONG loro={} case {at} {old:?} {by:?}: {}",
+                    self.loro,
+                    faults.join("; ")
+                ));
+            }
+        }
+        if found != want {
+            wrong.push(format!(
+                "WRONG loro={} other files: want {want:?}, found {found:?}",
+                self.loro
+            ));
+        }
+        println!(
+            "old vault loro={}: {} pages, {} wrong\n{}",
+            self.loro,
+            pages.len(),
+            wrong.len(),
+            wrong.join("\n")
+        );
+        wrong
+    }
+}
+
+/// The first start of a new renderer version reads each file again. It changes
+/// no file, copy or notice of a vault at rest, and a change that Holon or the
+/// file got before it is in both, once.
+///
+/// No draw: the list of page states is short, and all of them run.
+fn a_first_start_of_a_version_leaves_an_old_vault_as_it_is(loro: bool) {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(2).enable_all();
+    attach_scope_to_runtime(&mut builder, begin_test_scope());
+    let rt = Arc::new(builder.build().expect("build runtime"));
+    let mut vault = rt.block_on(Vault::boot(rt.clone(), loro));
+    let at_rest: Vec<_> = OldPage::all().map(|old| (old, ChangedBy::Nobody)).collect();
+    // Without a base Holon takes the file's text and keeps its own in a copy.
+    let changed: Vec<_> = [ChangedBy::Nobody, ChangedBy::Holon, ChangedBy::File]
+        .into_iter()
+        .flat_map(|by| OldPage::all().map(move |old| (old, by)))
+        .filter(|(old, by)| *by != ChangedBy::Holon || old.base)
+        .collect();
+    let mut wrong = rt.block_on(vault.first_start(&at_rest));
+    wrong.extend(rt.block_on(vault.first_start(&changed)));
+    assert!(wrong.is_empty(), "{} pages wrong", wrong.len());
+    rt.block_on(vault.env.stop_app()).expect("stop_app");
+}
+
+#[test]
+fn a_first_start_of_a_version_leaves_an_old_vault_as_it_is_loro() {
+    a_first_start_of_a_version_leaves_an_old_vault_as_it_is(true);
+}
+
+#[test]
+fn a_first_start_of_a_version_leaves_an_old_vault_as_it_is_sqlonly() {
+    a_first_start_of_a_version_leaves_an_old_vault_as_it_is(false);
 }
