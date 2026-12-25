@@ -49,7 +49,8 @@ and the scenes for state and marks.
 - `loro_typing_on_two_devices` draws keys, marks, states, syncs, undo and redo of
   two devices.
 - Open: the store without Loro still takes the whole text (finding 1 above).
-- Open: a letter of the other device that the person replaced can be there again
-  after undo and redo of everything. One letter too many, none lost.
+- Open: with equal letters or words, an undo followed by a key can take away a
+  letter that the person did not type, and a redo does not bring it back. The
+  known-red row `undo-leaves-equal-letters-of-two-writers` holds the cases.
 - Spec candidate: the module for text deltas through the CRDT that
   KeystrokeReport.md lists as open; its write action is `splice_block_text`.
