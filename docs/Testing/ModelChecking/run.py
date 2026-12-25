@@ -365,6 +365,46 @@ WORK_RUNTIME = {
         "NoFalseAside": ("INVARIANT", False, "property"),
         "NeverRefusedWrite": ("INVARIANT", True, "witness of WaitingEditWritten and OnlyToldTakenOut: a write is refused"),
     },
+    "RefusedFile_owed_kept_fails": {
+        "SavedTextStays": ("PROPERTY", True, "replay of a render that waits for its write while a read beside the net "
+                           "takes a save in: the write takes the saved line out of the file"),
+    },
+    "RefusedFile_owed_settled_fails": {
+        "WaitingEditWritten": ("PROPERTY", True, "replay of a read beside the net that drops the waiting render and counts "
+                               "as settled: the edit made in Holon never comes into the file"),
+    },
+    "RefusedFile_owed_dropped_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavedTextStays": ("PROPERTY", False, "property"),
+        "FailedWriteWaits": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverOvertaken": ("INVARIANT", True, "witness of SavedTextStays: a read beside the net overtakes a render "
+                           "that waits"),
+    },
+    "RefusedFile_mark_first_fails": {
+        "FailedWriteWaits": ("PROPERTY", True, "replay of a failed write that moves the mark of the store before it "
+                             "writes: the moved mark ends the wait, and the next try comes at once"),
+    },
+    "RefusedFile_mark_after_holds": {
+        "OtherGoesOn": ("PROPERTY", False, "property"),
+        "ComesToRest": ("PROPERTY", False, "property"),
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "SavedTextStays": ("PROPERTY", False, "property"),
+        "FailedWriteWaits": ("PROPERTY", False, "property"),
+        "SavesInOrder": ("PROPERTY", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "NoFalseAside": ("INVARIANT", False, "property"),
+        "NeverWaits": ("INVARIANT", True, "witness of FailedWriteWaits: a write waits, and the store is newer than its "
+                       "last render"),
+    },
     "ShareFileBase_slot_holds": {
         "TypeOK": ("INVARIANT", False, "property"),
         "NoUserEditLost": ("INVARIANT", False, "property"),
