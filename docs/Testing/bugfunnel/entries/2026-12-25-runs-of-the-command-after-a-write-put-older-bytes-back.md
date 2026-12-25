@@ -20,8 +20,11 @@ run at a time in 0 of 40.
 ## Root cause
 `FileSyncController::run_post_write_hook`
 (`crates/holon-filesystem/src/file_sync_controller.rs`) spawned one process per
-write and waited for none. `jj` brings the files to the state of its merged
-operations, and concurrent runs each hold a different one.
+write and waited for none. With the setting `snapshot.auto-update-stale=true`, a
+`jj` run that finds its working copy stale writes the files anew from what
+another run recorded, which can be older than the last write. It came only when
+a file of the repository changed during the runs (here the error text of the
+runs, kept in the vault), and never without the setting.
 
 ## Missing piece
 ENVIRONMENT: no test rig sets a command after a write, so no test had another

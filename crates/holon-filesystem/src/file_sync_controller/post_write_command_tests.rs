@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use holon_api::EntityUri;
+use holon_conditions::HolonChange;
 use proptest::prelude::*;
 
 use super::FileSyncController;
@@ -80,6 +82,67 @@ impl WritebackDisclosure for Notices {
     }
     fn writeback_faithful(&self, _: &Path) {
         unimplemented!("no write-back here")
+    }
+    fn block_in_two_files(
+        &self,
+        _: &EntityUri,
+        _: &EntityUri,
+        _: Option<&Path>,
+        _: &[&Path],
+        _: bool,
+    ) {
+        unimplemented!("no ingest here")
+    }
+    fn block_in_one_file_again(&self, _: &EntityUri) {
+        unimplemented!("no ingest here")
+    }
+    fn deleted_block_kept_in_file(&self, _: &EntityUri, _: &Path) {
+        unimplemented!("no ingest here")
+    }
+    fn deleted_block_gone_from_file(&self, _: &EntityUri) {
+        unimplemented!("no ingest here")
+    }
+    fn deletion_undone(&self, _: &EntityUri, _: &Path, _: &[&Path]) {
+        unimplemented!("no ingest here")
+    }
+    fn undone_deletion_resolved(&self, _: &EntityUri) {
+        unimplemented!("no ingest here")
+    }
+    fn deletion_ended_by_edit(&self, _: &EntityUri, _: &Path) {
+        unimplemented!("no ingest here")
+    }
+    fn companion_page_id_overruled(&self, _: &str, _: &EntityUri, _: &EntityUri) {
+        unimplemented!("no ingest here")
+    }
+    fn deleted_block_changed_in_holon(&self, _: &EntityUri, _: &Path) {
+        unimplemented!("no ingest here")
+    }
+    fn file_edit_overruled(&self, _: &EntityUri, _: &Path, _: &str, _: HolonChange, _: &Path) {
+        unimplemented!("no ingest here")
+    }
+    fn holon_edit_overruled(&self, _: &EntityUri, _: &Path, _: &str, _: &[String], _: &Path) {
+        unimplemented!("no ingest here")
+    }
+    fn vault_sync_not_started(&self, _: &Path, _: &str) {
+        unimplemented!("no ingest here")
+    }
+    fn vault_state_unreadable(&self, _: &Path, _: &Path, _: &str) {
+        unimplemented!("no ingest here")
+    }
+    fn vault_start_incomplete(&self, _: &Path, _: &str, _: &str) {
+        unimplemented!("no ingest here")
+    }
+    fn vault_backlog_ingesting(&self, _: &Path, _: usize, _: usize) {
+        unimplemented!("no ingest here")
+    }
+    fn vault_backlog_ingested(&self, _: &Path) {
+        unimplemented!("no ingest here")
+    }
+    fn written_files_unrecorded(&self, _: &Path, _: &[&Path], _: &str) {
+        unimplemented!("no ingest here")
+    }
+    fn written_files_recorded(&self, _: &Path) {
+        unimplemented!("no ingest here")
     }
 }
 
@@ -155,8 +218,9 @@ fn lines_of(log: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Waits until each started run has ended and nothing new starts.
-async fn at_rest(log: &Path) -> Vec<String> {
+/// Waits until each started run has ended and nothing new starts for
+/// `quiet` looks, 50 ms apart.
+async fn at_rest(log: &Path, quiet: usize) -> Vec<String> {
     let mut seen = Vec::new();
     let mut still = 0;
     for _ in 0..600 {
@@ -169,7 +233,7 @@ async fn at_rest(log: &Path) -> Vec<String> {
             0
         };
         seen = now;
-        if still == 8 {
+        if still == quiet {
             return seen;
         }
     }
@@ -245,7 +309,7 @@ proptest! {
                     at_quit = Some(lines_of(&log));
                 }
             }
-            (at_rest(&log).await, at_quit, notices.seen())
+            (at_rest(&log, 8).await, at_quit, notices.seen())
         });
         if let Some(lines) = at_quit {
             let last = lines.last().expect("a write");
@@ -300,14 +364,18 @@ fn jj() -> String {
 /// concurrent jj processes, which no generator draws.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jj_new_after_each_write_never_puts_older_bytes_back() {
-    const WRITES: usize = 200;
-    const PAGES: usize = 3;
+    const BURSTS: usize = 50;
+    const PAGES: usize = 4;
     let jj = jj();
     let dir = tempfile::tempdir().expect("a temp folder");
     let root = dir.path().join("vault");
     std::fs::create_dir(&root).expect("make the vault");
     let config = dir.path().join("jj.toml");
-    std::fs::write(&config, "user.name = \"a\"\nuser.email = \"a@b.c\"\n").expect("write");
+    std::fs::write(
+        &config,
+        "user.name = \"a\"\nuser.email = \"a@b.c\"\nsnapshot.auto-update-stale = true\n",
+    )
+    .expect("write");
     for n in 0..200 {
         std::fs::write(root.join(format!("f{n}.org")), format!("file {n}\n")).expect("write");
     }
@@ -327,8 +395,10 @@ async fn jj_new_after_each_write_never_puts_older_bytes_back() {
     }
     let log = dir.path().join("log");
     std::fs::write(&log, "").expect("write the log");
+    // The runs change a file of the repository: with files at rest, runs side
+    // by side do not put older bytes back.
     let command = format!(
-        "echo start >> '{log}'; JJ_CONFIG='{config}' '{jj}' new; rc=$?; \
+        "echo start >> '{log}'; JJ_CONFIG='{config}' '{jj}' new 2>> jj.err; rc=$?; \
          echo \"end $rc\" >> '{log}'; exit $rc",
         log = log.display(),
         config = config.display(),
@@ -344,24 +414,19 @@ async fn jj_new_after_each_write_never_puts_older_bytes_back() {
             }
         }
     };
-    for write in 1..=WRITES {
-        let n = write % PAGES;
-        newest[n] = write;
-        let staged = dir.path().join("staged");
-        std::fs::write(&staged, write.to_string()).expect("write");
-        std::fs::rename(&staged, page(n)).expect("rename");
-        controller.run_post_write_hook(&page(n));
-        look(format!("after write {write}"), &newest);
-        if write % 8 == 0 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            look(
-                format!("after the burst that ends with write {write}"),
-                &newest,
-            );
+    let mut lines = Vec::new();
+    for burst in 1..=BURSTS {
+        for n in 0..PAGES {
+            newest[n] = burst;
+            let staged = dir.path().join("staged");
+            std::fs::write(&staged, burst.to_string()).expect("write");
+            std::fs::rename(&staged, page(n)).expect("rename");
+            controller.run_post_write_hook(&page(n));
+            look(format!("burst {burst}, after page {n}"), &newest);
         }
+        lines = at_rest(&log, 3).await;
+        look(format!("at rest after burst {burst}"), &newest);
     }
-    let lines = at_rest(&log).await;
-    look("at rest".to_string(), &newest);
     let failed = lines
         .iter()
         .filter(|l| l.starts_with("end") && *l != "end 0");
@@ -378,8 +443,38 @@ async fn jj_new_after_each_write_never_puts_older_bytes_back() {
     );
 }
 
-/// Not a property test: the one input is the time limit. The clock is paused,
-/// so it jumps to the limit while the command waits for `go`.
+/// Not a property test: the one input is a quit that gives up on the run.
+#[test]
+fn a_quit_that_gives_up_leaves_the_run_alive() {
+    let dir = tempfile::tempdir().expect("a temp vault");
+    let root = dir.path();
+    let log = root.join("log");
+    std::fs::write(&log, "").expect("write the log");
+    std::fs::write(root.join("plan"), "1 3\n").expect("write the plan");
+    let runtime = runtime();
+    runtime.block_on(async {
+        let (controller, command, _) = vault(root, EXAMPLE);
+        append(&log, "write a.org");
+        controller.run_post_write_hook(Path::new("a.org"));
+        while lines_of(&log).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        command.finish(Duration::from_millis(100)).await;
+    });
+    drop(runtime);
+    assert_eq!(lines_of(&log).len(), 2, "the run still goes");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while lines_of(&log).len() < 3 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the run did not reach its end"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Not a property test: the one input is the time limit. The clock is paused
+/// until the notice, so it jumps to the limit while the command waits for `go`.
 #[tokio::test(start_paused = true)]
 async fn a_command_that_does_not_end_gives_a_notice_and_no_second_run() {
     const WAITS: &str =
@@ -402,8 +497,9 @@ async fn a_command_that_does_not_end_gives_a_notice_and_no_second_run() {
     while notices.seen().is_empty() || lines_of(&log).is_empty() {
         real_wait().await;
     }
+    tokio::time::resume();
     controller.run_post_write_hook(Path::new("b.org"));
-    command.finish(QUIT_WAITS).await;
+    command.finish(Duration::from_millis(200)).await;
     assert_eq!(lines_of(&log), ["start"], "no run beside the first one");
     assert_eq!(notices.seen().len(), 1);
     assert!(
@@ -416,7 +512,7 @@ async fn a_command_that_does_not_end_gives_a_notice_and_no_second_run() {
     while lines_of(&log).len() < 4 {
         real_wait().await;
     }
-    command.finish(Duration::from_secs(3600)).await;
+    command.finish(QUIT_WAITS).await;
     assert_eq!(lines_of(&log), ["start", "end", "start", "end"]);
     assert_eq!(notices.seen()[1..], [ENDED.to_string()]);
 }
