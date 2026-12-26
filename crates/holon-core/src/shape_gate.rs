@@ -303,6 +303,7 @@ pub async fn judge_plan(
                 || e.is::<crate::PageBoundaryRefused>()
                 || e.is::<crate::LinesBelowRefused>()
                 || e.is::<crate::JoinRefused>()
+                || e.is::<holon_api::NeighbourGone>()
             {
                 return e;
             }

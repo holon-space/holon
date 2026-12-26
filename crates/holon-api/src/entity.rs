@@ -1121,6 +1121,15 @@ pub enum ChildPlacement {
     },
 }
 
+/// A line cannot go behind `neighbour`, which another writer moved away.
+/// Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{line} belongs behind {neighbour}, which is in another place now")]
+pub struct NeighbourGone {
+    pub line: crate::EntityUri,
+    pub neighbour: crate::EntityUri,
+}
+
 impl ChildPlacement {
     /// The placement a create's params ask for, read the same way by every
     /// write authority. [`POSITION_AFTER_BLOCK_ID_PARAM`] and the
@@ -1247,7 +1256,10 @@ impl ChildPlacement {
                 siblings
                     .iter()
                     .position(|s| s == after)
-                    .ok_or_else(|| format!("{after} is not a sibling of {id}"))?
+                    .ok_or_else(|| NeighbourGone {
+                        line: id.clone(),
+                        neighbour: after.clone(),
+                    })?
                     + 1
             }
         };

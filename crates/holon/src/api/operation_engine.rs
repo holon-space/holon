@@ -1419,6 +1419,10 @@ impl DispatchingOperationEngine {
             opposites.push(result.undo.into_option().filter(is_typed));
         } else if op.op_name == holon_core::undo::REMOVES_SPLIT_LINE {
             opposites.push(result.undo.into_option());
+        } else if op.op_name == "delete" && op.entity_name == "block" {
+            let puts_line = |op: &Operation| op.op_name == holon_core::undo::PUTS_LINE;
+            let line = result.undo.into_option().filter(puts_line);
+            opposites.extend(line.map(Some));
         }
         if let Some(root) = &rehomed {
             self.recategorize(root).await?;

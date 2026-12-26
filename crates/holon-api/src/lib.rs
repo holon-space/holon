@@ -247,7 +247,7 @@ pub use edge_field::{BlockEdges, EdgeField, EdgeFieldUpdate};
 pub use entity::{
     ChildPlacement, ColumnValueKind, ComputedSpec, ComputedTier, DynamicEntity, FieldLifetime,
     FieldSchema, HomeProfileId, IntoEntity, InvalidHomeProfileId, MalformedTypeProfile,
-    POSITION_AFTER_BLOCK_ID_PARAM, POSITION_BEFORE_BLOCK_ID_PARAM, ProfileVariant,
+    NeighbourGone, POSITION_AFTER_BLOCK_ID_PARAM, POSITION_BEFORE_BLOCK_ID_PARAM, ProfileVariant,
     ROUTING_DOC_URI_KEY, StorageEntity, TryFromEntity, TypeDefinition, TypeSource, VariantPart,
     WriteAuthority,
 };

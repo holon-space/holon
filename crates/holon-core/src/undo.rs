@@ -530,11 +530,35 @@ impl UndoEntry {
 /// id.
 pub const REMOVES_SPLIT_LINE: &str = "restore_join";
 const PUTS_SPLIT_LINE: &str = "restore_split";
+/// The opposite of the delete of a line. It names every field of the line, so
+/// a redo gives the line back as it was; the person's own create does not name
+/// the time that the store gave it.
+pub const PUTS_LINE: &str = "create";
 
-/// The typed texts among `ops` go on with what their replay in the other
-/// direction changed in the store. `opposites` come in the order of that
-/// replay, one per typed text; `None` keeps an op as it is.
+/// The block that `op` names. Both id forms name one block.
+fn named_block(op: &Operation) -> Option<EntityUri> {
+    let id = op.params.get("id").and_then(Value::as_string_owned)?;
+    // ALLOW(entity_uri_from_raw): `op.params["id"]` is an operation param.
+    Some(EntityUri::from_raw(&id))
+}
+
+/// The typed texts and the created lines among `ops` go on with what their
+/// replay in the other direction changed in the store. `opposites` come in the
+/// order of that replay, one per typed text; `None` keeps an op as it is.
 fn follow_replay(ops: &mut [Operation], opposites: Vec<Option<Operation>>) {
+    let (lines, opposites): (Vec<_>, Vec<_>) = opposites
+        .into_iter()
+        .partition(|op| matches!(op, Some(op) if op.op_name == PUTS_LINE));
+    for line in lines.into_iter().flatten() {
+        let created = ops.iter_mut().find(|op| {
+            op.op_name == PUTS_LINE
+                && op.entity_name == line.entity_name
+                && named_block(op) == named_block(&line)
+        });
+        if let Some(op) = created {
+            op.params = line.params;
+        }
+    }
     let (splits, opposites): (Vec<_>, Vec<_>) = opposites
         .into_iter()
         .partition(|op| matches!(op, Some(op) if op.op_name == PUTS_SPLIT_LINE));
