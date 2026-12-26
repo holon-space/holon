@@ -956,6 +956,19 @@ impl Device {
         }
     }
 
+    /// Copies the store of `owner`, up to the answer of the join.
+    fn join(&self, owner: &Device) {
+        let (invite, open) = owner.run(held_invite(&owner.side));
+        open.send_replace(true);
+        let join = self.run(async {
+            let join = self.side.join(&invite);
+            tokio::time::timeout(Duration::from_secs(60), join).await
+        });
+        join.expect("the join ends within 60 s")
+            .expect("the join's task")
+            .unwrap_or_else(|refused| panic!("the join is refused: {refused:#}"));
+    }
+
     fn document(&self) -> Arc<LoroDocument> {
         self.run(self.side.store.get_doc(DocScope::Global))
             .expect("the global document")
@@ -1027,15 +1040,7 @@ fn joins_and_goes_on(history: OwnerHistory) {
     let joiner = Device::new();
     joiner.run(fill_joiner(&joiner.side));
     let mut whole = joiner.run(Whole::of(&joiner.side, &owner.side));
-    let (invite, open) = owner.run(held_invite(&owner.side));
-    open.send_replace(true);
-    let join = joiner.run(async {
-        let join = joiner.side.join(&invite);
-        tokio::time::timeout(Duration::from_secs(60), join).await
-    });
-    join.expect("the join ends within 60 s")
-        .expect("the join's task")
-        .unwrap_or_else(|refused| panic!("{history:?}: the join is refused: {refused:#}"));
+    joiner.join(&owner);
 
     let joiner = joiner.restart(|_| async {});
     assert!(joiner.side.paired(), "{history:?}: not joined");
@@ -1065,4 +1070,35 @@ fn a_device_joins_an_owner_cut_for_a_device() {
 #[test]
 fn a_device_joins_an_owner_that_cut_nothing() {
     joins_and_goes_on(OwnerHistory::Uncut);
+}
+
+/// The copy of a join changes nothing in the session that made it. The person
+/// types on, and the next start brings that text along, also when only the
+/// update log holds it.
+#[test]
+fn text_typed_between_the_copy_and_the_start_is_kept() {
+    let (owner, joiner) = (Device::new(), Device::new());
+    owner.run(fill_owner(&owner.side));
+    joiner.run(fill_joiner(&joiner.side));
+    let mut whole = joiner.run(Whole::of(&joiner.side, &owner.side));
+    joiner.join(&owner);
+
+    assert!(!joiner.side.paired(), "the session took the owner's store");
+    let (blocks, files) = &whole.own;
+    assert_none(joiner.run(joiner.side.differs_from(blocks, files)).into_iter());
+
+    joiner.run(async {
+        joiner.side.act(Action::Edit).await.expect("the edit");
+        let change = joiner.side.change_file().await;
+        assert!(joiner.side.read_in(change, LIMIT).await, "not read");
+    });
+    whole.change(Action::Edit.target(), "changed");
+    whole.change(IN_FILE, "changed in the file");
+
+    let joiner = joiner.restart(|dir| async move {
+        let log = update_log::log_path(&pairing_swap::global_snapshot(&dir));
+        assert!(update_log::holds_records(&log).expect("the log"));
+    });
+    assert!(joiner.side.paired(), "not joined");
+    assert_none(joiner.differs_from(&whole).into_iter());
 }
