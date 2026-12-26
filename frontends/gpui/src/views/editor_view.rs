@@ -419,10 +419,17 @@ impl EditorView {
                             .map(|(b, _)| b)
                             .unwrap_or(current_line.len());
 
-                        let action = ctrl
-                            .lock()
-                            .unwrap()
-                            .on_text_changed(current_line, cursor_byte);
+                        let action = {
+                            let mut vm = ctrl.lock().unwrap();
+                            // A text that came from outside is in the buffer
+                            // already. It may move or close an open menu, but
+                            // only the person's own edit opens one.
+                            if vm.buffer() == text && !vm.is_popup_active() {
+                                EditorAction::None
+                            } else {
+                                vm.on_text_changed(current_line, cursor_byte)
+                            }
+                        };
                         // Route through the SAME applier the key handlers use:
                         // a keystroke can end a picker phase, and that carries
                         // text surgery `execute_action`'s no-window arm cannot

@@ -112,6 +112,8 @@ enum Change {
     DeleteAtCursor,
     /// Another text, with no word and no mark of the old one.
     Replaced,
+    /// The second word gets the sign that opens the menu of commands.
+    Slash,
     Deleted,
     Moved,
 }
@@ -147,6 +149,7 @@ impl Change {
                 row.rest = String::new();
                 row.mark = Mark::None;
             }
+            Change::Slash => row.rest.insert(0, '/'),
             Change::Nothing | Change::Deleted | Change::Moved => {}
         }
         row
@@ -162,6 +165,7 @@ impl Change {
             Change::WordAtCursor => "change: the word at the caret",
             Change::DeleteAtCursor => "change: the word at the caret deleted",
             Change::Replaced => "change: another text",
+            Change::Slash => "change: a slash before the second word",
             Change::Deleted => "change: row deleted",
             Change::Moved => "change: row moved",
         }
@@ -231,7 +235,20 @@ enum Action {
 }
 
 impl Action {
-    /// A step of the second pair of tests.
+    /// Enter, a join, or an entry of a menu; the other place steps change
+    /// letters.
+    fn changes_lines(self) -> bool {
+        matches!(
+            self,
+            Action::Split(_)
+                | Action::UndoSplit(_)
+                | Action::KeywordSplit(_)
+                | Action::JoinBelow
+                | Action::Menu
+        )
+    }
+
+    /// A step that uses a caret place.
     fn is_place_step(self) -> bool {
         !matches!(self, Action::Leave | Action::Key(_) | Action::TypeKeyword)
     }
@@ -254,6 +271,15 @@ impl Action {
     }
 }
 
+/// Where the click that opens the line lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Click {
+    /// On the first letter.
+    Front,
+    /// Behind the last letter.
+    Behind,
+}
+
 #[derive(Clone)]
 struct Case {
     start: Row,
@@ -261,18 +287,20 @@ struct Case {
     change: Change,
     moment: Moment,
     action: Action,
+    click: Click,
 }
 
 impl std::fmt::Debug for Case {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:?} {:?} {:?} start {:?} before: {:?}",
+            "{:?} {:?} {:?} start {:?} before: {:?} click: {:?}",
             self.change,
             self.moment,
             self.action,
             self.start.shown(),
-            self.before
+            self.before,
+            self.click
         )
     }
 }
@@ -306,7 +334,7 @@ impl Case {
             Action::Compose(_) | Action::ReplaceHeld(_) => self.moment = Moment::Open,
             Action::Menu => {
                 self.moment = Moment::Open;
-                if matches!(self.change, Change::Text | Change::All) {
+                if matches!(self.change, Change::Text | Change::All | Change::Slash) {
                     self.change = Change::Keyword;
                 }
             }
@@ -328,6 +356,10 @@ impl Case {
             // takes a page from it.
             Action::UndoSplit(At::InFirst) if self.change.apply(&self.start).mark == Mark::Link => {
                 Action::UndoSplit(At::InRest)
+            }
+            // The same behind a slash and the list of commands.
+            Action::UndoSplit(At::InRest | At::End) if self.change == Change::Slash => {
+                Action::UndoSplit(At::Start)
             }
             action => action,
         };
@@ -365,8 +397,17 @@ fn case(start: Row, before: Before, change: Change, moment: Moment, action: Acti
         change,
         moment,
         action,
+        click: Click::Front,
     }
     .normalized()
+}
+
+/// The same case with a click behind the text of the line.
+fn behind(case: Case) -> Case {
+    Case {
+        click: Click::Behind,
+        ..case
+    }
 }
 
 fn arb_case() -> impl Strategy<Value = Case> {
@@ -700,7 +741,10 @@ fn anchors(surface: &str, row: &Row, at: At, end_word: &str) -> Vec<usize> {
             v
         }
         At::InFirst => vec![find(row.first) + 2],
-        At::InRest => vec![find(row.rest.split(' ').next().expect("a second word")) + 2],
+        At::InRest => {
+            let word = row.rest.split(' ').next().expect("a second word");
+            vec![find(word.trim_start_matches('/')) + 2]
+        }
         At::End => vec![find(end_word) + end_word.len()],
     }
 }
@@ -791,6 +835,24 @@ impl Probe<'_> {
         self.win.settle();
     }
 
+    /// Click the closed line of `case` and wait until it edits.
+    fn click(&self, id: &str, case: &Case) {
+        match case.click {
+            Click::Front => {
+                self.win.edit(id, WIDTH);
+            }
+            Click::Behind => {
+                let read = self.win.text_rect(&self.win.elements(), id, WIDTH);
+                self.win
+                    .click(read.x + read.width / 2.0, read.y + read.height / 2.0);
+                self.win.frame_until(
+                    || format!("a click behind the text of {id} opened no editor: {case:?}"),
+                    |els| painted(els, &EntityUri::block(id), "editable_text").is_some(),
+                );
+            }
+        }
+    }
+
     fn settle_all(&self) {
         self.win.settle();
         self.win.runtime.block_on(self.win.env.settle());
@@ -875,7 +937,7 @@ impl Probe<'_> {
             .unwrap_or_else(|e| panic!("fixture: the start row: {e}"));
         self.win.rows_painted(&[id.as_str()], None, WIDTH);
         if case.before != Before::Never {
-            self.win.edit(&id, WIDTH);
+            self.click(&id, case);
             if case.before == Before::Typed {
                 self.key("end");
                 self.key("x");
@@ -907,6 +969,9 @@ impl Probe<'_> {
             Before::Opened => "opened before",
             Before::Typed => "typed before",
         });
+        if case.click == Click::Behind {
+            c.hit("click: behind the text");
+        }
         c.hit(match case.moment {
             Moment::BeforeClick => "moment: before the click",
             Moment::Open => "moment: editor open",
@@ -965,11 +1030,11 @@ impl Probe<'_> {
                 self.settle_all();
                 self.landed(id, &present)
                     .unwrap_or_else(|e| panic!("fixture: the change from outside: {e}"));
-                self.win.edit(id, WIDTH);
+                self.click(id, case);
                 self.check_shown(id, &w_now, "at the click after the change")?;
             }
             Moment::Open => {
-                self.win.edit(id, WIDTH);
+                self.click(id, case);
                 self.check_shown(id, &w_start, "at the click")?;
                 if let Some(at) = case.action.place() {
                     self.caret_to(anchors(&w_start, &case.start, at, end_word(&case.start))[0]);
@@ -1001,7 +1066,7 @@ impl Probe<'_> {
                 }
             }
             Moment::BetweenKeys => {
-                self.win.edit(id, WIDTH);
+                self.click(id, case);
                 self.check_shown(id, &w_start, "at the click")?;
                 let at = case.action.place().expect("normalized: a key between keys");
                 self.caret_to(anchors(&w_start, &case.start, at, end_word(&case.start))[0]);
@@ -1713,7 +1778,7 @@ fn run_cases_with(
 
 /// Each step that acts at a place in the text, in a row whose keyword, marks or
 /// text came from outside.
-fn arb_place_case() -> impl Strategy<Value = Case> {
+fn arb_place_case(lines: bool) -> impl Strategy<Value = Case> {
     let start = (
         prop::sample::select(vec!["alpha", "Journals"]),
         prop::sample::select(vec!["beta", "delta"]),
@@ -1721,18 +1786,23 @@ fn arb_place_case() -> impl Strategy<Value = Case> {
         prop::sample::select(KEYWORDS.to_vec()),
     )
         .prop_map(|(f, r, m, k)| row(f, r, m, k));
-    let change = prop::sample::select(vec![
+    let mut changes = vec![
         Change::Nothing,
         Change::Text,
         Change::Marks,
         Change::Keyword,
         Change::Keyword,
         Change::All,
-        Change::Replaced,
-    ]);
+        Change::Slash,
+    ];
+    if lines {
+        // Only a join follows another text.
+        changes.push(Change::Replaced);
+    }
+    let change = prop::sample::select(changes);
     let moment = prop::sample::select(vec![Moment::BeforeClick, Moment::Open]);
     let at = prop::sample::select(vec![At::Start, At::InFirst, At::InRest, At::End]);
-    let action = at.prop_flat_map(|at| {
+    let action = at.prop_flat_map(move |at| {
         prop::sample::select(vec![
             Action::Erase(at),
             Action::Paste(at),
@@ -1747,9 +1817,14 @@ fn arb_place_case() -> impl Strategy<Value = Case> {
             Action::JoinBelow,
             Action::Menu,
         ])
+        .prop_filter("a step of this test", move |a| a.changes_lines() == lines)
     });
     let before = prop::sample::select(vec![Before::Never, Before::Opened, Before::Typed]);
-    (start, before, change, moment, action).prop_map(|(s, b, c, m, a)| case(s, b, c, m, a))
+    let click = prop::sample::select(vec![Click::Front, Click::Behind]);
+    (start, before, change, moment, action, click).prop_map(|(s, b, c, m, a, click)| Case {
+        click,
+        ..case(s, b, c, m, a)
+    })
 }
 
 fn fixed_place_cases() -> Vec<Case> {
@@ -1819,6 +1894,30 @@ fn fixed_place_cases() -> Vec<Case> {
             case(bold, Never, All, BeforeClick, Split(At::End)),
             case(plain("TODO"), Never, Marks, Open, Menu),
             case(plain("TODO"), Never, Marks, Open, Split(At::InRest)),
+            // A sign that opens a menu comes from outside: no menu opens.
+            case(
+                row("alpha", "beta", Mark::Bold, ""),
+                Never,
+                Marks,
+                Open,
+                Split(At::InFirst),
+            ),
+            case(plain(""), Never, Slash, Open, Split(At::InRest)),
+            // The click itself brings the sign: the closed line shows none.
+            behind(case(
+                row("Journals", "beta", Mark::Link, ""),
+                Never,
+                Nothing,
+                BeforeClick,
+                Split(At::InRest),
+            )),
+            behind(case(
+                row("alpha", "/beta", Mark::Bold, ""),
+                Never,
+                Nothing,
+                BeforeClick,
+                Split(At::InRest),
+            )),
             case(plain(""), Never, Text, Open, Split(At::End)),
             // The row reaches the editor, or waits for the end of a
             // composition.
@@ -1846,6 +1945,17 @@ fn fixed_place_cases() -> Vec<Case> {
                 Open,
                 KeyThenLeave(At::InRest),
             ),
+            case(plain("DONE"), Never, Nothing, Open, Erase(At::InFirst)),
+            case(plain(""), Opened, Text, BeforeClick, Erase(At::InRest)),
+            case(plain("TODO"), Never, Marks, Open, Paste(At::InRest)),
+            case(plain(""), Never, Slash, Open, Replace(At::InRest)),
+            behind(case(
+                row("Journals", "beta", Mark::Link, ""),
+                Never,
+                Nothing,
+                BeforeClick,
+                Paste(At::End),
+            )),
             case(plain(""), Never, Nothing, Open, KeywordSplit(At::InRest)),
             case(
                 plain("LATER"),
@@ -1858,7 +1968,8 @@ fn fixed_place_cases() -> Vec<Case> {
         .collect()
 }
 
-const PLACE_SITUATIONS: &[&str] = &[
+const LETTER_SITUATIONS: &[&str] = &[
+    "click: behind the text",
     "first open",
     "opened before",
     "typed before",
@@ -1872,6 +1983,26 @@ const PLACE_SITUATIONS: &[&str] = &[
     "action: the change meets a composition",
     "action: undo, then redo",
     "action: leave at the same moment",
+    "change: nothing",
+    "change: text",
+    "change: marks",
+    "change: keyword",
+    "change: all",
+    "change: a slash before the second word",
+    "keyword stays",
+    "keyword comes",
+    "keyword goes",
+    "keyword of the same length",
+    "keyword of another length",
+];
+
+const LINE_SITUATIONS: &[&str] = &[
+    "click: behind the text",
+    "first open",
+    "opened before",
+    "typed before",
+    "moment: before the click",
+    "moment: editor open",
     "action: enter",
     "action: undo, then enter",
     "action: keyword by hand, then enter at once",
@@ -1883,6 +2014,7 @@ const PLACE_SITUATIONS: &[&str] = &[
     "change: keyword",
     "change: all",
     "change: another text",
+    "change: a slash before the second word",
     "keyword stays",
     "keyword comes",
     "keyword goes",
@@ -1890,28 +2022,44 @@ const PLACE_SITUATIONS: &[&str] = &[
     "keyword of another length",
 ];
 
-#[test]
-fn a_step_acts_at_the_letter_the_caret_stands_at_with_loro() {
+/// The steps that use a caret place: those that change `lines`, or those that
+/// change letters. One test for both comes close to the time limit of a test.
+fn run_places(title: &'static str, loro: bool, lines: bool) {
     run_cases_with(
         false,
-        "Holon-Editor-Places-Loro",
-        true,
-        fixed_place_cases(),
-        arb_place_case(),
-        PLACE_SITUATIONS,
+        title,
+        loro,
+        fixed_place_cases()
+            .into_iter()
+            .filter(|case| case.action.changes_lines() == lines)
+            .collect(),
+        arb_place_case(lines),
+        if lines {
+            LINE_SITUATIONS
+        } else {
+            LETTER_SITUATIONS
+        },
     );
 }
 
 #[test]
+fn a_step_acts_at_the_letter_the_caret_stands_at_with_loro() {
+    run_places("Holon-Editor-Lines-Loro", true, true);
+}
+
+#[test]
 fn a_step_acts_at_the_letter_the_caret_stands_at_without_loro() {
-    run_cases_with(
-        false,
-        "Holon-Editor-Places-Sql",
-        false,
-        fixed_place_cases(),
-        arb_place_case(),
-        PLACE_SITUATIONS,
-    );
+    run_places("Holon-Editor-Lines-Sql", false, true);
+}
+
+#[test]
+fn a_letter_changes_where_the_caret_stands_with_loro() {
+    run_places("Holon-Editor-Letters-Loro", true, false);
+}
+
+#[test]
+fn a_letter_changes_where_the_caret_stands_without_loro() {
+    run_places("Holon-Editor-Letters-Sql", false, false);
 }
 
 #[test]
