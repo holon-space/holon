@@ -1371,8 +1371,12 @@ STABLE_ID_UNIT = ("holon-loro::stable_id_index_pbt", "stable_id_index_matches_th
 
 def timeout_log(unit, panics, *others):
     """A captured nextest run whose test `unit` (binary, name) timed out after printing `panics` (site, message), beside `others`: (unit, status, panics)."""
-    tests = [(unit, "TIMEOUT", panics), *others]
-    run = Run("captured", unit[0], [Test(n, status, False, [Panic("novel", n, *pm) for pm in ps]) for (_, n), status, ps in ((u, st, ps) for u, st, ps in tests)])
+    return render_captured((unit, "TIMEOUT", panics), *others)
+
+
+def render_captured(*tests):
+    """A captured nextest run of `tests`: (unit, status, panics)."""
+    run = Run("captured", tests[0][0][0], [Test(n, status, False, [Panic("novel", n, *pm) for pm in ps]) for (_, n), status, ps in ((u, st, ps) for u, st, ps in tests)])
     return render([run], random.Random(0), interleave=False).text
 
 

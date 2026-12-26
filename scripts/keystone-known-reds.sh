@@ -5,6 +5,7 @@
 #   scripts/keystone-known-reds.sh <run.log> [<run.log> ...]
 #   scripts/keystone-known-reds.sh --class <run.log>
 #   scripts/keystone-known-reds.sh --stale <run.log>
+#   scripts/keystone-known-reds.sh --by-time <run.log>
 #
 # `--class` takes exactly one log, keeps the exit codes below and prints only
 # one word on stdout: `green` (exit 0, the run passed), `known-red-only` (exit
@@ -12,6 +13,11 @@
 #
 # `--stale` is for a step that its own command already judged green: it prints
 # only the STALE reports below and exits 0, or 2 as below.
+#
+# `--by-time` says why a red nextest run is red, with one word on stdout and exit
+# 0: `by-time` when the time limit stopped every test that is red outside the
+# registry and none of them printed a panic, else `other`. It exits 3 without a
+# word when the log admits no verdict or holds a run without its `Summary` line.
 #
 # A STALE report names a deterministic known red whose test (the registry's
 # `Test | Registry key` table) has a nextest PASS in the log. It is a question
@@ -77,8 +83,9 @@ trap 'fail "$BASH_COMMAND" "$?"' ERR
 
 class=0
 stale_only=0
-if [ "${1:-}" = --class ] || [ "${1:-}" = --stale ]; then
-    [ "$1" = --class ] && class=1 || stale_only=1
+by_time=0
+if [[ "${1:-}" =~ ^--(class|stale|by-time)$ ]]; then
+    case $1 in --class) class=1 ;; --stale) stale_only=1 ;; --by-time) by_time=1 ;; esac
     if [ "$#" -ne 2 ]; then
         echo "usage: $0 $1 <run.log>" >&2
         exit 2
@@ -111,11 +118,22 @@ say_stale() {
     [ "$1" -ne 2 ] || return 2
     awk '/^\[known-reds\] STALE: / { p = 1 } /^$/ { p = 0 } p' "$work/full-output" >&3
 }
-if [ "$class" -eq 1 ] || [ "$stale_only" -eq 1 ]; then
+say_by_time() {
+    [ "$1" -le 1 ] || return "$1"
+    local started ended
+    started=$(awk '/^ +Starting [0-9]+ tests? across / { n++ } END { print n + 0 }' "$work/log.1")
+    ended=$(awk '/^ +Summary \[/ { n++ } END { print n + 0 }' "$work/log.1")
+    if [ "$started" -ne "$ended" ]; then
+        echo "[known-reds] INCOMPLETE: the log starts $started nextest run(s) and ends $ended." >&2
+        return 3
+    fi
+    if [ "$novel" -gt 0 ] && [ "$novel" -eq "$stopped" ] && [ "$cross" -eq 0 ] && [ "$sample_bad" -eq 0 ]; then echo by-time >&3; else echo other >&3; fi
+}
+if [ "$class" -eq 1 ] || [ "$stale_only" -eq 1 ] || [ "$by_time" -eq 1 ]; then
     exec 3>&1 >"$work/full-output"
     green=0
 fi
-trap 'rc=$?; [ "$class" -eq 0 ] || say_class "$rc"; [ "$stale_only" -eq 0 ] || { say_stale "$rc" && rc=0 || rc=$?; }; rm -rf "$work" || fail "rm -rf $work" "$?"; exit "$rc"' EXIT
+trap 'rc=$?; [ "$class" -eq 0 ] || say_class "$rc"; [ "$stale_only" -eq 0 ] || { say_stale "$rc" && rc=0 || rc=$?; }; [ "$by_time" -eq 0 ] || { say_by_time "$rc" && rc=0 || rc=$?; }; rm -rf "$work" || fail "rm -rf $work" "$?"; exit "$rc"' EXIT
 
 # A flow job log carries `YYYY-MM-DDTHH:MM:SSZ ` before every line of the run's
 # output; every extraction below is anchored on the run's own text, so each log
@@ -237,6 +255,7 @@ log_outcome() {
 }
 
 novel=0
+stopped=0
 matched=0
 cross=0
 collateral=0
@@ -898,6 +917,7 @@ for log in "$@"; do
         sig_pass == 1 {
             read_sig($0)
             if (INST == "" || LOC == "note" || LOC == "nextest") next
+            panicked[INST] = 1
             sub(/^\t+/, "", SIG); sub(/\t+$/, "", SIG)
             if (index(SIG, "\037")) { unclean[INST] = 1; next }
             if (index(SIG, "Any { .. }") || LOC ~ /tracing-subscriber-.*sharded\.rs/) next
@@ -998,6 +1018,7 @@ for log in "$@"; do
                     # the terminal re-report proptest prints are one novel signature.
                     printf "%s", novel_pieces >>novel_out
                     novel++
+                    if (loc == "nextest" && index(sig, "TIMEOUT: ") == 1 && !(INST in panicked)) stopped_tests++
                 } else if (replay_case != "" && !(nhits == 1 && HIT[1] == row_index(declared_row))) {
                     class = "novel"
                     matched_rows = ""
@@ -1025,10 +1046,11 @@ for log in "$@"; do
                 print "     different bug than the one that actually failed the run) --"
                 for (t = 1; t <= ntail; t++) print "  " tail[t]
             }
-            print novel + 0, matched + 0, cross + 0, collateral + 0, green_declared + 0 >counts_out
+            print novel + 0, matched + 0, cross + 0, collateral + 0, green_declared + 0, stopped_tests + 0 >counts_out
         }' q="'" novel_out="$work/novel" hits_out="$work/hits" counts_out="$work/counts" rows_path="$rows" bound_path="$bound" "$bound" "$rows" "$sigs" "$sigs"
-    read -r log_novel log_matched log_cross log_collateral log_green_declared <"$work/counts"
+    read -r log_novel log_matched log_cross log_collateral log_green_declared log_stopped <"$work/counts"
     novel=$((novel + log_novel))
+    stopped=$((stopped + log_stopped))
     matched=$((matched + log_matched))
     cross=$((cross + log_cross))
     collateral=$((collateral + log_collateral))

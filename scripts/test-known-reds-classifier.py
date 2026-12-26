@@ -281,6 +281,36 @@ def stale_only_failures(work):
     return failures
 
 
+BY_TIME_KINDS = {
+    "stopped": ("TIMEOUT", []),
+    "stopped after a panic": ("TIMEOUT", [(logs.INJECTED_SITE, "one more value")]),
+    "text": ("FAIL", [(logs.INJECTED_SITE, "left != right")]),
+    "known": ("FAIL", [(logs.KNOWN_SITE, logs.KNOWN_MSG)]),
+    "pass": ("PASS", []),
+}
+
+
+def by_time_failures(work, rng, cases):
+    """`--by-time` says `by-time` for a run with a stopped test and no other red outside the registry, `other` for any other, and exits 3 without a word when the log ends before `Summary`."""
+    fixed = [(["stopped"], False), (["text"], False), (["stopped", "text"], False), (["stopped after a panic"], False), (["known"], False),
+             (["stopped", "known", "pass"], False), (["stopped"], True), (["stopped", "text"], True)]
+    drawn = [([rng.choice([*BY_TIME_KINDS]) for _ in range(rng.randint(1, 5))], rng.random() < 0.2) for _ in range(cases)]
+    failures = []
+    for kinds_, cut in fixed + drawn:
+        first, *others = [(("holon-x::main", f"case_{i}"), *BY_TIME_KINDS[k]) for i, k in enumerate(kinds_)]
+        text = logs.render_captured(first, *others)
+        if cut:
+            text = re.split(r"(?m)^ +Summary \[", text)[0]
+        log = work / "by-time.log"
+        log.write_text(logs.job_capture(text, rng) if rng.random() < 0.5 else text)
+        by_time = "stopped" in kinds_ and not {"text", "stopped after a panic"} & set(kinds_)
+        want = (3, "") if cut else (0, "by-time\n" if by_time else "other\n")
+        out = subprocess.run([CLASSIFIER, "--by-time", log], capture_output=True, text=True)
+        if (out.returncode, out.stdout) != want:
+            failures.append(f"--by-time {kinds_}, cut {cut}: want {want}, got {(out.returncode, out.stdout)}\n{out.stderr}")
+    return failures
+
+
 def stale_location_failures(work, rng):
     """STALE and UNKNOWN-label reports locate the line in the log they were handed, under either capture."""
     pinned, key = logs.pinned_test()
@@ -396,7 +426,7 @@ def main():
             if code != want_exit or not re.search(line, out, re.M):
                 failed += 1
                 print(f"example {name}: want exit {want_exit} and a line matching {line!r}, got exit {code}:\n{out}")
-        for failure in stale_only_failures(work) + broken_table_failures(work) + stale_location_failures(work, rng) + path_spelling_location_failures(work, rng) + twin_failures(work, rng, cases):
+        for failure in stale_only_failures(work) + by_time_failures(work, rng, cases) + broken_table_failures(work) + stale_location_failures(work, rng) + path_spelling_location_failures(work, rng) + twin_failures(work, rng, cases):
             failed += 1
             print(failure)
         for r in one_primary_examples():
