@@ -2879,6 +2879,49 @@ async fn is_refused(
 }
 
 #[test]
+fn a_device_that_cannot_tell_its_pairings_or_has_an_unfinished_one_refuses_to_share() {
+    use holon_loro::pairing_swap;
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let handle = boot_a_pair_with_an_empty_receiver(&ref_state).await;
+        let block = an_owner_only_block(&handle).await;
+        let silent = SilentPeer::new().await.share_ticket();
+        let side = Side::Offering;
+        let store = handle.store_dir(side.is_owner());
+        let list = store.join(holon_loro::fleet_roster::FILE_NAME);
+        let marker = store.join(pairing_swap::MARKER_NAME);
+        let owner = Side::Joining.key(&handle).0;
+        let unfinished = serde_json::to_string(&pairing_swap::PairingMarker {
+            archive: store.join("archive"),
+            staging: store.join("staging"),
+            owner: owner.to_string(),
+            started_at: "20260101T000000.000Z".into(),
+        })
+        .expect("a marker");
+        let short = owner.fmt_short().to_string();
+        for (file, content, because) in [
+            (&list, "{", holon_loro::fleet_roster::FILE_NAME),
+            (&marker, "{", pairing_swap::MARKER_NAME),
+            (&marker, unfinished.as_str(), short.as_str()),
+        ] {
+            std::fs::write(file, content).expect("write the file");
+            is_refused(&handle, "a share", because, async {
+                share_block(&handle, side, &block).await.map(|_| ())
+            })
+            .await;
+            is_refused(&handle, "an accept", because, async {
+                accept_ticket(&handle, side, &silent).await.map(|_| ())
+            })
+            .await;
+            std::fs::remove_file(file).expect("remove the file");
+        }
+        share_block(&handle, side, &block)
+            .await
+            .expect("an unpaired device shares");
+    });
+}
+
+#[test]
 fn an_open_offer_refuses_a_share_and_an_accept_until_it_is_withdrawn() {
     let ref_state = wide_e2e_ref();
     rt().block_on(async {

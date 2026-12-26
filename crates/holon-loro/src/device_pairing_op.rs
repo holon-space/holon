@@ -61,6 +61,8 @@ use crate::iroh_sync_adapter::make_alpn;
 use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
 use crate::loro_document_store::DocScope;
 use crate::loro_document_store::LoroDocumentStore;
+use crate::pairing_or_sharing::Act;
+use crate::pairing_or_sharing::ActClaim;
 use crate::share_enrollment::CapabilitySecret;
 use crate::share_enrollment::ExpiryTime;
 use crate::share_enrollment::ShareRoster;
@@ -152,10 +154,11 @@ impl PairCapability {
 /// can act on it without reading a log.
 #[derive(Debug, thiserror::Error)]
 pub enum PairingRefused {
-    /// The receiver holds per-subtree shares. Their shared documents are
-    /// outside the owner's replication set, so pairing would adopt the owner's
-    /// store and silently drop them. Each share is named by the id the user
-    /// knows it by: a shared page by the page, a shared block by its container.
+    /// The device holds per-subtree shares. Their shared documents are outside
+    /// the replication set: a receiver would silently drop them, and an owner
+    /// would hand over a store without their content. Each share is named by
+    /// the id the user knows it by: a shared page by the page, a shared block
+    /// by its container.
     #[error(
         "this device holds {} share(s) and cannot be paired while it holds them. {} The shares: {}",
         shares.len(),
@@ -517,6 +520,7 @@ where
 struct LiveOffer {
     containers: Vec<String>,
     rosters: Vec<SharedRoster>,
+    claim: ActClaim,
 }
 
 /// The pairing operations' production home.
@@ -1010,8 +1014,8 @@ impl DevicePairing {
         Ok(())
     }
 
-    /// Refuse pairing while this device holds a share: the wipe of its tree
-    /// would remove the share's mount without the share's exit.
+    /// Refuse pairing while this device holds a share. The caller holds its
+    /// claim, so no share starts after the answer.
     async fn refuse_holding_mounts(&self) -> anyhow::Result<()> {
         let shares = self.mounted_share_ids().await?;
         if !shares.is_empty() {
@@ -1194,6 +1198,8 @@ impl DevicePairingOperations<()> for DevicePairing {
             }
             .into());
         }
+        let claim = self.store.running_acts.begin(Act::Offer)?;
+        self.refuse_holding_mounts().await?;
         let expires_at = ExpiryTime(chrono::Utc::now().timestamp() + INVITE_TTL_SECS);
 
         // One roster per container: a `ShareRoster` binds ONE `shared_tree_id`
@@ -1204,6 +1210,7 @@ impl DevicePairingOperations<()> for DevicePairing {
         let mut minted = LiveOffer {
             containers: Vec::with_capacity(set.len()),
             rosters: Vec::with_capacity(set.len()),
+            claim,
         };
         for container in &set {
             let secret = CapabilitySecret::generate();
@@ -1239,6 +1246,7 @@ impl DevicePairingOperations<()> for DevicePairing {
                         container.id
                     );
                     if !stranded.is_empty() {
+                        minted.claim.keep_until_exit();
                         msg.push_str(&format!(
                             "; and these containers stayed advertised under a capability no \
                              invite names: {}",
@@ -1285,6 +1293,7 @@ impl DevicePairingOperations<()> for DevicePairing {
         let count = offer.containers.len();
         let stranded = self.stop_advertising(&identity, &offer.containers).await;
         if !stranded.is_empty() {
+            offer.claim.keep_until_exit();
             return Err(anyhow::anyhow!(
                 "the offer's rosters are gone but these containers are still advertised, so this \
                  process keeps serving them until it exits: {}",
@@ -1334,12 +1343,13 @@ impl DevicePairingOperations<()> for DevicePairing {
         // can quote the input.
         let invite =
             PairingInvite::decode(invite.expose()).map_err(|e| anyhow::anyhow!("invite: {e}"))?;
+        let _claim = self.store.running_acts.begin(Act::Join)?;
         self.refuse_unpairable(&invite).await?;
 
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
         let (staging, staged, versions) = self.stage_owner_documents(&invite, &stamp).await?;
         self.refuse_trimmed_owner(&invite, &staged).await?;
-        // A share accepted while the dial ran would be wiped below.
+        // The dial took time, and a mount in the tree would be wiped below.
         self.refuse_holding_mounts().await?;
 
         // From here the live store changes. The marker names both directories,

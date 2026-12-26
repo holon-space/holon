@@ -112,6 +112,7 @@ mod offline_edit_trim_pbt;
 /// authority objects (rosters, the crossing log) even without the iroh
 /// transport, so `holon-sharing` can back its `SigningAuthority` with it.
 pub mod owner_identity;
+pub mod pairing_or_sharing;
 /// The on-disk half of whole-store pairing: staging, archive, and the swap.
 pub mod pairing_swap;
 /// The admission gate every remote peer's update passes to reach a replicated

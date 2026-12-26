@@ -137,6 +137,32 @@ impl DeviceList {
     }
 }
 
+/// The devices that the store in `store_dir` is paired with: the listed ones,
+/// and the owner of a pairing that is not finished.
+pub fn paired_devices(store_dir: &Path) -> Result<Vec<DeviceKey>> {
+    // The marker first: a pairing that finishes between the two reads is then
+    // still found.
+    let marker = pairing_swap::read_marker(store_dir)?;
+    let mut devices: Vec<_> = DeviceList::open(store_dir)?
+        .records()
+        .iter()
+        .map(DeviceRecord::device)
+        .collect();
+    if let Some(marker) = marker {
+        let owner = DeviceKey(marker.owner.parse().with_context(|| {
+            format!(
+                "{} names the owner {:?}",
+                store_dir.join(pairing_swap::MARKER_NAME).display(),
+                marker.owner
+            )
+        })?);
+        if !devices.contains(&owner) {
+            devices.push(owner);
+        }
+    }
+    Ok(devices)
+}
+
 fn parse(bytes: &[u8]) -> Result<Vec<DeviceRecord>> {
     let stored: Stored = serde_json::from_slice(bytes).context("is damaged")?;
     anyhow::ensure!(
