@@ -54,6 +54,11 @@ pub mod device_pairing;
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 pub mod device_pairing_op;
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub mod join_at_start;
 mod doc_lock;
 pub mod event_bus;
 pub mod event_ring;
@@ -101,7 +106,7 @@ pub mod multi_peer;
 /// authority objects (rosters, the crossing log) even without the iroh
 /// transport, so `holon-sharing` can back its `SigningAuthority` with it.
 pub mod owner_identity;
-/// The on-disk half of whole-store pairing: staging, archive, and the swap.
+/// The names and records on the disk of a whole-store join.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pairing_swap;
 /// The admission gate every remote peer's update passes to reach a replicated

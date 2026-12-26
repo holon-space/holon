@@ -26,6 +26,7 @@ use holon_loro::LoroDocumentStore;
 use holon_loro::device_pairing_op::DevicePairing;
 use holon_loro::device_pairing_op::DevicePairingOperations;
 use holon_loro::device_pairing_op::PairingCompletion;
+use holon_loro::join_at_start::AtStart;
 use holon_loro::loro_backend::LoroBackend;
 use holon_loro::loro_backend::NewBlockWithProperties;
 use holon_loro::pairing_swap::PairingMarker;
@@ -164,9 +165,9 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
-/// A device whose pair swapped in the owner's store and whose re-import has not
-/// run: the marker is on disk, the archive holds the phone's journals subtree,
-/// and the adopted store has no `block:journals` to hang it under.
+/// A device whose start joined the stores and left blocks without a home: the
+/// marker is on disk, the archive holds the phone's journals subtree, and the
+/// adopted store has no `block:journals` to hang it under.
 async fn interrupted_pair_with_no_home_for_the_archive() -> Result<Fixture> {
     interrupted_pair(vec![]).await
 }
@@ -189,9 +190,6 @@ async fn interrupted_pair(also_archived: Vec<NewBlockWithProperties>) -> Result<
     .await?;
     store.save_all().await?;
     let staging = store_dir.join("staging-20260905T101500Z");
-    std::fs::create_dir_all(&staging)?;
-    let owners = store.get_doc(DocScope::Global).await?;
-    owners.save_to_file(&holon_loro::pairing_swap::global_snapshot(&staging))?;
 
     let archive = store_dir.join("archive").join("20260905T101500Z");
     std::fs::create_dir_all(&archive)?;
@@ -479,7 +477,9 @@ async fn an_edit_after_a_deferred_boot_outlives_the_next_boot() -> Result<()> {
     .await?;
     f.store.save_all().await?;
 
-    holon_loro::pairing_swap::complete_interrupted_swap(&store_dir)?;
+    let clock = Arc::new(holon_api::SystemClock);
+    let start = holon_loro::join_at_start::finish_ready_join(&store_dir, clock, &mut |_| Ok(()))?;
+    assert!(matches!(start, AtStart::ReimportOwed(_)), "{start:?}");
     let next = LoroDocumentStore::new(store_dir);
     let blocks = next
         .get_doc(DocScope::Global)
@@ -491,12 +491,13 @@ async fn an_edit_after_a_deferred_boot_outlives_the_next_boot() -> Result<()> {
     Ok(())
 }
 
-/// An exchange that ended with an error leaves a half-adopted store in the
-/// running session. A retry there would make it the final one.
+/// A copy that waits for the next start owes no re-import yet, and its archive
+/// does not exist.
 // One state, no input to draw.
 #[tokio::test]
-async fn the_retry_action_refuses_a_half_adopted_store() -> Result<()> {
+async fn the_retry_action_refuses_while_a_copy_waits() -> Result<()> {
     let f = interrupted_pair_with_no_home_for_the_archive().await?;
+    std::fs::create_dir(&f.marker.staging)?;
     let refused = f
         .pairing
         .pair_retry_reimport()

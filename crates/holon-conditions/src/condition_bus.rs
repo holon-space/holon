@@ -504,6 +504,11 @@ pub enum ConditionKind {
     /// All-clear: a re-import that completes, which is the moment the archive's
     /// content reaches the store.
     PairingReimportDeferred { orphans: usize, archive: String },
+    /// This start could not finish the join with another device. The store is
+    /// as it was before, and the copy waits for the next start.
+    ///
+    /// All-clear: the next start, which tries again.
+    JoinNotFinished { error: String },
     /// A peer joined this share by proving the ticket's BEARER capability:
     /// possession of the ticket string is the whole credential, so whoever the
     /// ticket was forwarded to could have joined instead. That is the stopgap
@@ -985,6 +990,7 @@ impl ConditionKind {
     pub const LEFT_SHARED_PAGE: &'static str = "left-shared-page";
     pub const DELETED_SHARED_PAGE: &'static str = "deleted-shared-page";
     pub const PAIRING_REIMPORT_DEFERRED: &'static str = "pairing-reimport-deferred";
+    pub const JOIN_NOT_FINISHED: &'static str = "join-not-finished";
     pub const REHYDRATION_FAILED: &'static str = "rehydration-failed";
     pub const SECRETS_HELD_IN_MEMORY: &'static str = "secrets-held-in-memory";
     pub const UNDO_HISTORY_CLEARED_AT_BOOT: &'static str = "undo-history-cleared-at-boot";
@@ -1130,6 +1136,7 @@ impl ConditionKind {
             Self::LeftSharedPage { .. } => Self::LEFT_SHARED_PAGE,
             Self::DeletedSharedPage { .. } => Self::DELETED_SHARED_PAGE,
             Self::PairingReimportDeferred { .. } => Self::PAIRING_REIMPORT_DEFERRED,
+            Self::JoinNotFinished { .. } => Self::JOIN_NOT_FINISHED,
             Self::EditRefusedReadOnlyFormat { .. } => Self::EDIT_REFUSED_READ_ONLY_FORMAT,
             Self::EditRefusedByShape { .. } => Self::EDIT_REFUSED_BY_SHAPE,
             Self::LocalEditNotApplied { .. } => Self::LOCAL_EDIT_NOT_APPLIED,

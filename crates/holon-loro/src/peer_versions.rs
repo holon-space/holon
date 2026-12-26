@@ -22,6 +22,10 @@ use serde::Serialize;
 
 const FILE_NAME: &str = "peer-versions.json";
 
+pub fn ledger_path(dir: &Path) -> PathBuf {
+    dir.join(FILE_NAME)
+}
+
 /// The version map one handshake side sends. `device` is `None` for a
 /// document no ledger tracks (a share document); its receiver records nothing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,7 +66,7 @@ pub struct PeerVersions {
 impl PeerVersions {
     /// The ledger stored in `dir`, made with a fresh device id on first use.
     pub fn open(dir: &Path) -> Result<Self> {
-        let path = dir.join(FILE_NAME);
+        let path = ledger_path(dir);
         let ledger = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<Ledger>(&bytes)
                 .with_context(|| format!("parse the peer version ledger {}", path.display()))?,
@@ -88,6 +92,27 @@ impl PeerVersions {
             path: Some(path),
             device: ledger.device,
             known: Mutex::new(known),
+        };
+        this.save(&this.known.lock())?;
+        Ok(this)
+    }
+
+    /// [`Self::open`] for a ledger that must be there.
+    pub fn open_existing(dir: &Path) -> Result<Self> {
+        let path = ledger_path(dir);
+        anyhow::ensure!(
+            path.exists(),
+            "the peer version ledger {} is missing",
+            path.display()
+        );
+        Self::open(dir)
+    }
+
+    /// An empty ledger in `dir` for a device whose id is known.
+    pub fn create(dir: &Path, device: u64) -> Result<Self> {
+        let this = Self {
+            path: Some(ledger_path(dir)),
+            ..Self::in_memory(device)
         };
         this.save(&this.known.lock())?;
         Ok(this)

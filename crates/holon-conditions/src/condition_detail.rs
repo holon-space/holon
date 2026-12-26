@@ -241,6 +241,11 @@ impl ConditionKind {
                 vec![archive.clone()],
             ),
 
+            Self::JoinNotFinished { error } => ConditionDetail::with_body(
+                "Your text is as it was. Holon tries again at its next start.".to_string(),
+                vec![error.clone()],
+            ),
+
             // The toast body truncates the headline, so this leads with the
             // integration name.
             Self::IntegrationConnectFailed { integration, error } => {

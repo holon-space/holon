@@ -15,11 +15,11 @@ use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::JoinEnd;
 use holon_api::Value;
+use holon_conditions::ConditionKind;
 use holon_filesystem::FileSystem as _;
 use holon_frontend::FrontendSession;
 use holon_integration_tests::pbt::composed::builder::ComposedSut;
 use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
-use holon_integration_tests::pbt::frontend_slice::AfterStop;
 use holon_integration_tests::pbt::frontend_slice::HeadlessFrontendComponent;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_loro::LoroDocument;
@@ -27,8 +27,8 @@ use holon_loro::LoroDocumentStore;
 use holon_loro::WriteOrigin;
 use holon_loro::device_pairing_op::DevicePairing;
 use holon_loro::device_pairing_op::PairingInvite;
-use holon_loro::device_pairing_op::SwapPlace;
-use holon_loro::device_pairing_op::hold_next_boot;
+use holon_loro::join_at_start::Step;
+use holon_loro::join_at_start::finish_ready_join;
 use holon_loro::loro_document_store::DocScope;
 use holon_loro::pairing_swap;
 use holon_loro::peer_versions::PeerVersions;
@@ -430,7 +430,7 @@ impl Joiner {
         let join = self.session.join_device(invite.to_string());
         tokio::spawn(async move {
             match join.await? {
-                JoinEnd::Joined(_) => Ok(()),
+                JoinEnd::Ready => Ok(()),
                 end => anyhow::bail!("{end:?}"),
             }
         })
@@ -438,12 +438,19 @@ impl Joiner {
 
     async fn settle(&self) {
         for _ in 0..600 {
-            if self.paired() {
+            if self.ready() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the join did not end within 60 s of its copy going on");
+    }
+
+    /// The copy is complete, and the next start joins it.
+    fn ready(&self) -> bool {
+        pairing_swap::read_marker(self.store.storage_dir())
+            .expect("the pairing marker")
+            .is_some()
     }
 
     fn paired(&self) -> bool {
@@ -602,7 +609,7 @@ async fn check(case: &Case) {
 
     for (n, action) in case.actions.iter().enumerate() {
         if n == case.exchange_at {
-            assert!(!joiner.paired(), "the copy was not held: {case:?}");
+            assert!(!joiner.ready(), "the copy was not held: {case:?}");
             open.send_replace(true);
             if case.settled {
                 joiner.settle().await;
@@ -623,7 +630,7 @@ async fn check(case: &Case) {
             .unwrap_or_else(|e| panic!("{action:?} failed: {e:#}: {case:?}"));
     }
     assert!(
-        case.exchange_at < case.actions.len() || !joiner.paired(),
+        case.exchange_at < case.actions.len() || !joiner.ready(),
         "the copy was not held: {case:?}"
     );
     open.send_replace(true);
@@ -675,191 +682,11 @@ fn an_action_beside_a_join_ends_and_is_kept() {
     .unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// Every place of the exchange, so nothing is left to draw. A person types, and
-/// another program changes the page's file, while the exchange stands there.
-/// No file of the vault is lost or older then, nor after the next start.
-#[test]
-fn an_edit_inside_the_exchange_is_kept() {
-    let lost: Vec<_> = SwapPlace::ALL
-        .into_iter()
-        .flat_map(|place| {
-            let runtime = || tokio::runtime::Runtime::new().expect("a runtime");
-            let first = runtime();
-            let (stopped, whole, mut lost) = first.block_on(edits_lost_at(place));
-            drop(first);
-            if lost.is_empty() {
-                runtime().block_on(async {
-                    let joiner = Joiner::of(&Arc::new(stopped.boot().await));
-                    let (blocks, files) = &whole.joined;
-                    lost = joiner.differs_from(blocks, files).await;
-                    lost.iter_mut().for_each(|l| *l = format!("restarted: {l}"));
-                });
-            }
-            lost.into_iter().map(move |l| format!("{place:?}: {l}"))
-        })
-        .collect();
-    assert!(lost.is_empty(), "lost edits:\n{}", lost.join("\n"));
-}
-
-async fn edits_lost_at(place: SwapPlace) -> (AfterStop, Whole, Vec<String>) {
-    let rig = rig().await;
-    let joiner = &rig.joiner;
-    let mut whole = Whole::of(&rig.joiner, &rig.owner).await;
-    let (reached, go_on) = joiner.pairing.hold_next_swap(place);
-    rig.open.send_replace(true);
-    let join = joiner.join(&rig.invite);
-    tokio::time::timeout(Duration::from_secs(60), reached)
-        .await
-        .expect("the exchange comes to its place within 60 s")
-        .expect("the exchange goes on to its place");
-
-    let held = wrong_files(&joiner.files().await, &whole.own.1);
-    assert!(held.is_empty(), "{place:?}: {}", held.join("; "));
-
-    let edit = Action::Edit;
-    let change = joiner.change_file().await;
-    let write = joiner.act(edit);
-    tokio::pin!(write);
-    // Both end here only when nothing makes them wait for the exchange.
-    let limit = Duration::from_secs(1);
-    let (early, _) = tokio::join!(
-        tokio::time::timeout(limit, &mut write),
-        joiner.read_in(change, limit),
-    );
-    go_on.send(()).expect("the exchange waits");
-    match early {
-        Ok(done) => done,
-        Err(_) => write.await,
-    }
-    .expect("the edit");
-    joiner.settle().await;
-    join.await.expect("the join's task").expect("the join");
-    assert!(joiner.read_in(change, LIMIT).await, "{place:?}: not read");
-
-    whole.change(edit.target(), "changed");
-    whole.change(IN_FILE, "changed in the file");
-    let (blocks, files) = &whole.joined;
-    let lost = joiner.differs_from(blocks, files).await;
-    (joiner.frontend.after_stop(), whole, lost)
-}
-
-/// Every place of the exchange, so nothing is left to draw. Holon stops there
-/// and starts again: the device holds its old store or the joined one, whole,
-/// with a change that another program made to a file before the stop.
-#[test]
-fn a_stop_inside_the_exchange_leaves_one_whole_store() {
-    let broken = SwapPlace::ALL.into_iter().filter_map(|place| {
-        let (stopped, whole) = stop_at(place);
-        let wrong = wrong_after(&stopped, &whole, None)?;
-        Some(format!("{place:?}, {wrong}"))
-    });
-    assert_none(broken);
-}
-
-/// The start after the first stop finishes the exchange, and Holon stops in
-/// that too. A stop at `Marked` leaves nothing to finish.
-#[test]
-fn a_second_stop_inside_the_repair_leaves_one_whole_store() {
-    let places = SwapPlace::ALL.into_iter().skip(1);
-    let broken = places.flat_map(|place| {
-        IN_BOOT.into_iter().filter_map(move |second| {
-            let (stopped, whole) = stop_at(place);
-            stop_in_boot(&stopped, second);
-            let wrong = wrong_after(&stopped, &whole, None)?;
-            Some(format!("{place:?}, then {second:?}, {wrong}"))
-        })
-    });
-    assert_none(broken);
-}
-
-/// The file sync of a start waits until the exchange is finished: a page that
-/// it reads before that is in the store twice.
-#[test]
-fn a_start_that_finishes_the_exchange_reads_no_file_before() {
-    let places = SwapPlace::ALL.into_iter().skip(1);
-    let broken = places.flat_map(|place| {
-        IN_BOOT.into_iter().filter_map(move |slow| {
-            let (stopped, whole) = stop_at(place);
-            let wrong = wrong_after(&stopped, &whole, Some(slow))?;
-            Some(format!("{place:?}, slow at {slow:?}, {wrong}"))
-        })
-    });
-    assert_none(broken);
-}
-
 fn assert_none(broken: impl Iterator<Item = String>) {
     // Printed at once: each red place costs `LIMIT`, and the runner has its
     // own.
     let broken: Vec<_> = broken.inspect(|b| eprintln!("{b}")).collect();
     assert!(broken.is_empty(), "{}", broken.join("\n"));
-}
-
-/// The places that a start comes to when it finishes an exchange.
-const IN_BOOT: [SwapPlace; 3] = [
-    SwapPlace::Planned,
-    SwapPlace::Reimported,
-    SwapPlace::Recorded,
-];
-
-fn stop_at(place: SwapPlace) -> (AfterStop, Whole) {
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let (stopped, go_on, whole) = runtime.block_on(async {
-        let rig = rig().await;
-        let joiner = &rig.joiner;
-        let mut whole = Whole::of(&rig.joiner, &rig.owner).await;
-
-        let (reached, go_on) = joiner.pairing.hold_next_swap(place);
-        rig.open.send_replace(true);
-        let _join = joiner.join(&rig.invite);
-        tokio::time::timeout(Duration::from_secs(60), reached)
-            .await
-            .expect("the exchange comes to its place within 60 s")
-            .expect("the exchange goes on to its place");
-        joiner.change_file().await;
-        whole.change(IN_FILE, "changed in the file");
-        (joiner.frontend.after_stop(), go_on, whole)
-    });
-    drop(runtime);
-    assert!(go_on.send(()).is_err(), "{place:?}: the exchange went on");
-    (stopped, whole)
-}
-
-/// What the next start gets wrong; it stands for a moment at `slow`.
-fn wrong_after(stopped: &AfterStop, whole: &Whole, slow: Option<SwapPlace>) -> Option<String> {
-    let hold = slow.map(hold_next_boot);
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    runtime.block_on(async {
-        let (frontend, ()) = tokio::join!(Box::pin(stopped.boot()), async {
-            if let Some((reached, go_on)) = hold {
-                reached.await.expect("the start goes on to its place");
-                // Longer than the first scan of this small vault takes.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                go_on.send(()).expect("the start waits");
-            }
-        });
-        let joiner = Joiner::of(&Arc::new(frontend));
-        let (blocks, files) = if joiner.paired() {
-            &whole.joined
-        } else {
-            &whole.own
-        };
-        let wrong = joiner.differs_from(blocks, files).await;
-        (!wrong.is_empty()).then(|| format!("paired {}: {}", joiner.paired(), wrong.join("; ")))
-    })
-}
-
-fn stop_in_boot(stopped: &AfterStop, place: SwapPlace) {
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let (reached, go_on) = hold_next_boot(place);
-    runtime.block_on(async {
-        tokio::select! {
-            _ = Box::pin(stopped.boot()) => panic!("the start did not come to {place:?}"),
-            reached = reached => reached.expect("the start goes on to its place"),
-            _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("no {place:?} within 60 s"),
-        }
-    });
-    drop(runtime);
-    assert!(go_on.send(()).is_err(), "{place:?}: the start went on");
 }
 
 /// The history that an owner's store holds when a device joins it. A closed
@@ -1077,15 +904,15 @@ fn a_device_joins_an_owner_that_cut_nothing() {
 /// update log holds it.
 #[test]
 fn text_typed_between_the_copy_and_the_start_is_kept() {
-    let (owner, joiner) = (Device::new(), Device::new());
-    owner.run(fill_owner(&owner.side));
-    joiner.run(fill_joiner(&joiner.side));
-    let mut whole = joiner.run(Whole::of(&joiner.side, &owner.side));
-    joiner.join(&owner);
+    let (_owner, joiner, mut whole) = copied();
 
     assert!(!joiner.side.paired(), "the session took the owner's store");
     let (blocks, files) = &whole.own;
-    assert_none(joiner.run(joiner.side.differs_from(blocks, files)).into_iter());
+    assert_none(
+        joiner
+            .run(joiner.side.differs_from(blocks, files))
+            .into_iter(),
+    );
 
     joiner.run(async {
         joiner.side.act(Action::Edit).await.expect("the edit");
@@ -1098,6 +925,80 @@ fn text_typed_between_the_copy_and_the_start_is_kept() {
     let joiner = joiner.restart(|dir| async move {
         let log = update_log::log_path(&pairing_swap::global_snapshot(&dir));
         assert!(update_log::holds_records(&log).expect("the log"));
+    });
+    assert!(joiner.side.paired(), "not joined");
+    assert_none(joiner.differs_from(&whole).into_iter());
+}
+
+/// Two devices, and what they hold once the copy of the join is complete.
+fn copied() -> (Device, Device, Whole) {
+    let (owner, joiner) = (Device::new(), Device::new());
+    owner.run(fill_owner(&owner.side));
+    joiner.run(fill_joiner(&joiner.side));
+    let whole = joiner.run(Whole::of(&joiner.side, &owner.side));
+    joiner.join(&owner);
+    (owner, joiner, whole)
+}
+
+/// Every step, so nothing is left to draw: Holon stops there, and the next
+/// start has the rows and the files of the joined store.
+#[test]
+fn a_stop_while_a_start_joins_leaves_one_whole_store() {
+    let broken = Step::ALL.into_iter().flat_map(|step| {
+        let (_owner, joiner, whole) = copied();
+        let joiner = joiner.restart(|dir| async move {
+            let start = std::thread::spawn(move || {
+                let mut stop = |at| match at == step {
+                    true => panic!("the stop"),
+                    false => Ok(()),
+                };
+                finish_ready_join(&dir, Arc::new(holon_api::SystemClock), &mut stop)
+            });
+            assert!(start.join().is_err(), "{step:?}: the start did not stop");
+        });
+        assert!(joiner.side.paired(), "{step:?}: not joined");
+        let wrong = joiner.differs_from(&whole).into_iter();
+        wrong.map(move |w| format!("{step:?}: {w}"))
+    });
+    assert_none(broken);
+}
+
+/// One broken copy, nothing to draw: Holon starts with the text of the person,
+/// says why, and joins at a later start with what the person typed meanwhile.
+#[test]
+fn a_start_that_cannot_join_keeps_the_own_store_and_says_why() {
+    let (_owner, joiner, mut whole) = copied();
+    let copy_in = |dir: &Path| {
+        let marker = pairing_swap::read_marker(dir).expect("the marker");
+        pairing_swap::global_snapshot(&marker.expect("a ready copy").staging)
+    };
+    let (good, kept) = std::sync::mpsc::channel();
+    let joiner = joiner.restart(|dir| async move {
+        let copy = copy_in(&dir);
+        good.send(std::fs::read(&copy).expect("the copy")).unwrap();
+        std::fs::write(&copy, b"broken").expect("the broken copy");
+    });
+
+    assert!(!joiner.side.paired(), "joined with a broken copy");
+    let (blocks, files) = &whole.own;
+    assert_none(
+        joiner
+            .run(joiner.side.differs_from(blocks, files))
+            .into_iter(),
+    );
+    let bus = joiner.side.frontend.degraded_bus().expect("the bus");
+    let told = bus.current();
+    let why = told.iter().find_map(|told| match &told.reason {
+        ConditionKind::JoinNotFinished { error } => Some(error.clone()),
+        _ => None,
+    });
+    let why = why.unwrap_or_else(|| panic!("no notice: {told:?}"));
+    assert!(why.contains("the owner's document"), "{why}");
+
+    joiner.run(joiner.side.act(Action::Edit)).expect("the edit");
+    whole.change(Action::Edit.target(), "changed");
+    let joiner = joiner.restart(|dir| async move {
+        std::fs::write(copy_in(&dir), kept.recv().unwrap()).expect("the good copy");
     });
     assert!(joiner.side.paired(), "not joined");
     assert_none(joiner.differs_from(&whole).into_iter());

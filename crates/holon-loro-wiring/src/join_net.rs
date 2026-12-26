@@ -1,10 +1,11 @@
 //! The join net. It copies the store of another device beside all other work
-//! of the person, and then exchanges the two stores in one short step.
+//! of the person, and then names the copy as the store that the next start
+//! joins.
 //!
 //! ```text
 //! NoJoinRuns --Join (manual)--> Copying + CopyToStart
 //! CopyToStart --StartCopy--> a task, whose end is Copied | CopyFailed
-//! Copying + Copied --BeginSwap--> Swapping --Exchange--> NoJoinRuns
+//! Copying + Copied --EndCopy--> Naming --MakeReady--> NoJoinRuns
 //! Copying + CopyFailed --EndFailedCopy--> NoJoinRuns
 //! Copying --Cancel (manual)--> Cancelling --StopCopy--> NoJoinRuns
 //! Copied | CopyFailed without Copying --DropLate*--> nothing
@@ -19,7 +20,6 @@ use std::sync::atomic::Ordering;
 use futures::FutureExt;
 use holon_api::JoinEnd;
 use holon_api::Secret;
-use holon_api::Value;
 use holon_net::exec::Body;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
@@ -45,15 +45,15 @@ pub const COPYING: &str = "Copying";
 pub const COPIED: &str = "Copied";
 pub const COPY_FAILED: &str = "CopyFailed";
 pub const CANCELLING: &str = "Cancelling";
-pub const SWAPPING: &str = "Swapping";
+pub const NAMING: &str = "Naming";
 
 pub const JOIN: &str = "Join";
 pub const START_COPY: &str = "StartCopy";
 pub const CANCEL: &str = "Cancel";
 pub const STOP_COPY: &str = "StopCopy";
 pub const END_FAILED_COPY: &str = "EndFailedCopy";
-pub const BEGIN_SWAP: &str = "BeginSwap";
-pub const EXCHANGE: &str = "Exchange";
+pub const END_COPY: &str = "EndCopy";
+pub const MAKE_READY: &str = "MakeReady";
 pub const DROP_LATE_COPY: &str = "DropLateCopy";
 pub const DROP_LATE_FAILURE: &str = "DropLateFailure";
 
@@ -115,7 +115,7 @@ pub fn net() -> NetDef {
         COPIED,
         COPY_FAILED,
         CANCELLING,
-        SWAPPING,
+        NAMING,
     ]
     .into_iter()
     .fold(holon_net::exec::new_net(), |net, place| {
@@ -141,12 +141,12 @@ pub fn net() -> NetDef {
     )
     .transition(ends(END_FAILED_COPY, &[COPYING, COPY_FAILED]))
     .transition(moves(
-        BEGIN_SWAP,
+        END_COPY,
         Trigger::Auto,
         &[COPYING, COPIED],
-        &[SWAPPING],
+        &[NAMING],
     ))
-    .transition(ends(EXCHANGE, &[SWAPPING]))
+    .transition(ends(MAKE_READY, &[NAMING]))
     .transition(moves(DROP_LATE_COPY, Trigger::Auto, &[COPIED], &[]).inhibits(COPYING))
     .transition(moves(DROP_LATE_FAILURE, Trigger::Auto, &[COPY_FAILED], &[]).inhibits(COPYING))
 }
@@ -155,7 +155,7 @@ pub fn net() -> NetDef {
 /// so none quotes the invite.
 #[async_trait::async_trait]
 pub trait JoinSteps: Send + Sync + 'static {
-    /// What the copy leaves for the exchange.
+    /// What the copy leaves for the next start.
     type Staged: Send + 'static;
 
     /// Copies the store of the other device into the staging folder. A drop
@@ -165,9 +165,9 @@ pub trait JoinSteps: Send + Sync + 'static {
     /// Removes the staging folder of an ended copy, if there is one.
     async fn remove_staging(&self) -> anyhow::Result<()>;
 
-    /// Exchanges the two stores and gives the answer for the person. The
-    /// staging folder is its own: only it knows if a restart needs the folder.
-    async fn exchange(&self, staged: Self::Staged) -> anyhow::Result<Value>;
+    /// Names the copy as the store that the next start joins. The staging
+    /// folder is its own: only it knows if that start needs the folder.
+    async fn make_ready(&self, staged: Self::Staged) -> anyhow::Result<()>;
 }
 
 /// The one place that hears the end of a join.
@@ -279,10 +279,10 @@ impl<S: JoinSteps> Effects<S> {
                 let end = JoinEnd::Failed(format!("{why:#}"));
                 Some(self.without_staging(end).await)
             }
-            EXCHANGE => {
+            MAKE_READY => {
                 let staged = self.copied().expect("Copied marks a complete copy");
-                Some(match caught(self.steps.exchange(staged)).await {
-                    Ok(answer) => JoinEnd::Joined(answer),
+                Some(match caught(self.steps.make_ready(staged)).await {
+                    Ok(()) => JoinEnd::Ready,
                     Err(why) => JoinEnd::Failed(format!("{why:#}")),
                 })
             }
@@ -392,7 +392,7 @@ impl<S: JoinSteps> JoinNet<S> {
     }
 
     /// Ends the copy; the waiter hears it when the staging folder is gone.
-    /// Refused when no copy runs, so also from the start of the exchange on.
+    /// Refused when no copy runs, so also once the copy is complete.
     pub fn cancel(&self) -> anyhow::Result<()> {
         self.fire(
             CANCEL,

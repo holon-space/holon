@@ -1,0 +1,295 @@
+//! A start of Holon joins the owner's copy with this device's own store, on
+//! files. Drawn: what the person types before each start, and where that start
+//! stops or meets an error.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use holon_api::BlockContent;
+use holon_api::BlockEdges;
+use holon_api::EntityUri;
+use holon_api::SystemClock;
+use holon_loro::DocScope;
+use holon_loro::LoroDocumentStore;
+use holon_loro::join_at_start::AtStart;
+use holon_loro::join_at_start::Step;
+use holon_loro::join_at_start::finish_ready_join;
+use holon_loro::loro_backend::LoroBackend;
+use holon_loro::loro_backend::NewBlockWithProperties;
+use holon_loro::loro_backend::STABLE_ID;
+use holon_loro::loro_backend::snapshot_blocks_from_doc;
+use holon_loro::pairing_swap;
+use holon_loro::pairing_swap::PairingMarker;
+use holon_loro::peer_versions;
+use holon_loro::peer_versions::PeerVersions;
+use holon_loro::shared_tree::SharedTreeId;
+use holon_loro::shared_tree::create_mount_node;
+use holon_loro::update_log;
+use proptest::prelude::*;
+
+const OWNER: u64 = 7;
+const STAMP: &str = "20261226T080000.000Z";
+
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    /// The process ends after the step.
+    Stop(Step),
+    Error(Step),
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    owner_is_cut: bool,
+    /// The person types before each of these starts, as long as the store is
+    /// still this device's own.
+    starts: Vec<Fault>,
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    let step = || proptest::sample::select(Step::ALL.to_vec());
+    let fault = prop_oneof![step().prop_map(Fault::Stop), step().prop_map(Fault::Error)];
+    (any::<bool>(), proptest::collection::vec(fault, 0..5)).prop_map(|(owner_is_cut, starts)| {
+        Case {
+            owner_is_cut,
+            starts,
+        }
+    })
+}
+
+type Blocks = BTreeMap<String, String>;
+
+async fn add(store: &LoroDocumentStore, id: &str) {
+    let doc = store.get_doc(DocScope::Global).await.expect("the document");
+    LoroBackend::from_document(doc, Arc::new(SystemClock))
+        .create_blocks_with_properties(vec![NewBlockWithProperties {
+            parent_id: EntityUri::no_parent(),
+            id: EntityUri::block(id),
+            content: BlockContent::text(id),
+            properties: HashMap::new(),
+            edges: BlockEdges::default(),
+        }])
+        .await
+        .expect("the block");
+    store.save_all().await.expect("the save");
+}
+
+/// One session of the person, who types a block.
+async fn type_block(store_dir: &Path, id: &str) {
+    add(&LoroDocumentStore::new(store_dir.to_path_buf()), id).await;
+}
+
+fn blocks(dir: &Path) -> Blocks {
+    let (doc, _) = update_log::read_persisted(&pairing_swap::global_snapshot(dir))
+        .unwrap_or_else(|e| panic!("the store in {}: {e:#}", dir.display()));
+    snapshot_blocks_from_doc(&doc)
+        .into_iter()
+        .map(|(id, snap)| (id, snap.block.content))
+        .collect()
+}
+
+fn all(ids: &[String]) -> Blocks {
+    ids.iter()
+        .map(|id| (format!("block:{id}"), id.clone()))
+        .collect()
+}
+
+fn files(dir: &Path) -> Vec<Option<Vec<u8>>> {
+    let snapshot = pairing_swap::global_snapshot(dir);
+    [
+        update_log::log_path(&snapshot),
+        snapshot,
+        peer_versions::ledger_path(dir),
+        dir.join(pairing_swap::RECORD_NAME),
+    ]
+    .iter()
+    .map(|file| std::fs::read(file).ok())
+    .collect()
+}
+
+/// A device with a block of its own, and a complete copy of the owner's store.
+async fn ready(dir: &Path, owner_is_cut: bool) -> PathBuf {
+    let owner = tempfile::tempdir().expect("the owner's folder");
+    type_block(owner.path(), "owner").await;
+    let (doc, _) = update_log::read_persisted(&pairing_swap::global_snapshot(owner.path()))
+        .expect("the owner's store");
+    let form = if owner_is_cut {
+        loro::ExportMode::shallow_snapshot_owned(doc.oplog_frontiers())
+    } else {
+        loro::ExportMode::Snapshot
+    };
+    let staging = dir.join(format!("{}{STAMP}", pairing_swap::STAGING_PREFIX));
+    std::fs::create_dir_all(&staging).expect("the staging folder");
+    let copy = pairing_swap::global_snapshot(&staging);
+    std::fs::write(copy, doc.export(form).expect("the copy")).expect("the copy");
+
+    type_block(dir, "first").await;
+    let own = PeerVersions::open(dir).expect("the ledger");
+    PeerVersions::create(&staging, own.device())
+        .expect("the ledger of the copy")
+        .record(&PeerVersions::in_memory(OWNER).hello(&doc.oplog_vv()))
+        .expect("the version of the owner");
+    let marker = PairingMarker {
+        archive: dir.join("archive").join(STAMP),
+        staging: staging.clone(),
+        owner: "owner".to_string(),
+        started_at: STAMP.to_string(),
+    };
+    pairing_swap::write_marker(dir, &marker).expect("the marker");
+    staging
+}
+
+/// One start. `None` when it stopped.
+fn start(dir: &Path, fault: Option<Fault>) -> Option<AtStart> {
+    let mut after = |step| match fault {
+        Some(Fault::Stop(at)) if at == step => panic!("a stop after {step:?}"),
+        Some(Fault::Error(at)) if at == step => anyhow::bail!("an error after {step:?}"),
+        _ => Ok(()),
+    };
+    let start = || finish_ready_join(dir, Arc::new(SystemClock), &mut after);
+    std::panic::catch_unwind(AssertUnwindSafe(start))
+        .ok()
+        .map(|end| end.expect("no store is mixed"))
+}
+
+async fn check(case: Case) {
+    let dir = tempfile::tempdir().expect("the device's folder");
+    let dir = dir.path();
+    ready(dir, case.owner_is_cut).await;
+    let owners = PeerVersions::open(&dir.join(format!("staging-{STAMP}")))
+        .expect("the ledger of the copy")
+        .known();
+    let mut ids = vec!["first".to_string()];
+
+    // A stop leaves the files to the next start: nobody opens them between.
+    let mut stopped = false;
+    for (n, fault) in case.starts.iter().enumerate() {
+        if !stopped {
+            let typed = format!("typed-{n}");
+            type_block(dir, &typed).await;
+            ids.push(typed);
+        }
+        let before = files(dir);
+        match start(dir, Some(*fault)) {
+            None => stopped = true,
+            Some(AtStart::Failed(why)) => {
+                assert!(format!("{why:#}").contains("an error after"), "{why:#}");
+                assert_eq!(
+                    blocks(dir),
+                    all(&ids),
+                    "{fault:?} changed the own store: {case:?}"
+                );
+                if !stopped {
+                    assert!(files(dir) == before, "{fault:?} changed a file: {case:?}");
+                }
+                stopped = false;
+            }
+            // The stops before this start were past the step of the fault.
+            Some(AtStart::Joined { .. }) => {
+                assert!(stopped, "{fault:?} did not come: {case:?}");
+                break;
+            }
+            Some(other) => panic!("{fault:?}: {other:?}: {case:?}"),
+        }
+    }
+    if pairing_swap::read_marker(dir)
+        .expect("the marker")
+        .is_some()
+    {
+        let end = start(dir, None);
+        assert!(
+            matches!(end, Some(AtStart::Joined { .. })),
+            "{end:?}: {case:?}"
+        );
+    }
+
+    ids.push("owner".to_string());
+    assert_eq!(blocks(dir), all(&ids), "the joined store: {case:?}");
+    assert_eq!(PeerVersions::open(dir).unwrap().known(), owners, "{case:?}");
+    assert!(pairing_swap::read_record(dir).unwrap().is_some());
+    assert!(pairing_swap::read_marker(dir).unwrap().is_none());
+    let left: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(pairing_swap::STAGING_PREFIX))
+        .collect();
+    assert!(left.is_empty(), "{left:?} is left: {case:?}");
+    assert!(matches!(start(dir, None), Some(AtStart::NoJoin)));
+
+    // The joined store goes on: an edit is there after the next open.
+    type_block(dir, "later").await;
+    ids.push("later".to_string());
+    assert_eq!(blocks(dir), all(&ids), "{case:?}");
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Runtime::new().expect("a runtime")
+}
+
+fn run(case: Case) {
+    runtime().block_on(check(case));
+}
+
+/// Each step, once with a stop and once with an error, alone and after a stop
+/// at each other step.
+#[test]
+fn a_start_that_stops_or_fails_at_a_step_loses_nothing() {
+    let faults = || {
+        Step::ALL
+            .map(Fault::Stop)
+            .into_iter()
+            .chain(Step::ALL.map(Fault::Error))
+    };
+    for second in faults() {
+        run(Case {
+            owner_is_cut: false,
+            starts: vec![second],
+        });
+        for first in Step::ALL.map(Fault::Stop) {
+            run(Case {
+                owner_is_cut: true,
+                starts: vec![first, second],
+            });
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(64) })]
+    #[test]
+    fn starts_that_stop_or_fail_lose_nothing(case in case()) {
+        run(case);
+    }
+}
+
+/// One state, nothing to draw: a share that the person opened after the copy.
+#[test]
+fn a_device_with_an_open_share_keeps_its_own_store() {
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = ready(dir.path(), false).await;
+        let store = LoroDocumentStore::new(dir.path().to_path_buf());
+        let doc = store.get_doc(DocScope::Global).await.unwrap();
+        doc.with_write(holon_loro::WriteOrigin::BlockOps, |txn| {
+            let tree = txn.get_tree(holon_loro::loro_backend::TREE_NAME);
+            let share = SharedTreeId::root();
+            let mount = create_mount_node(&tree, None, &share, loro::TreeID::new(1, 0))?;
+            tree.get_meta(mount)?.insert(STABLE_ID, "shared-page")?;
+            Ok(())
+        })
+        .expect("the mount");
+        store.save_all().await.unwrap();
+        let before = files(dir.path());
+
+        let end = start(dir.path(), None);
+        let Some(AtStart::Failed(why)) = end else {
+            panic!("joined over an open share: {end:?}");
+        };
+        assert!(format!("{why:#}").contains("share"), "{why:#}");
+        assert!(files(dir.path()) == before);
+        assert!(staging.exists(), "the copy waits");
+    });
+}

@@ -655,19 +655,6 @@ pub trait ShareWritebackDisclosure: Send + Sync {
     fn shared_subtree_not_materialized(&self, shared_tree_id: &str, file: &Path);
 }
 
-/// Stops the file sync for a step that replaces the store: what an ingest
-/// writes in the middle of that step is lost.
-#[async_trait]
-pub trait FileSyncHold: Send + Sync {
-    /// Ends once the file in work is done. No file is read or written until the
-    /// answer is dropped; a change of a file waits.
-    async fn hold(&self) -> HeldFiles;
-}
-
-/// The file sync goes on when this is dropped.
-#[must_use]
-pub struct HeldFiles(pub tokio::sync::oneshot::Sender<()>);
-
 /// Disclosure seam for the write-back stream giving up entirely.
 ///
 /// Its own port rather than a call onto the degraded-signal bus, because the

@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod a_join_is_finished_at_the_start;
 mod a_listener_joins_during_an_event;
 mod batch_rollback_guard;
 mod block_source_boundaries;
@@ -12,7 +13,7 @@ mod incremental_reader_agrees_pbt;
 mod layout_create_idempotence;
 mod layout_migration;
 mod pairing_boot_degraded;
-mod pairing_refuses_trimmed_owner;
+mod pairing_refuses_own_invite;
 mod persisted_read_is_consistent;
 mod projected_blocks_commits_nothing;
 mod shape_gate_cost;

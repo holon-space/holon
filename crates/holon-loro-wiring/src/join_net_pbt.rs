@@ -55,7 +55,7 @@ enum At {
     Idle,
     Copying,
     Cancelling,
-    Swapping,
+    Naming,
     EndingFailed,
 }
 
@@ -92,7 +92,7 @@ fn check_net(events: &[Event]) {
                 copy_runs = false;
                 put(&shell, if *well { COPIED } else { COPY_FAILED });
                 at = match (at, well) {
-                    (At::Copying, true) => At::Swapping,
+                    (At::Copying, true) => At::Naming,
                     (At::Copying, false) => At::EndingFailed,
                     (at, _) => at,
                 };
@@ -119,7 +119,7 @@ fn check_net(events: &[Event]) {
                 }
                 STOP_COPY => at == At::Cancelling,
                 END_FAILED_COPY => at == At::EndingFailed,
-                EXCHANGE => at == At::Swapping,
+                MAKE_READY => at == At::Naming,
                 other => panic!("'{other}' has no effect"),
             };
             assert!(fits, "{} runs in {at:?}: {context}", request.transition);
@@ -196,7 +196,7 @@ enum Step {
     CopyEnds(Way),
     /// The copy ends well in the moment of the cancel.
     CopyEndsAndCancel,
-    ExchangeEnds(Way),
+    NamingEnds(Way),
     /// From here on the staging folder can, or cannot, be removed.
     Removable(bool),
 }
@@ -205,7 +205,7 @@ enum Step {
 struct World {
     dir: tempfile::TempDir,
     copies: AtomicUsize,
-    exchanges: AtomicUsize,
+    namings: AtomicUsize,
     invites: Mutex<Vec<String>>,
     removable: AtomicBool,
     /// Tells the step that runs how it ends.
@@ -270,12 +270,12 @@ impl JoinSteps for Double {
         Ok(())
     }
 
-    async fn exchange(&self, staged: &'static str) -> anyhow::Result<Value> {
+    async fn make_ready(&self, staged: &'static str) -> anyhow::Result<()> {
         assert_eq!(staged, "staged");
-        let _running = Running::new(&self.0.exchanges);
-        let ended = self.0.ordered("the exchange").await;
+        let _running = Running::new(&self.0.namings);
+        let ended = self.0.ordered("the naming").await;
         std::fs::remove_dir_all(self.0.staging())?;
-        ended.map(|()| Value::String("joined".to_string()))
+        ended
     }
 }
 
@@ -346,7 +346,7 @@ impl Rig {
     }
 
     /// The end `end` of a join whose copy was thrown away.
-    async fn ended_without_exchange(&mut self, end: JoinEnd, why: &str) {
+    async fn ended_without_a_copy(&mut self, end: JoinEnd, why: &str) {
         self.folder = !self.removable;
         let end = if self.removable {
             end
@@ -408,42 +408,42 @@ impl Rig {
                     self.at
                 );
                 if accepted {
-                    self.ended_without_exchange(JoinEnd::Cancelled, "the join was cancelled")
+                    self.ended_without_a_copy(JoinEnd::Cancelled, "the join was cancelled")
                         .await;
                 }
             }
             Step::CopyEndsAndCancel if self.at == At::Copying => {
                 self.world.orders.send(Way::Well).unwrap();
                 if self.net.cancel().is_ok() {
-                    self.ended_without_exchange(JoinEnd::Cancelled, "the join was cancelled")
+                    self.ended_without_a_copy(JoinEnd::Cancelled, "the join was cancelled")
                         .await;
                 } else {
-                    self.at = At::Swapping;
+                    self.at = At::Naming;
                 }
             }
             Step::CopyEnds(way) if self.at == At::Copying => {
                 self.world.orders.send(way).unwrap();
                 let why = match way {
                     Way::Well => {
-                        self.at = At::Swapping;
+                        self.at = At::Naming;
                         return;
                     }
                     Way::Fails => "the copy failed",
                     Way::Panics => "the join panicked: the copy panicked",
                 };
-                self.ended_without_exchange(JoinEnd::Failed(why.to_string()), why)
+                self.ended_without_a_copy(JoinEnd::Failed(why.to_string()), why)
                     .await;
             }
-            Step::ExchangeEnds(way) if self.at == At::Swapping => {
+            Step::NamingEnds(way) if self.at == At::Naming => {
                 self.world.orders.send(way).unwrap();
-                // The net leaves the folder of a broken exchange alone: a
+                // The net leaves the folder of a broken naming alone: a
                 // restart may need it.
                 self.folder = way == Way::Panics;
                 self.ended(match way {
-                    Way::Well => JoinEnd::Joined(Value::String("joined".to_string())),
-                    Way::Fails => JoinEnd::Failed("the exchange failed".to_string()),
+                    Way::Well => JoinEnd::Ready,
+                    Way::Fails => JoinEnd::Failed("the naming failed".to_string()),
                     Way::Panics => {
-                        JoinEnd::Failed("the join panicked: the exchange panicked".to_string())
+                        JoinEnd::Failed("the join panicked: the naming panicked".to_string())
                     }
                 })
                 .await;
@@ -452,7 +452,7 @@ impl Rig {
                 self.removable = removable;
                 self.world.removable.store(removable, Ordering::SeqCst);
             }
-            Step::CopyEndsAndCancel | Step::CopyEnds(_) | Step::ExchangeEnds(_) => {}
+            Step::CopyEndsAndCancel | Step::CopyEnds(_) | Step::NamingEnds(_) => {}
         }
     }
 
@@ -460,7 +460,7 @@ impl Rig {
         let count = |at| usize::from(self.at == at);
         self.until(&format!("the state of {:?}", self.at), |rig| {
             rig.world.copies.load(Ordering::SeqCst) == count(At::Copying)
-                && rig.world.exchanges.load(Ordering::SeqCst) == count(At::Swapping)
+                && rig.world.namings.load(Ordering::SeqCst) == count(At::Naming)
         })
         .await;
         assert_eq!(
@@ -489,7 +489,7 @@ async fn check_join(steps: &[Step]) {
     let world = Arc::new(World {
         dir: tempfile::tempdir().expect("a folder"),
         copies: AtomicUsize::new(0),
-        exchanges: AtomicUsize::new(0),
+        namings: AtomicUsize::new(0),
         invites: Mutex::default(),
         removable: AtomicBool::new(true),
         orders,
@@ -521,7 +521,7 @@ async fn check_join(steps: &[Step]) {
         assert_eq!(told.expect("the waiter hears the stop"), JoinEnd::Stopped);
     }
     let stopped = async {
-        while world.copies.load(Ordering::SeqCst) + world.exchanges.load(Ordering::SeqCst) > 0 {
+        while world.copies.load(Ordering::SeqCst) + world.namings.load(Ordering::SeqCst) > 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
@@ -544,7 +544,7 @@ fn a_join_ends_once_and_its_copy_ends_with_it() {
             CopyEnds(Well),
             Cancel,
             Join(1),
-            ExchangeEnds(Well),
+            NamingEnds(Well),
             Join(1),
         ],
         &[Join(1), Join(1), Cancel, Join(1), CopyEnds(Well)],
@@ -552,10 +552,10 @@ fn a_join_ends_once_and_its_copy_ends_with_it() {
         &[
             Join(1),
             CopyEnds(Well),
-            ExchangeEnds(Fails),
+            NamingEnds(Fails),
             Join(1),
             CopyEnds(Well),
-            ExchangeEnds(Panics),
+            NamingEnds(Panics),
             Join(1),
             CopyEndsAndCancel,
         ],
@@ -576,7 +576,7 @@ fn a_join_ends_once_and_its_copy_ends_with_it() {
         2 => Just(Cancel),
         3 => way().prop_map(CopyEnds),
         1 => Just(CopyEndsAndCancel),
-        3 => way().prop_map(ExchangeEnds),
+        3 => way().prop_map(NamingEnds),
         1 => any::<bool>().prop_map(Removable),
     ];
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");

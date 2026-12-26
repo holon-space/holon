@@ -48,8 +48,7 @@ const NO_INVITE: &str =
 const CONFIRM_TEXT: &str = "Join this device to the other device's store? This device's own \
                             content is archived and re-imported into that store. This cannot be \
                             undone.";
-const PAIRED: &str = "Paired: this device now holds the other device's store; its own content \
-                      was archived and re-imported.";
+const COPIED: &str = "The copy is here. Holon finishes it at the next start.";
 const COPYING: &str = "The copy from the other device goes on. A large store takes some minutes.";
 const WITHDRAWN: &str = "The offer is withdrawn; its invite no longer pairs anyone.";
 
@@ -217,19 +216,15 @@ impl PairingUiState {
                 self.await_device_op("pair_with_owner", join, cx, |this, result, cx| {
                     this.joins -= 1;
                     let joined = result.and_then(|end| match end {
-                        JoinEnd::Joined(_) => Ok(()),
+                        JoinEnd::Ready => Ok(()),
                         JoinEnd::Failed(why) => Err(why),
                         JoinEnd::Cancelled => Err("The join was cancelled.".into()),
                         JoinEnd::Stopped => Err("Holon stopped before the join ended.".into()),
                     });
                     match joined {
                         Ok(()) => {
-                            this.status = Some(PAIRED.into());
-                            toast(
-                                LocalToastKind::Info,
-                                "Paired with the other device".into(),
-                                cx,
-                            );
+                            this.status = Some(COPIED.into());
+                            toast(LocalToastKind::Info, COPIED.into(), cx);
                         }
                         Err(e) => this.fail(e, cx),
                     }

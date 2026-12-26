@@ -771,6 +771,15 @@ const PAIRING_REIMPORT_DEFERRED: ConditionProfile = ConditionProfile::new(
     &[RemedySlot::Retry(OpId::PairRetryReimport)],
 );
 
+const JOIN_NOT_FINISHED: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "The join with your other device is not finished",
+    icons::WARN,
+    ConditionPlacement::Banner,
+    AllClear::UntilRestart,
+    &[],
+);
+
 const BEARER_TICKET_ENROLLMENT: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Peer joined with a share ticket",
@@ -1318,6 +1327,7 @@ impl ConditionKind {
             Self::LeftSharedPage { .. } => LEFT_SHARED_PAGE,
             Self::DeletedSharedPage { .. } => DELETED_SHARED_PAGE,
             Self::PairingReimportDeferred { .. } => PAIRING_REIMPORT_DEFERRED,
+            Self::JoinNotFinished { .. } => JOIN_NOT_FINISHED,
             Self::BearerTicketEnrollment { .. } => BEARER_TICKET_ENROLLMENT,
             Self::PeerUpdateRefused { .. } => PEER_UPDATE_REFUSED,
             Self::SyncProtocolMismatch { .. } => SYNC_PROTOCOL_MISMATCH,

@@ -132,7 +132,6 @@ fn declared_type(op: &str, param: &str) -> Option<Declared> {
         ("accept_shared_subtree", "parent_id") => of::<str>(),
         ("accept_shared_subtree", "ticket") => of::<Secret<String>>(),
         ("pair_offer", "capability") => of::<String>(),
-        ("pair_exchange", "copy") => of::<String>(),
         ("pair_with_owner", "invite") => of::<Secret<String>>(),
         _ => return None,
     })

@@ -1,11 +1,10 @@
 //! How the join of another device ends, for the frontends.
 
-use crate::Value;
-
 /// How a join ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JoinEnd {
-    Joined(Value),
+    /// The copy is complete; the next start of Holon joins the two stores.
+    Ready,
     Failed(String),
     Cancelled,
     /// The session stopped before the join had an end.

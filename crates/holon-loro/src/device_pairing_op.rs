@@ -17,11 +17,11 @@
 //! minted their OWN node for every fixed id the app seeds (`block:journals`,
 //! today's day block, the layout), so importing the owner's history over a
 //! store that still holds this device's mintings leaves two live nodes under
-//! each of those ids. So the receiver archives its documents, wipes its tree,
-//! adopts the owner's history, and re-imports its own content as ordinary
-//! creates through the shared [`BlockOrdering`] — keeping every uuid, and
-//! hanging what it wrote under the OWNER's node wherever the two devices share
-//! an id.
+//! each of those ids. So the receiver copies the owner's store beside its own,
+//! and the next start joins them before a store is open
+//! ([`crate::join_at_start`]): the owner's document, with this device's own
+//! content as ordinary creates — keeping every uuid, and hanging what it wrote
+//! under the OWNER's node wherever the two devices share an id.
 //!
 //! ## Why there is no read-only pair
 //! The iroh leg authorizes in [`crate::share_enrollment::acceptor_enroll`],
@@ -69,7 +69,6 @@ use crate::share_identity::IdentitySlot;
 use crate::share_identity::ShareIdentity;
 use crate::shared_tree::SharedTreeId;
 use crate::ticket::Ticket;
-use crate::write_origin::WriteOrigin;
 
 /// The entity the pairing operations dispatch under.
 pub const DEVICE_ENTITY: &str = "device";
@@ -92,9 +91,6 @@ const LAYOUT_ROOT: &str = holon_api::DEFAULT_DOC_BLOCK_ID;
 
 /// The layout asset `holon-app`'s seed parses into the store.
 const BUNDLED_LAYOUT: &str = include_str!("../../../assets/default/index.org");
-
-/// The directory name of a copy of the owner's store, before its stamp.
-const STAGING_PREFIX: &str = "staging-";
 
 /// Every id the layout seed writes: `:ID:` on a heading, `:id` on a source
 /// block. The asset authors all of them, so a block under [`LAYOUT_ROOT`] that
@@ -208,15 +204,6 @@ pub enum PairingRefused {
     #[error("this device is not offering a pair, so there is nothing to cancel")]
     NoLiveOffer,
 
-    /// The owner trimmed its history, so it refuses the first changes this
-    /// device keeps when it adopts the owner's document. Refused before the
-    /// live store changes, so the pair never half succeeds.
-    #[error(
-        "the owner {owner} compacted its history and would refuse this device's edits, so the \
-         pair is refused: {error}"
-    )]
-    OwnerTrimmedHistory { owner: String, error: String },
-
     /// Nothing is owed: no pairing marker, so no archive is waiting to be
     /// re-imported. Refused rather than reported as a no-op success, because
     /// the only reason to press retry is a banner that says work is owed.
@@ -227,12 +214,12 @@ pub enum PairingRefused {
     )]
     NoDeferredReimport,
 
-    /// The store is half adopted, so the archive has no whole store to go
-    /// into. Only the next boot puts the owner's document in place again.
+    /// A copy waits for the start that joins the stores, or that start left
+    /// blocks to re-import.
     #[error(
-        "the join with {owner} did not finish; close Holon and start it again, which finishes it"
+        "the join with {owner} is not finished; close Holon and start it again, which finishes it"
     )]
-    ExchangeUnfinished { owner: String },
+    JoinUnfinished { owner: String },
 
     /// This device already belongs to an owner. Adopting a second store would
     /// capture the first owner's content as "this device's own" and re-import
@@ -271,8 +258,6 @@ pub enum PairingRefused {
          the other device shows"
     )]
     OwnInvite,
-    #[error("no copy of another device's store with the name {copy} waits for its exchange")]
-    NoSuchCopy { copy: String },
 }
 
 /// The first few ids plus a count, so a refusal message stays readable on a
@@ -346,23 +331,23 @@ fn conflict_copy(snap: &holon_api::SnapshotBlock, id: &str) -> BlockCreateReques
 }
 
 /// What one re-import wrote, and what it could not.
-#[derive(Debug, Default)]
-struct Reimport {
-    blocks: usize,
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Reimport {
+    pub blocks: usize,
     /// Ids whose content differed from the owner's, kept as conflict copies.
-    divergent: Vec<String>,
+    pub divergent: Vec<String>,
     /// Captured blocks left in the archive, each with the parent it wants.
-    orphans: Vec<String>,
+    pub orphans: Vec<String>,
 }
 
 /// The creates one re-import owes the adopted store.
 #[derive(Debug, Default)]
-struct ReimportPlan {
-    requests: Vec<BlockCreateRequest>,
-    divergent: Vec<String>,
+pub(crate) struct ReimportPlan {
+    pub(crate) requests: Vec<BlockCreateRequest>,
+    pub(crate) divergent: Vec<String>,
     /// Captured ids with no parent in the adopted store and none among
     /// `requests`, each rendered as `id (parent parent-id)`.
-    orphans: Vec<String>,
+    pub(crate) orphans: Vec<String>,
 }
 
 /// Decide what re-importing `own` into a store that already holds `adopted`
@@ -386,7 +371,7 @@ struct ReimportPlan {
 ///
 /// Nothing here reads a store, so re-running it over its own result plans
 /// nothing: every id it wrote is then in `adopted`.
-fn plan_reimport(
+pub(crate) fn plan_reimport(
     own: &[(String, holon_api::SnapshotBlock)],
     adopted: &std::collections::HashMap<String, holon_api::SnapshotBlock>,
 ) -> ReimportPlan {
@@ -504,13 +489,6 @@ where
     #[holon_macros::affects("parent_id")]
     async fn pair_cancel(&self) -> Result<OperationResult>;
 
-    /// The last step of a join: replace this device's store with the complete
-    /// copy named `copy`, and import its own content again. Only the join that
-    /// made the copy calls it, as an operation that runs alone, so it reads
-    /// what this device holds at that moment.
-    #[holon_macros::affects("parent_id")]
-    async fn pair_exchange(&self, copy: String) -> Result<OperationResult>;
-
     /// Re-attempt the re-import a boot deferred, and clear the marker when it
     /// completes. The action behind the deferred-re-import banner: it is worth
     /// pressing once the block the archived content hung under is back in the
@@ -535,8 +513,8 @@ where
     #[holon_macros::affects("parent_id")]
     async fn pair_with_owner(&self, invite: holon_api::Secret<String>) -> Result<OperationResult>;
 
-    /// End the copy of the join that runs. Refused from the start of its
-    /// exchange on.
+    /// End the join before the start that finishes it: stop its copy, or remove
+    /// the complete one. The owner still counts this device as paired.
     #[holon_macros::affects("parent_id")]
     async fn pair_cancel_join(&self) -> Result<OperationResult>;
 }
@@ -550,22 +528,117 @@ struct LiveOffer {
     rosters: Vec<SharedRoster>,
 }
 
-/// A complete copy of the owner's store, with what the exchange needs of the
-/// invite. The invite itself is a credential and stays out.
+/// A complete copy of the owner's store on the disk.
 pub struct OwnerCopy {
-    /// Names the copy, its staging directory and the archive of the exchange.
+    /// Names the copy, its staging directory and the archive of the join.
     stamp: String,
     staging: std::path::PathBuf,
-    doc: std::sync::Arc<crate::LoroDocument>,
-    versions: crate::peer_versions::PeerVersions,
     owner: String,
-    containers: Vec<String>,
 }
 
-impl OwnerCopy {
-    pub fn stamp(&self) -> &str {
-        &self.stamp
+/// Every share's handle, read off the global tree's mount nodes — the same
+/// walk `rehydrate_shared_trees` does, which is the authoritative one. The
+/// handle is what `tree.unshare` takes: a shared page's own id, else the
+/// mount's container row.
+pub(crate) fn mounted_share_ids(doc: &crate::LoroDocument) -> anyhow::Result<Vec<String>> {
+    doc.with_read(|d| {
+        let tree = d.get_tree(crate::loro_backend::TREE_NAME);
+        let by_tid = crate::loro_backend::build_tid_index(d);
+        let mut out: Vec<String> = tree
+            .get_nodes(false)
+            .into_iter()
+            .filter(|node| crate::shared_tree::is_mount_node(&tree, node.id))
+            .filter_map(|node| {
+                match crate::shared_tree::scan_mount_info(&tree, node.id)
+                    .and_then(|info| info.placed_page())
+                {
+                    Some(page) => Some(page.to_string()),
+                    None => by_tid.get(&node.id).cloned(),
+                }
+            })
+            .collect();
+        out.sort();
+        Ok(out)
+    })
+}
+
+/// Every live block that is NOT app-seeded — this device's own content,
+/// captured whole so the re-import can rebuild it.
+///
+/// Both devices seed the same fixed-id families at boot, so a device's own
+/// content is what is left after removing them. App-seeded means exactly
+/// one of: [`LAYOUT_ROOT`] or one of the [`bundled_layout_ids`]; one of the
+/// [`JOURNALS_MACHINERY`] ids; or a journal day block with no children. A
+/// note typed into a day block, and a page created under the layout root,
+/// are the user's.
+///
+/// Returned in PARENT-BEFORE-CHILD order, siblings by their stored sort
+/// key, because that is the order [`BlockOrdering::create_in_tree_batch`]
+/// creates in and the order sibling positions come out in.
+///
+/// Read from `doc` rather than from the live store: after the swap the live
+/// store is the owner's, and the content to re-import is in the archived
+/// document.
+pub(crate) fn own_content(
+    doc: &crate::LoroDocument,
+) -> anyhow::Result<Vec<(String, holon_api::SnapshotBlock)>> {
+    doc.with_read(|d| {
+        let blocks = crate::loro_backend::snapshot_blocks_from_doc(d);
+
+        let mut seeded: std::collections::HashSet<String> =
+            std::iter::once(LAYOUT_ROOT.to_string())
+                .chain(bundled_layout_ids())
+                .chain(JOURNALS_MACHINERY.iter().map(|id| (*id).to_string()))
+                .collect();
+
+        let parents: std::collections::HashSet<&str> = blocks
+            .values()
+            .map(|snap| snap.block.parent_id.as_str())
+            .collect();
+        let empty_days: Vec<String> = blocks
+            .iter()
+            .filter(|(id, snap)| {
+                snap.block.parent_id.as_str() == JOURNALS_BLOCK_ID
+                    && !seeded.contains(id.as_str())
+                    && !parents.contains(id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        seeded.extend(empty_days);
+
+        let mut own: Vec<(String, holon_api::SnapshotBlock)> = blocks
+            .into_iter()
+            .filter(|(id, _)| !seeded.contains(id))
+            .collect();
+        own.sort_by(|(a_id, a), (b_id, b)| {
+            (&a.block.parent_id, &a.sort_key, a_id).cmp(&(&b.block.parent_id, &b.sort_key, b_id))
+        });
+        Ok(own)
+    })
+}
+
+/// Fail loud when an id names more than one live node.
+///
+/// The pair's postcondition, checked where a merge could have produced the
+/// state rather than left for a reader downstream to trip over: an id with
+/// two live nodes serves two different blocks to everything that resolves
+/// by id.
+pub(crate) fn assert_one_node_per_id(doc: &crate::LoroDocument) -> anyhow::Result<()> {
+    let duplicates: Vec<String> = doc.with_read(|d| {
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for id in crate::loro_backend::build_tid_index(d).into_values() {
+            *counts.entry(id).or_default() += 1;
+        }
+        Ok(counts
+            .into_iter()
+            .filter(|(_, n)| *n > 1)
+            .map(|(id, n)| format!("{id} ×{n}"))
+            .collect())
+    })?;
+    if duplicates.is_empty() {
+        return Ok(());
     }
+    Err(PairingRefused::PairLeftDuplicateNodes { duplicates }.into())
 }
 
 /// The pairing operations' production home.
@@ -581,84 +654,6 @@ pub struct DevicePairing {
     /// root, which therefore holds no read-only-format document either.
     write_tier: Option<std::sync::Arc<dyn holon_core::WriteTierAuthority>>,
     bus: std::sync::Arc<ConditionBus>,
-    /// The copy that waits for its exchange, and who hears the answer.
-    handed: std::sync::Mutex<Option<(OwnerCopy, tokio::sync::oneshot::Sender<Value>)>>,
-    #[cfg(feature = "test-helpers")]
-    swap_hold: std::sync::Mutex<Option<SwapHold>>,
-}
-
-/// The places of an exchange that a test can stop it at, in their order.
-#[cfg(feature = "test-helpers")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwapPlace {
-    /// The marker is written, and the store is as it was.
-    Marked,
-    /// The backup is made, and the live document still holds the old blocks.
-    Saved,
-    /// The live document is empty.
-    Wiped,
-    /// The live document holds the owner's blocks only.
-    Adopted,
-    /// It is known which own blocks are missing, and none is written yet.
-    Planned,
-    /// The own text is back, and the file of the store does not hold it yet.
-    Reimported,
-    /// The pairing is recorded, and the marker is still there.
-    Recorded,
-}
-
-#[cfg(feature = "test-helpers")]
-impl SwapPlace {
-    pub const ALL: [Self; 7] = [
-        Self::Marked,
-        Self::Saved,
-        Self::Wiped,
-        Self::Adopted,
-        Self::Planned,
-        Self::Reimported,
-        Self::Recorded,
-    ];
-}
-
-/// Tells a test that the exchange is at the place, and waits for the test to go
-/// on.
-#[cfg(feature = "test-helpers")]
-type SwapHold = (
-    SwapPlace,
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
-);
-
-#[cfg(feature = "test-helpers")]
-fn swap_hold(
-    place: SwapPlace,
-) -> (
-    SwapHold,
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::sync::oneshot::Sender<()>,
-) {
-    let (arrived, reached) = tokio::sync::oneshot::channel();
-    let (go_on, released) = tokio::sync::oneshot::channel();
-    ((place, arrived, released), reached, go_on)
-}
-
-/// Taken by the next [`DevicePairing::new`]: a boot finishes an interrupted
-/// exchange before a test can reach its `DevicePairing`.
-#[cfg(feature = "test-helpers")]
-static NEXT_BOOT_HOLD: std::sync::Mutex<Option<SwapHold>> = std::sync::Mutex::new(None);
-
-/// [`DevicePairing::hold_next_swap`] for the exchange that the next boot
-/// finishes. Its places are `Planned`, `Reimported` and `Recorded`.
-#[cfg(feature = "test-helpers")]
-pub fn hold_next_boot(
-    place: SwapPlace,
-) -> (
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::sync::oneshot::Sender<()>,
-) {
-    let (hold, reached, go_on) = swap_hold(place);
-    *NEXT_BOOT_HOLD.lock().unwrap() = Some(hold);
-    (reached, go_on)
 }
 
 impl DevicePairing {
@@ -678,37 +673,6 @@ impl DevicePairing {
             projection,
             write_tier,
             bus,
-            handed: Default::default(),
-            #[cfg(feature = "test-helpers")]
-            swap_hold: std::sync::Mutex::new(NEXT_BOOT_HOLD.lock().unwrap().take()),
-        }
-    }
-
-    /// Stops the next exchange at `place`: the receiver hears that it is there,
-    /// the sender lets it go on.
-    #[cfg(feature = "test-helpers")]
-    pub fn hold_next_swap(
-        &self,
-        place: SwapPlace,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (hold, reached, go_on) = swap_hold(place);
-        *self.swap_hold.lock().unwrap() = Some(hold);
-        (reached, go_on)
-    }
-
-    #[cfg(feature = "test-helpers")]
-    async fn at_place(&self, place: SwapPlace) {
-        let hold = self
-            .swap_hold
-            .lock()
-            .unwrap()
-            .take_if(|(at, ..)| *at == place);
-        if let Some((_, arrived, released)) = hold {
-            arrived.send(()).expect("the test waits for the place");
-            released.await.expect("the test lets the exchange go on");
         }
     }
 
@@ -765,92 +729,6 @@ impl DevicePairing {
         ContainerRegistry::new(self.store.clone())
     }
 
-    /// Every share's handle, read off the global tree's mount nodes — the same
-    /// walk `rehydrate_shared_trees` does, which is the authoritative one. The
-    /// handle is what `tree.unshare` takes: a shared page's own id, else the
-    /// mount's container row.
-    async fn mounted_share_ids(&self) -> anyhow::Result<Vec<String>> {
-        let doc = self.store.get_doc(DocScope::Global).await?;
-        doc.with_read(|d| {
-            let tree = d.get_tree(crate::loro_backend::TREE_NAME);
-            let by_tid = crate::loro_backend::build_tid_index(d);
-            let mut out: Vec<String> = tree
-                .get_nodes(false)
-                .into_iter()
-                .filter(|node| crate::shared_tree::is_mount_node(&tree, node.id))
-                .filter_map(|node| {
-                    match crate::shared_tree::scan_mount_info(&tree, node.id)
-                        .and_then(|info| info.placed_page())
-                    {
-                        Some(page) => Some(page.to_string()),
-                        None => by_tid.get(&node.id).cloned(),
-                    }
-                })
-                .collect();
-            out.sort();
-            Ok(out)
-        })
-    }
-
-    /// Every live block that is NOT app-seeded — this device's own content,
-    /// captured whole so the re-import can rebuild it.
-    ///
-    /// Both devices seed the same fixed-id families at boot, so a device's own
-    /// content is what is left after removing them. App-seeded means exactly
-    /// one of: [`LAYOUT_ROOT`] or one of the [`bundled_layout_ids`]; one of the
-    /// [`JOURNALS_MACHINERY`] ids; or a journal day block with no children. A
-    /// note typed into a day block, and a page created under the layout root,
-    /// are the user's.
-    ///
-    /// Returned in PARENT-BEFORE-CHILD order, siblings by their stored sort
-    /// key, because that is the order [`BlockOrdering::create_in_tree_batch`]
-    /// creates in and the order sibling positions come out in.
-    ///
-    /// Read from `doc` rather than from the live store: after the swap the live
-    /// store is the owner's, and the content to re-import is in the archived
-    /// document.
-    fn own_content(
-        doc: &crate::LoroDocument,
-    ) -> anyhow::Result<Vec<(String, holon_api::SnapshotBlock)>> {
-        doc.with_read(|d| {
-            let blocks = crate::loro_backend::snapshot_blocks_from_doc(d);
-
-            let mut seeded: std::collections::HashSet<String> =
-                std::iter::once(LAYOUT_ROOT.to_string())
-                    .chain(bundled_layout_ids())
-                    .chain(JOURNALS_MACHINERY.iter().map(|id| (*id).to_string()))
-                    .collect();
-
-            let parents: std::collections::HashSet<&str> = blocks
-                .values()
-                .map(|snap| snap.block.parent_id.as_str())
-                .collect();
-            let empty_days: Vec<String> = blocks
-                .iter()
-                .filter(|(id, snap)| {
-                    snap.block.parent_id.as_str() == JOURNALS_BLOCK_ID
-                        && !seeded.contains(id.as_str())
-                        && !parents.contains(id.as_str())
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            seeded.extend(empty_days);
-
-            let mut own: Vec<(String, holon_api::SnapshotBlock)> = blocks
-                .into_iter()
-                .filter(|(id, _)| !seeded.contains(id))
-                .collect();
-            own.sort_by(|(a_id, a), (b_id, b)| {
-                (&a.block.parent_id, &a.sort_key, a_id).cmp(&(
-                    &b.block.parent_id,
-                    &b.sort_key,
-                    b_id,
-                ))
-            });
-            Ok(own)
-        })
-    }
-
     /// Fetch the owner's global document into `<store>/staging-<stamp>/`,
     /// returning that directory.
     ///
@@ -863,7 +741,7 @@ impl DevicePairing {
         let dir = self
             .store
             .storage_dir()
-            .join(format!("{STAGING_PREFIX}{stamp}"));
+            .join(format!("{}{stamp}", crate::pairing_swap::STAGING_PREFIX));
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating the pairing staging directory {}", dir.display()))?;
 
@@ -892,7 +770,7 @@ impl DevicePairing {
         // Under this device's id, so the owner records it as a paired device
         // that holds none of the owner's history yet.
         let versions =
-            crate::peer_versions::PeerVersions::in_memory(self.store.peer_versions()?.device());
+            crate::peer_versions::PeerVersions::create(&dir, self.store.peer_versions()?.device())?;
 
         for ticket in &invite.containers {
             // ALLOW(loro_doc_escape): the iroh sync adapter owns the document
@@ -924,14 +802,7 @@ impl DevicePairing {
         Ok(OwnerCopy {
             stamp,
             staging: dir,
-            doc: staged,
-            versions,
             owner: owner_endpoint(invite),
-            containers: invite
-                .containers
-                .iter()
-                .map(|t| t.shared_tree_id.to_string())
-                .collect(),
         })
     }
 
@@ -950,139 +821,41 @@ impl DevicePairing {
         self.stage_owner_documents(&invite).await
     }
 
-    /// Leaves `copy` for [`DevicePairingOperations::pair_exchange`]. The
-    /// receiver hears the answer of that exchange.
-    pub fn hand_over(&self, copy: OwnerCopy) -> tokio::sync::oneshot::Receiver<Value> {
-        let (answer, answered) = tokio::sync::oneshot::channel();
-        *self.handed.lock().unwrap() = Some((copy, answer));
-        answered
-    }
-
-    /// Removes every copy but the one that an exchange has begun to put in
-    /// place: the next start finishes that one.
-    pub fn discard_copies(&self) -> anyhow::Result<()> {
-        self.handed.lock().unwrap().take();
+    /// Names `copy` as the store that the next start joins. Until then this
+    /// device goes on with its own.
+    pub async fn make_ready(&self, copy: OwnerCopy) -> anyhow::Result<()> {
+        self.refuse_present_state().await?;
+        // The start reads the files of this device's store, so there must be
+        // some.
+        self.store
+            .save_all()
+            .await
+            .context("saving this device's own store before the join")?;
         let store_dir = self.store.storage_dir();
-        let begun = crate::pairing_swap::read_marker(store_dir)?.map(|marker| marker.staging);
-        for entry in std::fs::read_dir(store_dir)
-            .with_context(|| format!("listing {}", store_dir.display()))?
-        {
-            let path = entry?.path();
-            let is_copy = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(STAGING_PREFIX));
-            if is_copy && begun.as_ref() != Some(&path) {
-                std::fs::remove_dir_all(&path)
-                    .with_context(|| format!("removing the copy {}", path.display()))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuse the pair when the owner would refuse this device's edits. The
-    /// adoption keeps this device's own first changes, and an owner that
-    /// trimmed its history refuses them (they share no history with it).
-    async fn refuse_trimmed_owner(&self, copy: &OwnerCopy) -> anyhow::Result<()> {
-        let own = self.store.get_doc(DocScope::Global).await?.with_read(|d| {
-            d.export(loro::ExportMode::all_updates())
-                .map_err(|e| anyhow::anyhow!("exporting this device's history: {e}"))
-        })?;
-        let refusal = copy.doc.with_read(|owner_doc| {
-            if !owner_doc.is_shallow() {
-                return Ok(None);
-            }
-            Ok(owner_doc.fork().import(&own).err().map(|e| e.to_string()))
-        })?;
-        let Some(error) = refusal else {
-            return Ok(());
+        let marker = crate::pairing_swap::PairingMarker {
+            archive: store_dir.join("archive").join(&copy.stamp),
+            staging: copy.staging,
+            owner: copy.owner,
+            started_at: copy.stamp,
         };
-        let owner = copy.owner.clone();
-        self.bus.emit(Condition {
-            subject: DEVICE_ENTITY.to_string(),
-            reason: ConditionKind::PeerUpdateRefused {
-                peer: owner.clone(),
-                error: error.clone(),
-            },
-        });
-        Err(PairingRefused::OwnerTrimmedHistory { owner, error }.into())
+        crate::pairing_swap::write_marker(store_dir, &marker)
     }
 
-    /// Empty the live global document and replay the owner's history into it.
-    ///
-    /// The live `LoroDocument` is shared with every writer this process built,
-    /// so the adoption changes what it holds instead of handing out a new one.
-    /// The owner's history arrives as UPDATES, the form the dial delivers:
-    /// importing a snapshot over the wipe's tombstones leaves nodes whose
-    /// parent no longer lists them.
-    async fn adopt_staged_document(&self, staged: &crate::LoroDocument) -> anyhow::Result<()> {
-        let updates = staged.with_read(|d| {
-            d.export(loro::ExportMode::all_updates())
-                .map_err(|e| anyhow::anyhow!("exporting the owner's history: {e}"))
-        })?;
-        self.wipe_global_tree().await?;
-        self.flush_projection("wipe").await?;
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Wiped).await;
-
-        let doc = self.store.get_doc(DocScope::Global).await?;
-        doc.with_write(WriteOrigin::DevicePairing, |txn| {
-            txn.import(&updates)
-                .map_err(|e| anyhow::anyhow!("importing the owner's history: {e}"))?;
-            Ok(())
-        })?;
-        self.flush_projection("adopted store").await
+    /// Whether the next start joins a copy.
+    pub fn copy_is_ready(&self) -> anyhow::Result<bool> {
+        let marker = crate::pairing_swap::read_marker(self.store.storage_dir())?;
+        Ok(marker.is_some_and(|marker| marker.staging.exists()))
     }
 
-    /// Delete every live node from the global tree, so the owner's history
-    /// lands in an empty one.
-    ///
-    /// This is what makes the pair an ADOPTION rather than a CRDT merge: both
-    /// devices minted their own node for `block:journals` and for today's day
-    /// block, and importing the owner's history over a tree that still holds
-    /// this device's mintings leaves two live nodes under each of those ids.
-    /// The nodes deleted here were captured by [`Self::own_content`] first and
-    /// are re-created afterwards under the owner's ids.
-    async fn wipe_global_tree(&self) -> anyhow::Result<()> {
-        let doc = self.store.get_doc(DocScope::Global).await?;
-        doc.with_write(WriteOrigin::DevicePairing, |txn| {
-            let tree = txn.get_tree(crate::loro_backend::TREE_NAME);
-            // Deepest first, and EVERY node explicitly. Deleting a root deletes
-            // its subtree in the tree, but the downstream projection retracts
-            // by the ids the delete NAMES: an implicit subtree delete leaves
-            // the children's SQL rows behind, parented to a row that is gone.
-            let mut depth: Vec<(usize, loro::TreeID)> = Vec::new();
-            for node in tree.get_nodes(false) {
-                if matches!(
-                    node.parent,
-                    loro::TreeParentId::Deleted | loro::TreeParentId::Unexist
-                ) {
-                    continue;
-                }
-                let mut d = 0usize;
-                let mut at = node.id;
-                while let Some(loro::TreeParentId::Node(parent)) = tree.parent(at) {
-                    d += 1;
-                    at = parent;
-                }
-                depth.push((d, node.id));
-            }
-            if let Some((_, mount)) = depth
-                .iter()
-                .find(|(_, id)| crate::shared_tree::is_mount_node(&tree, *id))
-            {
-                anyhow::bail!(
-                    "the pre-pair tree holds the share mount {mount:?}, which pairing refuses \
-                     before it wipes; wiping it would remove the share without its exit"
-                );
-            }
-            depth.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (_, id) in depth {
-                tree.delete(id)
-                    .with_context(|| format!("wiping pre-pair tree node {id:?}"))?;
-            }
-            Ok(())
-        })
+    /// Takes a ready copy back, so that the next start joins nothing.
+    pub fn forget_ready_copy(&self) -> anyhow::Result<()> {
+        crate::pairing_swap::remove_marker(self.store.storage_dir())?;
+        self.discard_copies()
+    }
+
+    /// Removes every copy but the one that the next start joins.
+    pub fn discard_copies(&self) -> anyhow::Result<()> {
+        crate::pairing_swap::remove_copies(self.store.storage_dir())
     }
 
     /// Every live block in the global tree, by stable id.
@@ -1102,8 +875,6 @@ impl DevicePairing {
         own: &[(String, holon_api::SnapshotBlock)],
     ) -> anyhow::Result<Reimport> {
         let plan = plan_reimport(own, &self.live_blocks().await?);
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Planned).await;
         if !plan.requests.is_empty() {
             self.adopt_into_read_only_homes(&plan.requests).await?;
             self.ordering
@@ -1167,31 +938,6 @@ impl DevicePairing {
         Ok(())
     }
 
-    /// Fail loud when an id names more than one live node.
-    ///
-    /// The pair's postcondition, checked where a merge could have produced the
-    /// state rather than left for a reader downstream to trip over: an id with
-    /// two live nodes serves two different blocks to everything that resolves
-    /// by id.
-    async fn assert_one_node_per_id(&self) -> anyhow::Result<()> {
-        let doc = self.store.get_doc(DocScope::Global).await?;
-        let duplicates: Vec<String> = doc.with_read(|d| {
-            let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-            for id in crate::loro_backend::build_tid_index(d).into_values() {
-                *counts.entry(id).or_default() += 1;
-            }
-            Ok(counts
-                .into_iter()
-                .filter(|(_, n)| *n > 1)
-                .map(|(id, n)| format!("{id} ×{n}"))
-                .collect())
-        })?;
-        if duplicates.is_empty() {
-            return Ok(());
-        }
-        Err(PairingRefused::PairLeftDuplicateNodes { duplicates }.into())
-    }
-
     /// Every reason this device cannot adopt this invite, decided before the
     /// store is touched and before any dial.
     async fn refuse_unpairable(&self, invite: &PairingInvite) -> anyhow::Result<()> {
@@ -1219,9 +965,15 @@ impl DevicePairing {
     }
 
     /// Refuse pairing for what this device holds now. It can change while the
-    /// copy runs, so the exchange asks again.
+    /// copy runs, so the end of the copy asks again.
     async fn refuse_present_state(&self) -> anyhow::Result<()> {
         self.refuse_holding_mounts().await?;
+        if let Some(marker) = crate::pairing_swap::read_marker(self.store.storage_dir())? {
+            return Err(PairingRefused::JoinUnfinished {
+                owner: marker.owner,
+            }
+            .into());
+        }
         if let Some(record) = crate::pairing_swap::read_record(self.store.storage_dir())? {
             return Err(PairingRefused::AlreadyPaired {
                 owner: record.owner,
@@ -1233,119 +985,28 @@ impl DevicePairing {
         Ok(())
     }
 
-    /// Refuse pairing while this device holds a share: the wipe of its tree
-    /// would remove the share's mount without the share's exit.
+    /// Refuse pairing while this device holds a share: the owner's store has no
+    /// mount for it. The start that joins the stores asks again.
     async fn refuse_holding_mounts(&self) -> anyhow::Result<()> {
-        let shares = self.mounted_share_ids().await?;
+        let shares = mounted_share_ids(&*self.store.get_doc(DocScope::Global).await?)?;
         if !shares.is_empty() {
             return Err(PairingRefused::ReceiverHoldsMounts { shares }.into());
         }
         Ok(())
     }
 
-    /// Replaces this device's store with `copy`. Everything it needs to know of
-    /// this device it reads here, after the last edit beside the copy.
-    async fn exchange(&self, copy: OwnerCopy) -> anyhow::Result<Value> {
-        self.refuse_present_state().await?;
-        self.refuse_trimmed_owner(&copy).await?;
-
-        // From here the live store changes. A process killed at any point
-        // before the marker goes is finished by `complete_interrupted_swap` and
-        // `complete_interrupted_pairing` at the next boot.
-        let store_dir = self.store.storage_dir().to_path_buf();
-        let marker = crate::pairing_swap::PairingMarker {
-            archive: store_dir.join("archive").join(&copy.stamp),
-            staging: copy.staging.clone(),
-            owner: copy.owner.clone(),
-            started_at: copy.stamp.clone(),
-        };
-        crate::pairing_swap::write_marker(&store_dir, &marker)?;
-        self.adopt(copy, marker).await.context(
-            "the join began to replace this device's store and did not finish; close Holon and \
-             start it again, which finishes the join or undoes it. Text that you type before that \
-             can be lost",
-        )
-    }
-
-    async fn adopt(
-        &self,
-        copy: OwnerCopy,
-        marker: crate::pairing_swap::PairingMarker,
-    ) -> anyhow::Result<Value> {
-        let store_dir = self.store.storage_dir().to_path_buf();
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Marked).await;
-
-        self.store
-            .replace_global_files(|dir| {
-                crate::pairing_swap::archive_global(dir, &copy.stamp)?;
-                crate::pairing_swap::place_staged(dir, &marker.staging)
-            })
-            .await
-            .context("archiving this device's global document for the owner's")?;
-
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Saved).await;
-
-        self.adopt_staged_document(&copy.doc).await?;
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Adopted).await;
-        self.store.peer_versions()?.merge_from(&copy.versions)?;
-        let reimported = self.reimport_from_archive(&marker.archive).await?;
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Reimported).await;
-
-        self.store
-            .save_all()
-            .await
-            .context("flushing the adopted store to disk")?;
-        crate::pairing_swap::drop_staged(&marker.staging)?;
-        crate::pairing_swap::write_record(
-            &store_dir,
-            &crate::pairing_swap::PairingRecord {
-                owner: marker.owner.clone(),
-                paired_at: copy.stamp,
-                containers: copy.containers.clone(),
-                archive: marker.archive.clone(),
-            },
-        )?;
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Recorded).await;
-        crate::pairing_swap::remove_marker(&store_dir)?;
-
-        self.disclose(&marker.archive, &reimported);
-
-        Ok(Value::String(
-            serde_json::json!({
-                "containers": copy.containers.len(),
-                "reimported_blocks": reimported.blocks,
-                "conflict_copies": reimported.divergent.len(),
-                "conflict_query": conflict_copies_query(),
-            })
-            .to_string(),
-        ))
-    }
-
-    /// Re-import the content this device wrote before the swap, read from the
-    /// archived document the swap moved aside.
+    /// Re-import the content this device wrote before the join, read from the
+    /// archive.
     ///
     /// Idempotent by id, so a pair interrupted mid-re-import is finished by
     /// running this again: a block the live store already holds is not
     /// re-created, and a conflict copy's id is derived from the id it diverged
     /// from.
     async fn reimport_from_archive(&self, archive: &std::path::Path) -> anyhow::Result<Reimport> {
-        let path = crate::pairing_swap::global_snapshot(archive);
-        let archived = crate::LoroDocument::load_from_file(&path, "holon_tree_archive".to_string())
-            .with_context(|| {
-                format!(
-                    "opening the pre-pair document {} to re-import from",
-                    path.display()
-                )
-            })?;
-        let own = Self::own_content(&archived)?;
+        let own = own_content(&crate::join_at_start::open_archive(archive)?)?;
         let reimported = self.reimport(&own).await?;
         self.flush_projection("re-import").await?;
-        self.assert_one_node_per_id().await?;
+        assert_one_node_per_id(&*self.store.get_doc(DocScope::Global).await?)?;
         Ok(reimported)
     }
 
@@ -1400,11 +1061,39 @@ impl DevicePairing {
         }
     }
 
+    /// Does what the start that joined the stores could not do before a store
+    /// was open, and tells the person how it ended.
+    pub async fn after_start(&self, joined: crate::join_at_start::AtStart) {
+        use crate::join_at_start::AtStart;
+        let failed = match joined {
+            AtStart::NoJoin => return,
+            AtStart::Joined { marker, reimport } => {
+                self.disclose(&marker.archive, &reimport);
+                if !reimport.orphans.is_empty() {
+                    self.defer_reimport(&marker, reimport.orphans);
+                }
+                return;
+            }
+            AtStart::ReimportOwed(marker) => {
+                match self.complete_interrupted_pairing(&marker).await {
+                    Ok(_) => return,
+                    Err(why) => why,
+                }
+            }
+            AtStart::Failed(why) => why,
+        };
+        self.bus.emit(Condition {
+            subject: DEVICE_ENTITY.to_string(),
+            reason: ConditionKind::JoinNotFinished {
+                error: format!("{failed:#}"),
+            },
+        });
+    }
+
     /// Finish a pair whose re-import did not run, or did not finish.
     ///
-    /// Called at boot after [`crate::pairing_swap::complete_interrupted_swap`]
-    /// has put the owner's document in place: the store is the owner's and the
-    /// content this device wrote is still only in the archive.
+    /// The store is the joined one, and the archive holds blocks that had no
+    /// parent in it.
     ///
     /// A block with no home is deferred rather than fatal, because it is the
     /// one refusal a boot cannot get past: it holds until the owner's store
@@ -1421,15 +1110,10 @@ impl DevicePairing {
     ) -> anyhow::Result<PairingCompletion> {
         let store_dir = self.store.storage_dir().to_path_buf();
         let reimported = self.reimport_from_archive(&marker.archive).await?;
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Reimported).await;
         self.store
             .save_all()
             .await
             .context("flushing the store an interrupted pair left behind")?;
-        // Before the deferral: the person edits this store from here on, and
-        // the next boot must not put the staged document over it.
-        crate::pairing_swap::drop_staged(&marker.staging)?;
         if !reimported.orphans.is_empty() {
             self.disclose(&marker.archive, &reimported);
             return Ok(self.defer_reimport(marker, reimported.orphans));
@@ -1443,8 +1127,6 @@ impl DevicePairing {
                 archive: marker.archive.clone(),
             },
         )?;
-        #[cfg(feature = "test-helpers")]
-        self.at_place(SwapPlace::Recorded).await;
         crate::pairing_swap::remove_marker(&store_dir)?;
         self.bus.clear(&Self::deferred_condition());
         self.disclose(&marker.archive, &reimported);
@@ -1607,7 +1289,7 @@ impl DevicePairingOperations<()> for DevicePairing {
             return Err(PairingRefused::NoDeferredReimport.into());
         };
         if marker.staging.exists() {
-            return Err(PairingRefused::ExchangeUnfinished {
+            return Err(PairingRefused::JoinUnfinished {
                 owner: marker.owner,
             }
             .into());
@@ -1631,22 +1313,6 @@ impl DevicePairingOperations<()> for DevicePairing {
                 Err(PairingRefused::ReimportHasNoParent { orphans }.into())
             }
         }
-    }
-
-    async fn pair_exchange(&self, copy: String) -> Result<OperationResult> {
-        let (copy, answer) = self
-            .handed
-            .lock()
-            .unwrap()
-            .take_if(|(waiting, _)| waiting.stamp == copy)
-            .ok_or(PairingRefused::NoSuchCopy { copy })?;
-        let exchanged = self.exchange(copy).await?;
-        // An error here says that the join's session has ended.
-        let _ = answer.send(exchanged);
-        Ok(OperationResult::declared_irreversible(
-            vec![],
-            "device.pair_exchange: an adopted store cannot be un-adopted",
-        ))
     }
 }
 
@@ -2260,7 +1926,9 @@ mod tests {
             let mut left = std::fs::read_dir(dir.path()).unwrap();
             assert!(!left.any(|entry| {
                 let name = entry.unwrap().file_name();
-                name.to_str().unwrap().starts_with(STAGING_PREFIX)
+                name.to_str()
+                    .unwrap()
+                    .starts_with(crate::pairing_swap::STAGING_PREFIX)
             }));
             assert!(
                 crate::pairing_swap::read_marker(dir.path())

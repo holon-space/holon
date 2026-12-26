@@ -294,11 +294,9 @@ fn static_examples() -> Vec<Case> {
     ]
 }
 
-/// Every device is adopted: production pairs only by adoption, and pairing
-/// with a trimmed owner is refused (`pairing_refuses_trimmed_owner`). Syncs
-/// run only along the topology's edges, in either direction. The adopted
-/// history is empty, so the drawn first changes before any op are concurrent
-/// roots.
+/// Every device is adopted: production pairs only by adoption. Syncs run only
+/// along the topology's edges, in either direction. The adopted history is
+/// empty, so the drawn first changes before any op are concurrent roots.
 fn case_strategy() -> impl Strategy<Value = Case> {
     prop_oneof![
         Just(Topology::Pair),

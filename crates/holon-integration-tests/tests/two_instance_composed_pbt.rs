@@ -2122,15 +2122,10 @@ async fn pairing_response(
         .assert_no_logged_operation_holds(invite, "pairing invite")
         .await;
     let end = end.map_err(|e| format!("`{PAIR_ACCEPT_OP}` failed: {e:#}"))?;
-    let holon_api::JoinEnd::Joined(answer) = end else {
+    let holon_api::JoinEnd::Ready = end else {
         return Err(format!("`{PAIR_ACCEPT_OP}` failed: {end:?}"));
     };
-    let text = answer
-        .as_string()
-        .ok_or_else(|| format!("`{PAIR_ACCEPT_OP}` returned no string response: {answer:?}"))?;
-    serde_json::from_str(text).map_err(|e| {
-        format!("`{PAIR_ACCEPT_OP}` returned a response that is not JSON ({e}): {text}")
-    })
+    Ok(serde_json::Value::Null)
 }
 
 /// **D68.b + D71.b.** The production pairing operation replicates the WHOLE

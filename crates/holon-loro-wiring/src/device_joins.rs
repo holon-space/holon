@@ -9,13 +9,9 @@ use async_trait::async_trait;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use futures::future::Shared;
-use holon::api::BackendEngine;
-use holon::di::LateRef;
 use holon_api::DeviceJoins;
 use holon_api::EntityName;
 use holon_api::JoinEnd;
-use holon_api::OpOrigin;
-use holon_api::Operation;
 use holon_api::OperationDescriptor;
 use holon_api::Secret;
 use holon_api::StorageEntity;
@@ -23,7 +19,6 @@ use holon_api::Value;
 use holon_core::OperationProvider;
 use holon_core::OperationResult;
 use holon_core::Result;
-use holon_filesystem::FileSyncHold;
 use holon_loro::device_pairing_op::__operations_device_join_operations;
 use holon_loro::device_pairing_op::DEVICE_ENTITY;
 use holon_loro::device_pairing_op::DeviceJoinOperations;
@@ -33,75 +28,44 @@ use holon_loro::device_pairing_op::OwnerCopy;
 use crate::join_net::JoinNet;
 use crate::join_net::JoinSteps;
 
-struct PairingSteps {
-    pairing: Arc<DevicePairing>,
-    engine: LateRef<BackendEngine>,
-}
-
-impl PairingSteps {
-    /// A plan runs alone: every write admitted before it has ended, and every
-    /// later one waits.
-    async fn exchange_alone(&self, copy: OwnerCopy) -> anyhow::Result<Value> {
-        let engine = self.engine.get("device.pair_exchange").await?;
-        let name = Value::String(copy.stamp().to_string());
-        let answered = self.pairing.hand_over(copy);
-        let exchange = Operation::new(
-            DEVICE_ENTITY,
-            "pair_exchange",
-            "pair_exchange",
-            [("copy".to_string(), name)].into(),
-        );
-        engine.execute_plan(vec![exchange], OpOrigin::User).await?;
-        answered.await.context("the exchange gave no answer")
-    }
-}
+struct PairingSteps(Arc<DevicePairing>);
 
 #[async_trait]
 impl JoinSteps for PairingSteps {
     type Staged = OwnerCopy;
 
     async fn copy(&self, invite: Secret<String>) -> anyhow::Result<OwnerCopy> {
-        self.pairing.copy_from_owner(invite).await
+        self.0.copy_from_owner(invite).await
     }
 
     async fn remove_staging(&self) -> anyhow::Result<()> {
-        self.pairing.discard_copies()
+        self.0.discard_copies()
     }
 
-    async fn exchange(&self, copy: OwnerCopy) -> anyhow::Result<Value> {
-        let exchanged = self.exchange_alone(copy).await;
-        if let Err(why) = &exchanged {
-            self.pairing
+    async fn make_ready(&self, copy: OwnerCopy) -> anyhow::Result<()> {
+        let ready = self.0.make_ready(copy).await;
+        if let Err(why) = &ready {
+            self.0
                 .discard_copies()
                 .with_context(|| format!("{why:#}; its copy is still on the disk"))?;
         }
-        exchanged
+        ready
     }
 }
 
 /// Serves the `device` operations of [`DevicePairing`] and those of the join.
 pub struct DeviceJoinProvider {
     pairing: Arc<DevicePairing>,
-    /// `None` in a session that syncs no files.
-    files: Option<Arc<dyn FileSyncHold>>,
     net: JoinNet<PairingSteps>,
     /// The end of each join; its number is its place here.
     ends: Mutex<Vec<Shared<BoxFuture<'static, JoinEnd>>>>,
 }
 
 impl DeviceJoinProvider {
-    pub fn start(
-        pairing: Arc<DevicePairing>,
-        engine: LateRef<BackendEngine>,
-        files: Option<Arc<dyn FileSyncHold>>,
-    ) -> Self {
+    pub fn start(pairing: Arc<DevicePairing>) -> Self {
         Self {
-            net: JoinNet::start(PairingSteps {
-                pairing: pairing.clone(),
-                engine,
-            }),
+            net: JoinNet::start(PairingSteps(pairing.clone())),
             pairing,
-            files,
             ends: Default::default(),
         }
     }
@@ -116,13 +80,17 @@ impl DeviceJoinOperations<()> for DeviceJoinProvider {
         let number = ends.len() as i64 - 1;
         Ok(OperationResult::declared_irreversible(
             vec![],
-            "device.pair_with_owner: an adopted store cannot be un-adopted",
+            "device.pair_with_owner: `device.pair_cancel_join` takes the copy back",
         )
         .with_response(Value::Integer(number)))
     }
 
     async fn pair_cancel_join(&self) -> Result<OperationResult> {
-        self.net.cancel()?;
+        if self.pairing.copy_is_ready()? {
+            self.pairing.forget_ready_copy()?;
+        } else {
+            self.net.cancel()?;
+        }
         Ok(OperationResult::declared_irreversible(
             vec![],
             "device.pair_cancel_join: an ended copy cannot go on",
@@ -164,17 +132,12 @@ impl OperationProvider for DeviceJoinProvider {
                 )
                 .await
             }
-            // The exchange replaces the store that the offer would hand out.
-            "pair_offer" if self.net.joining() => Err(
+            // The join replaces the store that the offer would hand out.
+            "pair_offer" if self.net.joining() || self.pairing.copy_is_ready()? => Err(
                 "this device joins another device now; offer an invite after the end of the join"
                     .into(),
             ),
             _ => {
-                // An ingest takes no claim, so the plan does not hold it back.
-                let _held = match &self.files {
-                    Some(files) if op_name == "pair_exchange" => Some(files.hold().await),
-                    _ => None,
-                };
                 self.pairing
                     .execute_operation(entity_name, op_name, params)
                     .await

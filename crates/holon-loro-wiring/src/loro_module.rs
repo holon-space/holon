@@ -41,7 +41,15 @@ use tracing::info;
 
 use crate::focus_roots_feed::FocusRootsFeed;
 
-/// Resolved once no join that an earlier session began is unfinished.
+/// How this start joined the stores, until [`InterruptedJoinFinished`] has told
+/// the person.
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+struct JoinAtStart(std::sync::Mutex<Option<holon_loro::join_at_start::AtStart>>);
+
+/// Resolved once nothing of a join is left for this start.
 #[cfg(all(
     feature = "iroh-sync",
     not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -112,16 +120,32 @@ impl Module for LoroModule {
     fn configure(&self, injector: &Injector) -> std::result::Result<(), fluxdi::Error> {
         info!("[LoroModule] register_services called");
 
+        // The store resolves it before it can hand out a document.
+        #[cfg(all(
+            feature = "iroh-sync",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        ))]
+        injector.provide::<JoinAtStart>(Provider::root(|resolver| {
+            let store_dir = resolver.resolve::<LoroConfig>().storage_dir.clone();
+            let clock = resolver.resolve::<holon_api::InjectedClock>().0.clone();
+            let joined =
+                holon_loro::join_at_start::finish_ready_join(&store_dir, clock, &mut |_| Ok(()))
+                    .expect(
+                        "[LoroModule] the files of the store are mixed; the next start repairs \
+                         them",
+                    );
+            Shared::new(JoinAtStart(std::sync::Mutex::new(Some(joined))))
+        }));
+
         // Register LoroDocumentStore
         injector.provide::<LoroDocumentStore>(Provider::root(|resolver| {
             let config = resolver.resolve::<LoroConfig>();
             let bus = resolver.resolve::<Arc<holon_conditions::ConditionBus>>();
-            // Before the store can hand out a document: a pair killed inside
-            // its swap left the owner's document only in the staging
-            // directory, and a store opened first would show an empty one.
-            #[cfg(not(target_arch = "wasm32"))]
-            holon_loro::pairing_swap::complete_interrupted_swap(&config.storage_dir)
-                .expect("[LoroModule] finishing an interrupted pairing swap");
+            #[cfg(all(
+                feature = "iroh-sync",
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
+            resolver.resolve::<JoinAtStart>();
             Shared::new(
                 LoroDocumentStore::new(config.storage_dir.clone())
                     .with_peer_id(config.peer_id)
@@ -362,55 +386,27 @@ impl Module for LoroModule {
             },
         ));
 
-        // A pair whose re-import never ran leaves the owner's store in place
-        // and this device's own content only in the archive. The file sync and
-        // the sync controller both start after this: a page file that is read
-        // between the plan and the write of the re-import gives two nodes with
-        // one id.
+        // The file sync and the sync controller both start after this: a page
+        // file that is read between the plan and the write of a re-import gives
+        // two nodes with one id.
         #[cfg(all(
             feature = "iroh-sync",
             not(all(target_arch = "wasm32", target_os = "unknown"))
         ))]
         injector.provide::<InterruptedJoinFinished>(Provider::root_async(|resolver| async move {
-            let store_dir = resolver
-                .resolve::<LoroDocumentStore>()
-                .storage_dir()
-                .to_path_buf();
-            if let Some(marker) = holon_loro::pairing_swap::read_marker(&store_dir)
-                .expect("[LoroModule] reading the pairing marker")
-            {
-                let pairing = resolver
+            let joined = resolver
+                .resolve::<JoinAtStart>()
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one provider takes the result of the start");
+            if !matches!(joined, holon_loro::join_at_start::AtStart::NoJoin) {
+                resolver
                     .resolve_async::<Arc<holon_loro::device_pairing_op::DevicePairing>>()
-                    .await;
-                let done = pairing
-                    .complete_interrupted_pairing(&marker)
                     .await
-                    .expect("[LoroModule] finishing an interrupted pairing re-import");
-                match done {
-                    holon_loro::device_pairing_op::PairingCompletion::Completed(done) => {
-                        info!(
-                            "[LoroModule] finished an interrupted pair to {}: re-imported {} \
-                                 block(s), {} kept as a conflict copy",
-                            marker.owner, done.blocks, done.conflict_copies
-                        );
-                    }
-                    // Boots without them (D94.a): the archive keeps every
-                    // one, the marker keeps the retry, and the user has a
-                    // banner naming both.
-                    holon_loro::device_pairing_op::PairingCompletion::Deferred {
-                        orphans,
-                        archive,
-                    } => {
-                        tracing::warn!(
-                            "[LoroModule] the pair to {} left {} block(s) in {} that the \
-                                 owner's store has no parent for: {}",
-                            marker.owner,
-                            orphans.len(),
-                            archive.display(),
-                            orphans.join(", ")
-                        );
-                    }
-                }
+                    .after_start(joined)
+                    .await;
             }
             Shared::new(InterruptedJoinFinished)
         }));
@@ -673,8 +669,6 @@ fn disclose_legacy_key_files(
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 fn register_subtree_share(injector: &Injector) {
-    use holon::api::BackendEngine;
-    use holon::di::LateService;
     use holon_core::OperationProvider;
     use holon_loro::iroh_sync_adapter::SharedTreeSyncManager;
     use holon_loro::loro_share_backend::LoroShareBackend;
@@ -857,14 +851,7 @@ fn register_subtree_share(injector: &Injector) {
         let pairing = resolver
             .resolve_async::<Arc<holon_loro::device_pairing_op::DevicePairing>>()
             .await;
-        // Late: the exchange of a join runs through the engine, which is built
-        // from this provider.
-        let engine = resolver.resolve::<LateService<BackendEngine>>().reference();
-        Shared::new(Arc::new(DeviceJoinProvider::start(
-            (*pairing).clone(),
-            engine,
-            resolver.optional_resolve::<dyn holon_filesystem::FileSyncHold>(),
-        )))
+        Shared::new(Arc::new(DeviceJoinProvider::start((*pairing).clone())))
     }));
     injector.provide::<Arc<dyn holon_api::DeviceJoins>>(Provider::root_async(
         |resolver| async move {
