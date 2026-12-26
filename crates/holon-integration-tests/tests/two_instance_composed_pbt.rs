@@ -763,6 +763,7 @@ use holon_pbt_core::capabilities::SutOrgRender;
 use holon_pbt_core::composition::CapMap;
 use holon_pbt_core::types::CycleTarget;
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 
 /// One production write, applied to whichever peer the step names. The
 /// structural arms are exactly the ops D70 reports as fatal on a shallow share
@@ -3675,40 +3676,67 @@ fn share_end_chain(file: impl Fn(EntityUri, EntityUri) -> FileAtShareEnd) {
 /// **Drawn: whatever both devices did before, the end of a share leaves the
 /// owner its page.** The composed property seldom draws an end, so these start
 /// with the share: a drawn page, drawn steps, the end with the file in the
-/// named state, drawn steps. One test for each state, because each case boots
-/// two sessions.
+/// named state, drawn steps. Two tests of one case for each state, because each
+/// case boots two sessions.
 #[test]
 fn a_drawn_share_ends_with_its_file_in_step() {
-    drawn_share_end(SHARE_END_STATES[0]);
+    drawn_share_end(SHARE_END_STATES[0], 0);
+}
+
+#[test]
+fn a_drawn_share_ends_with_its_file_in_step_part_2() {
+    drawn_share_end(SHARE_END_STATES[0], 1);
 }
 
 #[test]
 fn a_drawn_share_ends_with_an_edit_the_watcher_saw() {
-    drawn_share_end(SHARE_END_STATES[1]);
+    drawn_share_end(SHARE_END_STATES[1], 0);
+}
+
+#[test]
+fn a_drawn_share_ends_with_an_edit_the_watcher_saw_part_2() {
+    drawn_share_end(SHARE_END_STATES[1], 1);
 }
 
 #[test]
 fn a_drawn_share_ends_with_an_edit_no_watcher_saw() {
-    drawn_share_end(SHARE_END_STATES[2]);
+    drawn_share_end(SHARE_END_STATES[2], 0);
+}
+
+#[test]
+fn a_drawn_share_ends_with_an_edit_no_watcher_saw_part_2() {
+    drawn_share_end(SHARE_END_STATES[2], 1);
 }
 
 #[test]
 fn a_drawn_share_ends_after_the_hold_of_its_file() {
-    drawn_share_end(SHARE_END_STATES[3]);
+    drawn_share_end(SHARE_END_STATES[3], 0);
 }
 
-fn drawn_share_end(file_state: &'static str) {
+#[test]
+fn a_drawn_share_ends_after_the_hold_of_its_file_part_2() {
+    drawn_share_end(SHARE_END_STATES[3], 1);
+}
+
+/// Part `part` of the drawn ends with the file in `file_state`: with a fixed
+/// seed too, each part draws cases of its own.
+fn drawn_share_end(file_state: &'static str, part: u64) {
     let cases = holon_integration_tests::pbt::composed::case_budget::composed_cases(
         "drawn_share_end",
         "PROPTEST_CASES",
-        2,
-        2,
+        1,
+        1,
     );
+    let defaults = ProptestConfig::default();
     let config = ProptestConfig {
         cases,
         max_shrink_iters: 20,
         failure_persistence: None,
-        ..ProptestConfig::default()
+        rng_seed: match defaults.rng_seed {
+            RngSeed::Fixed(seed) => RngSeed::Fixed(seed.wrapping_add(part)),
+            RngSeed::Random => RngSeed::Random,
+        },
+        ..defaults
     };
     let known_reds = KnownReds::load().expect("the known-reds registry compiles");
     let ends = std::cell::Cell::new(0);
@@ -3719,7 +3747,7 @@ fn drawn_share_end(file_state: &'static str) {
         &known_reds,
         |(initial, transitions)| {
             let names: Vec<_> = transitions.iter().map(|t| t.variant_name()).collect();
-            eprintln!("[draw] file {file_state}: {names:?}");
+            eprintln!("[draw] file {file_state}, part {part}: {names:?}");
             Sut::test_sequential(config.clone(), initial, transitions, None);
             ends.set(ends.get() + 1);
             for name in names {
