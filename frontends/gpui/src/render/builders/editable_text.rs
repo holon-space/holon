@@ -28,12 +28,8 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     // `EntityCache`: each `RenderEntityView` / `ReactiveShell` keeps its
     // own cache, so an editor lives exactly as long as the row that owns
     // it. When the row is removed (collection driver `RemoveAt`) the
-    // cache drops with the parent and the editor's `Task<()>`s
-    // (`_data_subscription`, `_cursor_subscription`) cancel naturally.
-    //
-    // Render never touches `InputState::set_value` for sync — see
-    // `EditorView::new`'s `_data_subscription` for backend → InputState
-    // propagation (gated on focus to avoid clobbering live typing).
+    // cache drops with the parent and the editor's `Task<()>`s cancel
+    // naturally.
     let operations = node.operations.clone();
     let triggers = node.triggers.clone();
     let services = ctx.services.clone();
@@ -82,26 +78,13 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     });
     let entity: gpui::Entity<EditorView> =
         any.downcast().expect("editable_text cache type mismatch");
+    let row_cell = node.data.clone();
+    ctx.with_gpui(|_, cx| entity.update(cx, |this, cx| this.bind_row(row_cell, cx)));
     ctx.with_gpui(|window, cx| crate::editor_menu::replay_for(&row_uri, window, cx));
 
     // Snapshot the live `InputState` value so PBT invariants can detect UI
-    // staleness, and reconcile a stale editor against the live row content.
-    //
-    // The `EditorView`'s data-sync subscription (see `EditorView::new`) is
-    // bound to the per-row `Mutable` cell that existed when the editor was
-    // first cached. A structural change (split/join) or a navigation rebuilds
-    // the `ReactiveRowSet` with *fresh* per-row cells, orphaning that
-    // subscription: later external writes (peer edits, file reloads, the
-    // post-split projection) land on the new cell and never reach the cached
-    // editor's `InputState`. The shell still re-renders this builder on the
-    // new cell's data signal, so `content` here is always the live value.
-    // When the editor is NOT window-focused the user cannot be mid-typing, so
-    // pushing the live content into a stale `InputState` is always safe — it
-    // is the backstop that keeps the displayed/edited text converged with the
-    // backend even after the event-driven subscription has been orphaned.
-    // Increment G: this backstop runs ONLY for no-cell (unwired / headless)
-    // editors — a cell-attached editor's `_remote_delta_subscription` over the
-    // un-orphaned entity `Cell` makes it unnecessary, so it is gated off below.
+    // staleness, and reconcile the editor to the bound row when the user
+    // cannot be mid-typing.
     let (displayed_text, is_window_focused): (std::sync::Arc<str>, bool) =
         ctx.with_gpui(|window, cx| {
             use gpui::Focusable;
@@ -152,8 +135,7 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
             // there: `displayed_text` below reports the editor's actual live
             // `InputState` with no render-path patch-up, giving
             // `inv-displayed-text/ widget` real teeth over the cell path.
-            // No-cell (unwired / headless) editors keep the full backstop that
-            // cures their orphaned `_data_subscription`.
+            // No-cell editors keep the full backstop.
             //
             // 2026-07-10 — but a cell-attached editor STILL re-reads the cell
             // authority on the focus-GAIN edge. A cached editor reused across a
@@ -186,7 +168,7 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
                     "render_backstop"
                 };
                 entity.update(cx, |this, cx| {
-                    this.converge_input(source, &content, window, cx);
+                    this.converge_input(source, window, cx);
                 });
             }
             // Disclose BOTH halves of an armed re-seed. "Applied" is the end of
@@ -245,8 +227,7 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
 /// content authority this frame. See the call site for the full rationale.
 ///
 /// - No-cell editor: converge whenever the user cannot be mid-typing — either
-///   unfocused, or focus just arrived (no keystroke yet). Cures the orphaned
-///   `_data_subscription`.
+///   unfocused, or focus just arrived (no keystroke yet).
 /// - Cell-attached editor: converge ONLY on the focus-gain edge (re-read the
 ///   cell authority), never in the focused/unfocused steady state — the entity
 ///   `Cell` remote-delta subscription owns the steady state, and gating the
@@ -300,9 +281,9 @@ mod tests {
 
     #[test]
     fn no_cell_editor_keeps_full_backstop() {
-        // Unfocused steady state and focus gain both converge (cure the
-        // orphaned `_data_subscription`); a continuously-focused editor is left
-        // alone so in-flight typing is never yanked.
+        // Unfocused steady state and focus gain both converge; a
+        // continuously-focused editor is left alone so in-flight typing is
+        // never yanked.
         assert!(converge_on_render(false, false, false));
         assert!(converge_on_render(false, true, true));
         assert!(!converge_on_render(false, true, false));

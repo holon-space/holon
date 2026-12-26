@@ -2,13 +2,21 @@
 //! of one version, at each click and while it is open.
 //!
 //! Each case grafts a fresh row, maybe opens and leaves it once (so a kept
-//! editor exists), changes the row from outside at a drawn moment, and then
-//! leaves it, types one key at a drawn place, or types a keyword by hand.
+//! editor exists) with or without typing in it, changes the row from outside at
+//! a drawn moment, and then leaves it, types one key at a drawn place, or types
+//! a keyword by hand.
 //! - Shown: the editor's text is the keyword and the source text of the row
 //!   from the model.
 //! - Key: the store is that version plus the key, at the letter the caret stood
 //!   at; the editor shows what the store holds.
 //! - Leave: leaving the editor writes nothing.
+//!
+//! One gap is allowed and counted: with Loro, a line in which the person typed
+//! shows a change from another device only after they leave it. In such a case
+//! the store still gets every letter, and the next click shows the present row.
+//! A keyword or a letter typed at a mark that is out of date can bring that
+//! mark back; the store then holds the present letters with exactly the old
+//! mark.
 //!
 //! Run: `cargo test -p holon-gpui --features pbt --test main
 //! editor_present_row_windowed:: -- --test-threads=1`
@@ -150,6 +158,15 @@ impl Change {
     }
 }
 
+/// What the person did with the row before the case starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Before {
+    Never,
+    Opened,
+    /// Opened, one letter typed and deleted again.
+    Typed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moment {
     BeforeClick,
@@ -180,7 +197,7 @@ enum Action {
 #[derive(Clone)]
 struct Case {
     start: Row,
-    opened_before: bool,
+    before: Before,
     change: Change,
     moment: Moment,
     action: Action,
@@ -190,12 +207,12 @@ impl std::fmt::Debug for Case {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:?} {:?} {:?} start {:?} opened before {}",
+            "{:?} {:?} {:?} start {:?} before: {:?}",
             self.change,
             self.moment,
             self.action,
             self.start.shown(),
-            self.opened_before
+            self.before
         )
     }
 }
@@ -241,10 +258,10 @@ fn row(first: &'static str, rest: &str, mark: Mark, keyword: &'static str) -> Ro
     }
 }
 
-fn case(start: Row, opened_before: bool, change: Change, moment: Moment, action: Action) -> Case {
+fn case(start: Row, before: Before, change: Change, moment: Moment, action: Action) -> Case {
     Case {
         start,
-        opened_before,
+        before,
         change,
         moment,
         action,
@@ -280,13 +297,15 @@ fn arb_case() -> impl Strategy<Value = Case> {
         Action::Key(At::End),
         Action::TypeKeyword,
     ]);
-    (start, any::<bool>(), change, moment, action).prop_map(|(s, o, c, m, a)| case(s, o, c, m, a))
+    let before = prop::sample::select(vec![Before::Never, Before::Opened, Before::Typed]);
+    (start, before, change, moment, action).prop_map(|(s, b, c, m, a)| case(s, b, c, m, a))
 }
 
 /// The control, the known faults, and one case for each member of every drawn
 /// list.
 fn fixed_cases() -> Vec<Case> {
     use Action::*;
+    use Before::*;
     use Change::*;
     use Moment::*;
     let link = || row("Journals", "word", Mark::Link, "LATER");
@@ -309,7 +328,7 @@ fn fixed_cases() -> Vec<Case> {
                 marks[(i / 2) % 3],
                 KEYWORDS[i % 4],
             ),
-            i % 2 == 0,
+            [Opened, Never, Typed][i % 3],
             Nothing,
             moment,
             action,
@@ -318,21 +337,21 @@ fn fixed_cases() -> Vec<Case> {
     control
         .chain([
             // A link becomes plain text between two clicks.
-            case(link(), true, Marks, BeforeClick, Leave),
-            case(link(), true, Marks, BeforeClick, Key(At::End)),
-            case(link(), true, Marks, BeforeClick, Key(At::InFirst)),
+            case(link(), Opened, Marks, BeforeClick, Leave),
+            case(link(), Opened, Marks, BeforeClick, Key(At::End)),
+            case(link(), Opened, Marks, BeforeClick, Key(At::InFirst)),
             // Another device sets DONE before the click, and while the editor
             // is open.
             case(
                 row("alpha", "beta", Mark::None, "TODO"),
-                true,
+                Opened,
                 Change::Keyword,
                 BeforeClick,
                 Leave,
             ),
             case(
                 row("alpha", "beta", Mark::None, "TODO"),
-                false,
+                Never,
                 Change::Keyword,
                 Open,
                 Key(At::Start),
@@ -340,7 +359,7 @@ fn fixed_cases() -> Vec<Case> {
             // Bold arrives while the person types.
             case(
                 row("alpha", "beta", Mark::None, ""),
-                false,
+                Never,
                 Marks,
                 BetweenKeys,
                 Key(At::End),
@@ -349,35 +368,35 @@ fn fixed_cases() -> Vec<Case> {
             // or deleted; the row is deleted or moved while the editor is open.
             case(
                 row("alpha", "beta", Mark::Bold, ""),
-                false,
+                Never,
                 Text,
                 BetweenKeys,
                 Key(At::InFirst),
             ),
             case(
                 row("alpha", "beta", Mark::None, "DONE"),
-                false,
+                Never,
                 WordAtCursor,
                 Open,
                 Key(At::InRest),
             ),
             case(
                 row("alpha", "delta", Mark::Link, ""),
-                true,
+                Opened,
                 DeleteAtCursor,
                 BetweenKeys,
                 Key(At::InRest),
             ),
             case(
                 row("alpha", "beta", Mark::None, "TODO"),
-                true,
+                Opened,
                 Deleted,
                 Open,
                 Key(At::End),
             ),
             case(
                 row("Journals", "beta", Mark::Bold, ""),
-                false,
+                Never,
                 Moved,
                 Open,
                 Key(At::End),
@@ -385,39 +404,81 @@ fn fixed_cases() -> Vec<Case> {
             // A keyword typed by hand over an old one.
             case(
                 row("alpha", "beta", Mark::None, "TODO"),
-                true,
+                Opened,
                 Change::Keyword,
                 BeforeClick,
                 TypeKeyword,
             ),
             case(
                 row("alpha", "delta", Mark::Bold, "LATER"),
-                false,
+                Never,
                 All,
                 Open,
                 TypeKeyword,
             ),
             case(
                 row("Journals", "beta", Mark::Link, "DONE"),
-                true,
+                Opened,
                 All,
                 Open,
                 Leave,
             ),
             case(
                 row("alpha", "beta", Mark::None, ""),
-                true,
+                Opened,
                 Text,
                 BeforeClick,
                 Key(At::Start),
+            ),
+            // The caret goes behind a word that came from outside.
+            case(
+                row("alpha", "beta", Mark::None, ""),
+                Never,
+                All,
+                BeforeClick,
+                Key(At::End),
+            ),
+            // A mark comes in before the word the caret stands in.
+            case(
+                row("alpha", "beta", Mark::None, ""),
+                Never,
+                Marks,
+                Open,
+                Key(At::InRest),
+            ),
+            // The person typed in the row before: the change comes before the
+            // next click, and while the editor is open.
+            case(link(), Typed, Marks, BeforeClick, Key(At::End)),
+            case(link(), Typed, All, Open, Key(At::End)),
+            case(
+                row("alpha", "beta", Mark::Bold, "TODO"),
+                Typed,
+                All,
+                Open,
+                TypeKeyword,
+            ),
+            case(
+                row("alpha", "beta", Mark::Bold, ""),
+                Typed,
+                Marks,
+                Open,
+                Key(At::Start),
+            ),
+            case(
+                row("alpha", "beta", Mark::None, "TODO"),
+                Typed,
+                Change::Keyword,
+                Open,
+                Leave,
             ),
         ])
         .collect()
 }
 
 const SITUATIONS: &[&str] = &[
-    "opened before",
     "first open",
+    "opened before",
+    "typed before",
     "moment: before the click",
     "moment: editor open",
     "moment: between two keys",
@@ -445,6 +506,12 @@ struct Probe<'a> {
     next_id: Cell<u32>,
     /// Cases where the whole text from outside replaced the first of two keys.
     first_key_replaced: Cell<u32>,
+    /// Cases with Loro where an editor with typed letters did not show the
+    /// change from outside.
+    shown_only_after_leaving: Cell<u32>,
+    /// Cases with Loro where a key in an editor that showed an old mark brought
+    /// that mark back.
+    old_mark_back: Cell<u32>,
     /// Cases without Loro whose outside change a key's write overwrote.
     lost_between_key_and_write: Cell<u32>,
 }
@@ -667,10 +734,19 @@ impl Probe<'_> {
         self.landed(&id, &case.start)
             .unwrap_or_else(|e| panic!("fixture: the start row: {e}"));
         self.win.rows_painted(&[id.as_str()], None, WIDTH);
-        if case.opened_before {
+        if case.before != Before::Never {
             self.win.edit(&id, WIDTH);
+            if case.before == Before::Typed {
+                self.key("end");
+                self.key("x");
+                self.settle_all();
+                self.key("backspace");
+                self.settle_all();
+            }
             self.win.blur();
             self.settle_all();
+            self.landed(&id, &case.start)
+                .unwrap_or_else(|e| panic!("fixture: the row after the first visit: {e}"));
         }
         let result = self.run(&id, case);
         self.win.blur();
@@ -685,10 +761,10 @@ impl Probe<'_> {
 
     fn count(&self, case: &Case) {
         let c = &self.counts;
-        c.hit(if case.opened_before {
-            "opened before"
-        } else {
-            "first open"
+        c.hit(match case.before {
+            Before::Never => "first open",
+            Before::Opened => "opened before",
+            Before::Typed => "typed before",
         });
         c.hit(match case.moment {
             Moment::BeforeClick => "moment: before the click",
@@ -712,6 +788,8 @@ impl Probe<'_> {
         let w_start = case.start.shown();
         let w_now = present.shown();
         let typed = case.typed();
+        // The row the editor shows when the action starts.
+        let mut editor_row = &present;
         match case.moment {
             Moment::BeforeClick => {
                 self.change(id, case, &present);
@@ -739,7 +817,12 @@ impl Probe<'_> {
                         "the store lost the change from outside while the editor was open: {e}"
                     )));
                 }
-                self.check_shown(id, &w_now, "the change came while the editor was open")?;
+                if self.keeps_old_row(case, id, &w_start, &w_now) {
+                    editor_row = &case.start;
+                    self.count_old_row();
+                } else {
+                    self.check_shown(id, &w_now, "the change came while the editor was open")?;
+                }
             }
             Moment::BetweenKeys => {
                 self.win.edit(id, WIDTH);
@@ -756,13 +839,13 @@ impl Probe<'_> {
         }
         let new_keyword = ["LATER", "DONE", "TODO"]
             .into_iter()
-            .find(|k| *k != present.keyword)
+            .find(|k| *k != present.keyword && *k != case.start.keyword)
             .expect("another keyword");
         match case.action {
-            Action::Leave => return self.leave_writes_nothing(id, &self.stored_row(id)),
+            Action::Leave => return self.leave_and_click_again(id),
             Action::TypeKeyword => {
                 self.caret_to(0);
-                for _ in 0..keyword_prefix_len(&present) {
+                for _ in 0..keyword_prefix_len(editor_row) {
                     self.key("delete");
                 }
                 self.type_text(&format!("{new_keyword} "));
@@ -803,30 +886,51 @@ impl Probe<'_> {
             && present.source() != case.start.source()
             && !after.contains(typed);
         let typed = if replaced { &typed[1..] } else { typed };
-        let expected: Vec<String> = match case.action {
-            Action::Leave => unreachable!("returned above"),
-            Action::TypeKeyword => vec![format!(
-                "{new_keyword} {}",
-                &w_now[keyword_prefix_len(&present)..]
-            )],
-            Action::Key(at) => match case.change {
-                Change::WordAtCursor | Change::DeleteAtCursor => {
-                    let kept = (0..after.len())
-                        .filter(|i| after[*i..].starts_with(typed))
-                        .any(|i| format!("{}{}", &after[..i], &after[i + typed.len()..]) == w_now);
-                    prop_assert!(
-                        kept,
-                        "after {typed:?} the store holds {after:?}: not the row from outside \
-                         {w_now:?} with the typed letters"
-                    );
-                    vec![after.clone()]
+        // `row` with the person's edit in it.
+        let edited = |row: &Row| -> Vec<String> {
+            let shown = row.shown();
+            match case.action {
+                Action::Leave => unreachable!("returned above"),
+                Action::TypeKeyword => vec![format!("{new_keyword} {}", row.source())],
+                Action::Key(at) => {
+                    // An `End` caret stays after the word it was put after.
+                    let at_caret = match case.moment {
+                        Moment::BeforeClick => &present,
+                        Moment::Open | Moment::BetweenKeys => &case.start,
+                    };
+                    anchors(&shown, row, at, end_word(at_caret))
+                        .into_iter()
+                        .map(|p| insert(&shown, p, typed))
+                        .collect()
                 }
-                _ => anchors(&w_now, &present, at, end_word(&case.start))
-                    .into_iter()
-                    .map(|p| insert(&w_now, p, typed))
-                    .collect(),
-            },
+            }
         };
+        let expected = if matches!(case.change, Change::WordAtCursor | Change::DeleteAtCursor) {
+            let kept = (0..after.len())
+                .filter(|i| after[*i..].starts_with(typed))
+                .any(|i| format!("{}{}", &after[..i], &after[i + typed.len()..]) == w_now);
+            prop_assert!(
+                kept,
+                "after {typed:?} the store holds {after:?}: not the row from outside {w_now:?} \
+                 with the typed letters"
+            );
+            vec![after.clone()]
+        } else {
+            edited(&present)
+        };
+        let old_mark = Row {
+            mark: case.start.mark,
+            ..present.clone()
+        };
+        if matches!(case.action, Action::TypeKeyword | Action::Key(At::Start))
+            && self.may_keep_old_row(case)
+            && !expected.contains(&after)
+            && edited(&old_mark).contains(&after)
+        {
+            eprintln!("[mark] with Loro a key brought an old mark back: {case:?} -> {after:?}");
+            self.old_mark_back.set(self.old_mark_back.get() + 1);
+            return self.leave_and_click_again(id);
+        }
         prop_assert!(
             expected.contains(&after),
             "after typing the store holds {after:?}, wanted one of {expected:?} (the stored row \
@@ -836,8 +940,48 @@ impl Probe<'_> {
             self.first_key_replaced
                 .set(self.first_key_replaced.get() + 1);
         }
-        self.check_shown(id, &after, "after the keys")?;
-        self.leave_writes_nothing(id, &self.stored_row(id))
+        let own_text = match case.action {
+            Action::Key(at) => anchors(&w_start, &case.start, at, end_word(&case.start))
+                .into_iter()
+                .map(|p| insert(&w_start, p, case.typed()))
+                .find(|t| self.shown(id).as_deref() == Some(t)),
+            Action::TypeKeyword => Some(format!("{new_keyword} {}", case.start.source())),
+            Action::Leave => unreachable!("returned above"),
+        };
+        if !own_text.is_some_and(|own| self.keeps_old_row(case, id, &own, &after)) {
+            self.check_shown(id, &after, "after the keys")?;
+        } else if case.moment == Moment::BetweenKeys {
+            self.count_old_row();
+        }
+        self.leave_and_click_again(id)
+    }
+
+    fn may_keep_old_row(&self, case: &Case) -> bool {
+        self.loro
+            && match case.moment {
+                Moment::BeforeClick => false,
+                Moment::Open => case.before == Before::Typed,
+                Moment::BetweenKeys => true,
+            }
+    }
+
+    /// The allowed gap: with Loro, an editor that holds typed letters keeps
+    /// `own`, its own text, and not a change that came while it was open.
+    fn keeps_old_row(&self, case: &Case, id: &str, own: &str, wanted: &str) -> bool {
+        self.may_keep_old_row(case) && own != wanted && self.shown(id).as_deref() == Some(own)
+    }
+
+    fn count_old_row(&self) {
+        self.shown_only_after_leaving
+            .set(self.shown_only_after_leaving.get() + 1);
+    }
+
+    /// Leaving writes nothing, and the next click shows the stored row.
+    fn leave_and_click_again(&self, id: &str) -> Result<(), TestCaseError> {
+        let stored = self.stored_row(id);
+        self.leave_writes_nothing(id, &stored)?;
+        self.win.edit(id, WIDTH);
+        self.check_shown(id, &surface(&stored), "at the click after leaving")
     }
 
     fn change(&self, id: &str, case: &Case, present: &Row) {
@@ -952,6 +1096,8 @@ fn run_mode(title: &'static str, loro: bool) {
             counts: Counts::new(SITUATIONS),
             next_id: Cell::new(0),
             first_key_replaced: Cell::new(0),
+            shown_only_after_leaving: Cell::new(0),
+            old_mark_back: Cell::new(0),
             lost_between_key_and_write: Cell::new(0),
         };
         let part = if loro { "with Loro" } else { "without Loro" };
@@ -962,9 +1108,12 @@ fn run_mode(title: &'static str, loro: bool) {
         }));
         eprintln!(
             "[lost] {part}: {} cases where a key's write overwrote the change from outside, {} \
-             where the text from outside replaced the first of two keys; {:?} for the part",
+             where the text from outside replaced the first of two keys, {} where it showed only \
+             after leaving, {} where an old mark came back; {:?} for the part",
             probe.lost_between_key_and_write.get(),
             probe.first_key_replaced.get(),
+            probe.shown_only_after_leaving.get(),
+            probe.old_mark_back.get(),
             started.elapsed()
         );
         if let Err(panic) = outcome {

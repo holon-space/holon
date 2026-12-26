@@ -64,12 +64,14 @@ pub struct EditorView {
     row_id: String,
     services: Arc<dyn BuilderServices>,
     nav: NavigationState,
-    /// Cancelled on drop (GPUI `Task` semantics). Owns the data →
-    /// InputState propagation task that keeps the editor in sync with
-    /// external row updates (peer edits, file reloads, split_block
-    /// truncations) without polling on every render. The render path no
-    /// longer touches `set_value`.
-    _data_subscription: Option<Task<()>>,
+    /// The row cell of the node painted last (see [`Self::bind_row`]). A node
+    /// can carry a copy that nobody writes again, so a kept editor must follow
+    /// the node it is painted with, not the one it was made with.
+    row: Option<ReadOnlyMutable<Arc<DataRow>>>,
+    /// Converges the editor to each value of `row`. Cancelled on drop and when
+    /// `bind_row` takes another cell.
+    _row_subscription: Option<Task<()>>,
+    field: String,
     /// Cancelled on drop. Subscribes to the in-memory `focused_block` signal
     /// and grabs window focus when focus becomes this editor's `row_id`
     /// (ADR 0010: window focus follows the signal, never a Turso matview).
@@ -78,11 +80,6 @@ pub struct EditorView {
     /// and splices remote edits into InputState via
     /// `replace_text_in_range_silent`.
     _remote_delta_subscription: Option<Task<()>>,
-    /// Cancelled on drop. The `task_state` edge: the editable surface is a
-    /// projection of BOTH columns, and the content subscription above is
-    /// dropped for cell-attached editors, so this one carries the other half in
-    /// either arm.
-    _task_state_subscription: Option<Task<()>>,
     /// Bounds registry threaded from `GpuiRenderContext` so the popup
     /// overlay can register each item as a tracked widget. Lets the PBT
     /// driver observe the popup state via `wait_for_widget_kind` instead
@@ -104,18 +101,9 @@ pub struct EditorView {
     popup_scrolled_index: std::cell::Cell<Option<usize>>,
     /// Last window-focus state observed by the render-path reconcile gate
     /// (`focus_transition`). Used to detect the frame where focus first arrives
-    /// (false→true) so the NO-CELL builder backstop can re-sync a stale
-    /// `InputState` from the live backend content *once*, before the user has
-    /// typed — the backstop for a no-cell editor's data-sync subscription being
-    /// orphaned by a row-set rebuild (split/join/navigation replaces the
-    /// per-row `Mutable` cell). Cell-attached editors bypass this gate
-    /// (Increment G).
+    /// (false→true), the moment the builder may converge a focused editor
+    /// before the user has typed.
     prev_focused: std::cell::Cell<bool>,
-    /// Shared per-row cell, kept for the `task_state` column alone. The content
-    /// subscription's handle is dropped for cell-attached editors (the CRDT
-    /// owns content) while `task_state` has no second source — and without
-    /// it the editable surface cannot render the block's vault syntax.
-    task_row: Option<ReadOnlyMutable<Arc<DataRow>>>,
     /// The soft-keyboard focus generation this editor claimed on its last
     /// focus-gain (see `crate::soft_keyboard::editor_focus_gained`). Passed
     /// back on blur so a stale editor's late-arriving blur cannot hide the
@@ -280,12 +268,6 @@ impl EditorView {
                 })
         });
 
-        // Kept for the `task_state` column: the editable surface shows a
-        // block's vault syntax, and that column is what turns stored content
-        // into it.
-        let task_row = data.clone();
-        let field_for_task_state = field_for_subscription.clone();
-
         // Resolve the owning document's `#+TODO:` vocabulary ONCE for this
         // editing session and converge the surface when it lands. Until it
         // does, the surface shows stored content — safe by construction,
@@ -295,7 +277,6 @@ impl EditorView {
             let services_for_vocab = services.clone();
             let block_for_vocab = row_uri.clone();
             let ctrl_for_vocab = controller.clone();
-            let field_for_vocab = field_for_subscription.clone();
             // The editor is not seated for typing until this task ends: a key
             // typed before then commits on the vocabulary-free channel, and the
             // converge below rewrites the buffer. The watermark owes the check
@@ -347,21 +328,11 @@ impl EditorView {
                     for window_handle in cx.windows() {
                         let _ = window_handle.update(cx, |_, window, cx| {
                             view.update(cx, |this, cx| {
-                                // The RAW authority column, never the visible
-                                // buffer: that one is already a projection, and
-                                // projecting it again would restate the
-                                // keyword.
-                                let raw = match this.controller.lock().unwrap().current_text() {
-                                    Some(cell) => Some(cell),
-                                    None => this.task_row.as_ref().and_then(|row| {
-                                        row.get_cloned()
-                                            .get(field_for_vocab.as_str())
-                                            .and_then(|v| v.as_string())
-                                            .map(str::to_string)
-                                    }),
+                                let Some(row) = this.row.as_ref().map(|row| row.get_cloned())
+                                else {
+                                    return;
                                 };
-                                let Some(raw) = raw else { return };
-                                let target = this.project_authority(&raw);
+                                let (target, _) = this.surface_of(&row);
                                 this.converge_to("vocabulary_resolved", &target, window, cx);
                             });
                         });
@@ -526,196 +497,6 @@ impl EditorView {
             .detach();
         }
 
-        // Data → InputState propagation. Subscribes to the shared per-row
-        // signal cell from `ReactiveRowSet` and applies external row
-        // changes (peer edits, file reloads, split_block truncations,
-        // CDC echoes of our own writes) into the local InputState.
-        //
-        // Two safeguards:
-        //
-        // 1. **Skip when focused.** While the user has the editor focused they
-        //    are the source of truth — overwriting `InputState` while they're
-        //    typing yanks the cursor to position 0 and drops the in-flight
-        //    character. External changes during a focused edit are dropped from
-        //    the *visible* state until the next focus cycle (data is still
-        //    correct in the backend).
-        //
-        // 2. **Dedupe on the field's value.** The signal fires on every
-        //    `.set()` of the per-row Mutable, including no-op writes triggered
-        //    by unrelated field changes. `.dedupe_cloned()` on the extracted
-        //    field value keeps the subscription quiet unless the relevant
-        //    column actually changed.
-        //
-        // The render path no longer touches `set_value` — propagation is
-        // entirely event-driven through this subscription. The returned
-        // `Task<()>` cancels on drop, so removing this `EditorView`
-        // (e.g. via collection driver `RemoveAt`) tears the subscription
-        // down naturally.
-        // Increment G — in cell-attached mode the entity `Cell`'s
-        // `remote_deltas()` (subscribed below) is the SINGLE external content
-        // source. The per-row `DataRow` subscription is bound to the
-        // `ReactiveRowSet`'s per-row `Mutable`, which is replaced — orphaning
-        // the subscription — on every split/join/nav rowset rebuild; that
-        // fragility is the exact reason the render backstop existed. Drop the
-        // data handle so `.map` never spawns it. The surviving cell
-        // subscription is un-orphaned (`CellCache` returns the same live `Cell`
-        // for the same block id across rebuilds), so no external update is
-        // lost. No-cell (unwired / headless) editors keep the DataRow
-        // subscription.
-        let data = if cell_attached { None } else { data };
-        let _data_subscription: Option<Task<()>> = data.map(|data_handle| {
-            let field_for_stream = field_for_subscription.clone();
-            let signal = data_handle
-                .signal_cloned()
-                .map(move |row| {
-                    let content = row
-                        .get(&field_for_stream)
-                        .and_then(|v| v.as_string())
-                        .unwrap_or("")
-                        .to_string();
-                    // Ordering token stamped by content writes
-                    // (`holon_api::write_seq`), projected verbatim from
-                    // `block_raw.write_seq`. `None` ONLY if the column is
-                    // missing/mistyped — a plumbing regression the loop reports
-                    // loudly and treats as "drop", never a silent converge.
-                    let echo_seq = row.get("write_seq").and_then(|v| v.as_i64());
-                    // `task_state` rides along ONLY so the dedupe below cannot
-                    // swallow a task-toggle that leaves the content column
-                    // alone: the surface is projected from both columns.
-                    let task_state = row
-                        .get("task_state")
-                        .and_then(|v| v.as_string())
-                        .unwrap_or("")
-                        .to_string();
-                    (content, echo_seq, task_state)
-                })
-                .dedupe_cloned();
-            let mut stream = holon_frontend::render_epoch::hand_off(
-                services.ui_watermark(),
-                format!("editor data of {row_uri}"),
-                signal.to_stream(),
-            );
-            cx.spawn(async move |this, cx| {
-                use futures::StreamExt;
-                // OP-VERSIONED ECHO SUPPRESSION (replaces the old
-                // `user_idle`/`last_synced` heuristic, which mistook the moment
-                // between two keystrokes for "idle" and therefore let a stale
-                // echo overwrite in-flight typing — the vault-scale
-                // "typing resets the block" P1). Each emission carries the
-                // authority content AND its `write_seq` ordering token. We
-                // converge only to a state at least as new as our last local
-                // write; an older echo (a reordered/lagged CDC delivery of an
-                // earlier keystroke) is dropped. A `split_block` truncation or
-                // other structural mutation issued *after* the last keystroke
-                // carries a greater-or-equal seq, so it still converges while
-                // the editor owns focus — the property the old heuristic
-                // existed to preserve.
-                while let Some((new_value, echo_seq, _task_state)) = stream.next().await {
-                    if this.upgrade().is_none() {
-                        // EditorView dropped (e.g. row removed by
-                        // collection driver). Stop the loop — the `Task`
-                        // will be dropped shortly when our owning struct
-                        // is freed, but exiting cleanly avoids a tight
-                        // spin while the Drop runs.
-                        break;
-                    }
-                    cx.update(|cx| {
-                        let Some(view) = this.upgrade() else {
-                            return;
-                        };
-                        // Focus is window-scoped; pick the first window
-                        // that owns this input entity. There is exactly
-                        // one in normal app usage.
-                        for window_handle in cx.windows() {
-                            let _ = window_handle.update(cx, |_, window, cx| {
-                                view.update(cx, |this, cx| {
-                                    // The convergence DECISION lives in the VM
-                                    // (`converge_from_data_sync`): it runs the
-                                    // op-versioned echo-suppression rule
-                                    // against the VM's own authoritative
-                                    // buffer, applies the safe mid-composition
-                                    // mutations (high-water advance / baseline
-                                    // adopt), and returns a directive only when
-                                    // the visible InputState must converge. The
-                                    // adapter applies it now, or defers it past
-                                    // an IME composition (Amendment 3).
-                                    // The buffer holds vault syntax, so the
-                                    // authority the echo discriminator compares
-                                    // against is the PROJECTION of the settled
-                                    // row — otherwise every source-channel
-                                    // write reads back as an external change
-                                    // and converges the keyword out of view.
-                                    let surface = this.project_authority(&new_value);
-                                    let directive = this
-                                        .controller
-                                        .lock()
-                                        .unwrap()
-                                        .converge_from_data_sync(&surface, echo_seq);
-                                    if let Some(directive) = directive {
-                                        this.converge_or_defer("data_sync", directive, window, cx);
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
-            })
-        });
-
-        // The editable surface is projected from `content` AND `task_state`,
-        // and a cell-attached editor drops the content subscription above (the
-        // CRDT owns content) — so `task_state` gets its own edge, in both arms.
-        // It carries no `write_seq` (no editor writes it), so it never feeds
-        // the echo discriminator: it re-projects the live authority and
-        // converges.
-        let _task_state_subscription: Option<Task<()>> = task_row.clone().map(|row| {
-            let signal = row
-                .signal_cloned()
-                .map(|row| {
-                    row.get("task_state")
-                        .and_then(|v| v.as_string())
-                        .unwrap_or("")
-                        .to_string()
-                })
-                .dedupe_cloned();
-            let mut stream = holon_frontend::render_epoch::hand_off(
-                services.ui_watermark(),
-                format!("editor task state of {row_uri}"),
-                signal.to_stream(),
-            );
-            cx.spawn(async move |this, cx| {
-                use futures::StreamExt;
-                while stream.next().await.is_some() {
-                    if this.upgrade().is_none() {
-                        break;
-                    }
-                    cx.update(|cx| {
-                        let Some(view) = this.upgrade() else {
-                            return;
-                        };
-                        for window_handle in cx.windows() {
-                            let _ = window_handle.update(cx, |_, window, cx| {
-                                view.update(cx, |this, cx| {
-                                    let raw = match this.controller.lock().unwrap().current_text() {
-                                        Some(cell) => Some(cell),
-                                        None => this.task_row.as_ref().and_then(|row| {
-                                            row.get_cloned()
-                                                .get(field_for_task_state.as_str())
-                                                .and_then(|v| v.as_string())
-                                                .map(str::to_string)
-                                        }),
-                                    };
-                                    let Some(raw) = raw else { return };
-                                    let target = this.project_authority(&raw);
-                                    this.converge_to("task_state", &target, window, cx);
-                                });
-                            });
-                        }
-                    });
-                }
-            })
-        });
-
         // Window focus follows the in-memory `focused_block` authority
         // (ADR 0010): grab window focus whenever focus becomes this row.
         // Editor focus is never read back from Turso, so a late SQL
@@ -732,7 +513,6 @@ impl EditorView {
         // diff baseline from its current text and subscribe to remote
         // deltas. Cursor preservation uses Loro's `Cursor` anchoring via
         // the VM's `anchor_cursor` / `resolve_cursor` pass-throughs.
-        let _ = field_for_subscription;
         let cell_for_remote = controller.lock().unwrap().cell().cloned();
         let _remote_delta_subscription: Option<Task<()>> = cell_for_remote.map(|cell| {
             let mut stream = holon_frontend::render_epoch::hand_off(
@@ -795,18 +575,23 @@ impl EditorView {
                                     // (Amendment 3). The structural payload of
                                     // the delta stays discarded above.
                                     // Its own statement: the guard must drop
-                                    // before `project_authority` locks the
-                                    // controller again.
+                                    // before `surface_of` locks the controller
+                                    // again.
                                     let directive =
                                         this.controller.lock().unwrap().remote_converge_directive();
-                                    let directive = directive.map(|d| ConvergeDirective {
-                                        target: this.project_authority(&d.target),
-                                        ..d
-                                    });
                                     if let Some(directive) = directive {
+                                        let row = this
+                                            .row
+                                            .as_ref()
+                                            .expect("an editor with a live text cell has a row")
+                                            .get_cloned();
+                                        let (target, _) = this.surface_of(&row);
                                         this.converge_or_defer(
                                             "remote_delta",
-                                            directive,
+                                            ConvergeDirective {
+                                                target,
+                                                ..directive
+                                            },
                                             window,
                                             cx,
                                         );
@@ -847,23 +632,71 @@ impl EditorView {
             );
         }
 
-        Self {
+        let mut view = Self {
             input,
             controller,
             row_id,
             services,
             nav,
+            row: None,
+            _row_subscription: None,
+            field: field_for_subscription,
             bounds_registry,
             popup_scroll: ScrollHandle::new(),
             popup_scrolled_index: std::cell::Cell::new(None),
-            _data_subscription,
             _focus_subscription,
             _remote_delta_subscription,
-            _task_state_subscription,
             prev_focused: std::cell::Cell::new(false),
-            task_row,
             focus_gen: std::cell::Cell::new(0),
+        };
+        if let Some(data) = data {
+            view.bind_row(data, cx);
         }
+        view
+    }
+
+    /// Follow the row cell of the node painted now. The builder calls it at
+    /// each paint before anything else; an unchanged row costs one comparison
+    /// and asks for no paint.
+    pub fn bind_row(&mut self, row: ReadOnlyMutable<Arc<DataRow>>, cx: &mut Context<Self>) {
+        if let Some(kept) = &self.row {
+            let (kept, new) = (kept.get_cloned(), row.get_cloned());
+            if Arc::ptr_eq(&kept, &new) || kept == new {
+                return;
+            }
+        }
+        let mut stream = holon_frontend::render_epoch::hand_off(
+            self.services.ui_watermark(),
+            format!("editor row of {}", self.row_id),
+            row.signal_cloned().dedupe_cloned().to_stream(),
+        );
+        self.row = Some(row);
+        self._row_subscription = Some(cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while let Some(row) = stream.next().await {
+                let Some(view) = this.upgrade() else { break };
+                cx.update(|cx| {
+                    for window_handle in cx.windows() {
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                // The echo rule runs in the VM against the
+                                // surface: a row older than the typed letters
+                                // changes nothing, the next row carries them.
+                                let (surface, write_seq) = this.surface_of(&row);
+                                let directive = this
+                                    .controller
+                                    .lock()
+                                    .unwrap()
+                                    .converge_from_data_sync(&surface, write_seq);
+                                if let Some(directive) = directive {
+                                    this.converge_or_defer("data_sync", directive, window, cx);
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+        }));
     }
 
     /// Soft-keyboard focus hooks, keeping `focus_gen` in lockstep with the
@@ -944,69 +777,49 @@ impl EditorView {
         self.converge_to("ime_replay", &directive.target, window, cx);
     }
 
-    /// The single convergence entry point: set this editor's `InputState`
-    /// from an external authority, absolutely and idempotently.
+    /// The single convergence entry point: set this editor's `InputState` to
+    /// the surface of the bound row, absolutely and idempotently. No row bound
+    /// (a snapshot editor): nothing to converge to.
     ///
-    /// Targets the Loro cell authority (`current_text()`) when a cell is
-    /// attached, else `sql_default` (the SqlOnly DataRow content). Returns
-    /// early when already in sync. Preserves the caret by anchoring it on the
-    /// authority around the absolute `set_value` (which would otherwise force
-    /// the caret to end); SqlOnly has no anchor, so a SqlOnly reconcile resets
-    /// the caret to end — only ever reachable when the editor is unfocused or
-    /// focus just arrived, never mid-typing.
-    ///
-    /// Syncs the VM `buffer` to the authority in lockstep (via
-    /// `set_buffer_from_authority`) BEFORE the absolute `set_value`, so the
-    /// re-entrant `InputEvent::Change` (gpui_component's "silent" splice is NOT
-    /// silent — it emits Change unconditionally) sees `new_text == buffer` in
-    /// `apply_local_edit` and writes nothing back. This is the "write only
-    /// genuine user edits" invariant.
-    ///
-    /// `source` names the caller (`"remote_delta"`, `"data_sync"`,
-    /// `"render_backstop"`, `"focus_reload"`) and is recorded on the
-    /// `editor.converge_input` trace event emitted whenever this call
-    /// actually mutates `InputState` (past the idempotent early-return).
-    /// Gate 1 counts `source = "render_backstop"` events to prove the
-    /// entity-`Cell` remote-delta path — not the backstop — carries
-    /// cross-occurrence propagation.
+    /// `source` names the caller (`"render_backstop"`, `"focus_reload"`,
+    /// `"undo_reseed"`) on the `editor.converge_input` trace event.
     pub(crate) fn converge_input(
         &mut self,
         source: &'static str,
-        sql_default: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raw = {
-            let vm = self.controller.lock().unwrap();
-            vm.current_text().unwrap_or_else(|| sql_default.to_string())
+        let Some(row) = self.row.as_ref().map(|row| row.get_cloned()) else {
+            return;
         };
-        let target = self.project_authority(&raw);
+        let (target, _) = self.surface_of(&row);
         self.converge_to(source, &target, window, cx);
     }
 
-    /// The block's stored state as the editable surface shows it: the ORG
-    /// SOURCE its `(content, marks)` pair reconstructs, under the task-keyword
-    /// projection. `raw` is the authority's CONTENT column — the stripped
-    /// label — so the marks that turn it back into `~code~` / `[[u][Label]]`
-    /// are read alongside it. Both they and the `task_state` come from the
-    /// shared row cell, read now rather than remembered: a task toggle or a
-    /// peer's mark edit under an open editor must change what the surface
-    /// shows.
-    fn project_authority(&self, raw: &str) -> String {
-        let row = self.task_row.as_ref().map(|row| row.get_cloned());
-        let task_state = row.as_ref().and_then(|row| {
-            row.get("task_state")
-                .and_then(|v| v.as_string())
-                .map(str::to_string)
-        });
-        let marks = row
-            .as_ref()
-            .map(|row| holon_frontend::link_segments::marks_of(row))
-            .unwrap_or_default();
-        self.controller
+    /// The editable surface of ONE stored version of the block, with its write
+    /// number: the org source its content and marks reconstruct, under the
+    /// task-keyword projection. With a live text cell the text is the cell's,
+    /// and the row's marks apply only while the row holds that same text.
+    fn surface_of(&self, row: &DataRow) -> (String, Option<i64>) {
+        let stored = row
+            .get(self.field.as_str())
+            .and_then(|v| v.as_string())
+            .unwrap_or("");
+        let cell = self.controller.lock().unwrap().current_text();
+        let (content, marks) = match cell {
+            Some(cell) if cell != stored => (cell, Vec::new()),
+            _ => (
+                stored.to_string(),
+                holon_frontend::link_segments::marks_of(row),
+            ),
+        };
+        let task_state = row.get("task_state").and_then(|v| v.as_string());
+        let surface = self
+            .controller
             .lock()
             .unwrap()
-            .project_authority(raw, &marks, task_state.as_deref())
+            .project_authority(&content, &marks, task_state);
+        (surface, row.get("write_seq").and_then(|v| v.as_i64()))
     }
 
     /// Set `InputState` to an editor-surface `target` that a caller has already
@@ -1058,10 +871,8 @@ impl EditorView {
         // Capture the pre-set caret (UTF-8 byte offset) and anchor it on the
         // authority before the absolute set — the fork's `set_value` forces the
         // caret to text-end. The Loro-anchor path (cells only) is the refined
-        // restore: it tracks concurrent edits. SqlOnly has no anchor
-        // (`anchor_cursor` returns None), so we unconditionally restore
-        // `prior_cursor` clamped to the new text — without it the first click
-        // into an unfocused block converges here and jumps the caret to end.
+        // restore: it tracks concurrent edits. Without a cell the caret follows
+        // its letter from the old text into the new one.
         let prior_cursor = input.read(cx).cursor();
         let anchor = {
             let state = input.read(cx);
@@ -1103,22 +914,19 @@ impl EditorView {
     }
 }
 
-/// Clamp a caret byte offset captured before an absolute `set_value` onto the
-/// new text: cap at its length and snap down to the nearest UTF-8 char boundary
-/// so the restored caret is always a valid offset. The click position survives
-/// convergence in SqlOnly mode (no Loro anchor); when the new text is shorter
-/// the caret pins to the end.
-/// Carry a caret across a converge that only PREPENDED bytes — which is what
-/// seeding the source projection does: `milk` becomes `TODO milk`, every offset
-/// in the text the user can see shifts right by the keyword prefix.
-///
-/// Any other shape (a genuine external rewrite) keeps the plain clamp: guessing
-/// an edit script would move the caret on evidence the text does not carry.
+/// Where the caret at byte `prior` of `old` stands in `new`: behind the nearest
+/// letter to its left that is still there, as the store places a typed letter;
+/// with none, before the next letter to its right. When no letter of `old` is
+/// left there is nothing to follow, and the byte offset is clamped.
 fn caret_after_converge(prior: usize, old: &str, new: &str) -> usize {
-    if new.len() > old.len() && new.ends_with(old) {
-        return preserved_caret(prior + (new.len() - old.len()), new);
+    let at = old[..preserved_caret(prior, old)].chars().count();
+    let places = holon_loro::typed_splice::places(old, new);
+    let behind_left = places[..at].iter().flatten().next_back().map(|i| i + 1);
+    let before_right = places[at..].iter().flatten().next().copied();
+    match behind_left.or(before_right) {
+        Some(chars) => new.chars().take(chars).map(char::len_utf8).sum(),
+        None => preserved_caret(prior, new),
     }
-    preserved_caret(prior, new)
 }
 
 /// How many CHARACTERS `new` prepends to `old`, `0` when it does not simply
@@ -1130,6 +938,7 @@ fn prepended_chars(old: &str, new: &str) -> usize {
     0
 }
 
+/// `old_offset` capped at the end of `new_text` and at a char boundary.
 fn preserved_caret(old_offset: usize, new_text: &str) -> usize {
     let mut offset = old_offset.min(new_text.len());
     while !new_text.is_char_boundary(offset) {
@@ -1379,8 +1188,8 @@ impl EditorView {
     /// Whether this editor has an attached content `Cell` (the stable-identity
     /// authority). Delegates to the same `EditorViewModel::has_cell()` the
     /// per-keystroke `InputEvent::Change` handler gates on, so "cell-attached"
-    /// has exactly ONE definition across the write path and Increment G's
-    /// sync-retirement gate (skip `_data_subscription` + the render backstop).
+    /// has exactly ONE definition across the write path and the render
+    /// backstop gate.
     pub fn has_cell(&self) -> bool {
         self.controller.lock().unwrap().has_cell()
     }
@@ -2662,11 +2471,8 @@ mod popup_layout {
 
 #[cfg(test)]
 mod caret_preservation {
-    //! Directed regression tests for [`preserved_caret`] — the clamp that keeps
-    //! a click-placed caret from jumping to text-end when `converge_input`
-    //! re-seeds an unfocused editor's `InputState` in SqlOnly mode (no Loro
-    //! anchor). BugFunnel: first click into an unfocused block placed the caret
-    //! at end instead of the clicked char.
+    //! Directed regression tests for [`preserved_caret`], the clamp of a caret
+    //! that has no letter to follow.
 
     use super::preserved_caret;
 
@@ -2738,6 +2544,80 @@ mod source_projection_caret {
         // where the caret "should" go, so it clamps as before.
         assert_eq!(caret_after_converge(3, "milk", "bread"), 3);
         assert_eq!(caret_after_converge(9, "milk", "oat"), 3);
+    }
+
+    proptest::proptest! {
+        /// Each letter of the old text stays or goes, and other text comes in at
+        /// each place.
+        #[test]
+        fn a_caret_follows_the_nearest_kept_letter(
+            stays in proptest::collection::vec(proptest::prelude::any::<bool>(), 1..12),
+            comes in proptest::collection::vec("[0-9\u{20ac}*]{0,3}", 12),
+            at in 0usize..12,
+        ) {
+            let letters: Vec<char> = "ab\u{e4}cd\u{2014}efghi".chars().take(stays.len()).collect();
+            let at = at.min(letters.len());
+            let old: String = letters.iter().collect();
+            let prior = letters[..at].iter().map(|c| c.len_utf8()).sum();
+            let mut new = comes[0].clone();
+            let (mut behind_left, mut before_right) = (None, None);
+            for (i, letter) in letters.iter().enumerate() {
+                if stays[i] && i >= at && before_right.is_none() {
+                    before_right = Some(new.len());
+                }
+                if stays[i] {
+                    new.push(*letter);
+                }
+                if stays[i] && i < at {
+                    behind_left = Some(new.len());
+                }
+                new.push_str(comes.get(i + 1).map_or("", String::as_str));
+            }
+            let caret = caret_after_converge(prior, &old, &new);
+            match behind_left.or(before_right) {
+                Some(wanted) => proptest::prop_assert_eq!(caret, wanted, "{} -> {}", old, new),
+                None => proptest::prop_assert!(new.is_char_boundary(caret)),
+            }
+        }
+
+        /// With repeated letters, and text that comes in anywhere, also at the
+        /// caret: the letter to its left is the same one.
+        #[test]
+        fn a_caret_keeps_the_letter_to_its_left_when_text_comes_in(
+            left in "[ab ]{0,6}",
+            right in "[ab ]{0,6}",
+            comes in "[ab ]{0,4}",
+            at in 1usize..12,
+        ) {
+            let (old, new) = (format!("{left}{right}"), format!("{left}{comes}{right}"));
+            proptest::prop_assume!(!old.is_empty());
+            let prior = at.min(old.len());
+            let caret = caret_after_converge(prior, &old, &new);
+            proptest::prop_assert_eq!(&new[caret - 1..caret], &old[prior - 1..prior], "{} -> {}", old, new);
+        }
+    }
+
+    /// Examples with repeated letters, which the drawn texts leave out: there
+    /// the kept letters are not known without the diff under test.
+    #[test]
+    fn a_caret_stays_at_its_letter_when_a_mark_and_a_keyword_change() {
+        // `|` is the caret. Each text is one an outside change can bring.
+        for (old, new) in [
+            ("alpha be|ta", "*alpha* be|ta"),
+            ("LATER [[Journals]] word|", "Journals word| gamma"),
+            ("TODO |alpha beta", "|alpha beta"),
+            ("TODO al|pha", "DONE [[al|pha]] beta"),
+            ("alpha de|lta", "alpha |"),
+            ("na\u{ef}ve be|ta", "*na\u{ef}ve* be|ta"),
+        ] {
+            let caret = |s: &str| s.find('|').expect("a caret");
+            let (plain_old, plain_new) = (old.replace('|', ""), new.replace('|', ""));
+            assert_eq!(
+                caret_after_converge(caret(old), &plain_old, &plain_new),
+                caret(new),
+                "{old:?} -> {new:?}"
+            );
+        }
     }
 
     #[test]

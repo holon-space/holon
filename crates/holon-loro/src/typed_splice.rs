@@ -18,7 +18,7 @@ fn diff(from: &[char], to: &[char]) -> Vec<similar::DiffOp> {
 }
 
 /// For each char of `from`, its place in `to`, when it is still there.
-fn places(from: &str, to: &str) -> Vec<Option<usize>> {
+pub fn places(from: &str, to: &str) -> Vec<Option<usize>> {
     if from == to {
         return (0..from.chars().count()).map(Some).collect();
     }

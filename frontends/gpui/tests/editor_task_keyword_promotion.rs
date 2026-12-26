@@ -39,6 +39,7 @@ const ROW_ID: &str = "block:task-keyword-promotion-test";
 fn row(content: &str) -> Arc<DataRow> {
     let mut m = DataRow::new();
     m.insert("content".to_string(), Value::String(content.to_string()));
+    m.insert("write_seq".to_string(), Value::Integer(0));
     Arc::new(m)
 }
 
@@ -48,6 +49,7 @@ fn tasked_row(content: &str, keyword: &str) -> Arc<DataRow> {
     let mut m = DataRow::new();
     m.insert("content".to_string(), Value::String(content.to_string()));
     m.insert("task_state".to_string(), Value::String(keyword.to_string()));
+    m.insert("write_seq".to_string(), Value::Integer(0));
     Arc::new(m)
 }
 
@@ -436,5 +438,35 @@ fn a_cell_attached_editor_commits_keyword_headed_text_as_source(cx: &mut TestApp
     assert_eq!(
         last.params["field"],
         Value::String(holon_api::SOURCE_TEXT_FIELD.into())
+    );
+}
+
+/// A live text cell can be ahead of the row. The row's marks belong to the
+/// older text, so the editor shows none, and the key must send its letter and
+/// nothing about marks. An example: the store reads the marks out of the two
+/// texts of this one message, so no other input takes part.
+#[gpui::test]
+fn a_key_while_the_cell_is_ahead_of_the_row_sends_only_its_letter(cx: &mut TestAppContext) {
+    let mut stored = (*tasked_row("alpha beta", "TODO")).clone();
+    let bold = holon_api::MarkSpan::new(0, 5, holon_api::InlineMark::Bold);
+    stored.insert(
+        "marks".to_string(),
+        Value::String(holon_api::marks_to_json(&[bold])),
+    );
+    let data = Mutable::new(Arc::new(stored));
+    let (entity, vcx, services) = mount_cell_editor(cx, &data, "alpha beta gamma");
+    let before = "TODO alpha beta gamma";
+    assert_eq!(visible(vcx, &entity), before);
+
+    type_char(vcx, &entity, "x");
+
+    let after = visible(vcx, &entity);
+    assert_eq!(after.replacen('x', "", 1), before, "one letter comes in");
+    let sent = services.recorded_intents();
+    let key = sent.last().expect("a tasked row commits its source");
+    assert_eq!(key.params["value"], Value::String(after));
+    assert_eq!(
+        key.params[holon_api::BEFORE_TEXT_PARAM],
+        Value::String(before.to_string())
     );
 }
