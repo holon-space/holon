@@ -12,6 +12,7 @@ use gpui::Pixels;
 use gpui::Point;
 use holon_api::EntityUri;
 use holon_frontend::geometry::GeometryProvider;
+use holon_gpui::render::builders::style::LayoutStyle;
 use holon_integration_tests::pbt::composed::case_budget::cases_or;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
@@ -367,28 +368,35 @@ fn dragging_the_action_bar_left_reaches_every_button() {
     }
 }
 
-const OUTLINE_ROWS: usize = 30;
+const LONGEST_OUTLINE_DRAG: f32 = 400.0;
+
+/// As many rows of the least height as fill the window and the longest drag.
+fn outline_rows() -> usize {
+    let row = LayoutStyle::default().tree_item_min_height;
+    ((WINDOW_HEIGHT as f32 + LONGEST_OUTLINE_DRAG) / row).ceil() as usize
+}
 
 /// A vertical drag on an outline taller than the window moves a fully visible
 /// row by exactly the drag length while scroll room is left.
 fn run_outline_case(f: &mut Fixture<'_>, length: f32, steps: usize) -> Result<(), String> {
     let rt = f.runtime.clone();
-    for i in 0..OUTLINE_ROWS {
+    let row_count = outline_rows();
+    for i in 0..row_count {
         let id = format!("touch-row-{i:02}");
         rt.block_on(f.env.create_block(&id, "parent", &id))
             .unwrap_or_else(|e| panic!("graft {id}: {e:#}"));
     }
     rt.block_on(f.env.settle());
     f.settle();
-    let rows: Vec<(String, f32, f32)> = (0..OUTLINE_ROWS)
+    let rows: Vec<(String, f32, f32)> = (0..row_count)
         .filter_map(|i| {
             let uri = EntityUri::block(&format!("touch-row-{i:02}")).to_string();
             entity_box(&f.bounds, &uri).map(|b| (uri, b.y, b.height))
         })
         .collect();
-    if rows.len() == OUTLINE_ROWS {
+    if rows.len() == row_count {
         return Err(format!(
-            "all {OUTLINE_ROWS} rows are on screen: the outline is not taller than the window"
+            "all {row_count} rows are on screen: the outline is not taller than the window"
         ));
     }
     let from_y = 700.0;
@@ -417,6 +425,13 @@ fn run_outline_case(f: &mut Fixture<'_>, length: f32, steps: usize) -> Result<()
         ));
     };
     if (y0 - y1 - length).abs() > EDGE {
+        let last = EntityUri::block(&format!("touch-row-{:02}", row_count - 1)).to_string();
+        if entity_box(&f.bounds, &last).is_some_and(|b| b.height >= full - EDGE) {
+            return Err(format!(
+                "page too short: its end came into view after {}px of a {length}px drag",
+                y0 - y1
+            ));
+        }
         return Err(format!(
             "a {length}px upward drag moved {uri} from y={y0} to y={y1}, not by {length}px"
         ));
@@ -431,9 +446,12 @@ fn a_vertical_finger_drag_scrolls_the_outline_by_its_length() {
             panic!("[touch-outline] static example ({length}px, {steps} steps) failed: {e}");
         }
     }
-    let result = runner().run(&(9.0f32..400.0, 1usize..=8), |(length, steps)| {
-        boot(393, |f| run_outline_case(f, length, steps)).map_err(TestCaseError::fail)
-    });
+    let result = runner().run(
+        &(9.0f32..LONGEST_OUTLINE_DRAG, 1usize..=8),
+        |(length, steps)| {
+            boot(393, |f| run_outline_case(f, length, steps)).map_err(TestCaseError::fail)
+        },
+    );
     if let Err(e) = result {
         panic!("[touch-outline] property failed (shrunk): {e}");
     }
