@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import resource
 import shlex
 import shutil
 import subprocess
@@ -27,9 +28,9 @@ PREV_MARK = 2_000_000_000
 MARK = 2_000_000_100
 
 
-def gc(target, *args, env=None):
+def gc(target, *args, env=None, run=(str(SCRIPT),), **popen):
     return subprocess.run(
-        [sys.executable, str(SCRIPT), str(target), *args], capture_output=True, text=True,
+        [sys.executable, *run, str(target), *args], capture_output=True, text=True, **popen,
         env={k: v for k, v in os.environ.items() if k != "HOLON_CARGO_RECORD"} if env is None else env,
     )
 
@@ -272,6 +273,7 @@ NOT_RUN = "TARGET-GC NOT RUN (exit 3), 77 GiB free, see above"
 def check_next_gate_start_repeats_a_refused_clean_up():
     """The real gate scripts, their tools stubbed: a clean-up that gate-timing.sh could not run is one line with the
     free space, and each later start of gate-integrate.sh tries it again before its disk check, until it ran once.
+    A start of a tip that has step rows leaves the clean-up to the next tip, and an empty note stops no gate.
     Enumerated: the only input is how many of these starts still find the file open."""
     for busy_starts in (0, 2):
         ws, target = Path(tempfile.mkdtemp(prefix="target-gc-gate-")), Path(tempfile.mkdtemp(prefix="target-gc-test-"))
@@ -310,6 +312,18 @@ def check_next_gate_start_repeats_a_refused_clean_up():
                     rc, out, lines = gate("gate-integrate.sh", "g2")
                     assert (rc, lines) == (8, [NOT_RUN]), f"a gate start, file still open: exit {rc}, {lines}:\n{out}"
                     assert old.exists(), "deleted while a process held a file open"
+            note, rows = target / ".gc-pending", ws / ".cache/holon-build/gate-steps.jsonl"
+            rows.parent.mkdir(parents=True)
+            rows.write_text(json.dumps({"gate": "g2", "step": 7, "name": "gate-arch", "exit": 1, "tip": tip}) + "\n")
+            rc, out, lines = gate("gate-integrate.sh", "g2")
+            assert (rc, lines) == (8, []) and "TARGET-GC NOT REPEATED" in out, f"a start of a tip that has rows: exit {rc}, {lines}:\n{out}"
+            assert old.exists() and note.exists(), f"a tip that has rows: old there: {old.exists()}, note there: {note.exists()}:\n{out}"
+            rows.write_text(json.dumps({"gate": "g2", "step": 7, "name": "gate-arch", "exit": 1, "tip": "f" * 40}) + "\n")
+            whole = note.read_bytes()
+            note.write_bytes(b"")
+            rc, out, lines = gate("gate-integrate.sh", "g3")
+            assert (rc, lines) == (8, [NOT_RUN.replace("exit 3", "exit 1")]) and "DISK BELOW" in out, f"an empty note: exit {rc}, {lines}:\n{out}"
+            note.write_bytes(whole)
             rc, out, lines = gate("gate-integrate.sh", "g3")
             assert (rc, lines) == (8, []), f"the gate start after the file was closed: exit {rc}, {lines}:\n{out}"
             assert not old.exists() and used.exists(), f"old there: {old.exists()}, used there: {used.exists()}:\n{out}"
@@ -585,6 +599,106 @@ def check_no_record_keeps_hash_dirs():
         shutil.rmtree(target)
 
 
+# Runs the script given as its first argument, but the process ends without any clean-up after its first deletion.
+DIES_IN_DELETE = """
+import os, runpy, shutil, sys
+real = shutil.rmtree
+def rmtree(path):
+    real(path)
+    os._exit(9)
+shutil.rmtree = rmtree
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+ABSENT, CUT = "absent", "cut"
+
+
+def check_pending_note_is_whole_or_loud():
+    """Drawn orders of everything that can end a pass early or run beside a refused one, against a model of
+    .gc-pending: a pass that ran takes the note away, a pass refused or stopped later leaves its own whole list, and
+    whatever ends before the list is written leaves the note as it was. A repeat deletes what the list permits; from
+    a cut or empty note it deletes nothing and names the file."""
+    seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
+    print(f"SEED={seed}")
+    rng = random.Random(seed)
+    ops = ["pass", "refused", "refused repeat", "repeat", "dry run", "mark", "failed replay", "dies in the write",
+           "dies in the delete", "cut", "empty"]
+    cases = [["refused", "empty", "repeat", "pass", "repeat"], ["refused", "cut", "repeat", "refused", "repeat"],
+             ["refused", "dies in the write", "repeat"], ["dies in the write", "repeat"],
+             ["dies in the delete", "dry run", "mark", "failed replay", "repeat"]]
+    cases += [[rng.choice(ops) for _ in range(rng.randint(3, 8))] for _ in range(20)]
+    for case in cases:
+        target = Path(tempfile.mkdtemp(prefix="target-gc-test-")).resolve()
+        note, units, listed = target / ".gc-pending", [], ABSENT
+        try:
+            recorded = {**recorded_build(target, []), "FAKE_CARGO_LOG": os.devnull, "PYTHONDONTWRITEBYTECODE": "1"}
+            for n, op in enumerate(case):
+                for _ in range(rng.randint(1, 3)):
+                    units.append(hash_dir(target, "debug", "c", f"{len(units):016x}", "lib-c", OLD + len(units)))
+                alive = [u for u in units if u.exists()]
+                used = rng.sample(alive, rng.randint(0, len(alive)))
+                (target / "messages.jsonl").write_text("".join(
+                    json.dumps({"reason": "build-script-executed", "out_dir": str(u / "out")}) + "\n" for u in used))
+                call, popen = dict(recorded), {}
+                if "repeat" not in op and op != "failed replay" and rng.random() < 0.2:
+                    del call["HOLON_CARGO_RECORD"]
+                    used = None
+                fresh = None if used is None else sorted(map(str, used))
+                before = note.read_bytes() if note.exists() else None
+
+                def doomed(names):
+                    if names is None:
+                        return set()
+                    unused = [u for u in alive if str(u) not in names]
+                    room = max(0, 2 - (len(alive) - len(unused)))
+                    return set(unused[:len(unused) - room])
+
+                args, want_rc, want_gone, kept = ["--apply"], 0, set(), True
+                if op in ("cut", "empty"):
+                    if before is not None:
+                        note.write_bytes(before[:0 if op == "empty" else rng.randrange(max(1, len(before)))])
+                        listed = CUT
+                    continue
+                if op == "mark":
+                    args = ["--mark"]
+                elif op == "dry run":
+                    args = []
+                elif op == "failed replay":
+                    call["FAKE_CARGO_MESSAGES"], want_rc = str(target / "missing"), 1
+                elif op == "dies in the write":
+                    popen["preexec_fn"], want_rc = lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (1, 1)), 1
+                elif op in ("repeat", "refused repeat"):
+                    args.append("--retry")
+                    if listed == CUT:
+                        want_rc = 1
+                    elif listed != ABSENT:
+                        want_rc = 3 if op == "refused repeat" else 0
+                        if want_rc == 0:
+                            want_gone, kept, listed = doomed(listed), False, ABSENT
+                else:
+                    want_gone = doomed(fresh) if op != "refused" else set()
+                    want_rc = 3 if op == "refused" else 9 if op == "dies in the delete" and want_gone else 0
+                    kept, listed = False, fresh if want_rc else ABSENT
+                if op == "dies in the delete":
+                    popen["run"] = ("-c", DIES_IN_DELETE, str(SCRIPT))
+                with held_open(alive[0] / "out" / "c") if "refused" in op else contextlib.nullcontext():
+                    r = gc(target, *args, env=call, **popen)
+                told = f"step {n} of {case}: exit {r.returncode}\n{r.stdout}{r.stderr}"
+                assert r.returncode == want_rc, f"want exit {want_rc}, {told}"
+                gone = {u for u in alive if not u.exists()}
+                assert gone == want_gone or want_rc == 9 and len(gone) == 1 and gone <= want_gone, (
+                    f"deleted {sorted(u.name for u in gone)}, want {sorted(u.name for u in want_gone)}, {told}")
+                after = note.read_bytes() if note.exists() else None
+                if kept:
+                    assert after == before, f"the note was {before}, now {after}, {told}"
+                else:
+                    assert (ABSENT if after is None else json.loads(after)) == listed, f"the note is {after}, want {listed}, {told}"
+                if listed == CUT and "repeat" in op:
+                    assert str(note) in r.stderr and "Traceback" not in r.stderr, f"the cut note is not named, {told}"
+        finally:
+            shutil.rmtree(target)
+
+
 def check_unknown_unit_fails_loud():
     """A bin cargo reports as copied up leaves its unit unknown when no file under a hash dir equals it, or when
     two do."""
@@ -679,15 +793,88 @@ def check_replay_has_one_message_format():
         assert got == want, f"replay of {recorded}: {got}, want {want}"
 
 
+def check_repeat_keeps_the_builds_of_a_reused_step():
+    """A gate start refused the clean-up, built its tip and went red in another step; the next start of the SAME tip
+    reuses the green timing-gate-build and repeats the clean-up from the list of the gate before. The timing gate then
+    has to find the builds of its tip. Drawn: how many dirs the old list names and how many new ones the tip has."""
+    rng = random.Random(int(os.environ.get("SEED", "2485")))
+    reds, cases = [], [(2, 1)] + [(rng.randint(0, 3), rng.randint(1, 3)) for _ in range(8)]
+    for n_old, n_new in cases:
+        ws, target = Path(tempfile.mkdtemp(prefix="target-gc-gate-")), Path(tempfile.mkdtemp(prefix="target-gc-test-"))
+        saved = dict(os.environ)
+        try:
+            old = [hash_dir(target, "debug", "c", f"{i:016x}", "lib-c", OLD + i) for i in range(n_old)]
+            other = hash_dir(target, "debug", "other", "f" * 16, "lib-other", OLD)
+            assert gc(target, "--mark").returncode == 0
+            os.environ.update({k: v for k, v in recorded_build(target, [*old, other]).items() if k != "HOLON_CARGO_RECORD"})
+            (target / "gate-logs").mkdir()
+            for g in ("g0", "g1"):
+                shutil.copy(target / "calls.jsonl", target / "gate-logs" / f"{g}-cargo-calls.jsonl")
+            (ws / "target").symlink_to(target)
+            (ws / "scripts").mkdir()
+            for script in (REPO / "scripts").iterdir():
+                (ws / "scripts" / script.name).symlink_to(script)
+            for name, to in (("target-gc.py", SCRIPT), ("check-compile-shape.py", "/usr/bin/true")):
+                (ws / "scripts" / name).unlink()
+                (ws / "scripts" / name).symlink_to(to)
+            built = " ".join(str(target / "debug/build/c" / f"{0xa0 + i:016x}") for i in range(n_new))
+            # The stub of `just deny` ends a gate start after its clean-up and disk check, before the tracks.
+            just = ('#!/bin/sh\ncase " $* " in *" GATE_DISK_FLOOR_GIB "*) echo 1 ;; *" --evaluate "*) echo stub ;;\n'
+                    f'*" deny "*) exit 1 ;; *" timing-gate-build "*) for d in {built}; do [ "$STUB_TIP" != {"b" * 40} ] || [ -d "$d" ] || echo "   Compiling c $d"; done ;; esac\n')
+            for name, text in {**GATE_STUBS, "just": just}.items():
+                (target / "fake-tools" / name).write_text(text)
+                (target / "fake-tools" / name).chmod(0o755)
+            runner = ws / ".claude/skills/orchestrator/scripts/gate-step.sh"
+            runner.parent.mkdir(parents=True)
+            runner.write_text('gate_steps() { : >"$GATE_RECORD"; }\nstep() { shift 2; "$@"; }\n')
+            for k in [k for k in os.environ if k.startswith(("FLOW_", "GATE_", "HOLON_"))]:
+                del os.environ[k]
+            os.environ.update(HOME=str(ws), GATE_RECORD=str(ws / "record"), HOLON_BUILD_HOLD_LOG=str(ws / "holds.jsonl"))
+
+            def gate(script, *args):
+                r = subprocess.run(["bash", str(ws / "scripts" / script), *args], cwd=ws, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True)
+                return r.returncode, r.stdout
+
+            before, tip = "a" * 40, "b" * 40
+            with held_open(next(other.glob("fingerprint/*")), "OrbStack Helper"):
+                os.environ["STUB_TIP"] = before
+                rc, out = gate("gate-timing.sh", "g0", "1", before)
+                assert rc == 0 and NOT_RUN in out, f"the gate before: exit {rc}:\n{out}"
+                os.environ["STUB_TIP"] = tip
+                gate("gate-integrate.sh", "g1", "1", tip)
+            for i in range(n_new):
+                hash_dir(target, "debug", "c", f"{0xa0 + i:016x}", "lib-c", OLD + 100 + i)
+            (ws / "jobs").mkdir()
+            (ws / "jobs/j1.log").write_text("== landing [17]: timing-gate-build ==\n")
+            (ws / "gate-attest/j1/timing-gate-build").mkdir(parents=True)
+            (ws / "gate-steps.jsonl").write_text(json.dumps({"gate": "g1", "step": 17, "name": "timing-gate-build", "full": True,
+                                                              "exit": 0, "tip": tip, "job": "j1"}) + "\n")
+            _, start = gate("gate-integrate.sh", "g1", "1", tip)
+            _, verdicts = gate("gate-integrate.sh", "--decide", "g1", tip, str(ws / "jobs"))
+            assert "timing-gate-build: reused j1" in verdicts, f"the step is not reused:\n{verdicts}"
+            shutil.copy(target / "calls.jsonl", target / "gate-logs" / "g1-cargo-calls.jsonl")
+            rc, out = gate("gate-timing.sh", "g1", "1", tip)
+            print(f"old {n_old} new {n_new}: timing gate exit {rc}; start: {[l for l in start.splitlines() if 'freed' in l or 'NOT RUN' in l]}")
+            if rc != 0:
+                reds.append((n_old, n_new, rc, [l for l in out.splitlines() if "GATE COMPILED" in l]))
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+            shutil.rmtree(ws)
+            shutil.rmtree(target)
+    assert not reds, f"the repeated clean-up deleted builds of a reused step, {len(reds)} of {len(cases)}: {reds[:2]}"
+
+
 def main():
     checks = [check_replay_has_one_message_format,
               check_every_recorded_call_replays_or_is_listed, check_in_use_never_collected, check_no_record_keeps_hash_dirs, check_hash_pass_only_below_floor,
-              check_unknown_unit_fails_loud,
+              check_unknown_unit_fails_loud, check_pending_note_is_whole_or_loud,
               check_marker_sweep, check_nothing_outside, check_refuses_while_open,
               check_next_gate_start_repeats_a_refused_clean_up, check_container_sees_only_its_own_target_folder,
               check_dry_run, check_needs_marker, check_keep_newest_per_name,
               check_incremental_only_under_disk_pressure, check_mark_rotates, check_supersession,
-              check_marker_keeps_dirs_beyond_keep]
+              check_marker_keeps_dirs_beyond_keep, check_repeat_keeps_the_builds_of_a_reused_step]
     for check in checks:
         check()
         print(f"ok {check.__name__}")
