@@ -43,5 +43,13 @@ found. The keys that move the caret do not close the menu.
 - The handler asks for a menu only when the text differs from the buffer, so
   only for the person's own edit. A text from a row is in the buffer before the
   input gets it. It may still move or close an open menu.
+- A line that the editor writes itself opens no menu: an entry of a menu, a line
+  without its command (`EditorViewModel::line_written`).
+- An open menu closes when the caret leaves the word that was typed for it
+  (`EditorView::close_left_menu`). Inside that word the menu stays, and an entry
+  replaces the whole word, not only the letters in front of the caret.
+- `enter_cuts_the_line_when_nobody_types_for_a_menu_with_loro` and
+  `_without_loro` click behind lines with marks and leave an open menu by the
+  arrow keys, Home, End and a click. Enter then makes the two lines.
 - `a_step_acts_at_the_letter_the_caret_stands_at_with_loro` and `_without_loro`
-  click behind the text too, and draw a link and a `/` that come from outside.
+  draw a link and a `/` that come from outside.
