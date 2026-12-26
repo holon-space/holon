@@ -1487,5 +1487,9 @@ if [ "$outcome_fail" -ne 0 ]; then
     echo "          failed or unreadable log read as a pass is worse."
     exit 1
 fi
+if [ "$printed" -ne "${#case_pids[@]}" ]; then
+    echo "[fixture] ERROR: ${#case_pids[@]} cases started, $printed judged" >&2
+    exit 2
+fi
 echo "[fixture] PASS — outcome classification unchanged."
 exit 0
