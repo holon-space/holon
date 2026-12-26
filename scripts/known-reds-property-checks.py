@@ -3,11 +3,13 @@
 
 Run: `python3 scripts/known-reds-property-checks.py` (SEED=<s> replays a draw, CLASSIFIER=<script> names the
 classifier under test). Without SEED, every driver runs with GATE_SEED. The first line names the gating seed and the
-draw counts. Exit 1 when any driver fails, after printing its output.
+draw counts. Exit 1 when any driver fails, after printing its output. In each driver the classifier's first parse of a
+registry is real and later ones replay it (scripts/known-reds-replay.bash).
 """
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,8 +20,8 @@ SIBLING_CASES = 20
 # Some random seeds hit an open counterexample class of the classifier driver, so the gate runs one seed known green.
 GATE_SEED = 23770974
 SIBLINGS = ["name-boundary", "late-child-result", "spliced-verdict", "trailing-verdict-word", "unseen-verdict", "verdict-word-prefix"]
-# Self-checks with their own case count. test-known-reds-draw-floor.py stays out: its four fixed seeds are four
-# sequential classifier-driver runs, which would multiply this runner's wall.
+# Self-checks with their own case count. test-known-reds-draw-floor.py stays out: its four fixed seeds cost the
+# computing time of four more classifier-driver runs.
 OWN_CASES = ["green-callers", "test-scope", "site-anchors", "unreached-kind"]
 DRIVERS = [("classifier", {"CASES": str(CLASSIFIER_CASES)})] + [(s, {"CASES": str(SIBLING_CASES)}) for s in SIBLINGS] + [(s, {}) for s in OWN_CASES]
 COUNTS = f"{CLASSIFIER_CASES} classifier cases, {SIBLING_CASES} per sibling"
@@ -27,7 +29,9 @@ COUNTS = f"{CLASSIFIER_CASES} classifier cases, {SIBLING_CASES} per sibling"
 
 def run(driver, extra, seed):
     start = time.monotonic()
-    r = subprocess.run(["python3", str(SCRIPTS / f"test-known-reds-{driver}.py")], env={**os.environ, "SEED": str(seed), **extra}, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory() as kept:
+        replay = {"BASH_ENV": str(SCRIPTS / "known-reds-replay.bash"), "KNOWN_REDS_KEPT": kept, "KNOWN_REDS_PYTHON3": sys.executable}
+        r = subprocess.run([sys.executable, str(SCRIPTS / f"test-known-reds-{driver}.py")], env={**os.environ, **replay, "SEED": str(seed), **extra}, capture_output=True, text=True)
     return driver, r.returncode, time.monotonic() - start, r.stdout + r.stderr
 
 
