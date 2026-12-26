@@ -13,6 +13,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use holon_api::EntityUri;
+use holon_integration_tests::pbt::composed::builder::ComposedSut;
+use holon_integration_tests::pbt::composed::builder::compose_sut_seeded_with_peer_id;
 use holon_integration_tests::pbt::composed::two_instance::OWNER_PEER_ID;
 use holon_integration_tests::pbt::composed::two_instance::RECEIVER_PEER_ID;
 use holon_integration_tests::pbt::composed::two_instance::SutPairSides;
@@ -21,20 +23,25 @@ use holon_integration_tests::pbt::composed::two_instance::boot_two_instances_wit
 use holon_integration_tests::pbt::composed::two_instance_transport::TransportChoice;
 use holon_integration_tests::pbt::composed::wide_e2e::WideHandle;
 use holon_integration_tests::pbt::composed::wide_e2e::converge_handle;
+use holon_integration_tests::pbt::composed::wide_e2e::set_for_wiring;
 use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref;
 use holon_integration_tests::pbt::frontend_slice::components::HeadlessFrontendComponent;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
+use holon_integration_tests::pbt::reference_state::ReferenceState;
 use holon_loro::DocScope;
 use holon_pbt_core::capabilities::SutAppLifecycle;
 use holon_pbt_core::capabilities::SutBackend;
 use holon_pbt_core::capabilities::SutClockAdvance;
 use holon_pbt_core::capabilities::SutFsWrites;
 
+use super::PAIR_ACCEPT_OP;
 use super::PAIR_SETTLE;
 use super::caps_two;
+use super::dispatch_pairing_op;
 use super::drive_to_sync_fixpoint;
 use super::duplicate_ids;
 use super::layout_subtree;
+use super::mint_pairing_invite;
 use super::rt;
 use super::run_production_pairing;
 
@@ -64,6 +71,9 @@ enum Step {
     /// One round; the receiver dials the owner when `true`, else the owner the
     /// receiver.
     OneRound(bool),
+    /// One more device, which made the day of its first start itself, pairs
+    /// with the owner.
+    NewDevice,
 }
 use Step::*;
 
@@ -433,6 +443,73 @@ async fn trace(name: &str, after: &str, handle: &TwoInstanceHandle, expected: &E
     }
 }
 
+/// Boot one more device, pair it with the owner and report what it does not
+/// hold as the owner does. The caller keeps the device running.
+async fn pair_new_device(
+    handle: &Arc<TwoInstanceHandle>,
+    ref_state: &ReferenceState,
+    expected: &Expected,
+) -> (ComposedSut, Vec<String>) {
+    let bundle = compose_sut_seeded_with_peer_id(
+        &set_for_wiring(&ref_state.harness.wiring),
+        &IdResolver::default(),
+        &[],
+        &[],
+        NEW_DEVICE_PEER_ID,
+    )
+    .await;
+    let side = WideHandle::from_bundle(&bundle);
+    dispatch_pairing_op(
+        handle.owner(),
+        "owner",
+        "pair_cancel",
+        holon_api::StorageEntity::new(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("withdrawing the offer of the first pairing: {e:#}"));
+    let invite = mint_pairing_invite(handle, "write")
+        .await
+        .unwrap_or_else(|e| panic!("the owner offers no second pairing: {e}"));
+    let params = [("invite".into(), holon_api::Value::String(invite))]
+        .into_iter()
+        .collect();
+    let mut broken = Vec::new();
+    if let Err(e) = dispatch_pairing_op(&side, "new device", PAIR_ACCEPT_OP, params).await {
+        broken.push(format!("NEW DEVICE: the pairing failed: {e:#}"));
+    }
+    for side in [handle.owner(), &side] {
+        converge_handle(side, PAIR_SETTLE).await;
+    }
+    let ids: BTreeSet<String> = expected.blocks.keys().cloned().collect();
+    let new_device = side.frontend().expect("the new device boots a frontend");
+    let [owner, new] = [device(handle, true), new_device].map(|device| kept(device, &ids));
+    let (owner, new) = (owner.await, new.await);
+    for what in owner.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+        let (owner, new) = (owner.get(what), new.get(what));
+        if owner != new
+            && [owner, new]
+                .iter()
+                .flatten()
+                .any(|text| names_one(what, text, &ids))
+        {
+            broken.push(format!(
+                "NEW DEVICE: {what} is {owner:?} on the owner and {new:?} there"
+            ));
+        }
+    }
+    (bundle, broken)
+}
+
+/// Whether one entry of [`kept`] is about a block of `ids`.
+fn names_one(what: &str, text: &str, ids: &BTreeSet<String>) -> bool {
+    what.starts_with("node")
+        || ids.iter().any(|id| {
+            *what == format!("row {id}")
+                || what.starts_with("file")
+                    && text.contains(EntityUri::parse(id).expect("a URI").id())
+        })
+}
+
 /// Restart both devices over their stores and report what is not as before.
 async fn restart_both(
     name: &str,
@@ -448,13 +525,7 @@ async fn restart_both(
     let mut broken = Vec::new();
     for ((side, device), before) in ["owner", "receiver"].iter().zip(&devices).zip(&before) {
         for (what, text) in before {
-            let shown = what.starts_with("node")
-                || ids.iter().any(|id| {
-                    *what == format!("row {id}")
-                        || what.starts_with("file")
-                            && text.contains(EntityUri::parse(id).expect("a URI").id())
-                });
-            if shown && what != "row block:journals" {
+            if names_one(what, text, ids) && what != "row block:journals" {
                 eprintln!("MEASURE {name} STATE {side}: {what} {text:?}");
             }
         }
@@ -519,6 +590,8 @@ fn measure(
         let mut expected = Expected::default();
 
         let mut paired = false;
+        let mut new_devices = Vec::new();
+        let mut broken = Vec::new();
         trace(name, "the boot", &handle, &expected).await;
         for step in before
             .iter()
@@ -537,10 +610,17 @@ fn measure(
             match *step {
                 Owner(edit) => write(&handle, true, edit, &mut days, &mut expected).await,
                 Receiver(edit) => write(&handle, false, edit, &mut days, &mut expected).await,
-                Settle | OneRound(_) if !paired => panic!("{name}: a round before the pair"),
+                Settle | OneRound(_) | NewDevice if !paired => {
+                    panic!("{name}: a round before the pair")
+                }
                 Settle => {
                     drive_to_sync_fixpoint(&two, &handle).await;
                     expected.new_days.clear();
+                }
+                NewDevice => {
+                    let (new_device, lost) = pair_new_device(&handle, &ref_state, &expected).await;
+                    new_devices.push(new_device);
+                    broken.extend(lost);
                 }
                 OneRound(receiver_dials) => {
                     let w = two.sync_now(receiver_dials).await;
@@ -556,7 +636,7 @@ fn measure(
             }
             trace(name, &format!("{step:?}"), &handle, &expected).await;
         }
-        let mut broken = judge(&handle, &expected).await;
+        broken.extend(judge(&handle, &expected).await);
         if restart {
             drop((two, caps));
             broken.extend(restart_both(name, handle, &watched(&expected)).await);
@@ -569,6 +649,7 @@ fn measure(
     broken
 }
 
+const NEW_DEVICE_PEER_ID: u64 = 3;
 const OWNER_LINE: &str = "block:1709-owner-line";
 const RECEIVER_LINE: &str = "block:1709-receiver-line";
 
@@ -908,6 +989,22 @@ fn a_delete_beside_an_unseen_entry_breaks_the_same_with_one_node_or_two() {
             "{side} deletes, the row is the receiver's node"
         );
     }
+}
+
+/// The owner of a doubled day pairs a third device, which then holds what the
+/// owner holds. The page with one node is the control.
+#[test]
+fn a_new_device_pairs_with_an_owner_that_holds_a_doubled_day() {
+    let mut broken = Vec::new();
+    for day in [DayPage::Single, DayPage::OwnersRow, DayPage::ReceiversRow] {
+        let name = format!("new-device/{day:?}");
+        broken.extend(
+            day_page_script(&name, day, &[NewDevice], false)
+                .into_iter()
+                .map(|line| format!("{name}: {line}")),
+        );
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
 
 /// Ten days that begin on each device before a round. Each `Settle` ends in a
