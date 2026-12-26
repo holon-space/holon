@@ -607,13 +607,11 @@ async fn a_pass_is_half_way(page: DrawnPage, tally: &Tally) -> CaseResult {
     let ending = case.end();
     within("the end is about to take the lines", take.reached()).await?;
     take.release();
-    if tokio::time::timeout(Duration::from_millis(100), hold.reached())
-        .await
-        .is_ok()
-    {
+    let moved = tokio::time::timeout(Duration::from_millis(100), hold.reached()).await;
+    asks.release();
+    if moved.is_ok() {
         return Err("the lines moved in the middle of a pass".into());
     }
-    asks.release();
     within("the pass", pass)
         .await?
         .expect("the pass does not panic")
