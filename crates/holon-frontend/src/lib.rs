@@ -363,6 +363,7 @@ pub struct SessionParts {
     pub holon_config: config::HolonConfig,
     pub config_dir: PathBuf,
     pub locked_keys: HashSet<preferences::PrefKey>,
+    pub store_broken: typed_writes::StoreBroken,
     /// Proof that this boot path closed its capability ledger, plus what it
     /// skipped. Required (not optional) so a boot path cannot drop the
     /// disclosure without failing to compile — see
@@ -402,6 +403,7 @@ impl SessionParts {
             holon_config: config::HolonConfig::default(),
             config_dir: PathBuf::new(),
             locked_keys: HashSet::new(),
+            store_broken: Arc::new(|| Box::pin(std::future::ready(false))),
             boot_report,
         }
     }
@@ -427,10 +429,13 @@ impl FrontendSession<()> {
         Self {
             query_engine: parts.query_engine,
             block_query: parts.block_query,
-            writes: parts
-                .operation_engine
-                .clone()
-                .map(typed_writes::WriteQueue::new),
+            writes: parts.operation_engine.clone().map(|engine| {
+                typed_writes::WriteQueue::new(
+                    engine,
+                    parts.store_broken,
+                    holon_config.resolve_unsaved_text_file(&parts.config_dir),
+                )
+            }),
             operation_engine: parts.operation_engine,
             ui_watcher: parts.ui_watcher,
             profiles: parts.profiles,

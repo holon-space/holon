@@ -234,6 +234,18 @@ impl LoroDocumentStore {
         }
     }
 
+    /// Whether a panic broke a loaded document for good
+    /// ([`LoroDocument::is_broken`]).
+    pub async fn is_broken(&self) -> bool {
+        for scope in [DocScope::Global, DocScope::Layout] {
+            let doc = self.doc_slot(scope).read().await;
+            if doc.as_ref().is_some_and(|doc| doc.is_broken()) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Get one of the two LoroDocuments, loading from disk or creating fresh.
     pub async fn get_doc(&self, scope: DocScope) -> Result<Arc<LoroDocument>> {
         let slot = self.doc_slot(scope);

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -34,6 +35,7 @@ use super::Touches;
 use super::Typed;
 use super::TypedWrites;
 use super::UnsavedText;
+use super::unsaved_text;
 
 /// After this time without an answer the person is told.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(10);
@@ -49,6 +51,10 @@ type Op = Box<dyn FnOnce(Result<(), UnsavedText>) + Send>;
 type Flight = Shared<BoxFuture<'static, ()>>;
 type OnNotice = Box<dyn Fn(&TypedNotice) + Send + Sync>;
 
+/// Whether the store is broken until the next start. Asked after each error
+/// and panic of the store at typed text.
+pub type StoreBroken = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
+
 /// What the person must know about text that they typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedNotice {
@@ -57,6 +63,12 @@ pub enum TypedNotice {
     MayBeLost(UnsavedText),
     /// The store has not answered; the text still waits for it.
     Unanswered(UnsavedText),
+    /// The store is broken. `error`: why the text is not in `file` either.
+    Broken {
+        text: UnsavedText,
+        file: PathBuf,
+        error: Option<String>,
+    },
 }
 
 impl std::fmt::Display for TypedNotice {
@@ -78,6 +90,27 @@ impl std::fmt::Display for TypedNotice {
                 "This text is not saved yet, the store does not answer: {}",
                 text.value
             ),
+            Self::Broken {
+                text,
+                file,
+                error: None,
+            } => write!(
+                f,
+                "Holon cannot save text any more, restart it. This text is in the file {}: {}",
+                file.display(),
+                text.value
+            ),
+            Self::Broken {
+                text,
+                file,
+                error: Some(error),
+            } => write!(
+                f,
+                "Holon cannot save text any more, and it cannot write the file {}: {error}. Copy \
+                 this text, then restart Holon: {}",
+                file.display(),
+                text.value
+            ),
         }
     }
 }
@@ -91,6 +124,15 @@ struct State {
     flights: HashMap<String, Flight>,
     /// `Some` once the session closes: text lost from then on.
     lost_at_close: Option<Vec<UnsavedText>>,
+    /// Text for a broken store that the file did not take.
+    not_kept: Vec<UnsavedText>,
+}
+
+/// The answer of the store to the write on the way for `block`.
+struct Landed<'a> {
+    block: &'a str,
+    answer: Result<OpOutcome>,
+    broken: bool,
 }
 
 struct Notices {
@@ -103,15 +145,24 @@ struct Notices {
 pub(crate) struct WriteQueue {
     me: Weak<Self>,
     engine: Arc<dyn OperationEngine>,
+    store_broken: StoreBroken,
+    /// Where text goes that a broken store cannot take.
+    unsaved_text_file: PathBuf,
     state: Mutex<State>,
     notices: OnceLock<Notices>,
 }
 
 impl WriteQueue {
-    pub(crate) fn new(engine: Arc<dyn OperationEngine>) -> Arc<Self> {
+    pub(crate) fn new(
+        engine: Arc<dyn OperationEngine>,
+        store_broken: StoreBroken,
+        unsaved_text_file: PathBuf,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             engine,
+            store_broken,
+            unsaved_text_file,
             state: Mutex::default(),
             notices: OnceLock::new(),
         })
@@ -261,7 +312,8 @@ impl WriteQueue {
         };
         let in_time = tokio::time::timeout(budget, settled).await.is_ok();
         let mut state = self.lock();
-        let mut unsaved = state.lost_at_close.take().expect("set above");
+        let mut unsaved = std::mem::take(&mut state.not_kept);
+        unsaved.extend(state.lost_at_close.take().expect("set above"));
         let rest = state.writes.unconfirmed();
         assert!(
             !in_time || rest.is_empty(),
@@ -319,16 +371,17 @@ impl WriteQueue {
     /// writes.
     fn apply(
         &self,
-        landed: Option<(&str, Result<OpOutcome>)>,
+        landed: Option<Landed<'_>>,
         event: impl FnOnce(&mut TypedWrites<Key, Params, Op>) -> Steps<Key, Params, Op>,
     ) {
         let mut lost = Vec::new();
         let mut notices = Vec::new();
         {
             let mut state = self.lock();
-            let mut answer = landed.map(|(block, answer)| {
-                state.flights.remove(block);
-                answer
+            let broken = landed.as_ref().is_some_and(|landed| landed.broken);
+            let mut answer = landed.map(|landed| {
+                state.flights.remove(landed.block);
+                landed.answer
             });
             for step in event(&mut state.writes) {
                 match step {
@@ -357,6 +410,19 @@ impl WriteQueue {
                     Step::GiveUp(text) => {
                         lost.push(text.clone());
                         notices.push(TypedNotice::Lost(text));
+                    }
+                    // Under the lock, so the texts of one block stand in the
+                    // file in the order in which they were typed.
+                    Step::Doubt(text) if broken => {
+                        state.not_kept.push(text.clone());
+                        let file = self.unsaved_text_file.clone();
+                        let error = unsaved_text::keep(&file, &state.not_kept)
+                            .map_err(|e| e.to_string())
+                            .err();
+                        if error.is_none() {
+                            state.not_kept.clear();
+                        }
+                        notices.push(TypedNotice::Broken { text, file, error });
                     }
                     Step::Doubt(text) => {
                         lost.push(text.clone());
@@ -399,12 +465,19 @@ impl WriteQueue {
                 Err(anyhow::anyhow!("the store panicked at typed text").context(MayBeWritten))
             });
             if let Some(queue) = me.upgrade() {
+                let broken = answer.is_err() && (queue.store_broken)().await;
                 let event = match &answer {
                     Ok(_) => TypedWrites::accepted,
+                    Err(_) if broken => TypedWrites::uncertain,
                     Err(e) if e.downcast_ref::<MayBeWritten>().is_some() => TypedWrites::uncertain,
                     Err(_) => TypedWrites::refused,
                 };
-                queue.apply(Some((&block, answer)), |writes| event(writes, &block));
+                let landed = Landed {
+                    block: &block,
+                    answer,
+                    broken,
+                };
+                queue.apply(Some(landed), |writes| event(writes, &block));
             }
         }
         .boxed()

@@ -2,9 +2,10 @@
 //! beside the database.
 //!
 //! @pbt covers close-keeps-typed-text — for each answer of the store to typed
-//! text (accepts, refuses, answers late, never answers), over two sessions on
-//! one directory: no letter is lost, the quit ends in time, and a file that
-//! cannot be written is an error with the text in it
+//! text (accepts, refuses, answers late, never answers, breaks for good), over
+//! two sessions on one directory: no letter is lost, the quit ends in time, a
+//! file that cannot be written is an error with the text in it, and text for a
+//! broken store is in the file before the quit
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -14,6 +15,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fluxdi::Provider;
@@ -35,9 +38,13 @@ use holon_core::storage::BlockQuerySource;
 use holon_core::storage::BlockSnapshot;
 use holon_core::storage::FocusRoot;
 use holon_frontend::FrontendSession;
+use holon_frontend::SessionParts;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
+use holon_frontend::platform::BootDisclosure;
+use holon_frontend::platform::BootStep;
+use holon_frontend::platform::PlatformCapabilities;
 use holon_frontend::reactive::BuilderServicesSlot;
 use holon_frontend::reactive::ReactiveEngine;
 use holon_frontend::reactive::RenderInterpreterInjectorExt;
@@ -54,9 +61,18 @@ const BLOCKS: [&str; 2] = ["block:a", "block:b"];
 
 #[derive(Debug, Clone, Copy)]
 enum Answer {
-    Accept { after_ms: u64 },
-    Refuse { after_ms: u64 },
+    Accept {
+        after_ms: u64,
+    },
+    Refuse {
+        after_ms: u64,
+    },
     Never,
+    /// The store takes no text from now on: an error, or a panic.
+    Break {
+        after_ms: u64,
+        panics: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +97,8 @@ fn session() -> impl Strategy<Value = Session> {
             4 => (0..9_000u64).prop_map(|after_ms| Answer::Accept { after_ms }),
             3 => (0..3_000u64).prop_map(|after_ms| Answer::Refuse { after_ms }),
             1 => Just(Answer::Never),
+            1 => (0..3_000u64, any::<bool>())
+                .prop_map(|(after_ms, panics)| Answer::Break { after_ms, panics }),
         ]
     };
     let key =
@@ -128,6 +146,18 @@ fn fixed_sessions() -> Vec<[Session; 2]> {
     let on_the_way = Answer::Accept { after_ms: 1_000 };
     let late = Answer::Accept { after_ms: 20_000 };
     let refuse = Answer::Refuse { after_ms: 10 };
+    let break_now = Answer::Break {
+        after_ms: 0,
+        panics: false,
+    };
+    let panic_now = Answer::Break {
+        after_ms: 0,
+        panics: true,
+    };
+    let break_late = Answer::Break {
+        after_ms: 1_000,
+        panics: false,
+    };
     vec![
         [of(&[], now, false), of(&[], on_the_way, false)],
         [of(&[], refuse, false), of(&[], refuse, false)],
@@ -136,6 +166,13 @@ fn fixed_sessions() -> Vec<[Session; 2]> {
         [of(&[refuse, refuse], now, false), of(&[], now, false)],
         [of(&[], refuse, true), of(&[], Answer::Never, true)],
         [of(&[], refuse, false), of(&[], refuse, true)],
+        [of(&[break_now], now, false), of(&[panic_now], now, false)],
+        [of(&[now, break_now], now, false), of(&[], now, false)],
+        [
+            of(&[refuse, refuse, panic_now], now, true),
+            of(&[], now, false),
+        ],
+        [of(&[], break_late, true), of(&[], now, false)],
     ]
 }
 
@@ -144,6 +181,9 @@ struct Store {
     stored: Arc<Mutex<BTreeMap<String, String>>>,
     answers: Mutex<VecDeque<Answer>>,
     rest: Answer,
+    broken: Arc<AtomicBool>,
+    /// Each text that met the broken store.
+    met_broken: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 #[async_trait::async_trait]
@@ -171,20 +211,35 @@ impl OperationEngine for Store {
             .unwrap()
             .pop_front()
             .unwrap_or(self.rest);
+        let broken = Arc::clone(&self.broken);
+        let met_broken = Arc::clone(&self.met_broken);
         async move {
+            let after_ms = match answer {
+                Answer::Accept { after_ms }
+                | Answer::Refuse { after_ms }
+                | Answer::Break { after_ms, .. } => after_ms,
+                Answer::Never => std::future::pending().await,
+            };
+            tokio::time::sleep(Duration::from_millis(after_ms)).await;
+            if matches!(answer, Answer::Break { .. }) {
+                broken.store(true, Ordering::SeqCst);
+            }
+            if broken.load(Ordering::SeqCst) {
+                met_broken.lock().unwrap().push((block, value));
+                if matches!(answer, Answer::Break { panics: true, .. }) {
+                    panic!("forced: the store is broken");
+                }
+                return Err(anyhow::anyhow!("the store is broken"));
+            }
             match answer {
-                Answer::Accept { after_ms } => {
-                    tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                Answer::Accept { .. } => {
                     let mut stored = stored.lock().unwrap();
                     let typed = value.chars().filter(|c| !before.contains(*c));
                     stored.entry(block).or_default().extend(typed);
                     Ok(OpOutcome::proven(None))
                 }
-                Answer::Refuse { after_ms } => {
-                    tokio::time::sleep(Duration::from_millis(after_ms)).await;
-                    Err(anyhow::anyhow!("the store refuses"))
-                }
-                Answer::Never => std::future::pending().await,
+                Answer::Refuse { .. } => Err(anyhow::anyhow!("the store refuses")),
+                Answer::Never | Answer::Break { .. } => unreachable!("answered above"),
             }
         }
         .boxed()
@@ -233,23 +288,42 @@ fn session_over(dir: &Path, store: Store) -> (fluxdi::Injector, Arc<FrontendSess
             Vec::<FocusRoot>::new(),
         ))
     })) as Arc<dyn BlockQuerySource>;
-    let session = Arc::new(holon_app::from_block_query_source(
-        source,
+    let config = HolonConfig {
+        db_path: Some(dir.join("holon.db")),
+        ..Default::default()
+    };
+    let disclosure = BootDisclosure::new(PlatformCapabilities::current());
+    disclosure.performed(BootStep::ThemeAndPreferences);
+    disclosure.performed(BootStep::PublishErrorTracker);
+    let broken = Arc::clone(&store.broken);
+    let mut parts = SessionParts::with_capabilities(
+        None,
+        Arc::clone(&source),
         Some(Arc::new(store)),
-        holon_profiles::create_default_registry().expect("the default types"),
-        &shutdown,
-        Arc::new(holon_conditions::ConditionBus::new()),
-    ));
+        Arc::new(holon_loro_wiring::loro_ui_watcher::LoroUiWatcher::new(
+            Arc::clone(&source),
+        )),
+        holon_loro_wiring::loro_ui_watcher::build_turso_free_profile_resolver(
+            source,
+            holon_profiles::create_default_registry().expect("the default types"),
+            &shutdown,
+            Arc::new(holon_conditions::ConditionBus::new()),
+        ),
+        holon_api::link_parser::LinkTargetClassifier::default(),
+        disclosure.finish(),
+    );
+    parts.holon_config = config.clone();
+    parts.config_dir = dir.to_path_buf();
+    parts.store_broken =
+        Arc::new(move || std::future::ready(broken.load(Ordering::SeqCst)).boxed());
+    let session = Arc::new(FrontendSession::from_parts(parts));
     injector.provide::<holon_api::lifecycle::SessionShutdown>(Provider::root(move |_| {
         Arc::clone(&shutdown)
     }));
     injector.provide::<holon::di::StorageSelector>(Provider::root(|_| {
         Arc::new(holon::di::StorageSelector::LoroMemory)
     }));
-    let config = Arc::new(HolonConfig {
-        db_path: Some(dir.join("holon.db")),
-        ..Default::default()
-    });
+    let config = Arc::new(config);
     injector.provide::<HolonConfig>(Provider::root(move |_| Arc::clone(&config)));
     let config_dir = Arc::new(holon_app::ConfigDir(dir.to_path_buf()));
     injector.provide::<holon_app::ConfigDir>(Provider::root(move |_| Arc::clone(&config_dir)));
@@ -303,12 +377,15 @@ async fn check(sessions: [Session; 2]) {
             .iter()
             .chain([&script.rest])
             .all(|answer| matches!(answer, Answer::Accept { after_ms } if *after_ms <= 1_000));
+        let met_broken: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let (injector, session) = session_over(
             dir.path(),
             Store {
                 stored: Arc::clone(&stored),
                 answers: Mutex::new(script.answers.into()),
                 rest: script.rest,
+                broken: Arc::default(),
+                met_broken: Arc::clone(&met_broken),
             },
         );
         let mut on_screen = stored.lock().unwrap().clone();
@@ -322,6 +399,17 @@ async fn check(sessions: [Session; 2]) {
             tokio::spawn(type_text(&session, &block, &before, text));
             typed.push((block, letter));
             tokio::time::sleep(Duration::from_millis(key.then_wait_ms)).await;
+        }
+
+        let at_once = unsaved_texts(&file);
+        for (block, text) in met_broken.lock().unwrap().iter() {
+            assert!(
+                at_once[earlier.len()..]
+                    .iter()
+                    .any(|kept| kept.block == *block && kept.value == *text),
+                "the broken store did not take {text} of {block}, and before the quit the file \
+                 has only {at_once:?}"
+            );
         }
 
         let had_file = file.exists();
@@ -352,6 +440,13 @@ async fn check(sessions: [Session; 2]) {
             Some(&earlier[..]),
             "the texts of an earlier quit stay"
         );
+        let last_kept = |block: &str| {
+            kept[earlier.len()..]
+                .iter()
+                .rev()
+                .find(|text| text.block == block)
+                .map(|text| &text.value)
+        };
         let missing: Vec<&(String, char)> = typed
             .iter()
             .filter(|(block, letter)| {
@@ -360,9 +455,14 @@ async fn check(sessions: [Session; 2]) {
                     .is_some_and(|text| text.contains(*letter))
             })
             .collect();
-        if script.file_blocked && !missing.is_empty() {
+        // Text for a broken store can be in the file since before the block.
+        let nowhere: Vec<&&(String, char)> = missing
+            .iter()
+            .filter(|(block, _)| last_kept(block) != Some(&on_screen[block]))
+            .collect();
+        if script.file_blocked && !nowhere.is_empty() {
             let error = format!("{:#}", closed.expect_err("text is lost without an error"));
-            for (block, _) in missing {
+            for (block, _) in nowhere {
                 assert!(
                     error.contains(&on_screen[block]) && error.contains(UNSAVED_FILE),
                     "the error does not have the text of {block}: {error}"
@@ -374,12 +474,8 @@ async fn check(sessions: [Session; 2]) {
             closed.expect("the quit keeps the text, so it succeeds");
         }
         for (block, letter) in missing {
-            let last = kept[earlier.len()..]
-                .iter()
-                .rev()
-                .find(|t| t.block == *block);
             assert_eq!(
-                last.map(|text| &text.value),
+                last_kept(block),
                 Some(&on_screen[block]),
                 "{letter} of {block} is not in the store, and the whole text is not in the file"
             );

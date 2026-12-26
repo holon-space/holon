@@ -396,6 +396,7 @@ impl<K, P, O> Turn<K, P, O> {
 
 mod queue;
 pub mod unsaved_text;
+pub use queue::StoreBroken;
 pub use queue::TypedNotice;
 pub(crate) use queue::WriteQueue;
 

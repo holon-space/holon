@@ -324,10 +324,17 @@ impl ProfileResolving for NoProfiles {
 }
 
 fn build_engine(store: &Arc<Mutex<Store>>) -> Arc<ReactiveEngine> {
+    build_engine_with(store, |_| {})
+}
+
+fn build_engine_with(
+    store: &Arc<Mutex<Store>>,
+    change: impl FnOnce(&mut holon_frontend::SessionParts),
+) -> Arc<ReactiveEngine> {
     let disclosure = BootDisclosure::new(PlatformCapabilities::current());
     disclosure.performed(BootStep::ThemeAndPreferences);
     disclosure.performed(BootStep::PublishErrorTracker);
-    let parts = holon_frontend::SessionParts::with_capabilities(
+    let mut parts = holon_frontend::SessionParts::with_capabilities(
         None,
         Arc::new(NoBlocks),
         Some(Arc::new(StoreEngine(store.clone()))),
@@ -336,6 +343,7 @@ fn build_engine(store: &Arc<Mutex<Store>>) -> Arc<ReactiveEngine> {
         holon_api::link_parser::LinkTargetClassifier::default(),
         disclosure.finish(),
     );
+    change(&mut parts);
     Arc::new(ReactiveEngine::new(
         Arc::new(holon_frontend::FrontendSession::from_parts(parts)),
         tokio::runtime::Handle::current(),
@@ -947,4 +955,71 @@ fn typed_letters_reach_the_store_once_or_the_person_is_told() {
         seen.iter().all(|n| *n > 20),
         "too few cases of a kind: {seen:?}"
     );
+}
+
+/// Not a PBT: these are all cases. What the person sees and the file has after
+/// one key, for each failure of the store, broken or not, with a file that can
+/// be written or not.
+#[tokio::test(start_paused = true)]
+async fn text_for_a_broken_store_is_in_the_file_and_the_notice_says_so() {
+    let failures = [
+        Answer::Refuse,
+        Answer::FailBefore,
+        Answer::FailAfter,
+        Answer::Panic,
+        Answer::PanicAfter,
+    ];
+    for (answer, broken, blocked) in failures.into_iter().flat_map(|answer| {
+        [(false, false), (false, true), (true, false), (true, true)]
+            .map(|(broken, blocked)| (answer, broken, blocked))
+    }) {
+        let case = format!("{answer:?} broken={broken} blocked={blocked}");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("holon.unsaved-text.jsonl");
+        if blocked {
+            std::fs::create_dir(&file).unwrap();
+        }
+        let store = Arc::new(Mutex::new(Store::default()));
+        let engine = build_engine_with(&store, |parts| {
+            parts.config_dir = dir.path().to_path_buf();
+            parts.store_broken = Arc::new(move || std::future::ready(broken).boxed());
+        });
+        let notices: Arc<Mutex<Vec<String>>> = Arc::default();
+        let shown = notices.clone();
+        engine
+            .ui_state()
+            .set_op_failure_sink(Arc::new(move |text| shown.lock().unwrap().push(text)));
+        dispatch_text_change(
+            &mut editor(0).lock().unwrap(),
+            engine.as_ref(),
+            "typed text",
+        )
+        .unwrap();
+        idle().await;
+        let (_, waiting) = store.lock().unwrap().waiting.remove(0);
+        assert!(waiting.send(answer).is_ok(), "{case}: the store was asked");
+        idle().await;
+
+        let notices = notices.lock().unwrap().clone();
+        let about_file: Vec<&String> = notices
+            .iter()
+            .filter(|n| n.contains("typed text") && n.contains(&file.display().to_string()))
+            .collect();
+        assert_eq!(about_file.len(), usize::from(broken), "{case}: {notices:?}");
+        if let [notice] = about_file[..] {
+            assert_eq!(
+                notice.contains("Copy this text"),
+                blocked,
+                "{case}: {notice}"
+            );
+        }
+        let kept = file
+            .is_file()
+            .then(|| std::fs::read_to_string(&file).unwrap());
+        assert_eq!(
+            kept.is_some_and(|kept| kept.contains("typed text")),
+            broken && !blocked,
+            "{case}"
+        );
+    }
 }
