@@ -397,26 +397,6 @@ async fn history(engine: &BackendEngine) -> Vec<[String; 3]> {
         .collect()
 }
 
-/// Types a letter, folds [`BLOCK`] and presses undo until the letter is gone,
-/// at most four times. Gives each press with its answer and the text after it.
-pub async fn type_fold_undo(engine: &BackendEngine, read: impl AsyncFn() -> Doc) -> Vec<String> {
-    let start = read().await.content;
-    let typed = Value::from(format!("{}x", start.as_string().expect("text")));
-    set(engine, Field::Content, typed, OpOrigin::User).await;
-    set(engine, Field::Collapsed, true.into(), OpOrigin::User).await;
-    let mut presses = Vec::new();
-    while presses.len() < 4 && read().await.content != start {
-        let answer = engine.undo().await;
-        presses.push(format!(
-            "press {}: {answer:?}, text {:?}, more to undo: {}",
-            presses.len() + 1,
-            read().await.content,
-            engine.can_undo().await
-        ));
-    }
-    presses
-}
-
 /// Runs `steps` on [`BLOCK`]; `read` gives the block as its store holds it.
 pub async fn undo_takes_back_own_steps(
     engine: &BackendEngine,

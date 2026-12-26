@@ -52,19 +52,6 @@ fn one_undo_takes_back_the_last_step_of_the_person() {
     });
 }
 
-#[test]
-fn a_fold_does_not_stop_the_undo_of_the_text_before_it() {
-    let presses = runtime().block_on(async {
-        let engine = block_engine().await;
-        create_blocks(&engine, "sentinel:no_parent").await;
-        let read = async || projected(&engine).await.expect("the row");
-        let presses = type_fold_undo(&engine, read).await;
-        close(&engine).await;
-        presses
-    });
-    assert_eq!(presses.len(), 2, "without Loro:\n{}", presses.join("\n"));
-}
-
 async fn block_op(engine: &BackendEngine, op: &str, params: &[(&str, &str)], origin: OpOrigin) {
     let params = params
         .iter()

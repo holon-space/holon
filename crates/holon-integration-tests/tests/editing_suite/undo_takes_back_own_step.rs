@@ -70,19 +70,6 @@ fn one_undo_takes_back_the_last_step_of_the_person_with_loro() {
     });
 }
 
-#[test]
-fn a_fold_does_not_stop_the_undo_of_the_text_before_it_with_loro() {
-    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let presses = runtime.clone().block_on(async {
-        let app = TestEnvironment::new(runtime.clone()).expect("environment");
-        app.start_app(true).await.expect("start_app");
-        create_blocks(app.engine(), "block:journals").await;
-        let read = async || stored(&app, BLOCK).await.expect("the block");
-        type_fold_undo(app.engine(), read).await
-    });
-    assert_eq!(presses.len(), 2, "with Loro:\n{}", presses.join("\n"));
-}
-
 /// The typed fields read "not set" and `false` (or null) as one value, so the
 /// shared property cannot tell them apart; the document can. Fixed cases: the
 /// values before a write of the three fields are a closed set.

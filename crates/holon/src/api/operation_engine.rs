@@ -5938,16 +5938,35 @@ mod instantiate_template_tests {
                 (None, UndoOutcome::Applied) => {}
                 (Some(_), UndoOutcome::StaleDropped { reason }) => {
                     let past = leg.past();
-                    let words = if done == 0 {
+                    let mut names = match leg {
+                        HistoryLeg::Undo => vec!["\"Delete\""; parts],
+                        HistoryLeg::Redo => vec!["\"Create\""; parts],
+                    };
+                    match failure {
+                        Some((at, Failure::AtPart)) => names[at] = "\"Rewrite Link Resolution\"",
+                        Some((at, Failure::Refused)) => names[at] = "\"Delete\"",
+                        Some((_, Failure::Unreadable)) | None => {}
+                    }
+                    // A step is named by its first forward part.
+                    let step = match leg {
+                        HistoryLeg::Undo => "\"Create\"",
+                        HistoryLeg::Redo => names[0],
+                    };
+                    let halves = if done == 0 {
                         format!("no part of it was {past}")
                     } else {
-                        format!("; not {past}: ")
+                        let (first, rest) = names.split_at(done);
+                        format!(
+                            "{past}: {}; not {past}: {}",
+                            first.join(", "),
+                            rest.join(", ")
+                        )
                     };
-                    assert!(reason.contains(&words), "step {k} of {steps:?}: {reason}");
-                    if let Some((_, Failure::Unreadable)) = failure {
-                        let named = reason.starts_with("\"Create\" failed; ");
-                        assert!(named, "step {k} of {steps:?}: {reason}");
-                    }
+                    let notice = format!("{step} failed; {halves}; cause: ");
+                    assert!(
+                        reason.starts_with(&notice),
+                        "step {k} of {steps:?}: {reason}\nwanted: {notice}"
+                    );
                 }
                 (_, other) => panic!("step {k} of {steps:?} gives {other:?}"),
             }
