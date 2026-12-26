@@ -580,9 +580,41 @@ pub struct DevicePairing {
     swap_hold: std::sync::Mutex<Option<SwapHold>>,
 }
 
-/// Tells a test that the backup is made, and waits for the test to go on.
+/// The places of an exchange that a test can stop it at, in their order.
+#[cfg(feature = "test-helpers")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapPlace {
+    /// The marker is written, and the store is as it was.
+    Marked,
+    /// The backup is made, and the live document still holds the old blocks.
+    Saved,
+    /// The live document is empty.
+    Wiped,
+    /// The live document holds the owner's blocks only.
+    Adopted,
+    /// The own text is back, and the file of the store does not hold it yet.
+    Reimported,
+    /// The pairing is recorded, and the marker is still there.
+    Recorded,
+}
+
+#[cfg(feature = "test-helpers")]
+impl SwapPlace {
+    pub const ALL: [Self; 6] = [
+        Self::Marked,
+        Self::Saved,
+        Self::Wiped,
+        Self::Adopted,
+        Self::Reimported,
+        Self::Recorded,
+    ];
+}
+
+/// Tells a test that the exchange is at the place, and waits for the test to go
+/// on.
 #[cfg(feature = "test-helpers")]
 type SwapHold = (
+    SwapPlace,
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
@@ -610,19 +642,33 @@ impl DevicePairing {
         }
     }
 
-    /// Stops the next exchange between its backup and its wipe: the receiver
-    /// hears that it is there, the sender lets it go on.
+    /// Stops the next exchange at `place`: the receiver hears that it is there,
+    /// the sender lets it go on.
     #[cfg(feature = "test-helpers")]
     pub fn hold_next_swap(
         &self,
+        place: SwapPlace,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let (at_wipe, reached) = tokio::sync::oneshot::channel();
+        let (arrived, reached) = tokio::sync::oneshot::channel();
         let (go_on, released) = tokio::sync::oneshot::channel();
-        *self.swap_hold.lock().unwrap() = Some((at_wipe, released));
+        *self.swap_hold.lock().unwrap() = Some((place, arrived, released));
         (reached, go_on)
+    }
+
+    #[cfg(feature = "test-helpers")]
+    async fn at_place(&self, place: SwapPlace) {
+        let hold = self
+            .swap_hold
+            .lock()
+            .unwrap()
+            .take_if(|(at, ..)| *at == place);
+        if let Some((_, arrived, released)) = hold {
+            arrived.send(()).expect("the test waits for the place");
+            released.await.expect("the test lets the exchange go on");
+        }
     }
 
     /// Drive the SQL projection to the tree's current state.
@@ -935,6 +981,8 @@ impl DevicePairing {
         })?;
         self.wipe_global_tree().await?;
         self.flush_projection("wipe").await?;
+        #[cfg(feature = "test-helpers")]
+        self.at_place(SwapPlace::Wiped).await;
 
         let doc = self.store.get_doc(DocScope::Global).await?;
         doc.with_write(WriteOrigin::DevicePairing, |txn| {
@@ -1170,6 +1218,8 @@ impl DevicePairing {
             started_at: copy.stamp.clone(),
         };
         crate::pairing_swap::write_marker(&store_dir, &marker)?;
+        #[cfg(feature = "test-helpers")]
+        self.at_place(SwapPlace::Marked).await;
 
         self.store
             .replace_global_files(|dir| {
@@ -1180,17 +1230,15 @@ impl DevicePairing {
             .context("archiving this device's global document for the owner's")?;
 
         #[cfg(feature = "test-helpers")]
-        {
-            let hold = self.swap_hold.lock().unwrap().take();
-            if let Some((at_wipe, released)) = hold {
-                at_wipe.send(()).expect("the test waits for the backup");
-                released.await.expect("the test lets the exchange go on");
-            }
-        }
+        self.at_place(SwapPlace::Saved).await;
 
         self.adopt_staged_document(&copy.doc).await?;
+        #[cfg(feature = "test-helpers")]
+        self.at_place(SwapPlace::Adopted).await;
         self.store.peer_versions()?.merge_from(&copy.versions)?;
         let reimported = self.reimport_from_archive(&marker.archive).await?;
+        #[cfg(feature = "test-helpers")]
+        self.at_place(SwapPlace::Reimported).await;
 
         self.store
             .save_all()
@@ -1205,6 +1253,8 @@ impl DevicePairing {
                 archive: marker.archive.clone(),
             },
         )?;
+        #[cfg(feature = "test-helpers")]
+        self.at_place(SwapPlace::Recorded).await;
         crate::pairing_swap::remove_marker(&store_dir)?;
 
         self.disclose(&marker.archive, &reimported);

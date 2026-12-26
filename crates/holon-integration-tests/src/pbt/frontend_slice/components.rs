@@ -2194,7 +2194,7 @@ impl HeadlessFrontendComponent {
     /// spawned `post_ready_work` task, so callers that settle after a write get
     /// the resolved signal by then. Mirrors `TestEnvironment`'s
     /// `org_sync_idle` latch.
-    pub(crate) fn org_idle_signal(&self) -> Option<Arc<holon_orgmode::OrgSyncIdleSignal>> {
+    pub fn org_idle_signal(&self) -> Option<Arc<holon_orgmode::OrgSyncIdleSignal>> {
         self.injector()
             .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
             .ok() // ALLOW(ok): optional DI service — absent when org file-sync is disabled

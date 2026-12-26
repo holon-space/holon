@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,13 +11,16 @@ use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::JoinEnd;
 use holon_api::Value;
+use holon_filesystem::FileSystem as _;
 use holon_frontend::FrontendSession;
 use holon_integration_tests::pbt::composed::builder::ComposedSut;
 use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
+use holon_integration_tests::pbt::frontend_slice::HeadlessFrontendComponent;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_loro::LoroDocumentStore;
 use holon_loro::device_pairing_op::DevicePairing;
 use holon_loro::device_pairing_op::PairingInvite;
+use holon_loro::device_pairing_op::SwapPlace;
 use holon_loro::loro_document_store::DocScope;
 use holon_loro::pairing_swap;
 use holon_orgmode::models::OrgBlockExt;
@@ -31,6 +35,9 @@ use tokio::task::JoinHandle;
 const LIMIT: Duration = Duration::from_secs(20);
 
 const PAGE: &str = "join-page";
+
+/// The block that only a change of the page's file changes.
+const IN_FILE: &str = "join-file";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -127,6 +134,7 @@ struct Joiner {
     session: Arc<FrontendSession>,
     store: LoroDocumentStore,
     pairing: Arc<DevicePairing>,
+    frontend: Arc<HeadlessFrontendComponent>,
 }
 
 /// Two devices with an invite over a held link: `open` lets the copy go on.
@@ -189,6 +197,42 @@ impl Joiner {
             }
             Action::Delete => self.run("block", "delete", &[("id", text(uri(id)))]).await,
         }
+    }
+
+    /// The file of the page, once it holds `text`.
+    async fn page_file(&self, text: &str) -> (PathBuf, String) {
+        let found = async {
+            loop {
+                for (path, id) in self.frontend.disk_org_files().await {
+                    if id.as_deref() == Some(PAGE) {
+                        let org = self.frontend.org_fs().read_to_string(&path).await;
+                        let org = org.expect("the file of the page");
+                        if org.contains(text) {
+                            return (path, org);
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(LIMIT, found)
+            .await
+            .unwrap_or_else(|_| panic!("the page's file never held `{text}`"))
+    }
+
+    /// Changes the page's file as another program does; the answer is the
+    /// number of this change.
+    async fn change_file(&self) -> u64 {
+        let (path, org) = self.page_file("* join-file").await;
+        let org = org.replace("* join-file", "* changed in the file");
+        let fs = self.frontend.org_fs();
+        fs.write(&path, org.as_bytes()).await.expect("the write");
+        fs.last_change_seq()
+    }
+
+    async fn read_in(&self, change: u64, limit: Duration) -> bool {
+        let sync = self.frontend.org_idle_signal().expect("a file sync");
+        sync.wait_for_change_seq(change, limit).await
     }
 
     async fn seen(&self, id: &str) -> Seen {
@@ -264,8 +308,16 @@ async fn rig() -> Rig {
         session: bundle.session.clone().expect("a session"),
         store: frontend.loro_doc_store().expect("a Loro store"),
         pairing: frontend.device_pairing().expect("the device ops"),
+        frontend: frontend.clone(),
     };
-    for id in [PAGE, "join-edit", "join-toggle", "join-undo", "join-delete"] {
+    for id in [
+        PAGE,
+        "join-edit",
+        "join-toggle",
+        "join-undo",
+        "join-delete",
+        IN_FILE,
+    ] {
         let mut params = vec![
             ("id", text(uri(id))),
             ("content", text(id)),
@@ -401,39 +453,60 @@ fn an_action_beside_a_join_ends_and_is_kept() {
     .unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// Fixed, because it holds the one place where the old store is saved and not
-/// yet emptied.
+/// Every place of the exchange, so nothing is left to draw. A person types, and
+/// another program changes the page's file, while the exchange stands there.
 #[test]
-fn an_edit_between_the_backup_and_the_wipe_is_kept() {
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    runtime.block_on(async {
-        let rig = rig().await;
-        let (reached, go_on) = rig.joiner.pairing.hold_next_swap();
-        rig.open.send_replace(true);
-        let join = rig.joiner.join(&rig.invite);
-        tokio::time::timeout(Duration::from_secs(60), reached)
-            .await
-            .expect("the exchange begins within 60 s")
-            .expect("the backup is made");
+fn an_edit_inside_the_exchange_is_kept() {
+    let mut lost = Vec::new();
+    for place in SwapPlace::ALL {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        lost.extend(runtime.block_on(edits_lost_at(place)));
+    }
+    assert!(lost.is_empty(), "lost edits:\n{}", lost.join("\n"));
+}
 
-        let edit = Action::Edit;
-        let write = rig.joiner.act(edit);
-        tokio::pin!(write);
-        // It ends here only when nothing makes it wait for the exchange.
-        let early = tokio::time::timeout(Duration::from_secs(2), &mut write).await;
-        go_on.send(()).expect("the exchange waits");
-        match early {
-            Ok(done) => done,
-            Err(_) => write.await,
+async fn edits_lost_at(place: SwapPlace) -> Vec<String> {
+    let rig = rig().await;
+    let joiner = &rig.joiner;
+    joiner.page_file("* join-file").await;
+    let (reached, go_on) = joiner.pairing.hold_next_swap(place);
+    rig.open.send_replace(true);
+    let join = joiner.join(&rig.invite);
+    tokio::time::timeout(Duration::from_secs(60), reached)
+        .await
+        .expect("the exchange comes to its place within 60 s")
+        .expect("the exchange goes on to its place");
+
+    let edit = Action::Edit;
+    let change = joiner.change_file().await;
+    let write = joiner.act(edit);
+    tokio::pin!(write);
+    // Both end here only when nothing makes them wait for the exchange.
+    let limit = Duration::from_secs(1);
+    let (early, _) = tokio::join!(
+        tokio::time::timeout(limit, &mut write),
+        joiner.read_in(change, limit),
+    );
+    go_on.send(()).expect("the exchange waits");
+    match early {
+        Ok(done) => done,
+        Err(_) => write.await,
+    }
+    .expect("the edit");
+    joiner.settle().await;
+    join.await.expect("the join's task").expect("the join");
+    assert!(joiner.read_in(change, LIMIT).await, "{place:?}: not read");
+
+    let mut lost = Vec::new();
+    for (id, text) in [(edit.target(), "changed"), (IN_FILE, "changed in the file")] {
+        let seen = joiner.seen(id).await;
+        if seen != Some((text.to_string(), None)) {
+            lost.push(format!("{place:?}: `{id}` is {seen:?}, not `{text}`"));
         }
-        .expect("the edit");
-        rig.joiner.settle().await;
-        join.await.expect("the join's task").expect("the join");
-
-        assert_eq!(
-            rig.joiner.seen(edit.target()).await,
-            expected(edit.target(), &[edit]),
-            "the edit between the backup and the wipe"
-        );
-    });
+    }
+    if lost.is_empty() {
+        joiner.page_file("* changed\n").await;
+        joiner.page_file("* changed in the file").await;
+    }
+    lost
 }
