@@ -257,3 +257,6 @@ known-reds-gating-seed	scripts/known-reds-property-checks.py
 known-reds-gating-seed	scripts/test-known-reds-property-checks.py
 gate-run	scripts/gate-run.py
 gate-run	scripts/test-gate-run.py
+gate-run-trouble	scripts/gate-run.py
+gate-run-trouble	scripts/test-gate-run-trouble.py
+gate-run-trouble	scripts/test-gate-run.py
