@@ -39,6 +39,7 @@ pub const PAIRING_JOIN: &str = "pairing-join";
 pub const PAIRING_CONFIRM_ADOPT: &str = "pairing-confirm-adopt";
 pub const PAIRING_DISMISS: &str = "pairing-dismiss";
 pub const PAIRING_STATUS: &str = "pairing-status";
+pub const PAIRING_COPYING: &str = "pairing-copying";
 
 const NO_INVITE: &str =
     "The field holds no invite: paste or type the invite the other device shows.";
@@ -47,6 +48,7 @@ const CONFIRM_TEXT: &str = "Join this device to the other device's store? This d
                             undone.";
 const PAIRED: &str = "Paired: this device now holds the other device's store; its own content \
                       was archived and re-imported.";
+const COPYING: &str = "The copy from the other device goes on. A large store takes some minutes.";
 const WITHDRAWN: &str = "The offer is withdrawn; its invite no longer pairs anyone.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +73,8 @@ pub struct PairingUiState {
     /// The trimmed invite a Confirm adopt dispatches; set by Paste or Join.
     asked: Option<String>,
     status: Option<String>,
+    /// The joins that have not ended yet.
+    joins: usize,
     focus: HashMap<&'static str, FocusHandle>,
     /// The section's focus trap: Tab cycles through its controls once Settings
     /// focused it on open.
@@ -119,6 +123,7 @@ impl PairingUiState {
             field,
             asked: None,
             status: None,
+            joins: 0,
             focus,
             section_focus: cx.focus_handle(),
             _field_changes: field_changes,
@@ -206,7 +211,9 @@ impl PairingUiState {
                     .expect("Confirm adopt is painted only after an ask");
                 self.status = None;
                 let params = HashMap::from([("invite".to_string(), Value::String(invite))]);
+                self.joins += 1;
                 self.dispatch_device_op("pair_with_owner", params, cx, |this, result, cx| {
+                    this.joins -= 1;
                     match result {
                         Ok(_) => {
                             this.status = Some(PAIRED.into());
@@ -481,6 +488,22 @@ pub fn render_devices_section(
         })
         .child(offer_side)
         .child(join_side);
+    if s.joins > 0 {
+        section = section.child(
+            TransparentTracker::new(
+                PAIRING_COPYING.to_string(),
+                "pairing_copying",
+                bounds.clone(),
+                div()
+                    .text_size(px(12.0))
+                    .whitespace_normal()
+                    .child(COPYING)
+                    .into_any_element(),
+            )
+            .with_displayed_text(COPYING)
+            .into_any_element(),
+        );
+    }
     if let Some(status) = &s.status {
         section = section.child(
             TransparentTracker::new(

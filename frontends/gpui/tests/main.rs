@@ -78,6 +78,7 @@ mod nested_page_chevron_gate;
 mod nested_page_real_engine;
 mod overlay_sidebar_dismisses_windowed;
 mod pairing_conflict_badge_windowed;
+mod pairing_copy_line_windowed;
 mod pairing_deferred_reimport_windowed;
 mod pairing_entry_windowed;
 mod pairing_toast_fits_the_window_windowed;
