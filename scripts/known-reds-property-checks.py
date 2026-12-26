@@ -3,11 +3,13 @@
 
 Run: `python3 scripts/known-reds-property-checks.py` (SEED=<s> replays a draw, CLASSIFIER=<script> names the
 classifier under test). Without SEED, every driver runs with GATE_SEED. The first line names the gating seed and the
-draw counts. Exit 1 when any driver fails, after printing its output.
+draw counts. Exit 1 when any driver fails, after printing its output. In each driver the classifier's first parse of a
+registry is real and later ones replay it (scripts/known-reds-replay/python3).
 """
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,7 +29,9 @@ COUNTS = f"{CLASSIFIER_CASES} classifier cases, {SIBLING_CASES} per sibling"
 
 def run(driver, extra, seed):
     start = time.monotonic()
-    r = subprocess.run(["python3", str(SCRIPTS / f"test-known-reds-{driver}.py")], env={**os.environ, "SEED": str(seed), **extra}, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory() as kept:
+        replay = {"PATH": f"{SCRIPTS / 'known-reds-replay'}:{os.environ['PATH']}", "KNOWN_REDS_KEPT": kept, "KNOWN_REDS_PYTHON3": sys.executable}
+        r = subprocess.run([sys.executable, str(SCRIPTS / f"test-known-reds-{driver}.py")], env={**os.environ, **replay, "SEED": str(seed), **extra}, capture_output=True, text=True)
     return driver, r.returncode, time.monotonic() - start, r.stdout + r.stderr
 
 
