@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::TestApp;
+use holon_app::BootError;
 use holon_gpui::running_session::RunningSession;
 use holon_gpui::running_session::SessionSlot;
 use holon_mcp::server::InteractionCommand;
@@ -36,7 +37,7 @@ const BLOCKS: [&str; 2] = ["block:g-one", "block:g-two"];
 const WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug)]
-enum EndAfter {
+pub(crate) enum EndAfter {
     Key,
     Frame,
     Rest,
@@ -154,14 +155,26 @@ fn fixed_cases() -> [Vec<WindowDraw>; 2] {
     ]
 }
 
-struct Vault {
+pub(crate) struct Vault {
     _dir: tempfile::TempDir,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
-fn boot(slot: &'static SessionSlot<RunningSession>) -> (Vault, Arc<RunningSession>) {
+pub(crate) fn boot(slot: &'static SessionSlot<RunningSession>) -> (Vault, Arc<RunningSession>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+    seed(&root);
+    let running = futures::executor::block_on(slot.join_or_boot({
+        let root = root.clone();
+        move || boot_in(&root)
+    }))
+    .unwrap_or_else(|e| panic!("boot the session: {e}"));
+    let root = root.join("vault");
+    (Vault { _dir: dir, root }, running)
+}
+
+/// The vault and the config of a first start below `root`.
+pub(crate) fn seed(root: &Path) {
     let vault = root.join("vault");
     let config = root.join("config");
     std::fs::create_dir_all(&vault).expect("vault");
@@ -176,22 +189,18 @@ fn boot(slot: &'static SessionSlot<RunningSession>) -> (Vault, Arc<RunningSessio
     ] {
         std::fs::write(vault.join(name), body).expect("seed");
     }
-    let db = root.join("db").join("holon.db");
-    let vault_for_boot = vault.clone();
-    let running = futures::executor::block_on(slot.join_or_boot(move || {
-        holon_gpui::running_session::boot_session(Some(db), Some(vault_for_boot), config)
-    }))
-    .unwrap_or_else(|e| panic!("boot the session: {e}"));
-    (
-        Vault {
-            _dir: dir,
-            root: vault,
-        },
-        running,
+}
+
+/// A start of Holon on what lies below `root`.
+pub(crate) fn boot_in(root: &Path) -> Result<RunningSession, BootError> {
+    holon_gpui::running_session::boot_session(
+        Some(root.join("db").join("holon.db")),
+        Some(root.join("vault")),
+        root.join("config"),
     )
 }
 
-fn open(running: &RunningSession) -> TestApp {
+pub(crate) fn open(running: &RunningSession) -> TestApp {
     let mut app = TestApp::with_text_system_and_assets(
         gpui_platform::current_text_system(),
         Arc::new(()) as Arc<dyn AssetSource>,
@@ -216,7 +225,7 @@ fn pump(app: &mut TestApp, rt: &tokio::runtime::Handle) {
     app.run_until_parked();
 }
 
-fn wait_for(
+pub(crate) fn wait_for(
     app: &mut TestApp,
     running: &RunningSession,
     what: &str,
@@ -252,7 +261,7 @@ fn answer<T>(
 }
 
 /// Waits without a window, for a change that the session makes by itself.
-fn wait_without_window(mut done: impl FnMut() -> bool) -> bool {
+pub(crate) fn wait_without_window(mut done: impl FnMut() -> bool) -> bool {
     poll_until(HANG_DEADLINE.at_most(WAIT), || {
         done() || {
             std::thread::sleep(Duration::from_millis(50));
@@ -307,7 +316,7 @@ fn editing(running: &RunningSession, block: &str) -> bool {
         })
 }
 
-fn mcp(
+pub(crate) fn mcp(
     app: &mut TestApp,
     running: &RunningSession,
     event: InteractionEvent,
@@ -566,7 +575,7 @@ fn structural(
     Some(target)
 }
 
-fn end(mut app: TestApp, how: EndAfter, running: &RunningSession) {
+pub(crate) fn end(mut app: TestApp, how: EndAfter, running: &RunningSession) {
     match how {
         EndAfter::Key => {}
         EndAfter::Frame => app.run_until_parked(),
