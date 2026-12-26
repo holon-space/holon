@@ -371,11 +371,15 @@ impl Peer {
         })
     }
 
-    /// Quit and relaunch: checkpoint, then a fresh store over the same dir.
+    /// Quit and relaunch, twice: checkpoint, then a fresh store over the same dir.
     #[tracing::instrument(name = "restart_peer", skip_all, fields(id = self.id))]
     async fn restart(&mut self, roster: &SharedRoster) -> Result<()> {
         self.advertiser.drop_share(ROOT_CONTAINER_ID).await?;
-        self.reopen_store().await?;
+        // A sync saved in this session, and only the first save of a session
+        // trims.
+        for _ in 0..2 {
+            self.reopen_store().await?;
+        }
         self.addr = advertise(&self.store, &self.advertiser, roster).await?;
         Ok(())
     }
@@ -498,6 +502,9 @@ fn record_pairing(owner: &Peer, joiner: &Peer) -> Result<()> {
 /// production dialers do, and comes back as the dial's error.
 #[tracing::instrument(name = "sync", skip(peers, cap))]
 async fn sync(peers: &[Peer], from: usize, to: usize, cap: &CapabilitySecret) -> Result<()> {
+    // Both sides of a production round save first.
+    peers[from].store.save_all().await?;
+    peers[to].store.save_all().await?;
     let alpn = make_alpn(ALPN_PREFIX, ROOT_CONTAINER_ID);
     // A reference clone of the same doc, as the transport needs an owned
     // handle.

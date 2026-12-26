@@ -7,8 +7,10 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -43,11 +45,14 @@ use holon_net::exec::Payload;
 use iroh::EndpointAddr;
 use iroh::EndpointId;
 use iroh::SecretKey;
+use loro::LoroValue;
+use loro::Subscription;
 use loro::VersionVector;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
 const EDITS: &str = "edits";
 const BUDGET: Duration = Duration::from_secs(30);
@@ -82,6 +87,13 @@ enum Op {
     Kill {
         device: usize,
     },
+    /// The process of `device` is gone after a round whose last edit came
+    /// after the save of that round. `trims`: its peer trims before the device
+    /// is back.
+    KillUnsaved {
+        device: usize,
+        trims: bool,
+    },
     Settle,
     /// The next joining device goes one step on: the owner enrolls it, gives
     /// it the history, or it starts.
@@ -106,6 +118,7 @@ struct Running {
     net: Arc<PairedSyncNet<IrohPairedSync>>,
     addr: EndpointAddr,
     swapping: bool,
+    _at_import: Option<Subscription>,
 }
 
 impl Running {
@@ -161,6 +174,40 @@ struct Device {
     /// The version of the history the owner gave it.
     given: VersionVector,
     run: Option<Running>,
+    /// Runs at the first import of its next session.
+    at_import: Option<AtImport>,
+}
+
+/// Holds an import of one device until the process of its peer is gone, with
+/// the disk that the peer had at the import.
+struct AtImport {
+    disk: PathBuf,
+    copy: PathBuf,
+    copied: oneshot::Sender<()>,
+    gone: mpsc::Receiver<()>,
+}
+
+impl AtImport {
+    fn run(self) {
+        copy_dir(&self.disk, &self.copy).expect("copy the disk of the peer");
+        self.copied.send(()).expect("the test waits for the copy");
+        self.gone.recv().expect("the test ends the peer");
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)
+                .with_context(|| format!("copy {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn secret(device: usize) -> SecretKey {
@@ -195,7 +242,8 @@ impl Obstacle {
 
 struct World {
     devices: Vec<Device>,
-    edits: usize,
+    /// Each edit with the device that made it.
+    written: LoroValue,
     met: BTreeMap<&'static str, usize>,
 }
 
@@ -210,10 +258,11 @@ impl World {
                         port: None,
                         given: VersionVector::new(),
                         run: None,
+                        at_import: None,
                     })
                 })
                 .collect::<Result<_>>()?,
-            edits: 0,
+            written: LoroValue::Map(Default::default()),
             met: BTreeMap::new(),
         };
         world.start(0, false).await?;
@@ -266,6 +315,16 @@ impl World {
         )
         .await?;
         let engine = Arc::new(engine);
+        let at_import = device.at_import.take().map(|at| {
+            let at = std::sync::Mutex::new(Some(at));
+            engine.doc().subscribe_root(Arc::new(move |event| {
+                if event.triggered_by.is_import()
+                    && let Some(at) = at.lock().unwrap().take()
+                {
+                    at.run();
+                }
+            }))
+        });
         let swapping = boot.swapping;
         let enrolled: Vec<_> = boot.enrolled.iter().map(|p| p.to_string()).collect();
         let net = Arc::new(PairedSyncNet::start(
@@ -301,6 +360,7 @@ impl World {
             net,
             addr,
             swapping,
+            _at_import: at_import,
         });
         Ok(())
     }
@@ -343,9 +403,85 @@ impl World {
         Ok(())
     }
 
+    /// See [`Op::KillUnsaved`]. `d` has one peer, `p`.
+    async fn kill_unsaved(&mut self, d: usize, p: usize, trims: bool) -> Result<()> {
+        self.settle().await?;
+        self.stop(p).await?;
+        // Only `d` dials, so its one round is the only reason for it to save.
+        let addresses = self.devices[p].dir.path().join(ADDRESSES_FILE);
+        let mut known: Vec<EndpointAddr> = serde_json::from_slice(&std::fs::read(&addresses)?)?;
+        known.retain(|a| a.id != key(d));
+        std::fs::write(&addresses, serde_json::to_vec(&known)?)?;
+
+        self.write(d)?;
+        let saved = self.run(d).version()?;
+        let end = tokio::time::Instant::now() + BUDGET;
+        loop {
+            let (disk, _) = self.run(d).store.read_persisted(DocScope::Global).await?;
+            if disk.oplog_vv().includes_vv(&saved) {
+                break;
+            }
+            ensure!(tokio::time::Instant::now() < end, "device {d} did not save");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.write(d)?;
+        let last = self.run(d).version()?;
+
+        let copies = TempDir::new()?;
+        let copy = copies.path().join("disk");
+        let from = self.devices[d].dir.path().to_path_buf();
+        let (copied, is_copied) = oneshot::channel();
+        let (go, gone) = mpsc::channel();
+        self.devices[p].at_import = Some(AtImport {
+            disk: from.clone(),
+            copy: copy.clone(),
+            copied,
+            gone,
+        });
+        self.start(p, false).await?;
+        tokio::time::timeout(BUDGET, is_copied)
+            .await
+            .context("the last edit did not arrive")??;
+        let run = self.devices[d].run.take().expect("the device runs");
+        drop(run.net);
+        run.advertiser.close_all().await?;
+        go.send(())?;
+        self.until("the round is recorded", || {
+            let known = self.run(p).versions.known();
+            let told = known.get(&run.versions.device());
+            Ok(told.is_some_and(|told| told.includes_vv(&saved)))
+        })
+        .await?;
+        ensure!(self.run(p).version()?.includes_vv(&last));
+        std::fs::remove_dir_all(&from)?;
+        copy_dir(&copy, &from)?;
+        let disk = LoroDocumentStore::new(from);
+        let (disk, _) = disk.read_persisted(DocScope::Global).await?;
+        if !disk.oplog_vv().includes_vv(&last) {
+            self.meet("an edit went out unsaved");
+        }
+        if trims {
+            for _ in 0..2 {
+                self.stop(p).await?;
+                self.start(p, false).await?;
+                self.run(p).store.save_all().await?;
+            }
+            if self.run(p).doc.with_read(|d| Ok(d.is_shallow()))? {
+                self.meet("a trim while the peer was gone");
+            }
+        }
+        self.start(d, false).await?;
+        self.write(d)?;
+        self.first_round_again(d, p).await?;
+        self.settle().await
+    }
+
     fn write(&mut self, d: usize) -> Result<()> {
-        let edit = format!("e{}", self.edits);
-        self.edits += 1;
+        let LoroValue::Map(written) = &mut self.written else {
+            unreachable!("the edits are a map");
+        };
+        let edit = format!("e{}", written.len());
+        written.make_mut().insert(edit.clone(), (d as i64).into());
         self.run(d).doc.with_write(WriteOrigin::BlockOps, |doc| {
             doc.get_map(EDITS).insert(&edit, d as i64)?;
             Ok(())
@@ -401,6 +537,10 @@ impl World {
             let run = self.run(d);
             run.no_refusal()?;
             ensure!(run.version()? == owner, "device {d} differs from device 0");
+            let edits = run
+                .doc
+                .with_read(|doc| Ok(doc.get_map(EDITS).get_deep_value()))?;
+            ensure!(edits == self.written, "device {d} shows {edits:?}");
             if started.len() == 1 || self.pending() {
                 continue;
             }
@@ -539,25 +679,24 @@ impl World {
         Ok(())
     }
 
-    /// The owner quit before the first round with `d`, so it knows no address
-    /// to dial. No timer starts a round: `d` got through, or it says that it
-    /// did not and its next resume does.
-    async fn first_round_again(&mut self, d: usize) -> Result<()> {
-        let owner = key(0).to_string();
+    /// `d` knows the address of `p`, which does not know that of `d`. No timer
+    /// starts a round: `d` got through, or it says that it did not and its
+    /// next resume does.
+    async fn first_round_again(&mut self, d: usize, p: usize) -> Result<()> {
+        let peer = key(p).to_string();
         let run = self.run(d);
         self.until("a first round or a notice that it failed", || {
             let unreachable = run.bus.current().iter().any(|c| {
-                c.subject == owner && matches!(c.reason, ConditionKind::PeerUnreachable { .. })
+                c.subject == peer && matches!(c.reason, ConditionKind::PeerUnreachable { .. })
             });
-            Ok(unreachable || run.generation(SYNCED, &owner).is_some())
+            Ok(unreachable || run.generation(SYNCED, &peer).is_some())
         })
         .await?;
         run.net.resumed();
         self.until("a first round after a resume", || {
-            Ok(run.generation(SYNCED, &owner) == run.generation(RESUME, GLOBAL))
+            Ok(run.generation(SYNCED, &peer) == run.generation(RESUME, GLOBAL))
         })
         .await?;
-        self.meet("the owner quit before the first round");
         Ok(())
     }
 
@@ -610,7 +749,8 @@ impl World {
                     self.start(d, late).await?;
                 }
                 for p in new {
-                    self.first_round_again(p).await?;
+                    self.first_round_again(p, 0).await?;
+                    self.meet("the owner quit before the first round");
                 }
             }
             Op::Kill { device } => {
@@ -627,6 +767,16 @@ impl World {
                 .await?;
                 self.kill(d).await?;
                 self.start(d, false).await?;
+            }
+            Op::KillUnsaved { device, trims } => {
+                let started = self.started();
+                let d = started[device % started.len()];
+                let [p] = self.peers(d)[..] else {
+                    return Ok(());
+                };
+                if !self.pending() {
+                    self.kill_unsaved(d, p, trims).await?;
+                }
             }
             Op::Settle => self.settle().await?,
             Op::Join(halt) => {
@@ -712,6 +862,10 @@ fn alone(device: usize) -> Op {
     }
 }
 
+fn unsaved(device: usize, trims: bool) -> Op {
+    Op::KillUnsaved { device, trims }
+}
+
 fn fixed_cases() -> Vec<(&'static str, usize, Vec<Op>)> {
     let restart = |device| Op::Restart {
         device,
@@ -788,6 +942,16 @@ fn fixed_cases() -> Vec<(&'static str, usize, Vec<Op>)> {
             ],
         ),
         (
+            "an edit goes out unsaved, then the process is gone",
+            2,
+            vec![JOIN, JOIN, JOIN, unsaved(0, false), unsaved(1, false)],
+        ),
+        (
+            "the owner trims past an unsaved edit of a phone that is gone",
+            2,
+            vec![JOIN, JOIN, JOIN, unsaved(1, true)],
+        ),
+        (
             "the owner quits right after the phone started",
             2,
             vec![JOIN, JOIN, JOIN, restart(0), alone(0), alone(1)],
@@ -815,6 +979,7 @@ fn op() -> impl Strategy<Value = Op> {
         3 => (0..3usize, any::<bool>()).prop_map(|(device, alone)| Op::Edit { device, alone }),
         2 => (0..3usize, 1..3u8, any::<bool>()).prop_map(|(device, times, late)| Op::Restart { device, times, late }),
         1 => (0..3usize).prop_map(|device| Op::Kill { device }),
+        1 => (0..3usize, any::<bool>()).prop_map(|(device, trims)| unsaved(device, trims)),
         1 => Just(Op::Settle),
         4 => halt.prop_map(Op::Join),
     ]
@@ -859,6 +1024,8 @@ fn paired_devices_keep_in_sync_by_themselves() {
         "a swap that stopped halfway",
         "one device reached, one not",
         "a process was gone",
+        "an edit went out unsaved",
+        "a trim while the peer was gone",
         "the owner trimmed",
         "the owner quit before the first round",
     ] {
