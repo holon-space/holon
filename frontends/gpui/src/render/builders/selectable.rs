@@ -62,10 +62,11 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
     // item, `selectable(row(...))` over an empty data row) has nothing to size
     // to and may legitimately collapse; sizing it would be checking the
     // instrument, not the widget. Only non-degeneracy, not "the wrapper equals
-    // its child": the shipped profile gives the bullet `mt: 12`, and child
-    // margins are invisible to `BoundsRegistry`, so a tighter bound cannot tell
-    // a margin from a wrapper that contributed layout. The equality half of the
-    // tracked-widget contract is proven by `tests/tracked_layout_neutrality`.
+    // its child": the shipped profile gives the bullet `first_line: true`, and
+    // child margins are invisible to `BoundsRegistry`, so a tighter bound
+    // cannot tell a margin from a wrapper that contributed layout. The equality
+    // half of the tracked-widget contract is proven by
+    // `tests/tracked_layout_neutrality`.
     let expected_size = if row_id.is_some() {
         holon_frontend::size_expectation::SizeBounds::non_degenerate()
     } else {
