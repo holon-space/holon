@@ -6,8 +6,10 @@
 #![recursion_limit = "256"]
 
 use std::collections::BTreeMap;
+use std::future::poll_fn;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -53,12 +55,15 @@ use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 use tempfile::TempDir;
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 const EDITS: &str = "edits";
 const BUDGET: Duration = Duration::from_secs(30);
 /// The time that a quit of the app gives the sync.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
+/// Longer than the 30 s after which iroh ends a connection without traffic.
+const SLEEP: Duration = Duration::from_secs(35);
 
 /// What stops the first try of a joining device to end its swap.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,6 +108,12 @@ enum Op {
     QuitInRound {
         device: usize,
         after_ms: u64,
+    },
+    /// The device sleeps at the import of a round that it `dials` or serves,
+    /// and wakes up. Only in fixed cases: one sleep takes [`SLEEP`].
+    Sleep {
+        device: usize,
+        dials: bool,
     },
     Settle,
     /// The next joining device goes one step on: the owner enrolls it, gives
@@ -178,6 +189,8 @@ fn round_ended(net: &PairedSyncNet<IrohPairedSync>, peer: &str) -> bool {
 }
 
 struct Device {
+    /// The one thread of its process: a blocked one is a sleeping device.
+    process: Handle,
     dir: TempDir,
     stage: Stage,
     port: Option<u16>,
@@ -203,6 +216,16 @@ impl AtImport {
         self.copied.send(()).expect("the test waits for the copy");
         self.gone.recv().expect("the test ends the peer");
     }
+}
+
+/// Runs `work` as a part of `process`: what it spawns runs there.
+async fn within<T>(process: &Handle, work: impl Future<Output = T>) -> T {
+    let mut work = pin!(work);
+    poll_fn(|cx| {
+        let _process = process.enter();
+        work.as_mut().poll(cx)
+    })
+    .await
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
@@ -258,11 +281,13 @@ struct World {
 }
 
 impl World {
-    async fn new(devices: usize) -> Result<Self> {
+    async fn new(processes: Vec<Handle>) -> Result<Self> {
         let mut world = Self {
-            devices: (0..devices)
-                .map(|_| {
+            devices: processes
+                .into_iter()
+                .map(|process| {
                     Ok(Device {
+                        process,
                         dir: TempDir::new()?,
                         stage: Stage::Unknown,
                         port: None,
@@ -310,6 +335,11 @@ impl World {
     }
 
     async fn start(&mut self, d: usize, late: bool) -> Result<()> {
+        let process = self.devices[d].process.clone();
+        within(&process, self.boot(d, late)).await
+    }
+
+    async fn boot(&mut self, d: usize, late: bool) -> Result<()> {
         let bus = Arc::new(ConditionBus::new());
         let clock = Arc::new(SystemClock);
         let device = &mut self.devices[d];
@@ -422,12 +452,7 @@ impl World {
         self.settle().await?;
         self.stop(p).await?;
         // Only `d` dials, so its one round is the only reason for it to save.
-        let addresses = self.devices[p].dir.path().join(ADDRESSES_FILE);
-        let mut reach: serde_json::Value = serde_json::from_slice(&std::fs::read(&addresses)?)?;
-        let mut known: Vec<EndpointAddr> = serde_json::from_value(reach["peers"].take())?;
-        known.retain(|a| a.id != key(d));
-        reach["peers"] = serde_json::to_value(known)?;
-        std::fs::write(&addresses, reach.to_string())?;
+        self.forget_address(p, d)?;
 
         self.write(d)?;
         let saved = self.run(d).version()?;
@@ -492,20 +517,113 @@ impl World {
         self.settle().await
     }
 
+    /// `d`, which does not run, does not know where to dial `peer`.
+    fn forget_address(&self, d: usize, peer: usize) -> Result<()> {
+        let addresses = self.devices[d].dir.path().join(ADDRESSES_FILE);
+        let mut reach: serde_json::Value = serde_json::from_slice(&std::fs::read(&addresses)?)?;
+        let mut known: Vec<EndpointAddr> = serde_json::from_value(reach["peers"].take())?;
+        known.retain(|a| a.id != key(peer));
+        reach["peers"] = serde_json::to_value(known)?;
+        Ok(std::fs::write(&addresses, reach.to_string())?)
+    }
+
+    fn unreachable(&self, d: usize, peer: usize) -> bool {
+        let peer = key(peer).to_string();
+        self.run(d)
+            .bus
+            .current()
+            .iter()
+            .any(|c| c.subject == peer && matches!(c.reason, ConditionKind::PeerUnreachable { .. }))
+    }
+
+    /// See [`Op::Sleep`]. `d` has one peer, `p`.
+    async fn sleep(&mut self, d: usize, p: usize, dials: bool) -> Result<()> {
+        self.settle().await?;
+        if dials {
+            self.stop(p).await?;
+            self.forget_address(p, d)?;
+            // It waits in the store of `p`, so the first round imports it.
+            let store = LoroDocumentStore::new(self.devices[p].dir.path().to_path_buf());
+            let doc = store.get_doc(DocScope::Global).await?;
+            self.write_to(&doc, p)?;
+            store.save_all().await?;
+            self.write(d)?;
+        }
+        let (asleep, is_asleep) = oneshot::channel();
+        let (wake, woken) = mpsc::channel::<()>();
+        let once = std::sync::Mutex::new(Some((asleep, woken)));
+        let doc = self.run(d).engine.doc();
+        let _sleep = doc.subscribe_root(Arc::new(move |event| {
+            if event.triggered_by.is_import()
+                && let Some((asleep, woken)) = once.lock().unwrap().take()
+            {
+                asleep.send(()).expect("the test waits for the sleep");
+                woken.recv().expect("the test wakes the device");
+            }
+        }));
+        if dials {
+            self.start(p, false).await?;
+        } else {
+            self.write(p)?;
+        }
+        tokio::time::timeout(BUDGET, is_asleep)
+            .await
+            .with_context(|| format!("device {d} imported nothing"))??;
+        let awake = tokio::time::Instant::now() + SLEEP;
+        self.write(p)?;
+        let noticed = "the notice that the sleeping device is gone";
+        self.until_within(SLEEP + BUDGET, noticed, || Ok(self.unreachable(p, d)))
+            .await?;
+        while tokio::time::Instant::now() < awake {
+            ensure!(self.unreachable(p, d), "the notice went while {d} sleeps");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        wake.send(())?;
+        self.until("the edits after the sleep arrive by themselves", || {
+            let noticed = self.unreachable(p, d) || self.unreachable(d, p);
+            let equal = self.run(d).version()? == self.run(p).version()?;
+            ensure!(equal || noticed, "an edit waits and no notice says so");
+            Ok(equal && !noticed)
+        })
+        .await?;
+        self.write(d)?;
+        self.settle().await?;
+        self.meet(if dials {
+            "a sleep in a dialled round"
+        } else {
+            "a sleep in a served round"
+        });
+        Ok(())
+    }
+
     fn write(&mut self, d: usize) -> Result<()> {
+        let doc = self.run(d).doc.clone();
+        self.write_to(&doc, d)
+    }
+
+    fn write_to(&mut self, doc: &LoroDocument, d: usize) -> Result<()> {
         let LoroValue::Map(written) = &mut self.written else {
             unreachable!("the edits are a map");
         };
         let edit = format!("e{}", written.len());
         written.make_mut().insert(edit.clone(), (d as i64).into());
-        self.run(d).doc.with_write(WriteOrigin::BlockOps, |doc| {
+        doc.with_write(WriteOrigin::BlockOps, |doc| {
             doc.get_map(EDITS).insert(&edit, d as i64)?;
             Ok(())
         })
     }
 
     async fn until(&self, what: &str, done: impl Fn() -> Result<bool>) -> Result<()> {
-        let end = tokio::time::Instant::now() + BUDGET;
+        self.until_within(BUDGET, what, done).await
+    }
+
+    async fn until_within(
+        &self,
+        limit: Duration,
+        what: &str,
+        done: impl Fn() -> Result<bool>,
+    ) -> Result<()> {
+        let end = tokio::time::Instant::now() + limit;
         while !done()? {
             if tokio::time::Instant::now() > end {
                 let buses: Vec<_> = self
@@ -513,7 +631,7 @@ impl World {
                     .iter()
                     .map(|&d| (d, self.run(d).bus.current(), self.run(d).failed()))
                     .collect();
-                anyhow::bail!("not after {BUDGET:?}: {what}; conditions: {buses:?}");
+                anyhow::bail!("not after {limit:?}: {what}; conditions: {buses:?}");
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -695,17 +813,13 @@ impl World {
         Ok(())
     }
 
-    /// `d` knows the address of `p`, which does not know that of `d`. No timer
-    /// starts a round: `d` got through, or it says that it did not and its
-    /// next resume does.
+    /// `d` knows the address of `p`, which does not know that of `d`: `d` got
+    /// through, or it says that it did not and its next resume does.
     async fn first_round_again(&mut self, d: usize, p: usize) -> Result<()> {
         let peer = key(p).to_string();
         let run = self.run(d);
         self.until("a first round or a notice that it failed", || {
-            let unreachable = run.bus.current().iter().any(|c| {
-                c.subject == peer && matches!(c.reason, ConditionKind::PeerUnreachable { .. })
-            });
-            Ok(unreachable || run.generation(SYNCED, &peer).is_some())
+            Ok(self.unreachable(d, p) || run.generation(SYNCED, &peer).is_some())
         })
         .await?;
         run.net.resumed();
@@ -814,6 +928,14 @@ impl World {
                 self.settle().await?;
                 self.meet("a quit beside a round to a peer that is gone");
             }
+            Op::Sleep { device, dials } => {
+                let started = self.started();
+                let d = started[device % started.len()];
+                let [p] = self.peers(d)[..] else {
+                    return Ok(());
+                };
+                self.sleep(d, p, dials).await?;
+            }
             Op::Settle => self.settle().await?,
             Op::Join(halt) => {
                 let next = self.devices.iter().position(|d| d.stage != Stage::Started);
@@ -875,8 +997,17 @@ fn check(devices: usize, ops: &[Op]) -> Result<Met> {
         .worker_threads(4)
         .enable_all()
         .build()?;
+    let processes = (0..devices)
+        .map(|_| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let handles = processes.iter().map(|p| p.handle().clone()).collect();
     runtime.block_on(async {
-        let mut world = World::new(devices).await?;
+        let mut world = World::new(handles).await?;
         world.play(ops).await?;
         Ok(world.met)
     })
@@ -997,6 +1128,32 @@ fn fixed_cases() -> Vec<(&'static str, usize, Vec<Op>)> {
                 .fold(vec![JOIN; 3], |ops, op| [ops, vec![op]].concat()),
         ),
         (
+            "the phone sleeps in the middle of a round that it dialled",
+            2,
+            vec![
+                JOIN,
+                JOIN,
+                JOIN,
+                Op::Sleep {
+                    device: 1,
+                    dials: true,
+                },
+            ],
+        ),
+        (
+            "the phone sleeps in the middle of a round of the owner",
+            2,
+            vec![
+                JOIN,
+                JOIN,
+                JOIN,
+                Op::Sleep {
+                    device: 1,
+                    dials: false,
+                },
+            ],
+        ),
+        (
             "the owner quits right after the phone started",
             2,
             vec![JOIN, JOIN, JOIN, restart(0), alone(0), alone(1)],
@@ -1075,6 +1232,8 @@ fn paired_devices_keep_in_sync_by_themselves() {
         "an edit went out unsaved",
         "a trim while the peer was gone",
         "a quit beside a round to a peer that is gone",
+        "a sleep in a dialled round",
+        "a sleep in a served round",
         "the owner trimmed",
         "the owner quit before the first round",
     ] {
