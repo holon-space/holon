@@ -4909,6 +4909,15 @@ impl LoroBackend {
         Ok(Seen::Never)
     }
 
+    /// The value the properties map of block `id` holds under `key`, before
+    /// [`Self::get_block`] lifts it into a typed slot; `None` when it is not set.
+    pub async fn stored_property(&self, id: &str, key: &str) -> Result<Option<Value>, ApiError> {
+        self.read_placed_block(id, |tree, node, _| {
+            Ok(read_scalar_field_from_meta(&tree.get_meta(node)?, key))
+        })
+        .await
+    }
+
     /// The block at `id`, routed the way writes route, with the parent this
     /// device places it under: a placed page share's root answers its mount's
     /// parent ([`Self::placement_mount`]), as SQL does. `finish` reads more

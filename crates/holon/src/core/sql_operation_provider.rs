@@ -2827,6 +2827,14 @@ impl SqlOperationProvider {
                 .next()
                 .and_then(|mut r| r.remove("v"))
                 .unwrap_or(Value::Null);
+            let flag = holon_api::BlockWriteField::TYPED
+                .into_iter()
+                .find(|f| self.entity_name == "block" && f.as_str() == field);
+            if let Some(flag) = flag
+                && matches!(stored, Value::Integer(_))
+            {
+                return Ok(flag.parse_value(stored)?);
+            }
             return self.write_schema.typed(field, &stored);
         }
 

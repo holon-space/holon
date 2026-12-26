@@ -227,6 +227,17 @@ impl BlockWriteField {
     /// every other field's value passes through as written.
     pub const TYPED: [Self; 3] = [Self::BlockType, Self::Collapsed, Self::WidgetOnly];
 
+    /// The value `block` holds in the [`Self::TYPED`] field named `field`, in
+    /// the form [`Self::parse_value`] gives; `None` for every other field.
+    pub fn typed_value(field: &str, block: &crate::Block) -> Option<crate::Value> {
+        match field {
+            "collapsed" => Some(block.collapsed.into()),
+            "widget_only" => Some(block.widget_only.into()),
+            "block_type" => Some(block.block_type.clone().into()),
+            _ => None,
+        }
+    }
+
     /// Parse the value an intent writes into this field into its canonical
     /// stored form, refusing one the field's type cannot hold.
     pub fn parse_value(&self, value: crate::Value) -> Result<crate::Value, String> {

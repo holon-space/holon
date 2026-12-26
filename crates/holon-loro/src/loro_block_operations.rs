@@ -798,18 +798,31 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 // path), so undo of a first-time property write leaves the
                 // block genuinely property-free rather than pinning a
                 // null-valued key; a property that HELD a null inverts to that
-                // null. A block column written through this arm reports no
-                // change.
-                let old = match field {
-                    "block_type" => prior.block_type.clone().map(Value::from),
-                    _ => prior.get_property(field),
+                // null. A typed field (`BlockWriteField::TYPED`) reports its
+                // change in typed form, where "not set" reads as the default;
+                // any other block column reports none.
+                let typed = holon_api::BlockWriteField::typed_value(field, &prior);
+                let old = match typed {
+                    Some(_) => backend
+                        .stored_property(id, field)
+                        .await
+                        .map_err(|e| format!("set_field('{field}'): capture prior state: {e}"))?,
+                    None => prior.get_property(field),
                 }
                 .unwrap_or(Value::REMOVED);
                 let mut params = HashMap::new();
                 params.insert("id".to_string(), Value::String(id.to_string()));
                 params.insert("field".to_string(), Value::String(field.to_string()));
                 params.insert("value".to_string(), old.clone());
-                let changes = if holon_api::schema::BLOCK.columns().contains(&field) {
+                let changes = if let Some(before) = typed {
+                    let after = if value.is_removed() {
+                        holon_api::BlockWriteField::typed_value(field, &Block::default())
+                            .expect("the field is typed")
+                    } else {
+                        holon_api::BlockWriteField::parse(field)?.parse_value(value.clone())?
+                    };
+                    vec![FieldDelta::new(id, field, before, after)]
+                } else if holon_api::schema::BLOCK.columns().contains(&field) {
                     Vec::new()
                 } else {
                     let new = value
