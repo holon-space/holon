@@ -821,6 +821,16 @@ mod adapter {
         pub fn remove(&self, shared_tree_id: &str) -> Option<Arc<LoroDoc>> {
             self.trees.write().unwrap().remove(shared_tree_id)
         }
+
+        /// Whether a panic broke the document of a registered share for good
+        /// ([`crate::LoroDocument::is_broken`]).
+        pub fn is_broken(&self) -> bool {
+            self.trees
+                .read()
+                .unwrap()
+                .values()
+                .any(|doc| crate::doc_lock::DocLock::for_doc(doc).is_broken())
+        }
     }
 
     impl SharedTreeStore for SharedTreeSyncManager {
