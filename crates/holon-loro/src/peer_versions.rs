@@ -73,6 +73,9 @@ pub struct PeerVersions {
     path: Option<PathBuf>,
     device: u64,
     rows: Mutex<Rows>,
+    /// What this device's disk holds of the document; `None` where no store
+    /// writes it.
+    on_disk: Option<Mutex<VersionVector>>,
 }
 
 impl PeerVersions {
@@ -108,6 +111,7 @@ impl PeerVersions {
                 known,
                 unreached: ledger.unreached,
             }),
+            on_disk: Some(Mutex::default()),
         };
         this.save(&this.rows.lock())?;
         Ok(this)
@@ -120,6 +124,7 @@ impl PeerVersions {
             path: None,
             device,
             rows: Mutex::default(),
+            on_disk: None,
         }
     }
 
@@ -131,10 +136,22 @@ impl PeerVersions {
         self.rows.lock().known.clone()
     }
 
+    /// The document is on this device's disk up to `vv`.
+    pub fn saved(&self, vv: &VersionVector) {
+        let on_disk = self.on_disk.as_ref().expect("a store keeps this ledger");
+        on_disk.lock().merge(vv);
+    }
+
+    /// The peers trim below what this names, and this device can come back
+    /// with only its disk.
     pub fn hello(&self, own: &VersionVector) -> Hello {
+        let held = match &self.on_disk {
+            Some(on_disk) => own.intersection(&on_disk.lock()),
+            None => own.clone(),
+        };
         Hello {
             device: Some(self.device),
-            vv: own.encode(),
+            vv: held.encode(),
             known: self
                 .rows
                 .lock()

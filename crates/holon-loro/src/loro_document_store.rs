@@ -498,6 +498,9 @@ impl LoroDocumentStore {
                 on_disk.frontiers = delta.frontiers;
                 on_disk.vv = delta.vv;
                 on_disk.log_bytes += record;
+                if scope == DocScope::Global {
+                    self.peer_versions()?.saved(&on_disk.vv);
+                }
                 return Ok(());
             }
         }
@@ -528,6 +531,9 @@ impl LoroDocumentStore {
         holon_filesystem::fs_port::write_durable_blocking(&path, &full.bytes)
             .with_context(|| format!("save {} to {}", scope.doc_id(), path.display()))?;
         update_log::reset(&log)?;
+        if scope == DocScope::Global {
+            self.peer_versions()?.saved(&full.vv);
+        }
         saved.insert(
             scope.doc_id(),
             Persisted {
