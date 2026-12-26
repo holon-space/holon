@@ -1,12 +1,14 @@
 //! While a device copies the store of the device it joins, each other action
 //! of the person ends, and each is in the store that the join leaves.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use holon_api::Block;
 use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::JoinEnd;
@@ -15,12 +17,14 @@ use holon_filesystem::FileSystem as _;
 use holon_frontend::FrontendSession;
 use holon_integration_tests::pbt::composed::builder::ComposedSut;
 use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
+use holon_integration_tests::pbt::frontend_slice::AfterStop;
 use holon_integration_tests::pbt::frontend_slice::HeadlessFrontendComponent;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_loro::LoroDocumentStore;
 use holon_loro::device_pairing_op::DevicePairing;
 use holon_loro::device_pairing_op::PairingInvite;
 use holon_loro::device_pairing_op::SwapPlace;
+use holon_loro::device_pairing_op::hold_next_boot;
 use holon_loro::loro_document_store::DocScope;
 use holon_loro::pairing_swap;
 use holon_orgmode::models::OrgBlockExt;
@@ -38,6 +42,9 @@ const PAGE: &str = "join-page";
 
 /// The block that only a change of the page's file changes.
 const IN_FILE: &str = "join-file";
+
+const OWNER_PAGE: &str = "owner-page";
+const OWNER_NOTE: &str = "owner-note";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -91,6 +98,17 @@ fn case() -> impl Strategy<Value = Case> {
 
 /// `(content, task state)` of a block, `None` when it is not there.
 type Seen = Option<(String, Option<String>)>;
+
+/// Each block with its content, its task state and its parent.
+type Blocks = BTreeMap<String, (String, Option<String>, String)>;
+
+fn described(block: &Block) -> (String, Option<String>, String) {
+    (
+        block.content.clone(),
+        block.task_state().map(|s| s.keyword.to_string()),
+        block.parent_id.to_string(),
+    )
+}
 
 fn uri(id: &str) -> String {
     EntityUri::block(id).to_string()
@@ -146,6 +164,31 @@ struct Rig {
 }
 
 impl Joiner {
+    fn of(frontend: &Arc<HeadlessFrontendComponent>) -> Self {
+        Self {
+            session: frontend.session(),
+            store: frontend.loro_doc_store().expect("a Loro store"),
+            pairing: frontend.device_pairing().expect("the device ops"),
+            frontend: frontend.clone(),
+        }
+    }
+
+    async fn create(&self, id: &str, page: Option<&str>) {
+        let mut params = vec![
+            ("id", text(uri(id))),
+            ("content", text(id)),
+            ("content_type", holon_api::ContentType::Text.into()),
+        ];
+        match page {
+            Some(page) => params.push(("parent_id", text(uri(page)))),
+            None => {
+                params.push(("parent_id", text(EntityUri::no_parent().as_str())));
+                params.push(("tags", Value::Array(vec![text(holon_api::PAGE_TAG)])));
+            }
+        }
+        self.run("block", "create", &params).await.expect("create");
+    }
+
     async fn run(&self, entity: &str, op: &str, params: &[(&str, Value)]) -> anyhow::Result<()> {
         let params: HashMap<String, Value> = params
             .iter()
@@ -199,12 +242,12 @@ impl Joiner {
         }
     }
 
-    /// The file of the page, once it holds `text`.
-    async fn page_file(&self, text: &str) -> (PathBuf, String) {
+    /// The file of `page`, once it holds `text`.
+    async fn page_file(&self, page: &str, text: &str) -> (PathBuf, String) {
         let found = async {
             loop {
                 for (path, id) in self.frontend.disk_org_files().await {
-                    if id.as_deref() == Some(PAGE) {
+                    if id.as_deref() == Some(page) {
                         let org = self.frontend.org_fs().read_to_string(&path).await;
                         let org = org.expect("the file of the page");
                         if org.contains(text) {
@@ -217,13 +260,13 @@ impl Joiner {
         };
         tokio::time::timeout(LIMIT, found)
             .await
-            .unwrap_or_else(|_| panic!("the page's file never held `{text}`"))
+            .unwrap_or_else(|_| panic!("the file of {page} never held `{text}`"))
     }
 
     /// Changes the page's file as another program does; the answer is the
     /// number of this change.
     async fn change_file(&self) -> u64 {
-        let (path, org) = self.page_file("* join-file").await;
+        let (path, org) = self.page_file(PAGE, "* join-file").await;
         let org = org.replace("* join-file", "* changed in the file");
         let fs = self.frontend.org_fs();
         fs.write(&path, org.as_bytes()).await.expect("the write");
@@ -235,19 +278,49 @@ impl Joiner {
         sync.wait_for_change_seq(change, limit).await
     }
 
-    async fn seen(&self, id: &str) -> Seen {
+    async fn blocks(&self) -> Blocks {
         let doc = self
             .store
             .get_doc(DocScope::Global)
             .await
             .expect("the global document");
-        let blocks = doc
-            .with_read(|d| Ok(holon_loro::loro_backend::snapshot_blocks_from_doc(d)))
-            .expect("the blocks of the document");
-        blocks.get(&uri(id)).map(|snap| {
-            let state = snap.block.task_state().map(|s| s.keyword.to_string());
-            (snap.block.content.clone(), state)
-        })
+        doc.with_read(|d| Ok(holon_loro::loro_backend::snapshot_blocks_from_doc(d)))
+            .expect("the blocks of the document")
+            .into_iter()
+            .map(|(id, snap)| (id, described(&snap.block)))
+            .collect()
+    }
+
+    async fn seen(&self, id: &str) -> Seen {
+        let (content, state, _) = self.blocks().await.remove(&uri(id))?;
+        Some((content, state))
+    }
+
+    /// Waits until the person sees `blocks`.
+    async fn rows_show(&self, blocks: &Blocks) -> Result<(), String> {
+        let mut wrong = Vec::new();
+        let same = async {
+            loop {
+                let rows = self.session.block_query().snapshot().await.expect("rows");
+                let rows: Blocks = rows
+                    .iter_blocks()
+                    .map(|b| (b.id.to_string(), described(b)))
+                    .collect();
+                wrong = blocks
+                    .iter()
+                    .filter(|(id, block)| rows.get(*id) != Some(block))
+                    .map(|(id, block)| format!("{id}: {:?}, not {block:?}", rows.get(id)))
+                    .collect();
+                if wrong.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        match tokio::time::timeout(LIMIT, same).await {
+            Ok(()) => Ok(()),
+            Err(_) => Err(wrong.join("; ")),
+        }
     }
 
     /// Admitted at this call, before every later action.
@@ -303,37 +376,20 @@ async fn boot() -> ComposedSut {
 
 async fn rig() -> Rig {
     let (owner, bundle) = (boot().await, boot().await);
-    let frontend = bundle.frontend.as_ref().expect("a frontend");
-    let joiner = Joiner {
-        session: bundle.session.clone().expect("a session"),
-        store: frontend.loro_doc_store().expect("a Loro store"),
-        pairing: frontend.device_pairing().expect("the device ops"),
-        frontend: frontend.clone(),
-    };
+    let joiner = Joiner::of(bundle.frontend.as_ref().expect("a frontend"));
+    joiner.create(PAGE, None).await;
     for id in [
-        PAGE,
         "join-edit",
         "join-toggle",
         "join-undo",
         "join-delete",
         IN_FILE,
     ] {
-        let mut params = vec![
-            ("id", text(uri(id))),
-            ("content", text(id)),
-            ("content_type", holon_api::ContentType::Text.into()),
-        ];
-        if id == PAGE {
-            params.push(("parent_id", text(EntityUri::no_parent().as_str())));
-            params.push(("tags", Value::Array(vec![text(holon_api::PAGE_TAG)])));
-        } else {
-            params.push(("parent_id", text(uri(PAGE))));
-        }
-        joiner
-            .run("block", "create", &params)
-            .await
-            .expect("create");
+        joiner.create(id, Some(PAGE)).await;
     }
+    let owning = Joiner::of(owner.frontend.as_ref().expect("a frontend"));
+    owning.create(OWNER_PAGE, None).await;
+    owning.create(OWNER_NOTE, Some(OWNER_PAGE)).await;
 
     let offer = owner
         .session
@@ -468,7 +524,7 @@ fn an_edit_inside_the_exchange_is_kept() {
 async fn edits_lost_at(place: SwapPlace) -> Vec<String> {
     let rig = rig().await;
     let joiner = &rig.joiner;
-    joiner.page_file("* join-file").await;
+    joiner.page_file(PAGE, "* join-file").await;
     let (reached, go_on) = joiner.pairing.hold_next_swap(place);
     rig.open.send_replace(true);
     let join = joiner.join(&rig.invite);
@@ -505,8 +561,113 @@ async fn edits_lost_at(place: SwapPlace) -> Vec<String> {
         }
     }
     if lost.is_empty() {
-        joiner.page_file("* changed\n").await;
-        joiner.page_file("* changed in the file").await;
+        joiner.page_file(PAGE, "* changed\n").await;
+        joiner.page_file(PAGE, "* changed in the file").await;
     }
     lost
+}
+
+/// Every place of the exchange, so nothing is left to draw. Holon stops there
+/// and starts again: the device holds its old store or the joined one, whole.
+#[test]
+fn a_stop_inside_the_exchange_leaves_one_whole_store() {
+    let broken: Vec<_> = SwapPlace::ALL
+        .into_iter()
+        .filter_map(|place| broken_after_stops(place, None).err())
+        .collect();
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+/// The start after the first stop finishes the exchange, and Holon stops in
+/// that too. A stop at `Marked` leaves nothing to finish.
+#[test]
+fn a_second_stop_inside_the_repair_leaves_one_whole_store() {
+    let mut broken = Vec::new();
+    for place in SwapPlace::ALL {
+        for second in [SwapPlace::Reimported, SwapPlace::Recorded] {
+            if place != SwapPlace::Marked {
+                broken.extend(broken_after_stops(place, Some(second)).err());
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+fn broken_after_stops(place: SwapPlace, second: Option<SwapPlace>) -> Result<(), String> {
+    let runtime = || tokio::runtime::Runtime::new().expect("a runtime");
+    let within = Duration::from_secs(60);
+
+    let first = runtime();
+    let (stopped, go_on, own, joined) = first.block_on(async {
+        let rig = rig().await;
+        let joiner = &rig.joiner;
+        joiner.page_file(PAGE, "* join-file").await;
+        let own = joiner.blocks().await;
+        let owner = rig._devices.0.frontend.as_ref().expect("a frontend");
+        let mut joined = Joiner::of(owner).blocks().await;
+        joined.extend(own.clone());
+
+        let (reached, go_on) = joiner.pairing.hold_next_swap(place);
+        rig.open.send_replace(true);
+        let _join = joiner.join(&rig.invite);
+        tokio::time::timeout(within, reached)
+            .await
+            .expect("the exchange comes to its place within 60 s")
+            .expect("the exchange goes on to its place");
+        (joiner.frontend.after_stop(), go_on, own, joined)
+    });
+    drop(first);
+    assert!(go_on.send(()).is_err(), "{place:?}: the exchange went on");
+
+    if let Some(second) = second {
+        stop_in_boot(&stopped, second);
+    }
+
+    let last = runtime();
+    last.block_on(async {
+        let frontend = Arc::new(stopped.boot().await);
+        let joiner = Joiner::of(&frontend);
+        let whole = if joiner.paired() { &joined } else { &own };
+        let after = joiner.blocks().await;
+        let mut wrong: Vec<_> = whole
+            .iter()
+            .filter(|(id, block)| after.get(*id) != Some(block))
+            .map(|(id, block)| format!("{id} is {:?}, not {block:?}", after.get(id)))
+            .collect();
+        wrong.extend(
+            after
+                .keys()
+                .filter(|id| !whole.contains_key(*id))
+                .map(|id| format!("{id} is new")),
+        );
+        if wrong.is_empty() {
+            wrong.extend(joiner.rows_show(whole).await.err());
+        }
+        if wrong.is_empty() {
+            joiner.page_file(PAGE, "* join-file").await;
+            if joiner.paired() {
+                joiner.page_file(OWNER_PAGE, "* owner-note").await;
+            }
+            return Ok(());
+        }
+        Err(format!(
+            "{place:?}, then {second:?}, paired {}: {}",
+            joiner.paired(),
+            wrong.join("; ")
+        ))
+    })
+}
+
+fn stop_in_boot(stopped: &AfterStop, place: SwapPlace) {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let (reached, go_on) = hold_next_boot(place);
+    runtime.block_on(async {
+        tokio::select! {
+            _ = Box::pin(stopped.boot()) => panic!("the start did not come to {place:?}"),
+            reached = reached => reached.expect("the start goes on to its place"),
+            _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("no {place:?} within 60 s"),
+        }
+    });
+    drop(runtime);
+    assert!(go_on.send(()).is_err(), "{place:?}: the start went on");
 }

@@ -29,4 +29,5 @@ pub(crate) mod restart_reads_file;
 mod structural_pbt;
 
 pub use builders::frontend_wide;
+pub use components::AfterStop;
 pub use components::HeadlessFrontendComponent;

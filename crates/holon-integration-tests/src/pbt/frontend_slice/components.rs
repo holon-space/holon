@@ -371,6 +371,27 @@ struct BootParams {
     secret_store: Option<Arc<dyn holon_secrets::KeychainStore>>,
 }
 
+/// What stays when a process ends where it stands: the files, and what the next
+/// boot needs to open them.
+pub struct AfterStop {
+    store: Arc<HeadlessStore>,
+    boot_params: BootParams,
+    database: holon::di::session_database::SessionDatabase,
+    connect: Option<IntegrationConnectTiming>,
+}
+
+impl AfterStop {
+    /// The runtime of the session that stopped must be gone.
+    pub async fn boot(&self) -> HeadlessFrontendComponent {
+        self.database
+            .freed(holon::di::session_database::FREE_WITHIN)
+            .await
+            .unwrap_or_else(|e| panic!("[boot after a stop] {e:#}"));
+        let (store, params) = (self.store.clone(), self.boot_params.clone());
+        HeadlessFrontendComponent::boot_over(store, params, self.connect).await
+    }
+}
+
 /// What a reboot does while the vault is free: after the old session shut
 /// down and before the new one boots.
 #[derive(Clone, Debug)]
@@ -1545,6 +1566,20 @@ impl HeadlessFrontendComponent {
             documents.push((doc_id, path.clone()));
         }
         documents
+    }
+
+    /// Taken before the stop, because the session dies with its runtime.
+    pub fn after_stop(&self) -> AfterStop {
+        AfterStop {
+            store: self.store.clone(),
+            boot_params: self.boot_params.clone(),
+            database: holon_app::session_database(&self.booted().injector)
+                .expect("a Turso session has a database"),
+            connect: self
+                .integration_peer
+                .as_ref()
+                .map(|_| IntegrationConnectTiming::Instant),
+        }
     }
 
     /// Shut this boot down and start a new one over the SAME store — the

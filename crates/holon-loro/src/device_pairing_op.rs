@@ -619,6 +619,38 @@ type SwapHold = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+#[cfg(feature = "test-helpers")]
+fn swap_hold(
+    place: SwapPlace,
+) -> (
+    SwapHold,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (arrived, reached) = tokio::sync::oneshot::channel();
+    let (go_on, released) = tokio::sync::oneshot::channel();
+    ((place, arrived, released), reached, go_on)
+}
+
+/// Taken by the next [`DevicePairing::new`]: a boot finishes an interrupted
+/// exchange before a test can reach its `DevicePairing`.
+#[cfg(feature = "test-helpers")]
+static NEXT_BOOT_HOLD: std::sync::Mutex<Option<SwapHold>> = std::sync::Mutex::new(None);
+
+/// [`DevicePairing::hold_next_swap`] for the exchange that the next boot
+/// finishes. Its places are `Reimported` and `Recorded`.
+#[cfg(feature = "test-helpers")]
+pub fn hold_next_boot(
+    place: SwapPlace,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (hold, reached, go_on) = swap_hold(place);
+    *NEXT_BOOT_HOLD.lock().unwrap() = Some(hold);
+    (reached, go_on)
+}
+
 impl DevicePairing {
     pub fn new(
         store: LoroDocumentStore,
@@ -638,7 +670,7 @@ impl DevicePairing {
             bus,
             handed: Default::default(),
             #[cfg(feature = "test-helpers")]
-            swap_hold: Default::default(),
+            swap_hold: std::sync::Mutex::new(NEXT_BOOT_HOLD.lock().unwrap().take()),
         }
     }
 
@@ -652,9 +684,8 @@ impl DevicePairing {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let (arrived, reached) = tokio::sync::oneshot::channel();
-        let (go_on, released) = tokio::sync::oneshot::channel();
-        *self.swap_hold.lock().unwrap() = Some((place, arrived, released));
+        let (hold, reached, go_on) = swap_hold(place);
+        *self.swap_hold.lock().unwrap() = Some(hold);
         (reached, go_on)
     }
 
@@ -1365,6 +1396,8 @@ impl DevicePairing {
     ) -> anyhow::Result<PairingCompletion> {
         let store_dir = self.store.storage_dir().to_path_buf();
         let reimported = self.reimport_from_archive(&marker.archive).await?;
+        #[cfg(feature = "test-helpers")]
+        self.at_place(SwapPlace::Reimported).await;
         self.store
             .save_all()
             .await
@@ -1382,6 +1415,8 @@ impl DevicePairing {
                 archive: marker.archive.clone(),
             },
         )?;
+        #[cfg(feature = "test-helpers")]
+        self.at_place(SwapPlace::Recorded).await;
         crate::pairing_swap::remove_marker(&store_dir)?;
         self.bus.clear(&Self::deferred_condition());
         self.disclose(&marker.archive, &reimported);
