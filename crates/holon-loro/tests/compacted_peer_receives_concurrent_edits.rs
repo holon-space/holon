@@ -25,6 +25,7 @@ use holon_loro::LoroDocument;
 use holon_loro::LoroDocumentStore;
 use holon_loro::WriteOrigin;
 use holon_loro::container_registry::ROOT_CONTAINER_ID;
+use holon_loro::fleet_roster::DeviceKey;
 use holon_loro::iroh_advertiser::ALPN_PREFIX;
 use holon_loro::iroh_advertiser::Endpoint;
 use holon_loro::iroh_advertiser::EndpointAddr;
@@ -826,6 +827,78 @@ async fn run(case: &Case, compaction: bool) -> Result<Result<(), String>> {
         Ok(()) => Ok(()),
         Err(e) => Err(format!("{e}\n{}", run.report()?)),
     })
+}
+
+/// Three devices, owner 0. Phone 1 trims while the owner has handed its history
+/// to device 2 and not reached it yet: the owner's hello names no such device.
+/// The first edit of device 2 then builds on history that phone 1 lacks.
+/// One fixed case: the limit is known, and this pins that it is loud and loses
+/// no text.
+async fn a_trim_past_an_unreached_device() -> Result<()> {
+    let case = Case {
+        adopted: 2,
+        ..Case::adopted(Topology::Star3, Vec::new())
+    };
+    let mut run = Run::open(&case, true).await?;
+    let dir = TempDir::new()?;
+    for op in [Op::Edit { peer: 0 }, Op::Save { peer: 0 }] {
+        run.step(&op).await?.map_err(anyhow::Error::msg)?;
+    }
+    adopt(&run.peers[0], dir.path())?;
+    run.peers[2] = Peer::open(dir, 1002, &run.roster).await?;
+    let joiner = DeviceKey(run.peers[2].addr.id);
+    run.peers[0].store.peer_versions()?.enroll(joiner)?;
+    for op in [
+        Op::Edit { peer: 0 },
+        Op::Edit { peer: 1 },
+        Op::Sync { from: 0, to: 1 },
+        Op::Sync { from: 1, to: 0 },
+        Op::Edit { peer: 1 },
+        Op::Sync { from: 0, to: 1 },
+        // A hello tells what its sender had before that round.
+        Op::Sync { from: 0, to: 1 },
+        Op::Restart { peer: 1 },
+        Op::Restart { peer: 1 },
+        Op::Restart { peer: 0 },
+        Op::Restart { peer: 0 },
+    ] {
+        run.step(&op).await?.map_err(anyhow::Error::msg)?;
+    }
+    anyhow::ensure!(run.peers[1].is_shallow()?, "phone 1 did not trim");
+    anyhow::ensure!(!run.peers[0].is_shallow()?, "the owner trimmed");
+    let trimmed = run.peers[1].trimmed_at()?;
+    let held = run.peers[2].version()?;
+    anyhow::ensure!(
+        !trimmed.iter().all(|id| held.includes_id(id)),
+        "phone 1 trimmed at {trimmed:?}, which device 2 holds"
+    );
+
+    for op in [
+        Op::Edit { peer: 2 },
+        Op::Sync { from: 0, to: 2 },
+        Op::Edit { peer: 1 },
+    ] {
+        run.step(&op).await?.map_err(anyhow::Error::msg)?;
+    }
+    let refused = sync(&run.peers, 0, 1, &run.cap).await;
+    anyhow::ensure!(refused.is_err(), "phone 1 took an edit it has no base for");
+    let notices = run.peers[1].refusals();
+    anyhow::ensure!(!notices.is_empty(), "phone 1 shows no notice: {refused:?}");
+    for (p, peer) in run.peers.iter().enumerate() {
+        for key in &peer.authored {
+            anyhow::ensure!(peer.holds(key)?, "peer {p} lost its own edit {key}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial(holon_loro_compact)]
+fn a_trim_past_an_unreached_device_is_refused_with_a_notice() {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(a_trim_past_an_unreached_device())
+        .unwrap();
 }
 
 fn check(rt: &tokio::runtime::Runtime, case: &Case, compaction: bool) -> Result<(), TestCaseError> {
