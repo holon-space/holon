@@ -1096,6 +1096,10 @@ fn first_difference(want: &[RawLine], got: &[RawLine]) -> Option<String> {
 async fn fail_the_end(share: &OwnedShare) -> CaseResult {
     let notices_before = share.owner.degraded_bus().current();
     let kick = tokio::spawn(async { panic!("{PLANTED_IN_KICK}") });
+    // The end aborts a kick that has not panicked yet, and that is no failure.
+    while !kick.is_finished() {
+        tokio::task::yield_now().await;
+    }
     share
         .owner
         .kicks

@@ -195,6 +195,21 @@ impl BeforeTheEnd {
                 "accepted: {accepted}, but the line says {text:?} after the end"
             ));
         }
+        // The parent can be home before the write looks for it: then only the
+        // main document takes the new child.
+        let line = |forest: &[RawLine], id: &str| {
+            let lines = lines_of(forest);
+            lines.into_iter().find(|line| line.id == id).cloned()
+        };
+        if let (None, Some(child)) = (line(&want, CHILD), line(&got, CHILD)) {
+            let text = text_of(&self.main, CHILD);
+            if text != LATE {
+                return Err(format!("the new child says {text:?}"));
+            }
+            let mut parent = line(&want, WRITTEN).expect("the page ends with it");
+            parent.children.push(child);
+            want = with_page_at(want, WRITTEN, Some(&parent));
+        }
         blank(&mut want);
         blank(&mut got);
         page_is_home(
