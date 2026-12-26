@@ -115,6 +115,8 @@ pub(super) struct SharedLife {
     ends_at_once: bool,
     /// Before which of the edits, or after the last, an end of the share
     /// fails in its first step.
+    /// `false`: the share is older than the record of who shared first.
+    role_recorded: bool,
     failed_end: Option<(Pick, FailedEnd)>,
 }
 
@@ -300,14 +302,18 @@ fn shared_life() -> impl Strategy<Value = SharedLife> {
         drawn_page(),
         proptest::collection::vec(edit, 0..6),
         any::<bool>(),
+        proptest::bool::weighted(0.7),
         proptest::option::of((drawn_pick(), proptest::sample::select(&FailedEnd::ALL[..]))),
     )
-        .prop_map(|(page, edits, ends_at_once, failed_end)| SharedLife {
-            page,
-            edits,
-            ends_at_once,
-            failed_end,
-        })
+        .prop_map(
+            |(page, edits, ends_at_once, role_recorded, failed_end)| SharedLife {
+                page,
+                edits,
+                ends_at_once,
+                role_recorded,
+                failed_end,
+            },
+        )
 }
 
 // ---- The raw view of a document ----
@@ -954,7 +960,7 @@ impl OwnedShare {
 struct Tally(std::sync::Mutex<BTreeMap<String, usize>>);
 
 impl Tally {
-    const KINDS: [&str; 30] = [
+    const KINDS: [&str; 31] = [
         "page share",
         "block share",
         "block from under a plain block",
@@ -982,6 +988,7 @@ impl Tally {
         "row of a deleted line at the end",
         "row with a dropped property at the end",
         "edit after a failed end",
+        "share without a role",
         "end fails: PanickedSync",
         "end fails: FileHeld",
         "end fails: FileHeldMeanwhile",
@@ -1220,6 +1227,10 @@ async fn rows_follow(share: &OwnedShare, doc: &LoroDoc) -> CaseResult {
 async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
     let with_guest = life.edits.iter().any(|(who, _)| *who == Who::Guest);
     let mut share = OwnedShare::start(&life.page, with_guest).await?;
+    if !life.role_recorded {
+        erase_mount_record(&share.owner, &share.id, false).await?;
+        tally.hit("share without a role");
+    }
     let failed_end = life
         .failed_end
         .map(|(pick, cause)| (pick.index(life.edits.len() + 1), cause));
@@ -1287,12 +1298,29 @@ async fn end_keeps_the_page(share: OwnedShare, kind: &SharedKind) -> CaseResult 
         }
     }
     let notices_before = share.owner.degraded_bus().current();
+    let role_recorded = mount_info(&share.owner, &share.id).await.role.is_some();
+    let root_text = page.as_ref().map_or_else(String::new, |page| {
+        let shared = share.owner.manager.get_doc(&share.id).expect("shared");
+        crate::loro_backend::snapshot_blocks_from_doc(&shared)[&format!("block:{}", page.id)]
+            .block
+            .content
+            .clone()
+    });
 
     share
         .owner
         .unshare(&share.handle)
         .await
         .map_err(|e| format!("unshare: {e:#}"))?;
+
+    let told = take_unknown_sharer_notices(&share.owner);
+    let expected = match (&page, role_recorded) {
+        (Some(page), false) => vec![(format!("block:{}", page.id), root_text)],
+        _ => vec![],
+    };
+    if told != expected {
+        return Err(format!("the owner reads {told:?}, not {expected:?}"));
+    }
 
     page_is_home(
         &share,
@@ -1368,6 +1396,55 @@ async fn page_is_home(
     Ok(())
 }
 
+async fn mount_info(backend: &LoroShareBackend, id: &SharedTreeId) -> shared_tree::MountInfo {
+    let main = backend.global_doc().await.unwrap();
+    main.with_read(|doc| {
+        let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+        let mount = shared_tree::find_mount_node(&tree, id).expect("the share is mounted");
+        Ok(shared_tree::read_mount_info(&tree, mount)?.expect("a mount"))
+    })
+    .unwrap()
+}
+
+/// The main document as a Holon before the record of the role wrote it, and
+/// with `and_kind` before the record of the kind.
+async fn erase_mount_record(
+    backend: &LoroShareBackend,
+    id: &SharedTreeId,
+    and_kind: bool,
+) -> CaseResult {
+    let main = backend.global_doc().await.map_err(|e| e.to_string())?;
+    main.with_write(WriteOrigin::ShareLifecycle, |txn| {
+        let tree = txn.doc().get_tree(crate::loro_backend::TREE_NAME);
+        let mount = shared_tree::find_mount_node(&tree, id).expect("the share is mounted");
+        let meta = tree.get_meta(mount)?;
+        shared_tree::erase_role(&meta)?;
+        if and_kind {
+            shared_tree::erase_kind(&meta)?;
+        }
+        txn.commit();
+        Ok(())
+    })
+    .map_err(|e| format!("make the mount old: {e:#}"))
+}
+
+/// Takes the notices about a page whose first sharer is not known off the bus:
+/// the page and the title of each.
+fn take_unknown_sharer_notices(backend: &LoroShareBackend) -> Vec<(String, String)> {
+    let bus = backend.degraded_bus();
+    let mut told = Vec::new();
+    for notice in bus.current() {
+        if let ConditionKind::KeptPageOfUnknownSharer { title } = &notice.reason {
+            told.push((notice.subject.clone(), title.clone()));
+            bus.clear(&holon_conditions::ConditionKey {
+                subject: notice.subject.clone(),
+                kind: ConditionKind::KEPT_PAGE_OF_UNKNOWN_SHARER,
+            });
+        }
+    }
+    told
+}
+
 async fn is_mounted(backend: &LoroShareBackend, id: &SharedTreeId) -> bool {
     backend
         .global_doc()
@@ -1432,6 +1509,7 @@ fn an_owner_who_unshares_keeps_the_page() {
                 },
             )],
             ends_at_once: false,
+            role_recorded: true,
             failed_end: None,
         };
         rt.block_on(keeps_the_page(life.clone(), &tally))
@@ -1460,6 +1538,7 @@ fn an_owner_who_unshares_keeps_the_page() {
                 (Who::Owner, Edit::Delete { line: Pick(1) }),
             ],
             ends_at_once: true,
+            role_recorded: kind == SharedKind::Page,
             failed_end: None,
         };
         rt.block_on(keeps_the_page(life, &tally))
@@ -1477,6 +1556,118 @@ fn an_owner_who_unshares_keeps_the_page() {
         })
         .unwrap();
     tally.assert_every_kind_was_drawn();
+}
+
+/// The page of `an_old_share_ends_and_its_page_is_free` as the main document
+/// has it.
+async fn page_in_main(owner: &LoroShareBackend) -> Option<RawLine> {
+    let main = raw_forest(&owner.global_doc().await.unwrap());
+    lines_of(&main)
+        .into_iter()
+        .find(|line| line.id == ROOT_LINE)
+        .cloned()
+}
+
+async fn pairing_refusal(owner: &LoroShareBackend) -> Option<String> {
+    use crate::device_pairing_op::unreached_pairing_parts::UnreachedParts;
+    let pairing = crate::device_pairing_op::DevicePairing::new(
+        owner.store.read().await.clone(),
+        owner.identity.clone(),
+        Arc::new(UnreachedParts),
+        Arc::new(UnreachedParts),
+        None,
+        owner.degraded_bus.clone(),
+    );
+    let refused = pairing.refuse_holding_mounts().await;
+    refused.err().map(|e| e.to_string())
+}
+
+/// A share from a store that records neither its kind nor who shared first
+/// ends, and its page is then an ordinary one: all lines are there, also after
+/// a restart, the pairing is not refused for it, and it can be deleted.
+///
+/// An example for each kind of share: `an_owner_who_unshares_keeps_the_page`
+/// draws the lines and the edits of such a share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn an_old_share_ends_and_its_page_is_free() {
+    use holon_core::cell_registry::EntityCellRegistry;
+
+    for kind in [SharedKind::Page, SharedKind::Block] {
+        let (owner, keychain, dir) = make_backend_with_keychain();
+        seed_page(&owner, "host", None, "Host").await;
+        let text = |raw: &str| BlockContent::Text { raw: raw.into() };
+        let mut root = plain_line(text("Recipes"));
+        if kind == SharedKind::Page {
+            root.edges.tags =
+                holon_api::Tags::from_tag_iter([holon_api::block::PAGE_TAG.to_string()]);
+        }
+        write_line(&owner, "host", ROOT_LINE, &root).await.unwrap();
+        for (id, parent) in [("eggs", ROOT_LINE), ("two", "eggs"), ("milk", ROOT_LINE)] {
+            write_line(&owner, parent, id, &plain_line(text(id)))
+                .await
+                .unwrap();
+        }
+        let answer = owner
+            .share_subtree(&format!("block:{ROOT_LINE}"), Retention::None)
+            .await
+            .unwrap();
+        let answer = response_json(answer);
+        let id: SharedTreeId = serde_json::from_value(answer["shared_tree_id"].clone()).unwrap();
+        let handle = match kind {
+            SharedKind::Page => format!("block:{ROOT_LINE}"),
+            SharedKind::Block => answer["mount_block_id"].as_str().unwrap().to_string(),
+        };
+        erase_mount_record(&owner, &id, true).await.unwrap();
+        shared_tree::erase_share_record(&owner.manager.get_doc(&id).unwrap()).unwrap();
+        owner.save_main_document("host").await.unwrap();
+        owner.flush_all().await;
+        owner.advertiser_for_test().close_all().await.unwrap();
+        drop(owner);
+
+        let owner = make_backend_at(dir.path(), test_credentials(keychain.clone()));
+        assert_eq!(rehydrate_over(&owner).await, 1, "{kind:?}: the share loads");
+        assert_eq!(mount_info(&owner, &id).await.role, None);
+        let refusal = pairing_refusal(&owner).await.expect("a share is held");
+        assert!(refusal.contains(&handle), "{refusal}");
+        let page = EntityUri::block(ROOT_LINE);
+        let to_delete = EntityUri::parse(&handle).unwrap();
+        let registry = registry_of(&owner).await;
+        let refused = registry.delete_exiting_shares(&to_delete).await;
+        assert!(
+            refused.is_err(),
+            "{kind:?}: a delete before the end answers {refused:?}"
+        );
+        let shared = LoroDocument::from_existing(
+            owner.manager.get_doc(&id).expect("the share is loaded"),
+            id.to_string(),
+        );
+        let held = raw_forest(&shared).remove(0).without_share_mark();
+        assert_eq!(lines_of(std::slice::from_ref(&held)).len(), 4);
+
+        owner.unshare(&handle).await.unwrap();
+
+        assert_eq!(
+            take_unknown_sharer_notices(&owner),
+            [(page.to_string(), "Recipes".to_string())]
+        );
+        assert_eq!(page_in_main(&owner).await.as_ref(), Some(&held), "{kind:?}");
+        owner.advertiser_for_test().close_all().await.unwrap();
+        drop(owner);
+
+        let owner = make_backend_at(dir.path(), test_credentials(keychain));
+        assert_eq!(
+            rehydrate_over(&owner).await,
+            0,
+            "{kind:?}: no share is left"
+        );
+        assert_eq!(page_in_main(&owner).await.as_ref(), Some(&held), "{kind:?}");
+        assert_eq!(pairing_refusal(&owner).await, None);
+        let registry = registry_of(&owner).await;
+        registry.delete_exiting_shares(&page).await.unwrap();
+        assert_eq!(page_in_main(&owner).await, None, "{kind:?}");
+        owner.advertiser_for_test().close_all().await.unwrap();
+    }
 }
 
 // ---- The roots of a share ----
