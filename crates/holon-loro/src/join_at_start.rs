@@ -255,21 +255,8 @@ fn put_own_back(store_dir: &Path, marker: &PairingMarker) -> anyhow::Result<()> 
 /// This device's own document from before the join.
 pub(crate) fn open_archive(archive: &Path) -> anyhow::Result<LoroDocument> {
     let path = pairing_swap::global_snapshot(archive);
-    let own = LoroDocument::load_from_file(&path, "holon_tree_archive".to_string())
-        .with_context(|| format!("opening the pre-pair document {}", path.display()))?;
-    let log = update_log::log_path(&path);
-    let replay = own
-        .replay_update_log(&log)
-        .with_context(|| format!("replaying {}", log.display()))?;
-    if let Some(torn) = replay.torn_tail {
-        tracing::warn!(
-            "{} ended in {} byte(s) that were never saved: {}",
-            log.display(),
-            torn.bytes,
-            torn.reason
-        );
-    }
-    Ok(own)
+    LoroDocument::load_from_file(&path, "holon_tree_archive".to_string())
+        .with_context(|| format!("opening the pre-pair document {}", path.display()))
 }
 
 async fn build(
