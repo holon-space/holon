@@ -26,13 +26,11 @@
 //! no dispatched `block.create` ever reaches it, and its `create_at` override
 //! goes straight to `create_row`.
 //!
-//! `delete` needs nothing: removing a row leaves its siblings' keys distinct
-//! and correctly ordered.
+//! A `delete` keeps the keys of the siblings; its undo names the neighbours of
+//! the line, because later writes can use its old key again.
 
 use std::sync::Arc;
 
-use holon::core::SqlOperationProvider;
-use holon::core::sql_block_operations::SqlBlockOperations;
 use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::OperationDescriptor;
@@ -44,6 +42,9 @@ use holon_core::Result;
 use holon_core::block_ordering::BlockOrdering;
 use holon_core::block_ordering::MintedPosition;
 use holon_core::block_ordering::OrderKeyMinting;
+
+use crate::core::SqlOperationProvider;
+use crate::core::sql_block_operations::SqlBlockOperations;
 
 /// Wraps the SqlOnly block-CRUD provider so placement-changing writes carry a
 /// real `sort_key`. `order_owner` is the SqlOnly order owner — the same
@@ -232,6 +233,7 @@ impl OperationProvider for OrderedBlockCrud {
                     .place_row(uri.as_str(), parent.as_str(), position)
                     .await
             }
+            "delete" => self.order_owner.delete_row(params).await,
             _ => {
                 self.inner
                     .execute_operation(entity_name, op_name, params)
@@ -243,16 +245,16 @@ impl OperationProvider for OrderedBlockCrud {
 
 #[cfg(test)]
 mod tests {
-    use holon::core::queryable_cache::QueryableCache;
-    use holon::core::sql_operation_provider::SqlOperationProvider;
-    use holon::storage::BLOCK_WRITE_TABLE;
-    use holon::storage::schema_module::SchemaModule;
-    use holon::storage::turso::DbHandle;
-    use holon::storage::turso::TursoBackend;
     use holon_api::block::Block;
     use holon_turso::schema_modules::BlockSchemaModule;
 
     use super::*;
+    use crate::core::queryable_cache::QueryableCache;
+    use crate::core::sql_operation_provider::SqlOperationProvider;
+    use crate::storage::BLOCK_WRITE_TABLE;
+    use crate::storage::schema_module::SchemaModule;
+    use crate::storage::turso::DbHandle;
+    use crate::storage::turso::TursoBackend;
 
     async fn setup() -> (DbHandle, OrderedBlockCrud) {
         let (_backend, handle) = TursoBackend::new_in_memory()

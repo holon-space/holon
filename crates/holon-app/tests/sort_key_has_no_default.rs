@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use holon::core::ordered_block_crud::OrderedBlockCrud;
 use holon::core::queryable_cache::QueryableCache;
 use holon::core::sql_block_operations::SqlBlockOperations;
 use holon::core::sql_operation_provider::SqlOperationProvider;
@@ -29,7 +30,6 @@ use holon::storage::turso::TursoBackend;
 use holon_api::EntityName;
 use holon_api::Value;
 use holon_api::block::Block;
-use holon_app::ordered_block_crud::OrderedBlockCrud;
 use holon_core::OperationProvider;
 use holon_core::storage::types::StorageEntity;
 use holon_turso::schema_modules::BlockSchemaModule;

@@ -8,11 +8,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use holon::api::backend_engine::BackendEngine;
+use holon::core::ordered_block_crud::OrderedBlockCrud;
 use holon::core::queryable_cache::QueryableCache;
 use holon::core::sql_block_operations::SqlBlockOperations;
 use holon::core::sql_operation_provider::SqlOperationProvider;
 use holon::di::test_helpers::create_test_engine_with_providers;
 use holon::storage::BLOCK_WRITE_TABLE;
+use holon::storage::turso::DbHandle;
 use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::UndoOutcome;
@@ -23,52 +25,51 @@ use holon_core::storage::types::StorageEntity;
 use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
 
+/// The CRUD authority and the structural provider of the production SqlOnly
+/// wiring, both over `block_raw`.
+fn block_providers(db_handle: DbHandle) -> (Arc<SqlOperationProvider>, Arc<SqlBlockOperations>) {
+    let sql_ops = Arc::new(SqlOperationProvider::with_edge_fields(
+        db_handle.clone(),
+        BLOCK_WRITE_TABLE.to_string(),
+        "block".to_string(),
+        "block".to_string(),
+        BlockSchemaModule.edge_fields(),
+        std::sync::Arc::new(holon_api::SystemClock),
+    ));
+    // Point the cache at `block_raw` so provider-internal reads (`get_by_id`,
+    // sibling scans) see the rows the provider writes — same pattern as the
+    // `sql_block_operations` unit tests.
+    let mut block_raw_type_def = Block::type_definition();
+    block_raw_type_def.name = BLOCK_WRITE_TABLE.to_string();
+    let cache = tokio::task::block_in_place(|| {
+        let handle = tokio::runtime::Handle::current();
+        // ALLOW(block_on): sync provider-factory closure on a multi_thread test
+        // runtime; block_in_place makes the bridge deadlock-free.
+        handle.block_on(QueryableCache::<Block>::new(db_handle, block_raw_type_def))
+    })
+    .expect("block_raw cache");
+    let block_ops = SqlBlockOperations::new(sql_ops.clone(), Arc::new(cache));
+    (sql_ops, Arc::new(block_ops))
+}
+
 /// A real engine with the production SqlOnly block wiring: the CRUD authority
-/// (`SqlOperationProvider`, create/set_field/delete) plus the structural
-/// provider (`SqlBlockOperations`, which owns `move_block` and its inverse) —
-/// the same two-provider split the assembly guard demands.
+/// (`OrderedBlockCrud` over `SqlOperationProvider`, create/set_field/delete)
+/// plus the structural provider (`SqlBlockOperations`, which owns `move_block`
+/// and its inverse) — the same two-provider split the assembly guard demands.
 pub(crate) async fn block_engine() -> Arc<BackendEngine> {
     create_test_engine_with_providers(":memory:".into(), |module| {
         module
             .with_operation_provider_factory(|backend| {
                 let db_handle =
                     tokio::task::block_in_place(|| backend.blocking_read().handle().clone());
-                Arc::new(SqlOperationProvider::with_edge_fields(
-                    db_handle,
-                    BLOCK_WRITE_TABLE.to_string(),
-                    "block".to_string(),
-                    "block".to_string(),
-                    BlockSchemaModule.edge_fields(),
-                    std::sync::Arc::new(holon_api::SystemClock),
-                )) as Arc<dyn OperationProvider>
+                let (sql_ops, order_owner) = block_providers(db_handle);
+                Arc::new(OrderedBlockCrud::new(sql_ops.clone(), order_owner, sql_ops))
+                    as Arc<dyn OperationProvider>
             })
             .with_operation_provider_factory(|backend| {
                 let db_handle =
                     tokio::task::block_in_place(|| backend.blocking_read().handle().clone());
-                let descriptors = BlockSchemaModule.edge_fields();
-                let sql_ops = Arc::new(SqlOperationProvider::with_edge_fields(
-                    db_handle.clone(),
-                    BLOCK_WRITE_TABLE.to_string(),
-                    "block".to_string(),
-                    "block".to_string(),
-                    descriptors,
-                    std::sync::Arc::new(holon_api::SystemClock),
-                ));
-                // Point the cache at `block_raw` so provider-internal reads
-                // (`get_by_id`, sibling scans) see the rows the provider writes
-                // — same pattern as the `sql_block_operations` unit tests.
-                let mut block_raw_type_def = Block::type_definition();
-                block_raw_type_def.name = BLOCK_WRITE_TABLE.to_string();
-                let cache = tokio::task::block_in_place(|| {
-                    let handle = tokio::runtime::Handle::current();
-                    // ALLOW(block_on): sync provider-factory closure on a
-                    // multi_thread test runtime; block_in_place makes the
-                    // bridge deadlock-free.
-                    handle.block_on(QueryableCache::<Block>::new(db_handle, block_raw_type_def))
-                })
-                .expect("block_raw cache");
-                Arc::new(SqlBlockOperations::new(sql_ops, Arc::new(cache)))
-                    as Arc<dyn OperationProvider>
+                block_providers(db_handle).1 as Arc<dyn OperationProvider>
             })
     })
     .await

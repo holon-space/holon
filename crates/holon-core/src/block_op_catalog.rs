@@ -161,14 +161,18 @@ pub fn remove_tag_descriptor(
 
 /// The entity references a block `create` may carry: its row's
 /// ([`holon_api::create_references`]) plus the positional anchors, the
-/// sibling it lands after.
+/// siblings it lands between.
 pub fn block_create_references() -> Vec<OperationParam> {
     let mut params = holon_api::create_references(&holon_api::Block::type_definition())
         .expect("the Block type's references are its own");
     params.extend(
-        [holon_api::POSITION_AFTER_BLOCK_ID_PARAM, "after"]
-            .into_iter()
-            .map(block_anchor),
+        [
+            holon_api::POSITION_AFTER_BLOCK_ID_PARAM,
+            holon_api::POSITION_BEFORE_BLOCK_ID_PARAM,
+            "after",
+        ]
+        .into_iter()
+        .map(block_anchor),
     );
     params
 }
@@ -226,7 +230,7 @@ fn block_anchor(name: &str) -> OperationParam {
         TypeHint::EntityId {
             entity_name: EntityName::new(holon_api::schema::block::RELATION),
         },
-        "The sibling the block is placed after".to_string(),
+        "The sibling the block is placed beside".to_string(),
     )
 }
 

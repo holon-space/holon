@@ -73,6 +73,7 @@ const CREATE_STORAGE_KEYS: &[&str] = &[
     "updated_at",
     "sort_key",
     "after_block_id",
+    "before_block_id",
 ];
 
 /// Where a change originated, so the inverse sync direction can skip echoes and

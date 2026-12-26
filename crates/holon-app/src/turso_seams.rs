@@ -16,6 +16,7 @@ use fluxdi::Injector;
 use fluxdi::Module;
 use fluxdi::Provider;
 use fluxdi::Shared;
+use holon::core::ordered_block_crud::OrderedBlockCrud;
 use holon::core::queryable_cache::QueryableCache;
 use holon::core::sql_block_operations::SqlBlockOperations;
 use holon::storage::BLOCK_READ_TABLE;
@@ -35,8 +36,6 @@ use holon_orgmode::di::register_vault_ports;
 use holon_orgmode::di::seed_default_org_assets;
 use holon_profiles::TypeRegistry;
 use holon_turso::schema_modules::BlockSchemaModule;
-
-use crate::ordered_block_crud::OrderedBlockCrud;
 
 /// BlockReader backed by `QueryableCache<Block>`.
 ///

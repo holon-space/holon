@@ -458,7 +458,7 @@ fn block_op(op_name: &str, params: HashMap<String, Value>) -> Operation {
 ///
 /// Edge fields are handled too; `create_handles_field` enumerates those from
 /// [`holon_api::EdgeField`].
-const CREATE_HANDLED_FIELDS: [&str; 12] = [
+const CREATE_HANDLED_FIELDS: [&str; 13] = [
     "parent_id",
     "content",
     // Flattened key-by-key by `create`, never stored verbatim.
@@ -471,9 +471,10 @@ const CREATE_HANDLED_FIELDS: [&str; 12] = [
     "source_name",
     "source_header_args",
     "source_results",
-    // Positional anchors. `after_block_id` is the canonical key every prod
-    // caller uses; `after` is the delete-inverse restore key.
+    // Positional anchors. `after` stands in the undo entries that a delete of
+    // an older version saved.
     holon_api::POSITION_AFTER_BLOCK_ID_PARAM,
+    holon_api::POSITION_BEFORE_BLOCK_ID_PARAM,
     "after",
 ];
 
@@ -1216,6 +1217,14 @@ impl CrudOperations<Block> for LoroBlockOperations {
         // move.
         let placement = holon_api::ChildPlacement::of_create(&fields)
             .map_err(|e| format!("create {}: {e}", block.id))?;
+        let placement = match placement {
+            holon_api::ChildPlacement::Between { .. } => {
+                let mut siblings = Self::children_of(&backend, &block.parent_id).await?;
+                siblings.retain(|id| *id != block.id);
+                placement.among(&siblings)
+            }
+            placement => placement,
+        };
         if let Some(predecessor) = placement.anchor() {
             backend
                 .update_block_position(
@@ -1317,31 +1326,14 @@ impl CrudOperations<Block> for LoroBlockOperations {
         Self::refuse_cascade(&backend, id).await?;
 
         // Leaf: read the pre-delete sibling predecessor for the exact inverse.
-        let siblings = backend
-            .list_children_through_mount(block.parent_id.as_str())
-            .await
-            .map_err(|e| format!("delete: list siblings under {}: {e}", block.parent_id))?;
-        // ALLOW(entity_uri_from_raw): sibling ids read back from the Loro tree
+        let siblings = Self::children_of(&backend, &block.parent_id).await?;
+        // ALLOW(entity_uri_from_raw): the op's id, as the tree spells it
         let target = EntityUri::from_raw(id);
-        let idx = siblings
-            .iter()
-            // ALLOW(entity_uri_from_raw): sibling ids read back from the Loro tree
-            .position(|s| EntityUri::from_raw(s) == target)
-            .ok_or_else(|| {
-                format!(
-                    "delete: block {id} not among parent {} children",
-                    block.parent_id
-                )
-            })?;
-        let predecessor = if idx == 0 {
-            None
-        } else {
-            Some(siblings[idx - 1].clone())
-        };
-        let create_op = block_op(
-            "create",
-            Self::delete_inverse_create_params(&block, predecessor),
-        );
+        let mut params = block.create_params();
+        for (name, neighbour) in holon_api::ChildPlacement::neighbour_params(&siblings, &target)? {
+            params.insert(name.into(), neighbour);
+        }
+        let create_op = block_op("create", params);
 
         backend
             .delete_block(id)
@@ -1383,18 +1375,13 @@ impl LoroBlockOperations {
         Ok(())
     }
 
-    /// The `create` params that give a deleted leaf back at its old slot:
-    /// `after` names the sibling above, `Null` the first place.
-    fn delete_inverse_create_params(
-        block: &Block,
-        predecessor: Option<String>,
-    ) -> HashMap<String, Value> {
-        let mut params = block.create_params();
-        params.insert(
-            "after".into(),
-            predecessor.map_or(Value::Null, Value::String),
-        );
-        params
+    async fn children_of(backend: &LoroBackend, parent: &EntityUri) -> Result<Vec<EntityUri>> {
+        let children = backend
+            .list_children_through_mount(parent.as_str())
+            .await
+            .map_err(|e| format!("list children of {parent}: {e}"))?;
+        // ALLOW(entity_uri_from_raw): sibling ids read back from the Loro tree
+        Ok(children.iter().map(|id| EntityUri::from_raw(id)).collect())
     }
 
     /// Update a block with the given fields.
@@ -2148,6 +2135,7 @@ mod advice_dismiss_tests {
         assert_eq!(read.content, "attachments/foo.png");
     }
 
+    use holon_api::ChildPlacement;
     use holon_core::traits::UndoAction;
 
     /// Regression (BugFunnel dogfood #4, cycle-undo no-op): in Loro mode
@@ -2376,13 +2364,17 @@ mod advice_dismiss_tests {
         holon_api::MarkSpan::new(start, end, holon_api::InlineMark::Bold)
     }
 
+    fn params_of(inverse: &Operation) -> StorageEntity {
+        let params = inverse.params.clone().into_iter();
+        params.map(|(k, v)| (k.into(), v)).collect()
+    }
+
+    fn placement(inverse: &Operation) -> ChildPlacement {
+        ChildPlacement::of_create(&params_of(inverse)).expect("the placement of a create")
+    }
+
     async fn replay_inverse(ops: &LoroBlockOperations, inverse: &Operation) {
-        let params: StorageEntity = inverse
-            .params
-            .clone()
-            .into_iter()
-            .map(|(k, v)| (k.into(), v))
-            .collect();
+        let params = params_of(inverse);
         ops.execute_operation(&EntityName::new("block"), &inverse.op_name, params)
             .await
             .expect("replay inverse");
@@ -2522,7 +2514,7 @@ mod advice_dismiss_tests {
             .properties
             .insert("effort".to_string(), Value::String("A".into()));
 
-        let params = LoroBlockOperations::delete_inverse_create_params(&block, None);
+        let params = block.create_params();
 
         assert!(
             !params.contains_key("marks"),
@@ -2752,7 +2744,7 @@ mod advice_dismiss_tests {
         assert_eq!(result.changes[0].field, "id");
 
         // Inverse shape: a `create` of the SAME id, with its marks, placed
-        // after its predecessor c1.
+        // between its neighbours c1 and c3.
         let inverse = match &result.undo {
             UndoAction::Undo(op) => op.clone(),
             other => panic!("leaf delete must be reversible, got {other:?}"),
@@ -2764,9 +2756,11 @@ mod advice_dismiss_tests {
         );
         assert!(inverse.params.contains_key("marks"), "{inverse:?}");
         assert_eq!(
-            inverse.params.get("after").and_then(|v| v.as_string()),
-            Some(c1.as_str()),
-            "position anchor = predecessor sibling"
+            placement(&inverse),
+            ChildPlacement::Between {
+                above: Some(EntityUri::parse(&c1).expect("c1")),
+                below: Some(EntityUri::parse(&c3).expect("c3")),
+            }
         );
 
         // c2 is gone.
@@ -2796,7 +2790,7 @@ mod advice_dismiss_tests {
     }
 
     /// Deleting the FIRST child and undoing must restore it at the front
-    /// (`after = Null` ⇒ first-child placement), not appended at the end.
+    /// (no neighbour above), not appended at the end.
     #[tokio::test]
     async fn first_child_delete_undo_restores_at_front() {
         let (ops, _dir, anchor) = ops_with_anchor().await;
@@ -2817,9 +2811,11 @@ mod advice_dismiss_tests {
             other => panic!("leaf delete must be reversible, got {other:?}"),
         };
         assert_eq!(
-            inverse.params.get("after"),
-            Some(&Value::Null),
-            "first child ⇒ Null position anchor"
+            placement(&inverse),
+            ChildPlacement::Between {
+                above: None,
+                below: Some(EntityUri::parse(&c2).expect("c2")),
+            }
         );
 
         replay_inverse(&ops, &inverse).await;

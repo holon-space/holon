@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use holon_api::ChildPlacement;
 use holon_api::EdgeField;
 use holon_api::EntityUri;
 use holon_api::POSITION_AFTER_BLOCK_ID_PARAM;
@@ -332,7 +333,7 @@ fn content_text(value: &Value) -> Result<String> {
 
 /// Fields `create` reads as instructions rather than properties, as the
 /// block providers do.
-const CREATE_HANDLED_FIELDS: [&str; 14] = [
+const CREATE_HANDLED_FIELDS: [&str; 15] = [
     "parent_id",
     "content",
     "properties",
@@ -344,6 +345,7 @@ const CREATE_HANDLED_FIELDS: [&str; 14] = [
     "source_header_args",
     "source_results",
     POSITION_AFTER_BLOCK_ID_PARAM,
+    holon_api::POSITION_BEFORE_BLOCK_ID_PARAM,
     "after",
     "sort_key",
     "tags",
@@ -511,17 +513,7 @@ impl CrudOperations<Block> for SimStore {
                 );
             }
         }
-        let anchor = match fields
-            .get(POSITION_AFTER_BLOCK_ID_PARAM)
-            .or_else(|| fields.get("after"))
-        {
-            None => None,
-            Some(Value::Null) => Some(None),
-            Some(Value::String(a)) => Some(Some(uri(a)?)),
-            Some(other) => {
-                return Err(format!("create: anchor must be a string, got {other:?}").into());
-            }
-        };
+        let placement = ChildPlacement::of_create(&fields)?;
 
         let existing = self.block(&id).await?;
         let mut block = match existing {
@@ -550,9 +542,12 @@ impl CrudOperations<Block> for SimStore {
             property_write(&mut block.properties, &k, v);
         }
         self.put(block);
-        if let Some(after) = anchor {
+        if placement != ChildPlacement::Last {
             let parent = self.must_block(&id).await?.parent_id;
-            self.place_in_list(&id, &parent, after.as_ref()).await?;
+            let mut list = self.child_ids(&parent).await?;
+            list.retain(|c| *c != id);
+            placement.place(&mut list, id.clone())?;
+            self.set_list(&parent, list);
         }
         Ok((id.to_string(), OperationResult::irreversible(Vec::new())))
     }

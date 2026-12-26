@@ -1099,6 +1099,10 @@ pub const ROUTING_DOC_URI_KEY: &str = "_routing_doc_uri";
 /// from the persisted row.
 pub const POSITION_AFTER_BLOCK_ID_PARAM: &str = "after_block_id";
 
+/// Beside [`POSITION_AFTER_BLOCK_ID_PARAM`] in the create that gives a deleted
+/// block back: the sibling below its old place, `Null` when it was the last.
+pub const POSITION_BEFORE_BLOCK_ID_PARAM: &str = "before_block_id";
+
 /// Where a block lands among its parent's children. Every write authority
 /// places a created or moved block by this one rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1109,6 +1113,12 @@ pub enum ChildPlacement {
     First,
     /// Right after this sibling.
     After(crate::EntityUri),
+    /// Where a block stood that comes back: below `above` (`None`: it was the
+    /// first) and above `below` (`None`: it was the last). Either can be gone.
+    Between {
+        above: Option<crate::EntityUri>,
+        below: Option<crate::EntityUri>,
+    },
 }
 
 impl ChildPlacement {
@@ -1129,7 +1139,74 @@ impl ChildPlacement {
                  but after={restore:?}"
             )
             .into()),
-            (canonical, restore) => Ok(canonical.or(restore).unwrap_or(ChildPlacement::Last)),
+            (canonical, restore) => {
+                let above = canonical.or(restore).unwrap_or(ChildPlacement::Last);
+                match (above, read(POSITION_BEFORE_BLOCK_ID_PARAM)?) {
+                    (above, None) => Ok(above),
+                    (ChildPlacement::First, Some(below)) => Ok(ChildPlacement::Between {
+                        above: None,
+                        below: below.into_neighbour(),
+                    }),
+                    (ChildPlacement::After(above), Some(below)) => Ok(ChildPlacement::Between {
+                        above: Some(above),
+                        below: below.into_neighbour(),
+                    }),
+                    (_, Some(_)) => Err(format!(
+                        "{POSITION_BEFORE_BLOCK_ID_PARAM} without {POSITION_AFTER_BLOCK_ID_PARAM}"
+                    )
+                    .into()),
+                }
+            }
+        }
+    }
+
+    fn into_neighbour(self) -> Option<crate::EntityUri> {
+        match self {
+            ChildPlacement::After(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The create params of the place that `id` has among `siblings`.
+    pub fn neighbour_params(
+        siblings: &[crate::EntityUri],
+        id: &crate::EntityUri,
+    ) -> Result<[(&'static str, Value); 2]> {
+        let at = siblings
+            .iter()
+            .position(|s| s == id)
+            .ok_or_else(|| format!("{id} is not among the children of its parent"))?;
+        let name = |at: Option<usize>| match at.and_then(|at| siblings.get(at)) {
+            Some(id) => Value::String(id.to_string()),
+            None => Value::Null,
+        };
+        Ok([
+            (POSITION_AFTER_BLOCK_ID_PARAM, name(at.checked_sub(1))),
+            (POSITION_BEFORE_BLOCK_ID_PARAM, name(Some(at + 1))),
+        ])
+    }
+
+    /// This placement with a [`ChildPlacement::Between`] settled among the
+    /// `siblings` of now: beside the neighbour that is left, the upper one
+    /// first; the last place when both are gone.
+    pub fn among(&self, siblings: &[crate::EntityUri]) -> ChildPlacement {
+        let ChildPlacement::Between { above, below } = self else {
+            return self.clone();
+        };
+        if let Some(above) = above.as_ref().filter(|id| siblings.contains(id)) {
+            return ChildPlacement::After(above.clone());
+        }
+        let place = |at: usize| match at.checked_sub(1) {
+            Some(prev) => ChildPlacement::After(siblings[prev].clone()),
+            None => ChildPlacement::First,
+        };
+        match below
+            .as_ref()
+            .map(|id| siblings.iter().position(|s| s == id))
+        {
+            Some(Some(at)) => place(at),
+            _ if above.is_none() => ChildPlacement::First,
+            _ => ChildPlacement::Last,
         }
     }
 
@@ -1151,20 +1228,22 @@ impl ChildPlacement {
 
     /// The predecessor sibling a placement relative to an existing child
     /// names (`None`: the first child); `None` for [`ChildPlacement::Last`].
+    /// Settle a [`ChildPlacement::Between`] with [`Self::among`] first.
     pub fn anchor(&self) -> Option<Option<&crate::EntityUri>> {
         match self {
             ChildPlacement::Last => None,
             ChildPlacement::First => Some(None),
             ChildPlacement::After(after) => Some(Some(after)),
+            ChildPlacement::Between { .. } => panic!("{self:?} is not settled among siblings"),
         }
     }
 
     /// Put `id` into `siblings`, a parent's children in order.
     pub fn place(&self, siblings: &mut Vec<crate::EntityUri>, id: crate::EntityUri) -> Result<()> {
-        let at = match self {
-            ChildPlacement::Last => siblings.len(),
-            ChildPlacement::First => 0,
-            ChildPlacement::After(after) => {
+        let at = match self.among(siblings).anchor() {
+            None => siblings.len(),
+            Some(None) => 0,
+            Some(Some(after)) => {
                 siblings
                     .iter()
                     .position(|s| s == after)
@@ -1204,6 +1283,7 @@ pub const ORDER_REKEYS_PARAM: &str = "_order_rekeys";
 pub fn is_operation_control_param(key: &str) -> bool {
     key == ORDER_REKEYS_PARAM
         || key == POSITION_AFTER_BLOCK_ID_PARAM
+        || key == POSITION_BEFORE_BLOCK_ID_PARAM
         || key.starts_with("_routing_")
         || key.starts_with("_expected_")
 }

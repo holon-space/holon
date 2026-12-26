@@ -1,3 +1,4 @@
+mod child_placement_pbt;
 mod decision_core_pbt;
 mod decision_text_totality_pbt;
 mod derived_field_dual_eval_pbt;

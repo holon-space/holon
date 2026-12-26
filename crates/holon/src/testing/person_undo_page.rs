@@ -104,6 +104,9 @@ pub enum Expect {
     /// Another writer does this after the steps; the undo still gives the page
     /// from before the last step.
     TakesForeignAlong(PageStep),
+    /// Another writer deletes this line after the steps; the undo gives the
+    /// page from before the last step without it.
+    BackWithout(usize),
     /// As [`Expect::ThereAndBack`] for the steps that write. A line is counted
     /// modulo the lines that are there; a refused step leaves the page as it is
     /// and no undo step; a step that has no undo is not taken.
@@ -660,6 +663,22 @@ pub async fn undo_gives_the_page_back(
             prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
             return Ok(());
         }
+        Expect::BackWithout(line) => {
+            let gone = last[0][line + 1].id.clone();
+            let taken = take(engine, last, &PageStep::Delete(*line), agent()).await;
+            taken.unwrap_or_else(|e| panic!("the agent's delete: {e:#}"));
+            let outcome = engine.undo().await;
+            let mut left = pages[steps.len() - 1].clone();
+            left.iter_mut()
+                .for_each(|copy| copy.retain(|line| line.id != gone));
+            same(
+                &left,
+                &read(&root).await,
+                format!("undo answered {outcome:?}"),
+            )?;
+            prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+            return Ok(());
+        }
         Expect::KeepsForeign(foreign) => {
             let taken = take(engine, last, foreign, agent()).await;
             taken.unwrap_or_else(|e| panic!("{foreign:?}: {e:#}"));
@@ -1058,6 +1077,16 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                     WalksBack,
                 ),
                 case(
+                    "a line split off goes, then the line below it by Backspace",
+                    vec![plain("one"), plain("two"), plain("three")],
+                    vec![
+                        PageStep::Split { line: 1, at: 1 },
+                        PageStep::Delete(2),
+                        PageStep::Join(2),
+                    ],
+                    WalksBack,
+                ),
+                case(
                     "Backspace joins into a deeper line, then into the line it is in",
                     vec![plain("one"), plain("two"), plain("three")],
                     vec![op(1, "indent"), PageStep::Join(1), PageStep::Join(1)],
@@ -1080,6 +1109,18 @@ pub fn examples(kind: Kind) -> Vec<Case> {
             ]
         }
         Kind::Delete => vec![
+            case(
+                "another writer deletes the line above",
+                vec![plain("one"), plain("two"), plain("three"), plain("four")],
+                vec![PageStep::Delete(2)],
+                BackWithout(1),
+            ),
+            case(
+                "another writer deletes the line below",
+                vec![plain("one"), plain("two"), plain("three"), plain("four")],
+                vec![PageStep::Delete(1)],
+                BackWithout(1),
+            ),
             case("a task", page(), vec![PageStep::Delete(1)], ThereAndBack),
             case(
                 "a folded line",

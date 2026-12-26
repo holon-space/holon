@@ -865,7 +865,7 @@ impl SqlOperationProvider {
     /// land in this create's OWN transaction (ADR 0030 D1/D4, amended).
     ///
     /// `pub` (like [`place_row`](Self::place_row)) so the ordering decorator
-    /// `OrderedBlockCrud` in `holon-app` can hand it a typed position directly.
+    /// `OrderedBlockCrud` can hand it a typed position directly.
     pub async fn create_row(
         &self,
         params: StorageEntity,

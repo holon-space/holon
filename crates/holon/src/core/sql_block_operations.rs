@@ -46,6 +46,7 @@ use holon_core::OriginTaggedWrites;
 use holon_core::ProjectionRead;
 use holon_core::Result;
 use holon_core::SqlOnlyCellRegistry;
+use holon_core::UndoAction;
 use holon_core::UnknownOperationError;
 use holon_core::WriteAuthorityReads;
 use holon_core::block_ordering::BlockOrdering;
@@ -204,6 +205,16 @@ impl SqlBlockOperations {
         Ok(pairs)
     }
 
+    async fn sibling_rows(&self, parent_id: &str) -> Result<Vec<EntityUri>> {
+        let siblings = self.sibling_keys(parent_id).await?;
+        // ALLOW(entity_uri_from_raw): sibling ids read back from sibling_keys()
+        // rows
+        Ok(siblings
+            .iter()
+            .map(|(id, _)| EntityUri::from_raw(id))
+            .collect())
+    }
+
     /// True when `siblings` do not describe an insertable sequence: two share a
     /// key (no room between them), or one is not minted generator output and
     /// therefore is not a position at all. Either way the set must be re-keyed
@@ -259,13 +270,49 @@ impl SqlBlockOperations {
         parent_id: &str,
         placement: &holon_api::ChildPlacement,
     ) -> Result<MintedPosition> {
-        let after = match placement.anchor() {
+        use holon_api::ChildPlacement;
+        let settled = match placement {
+            ChildPlacement::Between { .. } => placement.among(&self.sibling_rows(parent_id).await?),
+            _ => placement.clone(),
+        };
+        let after = match settled.anchor() {
             Some(anchor) => anchor.map(|a| a.as_str().to_string()),
             None => self.sibling_keys(parent_id).await?.pop().map(|(id, _)| id),
         };
         // ALLOW(order_minting): sanctioned SqlOnly order-owner mint site
         // (Replication.md §5), same file/gate as `new_child_anchor`.
         self.mint_child_key(parent_id, after.as_deref()).await
+    }
+
+    /// The `delete` of the CRUD provider, with an undo that names the
+    /// neighbours of the line: a later write can take its old key.
+    pub async fn delete_row(&self, params: StorageEntity) -> Result<OperationResult> {
+        let id = params
+            .get("id")
+            .and_then(|v| v.as_string())
+            .ok_or("delete: missing 'id'")?;
+        // ALLOW(entity_uri_from_raw): op-dispatch id string → EntityUri at the
+        // edge
+        let id = EntityUri::from_raw(id);
+        let neighbours = match self.get_by_id(id.as_str()).await? {
+            Some(line) => Some(holon_api::ChildPlacement::neighbour_params(
+                &self.sibling_rows(line.parent_id.as_str()).await?,
+                &id,
+            )?),
+            None => None,
+        };
+        let entity = EntityName::new(Block::entity_name());
+        let mut deleted = self
+            .sql_ops
+            .execute_operation(&entity, "delete", params)
+            .await?;
+        if let (UndoAction::Undo(create), Some(neighbours)) = (&mut deleted.undo, neighbours) {
+            create.params.remove("sort_key");
+            for (name, id) in neighbours {
+                create.params.insert(name.into(), id);
+            }
+        }
+        Ok(deleted)
     }
 
     async fn mint_child_key(
@@ -1285,14 +1332,7 @@ impl BlockOrdering for SqlBlockOperations {
             // cell_registry.live_children() (Loro output)
             return Ok(kids.iter().map(|k| EntityUri::from_raw(k)).collect());
         }
-        Ok(self
-            .sibling_keys(parent_id)
-            .await?
-            .into_iter()
-            // ALLOW(entity_uri_from_raw): sibling/child id String from sibling_keys() SQL-cache
-            // rows
-            .map(|(id, _)| EntityUri::from_raw(&id))
-            .collect())
+        self.sibling_rows(parent_id).await
     }
 }
 
@@ -1423,10 +1463,7 @@ impl CrudOperations<Block> for SqlBlockOperations {
 
         let mut params: StorageEntity = HashMap::new();
         params.insert("id".into(), Value::String(id.to_string()));
-        let entity = EntityName::new(Block::entity_name());
-        self.sql_ops
-            .execute_operation(&entity, "delete", params)
-            .await
+        self.delete_row(params).await
     }
 }
 
