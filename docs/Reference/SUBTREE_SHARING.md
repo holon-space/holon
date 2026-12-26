@@ -508,12 +508,16 @@ gets none of the share's.
   deleted; then the share leaves the device endpoint, then the mount node.
   An owner's `unshare` has an order of its own (`unshare_as_owner`), so that the
   page has one home at every moment, also after a crash:
-  1. End the network, then the projection of the share.
-  2. Take the lines home in one write batch, under the write guards of the main
-     document and then the share: copy the lines, delete the mount, close and
-     unregister the share's document. A writer that still holds that document
-     gets an error.
-  3. Save the main document, then project it.
+  1. End the network, then the projection worker of the share. One last pass
+     brings the share's rows up to date.
+  2. Hold the passes of the main projection (`hold_passes`), and take the lines
+     home in one write batch, under the write guards of the main document and
+     then the share: copy the lines, delete the mount, close and unregister the
+     share's document. A writer that still holds that document gets an error.
+  3. Save the main document, then project it. The first pass after the hold
+     compares every row in SQL. An edit can reach the share after its last
+     pass; a pass that looks only at the changes then makes a row that is there
+     with other words, and SQL refuses it.
   4. End the saves of the share, then delete its file and its secret.
 
   A failure before the end of step 2 leaves the page shared, with its network

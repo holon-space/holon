@@ -107,7 +107,7 @@ SHARE_WORKER_OUTLIVES_STOP = ("known defect: a stopped session's share worker wr
                               "again, so a quarantined snapshot loads at the next boot (bugfunnel "
                               "2026-12-09-share-worker-outlives-session-stop)")
 SHARE_END_PROPERTIES = ("DiskKeeps", "EditsKept", "OneHome", "PageFound", "FileStays", "NoLineTwice", "RowsStay",
-                        "NoCircle", "NoHeldFileAtHome")
+                        "NoCircle", "NoHeldFileAtHome", "NoPassRefused")
 WORK_RUNTIME = {
     "WorkRuntime_l0": {
         "AtMostPoolJobs": ("INVARIANT", False, "property"),
@@ -497,6 +497,7 @@ WORK_RUNTIME = {
     **{f"ShareEndKeeps_{design}": {
         **{p: ("INVARIANT", False, "property") for p in SHARE_END_PROPERTIES},
         "Ends": ("PROPERTY", False, "property"),
+        "RowsFollow": ("PROPERTY", False, "property"),
         "NeverLateWriter": ("INVARIANT", True, "witness of EditsKept: a writer holds the old document"),
         "NeverCrashPoint": ("INVARIANT", True, "witness of DiskKeeps: both files hold the page"),
         "NeverBothEdits": ("INVARIANT", True, "witness of EditsKept and Ends"),
@@ -504,6 +505,10 @@ WORK_RUNTIME = {
         "NeverEndsAfterExit": ("INVARIANT", True, "witness of NoHeldFileAtHome and Ends: an end after an exit"),
         "NeverLateHold": ("INVARIANT", True, "witness: a hold begins after the last question (known gap)"),
         "NeverOldShareEnds": ("INVARIANT", True, "witness of Ends: a share without a recorded role"),
+        "NeverEditAfterLastPass": ("INVARIANT", True, "witness of NoPassRefused: an edit after the last pass"),
+        "NeverEndWaitsForPass": ("INVARIANT", True, "witness of Ends: a main pass runs when the end wants its lock"),
+        "NeverRowsTakenOver": ("INVARIANT", True, "witness of NoPassRefused and RowsFollow: the first pass "
+                               "finds rows with other words"),
     } for design in ("nocrash", "keeps")},
     "ShareEndKeeps_netlate": {"EditsKept": ("INVARIANT", True, "teeth: the network ends after the copy")},
     "ShareEndKeeps_oldopen": {"EditsKept": ("INVARIANT", True, "teeth: the old document takes writes")},
@@ -511,8 +516,15 @@ WORK_RUNTIME = {
     "ShareEndKeeps_infirst": {"OneHome": ("INVARIANT", True, "teeth: lines in and mount out in two batches")},
     "ShareEndKeeps_outfirst": {"DiskKeeps": ("INVARIANT", True, "teeth: mount out and lines in in two batches")},
     "ShareEndKeeps_twoquestions": {
-        p: ("INVARIANT", True, "teeth: an asker holds no guard over its two questions")
-        for p in ("PageFound", "FileStays", "NoLineTwice", "RowsStay")},
+        **{p: ("INVARIANT", True, "teeth: an asker holds no guard over its two questions")
+           for p in ("PageFound", "FileStays", "NoLineTwice")},
+        "RowsStay": ("INVARIANT", False, "property: the lock of the passes alone protects the rows")},
+    "ShareEndKeeps_passquestions": {
+        "RowsStay": ("INVARIANT", True, "teeth: no guard over the two questions, and the end does not hold the passes")},
+    "ShareEndKeeps_passfree": {
+        "NoPassRefused": ("INVARIANT", True, "teeth: the end does not hold the passes while the lines move")},
+    "ShareEndKeeps_changesonly": {
+        "NoPassRefused": ("INVARIANT", True, "teeth: the first pass after the move looks only at the changes")},
     "ShareEndKeeps_sharefirst": {
         "NoCircle": ("INVARIANT", True, "teeth: the end takes the share before the main document"),
         "Ends": ("PROPERTY", True, "teeth: the end takes the share before the main document")},

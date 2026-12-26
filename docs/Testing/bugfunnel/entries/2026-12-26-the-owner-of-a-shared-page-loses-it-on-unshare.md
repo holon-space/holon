@@ -37,6 +37,11 @@ places asked so:
 - The lookup of a write (`resolve_write_target_sync` in `loro_backend.rs`): the
   writer gets "Block not found".
 
+A third fault was in the first version of the new end: an edit between the last
+pass of the share's projection and the move. The rows then have the old words.
+The main projection does not know the page, so its next pass makes the rows
+again; SQL refuses a row that is there with other words, and the pass fails.
+
 ## Missing piece
 - COVERAGE litmus: no transition sequence of the keystone reaches the state,
   because the catalog has no `unshare`.
@@ -50,6 +55,9 @@ places asked so:
   after its owner had unshared.
 - Model litmus: no `Models:` line named `unshare` or `teardown_share`.
   `ShareStopWorkers.tla` models the stop of a session, not the end of a share.
+- Model litmus for the third fault: `ShareEndKeeps.tla` had no rows. Its pass
+  could only delete the rows of a page, and its header named the projection of
+  the share as not in the model.
 
 ## Remedy
 - An owner's `unshare` copies the lines into the main document in one write
@@ -65,6 +73,10 @@ places asked so:
 - `docs/Testing/ModelChecking/ShareEndKeeps.tla` models the order of the steps
   and the two questions; `ShareEndKeeps_twoquestions.cfg` is red with the guard
   taken out.
+- The end holds the passes of the main projection while the lines move
+  (`hold_passes`), and the first pass after it compares every row. The spec has
+  the rows, the last pass and this lock; `ShareEndKeeps_passfree.cfg` (the lock
+  is not held) and `ShareEndKeeps_changesonly.cfg` (no full compare) are red.
 - The end is refused while the page's file is held (`refuse_held_file`), because
   the exits of a hold do not work on an ordinary page. A share without a
   recorded role ends like the owner's, with a `kept-page-of-unknown-sharer`
@@ -77,5 +89,6 @@ places asked so:
 - Open: that transition does not draw the exit "Publish it here" of a hold.
 - Open: the first look at a page after an outside edit of its file can show the
   old text, with and without a share (#1007).
-- Open: the incremental path of `project_pass` (`registered_share_rows`) asks in
-  the same order, for a page shared and unshared within one pass.
+- The incremental path of `project_pass` (`registered_share_rows`) asks in the
+  same order. A share cannot end within such a pass, because the end waits for
+  the lock of the passes.
