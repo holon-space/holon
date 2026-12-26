@@ -54,6 +54,7 @@ use holon_core::block_ordering::OrderKeyMinting;
 use holon_core::cell_registry::ContentMerge;
 use holon_core::cell_registry::EntityCellRegistry;
 use holon_core::fractional_index::default_sort_key;
+use holon_core::fractional_index::gen_key_after;
 use holon_core::fractional_index::gen_key_between;
 use holon_core::fractional_index::gen_n_keys;
 use holon_core::fractional_index::is_minted_key;
@@ -515,6 +516,7 @@ impl BlockDataSourceHelpers<Block> for SqlBlockOperations {
         text: &str,
         marks: &[holon_api::MarkSpan],
         other: holon_core::StoredLine,
+        _: Option<&dyn BlockOrdering>,
     ) -> Result<()> {
         use holon_core::StoredLine;
         let op = |name: &str, params, position| holon_core::BatchOp {
@@ -531,18 +533,40 @@ impl BlockDataSourceHelpers<Block> for SqlBlockOperations {
             ("content".into(), text.into()),
             ("marks".into(), marks),
         ]);
-        let other = match other {
-            StoredLine::Create(fields, position) => op("create", fields, Some(position)),
-            StoredLine::Delete(id) => op(
-                "delete",
-                StorageEntity::from([("id".into(), id.to_string().into())]),
-                None,
-            ),
-        };
+        let mut ops = Vec::new();
+        match other {
+            StoredLine::Create(fields, position) => {
+                ops.push(op("create", fields, Some(position)));
+            }
+            StoredLine::Delete { id, below } => {
+                let mut last_key: Option<String> = None;
+                for line in below {
+                    let (key, rekeys) = match &last_key {
+                        Some(key) => (gen_key_after(key)?, Vec::new()),
+                        None => {
+                            let last = self.children(target).await?.pop();
+                            self.new_child_anchor(target, last.as_ref())
+                                .await?
+                                .into_parts()
+                        }
+                    };
+                    let moved = StorageEntity::from([
+                        ("id".into(), line.to_string().into()),
+                        ("parent_id".into(), target.to_string().into()),
+                    ]);
+                    let position = MintedPosition::new(key.clone(), rekeys);
+                    ops.push(op("update", moved, Some(position)));
+                    last_key = Some(key);
+                }
+                let removed = StorageEntity::from([("id".into(), id.to_string().into())]);
+                ops.push(op("delete", removed, None));
+            }
+        }
+        ops.push(op("update", update, None));
         self.sql_ops
             .execute_batch_with_origin(
                 &EntityName::new(Block::entity_name()),
-                vec![other, op("update", update, None)],
+                ops,
                 EventOrigin::Other("sql".into()),
             )
             .await?;

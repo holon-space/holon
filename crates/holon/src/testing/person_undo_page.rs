@@ -85,7 +85,7 @@ pub enum Kind {
 }
 
 /// Each copy of the page that the store keeps, the write authority's first;
-/// lines in the order of the outline.
+/// lines level by level, siblings in their order.
 pub type Page = Vec<Vec<Block>>;
 type Fields = BTreeMap<&'static str, String>;
 
@@ -895,24 +895,24 @@ impl JoinWithLinesBelow {
             }
         }
         let before = read(&root).await;
-        let joined_at = 2 + self.above;
-        let target_at = match self.folded {
+        let target_at = match self.folded || self.above == 0 {
             true => 1,
-            false => 1 + self.above,
+            false => 2 + self.above,
         };
         let line = |at: usize| before[0][at].id.clone();
-        let (target, joined) = (line(target_at), line(joined_at));
+        let (target, joined) = (line(target_at), line(2));
         let mut after = before.clone();
         for copy in &mut after {
-            assert_eq!(copy.len(), joined_at + 1 + self.below, "{copy:?}");
-            let removed = copy.remove(joined_at);
-            copy[target_at].content += &removed.content;
-            for moved in &mut copy[joined_at..] {
+            assert_eq!(copy.len(), 3 + self.above + self.below, "{copy:?}");
+            let text = copy[2].content.clone();
+            copy[target_at].content += &text;
+            for moved in &mut copy[3 + self.above..] {
                 moved.parent_id = target.clone();
             }
+            copy.remove(2);
         }
         JoinPage {
-            below: (joined_at + 1..before[0].len()).map(line).collect(),
+            below: (3 + self.above..before[0].len()).map(line).collect(),
             target,
             joined,
             before,

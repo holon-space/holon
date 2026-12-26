@@ -643,7 +643,10 @@ impl EntityCellRegistry for BlockCellRegistry {
                 self.refuse_create_under(&to.parent)?;
                 named.extend(to.after.as_ref());
             }
-            OtherLine::Remove(id) => named.push(id),
+            OtherLine::Remove { id, below } => {
+                named.push(id);
+                named.extend(*below);
+            }
         }
         for uri in named {
             if !self.backend.is_live_anywhere(uri.id()).await {

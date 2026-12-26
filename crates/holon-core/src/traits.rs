@@ -1310,19 +1310,30 @@ where
 
     /// Write the text and marks of `target` and make or remove `other`. A
     /// store that can fail between two writes MUST override this with one
-    /// transaction.
+    /// transaction. `ordering` places the lines below a removed line.
     async fn rewrite_lines(
         &self,
         target: &EntityUri,
         text: &str,
         marks: &[holon_api::MarkSpan],
         other: StoredLine,
+        ordering: Option<&dyn crate::block_ordering::BlockOrdering>,
     ) -> Result<()> {
         match other {
             StoredLine::Create(fields, position) => {
                 self.create_at(fields, position).await?;
             }
-            StoredLine::Delete(id) => {
+            StoredLine::Delete { id, below } => {
+                if !below.is_empty() {
+                    let ordering = ordering.ok_or_else(|| {
+                        anyhow::anyhow!("no BlockOrdering to move the lines below {id}")
+                    })?;
+                    let mut last = ordering.children(target).await?.pop();
+                    for line in below {
+                        ordering.place(&line, target, last.as_ref()).await?;
+                        last = Some(line);
+                    }
+                }
                 self.delete(id.as_str()).await?;
             }
         }
@@ -1345,7 +1356,10 @@ pub enum StoredLine {
         crate::storage::types::StorageEntity,
         crate::block_ordering::MintedPosition,
     ),
-    Delete(EntityUri),
+    Delete {
+        id: EntityUri,
+        below: Vec<EntityUri>,
+    },
 }
 
 /// The text and marks of a line as one value, the form `set_field("content")`
@@ -1449,9 +1463,14 @@ where
                 fields.insert("parent_id".into(), to.parent.to_string().into());
                 StoredLine::Create(fields, position)
             }
-            OtherLine::Remove(id) => StoredLine::Delete((*id).clone()),
+            OtherLine::Remove { id, below } => StoredLine::Delete {
+                id: (*id).clone(),
+                below: below.to_vec(),
+            },
         };
-        store.rewrite_lines(&target.id, text, marks, stored).await?;
+        store
+            .rewrite_lines(&target.id, text, marks, stored, store.ordering())
+            .await?;
     }
     let mut written = target.clone();
     written.content = text.to_string();
@@ -1464,7 +1483,7 @@ where
     );
     let (id, made) = match other {
         OtherLine::Put { line, .. } => (&line.id, Some(line)),
-        OtherLine::Remove(id) => {
+        OtherLine::Remove { id, .. } => {
             if let Some(cells) = store.cells() {
                 cells.on_entity_deleted(id);
             }
@@ -2297,8 +2316,7 @@ where
         let target_id = target.id().to_string();
 
         let block_children: Vec<EntityUri> = ordered_child_ids(self, &join_block_uri).await?;
-        // Captured before `block_children` is consumed by the re-parent loop:
-        // the undo inverse is only exact for the leaf case (see the inverse
+        // The undo inverse is only exact for the leaf case (see the inverse
         // construction at the tail of this method).
         let block_had_children = !block_children.is_empty();
 
@@ -2311,57 +2329,21 @@ where
             return Ok(OperationResult::irreversible(vec![]));
         }
 
-        let mut changes = Vec::new();
-
-        // Re-parent `id`'s children under `target_id`, appended after
-        // `target`'s existing children. Only the case-A branch (prev
-        // sibling exists) can reach this — the case-B-with-children
-        // branch is refused above.
-        //
-        // We thread `last_after_id` (a stable block id) LOCALLY across
-        // iterations instead of re-querying `target.children().last()` to
-        // sidestep the SQL projection race: in Full (Loro) mode each
-        // `move_to_position` commits to Loro synchronously, but the SQL
-        // projection lands asynchronously via the outbound projector, so
-        // a fresh `get_children(target_id)` mid-loop could miss the
-        // child that was just re-parented. Item 4 phase 3: each iteration
-        // calls `move_to_position(child, target, last_after_id)`, which
-        // in Loro mode routes to `write_position` → `update_block_position`
-        // (typed predecessor; no gen_key_between in the hot path) and in
-        // SqlOnly mode falls back to the legacy compute + paired
-        // `set_field` shape.
-        if !block_children.is_empty() {
-            let move_target_uri = target_uri.clone();
-            // Same authority rule as above: the append anchor must be the
-            // last child IN ORDER, not `.last()` of an unordered read.
-            let mut last_after_uri: Option<EntityUri> =
-                ordered_child_ids(self, &move_target_uri).await?.pop();
-            for child_uri in block_children {
-                let move_changes = self
-                    .move_to_position(
-                        &child_uri,
-                        Placement::new(move_target_uri.clone(), last_after_uri.clone()),
-                    )
-                    .await?;
-                changes.extend(move_changes);
-                last_after_uri = Some(child_uri);
-            }
-        }
-
         target_line.content = target_content;
         line.content = block_content;
         let target_marks = target_line.marks.clone().unwrap_or_default();
-        changes.extend(
-            write_two_lines(
-                self,
-                &target_line,
-                &new_content,
-                &target_marks,
-                crate::cell_registry::OtherLine::Remove(id),
-                Some(&line),
-            )
-            .await?,
-        );
+        let changes = write_two_lines(
+            self,
+            &target_line,
+            &new_content,
+            &target_marks,
+            crate::cell_registry::OtherLine::Remove {
+                id,
+                below: &block_children,
+            },
+            Some(&line),
+        )
+        .await?;
 
         // Inverse: re-split the merge. `restore_split` recreates the
         // merged-away block at its recorded slot (after the merge target in the
@@ -2589,7 +2571,10 @@ where
             &target,
             &text,
             &marks,
-            crate::cell_registry::OtherLine::Remove(deleted_id),
+            crate::cell_registry::OtherLine::Remove {
+                id: deleted_id,
+                below: &[],
+            },
             Some(&line),
         )
         .await?;

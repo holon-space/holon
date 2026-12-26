@@ -3934,7 +3934,7 @@ impl LoroBackend {
         use holon_core::cell_registry::OtherLine;
         enum Other {
             Put(Box<NewBlockWithProperties>, Option<loro::TreeID>),
-            Remove(loro::TreeID),
+            Remove(loro::TreeID, Vec<loro::TreeID>),
         }
         refuse_spans_past_the_end(target_id.as_str(), text, marks)?;
         let target = self
@@ -3975,13 +3975,21 @@ impl LoroBackend {
                 };
                 Other::Put(Box::new(request), predecessor)
             }
-            OtherLine::Remove(id) => {
+            OtherLine::Remove { id, below } => {
                 let removed = self.resolve_write_target_checked(id.as_str()).await?;
                 self.refuse_removing_shares(&removed, id.as_str())?;
                 if removed.doc_key() != target.doc_key() {
                     return Err(two_documents());
                 }
-                Other::Remove(self.target_doc(&removed).1)
+                let mut moved = Vec::new();
+                for line in *below {
+                    let (line, _) = self.resolve_move_subject(line).await?;
+                    if line.doc_key() != target.doc_key() {
+                        return Err(two_documents());
+                    }
+                    moved.push(self.target_doc(&line).1);
+                }
+                Other::Remove(self.target_doc(&removed).1, moved)
             }
         };
         let now = self.now_millis();
@@ -3999,7 +4007,18 @@ impl LoroBackend {
                             },
                         }
                     }
-                    Other::Remove(node) => {
+                    Other::Remove(node, below) => {
+                        // A failed write keeps the writes before it.
+                        for named in below.iter().chain([node, &target_node]) {
+                            if tree.is_node_deleted(named)? {
+                                anyhow::bail!("{named:?} was removed since the step began");
+                            }
+                        }
+                        for line in below {
+                            tree.mov(*line, target_node)?;
+                            tree.get_meta(*line)?
+                                .insert("updated_at", loro::LoroValue::from(now))?;
+                        }
                         let roots = crate::deleted_container_purge::subtree_roots(&tree, *node)?;
                         tree.delete(*node)?;
                         crate::deleted_container_purge::purge_roots(doc, &roots)?;
@@ -4016,12 +4035,21 @@ impl LoroBackend {
             })?;
 
         let origin = ChangeOrigin::local_with_current_span;
+        if let OtherLine::Remove { below, .. } = other {
+            for line in *below {
+                self.emit_change(Change::Updated {
+                    id: line.to_string(),
+                    data: self.get_block(line.as_str()).await?,
+                    origin: origin(),
+                });
+            }
+        }
         self.emit_change(match other {
             OtherLine::Put { line, .. } => Change::Created {
                 data: self.get_block(line.id.as_str()).await?,
                 origin: origin(),
             },
-            OtherLine::Remove(id) => Change::Deleted {
+            OtherLine::Remove { id, .. } => Change::Deleted {
                 id: id.to_string(),
                 origin: origin(),
             },

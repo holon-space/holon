@@ -167,7 +167,11 @@ pub enum OtherLine<'a> {
         line: &'a holon_api::Block,
         to: &'a holon_api::render_types::Placement,
     },
-    Remove(&'a EntityUri),
+    /// The lines below it, all named, go behind the lines below the target.
+    Remove {
+        id: &'a EntityUri,
+        below: &'a [EntityUri],
+    },
 }
 
 /// The op a [`ShareExitRefused`] refused.

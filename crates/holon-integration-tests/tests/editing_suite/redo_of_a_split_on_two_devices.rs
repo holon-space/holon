@@ -20,7 +20,6 @@ use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::UndoOutcome;
 use holon_api::Value;
-use holon_api::repository::CoreOperations;
 use holon_core::traits::WriteAuthorityReads;
 use holon_filesystem::FileSystem;
 use holon_integration_tests::TestEnvironment;

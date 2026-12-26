@@ -915,8 +915,9 @@ impl Block {
 
     /// The fields that a step which makes or removes a line names in its undo
     /// entry.
-    pub const LINE_FIELDS: [&'static str; 11] = [
+    pub const LINE_FIELDS: [&'static str; 12] = [
         "id",
+        "parent_id",
         "content",
         "marks",
         "collapsed",
@@ -929,8 +930,8 @@ impl Block {
         "contributes_to",
     ];
 
-    /// The value of a field of [`Self::LINE_FIELDS`], `parent_id` or an own
-    /// property, as an undo entry keeps it.
+    /// The value of a field of [`Self::LINE_FIELDS`] or an own property, as an
+    /// undo entry keeps it.
     pub fn field_value(&self, field: &str) -> Value {
         if let Some(edge) = crate::EdgeField::ALL.iter().find(|e| e.column() == field) {
             return edge.param_value(self);

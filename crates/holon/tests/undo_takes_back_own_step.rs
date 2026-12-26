@@ -289,7 +289,9 @@ fn a_join_with_lines_below_is_written_whole_or_not_at_all() {
     assert!(red.is_empty(), "{}", red.join("\n"));
     let drawn = (joins_with_lines_below(), any::<prop::sample::Index>());
     proptest!(cases(64), |((case, refused) in drawn)| {
-        run(&case, refused.index(case.below + 2))?;
+        // An empty joined line leaves the text as it is, without a write.
+        let writes = case.below + 1 + usize::from(!case.texts[1].is_empty());
+        run(&case, refused.index(writes))?;
     });
     runtime.block_on(close(&engine));
 }
