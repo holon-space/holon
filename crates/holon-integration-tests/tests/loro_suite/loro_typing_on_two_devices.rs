@@ -40,7 +40,6 @@ use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestCaseResult;
 use tokio::sync::RwLock;
 
-
 const PAGE: &str = "block:typing-page";
 const TYPED: &str = "block:typing-block";
 

@@ -104,10 +104,7 @@ const OPS: [Op; 10] = [
 #[derive(Clone, Debug)]
 struct Case {
     source: Source,
-    loro: bool,
-    /// Each line gets a key that starts with the key of every later line. With
-    /// Loro on, the store takes no key from outside.
-    nested_keys: bool,
+    store: Store,
     /// Id and parent of each line; the parent is taken modulo the page plus
     /// the lines before this one.
     lines: Vec<(u128, usize)>,
@@ -118,6 +115,8 @@ struct Case {
 #[derive(Clone, Copy, Debug)]
 struct Store {
     loro: bool,
+    /// Each line gets a key that starts with the key of every later line. With
+    /// Loro on, the store takes no key from outside.
     nested_keys: bool,
 }
 
@@ -138,8 +137,7 @@ fn case_strategy(source: Source, store: Store) -> impl Strategy<Value = Case> {
     )
         .prop_map(move |(lines, steps)| Case {
             source,
-            loro: store.loro,
-            nested_keys: store.nested_keys,
+            store,
             lines,
             steps,
         })
@@ -161,8 +159,7 @@ fn fixed_cases(source: Source, store: Store) -> Vec<Case> {
         )
         .map(|steps| Case {
             source,
-            loro: store.loro,
-            nested_keys: store.nested_keys,
+            store,
             lines: lines.clone(),
             steps,
         })
@@ -487,7 +484,10 @@ async fn run(booted: &Booted, case: &Case, tally: &Tally) -> Result<(), TestCase
     for (n, (id, parent)) in case.lines.iter().enumerate() {
         let parent = nodes[parent % nodes.len()].clone();
         let id = fresh((id >> 64 << 64) | (salt.wrapping_add(n as u128) & u64::MAX as u128));
-        let key = case.nested_keys.then(|| "80".repeat(case.lines.len() - n));
+        let key = case
+            .store
+            .nested_keys
+            .then(|| "80".repeat(case.lines.len() - n));
         booted.create_with(&id, &parent, key.as_deref()).await;
         if let Some(key) = key {
             let stored = booted.stored().await;

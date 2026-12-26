@@ -43,7 +43,6 @@ use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 use tokio::sync::RwLock;
 
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Loro,
