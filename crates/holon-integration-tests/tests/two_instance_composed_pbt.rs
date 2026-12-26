@@ -36,6 +36,7 @@ use holon_integration_tests::pbt::composed::two_instance::boot_two_instances_on;
 use holon_integration_tests::pbt::composed::two_instance_transport::TransportChoice;
 use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
+use holon_org_format::OrgBlockExt;
 use holon_pbt_core::capabilities::SutReceiverBackend;
 use holon_pbt_core::capabilities::SutTwoInstance;
 use holon_pbt_core::capabilities::SyncRoundWitness;
@@ -943,7 +944,11 @@ async fn type_together(
         return false;
     }
     let target = targets[pick % targets.len()].clone();
-    if *task {
+    let is_todo = state[target.as_str()]
+        .block
+        .task_state()
+        .is_some_and(|s| s.keyword == CycleTarget::Todo.keyword());
+    if *task && !is_todo {
         open_editor(owner, &state, &target).await;
         owner
             .expect::<dyn SutMutate>()
@@ -1456,6 +1461,24 @@ fn letters_typed_on_both_peers_in_a_normal_block_are_kept() {
 #[test]
 fn letters_typed_on_both_peers_in_a_task_are_kept() {
     letters_typed_on_both_peers_stay(true);
+}
+
+/// The second step finds a block that the first one made a task.
+#[test]
+fn letters_typed_twice_in_one_task_are_kept() {
+    let step = PairStep::TypeTogether {
+        pick: 33,
+        task: true,
+        carets: (0, 0),
+        rounds: vec![(1, 1)],
+        ending: Ending::OpenAgain,
+    };
+    let script = [step.clone(), step];
+    let rt = rt();
+    let ref_state = wide_e2e_ref();
+    let (owner, receiver, writes, lag, vvs) = rt.block_on(run_pair_script(&ref_state, &script));
+    assert_eq!(writes, script.len(), "each step finds the block");
+    assert_converged(&owner, &receiver, writes, &lag, &vvs, "one task twice");
 }
 
 /// The owner's open editor does not show the letters that the receiver typed.
