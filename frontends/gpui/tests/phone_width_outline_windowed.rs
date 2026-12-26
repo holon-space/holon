@@ -1305,7 +1305,7 @@ fn graft_pitch_page(runtime: &tokio::runtime::Runtime, env: &TestEnvironment) {
             .block_on(env.create_block(id, GRAFT_PAGE_ID, content))
             .unwrap_or_else(|e| panic!("graft {id}: {e:#}"));
     }
-    for id in [PT_TASK_A, PT_TASK_B] {
+    for id in [PT_TASK_A, PT_TASK_B, PT_CONFLICT, PT_QUERY] {
         set_block_field(runtime, env, id, "task_state", "TODO");
     }
     set_block_field(runtime, env, PT_EMPTY, "content", "");
@@ -1420,13 +1420,19 @@ impl Win<'_> {
         )
     }
 
-    /// Click past the last glyph of `id`, where no link is, and wait until it
-    /// edits.
+    /// Click `id` and wait until it edits. The click lands in the padding above
+    /// the first text line: a link takes a click only on its glyphs.
     fn edit(&self, id: &str, width: f32) -> Vec<RenderedElement> {
         let uri = EntityUri::block(id);
         let els = self.elements();
         let read = self.text_rect(&els, id, width);
-        self.click(read.x + read.width - TEXT_PAD - 4.0, read.y + 8.0);
+        let page = self.main_root();
+        self.click(read.x + TEXT_PAD + 4.0, read.y + 2.0);
+        assert_eq!(
+            self.main_root(),
+            page,
+            "at {width}px the click that edits {uri} opened another page"
+        );
         self.frame_until(
             || format!("at {width}px a click on {uri} painted no editable_text"),
             |els| painted(els, &uri, "editable_text").is_some(),
@@ -2148,7 +2154,7 @@ fn check_marks(
     for (id, situation) in MARK_ROWS {
         let line_middle = win.text_rect(els, id, width).y + one_line_h / 2.0;
         let mut markers = vec![("bullet", holon_frontend::block_bullet_id_for(id))];
-        if id == PT_TASK_A {
+        if [PT_TASK_A, PT_CONFLICT, PT_QUERY].contains(&id) {
             markers.push(("task circle", holon_frontend::block_task_toggle_id_for(id)));
         }
         for (marker, el_id) in markers {
@@ -2764,6 +2770,45 @@ fn a_tap_on_a_page_row_opens_that_page() {
                 win.resize(*width, WRAP_WINDOW_H);
                 check_page_row_taps(&win, *width, &counts)?;
                 counts.hit(if is_phone(*width) { "phone" } else { "desktop" });
+                Ok(())
+            },
+        );
+    });
+}
+
+/// The click of [`Win::edit`] opens the editor of the row that ends with a
+/// link, also at the widths where the link reaches the right edge of the row.
+#[test]
+fn the_edit_click_never_lands_on_the_link_of_the_marked_row() {
+    use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+    with_pitch_page("Holon-Marked-Click", false, |win| {
+        let page = EntityUri::block(GRAFT_PAGE_ID);
+        let marked = EntityUri::block(PT_MARKED);
+        let counts = Counts::new(&["marked click"]);
+        run_part(
+            "marked click",
+            std::iter::once(356.86237)
+                .chain((300..=400).step_by(4).map(|w| w as f32))
+                .collect(),
+            300.0f32..400.0,
+            16,
+            &counts,
+            |width: &f32| {
+                focus_main(win.runtime, win.env, &page);
+                win.blur();
+                win.resize(*width, WRAP_WINDOW_H);
+                win.rows_painted(&[PT_MARKED], None, *width);
+                win.edit(PT_MARKED, *width);
+                let (focused, root) = (win.focused(), win.main_root());
+                counts.hit("marked click");
+                eprintln!("[marked] width={width} focused={focused:?} root={root}");
+                proptest::prop_assert!(
+                    focused == Some(marked.clone()) && root == page,
+                    "Edit click at {}px on the marked row focused {:?}, Main shows {}",
+                    width,
+                    focused,
+                    root
+                );
                 Ok(())
             },
         );
