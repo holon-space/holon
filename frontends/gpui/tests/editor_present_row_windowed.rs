@@ -36,6 +36,7 @@ use proptest::test_runner::TestCaseError;
 
 use crate::pbt_harness::window::Booted;
 use crate::pbt_harness::window::Counts;
+use crate::pbt_harness::window::TEXT_PAD;
 use crate::pbt_harness::window::Win;
 use crate::pbt_harness::window::boot;
 use crate::pbt_harness::window::painted;
@@ -841,16 +842,21 @@ impl Probe<'_> {
             Click::Front => {
                 self.win.edit(id, WIDTH);
             }
-            Click::Behind => {
-                let read = self.win.text_rect(&self.win.elements(), id, WIDTH);
-                self.win
-                    .click(read.x + read.width / 2.0, read.y + read.height / 2.0);
-                self.win.frame_until(
-                    || format!("a click behind the text of {id} opened no editor: {case:?}"),
-                    |els| painted(els, &EntityUri::block(id), "editable_text").is_some(),
-                );
-            }
+            Click::Behind => self.click_behind(id),
         }
+    }
+
+    /// A click behind the last letter of the last line.
+    fn click_behind(&self, id: &str) {
+        let read = self.win.text_rect(&self.win.elements(), id, WIDTH);
+        self.win.click(
+            read.x + read.width - TEXT_PAD / 2.0,
+            read.y + read.height - 2.0,
+        );
+        self.win.frame_until(
+            || format!("a click behind the text of {id} opened no editor"),
+            |els| painted(els, &EntityUri::block(id), "editable_text").is_some(),
+        );
     }
 
     /// The caret at `at` of `row` after the click of `case`. A click behind the
@@ -1465,6 +1471,96 @@ impl Probe<'_> {
         self.leave_and_click_again(id)
     }
 
+    /// Enter makes the two lines of `cut`, no letter and no mark goes, and no
+    /// menu is open before it.
+    fn check_cut(&self, cut: &Cut) -> Result<(), TestCaseError> {
+        let n = self.next_id.get();
+        self.next_id.set(n + 1);
+        let id = format!("epr-{n}");
+        let (runtime, env) = (self.win.runtime, self.win.env);
+        runtime
+            .block_on(env.create_block(&id, GRAFT_PAGE_ID, "new"))
+            .unwrap_or_else(|e| panic!("graft {id}: {e:#}"));
+        set_block_field(runtime, env, &id, "content", cut.source);
+        if !cut.keyword.is_empty() {
+            set_block_field(runtime, env, &id, "task_state", cut.keyword);
+        }
+        self.settle_all();
+        self.win.rows_painted(&[id.as_str()], None, WIDTH);
+        self.counts.hit(cut.situation);
+        let menu_entry = |entry: &str| {
+            self.win.frame_until(
+                || format!("no selected entry {entry:?}: {cut:?}"),
+                |els| {
+                    els.iter()
+                        .any(|e| e.widget_type == "popup_item_selected" && e.el_id.contains(entry))
+                },
+            );
+        };
+        self.click_behind(&id);
+        for step in &cut.steps {
+            match step {
+                Step::Key(key) => self.key(key),
+                Step::OpenMenu(letters) => {
+                    self.type_text(letters);
+                    menu_entry("");
+                }
+                Step::TakeNewPage => {
+                    for _ in 0..3 {
+                        self.key("down");
+                    }
+                    menu_entry("create_new");
+                    self.key("enter");
+                    self.settle_all();
+                }
+                Step::ClickFirstLetter => {
+                    let line = self.win.text_rect(&self.win.elements(), &id, WIDTH);
+                    self.win
+                        .click(line.x + TEXT_PAD + 1.0, line.y + line.height / 2.0);
+                }
+            }
+        }
+        self.settle_all();
+        let open_menu = self
+            .win
+            .elements()
+            .iter()
+            .any(|e| e.widget_type.starts_with("popup_item"));
+        let own = self.stored_row(&id);
+        let others: Vec<DataRow> = self
+            .siblings()
+            .into_iter()
+            .filter(|row| row.get("id") != own.get("id"))
+            .collect();
+        self.key("enter");
+        self.settle_all();
+        let mut rows: Vec<(String, String)> = self
+            .siblings()
+            .iter()
+            .filter(|row| others.iter().all(|other| other.get("id") != row.get("id")))
+            .map(|row| {
+                let id = row.get("id").and_then(|v| v.as_string()).expect("an id");
+                (id.to_string(), surface(row).trim().to_string())
+            })
+            .collect();
+        self.win.blur();
+        for (row, _) in &rows {
+            let row = EntityUri::parse(row).expect("a block id");
+            runtime
+                .block_on(env.delete_block(row.id()))
+                .unwrap_or_else(|e| panic!("delete {row}: {e:#}"));
+        }
+        self.settle_all();
+        // At the start or the end of the text either row may keep the id.
+        rows.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut wanted = cut.lines.to_vec();
+        wanted.sort();
+        let got: Vec<String> = rows.into_iter().map(|(_, text)| text).collect();
+        prop_assert_eq!(got, wanted, "the lines after Enter");
+        prop_assert!(!open_menu, "a menu was open before Enter");
+        Ok(())
+    }
+
     /// The entry of the open menu stands in place of the letters that were
     /// typed for it, and no other letter goes.
     fn pick_from_menu(&self, id: &str, case: &Case, present: &Row) -> Result<(), TestCaseError> {
@@ -1714,6 +1810,24 @@ fn run_cases_with(
     drawn: impl Strategy<Value = Case>,
     situations: &'static [&'static str],
 ) {
+    in_window(title, loro, situations, |probe, part| {
+        run_part(part, fixed, drawn, CASES, &probe.counts, |c| {
+            if enter {
+                probe.check_enter(c)
+            } else {
+                probe.check(c)
+            }
+        })
+    });
+}
+
+/// Runs `body` in a window of its own, with the name of the store.
+fn in_window(
+    title: &'static str,
+    loro: bool,
+    situations: &'static [&'static str],
+    body: impl FnOnce(&Probe<'_>, &str),
+) {
     let started = std::time::Instant::now();
     let Booted {
         mut app,
@@ -1750,15 +1864,7 @@ fn run_cases_with(
             lost_between_key_and_write: Cell::new(0),
         };
         let part = if loro { "with Loro" } else { "without Loro" };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_part(part, fixed, drawn, CASES, &probe.counts, |c| {
-                if enter {
-                    probe.check_enter(c)
-                } else {
-                    probe.check(c)
-                }
-            })
-        }));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&probe, part)));
         eprintln!(
             "[lost] {part}: {} cases where a key's write overwrote the change from outside, {} \
              where the text from outside replaced the first of two keys, {} where it showed only \
@@ -2077,6 +2183,208 @@ fn a_letter_changes_where_the_caret_stands_with_loro() {
 #[test]
 fn a_letter_changes_where_the_caret_stands_without_loro() {
     run_places("Holon-Editor-Letters-Sql", false, false);
+}
+
+/// A line, what the person does in it after a click behind its text, and the
+/// two lines that Enter then makes of it.
+#[derive(Clone, Debug)]
+struct Cut {
+    situation: &'static str,
+    source: &'static str,
+    keyword: &'static str,
+    steps: Vec<Step>,
+    lines: [String; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Key(&'static str),
+    /// Letters, and the menu that they open.
+    OpenMenu(&'static str),
+    /// The last entry of the open menu of pages.
+    TakeNewPage,
+    ClickFirstLetter,
+}
+
+/// End, `lefts` letters to the left, Enter.
+fn cut_after_click(source: &'static str, keyword: &'static str, lefts: usize) -> Cut {
+    let (head, tail) = source.split_at(source.len() - lefts);
+    let head = if keyword.is_empty() {
+        head.to_string()
+    } else {
+        format!("{keyword} {head}")
+    };
+    Cut {
+        situation: "a click, then enter",
+        source,
+        keyword,
+        steps: std::iter::once(Step::Key("end"))
+            .chain(std::iter::repeat_n(Step::Key("left"), lefts))
+            .collect(),
+        lines: [head.trim_end().to_string(), tail.to_string()],
+    }
+}
+
+/// End, `lefts` letters to the left into a finished link that nobody types,
+/// Enter: behind the letters of the link, or in front of them.
+fn cut_at_a_finished_link(lefts: usize, lines: [&str; 2]) -> Cut {
+    Cut {
+        situation: "the caret in a finished link, then enter",
+        lines: lines.map(str::to_string),
+        ..cut_after_click("ab [[t-widget:aa][cd]]", "", lefts)
+    }
+}
+
+/// Behind the first word of `alpha beta`.
+const BEHIND_ALPHA: [Step; 6] = [
+    Step::Key("home"),
+    Step::Key("right"),
+    Step::Key("right"),
+    Step::Key("right"),
+    Step::Key("right"),
+    Step::Key("right"),
+];
+
+const LEAVING: [&str; 5] = [
+    "a menu left by left",
+    "a menu left by right",
+    "a menu left by home",
+    "a menu left by end",
+    "a menu left by a click",
+];
+
+/// Letters that open a menu, then the caret leaves their word, then Enter.
+fn cut_after_a_left_menu(typed: &'static str, leaving: &'static str) -> Cut {
+    let (steps, head, tail) = match leaving {
+        "a menu left by left" => (
+            vec![Step::Key("left"); typed.len()],
+            "alpha".to_string(),
+            format!("{} beta", typed.trim_start()),
+        ),
+        "a menu left by right" => (
+            vec![Step::Key("right")],
+            format!("alpha{typed}"),
+            "beta".to_string(),
+        ),
+        "a menu left by end" => (
+            vec![Step::Key("end")],
+            format!("alpha{typed} beta"),
+            String::new(),
+        ),
+        to_the_start => (
+            vec![if to_the_start == "a menu left by home" {
+                Step::Key("home")
+            } else {
+                Step::ClickFirstLetter
+            }],
+            String::new(),
+            format!("alpha{typed} beta"),
+        ),
+    };
+    Cut {
+        situation: leaving,
+        source: "alpha beta",
+        keyword: "",
+        steps: BEHIND_ALPHA
+            .into_iter()
+            .chain([Step::OpenMenu(typed)])
+            .chain(steps)
+            .collect(),
+        lines: [head, tail],
+    }
+}
+
+/// The lines with marks end in a word without one. The last link goes to the
+/// page of these rows, the others to a target that is not there.
+const MARKED: [&str; 5] = [
+    "*ab* cd two",
+    "ab [[t-widget:aa][cd]] two",
+    "*ab* [[t-widget:aa][cd]] two",
+    "[[t-widget:aa][cd]] two",
+    "ab [[block:wslice-graft-page][cd]] two",
+];
+const MENU_LETTERS: [&str; 2] = [" [[qq", " /del"];
+
+fn fixed_cuts() -> Vec<Cut> {
+    let link = MARKED[1];
+    let both = MARKED[2];
+    assert!(MARKED[4].contains(GRAFT_PAGE_ID), "a link to a page");
+    let mut cuts = vec![
+        cut_after_click("ab cd two", "", 3),
+        cut_after_click(
+            "ab [[t-widget:aa][cd]] two three four five six seven",
+            "",
+            3,
+        ),
+        cut_after_click(link, "TODO", 3),
+        cut_after_click(both, "TODO", 3),
+        cut_at_a_finished_link(2, ["ab [[t-widget:aa][cd]]", ""]),
+        cut_at_a_finished_link(4, ["ab", "[[t-widget:aa][cd]]"]),
+        // Inside the command the menu stays, and the entry replaces it whole.
+        Cut {
+            situation: "an entry of a menu, then enter",
+            source: "alpha beta",
+            keyword: "",
+            steps: BEHIND_ALPHA
+                .into_iter()
+                .chain([
+                    Step::OpenMenu(" [[qq"),
+                    Step::Key("left"),
+                    Step::TakeNewPage,
+                ])
+                .collect(),
+            lines: ["alpha [[qq]]".to_string(), "beta".to_string()],
+        },
+    ];
+    cuts.extend(MARKED.map(|source| cut_after_click(source, "", 3)));
+    for typed in MENU_LETTERS {
+        cuts.extend(LEAVING.map(|leaving| cut_after_a_left_menu(typed, leaving)));
+    }
+    cuts
+}
+
+fn arb_cut() -> impl Strategy<Value = Cut> {
+    prop_oneof![
+        (
+            prop::sample::select(MARKED.to_vec()),
+            prop::sample::select(KEYWORDS.to_vec()),
+            1..=3usize,
+        )
+            .prop_map(|(source, keyword, lefts)| cut_after_click(source, keyword, lefts)),
+        (
+            prop::sample::select(MENU_LETTERS.to_vec()),
+            prop::sample::select(LEAVING.to_vec()),
+        )
+            .prop_map(|(typed, leaving)| cut_after_a_left_menu(typed, leaving)),
+    ]
+}
+
+fn run_cuts(title: &'static str, loro: bool) {
+    const SITUATIONS: &[&str] = &[
+        "a click, then enter",
+        "the caret in a finished link, then enter",
+        "an entry of a menu, then enter",
+        LEAVING[0],
+        LEAVING[1],
+        LEAVING[2],
+        LEAVING[3],
+        LEAVING[4],
+    ];
+    in_window(title, loro, SITUATIONS, |probe, part| {
+        run_part(part, fixed_cuts(), arb_cut(), CASES, &probe.counts, |cut| {
+            probe.check_cut(cut)
+        })
+    });
+}
+
+#[test]
+fn enter_cuts_the_line_when_nobody_types_for_a_menu_with_loro() {
+    run_cuts("Holon-Editor-Cuts-Loro", true);
+}
+
+#[test]
+fn enter_cuts_the_line_when_nobody_types_for_a_menu_without_loro() {
+    run_cuts("Holon-Editor-Cuts-Sql", false);
 }
 
 #[test]

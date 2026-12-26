@@ -267,20 +267,23 @@ pub struct EditorViewModel {
     /// line-relative offset it was removed from. `Some` exactly while a phase
     /// is hiding it; the text goes back verbatim when the phase is cancelled.
     hidden_command: Option<HiddenCommandText>,
-    /// The exact line a [`EditorAction::RestoreCommandText`] is about to
-    /// produce. Re-inserting the command text is a programmatic edit that fires
-    /// the same change event a keystroke does, and the re-inserted `/` would
-    /// instantly re-open the menu the user just escaped out of.
+    /// The exact line that the editor itself is about to write: a command text
+    /// that comes back, an entry of a menu, a line without its command. The
+    /// write fires the same change event a keystroke does, and a sign in the
+    /// line would open a menu that nobody asked for.
     ///
     /// Matching on the CONTENT rather than arming a bare one-shot keeps this
     /// self-limiting: if the programmatic change event never arrives, the next
     /// real keystroke produces a different line and is handled normally instead
     /// of being swallowed.
-    restoring_to: Option<String>,
+    own_write: Option<String>,
     /// Where the command of the open menu starts on its line. The menu keeps
     /// the place it had when it opened; a row that is shown meanwhile can move
     /// the command.
     command_start: usize,
+    /// Where it ends, and that line, at the last change of the text.
+    command_end: usize,
+    command_line: String,
     /// The owning document's `#+TODO:` vocabulary, read once per focus. It
     /// governs what the editable surface SHOWS (the source projection and its
     /// refusals) and, through [`Self::surface`], which channel its commits
@@ -315,8 +318,10 @@ impl EditorViewModel {
             pending_directive: None,
             ephemeral_newborns: None,
             hidden_command: None,
-            restoring_to: None,
+            own_write: None,
             command_start: 0,
+            command_end: 0,
+            command_line: String::new(),
             vocabulary: None,
         }
     }
@@ -910,15 +915,8 @@ impl EditorViewModel {
     /// `cursor_byte` is the cursor BYTE offset within that line (GPUI callers
     /// convert their character column first — see `check_triggers`).
     pub fn on_text_changed(&mut self, current_line: &str, cursor_byte: usize) -> EditorAction {
-        if let Some(expected) = &self.restoring_to {
-            let is_the_restore = expected == current_line;
-            self.restoring_to = None;
-            if is_the_restore {
-                // Our own re-insertion coming back as a change event. Letting
-                // it reach `check_triggers` would re-open the menu on the `/`
-                // we just put back, undoing the user's Escape.
-                return EditorAction::None;
-            }
+        if self.own_write.take().as_deref() == Some(current_line) {
+            return EditorAction::None;
         }
         if let Some(hidden) = &self.hidden_command {
             // While a picker phase hides its command text there is no trigger
@@ -929,6 +927,8 @@ impl EditorViewModel {
             match hidden.anchor_in(current_line) {
                 Some(anchor) if cursor_byte >= anchor => {
                     let term = current_line[anchor..cursor_byte].to_string();
+                    self.command_end = cursor_byte;
+                    self.command_line = current_line.to_string();
                     self.handler.popup.on_text_changed(&term);
                     return EditorAction::UpdatePopup;
                 }
@@ -958,6 +958,8 @@ impl EditorViewModel {
         let result = if let Some(event) = view_event {
             if let ViewEvent::TriggerFired { prefix_start, .. } = &event {
                 self.command_start = *prefix_start;
+                self.command_end = cursor_byte;
+                self.command_line = current_line.to_string();
             }
             self.handler.handle(event)
         } else if self.handler.is_overlay_active() {
@@ -1124,11 +1126,29 @@ impl EditorViewModel {
         self.hidden_command = Some(HiddenCommandText { line_prefix, text });
     }
 
-    /// Report the line a [`EditorAction::RestoreCommandText`] just produced, so
-    /// the change event that re-insertion fires is not mistaken for the user
-    /// typing the trigger again.
-    pub fn command_text_restored(&mut self, restored_line: String) {
-        self.restoring_to = Some(restored_line);
+    /// Report a `line` that the editor writes itself, so the change event of
+    /// that write is not mistaken for the user typing a trigger.
+    pub fn line_written(&mut self, line: String) {
+        self.own_write = Some(line);
+    }
+
+    /// The caret stands at `cursor_byte` of `line` and the text did not change.
+    /// An open menu closes when that is outside the command typed for it.
+    pub fn on_caret_moved(&mut self, line: &str, cursor_byte: usize) -> EditorAction {
+        let command = self.command_start + 1..=self.command_end;
+        if line == self.command_line
+            && (command.contains(&cursor_byte) || cursor_byte == self.command_end)
+        {
+            return EditorAction::None;
+        }
+        let result = self.handler.handle(ViewEvent::TriggerDismissed);
+        self.handle_result_to_action(result)
+    }
+
+    /// Where the command of the open menu ends on its line. The caret can stand
+    /// inside the command.
+    pub fn command_end(&self) -> usize {
+        self.command_end
     }
 
     /// The slash-command text currently held out of the visible editor.

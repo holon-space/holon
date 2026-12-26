@@ -399,6 +399,21 @@ fn a_queued_paste_lands_after_the_stripped_command(cx: &mut TestAppContext) {
     assert_eq!(run_command_with_queued_keys(cx, "cmd-v"), "ab P");
 }
 
+/// The strip writes the line itself, so a slash word in front of the command
+/// opens no menu. Fixed lines: only the place of that word matters.
+#[gpui::test]
+fn a_stripped_command_opens_no_menu_for_an_earlier_slash_word(cx: &mut TestAppContext) {
+    for kept in ["/del ", "ab / x ", "ab /emb "] {
+        let (rig, vcx) = mount(cx);
+        focus_editor(vcx, &rig);
+        type_text(vcx, &format!("{kept}/del"));
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(buffer(vcx, &rig), kept);
+        assert!(!menu_open(vcx, &rig), "a menu stands open on {kept:?}");
+    }
+}
+
 #[gpui::test]
 fn a_search_term_queued_behind_the_picker_enter_survives_the_hide(cx: &mut TestAppContext) {
     let (rig, vcx) = mount(cx);

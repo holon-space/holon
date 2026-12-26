@@ -511,7 +511,8 @@ impl EditorView {
             let services = services.clone();
             let row_uri = row_uri.clone();
             let mut composed = None;
-            cx.observe(&input, move |_, input, cx| {
+            cx.observe_in(&input, window, move |this, input, window, cx| {
+                this.close_left_menu(window, cx);
                 let input = input.read(cx);
                 let now = input.ime_marked_range().map(|_| input.value());
                 if now.is_some() && now != composed {
@@ -826,6 +827,30 @@ impl EditorView {
         };
         let (target, _) = self.surface_of(&row);
         self.converge_to(source, &target, window, cx);
+    }
+
+    /// Close an open menu when the caret has left the command typed for it.
+    fn close_left_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let action = {
+            let mut vm = self.controller.lock().unwrap();
+            let input = self.input.read(cx);
+            // A text that is not in the buffer yet still reports its change.
+            if !vm.is_popup_active() || input.value().as_ref() != vm.buffer() {
+                return;
+            }
+            let (text, cursor) = (input.value(), input.cursor());
+            let (line_start, line_end) = line_bounds(&text, cursor);
+            vm.on_caret_moved(&text[line_start..line_end], cursor - line_start)
+        };
+        apply_popup_action(
+            action,
+            &self.controller,
+            &self.input,
+            &self.services,
+            window.window_handle(),
+            self.input.entity_id(),
+            cx,
+        );
     }
 
     /// Set the caret that an operation armed for this row, once the editor
@@ -2089,6 +2114,7 @@ fn line_bounds(text: &str, cursor: usize) -> (usize, usize) {
 /// dispatches, and the next queued key must see the spliced buffer.
 fn splice_command(
     state: &mut InputState,
+    controller: &Mutex<EditorViewModel>,
     start: usize,
     command: &str,
     replacement: &str,
@@ -2112,6 +2138,11 @@ fn splice_command(
     new_text.push_str(&text[..start]);
     new_text.push_str(replacement);
     new_text.push_str(&text[end..]);
+    let (line_start, line_end) = line_bounds(&new_text, caret);
+    controller
+        .lock()
+        .unwrap()
+        .line_written(new_text[line_start..line_end].to_string());
     state.set_value(&new_text, window, cx);
     let pos = state.text().offset_to_position(caret);
     state.set_cursor_position(pos, window, cx);
@@ -2155,13 +2186,23 @@ fn apply_popup_action(
             let cursor = input.read(cx).cursor();
             let (line_start, _) = line_bounds(&text, cursor);
             let abs_start = line_start + prefix_start;
-            let command = text[abs_start..cursor].to_string();
+            let abs_end = line_start + controller.lock().unwrap().command_end();
+            let command = text[abs_start..abs_end].to_string();
 
             let input = input.clone();
+            let controller = controller.clone();
             cx.defer(move |cx| {
                 let _ = cx.update_window(window_handle, |_, window, cx| {
                     input.update(cx, |state, cx| {
-                        splice_command(state, abs_start, &command, &replacement, window, cx);
+                        splice_command(
+                            state,
+                            &controller,
+                            abs_start,
+                            &command,
+                            &replacement,
+                            window,
+                            cx,
+                        );
                     });
                 });
             });
@@ -2195,9 +2236,11 @@ fn apply_popup_action(
                      abs_start={abs_start}"
                 );
             }
-            let command = text[abs_start..cursor].to_string();
+            let abs_end = line_start + controller.lock().unwrap().command_end();
+            let command = text[abs_start..abs_end].to_string();
 
             let input = input.clone();
+            let controller = controller.clone();
             let services_for_dispatch = services.clone();
             let rt = services.runtime_handle();
             let owed = services
@@ -2209,7 +2252,7 @@ fn apply_popup_action(
             cx.defer(move |cx| {
                 let _ = cx.update_window(window_handle, |_, window, cx| {
                     input.update(cx, |state, cx| {
-                        splice_command(state, abs_start, &command, "", window, cx);
+                        splice_command(state, &controller, abs_start, &command, "", window, cx);
                     });
                 });
                 // ALLOW(admit-in-defer): the strip and the dispatch must follow
@@ -2261,12 +2304,14 @@ fn apply_popup_action(
                 let cursor = input.read(cx).cursor();
                 let line_start = text[..cursor].rfind('\n').map(|p| p + 1).unwrap_or(0);
                 let abs_start = line_start + strip_prefix_start;
-                let command = text[abs_start..cursor].to_string();
+                let abs_end = line_start + controller.lock().unwrap().command_end();
+                let command = text[abs_start..abs_end].to_string();
                 let input = input.clone();
+                let controller = controller.clone();
                 cx.defer(move |cx| {
                     let _ = cx.update_window(window_handle, |_, window, cx| {
                         input.update(cx, |state, cx| {
-                            splice_command(state, abs_start, &command, "", window, cx);
+                            splice_command(state, &controller, abs_start, &command, "", window, cx);
                         });
                     });
                 });
@@ -2362,12 +2407,13 @@ fn apply_popup_action(
             new_text.push_str(&text[..abs_start]);
             new_text.push_str(&restored);
             new_text.push_str(&text[abs_start..]);
-            let new_cursor = cursor.max(abs_start) + restored.len();
+            let new_cursor = if cursor < abs_start {
+                cursor
+            } else {
+                cursor + restored.len()
+            };
             let restored_line = new_text[line_start..line_end + restored.len()].to_string();
-            controller
-                .lock()
-                .unwrap()
-                .command_text_restored(restored_line);
+            controller.lock().unwrap().line_written(restored_line);
 
             let input = input.clone();
             cx.defer(move |cx| {

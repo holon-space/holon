@@ -745,25 +745,18 @@ impl HeadlessEditorMirror {
             .any(|m| matches!(*m, "ctrl" | "alt" | "cmd"));
 
         match keystroke {
-            "home" if !has_ctrl_alt_cmd => {
-                self.set_cursor(&block_id, occ, 0);
-            }
-            "end" if !has_ctrl_alt_cmd => {
-                self.set_cursor(&block_id, occ, current_text.len());
-            }
-            "right" if !has_ctrl_alt_cmd => {
-                self.set_cursor(
-                    &block_id,
-                    occ,
-                    editor_caret::move_right(&current_text, cursor_byte),
-                );
-            }
-            "left" if !has_ctrl_alt_cmd => {
-                self.set_cursor(
-                    &block_id,
-                    occ,
-                    editor_caret::move_left(&current_text, cursor_byte),
-                );
+            "home" | "end" | "left" | "right" if !has_ctrl_alt_cmd => {
+                let to = match keystroke {
+                    "home" => 0,
+                    "end" => current_text.len(),
+                    "right" => editor_caret::move_right(&current_text, cursor_byte),
+                    _ => editor_caret::move_left(&current_text, cursor_byte),
+                };
+                self.set_cursor(&block_id, occ, to);
+                if to != cursor_byte {
+                    // The windowed editor closes its menu when the caret moves.
+                    self.slash_menus.lock().unwrap().remove(&block_id);
+                }
             }
             "backspace" if cursor_byte == 0 && !has_ctrl_alt_cmd && !has_shift => {
                 let intent = structural_block_action(
