@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,13 +22,17 @@ use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_s
 use holon_integration_tests::pbt::frontend_slice::AfterStop;
 use holon_integration_tests::pbt::frontend_slice::HeadlessFrontendComponent;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
+use holon_loro::LoroDocument;
 use holon_loro::LoroDocumentStore;
+use holon_loro::WriteOrigin;
 use holon_loro::device_pairing_op::DevicePairing;
 use holon_loro::device_pairing_op::PairingInvite;
 use holon_loro::device_pairing_op::SwapPlace;
 use holon_loro::device_pairing_op::hold_next_boot;
 use holon_loro::loro_document_store::DocScope;
 use holon_loro::pairing_swap;
+use holon_loro::peer_versions::PeerVersions;
+use holon_loro::update_log;
 use holon_orgmode::models::OrgBlockExt;
 use holon_pbt_core::ComponentSet;
 use proptest::prelude::*;
@@ -46,6 +51,7 @@ const IN_FILE: &str = "join-file";
 
 /// A page of the joining device that nobody touches.
 const QUIET_PAGE: &str = "quiet-page";
+const QUIET_NOTE: &str = "quiet-note";
 
 /// A page that both devices have, each with a block of its own on it.
 const BOTH_PAGE: &str = "both-page";
@@ -231,6 +237,7 @@ struct Joiner {
 /// Two devices with an invite over a held link: `open` lets the copy go on.
 struct Rig {
     joiner: Joiner,
+    owner: Joiner,
     invite: String,
     open: watch::Sender<bool>,
     _devices: (ComposedSut, ComposedSut),
@@ -469,9 +476,8 @@ async fn boot() -> ComposedSut {
     compose_sut_windowed_base_seeded(&set, &IdResolver::default(), &[], &[]).await
 }
 
-async fn rig() -> Rig {
-    let (owner, bundle) = (boot().await, boot().await);
-    let joiner = Joiner::of(bundle.frontend.as_ref().expect("a frontend"));
+/// Fills a joining device.
+async fn fill_joiner(joiner: &Joiner) {
     joiner.create(PAGE, None).await;
     for id in [
         "join-edit",
@@ -483,20 +489,26 @@ async fn rig() -> Rig {
         joiner.create(id, Some(PAGE)).await;
     }
     joiner.create(QUIET_PAGE, None).await;
-    joiner.create("quiet-note", Some(QUIET_PAGE)).await;
-    let owning = Joiner::of(owner.frontend.as_ref().expect("a frontend"));
-    owning.create(OWNER_PAGE, None).await;
-    owning.create(OWNER_NOTE, Some(OWNER_PAGE)).await;
-    for (device, own_note) in [(&joiner, "both-own"), (&owning, "both-owner")] {
-        device.create(BOTH_PAGE, None).await;
-        device.create(BOTH_NOTE, Some(BOTH_PAGE)).await;
-        device.create(own_note, Some(BOTH_PAGE)).await;
-    }
+    joiner.create(QUIET_NOTE, Some(QUIET_PAGE)).await;
+    fill_both_page(joiner, "both-own").await;
+}
 
+async fn fill_owner(owner: &Joiner) {
+    owner.create(OWNER_PAGE, None).await;
+    owner.create(OWNER_NOTE, Some(OWNER_PAGE)).await;
+    fill_both_page(owner, "both-owner").await;
+}
+
+async fn fill_both_page(device: &Joiner, own_note: &str) {
+    device.create(BOTH_PAGE, None).await;
+    device.create(BOTH_NOTE, Some(BOTH_PAGE)).await;
+    device.create(own_note, Some(BOTH_PAGE)).await;
+}
+
+/// An invite of `owner` over a held link.
+async fn held_invite(owner: &Joiner) -> (String, watch::Sender<bool>) {
     let offer = owner
         .session
-        .as_ref()
-        .expect("a session")
         .execute_operation(
             &EntityName::new("device"),
             "pair_offer",
@@ -522,12 +534,22 @@ async fn rig() -> Rig {
         .expect("the invite over the held link")
         .encode()
         .expect("encodes");
+    (invite, open)
+}
 
+async fn rig() -> Rig {
+    let devices = (boot().await, boot().await);
+    let owner = Joiner::of(devices.0.frontend.as_ref().expect("a frontend"));
+    let joiner = Joiner::of(devices.1.frontend.as_ref().expect("a frontend"));
+    fill_joiner(&joiner).await;
+    fill_owner(&owner).await;
+    let (invite, open) = held_invite(&owner).await;
     Rig {
         joiner,
+        owner,
         invite,
         open,
-        _devices: (owner, bundle),
+        _devices: devices,
     }
 }
 
@@ -538,8 +560,7 @@ struct Whole {
 }
 
 impl Whole {
-    async fn of(rig: &Rig) -> Self {
-        let joiner = &rig.joiner;
+    async fn of(joiner: &Joiner, owner: &Joiner) -> Self {
         for (page, last) in [
             (PAGE, "* join-file"),
             (QUIET_PAGE, "* quiet-note"),
@@ -547,7 +568,6 @@ impl Whole {
         ] {
             joiner.page_file(page, last).await;
         }
-        let owner = Joiner::of(rig._devices.0.frontend.as_ref().expect("a frontend"));
         owner.page_file(OWNER_PAGE, "* owner-note").await;
         owner.page_file(BOTH_PAGE, "* both-owner").await;
         joiner.write_back_settled().await;
@@ -564,9 +584,13 @@ impl Whole {
     }
 
     fn change(&mut self, id: &str, to: &str) {
+        assert!(self.joined.0.contains_key(&uri(id)), "no block {id}");
         for (blocks, files) in [&mut self.own, &mut self.joined] {
-            blocks.get_mut(&uri(id)).expect("the block").0 = to.to_string();
-            replace_line(files, &format!("* {id}"), &format!("* {to}"));
+            let Some(block) = blocks.get_mut(&uri(id)) else {
+                continue;
+            };
+            let from = std::mem::replace(&mut block.0, to.to_string());
+            replace_line(files, &format!("* {from}"), &format!("* {to}"));
         }
     }
 }
@@ -680,7 +704,7 @@ fn an_edit_inside_the_exchange_is_kept() {
 async fn edits_lost_at(place: SwapPlace) -> (AfterStop, Whole, Vec<String>) {
     let rig = rig().await;
     let joiner = &rig.joiner;
-    let mut whole = Whole::of(&rig).await;
+    let mut whole = Whole::of(&rig.joiner, &rig.owner).await;
     let (reached, go_on) = joiner.pairing.hold_next_swap(place);
     rig.open.send_replace(true);
     let join = joiner.join(&rig.invite);
@@ -782,7 +806,7 @@ fn stop_at(place: SwapPlace) -> (AfterStop, Whole) {
     let (stopped, go_on, whole) = runtime.block_on(async {
         let rig = rig().await;
         let joiner = &rig.joiner;
-        let mut whole = Whole::of(&rig).await;
+        let mut whole = Whole::of(&rig.joiner, &rig.owner).await;
 
         let (reached, go_on) = joiner.pairing.hold_next_swap(place);
         rig.open.send_replace(true);
@@ -836,4 +860,209 @@ fn stop_in_boot(stopped: &AfterStop, place: SwapPlace) {
     });
     drop(runtime);
     assert!(go_on.send(()).is_err(), "{place:?}: the start went on");
+}
+
+/// The history that an owner's store holds when a device joins it. A closed
+/// set, so each has a test of its own and nothing is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerHistory {
+    /// All of it cut by a program that did not look for paired devices.
+    CutWithoutADevice,
+    /// Cut below the version of a device that is paired already.
+    CutForADevice,
+    Uncut,
+}
+
+/// The first save of a session, which cuts the history that every paired
+/// device holds.
+async fn first_save_of_a_session(store_dir: &Path) {
+    let store = LoroDocumentStore::new(store_dir.to_path_buf());
+    store.get_doc(DocScope::Global).await.expect("the store");
+    store.checkpoint().await.expect("the save");
+}
+
+impl OwnerHistory {
+    /// Cuts the store of an owner that does not run.
+    async fn cut(self, store_dir: &Path) {
+        let snapshot = pairing_swap::global_snapshot(store_dir);
+        let (doc, _) = update_log::read_persisted(&snapshot).expect("the owner's store");
+        match self {
+            Self::Uncut => {}
+            Self::CutWithoutADevice => {
+                let all = loro::ExportMode::shallow_snapshot_owned(doc.oplog_frontiers());
+                let cut = doc.export(all).expect("the cut document");
+                std::fs::write(&snapshot, cut).expect("the cut store");
+                update_log::reset(&update_log::log_path(&snapshot)).expect("the empty log");
+            }
+            Self::CutForADevice => {
+                let paired = PeerVersions::in_memory(7).hello(&doc.oplog_vv());
+                let ledger = PeerVersions::open(store_dir).expect("the owner's ledger");
+                ledger.record(&paired).expect("the paired device");
+                first_save_of_a_session(store_dir).await;
+            }
+        }
+    }
+}
+
+/// A device with a runtime of its own, so it stops while the other runs.
+struct Device {
+    side: Joiner,
+    /// What a first boot holds beside the frontend.
+    _sut: Option<ComposedSut>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Device {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let sut = runtime.block_on(boot());
+        let side = Joiner::of(sut.frontend.as_ref().expect("a frontend"));
+        Self {
+            side,
+            _sut: Some(sut),
+            runtime,
+        }
+    }
+
+    fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        self.runtime.block_on(work)
+    }
+
+    /// Ends the session, changes its store with `between`, starts the next.
+    fn restart<F: Future<Output = ()>>(self, between: impl FnOnce(PathBuf) -> F) -> Self {
+        let Self {
+            side,
+            _sut: sut,
+            runtime,
+        } = self;
+        let (stopped, dir) = runtime.block_on(async move {
+            side.write_back_settled().await;
+            side.store.save_all().await.expect("the save of the end");
+            let dir = side.store.storage_dir().to_path_buf();
+            let stopped = side.frontend.after_stop();
+            drop((side, sut));
+            (stopped, dir)
+        });
+        drop(runtime);
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let side = runtime.block_on(async {
+            between(dir).await;
+            Joiner::of(&Arc::new(Box::pin(stopped.boot()).await))
+        });
+        Self {
+            side,
+            _sut: None,
+            runtime,
+        }
+    }
+
+    fn document(&self) -> Arc<LoroDocument> {
+        self.run(self.side.store.get_doc(DocScope::Global))
+            .expect("the global document")
+    }
+
+    fn is_cut(&self) -> bool {
+        self.document()
+            .with_read(|d| Ok(d.is_shallow()))
+            .expect("the document")
+    }
+
+    /// One round of the sync: what `self` lacks of `from`, and the version that
+    /// `from` has then.
+    fn receive(&self, from: &Device) -> anyhow::Result<()> {
+        let have = self.document().with_read(|d| Ok(d.oplog_vv()))?;
+        let (delta, version) = from.document().with_read(|d| {
+            let delta = d.export(loro::ExportMode::updates(&have))?;
+            Ok((delta, d.oplog_vv()))
+        })?;
+        let _in = self.runtime.enter();
+        self.document()
+            .apply_update_with_origin(WriteOrigin::SyncImport, &delta)?;
+        let hello = from.side.store.peer_versions()?.hello(&version);
+        self.side.store.peer_versions()?.record(&hello)
+    }
+
+    fn differs_from(&self, whole: &Whole) -> Vec<String> {
+        let (blocks, files) = &whole.joined;
+        self.run(self.side.differs_from(blocks, files))
+    }
+}
+
+/// Each device gets what it lacks of the other: what is wrong on either then.
+fn sync(joiner: &Device, owner: &Device, whole: &Whole) -> Vec<String> {
+    for (to, from) in [(owner, joiner), (joiner, owner)] {
+        if let Err(refused) = to.receive(from) {
+            return vec![format!("a round is refused: {refused:#}")];
+        }
+    }
+    [("joiner", joiner), ("owner", owner)]
+        .into_iter()
+        .flat_map(|(name, device)| {
+            let wrong = device.differs_from(whole);
+            wrong.into_iter().map(move |w| format!("{name}: {w}"))
+        })
+        .collect()
+}
+
+/// Each device changes a block that came from the other, before either gets
+/// the change of the other.
+fn edit_both_ways(joiner: &Device, owner: &Device, whole: &mut Whole, now: &str) -> Vec<String> {
+    for (device, id) in [(joiner, OWNER_NOTE), (owner, QUIET_NOTE)] {
+        let to = format!("{id} {now}");
+        device.run(device.side.write(id, &to)).expect("the edit");
+        whole.change(id, &to);
+    }
+    sync(joiner, owner, whole)
+}
+
+/// A device with text of its own joins the owner, and both go on: edits both
+/// ways, a cut and a restart of each, edits both ways again.
+fn joins_and_goes_on(history: OwnerHistory) {
+    let owner = Device::new();
+    owner.run(fill_owner(&owner.side));
+    owner.run(owner.side.page_file(BOTH_PAGE, "* both-owner"));
+    let owner = owner.restart(|dir| async move { history.cut(&dir).await });
+    assert_eq!(owner.is_cut(), history != OwnerHistory::Uncut);
+
+    let joiner = Device::new();
+    joiner.run(fill_joiner(&joiner.side));
+    let mut whole = joiner.run(Whole::of(&joiner.side, &owner.side));
+    let (invite, open) = owner.run(held_invite(&owner.side));
+    open.send_replace(true);
+    let join = joiner.run(async {
+        let join = joiner.side.join(&invite);
+        tokio::time::timeout(Duration::from_secs(60), join).await
+    });
+    join.expect("the join ends within 60 s")
+        .expect("the join's task")
+        .unwrap_or_else(|refused| panic!("{history:?}: the join is refused: {refused:#}"));
+
+    let joiner = joiner.restart(|_| async {});
+    assert!(joiner.side.paired(), "{history:?}: not joined");
+    assert_none(joiner.differs_from(&whole).into_iter());
+
+    assert_none(sync(&joiner, &owner, &whole).into_iter());
+    let first = edit_both_ways(&joiner, &owner, &mut whole, "once");
+    assert_none(first.into_iter());
+
+    let cut = |dir: PathBuf| async move { first_save_of_a_session(&dir).await };
+    let (joiner, owner) = (joiner.restart(cut), owner.restart(cut));
+    assert!(joiner.is_cut() && owner.is_cut(), "a device cut nothing");
+    let second = edit_both_ways(&joiner, &owner, &mut whole, "twice");
+    assert_none(second.into_iter());
+}
+
+#[test]
+fn a_device_joins_an_owner_cut_without_a_device() {
+    joins_and_goes_on(OwnerHistory::CutWithoutADevice);
+}
+
+#[test]
+fn a_device_joins_an_owner_cut_for_a_device() {
+    joins_and_goes_on(OwnerHistory::CutForADevice);
+}
+
+#[test]
+fn a_device_joins_an_owner_that_cut_nothing() {
+    joins_and_goes_on(OwnerHistory::Uncut);
 }
