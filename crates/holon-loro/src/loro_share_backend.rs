@@ -3327,6 +3327,7 @@ impl LoroShareBackend {
 
         let failures = self.end_network(id).await;
         if !failures.is_empty() {
+            self.resume_network(id, &shared).await;
             return Err(still_shared("end its network work", failures));
         }
         let mut failures = self.end_projection(id).await;
@@ -3341,6 +3342,7 @@ impl LoroShareBackend {
             if let Err(e) = self.resume_projection(id, &shared).await {
                 failures.push(format!("project the share again: {e}"));
             }
+            self.resume_network(id, &shared).await;
             return Err(still_shared("take its lines back", failures));
         };
         let subject = kept.as_deref().unwrap_or(handle);

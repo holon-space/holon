@@ -71,6 +71,17 @@ impl LoroShareBackend {
         failures
     }
 
+    /// Serve and sync the share again, for a share that stays.
+    pub(super) async fn resume_network(&self, shared_tree_id: &SharedTreeId, doc: &Arc<LoroDoc>) {
+        if let Some(identity) = self.identity.ready() {
+            let share = LoadedShare {
+                shared_tree_id: shared_tree_id.clone(),
+                doc: doc.clone(),
+            };
+            self.start_share_network(&identity, vec![share]).await;
+        }
+    }
+
     /// End the share's projection into SQL and wait for it.
     pub(super) async fn end_projection(&self, shared_tree_id: &SharedTreeId) -> Vec<String> {
         let projection = self
