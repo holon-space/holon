@@ -372,6 +372,8 @@ tip=$3
 
 gate_env
 DISK_FLOOR_GIB=$(just --justfile "$(dirname "$0")/../justfile" --evaluate GATE_DISK_FLOOR_GIB)
+python3 "$(dirname "$0")/target-gc.py" target --apply --retry --floor "$DISK_FLOOR_GIB" \
+  || echo "TARGET-GC NOT RUN (exit $?), $(df -g . | awk 'NR==2{print $4}') GiB free, see above"
 [ "$(df -g . | awk 'NR==2{print $4}')" -ge "$DISK_FLOOR_GIB" ] || { echo "DISK BELOW $DISK_FLOOR_GIB GiB"; exit 8; }
 : >"$HOLON_CARGO_RECORD"
 : >"$HOLON_JUST_RECORD"

@@ -2,7 +2,8 @@
 # Builds every test binary of blit-linuxfb for armv7 (NEON on) with cargo-armv7.sh and runs each in a
 # linux/arm/v7 container, from the workspace root. Exits 2 naming each missing prerequisite (zig, the rustup
 # target, timeout, the docker daemon) before any build; it never starts the docker daemon. A container run
-# that outlives RUN_LIMIT_S is removed and fails the run.
+# that outlives RUN_LIMIT_S is removed and fails the run. A container gets only the folders its tests read: the docker
+# program on the Mac can keep files of a mounted folder open, and scripts/target-gc.py then refuses to delete there.
 set -uo pipefail
 TARGET=armv7-unknown-linux-musleabihf
 IMAGE=alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
@@ -53,7 +54,7 @@ for bin in "${bins[@]}"; do
     container="blit-linuxfb-armv7-$$-$name"
     start=$SECONDS
     docker run -d --name "$container" --platform linux/arm/v7 \
-        -v "$ws:$ws:ro" -v "$(dirname "$bin"):$(dirname "$bin"):ro" -w "$crate" \
+        -v "$crate:$crate:ro" -v "$ws/assets/fonts:$ws/assets/fonts:ro" -v "$(dirname "$bin"):$(dirname "$bin"):ro" -w "$crate" \
         -e CARGO_MANIFEST_DIR="$crate" \
         "$IMAGE" sh -c 'uname -m; grep -m1 -ow neon /proc/cpuinfo || { echo "no neon in the container /proc/cpuinfo"; exit 3; }; exec "$0"' "$bin" \
         >/dev/null || { echo "armv7 $name: FAILED (docker run could not start the container)"; rc=1; continue; }
