@@ -1607,7 +1607,7 @@ cargo-free-checks *skip:
     }
     # Both judge what happens within a time.
     row model-checking known-red-gate-load
-    check tree model-checking target/gate-logs/gate-arch-model-checking.log 'numbers: *|SKIP: no modelled file touched*' model_checking
+    check tree model-checking target/gate-logs/gate-arch-model-checking.log 'numbers: *|SKIP: no modelled file touched*|drift check passed; the specs are not run for this change' model_checking
     # The trigger's own tests run on every gate, also when model-checking skips.
     check scoped model-checking-trigger target/gate-logs/gate-arch-model-checking-trigger.log 'PASS' python3 docs/Testing/ModelChecking/test_run_exit_codes.py
     check script model-checking-cache target/gate-logs/gate-arch-model-checking-cache.log 'PASS' python3 docs/Testing/ModelChecking/test_tlc_cache.py

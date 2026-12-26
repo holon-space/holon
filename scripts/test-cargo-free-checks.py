@@ -10,6 +10,8 @@ row below shows that the recipe calls them. The other runs skip the checks that 
   output names its seed and its classifier draw count;
 - a model-checking trigger that skips every changed path fails the recipe with a FAIL line for the
   trigger tests alone, while model-checking itself still passes with its skip;
+- a changed build input of the generator, which runs only the drift check of model-checking, passes the recipe (the
+  functions of run.py that need cargo or Java are stubs);
 - a known-red row whose slug FeatureMap.md does not list fails the recipe with the feature-map drift
   named, a FAIL line for that script alone, and every other script still run (scripts/test-gate-arch-verdicts.py
   shows that a red cargo-free-checks fails `just gate-arch`);
@@ -59,6 +61,9 @@ REGISTRY_READERS = ("known-reds-fixture", "known-reds-property-checks")
 RUN_PY = Path("docs/Testing/ModelChecking/run.py")
 ALWAYS_SKIP = ("def touch_reason(changed_file: Path) -> str:\n",
                "def touch_reason(changed_file: Path) -> str:\n    return SKIP_MESSAGE\n")
+RUN_MAIN = 'if __name__ == "__main__":\n'
+DRIFT_PASSES = ("tlc_runner.java = tla_jar = lambda: None\ncheck_generator_inputs = lambda: []\n"
+                "generator = lambda out: None\ncheck_generated = lambda *args: []\n\n")
 
 
 def copy_tree(dest):
@@ -197,7 +202,19 @@ def main():
         print(f"always-skip trigger: exit {rc}, cargo calls {called}, failed {failed}")
         if rc == 0 or forbidden_cargo(called) or failed != [TRIGGER_TESTS] or "model-checking" not in passed:
             failures.append(f"an always-skip trigger: exit {rc}, cargo calls {called}, failed {failed}\n{tail(out)}")
+
+        inputs = (tree / RUN_PY.parent / "generator-inputs.txt").read_text().split()
+        changed = rng.choice([p for p in inputs if not p.startswith("crates/petri-workflow/")])
+        untouched.write_text(f"{changed}\n")
+        assert run_text.count(RUN_MAIN) == 1, f"{RUN_PY}: no single `{RUN_MAIN.strip()}`"
+        run_py.write_text(run_text.replace(RUN_MAIN, DRIFT_PASSES + RUN_MAIN))
+        rc, out, called = run(tree, env, calls, all_but(tree))
+        passed, failed = verdicts(out)
+        print(f"drift check only, {changed} changed: exit {rc}, failed {failed}")
+        if rc != 0 or "model-checking" not in passed or "(drift check only)" not in out:
+            failures.append(f"a change of {changed} runs the drift check only: exit {rc}, failed {failed}\n{tail(out)}")
         run_py.write_text(run_text)
+        untouched.write_text("README.md\n")
 
         registry = tree / REGISTRY
         original = registry.read_text()
