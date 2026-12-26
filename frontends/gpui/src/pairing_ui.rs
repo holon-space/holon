@@ -56,8 +56,8 @@ const CONFIRM_TEXT: &str = "Join this device to the other device's store? At the
                             that store. You can cancel until then; after that start it cannot be \
                             undone.";
 const READY: &str = if PHONE {
-    "The copy is here. Holon finishes it at the next start. The button saves your text and closes \
-     Holon; then open Holon again."
+    "The copy is here. Holon finishes it at the next start. \"Close Holon now\" in Settings, \
+     Devices saves your text and closes Holon; then open Holon again."
 } else {
     "The copy is here. Holon finishes it at the next start."
 };
@@ -272,7 +272,7 @@ impl PairingUiState {
                 self.asked = None;
                 self.status = None;
             }
-            // Holon can live on after both; then the copy still waits.
+            // `ready` stays set: only the next start ends the wait.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Control::Restart => cx.restart(),
             #[cfg(any(target_os = "android", target_os = "ios"))]
