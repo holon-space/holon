@@ -61,6 +61,7 @@ pub fn project_or_disclose(
     let untasked = state.is_none();
     match holon_org_format::source_projection(state.as_ref(), content, vocabulary) {
         SourceProjection::Text(text) => SurfaceSeed {
+            keyword_prefix: text.len() - content.len(),
             text,
             surface: if untasked {
                 Surface::Untasked
@@ -79,6 +80,7 @@ pub fn project_or_disclose(
             SurfaceSeed {
                 text: content.to_string(),
                 surface: Surface::Refused,
+                keyword_prefix: 0,
             }
         }
     }
@@ -92,6 +94,9 @@ pub fn project_or_disclose(
 pub struct SurfaceSeed {
     pub text: String,
     pub surface: Surface,
+    /// Bytes `text` prepends to the block's source: the task keyword and its
+    /// separating space, `0` whenever the two coincide.
+    pub keyword_prefix: usize,
 }
 
 /// What an editor's buffer is, decided ONCE at the seed under the owning
@@ -153,7 +158,8 @@ mod tests {
             project_or_disclose("block:legacy", "x", Some("TODO"), &next_only()),
             SurfaceSeed {
                 text: "x".into(),
-                surface: Surface::Refused
+                surface: Surface::Refused,
+                keyword_prefix: 0,
             }
         );
         // And the refusal is CORRECT, not merely present: the projection it
@@ -169,7 +175,8 @@ mod tests {
             project_or_disclose("block:legacy", " milk", Some("NEXT"), &next_only()),
             SurfaceSeed {
                 text: " milk".into(),
-                surface: Surface::Refused
+                surface: Surface::Refused,
+                keyword_prefix: 0,
             }
         );
     }
@@ -187,7 +194,8 @@ mod tests {
             ),
             SurfaceSeed {
                 text: String::new(),
-                surface: Surface::Refused
+                surface: Surface::Refused,
+                keyword_prefix: 0,
             }
         );
     }
@@ -199,14 +207,16 @@ mod tests {
             project_or_disclose("block:b", "milk", Some("NEXT"), &next_only()),
             SurfaceSeed {
                 text: "NEXT milk".into(),
-                surface: Surface::Projected
+                surface: Surface::Projected,
+                keyword_prefix: 5,
             }
         );
         assert_eq!(
             project_or_disclose("block:b", "milk", None, &next_only()),
             SurfaceSeed {
                 text: "milk".into(),
-                surface: Surface::Untasked
+                surface: Surface::Untasked,
+                keyword_prefix: 0,
             }
         );
         // A CLEARED task state is not a keyword — the empty string is how the
@@ -215,7 +225,8 @@ mod tests {
             project_or_disclose("block:b", "milk", Some(""), &next_only()),
             SurfaceSeed {
                 text: "milk".into(),
-                surface: Surface::Untasked
+                surface: Surface::Untasked,
+                keyword_prefix: 0,
             }
         );
     }

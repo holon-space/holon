@@ -74,9 +74,9 @@ fn converge_vm_to_source(vm: &mut EditorViewModel, source: &EditorSource) -> Opt
         &source.marks,
         source.task_state.as_deref(),
     );
-    let directive = vm.converge_from_data_sync(&authority, source.write_seq)?;
+    let directive = vm.converge_from_data_sync(authority, source.write_seq)?;
     vm.set_buffer_from_authority(&directive.target, directive.seq);
-    Some(directive.target)
+    Some(directive.target.text)
 }
 
 pub struct HeadlessEditorMirror {

@@ -102,8 +102,9 @@ async fn run(
         String::new(),
     );
     editor.set_task_vocabulary(TaskKeywordVocabulary::default());
-    let mut shown = editor.project_authority(START, &[], case.task.then_some("TODO"));
-    editor.set_buffer_from_authority(&shown, 0);
+    let seed = editor.project_authority(START, &[], case.task.then_some("TODO"));
+    editor.set_buffer_from_authority(&seed, 0);
+    let mut shown = seed.text;
     let mut keys = LETTERS.iter();
     let mut press = |times: usize| {
         for letter in keys.by_ref().take(times) {

@@ -20,6 +20,9 @@ use gpui_component::input::Paste;
 use gpui_component::menu::PopupMenuItem;
 use holon_api::widget_spec::DataRow;
 use holon_frontend::cell::CursorBias;
+use holon_frontend::cell::TextOp;
+use holon_frontend::cell::compute_text_delta;
+use holon_frontend::editor_source::SurfaceSeed;
 use holon_frontend::editor_view_model::ConvergeDirective;
 use holon_frontend::editor_view_model::EditorAction;
 use holon_frontend::editor_view_model::EditorKey;
@@ -379,19 +382,20 @@ impl EditorView {
                             }
                             services_clone.set_focus(Some(my_uri));
                         }
-                        // Focus edge: replay any directive deferred during a
-                        // just-ended IME composition (Amendment 3).
+                        // Focus edge: take a row that waited for the end of an
+                        // IME composition (Amendment 3).
                         this.replay_pending_directive(window, cx);
                         let _ = entity;
                     }
                     InputEvent::Blur => {
                         this.note_blur_event(entity, window, cx);
 
-                        let value = entity.read(cx).value().to_string();
+                        // Leaving ends a composition: what stands in the input
+                        // is committed below.
+                        entity.update(cx, |state, cx| state.unmark_text(window, cx));
+                        let value = this.replay_pending_directive(window, cx);
                         let action = ctrl.lock().unwrap().on_blur(&value);
                         execute_action(action, &services_clone, this.input.entity_id(), cx);
-                        // Blur edge: replay any IME-deferred directive.
-                        this.replay_pending_directive(window, cx);
                         // Cursor position is no longer persisted on blur:
                         // editor focus + caret are pure
                         // in-memory UI state (ADR 0010),
@@ -401,7 +405,10 @@ impl EditorView {
                         // exactly the steal-back path this removes.
                     }
                     InputEvent::Change => {
-                        let text = entity.read(cx).value().to_string();
+                        // The end of an IME composition: a row that waited for
+                        // it comes in below the finished letter, so the write
+                        // carries that row's keyword, marks and text.
+                        let text = this.replay_pending_directive(window, cx);
                         let cursor_pos = entity.read(cx).cursor_position();
                         let cursor_line = cursor_pos.line as usize;
                         let current_line = text.lines().nth(cursor_line).unwrap_or("");
@@ -486,11 +493,6 @@ impl EditorView {
                                 tracing::error!("apply_local_edit failed: {e}");
                             }
                         }
-
-                        // A committed IME composition ends here with
-                        // `ime_marked_range()` cleared — replay any deferred
-                        // converge (discarded if this edit superseded it).
-                        this.replay_pending_directive(window, cx);
 
                         cx.notify();
                     }
@@ -588,34 +590,24 @@ impl EditorView {
                                     if focused && !user_idle {
                                         return;
                                     }
-                                    // Same VM directive path as the data-sync
-                                    // loop: build the directive (target = the
-                                    // live cell authority) and apply-or-defer
-                                    // it behind the adapter-side IME guard
-                                    // (Amendment 3). The structural payload of
-                                    // the delta stays discarded above.
-                                    // Its own statement: the guard must drop
-                                    // before `surface_of` locks the controller
-                                    // again.
-                                    let directive =
-                                        this.controller.lock().unwrap().remote_converge_directive();
-                                    if let Some(directive) = directive {
-                                        let row = this
-                                            .row
-                                            .as_ref()
-                                            .expect("an editor with a live text cell has a row")
-                                            .get_cloned();
-                                        let (target, _) = this.surface_of(&row);
-                                        this.converge_or_defer(
-                                            "remote_delta",
-                                            ConvergeDirective {
-                                                target,
-                                                ..directive
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }
+                                    // Same apply-or-defer path as the row
+                                    // subscription, behind the adapter-side IME
+                                    // guard (Amendment 3). The structural
+                                    // payload of the delta stays discarded
+                                    // above.
+                                    let row = this
+                                        .row
+                                        .as_ref()
+                                        .expect("an editor with a live text cell has a row")
+                                        .get_cloned();
+                                    let (target, _) = this.surface_of(&row);
+                                    let seq = this.controller.lock().unwrap().last_local_seq();
+                                    this.converge_or_defer(
+                                        "remote_delta",
+                                        ConvergeDirective { target, seq },
+                                        window,
+                                        cx,
+                                    );
                                 });
                             });
                         }
@@ -676,14 +668,12 @@ impl EditorView {
     }
 
     /// Follow the row cell of the node painted now. The builder calls it at
-    /// each paint before anything else; an unchanged row costs one comparison
-    /// and asks for no paint.
+    /// each paint before anything else; the cell it follows already costs one
+    /// comparison, and an equal row in another cell asks for no paint.
     pub fn bind_row(&mut self, row: ReadOnlyMutable<Arc<DataRow>>, cx: &mut Context<Self>) {
-        if let Some(kept) = &self.row {
-            let (kept, new) = (kept.get_cloned(), row.get_cloned());
-            if Arc::ptr_eq(&kept, &new) || kept == new {
-                return;
-            }
+        let place = |cell: &ReadOnlyMutable<Arc<DataRow>>| std::ptr::from_ref(&*cell.lock_ref());
+        if self.row.as_ref().map(place) == Some(place(&row)) {
+            return;
         }
         let mut stream = holon_frontend::render_epoch::hand_off(
             self.services.ui_watermark(),
@@ -707,7 +697,7 @@ impl EditorView {
                                     .controller
                                     .lock()
                                     .unwrap()
-                                    .converge_from_data_sync(&surface, write_seq);
+                                    .converge_from_data_sync(surface, write_seq);
                                 if let Some(directive) = directive {
                                     this.converge_or_defer("data_sync", directive, window, cx);
                                 }
@@ -759,8 +749,8 @@ impl EditorView {
 
     /// Apply a convergence `ConvergeDirective` now, or defer it on the view
     /// model when an IME composition is in progress (`ime_marked_range()` is
-    /// `Some`). Deferred directives replay on the composition-end / focus edge
-    /// via `replay_pending_directive` (Amendment 3) — a converge that lands
+    /// `Some`). Deferred directives are taken on the composition-end / focus
+    /// edge by `replay_pending_directive` (Amendment 3) — a converge that lands
     /// mid-composition must never overwrite the in-flight composed text, but it
     /// also must not be silently dropped, or the buffer stays stale until an
     /// unrelated later echo.
@@ -781,20 +771,39 @@ impl EditorView {
         self.converge_to(source, &directive.target, window, cx);
     }
 
-    /// Replay a directive deferred during an IME composition, once composition
-    /// has ended (`ime_marked_range()` is `None`). No-op when nothing is
-    /// pending or a newer local write superseded the deferred directive
-    /// (see `EditorViewModel::take_pending_directive`). Called on the
-    /// composition-end `InputEvent::Change` and on focus/blur edges of this
-    /// editor.
-    fn replay_pending_directive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input.read(cx).ime_marked_range().is_some() {
-            return; // still composing — wait for the end edge
-        }
-        let Some(directive) = self.controller.lock().unwrap().take_pending_directive() else {
-            return;
+    /// The text of the input, once no IME composition is under way. A row that
+    /// waited for that end becomes the text below it: the person's finished
+    /// letters go where they would have gone had the row been shown before the
+    /// first of them.
+    fn replay_pending_directive(&mut self, window: &mut Window, cx: &mut Context<Self>) -> String {
+        let input = self.input.clone();
+        let (typed, cursor, composing) = {
+            let state = input.read(cx);
+            (
+                state.value().to_string(),
+                state.cursor(),
+                state.ime_marked_range().is_some(),
+            )
         };
-        self.converge_to("ime_replay", &directive.target, window, cx);
+        if composing {
+            return typed;
+        }
+        let text = {
+            let mut vm = self.controller.lock().unwrap();
+            let Some(ConvergeDirective { target, seq }) = vm.take_pending_directive() else {
+                return typed;
+            };
+            let text = typed_into(vm.buffer(), &typed, &target.text);
+            vm.set_buffer_from_authority(&target, seq);
+            text
+        };
+        if text != typed {
+            input.update(cx, |state, cx| {
+                state.set_value(&text, window, cx);
+                state.set_cursor_offset(caret_after_converge(cursor, &typed, &text), cx);
+            });
+        }
+        text
     }
 
     /// The single convergence entry point: set this editor's `InputState` to
@@ -820,7 +829,7 @@ impl EditorView {
     /// number: the org source its content and marks reconstruct, under the
     /// task-keyword projection. With a live text cell the text is the cell's,
     /// and the row's marks apply only while the row holds that same text.
-    fn surface_of(&self, row: &DataRow) -> (String, Option<i64>) {
+    fn surface_of(&self, row: &DataRow) -> (SurfaceSeed, Option<i64>) {
         let stored = row
             .get(self.field.as_str())
             .and_then(|v| v.as_string())
@@ -842,18 +851,18 @@ impl EditorView {
         (surface, row.get("write_seq").and_then(|v| v.as_i64()))
     }
 
-    /// Set `InputState` to an editor-surface `target` that a caller has already
+    /// Set `InputState` to an editor-surface `seed` that a caller has already
     /// projected. Split out of [`Self::converge_input`] so a directive built
     /// against the surface (the echo discriminator compares surface text) is
     /// never projected twice.
     pub(crate) fn converge_to(
         &mut self,
         source: &'static str,
-        target: &str,
+        seed: &SurfaceSeed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = target.to_string();
+        let target = seed.text.clone();
         // Re-baseline the blur-commit change tracking to the authority we are
         // converging onto. `converge_input` is the single convergence entry
         // point and only fires at safe (non-mid-typing) points, so the buffer
@@ -875,7 +884,7 @@ impl EditorView {
         {
             let mut vm = self.controller.lock().unwrap();
             let seq = vm.last_local_seq();
-            vm.set_buffer_from_authority(&target, seq);
+            vm.set_buffer_from_authority(seed, seq);
         }
         let input = self.input.clone();
         let current = input.read(cx).value().to_string();
@@ -935,6 +944,42 @@ impl EditorView {
         // re-entrant Change sees `new_text == buffer` → `apply_local_edit`
         // returns an empty edit → no spurious write-back.
     }
+}
+
+/// The edit that made `typed` out of `before`, made in `target`: the new
+/// letters stand where a caret at their place in `before` stands in `target`,
+/// and only letters of `before` go.
+fn typed_into(before: &str, typed: &str, target: &str) -> String {
+    let (mut at, mut gone, mut put) = (0, 0..0, String::new());
+    for op in compute_text_delta(before, typed) {
+        match op {
+            TextOp::Delete {
+                pos_codepoint,
+                len_codepoint,
+            } => (at, gone) = (pos_codepoint, pos_codepoint..pos_codepoint + len_codepoint),
+            TextOp::Insert {
+                pos_codepoint,
+                text,
+            } => (at, put) = (pos_codepoint, text),
+        }
+    }
+    let place = before
+        .char_indices()
+        .nth(at)
+        .map_or(before.len(), |(byte, _)| byte);
+    let caret = caret_after_converge(place, before, target);
+    let places = holon_loro::typed_splice::places(before, target);
+    let kept = |from: usize, to: usize| -> String {
+        target
+            .char_indices()
+            .enumerate()
+            .filter(|(i, (byte, _))| {
+                (from..to).contains(byte) && !places[gone.clone()].contains(&Some(*i))
+            })
+            .map(|(_, (_, c))| c)
+            .collect()
+    };
+    format!("{}{put}{}", kept(0, caret), kept(caret, target.len()))
 }
 
 /// Where the caret at byte `prior` of `old` stands in `new`: at the same letter

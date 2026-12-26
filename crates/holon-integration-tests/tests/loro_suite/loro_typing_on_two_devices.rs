@@ -263,11 +263,11 @@ impl Device {
     fn show_stored(&mut self) {
         let block = stored(&self.doc);
         let marks = block.block.marks.clone().unwrap_or_default();
-        let text =
+        let seed =
             self.vm
                 .project_authority(&block.block.content, &marks, task_state(&block).as_deref());
         let seq = self.vm.last_local_seq();
-        self.vm.set_buffer_from_authority(&text, seq);
+        self.vm.set_buffer_from_authority(&seed, seq);
     }
 
     /// The editor has drawn only `part` of the stored text.

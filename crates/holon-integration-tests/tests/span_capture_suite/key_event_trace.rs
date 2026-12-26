@@ -408,7 +408,8 @@ async fn typed_content(env: &TestEnvironment, block: &str, texts: &[&str]) -> St
         .find(|b| b.id.as_str() == block)
         .map(|b| b.content.to_string())
         .expect("the block to type in exists");
-    vm.set_buffer_from_authority(&stored, 0);
+    let seed = vm.project_authority(&stored, &[], None);
+    vm.set_buffer_from_authority(&seed, 0);
     for text in texts {
         type_text(&engine, &mut vm, text);
     }

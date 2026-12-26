@@ -506,7 +506,8 @@ impl World {
                 );
                 self.dec = decision_name(decision);
                 self.decided.push((self.dec, self.last_kind));
-                if let Some(directive) = self.vm.converge_from_data_sync(&content, seq) {
+                let surface = self.vm.project_authority(&content, &[], None);
+                if let Some(directive) = self.vm.converge_from_data_sync(surface, seq) {
                     // the adapter's converge_input
                     let seq = self.vm.last_local_seq();
                     self.vm.set_buffer_from_authority(&directive.target, seq);

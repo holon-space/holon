@@ -301,10 +301,24 @@ fn marked_row(
     Arc::new(m)
 }
 
+/// What the person does at a version of the row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Letter {
+    None,
+    /// A typed letter, then a version that is older than it.
+    Typed,
+    /// A letter that an input method finishes after the version came.
+    Composed,
+    /// The same, and the version before comes back in between.
+    ComposedAndBack,
+}
+
 /// An editor whose row cell changes shows each version of the row, text,
 /// marks and keyword, with no builder that binds it again. A version that is
-/// older than a typed letter changes nothing. A builder that binds the version
-/// it already has, from the same cell or from a copy, asks for no paint.
+/// older than a typed letter changes nothing. A version that comes while a
+/// letter is composed is written with the finished letter in it. A builder that
+/// binds the version it already has, from the same cell or from a copy, asks
+/// for no paint; the next version comes in the copy.
 #[gpui::test]
 fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
     use holon_api::InlineMark::Bold;
@@ -316,7 +330,12 @@ fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
             prop::sample::select(vec!["alpha", "alpha beta", "alpha beta gamma"]),
             prop::sample::select(vec![None, Some(Bold), Some(Italic)]),
             prop::sample::select(vec!["", "TODO", "DONE", "LATER"]),
-            any::<bool>(),
+            prop::sample::select(vec![
+                Letter::None,
+                Letter::Typed,
+                Letter::Composed,
+                Letter::ComposedAndBack,
+            ]),
         ),
         1..6,
     );
@@ -331,25 +350,33 @@ fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
         "only the marks",
         "only the keyword",
         "an old version after a letter",
+        "a version while a letter is composed",
+        "a version comes and goes while a letter is composed",
     ]);
+    let cell = RefCell::new(data);
     let last = RefCell::new(("alpha", None, ""));
     let letter_seq = std::cell::Cell::new(0);
     run_part(
         "row cell",
         vec![vec![
-            ("alpha", Some(Bold), "", false),
-            ("alpha beta", Some(Bold), "", false),
-            ("alpha beta", Some(Bold), "TODO", false),
-            ("alpha beta", None, "TODO", true),
+            ("alpha", Some(Bold), "", Letter::None),
+            ("alpha beta", Some(Bold), "", Letter::None),
+            ("alpha beta", Some(Bold), "TODO", Letter::None),
+            ("alpha beta", None, "TODO", Letter::Typed),
+            ("alpha beta", Some(Italic), "DONE", Letter::Composed),
+            ("alpha beta gamma", Some(Italic), "LATER", Letter::Typed),
+            ("alpha beta gamma", None, "", Letter::Composed),
+            ("alpha beta", Some(Bold), "TODO", Letter::ComposedAndBack),
         ]],
         versions,
         64,
         &counts,
         |versions| {
-            for (content, mark, keyword, letter_first) in versions {
+            for (content, mark, keyword, letter) in versions {
                 let mut vcx = vcx.borrow_mut();
                 let version = |seq| marked_row(content, mark.clone(), keyword, seq);
-                if *letter_first {
+                let data = cell.borrow().clone();
+                if *letter == Letter::Typed {
                     type_char(&mut vcx, &entity, "x");
                     let sent = services.recorded_intents();
                     let letter = sent.last().expect("a typed letter is written");
@@ -359,6 +386,42 @@ fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
                     vcx.run_until_parked();
                     prop_assert_eq!(visible(&mut vcx, &entity), typed, "an old version is shown");
                     counts.hit("an old version after a letter");
+                }
+                if matches!(letter, Letter::Composed | Letter::ComposedAndBack) {
+                    let before = visible(&mut vcx, &entity);
+                    let kept = data.get_cloned();
+                    marked(&mut vcx, &entity, "u");
+                    let mut comes = version(letter_seq.get());
+                    data.set(comes.clone());
+                    vcx.run_until_parked();
+                    counts.hit("a version while a letter is composed");
+                    if *letter == Letter::ComposedAndBack {
+                        comes = kept;
+                        data.set(comes.clone());
+                        vcx.run_until_parked();
+                        counts.hit("a version comes and goes while a letter is composed");
+                    }
+                    let shown = surface(&comes);
+                    prop_assert_eq!(visible(&mut vcx, &entity), format!("{before}u"));
+                    type_char(&mut vcx, &entity, "\u{fc}");
+                    let after = visible(&mut vcx, &entity);
+                    prop_assert_eq!(
+                        after.matches('\u{fc}').count(),
+                        1,
+                        "the letter in {:?}",
+                        after
+                    );
+                    prop_assert_eq!(after.replace('\u{fc}', ""), shown);
+                    let sent = services.recorded_intents();
+                    let write = &sent.last().expect("the finished letter is written").params;
+                    prop_assert_eq!(write["value"].as_string(), Some(after.as_str()));
+                    if comes["task_state"].as_string() != Some("") {
+                        prop_assert_eq!(
+                            write["field"].as_string(),
+                            Some(holon_api::SOURCE_TEXT_FIELD)
+                        );
+                    }
+                    letter_seq.set(write["write_seq"].as_i64().expect("a number"));
                 }
                 let now = version(letter_seq.get());
                 let was = last.replace((*content, mark.clone(), *keyword));
@@ -373,10 +436,12 @@ fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
                 prop_assert_eq!(visible(&mut vcx, &entity), surface(&now));
 
                 paints.set(0);
-                for cell in [data.read_only(), Mutable::new(now.clone()).read_only()] {
+                let copy = Mutable::new(now.clone());
+                for cell in [data.read_only(), copy.read_only()] {
                     entity.update(&mut **vcx, |editor, cx| editor.bind_row(cell, cx));
                     vcx.run_until_parked();
                 }
+                cell.replace(copy);
                 prop_assert_eq!(paints.get(), 0, "a bind of the same row asks for a paint");
             }
             Ok(())
@@ -575,4 +640,77 @@ fn a_key_while_the_cell_is_ahead_of_the_row_sends_only_its_letter(cx: &mut TestA
         key.params[holon_api::BEFORE_TEXT_PARAM],
         Value::String(before.to_string())
     );
+}
+
+fn seq_row(content: Option<&str>, keyword: &str, seq: i64) -> Arc<DataRow> {
+    let mut m = DataRow::new();
+    if let Some(c) = content {
+        m.insert("content".to_string(), Value::String(c.to_string()));
+    }
+    m.insert("task_state".to_string(), Value::String(keyword.to_string()));
+    m.insert("write_seq".to_string(), Value::Integer(seq));
+    Arc::new(m)
+}
+
+fn marked(vcx: &mut VisualTestContext, entity: &gpui::Entity<EditorView>, text: &str) {
+    let input = entity.read_with(vcx, |ev, _| ev.input_entity().clone());
+    let end = input.read_with(vcx, |s, _| s.value().chars().count());
+    input.update_in(vcx, |state, window, cx| {
+        state.replace_and_mark_text_in_range(Some(end..end), text, Some(0..1), window, cx);
+    });
+    vcx.run_until_parked();
+}
+
+/// The keyword changes from outside while the person composes a letter, for
+/// each pair of keywords. The row carries the number of the last typed write,
+/// as the store without Loro gives it. `None`: right.
+pub(crate) fn keyword_while_composing(
+    cx: &mut TestAppContext,
+    from: &str,
+    to: &str,
+) -> Option<String> {
+    let data = Mutable::new(seq_row(Some("alpha"), from, 0));
+    let (entity, vcx, services) = mount_editor(cx, &data);
+    let input = entity.read_with(vcx, |ev, _| ev.input_entity().clone());
+    input.update_in(vcx, |s, _, cx| {
+        let end = s.value().len();
+        s.set_cursor_offset(end, cx);
+    });
+    marked(vcx, &entity, "u");
+    let sent = services.recorded_intents();
+    let seq = sent
+        .last()
+        .and_then(|i| i.params["write_seq"].as_i64())
+        .unwrap_or(0);
+    data.set(seq_row(
+        Some(if sent.is_empty() { "alpha" } else { "alphau" }),
+        to,
+        seq,
+    ));
+    vcx.run_until_parked();
+    let during = visible(vcx, &entity);
+    type_char(vcx, &entity, "\u{fc}");
+    let after = visible(vcx, &entity);
+    let last = services
+        .recorded_intents()
+        .last()
+        .cloned()
+        .expect("a write");
+    let (field, value) = (
+        last.params["field"].as_string().unwrap().to_string(),
+        last.params["value"].as_string().unwrap().to_string(),
+    );
+    let head = value.split(' ').next().unwrap();
+    let written = if ["TODO", "DONE", "LATER"].contains(&head) {
+        head
+    } else {
+        ""
+    };
+    // The content channel leaves the stored keyword alone.
+    let kept = field == "content" || written == to;
+    eprintln!(
+        "[mark] ime {from:?} -> {to:?}: writes while composing {}, during {during:?}, after {after:?}, sent {field}={value:?}, keyword kept {kept}",
+        sent.len()
+    );
+    (!kept).then(|| format!("{from:?} -> {to:?}: sent {field}={value:?}"))
 }

@@ -26,6 +26,8 @@ use holon_api::entity_profile::ProfileResolving;
 use holon_api::render_types::OperationWiring;
 use holon_core::storage::BlockQuerySource;
 use holon_core::storage::BlockSnapshot;
+use holon_frontend::editor_source::Surface;
+use holon_frontend::editor_source::SurfaceSeed;
 use holon_frontend::editor_view_model::EditorViewModel;
 use holon_frontend::editor_view_model::dispatch_structural_key;
 use holon_frontend::editor_view_model::dispatch_text_change;
@@ -390,10 +392,25 @@ fn editor(block: usize) -> Mutex<EditorViewModel> {
         String::new(),
     );
     vm.set_task_vocabulary(holon_org_format::TaskKeywordVocabulary::default());
-    let surface = vm.project_authority("", &[], (block == BELOW).then_some("TODO"));
-    assert_eq!(surface, START[block].trim_end());
-    vm.set_buffer_from_authority(START[block], 0);
+    let seed = vm.project_authority("", &[], (block == BELOW).then_some("TODO"));
+    assert_eq!(seed.text, START[block].trim_end());
+    assert_eq!(seed.surface, seed_of(block, "").surface);
+    vm.set_buffer_from_authority(&seed_of(block, START[block]), 0);
     Mutex::new(vm)
+}
+
+/// `text` as the editor of `block` shows it: the keyword of the block below is
+/// `START`, all behind it is content.
+fn seed_of(block: usize, text: &str) -> SurfaceSeed {
+    SurfaceSeed {
+        text: text.to_string(),
+        surface: if block == BELOW {
+            Surface::Projected
+        } else {
+            Surface::Untasked
+        },
+        keyword_prefix: START[block].len(),
+    }
 }
 
 fn is_letter(c: char) -> bool {
@@ -540,7 +557,7 @@ impl World {
         self.adopted = true;
         let mut editor = self.editors[block].lock().unwrap();
         let seq = editor.last_local_seq();
-        editor.set_buffer_from_authority(&self.stored[block], seq);
+        editor.set_buffer_from_authority(&seed_of(block, &self.stored[block]), seq);
     }
 
     async fn act(&mut self, event: Event) -> Result<(), String> {

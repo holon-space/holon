@@ -24,6 +24,8 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use gpui::EntityInputHandler as _;
+use gpui_component::WindowExt as _;
 use holon_api::EntityUri;
 use holon_api::widget_spec::DataRow;
 use holon_frontend::editor_view_model::EditorViewModel;
@@ -192,6 +194,54 @@ enum Action {
     Key(At),
     /// The shown keyword is deleted and another one typed.
     TypeKeyword,
+    /// The letter behind the caret is deleted.
+    Erase(At),
+    /// Two letters come from the clipboard.
+    Paste(At),
+    /// A selection of two letters is typed over.
+    Replace(At),
+    /// A selection of two letters is there when the change comes, and is then
+    /// typed over.
+    ReplaceHeld(At),
+    /// A letter is composed (IME, dead key) while the change comes.
+    Compose(At),
+    /// Enter cuts the row in two.
+    Split(At),
+    /// A letter, its undo, then Enter.
+    UndoSplit(At),
+    /// A letter and its undo, a second keyword from outside, then the redo.
+    Redo(At),
+    /// A letter, the change and the leaving with no frame between them.
+    KeyThenLeave(At),
+    /// The shown keyword is replaced by hand; Enter follows with no frame
+    /// between them.
+    KeywordSplit(At),
+    /// Backspace at the start of the row below brings its text into this row.
+    JoinBelow,
+}
+
+impl Action {
+    /// A step of the second pair of tests.
+    fn is_place_step(self) -> bool {
+        !matches!(self, Action::Leave | Action::Key(_) | Action::TypeKeyword)
+    }
+
+    fn place(self) -> Option<At> {
+        match self {
+            Action::Key(at)
+            | Action::Erase(at)
+            | Action::Paste(at)
+            | Action::Replace(at)
+            | Action::ReplaceHeld(at)
+            | Action::Compose(at)
+            | Action::Split(at)
+            | Action::UndoSplit(at)
+            | Action::Redo(at)
+            | Action::KeyThenLeave(at)
+            | Action::KeywordSplit(at) => Some(at),
+            Action::Leave | Action::TypeKeyword | Action::JoinBelow => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -235,16 +285,39 @@ impl Case {
             }
             _ => {}
         }
-        if self.moment == Moment::BetweenKeys && !matches!(self.action, Action::Key(_)) {
-            self.action = Action::Key(At::End);
+        match self.action {
+            Action::KeyThenLeave(_) => self.moment = Moment::BetweenKeys,
+            Action::Compose(_) | Action::ReplaceHeld(_) => self.moment = Moment::Open,
+            Action::Key(_) => {}
+            _ if self.moment == Moment::BetweenKeys => self.action = Action::Key(At::End),
+            _ => {}
         }
+        // The letters behind the caret are letters of the caret's word.
+        let in_word = |at| match at {
+            At::Start => At::InFirst,
+            At::End => At::InRest,
+            at => at,
+        };
+        self.action = match self.action {
+            Action::Erase(at) => Action::Erase(in_word(at)),
+            Action::Replace(at) => Action::Replace(in_word(at)),
+            Action::ReplaceHeld(at) => Action::ReplaceHeld(in_word(at)),
+            action => action,
+        };
         self
     }
 
-    fn typed(&self) -> &'static str {
-        match self.moment {
-            Moment::BetweenKeys => "xy",
-            _ => "x",
+    /// The letters the action takes away behind the caret, and what it puts
+    /// there.
+    fn typed(&self) -> (usize, &'static str) {
+        match (self.action, self.moment) {
+            (Action::Erase(_), _) => (1, ""),
+            (Action::Paste(_), _) => (0, "pq"),
+            (Action::Replace(_) | Action::ReplaceHeld(_), _) => (2, "x"),
+            (Action::Compose(_), _) => (0, "ü"),
+            (Action::KeyThenLeave(_), _) => (0, "x"),
+            (_, Moment::BetweenKeys) => (0, "xy"),
+            _ => (0, "x"),
         }
     }
 }
@@ -563,7 +636,8 @@ pub(crate) fn surface(row: &DataRow) -> String {
         "content".into(),
         String::new(),
     )
-    .project_authority(content, &marks, None);
+    .project_authority(content, &marks, None)
+    .text;
     match row
         .get("task_state")
         .and_then(|v| v.as_string())
@@ -605,7 +679,22 @@ fn anchors(surface: &str, row: &Row, at: At, end_word: &str) -> Vec<usize> {
 }
 
 fn insert(s: &str, at: usize, typed: &str) -> String {
-    format!("{}{typed}{}", &s[..at], &s[at..])
+    replace(s, at, (0, typed))
+}
+
+fn replace(s: &str, at: usize, (gone, typed): (usize, &str)) -> String {
+    format!("{}{typed}{}", &s[..at], &s[at + gone..])
+}
+
+/// The place of `at` in the content of `row`, which has no keyword and no
+/// delimiters.
+fn content_place(row: &Row, at: At, end_word: &str) -> usize {
+    let content = Row {
+        mark: Mark::None,
+        keyword: "",
+        ..row.clone()
+    };
+    anchors(&content.shown(), &content, at, end_word)[0]
 }
 
 /// The last word of the start row: an `End` caret stays after it when a
@@ -802,8 +891,29 @@ impl Probe<'_> {
             Action::Key(At::InRest) => "action: key in the second word",
             Action::Key(At::End) => "action: key at the end",
             Action::TypeKeyword => "action: keyword by hand",
+            Action::Erase(_) => "action: delete",
+            Action::Paste(_) => "action: paste",
+            Action::Replace(_) => "action: typed over a selection",
+            Action::ReplaceHeld(_) => "action: the change meets a selection",
+            Action::Compose(_) => "action: the change meets a composition",
+            Action::Redo(_) => "action: undo, a second change, redo",
+            Action::KeyThenLeave(_) => "action: leave at the same moment",
+            Action::Split(_) => "action: enter",
+            Action::UndoSplit(_) => "action: undo, then enter",
+            Action::KeywordSplit(_) => "action: keyword by hand, then enter at once",
+            Action::JoinBelow => "action: backspace joins the row below",
         });
         c.hit(case.change.situation());
+        if case.action.is_place_step() {
+            let now = case.change.apply(&case.start).keyword;
+            c.hit(match (case.start.keyword, now) {
+                (old, new) if old == new => "keyword stays",
+                ("", _) => "keyword comes",
+                (_, "") => "keyword goes",
+                (old, new) if old.len() == new.len() => "keyword of the same length",
+                _ => "keyword of another length",
+            });
+        }
     }
 
     fn run(&self, id: &str, case: &Case) -> Result<(), TestCaseError> {
@@ -811,7 +921,10 @@ impl Probe<'_> {
         let present = case.change.apply(&case.start);
         let w_start = case.start.shown();
         let w_now = present.shown();
-        let typed = case.typed();
+        if case.action == Action::JoinBelow {
+            return self.join_below(id, case, &present);
+        }
+        let typed = case.typed().1;
         // The row the editor shows when the action starts.
         let mut editor_row = &present;
         match case.moment {
@@ -826,8 +939,13 @@ impl Probe<'_> {
             Moment::Open => {
                 self.win.edit(id, WIDTH);
                 self.check_shown(id, &w_start, "at the click")?;
-                if let Action::Key(at) = case.action {
+                if let Some(at) = case.action.place() {
                     self.caret_to(anchors(&w_start, &case.start, at, end_word(&case.start))[0]);
+                }
+                match case.action {
+                    Action::ReplaceHeld(_) => self.select_two(),
+                    Action::Compose(_) => self.compose("u", true),
+                    _ => {}
                 }
                 self.change(id, case, &present);
                 self.settle_all();
@@ -841,7 +959,9 @@ impl Probe<'_> {
                         "the store lost the change from outside while the editor was open: {e}"
                     )));
                 }
-                if self.keeps_old_row(case, id, &w_start, &w_now) {
+                if matches!(case.action, Action::Compose(_)) {
+                    // The editor shows the letter under way until it is done.
+                } else if self.keeps_old_row(case, id, &w_start, &w_now) {
                     editor_row = &case.start;
                     self.count_old_row();
                 } else {
@@ -851,13 +971,14 @@ impl Probe<'_> {
             Moment::BetweenKeys => {
                 self.win.edit(id, WIDTH);
                 self.check_shown(id, &w_start, "at the click")?;
-                let Action::Key(at) = case.action else {
-                    unreachable!("normalized: keys between keys")
-                };
+                let at = case.action.place().expect("normalized: a key between keys");
                 self.caret_to(anchors(&w_start, &case.start, at, end_word(&case.start))[0]);
                 self.key("x");
                 self.change(id, case, &present);
-                self.key("y");
+                match case.action {
+                    Action::KeyThenLeave(_) => self.win.blur(),
+                    _ => self.key("y"),
+                }
                 self.settle_all();
             }
         }
@@ -875,15 +996,79 @@ impl Probe<'_> {
                 self.type_text(&format!("{new_keyword} "));
                 self.settle_all();
             }
-            Action::Key(at) => {
-                if case.moment == Moment::BeforeClick {
-                    self.caret_to(anchors(&w_now, &present, at, end_word(&present))[0]);
+            Action::KeywordSplit(at) => {
+                self.key("home");
+                for _ in 0..keyword_prefix_len(editor_row) {
+                    self.key("delete");
                 }
-                if case.moment != Moment::BetweenKeys {
-                    self.type_text(typed);
-                    self.settle_all();
+                self.type_text(&format!("{new_keyword} "));
+                let typed_row = Row {
+                    keyword: new_keyword,
+                    ..editor_row.clone()
+                };
+                let shown = typed_row.shown();
+                self.key("home");
+                for _ in 0..anchors(&shown, &typed_row, at, end_word(&case.start))[0] {
+                    self.key("right");
                 }
+                let wanted = Row {
+                    keyword: new_keyword,
+                    ..present.clone()
+                };
+                return self.split(id, &wanted, at, end_word(&case.start));
             }
+            Action::Key(at)
+            | Action::Erase(at)
+            | Action::Paste(at)
+            | Action::Replace(at)
+            | Action::ReplaceHeld(at)
+            | Action::Compose(at)
+            | Action::Split(at)
+            | Action::UndoSplit(at)
+            | Action::Redo(at)
+            | Action::KeyThenLeave(at) => {
+                let at_caret = match case.moment {
+                    Moment::BeforeClick => {
+                        self.caret_to(anchors(&w_now, &present, at, end_word(&present))[0]);
+                        &present
+                    }
+                    Moment::Open | Moment::BetweenKeys => &case.start,
+                };
+                match case.action {
+                    Action::Split(_) => return self.split(id, &present, at, end_word(at_caret)),
+                    Action::UndoSplit(_) => {
+                        self.type_text("x");
+                        self.settle_all();
+                        self.key("secondary-z");
+                        self.settle_all();
+                        self.landed(id, &present).map_err(|e| {
+                            TestCaseError::fail(format!("after a letter and its undo: {e}"))
+                        })?;
+                        self.check_shown(id, &w_now, "after a letter and its undo")?;
+                        self.caret_to(anchors(&w_now, &present, at, end_word(at_caret))[0]);
+                        return self.split(id, &present, at, end_word(at_caret));
+                    }
+                    Action::Redo(_) => return self.redo(id, &present, at, end_word(at_caret)),
+                    Action::KeyThenLeave(_) => {}
+                    Action::ReplaceHeld(_) => self.type_text(typed),
+                    Action::Compose(_) => self.compose(typed, false),
+                    Action::Erase(_) => self.key("delete"),
+                    Action::Paste(_) => {
+                        self.win.app.borrow_mut().update(|cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(typed.into()))
+                        });
+                        self.key("secondary-v");
+                    }
+                    Action::Replace(_) => {
+                        self.select_two();
+                        self.type_text(typed);
+                    }
+                    _ if case.moment == Moment::BetweenKeys => {}
+                    _ => self.type_text(typed),
+                }
+                self.settle_all();
+            }
+            Action::JoinBelow => unreachable!("returned above"),
         }
         let after = surface(&self.stored_row(id));
         // Without Loro a key's write can overwrite what came between the key
@@ -891,9 +1076,7 @@ impl Probe<'_> {
         // keyword one after the other, so each of them is lost or stays; the
         // keys stay.
         if !self.loro && case.moment == Moment::BetweenKeys && present != case.start {
-            let Action::Key(at) = case.action else {
-                unreachable!("normalized: keys between keys")
-            };
+            let at = case.action.place().expect("normalized: a key between keys");
             let versions = [&case.start, &present];
             let lost = versions
                 .iter()
@@ -925,14 +1108,14 @@ impl Probe<'_> {
         let replaced = case.moment == Moment::BetweenKeys
             && present.source() != case.start.source()
             && !after.contains(typed);
-        let typed = if replaced { &typed[1..] } else { typed };
+        let typed = (case.typed().0, if replaced { &typed[1..] } else { typed });
         // `row` with the person's edit in it.
         let edited = |row: &Row| -> Vec<String> {
             let shown = row.shown();
             match case.action {
-                Action::Leave => unreachable!("returned above"),
                 Action::TypeKeyword => vec![format!("{new_keyword} {}", row.source())],
-                Action::Key(at) => {
+                action => {
+                    let at = action.place().expect("the other actions returned above");
                     // An `End` caret stays after the word it was put after.
                     let at_caret = match case.moment {
                         Moment::BeforeClick => &present,
@@ -940,12 +1123,19 @@ impl Probe<'_> {
                     };
                     anchors(&shown, row, at, end_word(at_caret))
                         .into_iter()
-                        .map(|p| insert(&shown, p, typed))
+                        .flat_map(|p| {
+                            // A change that is shown leaves a cursor at the end
+                            // of a selection: the input has no way to set one.
+                            let cursor = matches!(action, Action::ReplaceHeld(_))
+                                .then(|| insert(&shown, p + typed.0, typed.1));
+                            std::iter::once(replace(&shown, p, typed)).chain(cursor)
+                        })
                         .collect()
                 }
             }
         };
         let expected = if matches!(case.change, Change::WordAtCursor | Change::DeleteAtCursor) {
+            let typed = typed.1;
             let kept = (0..after.len())
                 .filter(|i| after[*i..].starts_with(typed))
                 .any(|i| format!("{}{}", &after[..i], &after[i + typed.len()..]) == w_now);
@@ -962,10 +1152,8 @@ impl Probe<'_> {
             mark: case.start.mark,
             ..present.clone()
         };
-        let at_the_mark = matches!(
-            case.action,
-            Action::TypeKeyword | Action::Key(At::Start | At::InFirst)
-        );
+        let at_the_mark = matches!(case.action, Action::TypeKeyword)
+            || matches!(case.action.place(), Some(At::Start | At::InFirst));
         if at_the_mark
             && self.may_keep_old_row(case)
             && !expected.contains(&after)
@@ -984,13 +1172,18 @@ impl Probe<'_> {
             self.first_key_replaced
                 .set(self.first_key_replaced.get() + 1);
         }
+        if matches!(case.action, Action::KeyThenLeave(_)) {
+            return self.leave_and_click_again(id);
+        }
         let own_text = match case.action {
-            Action::Key(at) => anchors(&w_start, &case.start, at, end_word(&case.start))
-                .into_iter()
-                .map(|p| insert(&w_start, p, case.typed()))
-                .find(|t| self.shown(id).as_deref() == Some(t)),
             Action::TypeKeyword => Some(format!("{new_keyword} {}", case.start.source())),
-            Action::Leave => unreachable!("returned above"),
+            action => {
+                let at = action.place().expect("the other actions returned above");
+                anchors(&w_start, &case.start, at, end_word(&case.start))
+                    .into_iter()
+                    .map(|p| replace(&w_start, p, case.typed()))
+                    .find(|t| self.shown(id).as_deref() == Some(t))
+            }
         };
         if !own_text.is_some_and(|own| self.keeps_old_row(case, id, &own, &after)) {
             self.check_shown(id, &after, "after the keys")?;
@@ -998,6 +1191,251 @@ impl Probe<'_> {
             self.count_old_row();
         }
         self.leave_and_click_again(id)
+    }
+
+    fn select_two(&self) {
+        self.key("shift-right");
+        self.key("shift-right");
+        self.win.settle();
+    }
+
+    /// The platform's composition calls on the focused input: `text` under way,
+    /// or `text` done.
+    fn compose(&self, text: &str, under_way: bool) {
+        let window = self.win.window;
+        self.win.app.borrow_mut().update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    let input = window.focused_input(cx).expect("an open editor");
+                    input.update(cx, |input, cx| {
+                        if under_way {
+                            input.replace_and_mark_text_in_range(None, text, Some(0..1), window, cx)
+                        } else {
+                            input.replace_text_in_range(None, text, window, cx)
+                        }
+                    })
+                })
+                .expect("the window is alive for a composition")
+        });
+        self.win.settle();
+    }
+
+    /// The person's letter comes back with its redo, and the second keyword
+    /// from outside stays.
+    fn redo(&self, id: &str, present: &Row, at: At, end_word: &str) -> Result<(), TestCaseError> {
+        self.type_text("x");
+        self.settle_all();
+        self.key("secondary-z");
+        self.settle_all();
+        let second = Change::Keyword.apply(present);
+        self.write(id, &second, Some(present));
+        self.settle_all();
+        self.landed(id, &second)
+            .map_err(|e| TestCaseError::fail(format!("after a letter and its undo: {e}")))?;
+        self.key(if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-y"
+        });
+        self.settle_all();
+        let shown = second.shown();
+        let wanted: Vec<String> = anchors(&shown, &second, at, end_word)
+            .into_iter()
+            .map(|p| insert(&shown, p, "x"))
+            .collect();
+        let after = surface(&self.stored_row(id));
+        prop_assert!(
+            wanted.contains(&after),
+            "after the redo the store holds {after:?}, wanted one of {wanted:?}"
+        );
+        self.check_shown(id, &after, "after the redo")?;
+        self.leave_and_click_again(id)
+    }
+
+    /// Enter: the row keeps the letters before the caret and its keyword, a new
+    /// row below gets the others.
+    fn split(&self, id: &str, wanted: &Row, at: At, end_word: &str) -> Result<(), TestCaseError> {
+        let before = self.siblings();
+        self.key("enter");
+        self.settle_all();
+        let new: Vec<DataRow> = self
+            .siblings()
+            .into_iter()
+            .filter(|row| before.iter().all(|old| old.get("id") != row.get("id")))
+            .collect();
+        let text = |row: &DataRow| stored_fields(row).0.unwrap_or_default();
+        let (content, place) = (wanted.plain(), content_place(wanted, at, end_word));
+        let (head, tail) = (content[..place].trim_end(), content[place..].trim_start());
+        let stored = self.stored_row(id);
+        let mut got: Vec<String> = std::iter::once(&stored).chain(&new).map(text).collect();
+        let mut want = vec![head.to_string(), tail.to_string()];
+        // At the start of the text either row may keep the id.
+        if head.is_empty() {
+            got.sort();
+            want.sort();
+        }
+        let shown = self.shown(id);
+        for row in &new {
+            let new_id = row.get("id").and_then(|v| v.as_string()).expect("an id");
+            let new_id = EntityUri::parse(new_id).expect("a block id");
+            self.win.blur();
+            self.win
+                .runtime
+                .block_on(self.win.env.delete_block(new_id.id()))
+                .unwrap_or_else(|e| panic!("delete {new_id}: {e:#}"));
+        }
+        self.settle_all();
+        prop_assert_eq!(
+            &got,
+            &want,
+            "Enter cut {:?} at another letter than the one at the caret (the editor shows {:?})",
+            &content,
+            shown
+        );
+        if !head.is_empty() {
+            let keyword = stored_fields(&stored).2.unwrap_or_default();
+            prop_assert_eq!(keyword.as_str(), wanted.keyword, "the keyword after Enter");
+        }
+        self.leave_and_click_again(id)
+    }
+
+    /// The rows of the page, in no order.
+    fn siblings(&self) -> Vec<DataRow> {
+        self.win
+            .runtime
+            .block_on(self.win.env.query_sql(&format!(
+                "SELECT id, content, marks, json_extract(properties, '$.task_state') AS task_state \
+                 FROM block_raw WHERE parent_id = 'block:{GRAFT_PAGE_ID}'"
+            )))
+            .unwrap_or_else(|e| panic!("read the rows of the page: {e:#}"))
+    }
+
+    /// Backspace at the start of the row below: its text stands behind this
+    /// row's, the caret between them.
+    fn join_below(&self, id: &str, case: &Case, present: &Row) -> Result<(), TestCaseError> {
+        const BELOW: &str = "omega";
+        let below = format!("{id}-below");
+        let (runtime, env) = (self.win.runtime, self.win.env);
+        runtime
+            .block_on(env.create_block(&below, GRAFT_PAGE_ID, BELOW))
+            .unwrap_or_else(|e| panic!("graft {below}: {e:#}"));
+        self.settle_all();
+        self.win.rows_painted(&[id, below.as_str()], None, WIDTH);
+        if case.moment != Moment::BeforeClick {
+            self.win.edit(id, WIDTH);
+            self.check_shown(id, &case.start.shown(), "at the click")?;
+        }
+        self.change(id, case, present);
+        self.settle_all();
+        self.landed(id, present)
+            .unwrap_or_else(|e| panic!("fixture: the change from outside: {e}"));
+        self.win.edit(&below, WIDTH);
+        self.caret_to(0);
+        self.key("backspace");
+        self.settle_all();
+        self.type_text("x");
+        self.settle_all();
+        let left = self.stored(&below);
+        if left.is_some() {
+            self.win.blur();
+            runtime
+                .block_on(env.delete_block(&below))
+                .unwrap_or_else(|e| panic!("delete {below}: {e:#}"));
+            self.settle_all();
+        }
+        prop_assert!(left.is_none(), "Backspace left the row below: {left:?}");
+        let after = surface(&self.stored_row(id));
+        let wanted = format!("{}x{BELOW}", present.shown());
+        prop_assert_eq!(
+            &after,
+            &wanted,
+            "after Backspace in the row below and a letter"
+        );
+        self.check_shown(id, &after, "after Backspace in the row below and a letter")?;
+        self.leave_and_click_again(id)
+    }
+
+    /// The keyword changes from outside in an open line, then Enter: the row is
+    /// cut at the caret, and it keeps the keyword from outside.
+    fn check_enter(&self, case: &Case) -> Result<(), TestCaseError> {
+        let n = self.next_id.get();
+        self.next_id.set(n + 1);
+        let id = format!("epr-{n}");
+        let (runtime, env) = (self.win.runtime, self.win.env);
+        let Action::Key(at) = case.action else {
+            unreachable!()
+        };
+        runtime
+            .block_on(env.create_block(&id, GRAFT_PAGE_ID, case.start.first))
+            .unwrap();
+        self.write(&id, &case.start, None);
+        self.settle_all();
+        self.win.rows_painted(&[id.as_str()], None, WIDTH);
+        self.count(case);
+        self.win.edit(&id, WIDTH);
+        if case.before == Before::Typed {
+            self.key("end");
+            self.key("x");
+            self.settle_all();
+            self.key("backspace");
+            self.settle_all();
+        }
+        let shown = case.start.shown();
+        self.caret_to(anchors(&shown, &case.start, at, end_word(&case.start))[0]);
+        let present = case.change.apply(&case.start);
+        self.change(&id, case, &present);
+        self.settle_all();
+        self.landed(&id, &present)
+            .unwrap_or_else(|e| panic!("fixture: {e}"));
+        let seen = self.shown(&id);
+        let all = || -> Vec<(String, String, String)> {
+            runtime.block_on(env.query_sql(
+                "SELECT id, content, json_extract(properties, '$.task_state') AS task_state FROM block_raw"
+            )).unwrap().into_iter().map(|r| {
+                let s = |k: &str| r.get(k).and_then(|v| v.as_string()).unwrap_or("").to_string();
+                (s("id"), s("content"), s("task_state"))
+            }).collect()
+        };
+        let before = all();
+        self.key("enter");
+        self.settle_all();
+        let after = all();
+        let new: Vec<_> = after
+            .iter()
+            .filter(|r| !before.iter().any(|b| b.0 == r.0))
+            .cloned()
+            .collect();
+        let old = after.iter().find(|r| r.0 == format!("block:{id}")).cloned();
+        eprintln!("[mark] enter {case:?} shown {seen:?} -> old {old:?} new {new:?}");
+        self.win.blur();
+        for r in new
+            .iter()
+            .map(|r| r.0.trim_start_matches("block:").to_string())
+            .chain([id.clone()])
+        {
+            runtime.block_on(env.delete_block(&r)).unwrap();
+        }
+        self.settle_all();
+        let plain = present.plain();
+        let cut = anchors(
+            &plain,
+            &Row {
+                keyword: "",
+                ..present.clone()
+            },
+            at,
+            end_word(&case.start),
+        )[0];
+        let old = old.expect("the row is stored");
+        prop_assert_eq!(
+            (old.1.trim(), old.2.as_str()),
+            (plain[..cut].trim(), present.keyword),
+            "{:?}",
+            case
+        );
+        prop_assert_eq!(new.len(), 1);
+        prop_assert_eq!(new[0].1.trim(), plain[cut..].trim(), "{:?}", case);
+        Ok(())
     }
 
     fn may_keep_old_row(&self, case: &Case) -> bool {
@@ -1109,6 +1547,17 @@ impl Probe<'_> {
 }
 
 fn run_mode(title: &'static str, loro: bool) {
+    run_cases_with(false, title, loro, fixed_cases(), arb_case(), SITUATIONS);
+}
+
+fn run_cases_with(
+    enter: bool,
+    title: &'static str,
+    loro: bool,
+    fixed: Vec<Case>,
+    drawn: impl Strategy<Value = Case>,
+    situations: &'static [&'static str],
+) {
     let started = std::time::Instant::now();
     let Booted {
         mut app,
@@ -1137,7 +1586,7 @@ fn run_mode(title: &'static str, loro: bool) {
         let probe = Probe {
             win: &win,
             loro,
-            counts: Counts::new(SITUATIONS),
+            counts: Counts::new(situations),
             next_id: Cell::new(0),
             first_key_replaced: Cell::new(0),
             shown_only_after_leaving: Cell::new(0),
@@ -1146,8 +1595,12 @@ fn run_mode(title: &'static str, loro: bool) {
         };
         let part = if loro { "with Loro" } else { "without Loro" };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_part(part, fixed_cases(), arb_case(), CASES, &probe.counts, |c| {
-                probe.check(c)
+            run_part(part, fixed, drawn, CASES, &probe.counts, |c| {
+                if enter {
+                    probe.check_enter(c)
+                } else {
+                    probe.check(c)
+                }
             })
         }));
         eprintln!(
@@ -1183,4 +1636,310 @@ fn the_editor_shows_the_present_row_with_loro() {
 #[test]
 fn the_editor_shows_the_present_row_without_loro() {
     run_mode("Holon-Editor-Present-Row-Sql", false);
+}
+
+/// Each step that acts at a place in the text, in a row whose keyword, marks or
+/// text came from outside.
+fn arb_place_case() -> impl Strategy<Value = Case> {
+    let start = (
+        prop::sample::select(vec!["alpha", "Journals"]),
+        prop::sample::select(vec!["beta", "delta"]),
+        prop::sample::select(vec![Mark::None, Mark::Bold, Mark::Link]),
+        prop::sample::select(KEYWORDS.to_vec()),
+    )
+        .prop_map(|(f, r, m, k)| row(f, r, m, k));
+    let change = prop::sample::select(vec![
+        Change::Nothing,
+        Change::Text,
+        Change::Marks,
+        Change::Keyword,
+        Change::Keyword,
+        Change::All,
+    ]);
+    let moment = prop::sample::select(vec![Moment::BeforeClick, Moment::Open]);
+    let at = prop::sample::select(vec![At::Start, At::InFirst, At::InRest, At::End]);
+    let action = at.prop_flat_map(|at| {
+        prop::sample::select(vec![
+            Action::Erase(at),
+            Action::Paste(at),
+            Action::Replace(at),
+            Action::ReplaceHeld(at),
+            Action::Compose(at),
+            Action::Split(at),
+            Action::UndoSplit(at),
+            Action::Redo(at),
+            Action::KeyThenLeave(at),
+            Action::KeywordSplit(at),
+            Action::JoinBelow,
+        ])
+    });
+    let before = prop::sample::select(vec![Before::Never, Before::Opened, Before::Typed]);
+    (start, before, change, moment, action).prop_map(|(s, b, c, m, a)| case(s, b, c, m, a))
+}
+
+fn fixed_place_cases() -> Vec<Case> {
+    use Action::*;
+    use Before::*;
+    use Change::*;
+    use Moment::*;
+    let plain = |keyword| row("alpha", "beta", Mark::None, keyword);
+    // Another device sets, replaces or removes the keyword of an open row in
+    // which the person typed.
+    let typed_in = [
+        ("", Split(At::InRest)),
+        ("TODO", Split(At::InFirst)),
+        ("DONE", Split(At::InRest)),
+        ("LATER", Split(At::InFirst)),
+        ("LATER", Split(At::End)),
+        ("", Split(At::Start)),
+        ("", Erase(At::InRest)),
+        ("LATER", Paste(At::InFirst)),
+        ("DONE", Replace(At::InRest)),
+        ("TODO", ReplaceHeld(At::InRest)),
+        ("", Compose(At::End)),
+        ("TODO", Compose(At::InFirst)),
+        ("LATER", Compose(At::InRest)),
+        ("DONE", Redo(At::InRest)),
+        ("LATER", KeyThenLeave(At::End)),
+        ("", UndoSplit(At::InRest)),
+        ("LATER", KeywordSplit(At::InRest)),
+        ("", JoinBelow),
+        ("LATER", JoinBelow),
+    ]
+    .map(|(keyword, action)| case(plain(keyword), Typed, Change::Keyword, Open, action));
+    // The same in a marked row, and in a row with nothing from outside.
+    let bold = row("alpha", "delta", Mark::Bold, "");
+    let link = row("Journals", "beta", Mark::Link, "TODO");
+    typed_in
+        .into_iter()
+        .chain([
+            case(
+                bold.clone(),
+                Typed,
+                Change::Keyword,
+                Open,
+                Split(At::InRest),
+            ),
+            case(
+                bold.clone(),
+                Typed,
+                Change::Keyword,
+                Open,
+                Replace(At::InFirst),
+            ),
+            case(
+                link.clone(),
+                Typed,
+                Change::Keyword,
+                Open,
+                Split(At::InRest),
+            ),
+            case(link, Opened, Change::Keyword, BeforeClick, JoinBelow),
+            case(bold, Never, All, BeforeClick, Split(At::End)),
+            case(plain("TODO"), Never, Marks, Open, Split(At::InRest)),
+            case(plain(""), Never, Text, Open, Split(At::End)),
+            // The row reaches the editor, or waits for the end of a
+            // composition.
+            case(plain(""), Never, Change::Keyword, Open, Compose(At::End)),
+            case(
+                plain("TODO"),
+                Never,
+                Change::Keyword,
+                Open,
+                Compose(At::InRest),
+            ),
+            case(plain("LATER"), Never, All, Open, Compose(At::InFirst)),
+            case(
+                plain("TODO"),
+                Never,
+                Change::Keyword,
+                Open,
+                ReplaceHeld(At::InRest),
+            ),
+            case(plain(""), Never, Change::Keyword, Open, Redo(At::InFirst)),
+            case(
+                plain("DONE"),
+                Never,
+                Change::Keyword,
+                Open,
+                KeyThenLeave(At::InRest),
+            ),
+            case(plain(""), Never, Nothing, Open, KeywordSplit(At::InRest)),
+            case(
+                plain("LATER"),
+                Never,
+                Nothing,
+                Open,
+                KeywordSplit(At::InFirst),
+            ),
+        ])
+        .collect()
+}
+
+const PLACE_SITUATIONS: &[&str] = &[
+    "first open",
+    "opened before",
+    "typed before",
+    "moment: before the click",
+    "moment: editor open",
+    "moment: between two keys",
+    "action: delete",
+    "action: paste",
+    "action: typed over a selection",
+    "action: the change meets a selection",
+    "action: the change meets a composition",
+    "action: undo, a second change, redo",
+    "action: leave at the same moment",
+    "action: enter",
+    "action: undo, then enter",
+    "action: keyword by hand, then enter at once",
+    "action: backspace joins the row below",
+    "change: nothing",
+    "change: text",
+    "change: marks",
+    "change: keyword",
+    "change: all",
+    "keyword stays",
+    "keyword comes",
+    "keyword goes",
+    "keyword of the same length",
+    "keyword of another length",
+];
+
+#[test]
+fn a_step_acts_at_the_letter_the_caret_stands_at_with_loro() {
+    run_cases_with(
+        false,
+        "Holon-Editor-Places-Loro",
+        true,
+        fixed_place_cases(),
+        arb_place_case(),
+        PLACE_SITUATIONS,
+    );
+}
+
+#[test]
+fn a_step_acts_at_the_letter_the_caret_stands_at_without_loro() {
+    run_cases_with(
+        false,
+        "Holon-Editor-Places-Sql",
+        false,
+        fixed_place_cases(),
+        arb_place_case(),
+        PLACE_SITUATIONS,
+    );
+}
+
+const PLACES: [At; 4] = [At::Start, At::InFirst, At::InRest, At::End];
+
+fn keyword_into_a_typed_line(mark: Mark, at: At) -> Case {
+    case(
+        row("alpha", "beta", mark, ""),
+        Before::Typed,
+        Change::Keyword,
+        Moment::Open,
+        Action::Key(at),
+    )
+}
+
+/// Another device gives a keyword to an open line without one, in which the
+/// person typed before; then the person types.
+fn arb_keyword_into_a_typed_line() -> impl Strategy<Value = Case> {
+    (
+        prop::sample::select(vec![Mark::None, Mark::Bold, Mark::Link]),
+        prop::sample::select(PLACES.to_vec()),
+    )
+        .prop_map(|(mark, at)| keyword_into_a_typed_line(mark, at))
+}
+
+#[test]
+fn a_keyword_from_outside_stays_when_a_typed_line_gets_a_letter_with_loro() {
+    run_cases_with(
+        false,
+        "Holon-Editor-Keyword-Typed-Line-Loro",
+        true,
+        PLACES
+            .iter()
+            .map(|at| keyword_into_a_typed_line(Mark::None, *at))
+            .collect(),
+        arb_keyword_into_a_typed_line(),
+        &[
+            "typed before",
+            "moment: editor open",
+            "action: key at the start",
+            "action: key in the first word",
+            "action: key in the second word",
+            "action: key at the end",
+            "change: keyword",
+        ],
+    );
+}
+
+fn enter_case(keyword: &'static str, before: Before, at: At) -> Case {
+    case(
+        row("alpha", "beta", Mark::None, keyword),
+        before,
+        Change::Keyword,
+        Moment::Open,
+        Action::Key(at),
+    )
+}
+
+/// The keyword changes from outside in an open line; then the person cuts the
+/// line inside a word.
+fn arb_enter_after_a_keyword_from_outside() -> impl Strategy<Value = Case> {
+    (
+        prop::sample::select(KEYWORDS.to_vec()),
+        prop::sample::select(vec![Before::Typed, Before::Never]),
+        prop::sample::select(vec![At::InRest, At::InFirst]),
+    )
+        .prop_map(|(k, b, at)| enter_case(k, b, at))
+}
+
+fn run_enter(title: &'static str, loro: bool) {
+    run_cases_with(
+        true,
+        title,
+        loro,
+        KEYWORDS
+            .iter()
+            .flat_map(|k| [At::InRest, At::InFirst].map(|at| enter_case(k, Before::Typed, at)))
+            .chain([enter_case("", Before::Never, At::InRest)])
+            .collect(),
+        arb_enter_after_a_keyword_from_outside(),
+        &[
+            "typed before",
+            "first open",
+            "moment: editor open",
+            "change: keyword",
+            "action: key in the first word",
+            "action: key in the second word",
+        ],
+    );
+}
+
+#[test]
+fn a_keyword_from_outside_enter_cuts_at_the_caret_with_loro() {
+    run_enter("Holon-Editor-Enter-Loro", true);
+}
+
+#[test]
+fn a_keyword_from_outside_enter_cuts_at_the_caret_without_loro() {
+    run_enter("Holon-Editor-Enter-Sql", false);
+}
+
+#[gpui::test]
+fn a_keyword_from_outside_ime_is_kept_when_the_composition_ends(cx: &mut gpui::TestAppContext) {
+    let mut lost = Vec::new();
+    for from in KEYWORDS {
+        for to in KEYWORDS.into_iter().filter(|to| *to != from) {
+            lost.extend(
+                crate::editor_task_keyword_promotion::keyword_while_composing(cx, from, to),
+            );
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "[red] the write took the keyword from outside away: {lost:#?}"
+    );
 }

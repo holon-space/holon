@@ -213,7 +213,7 @@ impl HiddenCommandText {
 /// write (the committed composition) superseded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvergeDirective {
-    pub target: String,
+    pub target: crate::editor_source::SurfaceSeed,
     pub seq: i64,
 }
 
@@ -240,9 +240,13 @@ pub struct EditorViewModel {
     handler: ViewEventHandler,
     triggers: Vec<InputTrigger>,
     cell: Option<Cell<String>>,
-    /// Authoritative editable-text buffer in RAW-text coordinates. See the
-    /// struct-level "Buffer ownership" note for the shadow invariant.
-    buffer: String,
+    /// Authoritative editable-text buffer in RAW-text coordinates (see the
+    /// struct-level "Buffer ownership" note for the shadow invariant), with
+    /// what that text means and where its content starts. One value, because a
+    /// stored row that does not reach the buffer must change none of the three:
+    /// the commit router reads the meaning, and every structural op crosses the
+    /// keyword prefix.
+    shown: crate::editor_source::SurfaceSeed,
     /// Highest [`holon_api::write_seq::WriteSeq`] this editor has authored (via
     /// a content keystroke) or accepted (from a converged external write). The
     /// data-sync convergence guard drops any echo whose `write_seq` is strictly
@@ -251,8 +255,9 @@ pub struct EditorViewModel {
     last_local_seq: i64,
     /// A convergence directive deferred because an IME composition was in
     /// progress at converge time. Stashed by `set_pending_directive`,
-    /// superseded by any newer directive, and replayed by the adapter on the
-    /// composition-end / focus edge via `take_pending_directive`.
+    /// superseded by any newer row the editor accepts, and replayed by the
+    /// adapter on the composition-end / focus edge via
+    /// `take_pending_directive`.
     pending_directive: Option<ConvergeDirective>,
     /// Handle to the reaper's registry, when this editor was mounted by a
     /// frontend that births blocks from creation affordances. `None` for
@@ -282,17 +287,6 @@ pub struct EditorViewModel {
     /// See [`crate::editor_source::Surface::Pending`]: the defaults declare
     /// `TODO`, so a fabricated vocabulary here silently loses task state.
     vocabulary: Option<holon_org_format::TaskKeywordVocabulary>,
-    /// What this editor's buffer MEANS, decided at the seed under the
-    /// vocabulary above. The commit router reads it rather than re-deriving:
-    /// the cheap shape rule it would otherwise use is vocabulary-free, and a
-    /// refused buffer whose content merely starts with an uppercase token would
-    /// be admitted to the source channel and lose its task state there.
-    surface: crate::editor_source::Surface,
-    /// Bytes the surface prepends to the content column — the task keyword and
-    /// its separating space, `0` whenever the two coincide. Recorded at the
-    /// seed so an offset arriving in CONTENT coordinates (a structural op's
-    /// `cursor_offset`) can be carried into the buffer that consumes it.
-    surface_prefix: usize,
 }
 
 impl EditorViewModel {
@@ -309,15 +303,17 @@ impl EditorViewModel {
             handler,
             triggers,
             cell: None,
-            buffer: original_value,
+            shown: crate::editor_source::SurfaceSeed {
+                text: original_value,
+                surface: crate::editor_source::Surface::Pending,
+                keyword_prefix: 0,
+            },
             last_local_seq: holon_api::write_seq::WriteSeq::ZERO.get(),
             pending_directive: None,
             ephemeral_newborns: None,
             hidden_command: None,
             restoring_to: None,
             vocabulary: None,
-            surface: crate::editor_source::Surface::Pending,
-            surface_prefix: 0,
         }
     }
 
@@ -370,7 +366,7 @@ impl EditorViewModel {
         // matches the visible InputState (the CRDT text is the mount seed in
         // cell mode). Without this the first keystroke would diff against the
         // stale construction-time content.
-        self.buffer = cell.current();
+        self.shown.text = cell.current();
         self.cell = Some(cell);
         // A Loro `Cell` is now the per-keystroke content writer, so the
         // handler must drop the redundant on-blur `set_field("content")` to
@@ -412,7 +408,7 @@ impl EditorViewModel {
     /// Borrow the authoritative editable-text buffer (RAW-text coordinates).
     /// See the struct-level "Buffer ownership" note.
     pub fn buffer(&self) -> &str {
-        &self.buffer
+        &self.shown.text
     }
 
     /// Highest write-ordering sequence this editor has authored or accepted.
@@ -442,10 +438,14 @@ impl EditorViewModel {
     /// (`render_inline_marks`) once raw-edit mode lands; today callers pass
     /// stored (stripped) content and the signature does not change when raw
     /// seeding arrives.
-    pub fn set_buffer_from_authority(&mut self, text: &str, seq: i64) {
-        self.buffer = text.to_string();
+    pub fn set_buffer_from_authority(
+        &mut self,
+        seed: &crate::editor_source::SurfaceSeed,
+        seq: i64,
+    ) {
+        self.shown = seed.clone();
         self.last_local_seq = self.last_local_seq.max(seq);
-        self.handler.set_baseline(text.to_string());
+        self.handler.set_baseline(seed.text.clone());
     }
 
     /// The vault syntax this block's stored state shows in the editable
@@ -459,33 +459,35 @@ impl EditorViewModel {
     /// `~code~` must show the `~`, not markup-free text that is nonetheless
     /// styled (`2026-08-18-editor-seeded-from-stripped-content-not-source`).
     /// The keyword prefix goes on top of that source, never on the label.
+    ///
+    /// Changes nothing here: the echo rule may still refuse this version of the
+    /// block, and then the buffer keeps its text, meaning and prefix.
     pub fn project_authority(
-        &mut self,
+        &self,
         content: &str,
         marks: &[holon_api::MarkSpan],
         task_state: Option<&str>,
-    ) -> String {
+    ) -> crate::editor_source::SurfaceSeed {
         let source = holon_org_format::render_inline_marks(content, marks);
         let Some(vocabulary) = self.vocabulary.as_ref() else {
             // UNRESOLVED, not "declares nothing". The surface stays unprefixed
             // and the router stays on the safe channel until the real
             // vocabulary arrives and this runs again.
-            self.surface = crate::editor_source::Surface::Pending;
-            self.surface_prefix = 0;
-            return source;
+            return crate::editor_source::SurfaceSeed {
+                text: source,
+                surface: crate::editor_source::Surface::Pending,
+                keyword_prefix: 0,
+            };
         };
         let id = self
             .handler
             .context_id()
             .map(|uri| uri.as_str().to_string())
             .unwrap_or_else(|| "<unmounted>".to_string());
-        let seed = crate::editor_source::project_or_disclose(&id, &source, task_state, vocabulary);
-        self.surface = seed.surface;
-        // The KEYWORD prefix only. The markup delta between source and content
-        // is not a prefix at all and is crossed by the offset map in
+        // Its prefix is the KEYWORD only. The markup delta between source and
+        // content is not a prefix at all and is crossed by the offset map in
         // `surface_caret_to_content`.
-        self.surface_prefix = seed.text.len().saturating_sub(source.len());
-        seed.text
+        crate::editor_source::project_or_disclose(&id, &source, task_state, vocabulary)
     }
 
     /// Carry an offset expressed in CONTENT coordinates into the SURFACE the
@@ -496,10 +498,10 @@ impl EditorViewModel {
     /// the next keystroke corrupts it (task #93), or before the inline markup
     /// the buffer carries and the content column does not.
     pub fn content_offset_to_surface(&self, offset: usize) -> anyhow::Result<usize> {
-        Ok(self.surface_prefix
+        Ok(self.shown.keyword_prefix
             + holon_org_format::source_content_offsets(surface_body(
-                &self.buffer,
-                self.surface_prefix,
+                &self.shown.text,
+                self.shown.keyword_prefix,
             )?)
             .source_offset(offset)?)
     }
@@ -509,7 +511,7 @@ impl EditorViewModel {
     /// content caret in production.
     ///
     /// `surface` is the text the caret was measured on, passed in rather than
-    /// read off `self.buffer` for the same reason
+    /// read off [`Self::buffer`] for the same reason
     /// [`Self::chord_commit_intent`] takes it: the widget's buffer can be one
     /// keystroke ahead of this VM's, and the caret belongs to the widget's.
     pub fn structural_caret(
@@ -537,12 +539,12 @@ impl EditorViewModel {
         surface: &str,
         surface_byte: usize,
     ) -> anyhow::Result<usize> {
-        surface_caret_to_content(surface, self.surface_prefix, surface_byte)
+        surface_caret_to_content(surface, self.shown.keyword_prefix, surface_byte)
     }
 
     /// What this editor's buffer means — see [`crate::editor_source::Surface`].
     pub fn surface(&self) -> crate::editor_source::Surface {
-        self.surface
+        self.shown.surface
     }
 
     /// Adopt the owning document's `#+TODO:` vocabulary for this editing
@@ -601,7 +603,7 @@ impl EditorViewModel {
     /// * `Pending` — the vocabulary is not known, so nothing has been judged at
     ///   all. Same safe channel as `Refused`.
     fn commits_as_source(&self, new_text: &str) -> bool {
-        match self.surface {
+        match self.shown.surface {
             // Unclassified and refused both mean "this surface may not change a
             // task state", for different reasons that both make the source
             // channel wrong.
@@ -610,13 +612,28 @@ impl EditorViewModel {
             }
             crate::editor_source::Surface::Projected => true,
             crate::editor_source::Surface::Untasked => {
-                holon_org_format::source_channel_commit(&self.buffer, new_text)
+                holon_org_format::source_channel_commit(&self.shown.text, new_text)
             }
         }
     }
 
+    /// The person's text replaces the buffer; returns the text before it. The
+    /// keyword is read as the store reads it on commit, so a caret crosses the
+    /// right prefix before the echo of a typed or deleted keyword is back.
+    fn type_into_buffer(&mut self, new_text: &str) -> String {
+        use crate::editor_source::Surface;
+        self.shown.keyword_prefix = match (self.shown.surface, &self.vocabulary) {
+            (Surface::Untasked | Surface::Projected, Some(vocabulary)) => {
+                holon_org_format::converge_keyword_headed(new_text, vocabulary)
+                    .map_or(0, |typed| typed.consumed_prefix)
+            }
+            _ => 0,
+        };
+        std::mem::replace(&mut self.shown.text, new_text.to_string())
+    }
+
     pub fn apply_local_edit(&mut self, new_text: &str) -> Result<Option<OperationIntent>> {
-        if new_text == self.buffer {
+        if new_text == self.shown.text {
             return Ok(None);
         }
         self.retire_from_the_reaper(new_text);
@@ -628,11 +645,11 @@ impl EditorViewModel {
             if self.current_text().as_deref() != Some(new_text) {
                 self.apply_cell_edit(new_text)?;
             }
-            self.buffer = new_text.to_string();
+            self.type_into_buffer(new_text);
             return Ok(None);
         }
         let id = self.handler.edit_target_id();
-        let before = std::mem::replace(&mut self.buffer, new_text.to_string());
+        let before = self.type_into_buffer(new_text);
         if self.handler.slot_refused() {
             return Ok(None);
         }
@@ -685,11 +702,13 @@ impl EditorViewModel {
     /// / DropNoSeq / AdoptBaseline: the visible buffer is left untouched.
     pub fn converge_from_data_sync(
         &mut self,
-        new_value: &str,
+        new: crate::editor_source::SurfaceSeed,
         echo_seq: Option<i64>,
     ) -> Option<ConvergeDirective> {
-        match evaluate_data_sync_echo(&self.buffer, new_value, echo_seq, self.last_local_seq) {
+        match evaluate_data_sync_echo(&self.shown.text, &new.text, echo_seq, self.last_local_seq) {
             EchoDecision::InSync { advance_to } => {
+                self.shown = new;
+                self.pending_directive = None;
                 if let Some(seq) = advance_to {
                     self.advance_local_seq(seq);
                 }
@@ -703,7 +722,7 @@ impl EditorViewModel {
                 tracing::error!(
                     target: "editor.data_sync",
                     row_id = ?self.handler.context_id(),
-                    new = %new_value,
+                    new = %new.text,
                     "data-sync echo has no write_seq column; dropping \
                      (schema/projection regression)"
                 );
@@ -716,31 +735,19 @@ impl EditorViewModel {
                 // authority so a later blur diffs against SQL truth, not a
                 // stale baseline.
                 self.advance_local_seq(seq);
-                self.rebaseline(new_value);
+                self.shown.surface = new.surface;
+                self.pending_directive = None;
+                self.rebaseline(&new.text);
                 None
             }
             EchoDecision::Converge { seq } => {
                 self.advance_local_seq(seq);
                 Some(ConvergeDirective {
-                    target: new_value.to_string(),
+                    target: new,
                     seq: self.last_local_seq,
                 })
             }
         }
-    }
-
-    /// Build the convergence directive for a cell-mode remote-delta wakeup:
-    /// converge the visible InputState to the live Loro authority
-    /// (`current_text`). `None` when no cell is attached (the remote-delta loop
-    /// only runs cell-attached). `seq` is the current high-water; cell-mode
-    /// local edits do not stamp a write-seq, so a deferred remote directive
-    /// always replays and the adapter re-reads the live (merged) cell.
-    pub fn remote_converge_directive(&self) -> Option<ConvergeDirective> {
-        let target = self.current_text()?;
-        Some(ConvergeDirective {
-            target,
-            seq: self.last_local_seq,
-        })
     }
 
     /// Stash a convergence directive the adapter deferred because an IME
@@ -777,7 +784,7 @@ impl EditorViewModel {
         let _interaction = interaction.enter();
         {
             let _apply = tracing::info_span!("cell.apply").entered();
-            let ops = crate::cell::compute_text_delta(&self.buffer, new_text);
+            let ops = crate::cell::compute_text_delta(&self.shown.text, new_text);
             let last = ops.len().saturating_sub(1);
             for (i, op) in ops.into_iter().enumerate() {
                 match (&target, i == last) {
@@ -1009,14 +1016,14 @@ impl EditorViewModel {
     /// IME composition, a programmatic `set_value` — is genuinely pending and
     /// still flushes.
     pub fn chord_commit_intent(&mut self, live_text: &str) -> Option<OperationIntent> {
-        if live_text == self.buffer {
+        if live_text == self.shown.text {
             return None;
         }
         tracing::debug!(
             target: "editor.pending_commit",
             row_id = ?self.handler.context_id(),
             live = %live_text,
-            buffer = %self.buffer,
+            buffer = %self.shown.text,
             "chord flushes text the keystroke sink never saw"
         );
         self.pending_commit_intent(live_text)
@@ -1541,6 +1548,12 @@ mod tests {
 
     fn param(name: &str) -> OperationParam {
         OperationParam::from_hint(name, TypeHint::String, String::new())
+    }
+
+    /// A stored row without keyword and marks, as an editor that has not read
+    /// the document's vocabulary yet shows it.
+    fn plain_row(text: &str) -> crate::editor_source::SurfaceSeed {
+        test_controller().project_authority(text, &[], None)
     }
 
     fn test_controller() -> EditorViewModel {
@@ -2465,19 +2478,25 @@ mod tests {
         vm.advance_local_seq(10);
 
         // Stale echo (seq < high-water) → dropped, no directive, no advance.
-        assert!(vm.converge_from_data_sync("older", Some(5)).is_none());
+        assert!(
+            vm.converge_from_data_sync(plain_row("older"), Some(5))
+                .is_none()
+        );
         assert_eq!(vm.last_local_seq(), 10);
 
         // In-sync echo of the current buffer → no directive, advances
         // high-water.
-        assert!(vm.converge_from_data_sync("original", Some(12)).is_none());
+        assert!(
+            vm.converge_from_data_sync(plain_row("original"), Some(12))
+                .is_none()
+        );
         assert_eq!(vm.last_local_seq(), 12);
 
         // Genuinely newer external write → Converge directive for the adapter.
         let directive = vm
-            .converge_from_data_sync("peer edit", Some(20))
+            .converge_from_data_sync(plain_row("peer edit"), Some(20))
             .expect("newer external write must yield a converge directive");
-        assert_eq!(directive.target, "peer edit");
+        assert_eq!(directive.target.text, "peer edit");
         assert_eq!(directive.seq, 20);
         assert_eq!(vm.last_local_seq(), 20);
     }
@@ -2492,7 +2511,8 @@ mod tests {
         vm.apply_local_edit("foo ").unwrap();
         let seq = vm.last_local_seq();
         assert!(
-            vm.converge_from_data_sync("foo", Some(seq)).is_none(),
+            vm.converge_from_data_sync(plain_row("foo"), Some(seq))
+                .is_none(),
             "own canonicalized echo must not converge (would delete the space)"
         );
         assert_eq!(vm.buffer(), "foo ", "typed buffer kept as-is");
@@ -2536,7 +2556,7 @@ mod tests {
         let mut vm = test_controller();
         vm.set_task_vocabulary(holon_org_format::TaskKeywordVocabulary::default());
         let seed = vm.project_authority("milk", &[], Some("TODO"));
-        assert_eq!(seed, "TODO milk");
+        assert_eq!(seed.text, "TODO milk");
         vm.set_buffer_from_authority(&seed, 0);
         let intent = vm
             .apply_local_edit("milk")
@@ -2576,16 +2596,16 @@ mod tests {
             &["DONE".to_string()],
         ));
         assert_eq!(
-            vm.project_authority("milk", &[], Some("TODO")),
+            vm.project_authority("milk", &[], Some("TODO")).text,
             "milk",
             "an undeclared keyword must not reach the surface"
         );
         assert_eq!(
-            vm.project_authority("milk", &[], Some("NEXT")),
+            vm.project_authority("milk", &[], Some("NEXT")).text,
             "NEXT milk",
             "a declared keyword projects to vault syntax"
         );
-        assert_eq!(vm.project_authority("milk", &[], None), "milk");
+        assert_eq!(vm.project_authority("milk", &[], None).text, "milk");
     }
 
     /// THE VOCABULARY WINDOW, encoded — and made DETERMINISTIC by construction
@@ -2606,7 +2626,7 @@ mod tests {
         let mut vm = test_controller();
         let seed = vm.project_authority("ASAP call Bob", &[], Some("TODO"));
         assert_eq!(
-            seed, "ASAP call Bob",
+            seed.text, "ASAP call Bob",
             "an unresolved vocabulary must not FABRICATE vault syntax — the content \
              column is the only thing known to be true here"
         );
@@ -2668,7 +2688,7 @@ mod tests {
         let mut projected = test_controller();
         projected.set_task_vocabulary(declared.clone());
         let seed = projected.project_authority("call bank", &[], Some("NEXT"));
-        assert_eq!(seed, "NEXT call bank");
+        assert_eq!(seed.text, "NEXT call bank");
         projected.set_buffer_from_authority(&seed, 0);
         assert_eq!(
             projected
@@ -2707,7 +2727,7 @@ mod tests {
         let mut vm = test_controller();
         vm.set_task_vocabulary(holon_org_format::TaskKeywordVocabulary::default());
         let seed = vm.project_authority("milk", &[], Some("TODO"));
-        assert_eq!(seed, "TODO milk");
+        assert_eq!(seed.text, "TODO milk");
         vm.set_buffer_from_authority(&seed, 0);
 
         // `join_block` reports the merge boundary as an offset into `milk`.
@@ -2755,12 +2775,12 @@ mod tests {
         let mut vm = test_controller();
         vm.set_task_vocabulary(holon_org_format::TaskKeywordVocabulary::default());
         let seed = vm.project_authority("milk", &[], Some("TODO"));
-        assert_eq!(seed, "TODO milk");
+        assert_eq!(seed.text, "TODO milk");
         vm.set_buffer_from_authority(&seed, 0);
 
-        let end = vm.structural_caret(&seed, seed.len()).unwrap();
+        let end = vm.structural_caret(&seed.text, seed.text.len()).unwrap();
         assert_eq!((end.surface_byte(), end.content_byte()), (9, 4));
-        let after_keyword = vm.structural_caret(&seed, 5).unwrap();
+        let after_keyword = vm.structural_caret(&seed.text, 5).unwrap();
         assert_eq!(
             (after_keyword.surface_byte(), after_keyword.content_byte()),
             (5, 0)
@@ -2789,7 +2809,7 @@ mod tests {
         let seed = vm.project_authority("milk", &[], None);
         vm.set_buffer_from_authority(&seed, 0);
 
-        let err = vm.structural_caret(&seed, 99).unwrap_err().to_string();
+        let err = vm.structural_caret(&seed.text, 99).unwrap_err().to_string();
         assert!(err.contains("99") && err.contains('4'), "{err}");
     }
 
@@ -2839,7 +2859,10 @@ mod tests {
         // The block carries TODO, which THIS document does not declare, so the
         // projection is refused and the surface shows stored content.
         let seed = vm.project_authority("ASAP call Bob", &[], Some("TODO"));
-        assert_eq!(seed, "ASAP call Bob", "precondition: the seed was refused");
+        assert_eq!(
+            seed.text, "ASAP call Bob",
+            "precondition: the seed was refused"
+        );
         vm.set_buffer_from_authority(&seed, 0);
 
         let intent = vm
@@ -2891,7 +2914,10 @@ mod tests {
             &["DONE".to_string()],
         ));
         let seed = vm.project_authority("call bank", &[], Some("NEXT"));
-        assert_eq!(seed, "NEXT call bank", "precondition: the seed projected");
+        assert_eq!(
+            seed.text, "NEXT call bank",
+            "precondition: the seed projected"
+        );
         vm.set_buffer_from_authority(&seed, 0);
 
         for typed in ["NEXT call banks", "call banks"] {
@@ -2963,7 +2989,7 @@ mod tests {
     #[test]
     fn a_chord_does_not_re_commit_what_the_keystroke_sink_already_wrote() {
         let mut vm = test_controller();
-        vm.set_buffer_from_authority("alpha two", 0);
+        vm.set_buffer_from_authority(&plain_row("alpha two"), 0);
         vm.apply_local_edit("alpha twoZZZZ")
             .expect("the keystroke sink accepts the edit")
             .expect("SqlOnly dispatches the typed text itself");
@@ -2987,7 +3013,7 @@ mod tests {
         ));
         let seed = vm.project_authority("call bank", &[], Some("NEXT"));
         vm.set_buffer_from_authority(&seed, 0);
-        let typed = format!("{seed}s");
+        let typed = format!("{}s", seed.text);
         vm.apply_local_edit(&typed)
             .expect("the keystroke sink accepts the edit")
             .expect("a projected surface commits through the source channel");
@@ -3051,7 +3077,7 @@ mod tests {
     #[test]
     fn a_chord_still_flushes_text_the_keystroke_sink_never_saw() {
         let mut vm = test_controller();
-        vm.set_buffer_from_authority("alpha two", 0);
+        vm.set_buffer_from_authority(&plain_row("alpha two"), 0);
 
         let intent = vm
             .chord_commit_intent("alpha two composed")
@@ -3077,7 +3103,7 @@ mod tests {
             &["DONE".to_string()],
         ));
         let seed = vm.project_authority("ASAP call Bob", &[], None);
-        assert_eq!(seed, "ASAP call Bob");
+        assert_eq!(seed.text, "ASAP call Bob");
         vm.set_buffer_from_authority(&seed, 0);
 
         let intent = vm
@@ -3100,22 +3126,22 @@ mod tests {
 
         // Newer pending directive supersedes an older one.
         vm.set_pending_directive(ConvergeDirective {
-            target: "old".into(),
+            target: plain_row("old"),
             seq: 2,
         });
         vm.set_pending_directive(ConvergeDirective {
-            target: "new".into(),
+            target: plain_row("new"),
             seq: 7,
         });
         let taken = vm
             .take_pending_directive()
             .expect("newest directive replays");
-        assert_eq!(taken.target, "new");
+        assert_eq!(taken.target.text, "new");
         assert!(vm.take_pending_directive().is_none(), "cleared after take");
 
         // A directive whose seq is behind a newer local write is discarded.
         vm.set_pending_directive(ConvergeDirective {
-            target: "stale".into(),
+            target: plain_row("stale"),
             seq: 5,
         });
         vm.advance_local_seq(9);
@@ -3123,5 +3149,462 @@ mod tests {
             vm.take_pending_directive().is_none(),
             "a directive superseded by a newer local write is discarded on replay"
         );
+    }
+}
+
+/// The text an editor shows, what it means and where its content starts belong
+/// to one version of the block, in every order of rows from outside, typed
+/// letters and keywords, echoes of the person's own typing, IME input and undo.
+#[cfg(test)]
+mod shown_version {
+    use holon_org_format::TaskKeywordVocabulary;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::editor_source::SurfaceSeed;
+
+    /// The document declares TODO and DONE; `WAIT` is a keyword of another one.
+    const KEYWORDS: [&str; 4] = ["", "TODO", "DONE", "WAIT"];
+    /// `*gamma* delta` is stored as text with a bold first word. `TODO list` is
+    /// text that only looks like a task.
+    const TEXTS: [&str; 4] = ["alpha beta", "*gamma* delta", "TODO list", " milk"];
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Age {
+        /// The number every row has with Loro.
+        Zero,
+        Newer,
+        /// The row has no such column.
+        Missing,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Outside(usize, usize, Age),
+        Letter {
+            at_end: bool,
+        },
+        /// The keyword is replaced, or typed where there was none; 0 deletes
+        /// it.
+        Keyword(usize),
+        /// The stored form of the text typed `n` edits ago comes back.
+        Echo(usize),
+        ImeStart,
+        ImeEnd {
+            commit: bool,
+        },
+        /// The editor takes the stored row again.
+        Undo,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meaning {
+        /// The keyword on screen is the block's.
+        Task,
+        Plain,
+        /// The block has a keyword that the surface cannot show.
+        Hidden,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Shown {
+        text: String,
+        prefix: usize,
+        meaning: Meaning,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Row {
+        source: String,
+        keyword: &'static str,
+    }
+
+    impl Row {
+        fn shown(&self) -> Shown {
+            let of = |text: String, meaning| Shown {
+                prefix: text.len() - self.source.len(),
+                text,
+                meaning,
+            };
+            match self.keyword {
+                "" => of(self.source.clone(), Meaning::Plain),
+                "WAIT" => of(self.source.clone(), Meaning::Hidden),
+                _ if self.source.starts_with(' ') => of(self.source.clone(), Meaning::Hidden),
+                k => of(format!("{k} {}", self.source), Meaning::Task),
+            }
+        }
+
+        fn project(&self, vm: &EditorViewModel) -> SurfaceSeed {
+            let (content, marks) = match self.source.strip_prefix('*') {
+                None => (self.source.clone(), vec![]),
+                Some(rest) => {
+                    let (word, tail) = rest.split_once('*').expect("a closed mark");
+                    let bold = MarkSpan::new(0, word.chars().count(), InlineMark::Bold);
+                    (format!("{word}{tail}"), vec![bold])
+                }
+            };
+            vm.project_authority(&content, &marks, Some(self.keyword))
+        }
+    }
+
+    /// The keyword at the head of `text`, with its space.
+    fn typed_keyword(text: &str) -> Option<&'static str> {
+        ["TODO ", "DONE "].into_iter().find(|k| text.starts_with(k))
+    }
+
+    /// Bytes before the content of a typed `text`: the store drops the keyword
+    /// and all spaces behind it.
+    fn typed_prefix(text: &str) -> usize {
+        typed_keyword(text).map_or(0, |k| text.len() - text[k.len()..].trim_start().len())
+    }
+
+    fn stored_form(text: &str) -> Row {
+        match typed_keyword(text) {
+            Some(k) => Row {
+                source: text[typed_prefix(text)..].to_string(),
+                keyword: k.trim_end(),
+            },
+            None => Row {
+                source: text.to_string(),
+                keyword: "",
+            },
+        }
+    }
+
+    struct Editor {
+        vm: EditorViewModel,
+        shown: Shown,
+        stored: Row,
+        ime: bool,
+        waiting: Option<Shown>,
+        typed: Vec<(String, i64)>,
+        counts: Counts,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Counts {
+        kept: u32,
+        kept_in_ime: u32,
+        undo_after_kept: u32,
+        typed_beside_outside: u32,
+        channel_source: u32,
+        channel_content: u32,
+    }
+
+    impl Editor {
+        fn new(row: Row) -> Self {
+            let context = HashMap::from([("id".to_string(), Value::String("block:one".into()))]);
+            let mut vm =
+                EditorViewModel::new(vec![], vec![], context, "content".into(), String::new());
+            vm.set_task_vocabulary(TaskKeywordVocabulary::for_document(
+                &["TODO".to_string()],
+                &["DONE".to_string()],
+            ));
+            vm.set_buffer_from_authority(&row.project(&vm), 0);
+            Editor {
+                vm,
+                shown: row.shown(),
+                stored: row,
+                ime: false,
+                waiting: None,
+                typed: vec![],
+                counts: Counts::default(),
+            }
+        }
+
+        fn arrives(&mut self, row: Row, seq: Option<i64>) {
+            let seed = row.project(&self.vm);
+            match self.vm.converge_from_data_sync(seed, seq) {
+                Some(directive) if self.ime => {
+                    self.vm.set_pending_directive(directive);
+                    self.waiting = Some(row.shown());
+                }
+                Some(directive) => {
+                    self.vm
+                        .set_buffer_from_authority(&directive.target, directive.seq);
+                    self.shown = row.shown();
+                }
+                None if row.shown().text == self.shown.text => {
+                    self.shown = row.shown();
+                    self.waiting = None;
+                }
+                None => {
+                    self.counts.kept += 1;
+                    self.counts.kept_in_ime += self.ime as u32;
+                }
+            }
+        }
+
+        fn types(&mut self, text: String) -> Result<(), TestCaseError> {
+            let intent = self
+                .vm
+                .apply_local_edit(&text)
+                .expect("the editor takes the text")
+                .expect("a changed text is written");
+            let source = match self.shown.meaning {
+                Meaning::Task => true,
+                Meaning::Hidden => false,
+                Meaning::Plain => {
+                    typed_keyword(&text).is_some() || typed_keyword(&self.shown.text).is_some()
+                }
+            };
+            let field = intent.params["field"].as_string().expect("a field name");
+            prop_assert_eq!(
+                field == holon_api::SOURCE_TEXT_FIELD,
+                source,
+                "{:?} is written to {} over {:?}",
+                &text,
+                field,
+                &self.shown
+            );
+            self.counts.channel_source += source as u32;
+            self.counts.channel_content += !source as u32;
+            self.shown.prefix = match self.shown.meaning {
+                Meaning::Hidden => 0,
+                _ => typed_prefix(&text),
+            };
+            if self.shown.meaning != Meaning::Hidden && !self.stored.keyword.is_empty() {
+                self.counts.typed_beside_outside +=
+                    (typed_keyword(&text) != typed_keyword(&self.shown.text)) as u32;
+            }
+            self.typed.push((text.clone(), self.vm.last_local_seq()));
+            self.shown.text = text;
+            Ok(())
+        }
+
+        fn with_letter(&self, at_end: bool) -> String {
+            let (text, prefix) = (&self.shown.text, self.shown.prefix);
+            let at = if at_end {
+                text.len()
+            } else {
+                prefix
+                    + text[prefix..]
+                        .find(char::is_alphabetic)
+                        .expect("a letter in the content")
+                    + 1
+            };
+            format!("{}ü{}", &text[..at], &text[at..])
+        }
+
+        fn step(&mut self, step: Step) -> Result<(), TestCaseError> {
+            match step {
+                Step::Outside(text, keyword, age) => {
+                    self.stored = Row {
+                        source: TEXTS[text].to_string(),
+                        keyword: KEYWORDS[keyword],
+                    };
+                    let seq = match age {
+                        Age::Zero => Some(0),
+                        Age::Newer => Some(self.vm.last_local_seq() + 1),
+                        Age::Missing => None,
+                    };
+                    self.arrives(self.stored.clone(), seq);
+                }
+                Step::Letter { at_end } if !self.ime => self.types(self.with_letter(at_end))?,
+                Step::Keyword(k) if !self.ime && k < 3 => {
+                    let body =
+                        &self.shown.text[typed_keyword(&self.shown.text).map_or(0, str::len)..];
+                    let text = [KEYWORDS[k], body].join(if k == 0 { "" } else { " " });
+                    if text != self.shown.text {
+                        self.types(text)?;
+                    }
+                }
+                Step::Echo(back) => {
+                    if let Some((text, seq)) = self.typed.iter().rev().nth(back).cloned() {
+                        if self.shown.meaning != Meaning::Hidden {
+                            self.arrives(stored_form(&text), Some(seq));
+                        }
+                    }
+                }
+                Step::ImeStart => self.ime = true,
+                Step::ImeEnd { commit } if self.ime => {
+                    self.ime = false;
+                    let waiting = self.waiting.take();
+                    if let Some(directive) = self.vm.take_pending_directive() {
+                        self.vm
+                            .set_buffer_from_authority(&directive.target, directive.seq);
+                        self.shown = waiting.expect("the row that waited");
+                    }
+                    if commit {
+                        self.types(self.with_letter(true))?;
+                    }
+                }
+                Step::Undo if !self.ime => {
+                    self.counts.undo_after_kept += (self.counts.kept > 0) as u32;
+                    let seq = self.vm.last_local_seq();
+                    self.vm
+                        .set_buffer_from_authority(&self.stored.project(&self.vm), seq);
+                    self.shown = self.stored.shown();
+                }
+                Step::Letter { .. } | Step::Keyword(_) | Step::ImeEnd { .. } | Step::Undo => {}
+            }
+            self.each_place(step)
+        }
+
+        /// Each caret place of the shown text is the content byte behind the
+        /// same letters, and back.
+        fn each_place(&self, step: Step) -> Result<(), TestCaseError> {
+            let Shown { text, prefix, .. } = &self.shown;
+            prop_assert_eq!(self.vm.buffer(), text);
+            for at in (0..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                let body = text.get(*prefix..at).unwrap_or("");
+                let want = body.len() - body.matches('*').count();
+                let got = self.vm.structural_caret(text, at).map(|c| c.content_byte());
+                prop_assert!(
+                    matches!(got, Ok(got) if got == want),
+                    "after {:?} the place {} of {:?} is content byte {:?}, wanted {}",
+                    step,
+                    at,
+                    &self.shown,
+                    got,
+                    want
+                );
+                if at >= *prefix && !text[*prefix..].contains('*') {
+                    let back = self.vm.content_offset_to_surface(want);
+                    prop_assert!(
+                        matches!(back, Ok(back) if back == at),
+                        "{:?} for {}",
+                        back,
+                        at
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn arb_row() -> impl Strategy<Value = (usize, usize)> {
+        (0..TEXTS.len(), 0..KEYWORDS.len())
+    }
+
+    fn arb_step() -> impl Strategy<Value = Step> {
+        let age = prop::sample::select(vec![Age::Zero, Age::Newer, Age::Missing]);
+        prop_oneof![
+            4 => (arb_row(), age).prop_map(|((t, k), age)| Step::Outside(t, k, age)),
+            3 => any::<bool>().prop_map(|at_end| Step::Letter { at_end }),
+            2 => (0..3usize).prop_map(Step::Keyword),
+            2 => (0..3usize).prop_map(Step::Echo),
+            1 => Just(Step::ImeStart),
+            2 => any::<bool>().prop_map(|commit| Step::ImeEnd { commit }),
+            1 => Just(Step::Undo),
+        ]
+    }
+
+    fn run((text, keyword): (usize, usize), steps: &[Step]) -> Result<Counts, TestCaseError> {
+        let mut editor = Editor::new(Row {
+            source: TEXTS[text].to_string(),
+            keyword: KEYWORDS[keyword],
+        });
+        steps.iter().try_for_each(|step| editor.step(*step))?;
+        Ok(editor.counts)
+    }
+
+    #[test]
+    fn a_place_in_the_shown_text_is_counted_on_the_shown_version() {
+        use Step::*;
+        let letter = Letter { at_end: true };
+        // Start row, then the steps.
+        let fixed: Vec<((usize, usize), Vec<Step>)> = vec![
+            // After a typed letter a keyword comes, changes its length, goes.
+            ((0, 0), vec![letter, Outside(0, 1, Age::Zero)]),
+            ((0, 1), vec![letter, Outside(0, 3, Age::Zero), letter]),
+            ((0, 1), vec![letter, Outside(0, 0, Age::Zero), letter]),
+            // The same, without a number, and seen by the editor.
+            ((0, 0), vec![letter, Outside(0, 1, Age::Missing)]),
+            ((0, 0), vec![letter, Outside(1, 2, Age::Newer)]),
+            // A row waits for the end of an IME input, which types or not.
+            (
+                (0, 0),
+                vec![
+                    ImeStart,
+                    Outside(0, 1, Age::Newer),
+                    ImeEnd { commit: false },
+                ],
+            ),
+            (
+                (0, 1),
+                vec![ImeStart, Outside(0, 0, Age::Newer), ImeEnd { commit: true }],
+            ),
+            // The other device takes its change back before that end.
+            (
+                (0, 0),
+                vec![
+                    ImeStart,
+                    Outside(0, 1, Age::Newer),
+                    Outside(0, 0, Age::Newer),
+                    ImeEnd { commit: true },
+                ],
+            ),
+            (
+                (0, 0),
+                vec![
+                    letter,
+                    ImeStart,
+                    Outside(0, 1, Age::Zero),
+                    ImeEnd { commit: true },
+                ],
+            ),
+            // Undo right after a row that did not reach the editor.
+            ((0, 0), vec![letter, Outside(0, 1, Age::Zero), Undo, letter]),
+            // The person types a keyword while another one comes from outside.
+            ((0, 0), vec![Keyword(1), Outside(0, 2, Age::Zero), letter]),
+            ((0, 1), vec![Keyword(0), Outside(0, 2, Age::Zero), letter]),
+            // Letters after a typed keyword, with only an old echo back.
+            ((0, 0), vec![Keyword(1), letter, letter, Echo(2)]),
+            // Text that looks like a task, and a block whose keyword the
+            // document does not declare.
+            ((2, 0), vec![Outside(2, 2, Age::Newer), letter]),
+            ((2, 3), vec![letter, Outside(2, 1, Age::Zero), letter]),
+            ((3, 1), vec![letter, Outside(1, 0, Age::Zero)]),
+        ];
+        let mut total = Counts::default();
+        let mut add = |c: Counts| {
+            total.kept += c.kept;
+            total.kept_in_ime += c.kept_in_ime;
+            total.undo_after_kept += c.undo_after_kept;
+            total.typed_beside_outside += c.typed_beside_outside;
+            total.channel_source += c.channel_source;
+            total.channel_content += c.channel_content;
+        };
+        let mut reds = vec![];
+        for (row, steps) in &fixed {
+            match run(*row, steps) {
+                Ok(c) => add(c),
+                Err(e) => reds.push(format!("fixed {row:?} {steps:?}: {e}")),
+            }
+        }
+        let drawn = std::cell::RefCell::new(vec![]);
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        let cases = (arb_row(), prop::collection::vec(arb_step(), 1..12));
+        if let Err(e) = runner.run(&cases, |(row, steps)| {
+            drawn.borrow_mut().push(run(row, &steps)?);
+            Ok(())
+        }) {
+            reds.push(format!("drawn: {e}"));
+        }
+        drawn.into_inner().into_iter().for_each(&mut add);
+        eprintln!("[counts] {total:?}");
+        assert!(reds.is_empty(), "{} red:\n{}", reds.len(), reds.join("\n"));
+        let Counts {
+            kept,
+            kept_in_ime,
+            undo_after_kept,
+            typed_beside_outside,
+            channel_source,
+            channel_content,
+        } = total;
+        for n in [
+            kept,
+            kept_in_ime,
+            undo_after_kept,
+            typed_beside_outside,
+            channel_source,
+            channel_content,
+        ] {
+            assert!(n > 0, "vacuity: a situation was never reached: {total:?}");
+        }
     }
 }
