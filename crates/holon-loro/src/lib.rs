@@ -102,6 +102,12 @@ pub mod mergeable_child;
 mod mount_index_pbt;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod multi_peer;
+#[cfg(all(
+    test,
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod offline_edit_trim_pbt;
 /// Owner-identity key (ADR 0028 D1/OQ4). Ungated: the owner key signs durable
 /// authority objects (rosters, the crossing log) even without the iroh
 /// transport, so `holon-sharing` can back its `SigningAuthority` with it.

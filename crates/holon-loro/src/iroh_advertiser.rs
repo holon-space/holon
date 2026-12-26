@@ -1541,38 +1541,51 @@ pub(crate) mod holds {
         }
     }
 
-    /// Imports into an armed doc stop before the import, once.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum RoundHold {
+        /// Before the import into the doc.
+        Import,
+        /// Between the delta and the hello that the acceptor answers with.
+        Answer,
+    }
+
+    /// A round over an armed doc stops at the hold, once.
     /// The `Weak` keeps the address of a dropped doc from a new doc.
-    static IMPORT: Mutex<Vec<(Weak<LoroDoc>, Arc<HoldPoint>)>> = Mutex::new(Vec::new());
+    #[allow(clippy::type_complexity)]
+    static ROUNDS: Mutex<Vec<(RoundHold, Weak<LoroDoc>, Arc<HoldPoint>)>> = Mutex::new(Vec::new());
 
     fn is_doc(armed: &Weak<LoroDoc>, doc: &Arc<LoroDoc>) -> bool {
         std::ptr::eq(armed.as_ptr(), Arc::as_ptr(doc))
     }
 
     pub(crate) fn arm_import(doc: &Arc<LoroDoc>) -> Arc<HoldPoint> {
+        arm_round(RoundHold::Import, doc)
+    }
+
+    pub(crate) fn arm_round(hold: RoundHold, doc: &Arc<LoroDoc>) -> Arc<HoldPoint> {
         let point = HoldPoint::new();
         let armed_twice = {
-            let mut armed = IMPORT.lock().unwrap();
-            armed
-                .retain(|(d, p)| d.strong_count() > 0 && !(is_doc(d, doc) && *p.released.borrow()));
-            let armed_twice = armed.iter().any(|(d, _)| is_doc(d, doc));
-            armed.push((Arc::downgrade(doc), point.clone()));
+            let mut armed = ROUNDS.lock().unwrap();
+            let same = |h: &RoundHold, d: &Weak<LoroDoc>| *h == hold && is_doc(d, doc);
+            armed.retain(|(h, d, p)| d.strong_count() > 0 && !(same(h, d) && *p.released.borrow()));
+            let armed_twice = armed.iter().any(|(h, d, _)| same(h, d));
+            armed.push((hold, Arc::downgrade(doc), point.clone()));
             armed_twice
         };
         assert!(
             !armed_twice,
-            "the import hold of this doc is armed a second time before its release"
+            "the {hold:?} hold of this doc is armed a second time before its release"
         );
         point
     }
 
-    pub(crate) async fn at_import(doc: &Arc<LoroDoc>) {
+    pub(crate) async fn at_round(hold: RoundHold, doc: &Arc<LoroDoc>) {
         let point = {
-            let mut armed = IMPORT.lock().unwrap();
+            let mut armed = ROUNDS.lock().unwrap();
             armed
                 .iter()
-                .position(|(d, _)| is_doc(d, doc))
-                .map(|i| armed.remove(i).1)
+                .position(|(h, d, _)| *h == hold && is_doc(d, doc))
+                .map(|i| armed.remove(i).2)
         };
         if let Some(point) = point {
             point.pass().await;

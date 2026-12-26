@@ -393,7 +393,7 @@ mod adapter {
 
     /// Run the initiator side of the VV sync protocol on an already-connected
     /// (and, on the gated path, already-enrolled) connection.
-    async fn sync_on_connection_initiator(
+    pub(crate) async fn sync_on_connection_initiator(
         conn: iroh::endpoint::Connection,
         doc: &Arc<LoroDoc>,
         admitted: &AdmittedPeer,
@@ -425,7 +425,11 @@ mod adapter {
         debug!("[init] got hello, importing delta...");
 
         #[cfg(test)]
-        crate::iroh_advertiser::holds::at_import(doc).await;
+        crate::iroh_advertiser::holds::at_round(
+            crate::iroh_advertiser::holds::RoundHold::Import,
+            doc,
+        )
+        .await;
         if !peer_delta.is_empty() {
             import_peer_delta(doc, admitted, &peer_delta)
                 .context("[init] Failed to import peer delta")?;
@@ -556,8 +560,16 @@ mod adapter {
         };
         let peer_vv = peer_hello.version()?;
 
-        let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "accept")?;
+        // Hello first: the peer trims by it, so the delta must hold all it
+        // names.
         let our_hello = encode_hello(versions, doc)?;
+        #[cfg(test)]
+        crate::iroh_advertiser::holds::at_round(
+            crate::iroh_advertiser::holds::RoundHold::Answer,
+            doc,
+        )
+        .await;
+        let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "accept")?;
         debug!("[accept] sending delta ({} bytes) + hello", our_delta.len());
         // Bound the writes too: a peer that stops reading stalls `write_all`
         // once QUIC flow control fills the send buffer (a write-side
@@ -572,7 +584,11 @@ mod adapter {
             .context("[accept] Failed to read peer delta")?;
         debug!("[accept] got peer delta ({} bytes)", peer_delta.len());
         #[cfg(test)]
-        crate::iroh_advertiser::holds::at_import(doc).await;
+        crate::iroh_advertiser::holds::at_round(
+            crate::iroh_advertiser::holds::RoundHold::Import,
+            doc,
+        )
+        .await;
         if !peer_delta.is_empty() {
             import_peer_delta(doc, admitted, &peer_delta)
                 .context("[accept] Failed to import peer delta")?;
@@ -1286,3 +1302,5 @@ pub(crate) use adapter::sync_doc_initiate;
 pub use adapter::sync_doc_initiate_enrolled;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::sync_on_connection_enrolled;
+#[cfg(test)]
+pub(crate) use adapter::sync_on_connection_initiator;
