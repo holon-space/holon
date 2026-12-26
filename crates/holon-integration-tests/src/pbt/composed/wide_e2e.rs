@@ -2836,9 +2836,9 @@ impl ComposedSlice for WideE2E {
     }
 
     /// Clear the frontend component's per-tick `widget_tree_snapshot` memo
-    /// before the next mutation, so the ~12 snapshot-reading ViewModel/render
-    /// invariants share ONE recompute per settle tick without ever observing a
-    /// pre-mutation frame. No-op for a Loro-only (non-frontend) draw.
+    /// before each mutation and at the start of each check, so the
+    /// snapshot-reading ViewModel/render invariants of one check share ONE
+    /// recompute. No-op for a Loro-only (non-frontend) draw.
     fn invalidate_render_caches(handle: &WideHandle) {
         if let Some(comp) = &handle.frontend {
             comp.invalidate_render_cache();

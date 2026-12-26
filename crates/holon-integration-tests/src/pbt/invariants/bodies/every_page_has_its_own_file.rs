@@ -6,8 +6,9 @@
 //! than one (a DOUBLE-HOMED page — the same id `#+ID:`-rooting two files, a
 //! duplicate/split-identity hazard) is allowed.
 //!
-//! The file is named after the page: `<title>.org`, so a page whose title
-//! changed has a renamed file.
+//! The file is the one production derives from the reference's titles: a page
+//! whose title changed has a renamed file, and its child pages' files lie in
+//! the renamed folder.
 //!
 //! The converse holds too: every file on disk roots a block the reference
 //! holds. A deleted page leaves no file behind, neither one that still carries
@@ -47,6 +48,7 @@
 //! `Needs SutOrgRender` (SUT disk) + `RefBlockTree` (page authority).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use holon_pbt_core::capabilities::EntityUri;
 use holon_pbt_core::capabilities::RefBlockTree;
@@ -55,6 +57,8 @@ use holon_pbt_core::capabilities::SutOrgRender;
 use holon_pbt_core::invariant::Invariant;
 use holon_pbt_core::invariant::InvariantId;
 use holon_pbt_core::invariant::InvariantResult;
+
+use crate::pbt::transitions::block_to_page::page_name_chain;
 
 pub struct InvEveryPageHasItsOwnFile;
 
@@ -74,6 +78,7 @@ where
 
     async fn check(&self, ref_: &R, sut: &S) -> InvariantResult {
         let held = ref_.write_held();
+        let vault_root = sut.vault_root().await;
         // Index every on-disk file by its own doc-root `#+ID:` (bare).
         let mut files_by_root: HashMap<String, Vec<String>> = HashMap::new();
         let mut violations: Vec<String> = Vec::new();
@@ -108,12 +113,15 @@ where
                     "page `{bare}` owns NO file (fileless — content lives only in the store; \
                      writeback must MATERIALIZE it into `…/{bare}.org`)"
                 )),
-                Some([file]) => {
-                    let content = ref_
-                        .block_content(&page)
-                        .expect("the reference holds the content of its own page");
-                    violations.extend(misnamed_page_file(bare, content, file));
-                }
+                Some([file]) => match page_name_chain(ref_, &page) {
+                    Some(chain) => {
+                        violations.extend(misnamed_page_file(bare, &vault_root, &chain, file))
+                    }
+                    None => violations.push(format!(
+                        "page `{bare}` owns the file `{file}`, but it or a page above it has no \
+                         title"
+                    )),
+                },
                 Some(many) => violations.push(format!(
                     "page `{bare}` is DOUBLE-HOMED across {} files {:?} (exactly one `#+ID: \
                      {bare}` file must root it)",
@@ -134,16 +142,22 @@ where
     }
 }
 
-/// What is wrong with the name of the file of a page that holds `content`:
-/// production names it `<title>.org`.
-pub fn misnamed_page_file(bare: &str, content: &str, file: &str) -> Option<String> {
-    let expected = format!("{}.org", holon_api::block::title_of(content));
-    let name = std::path::Path::new(file)
-        .file_name()
-        .expect("a page file has a name")
-        .to_string_lossy();
-    (name != expected)
-        .then(|| format!("page `{bare}` is in the file `{file}`, but its title names `{expected}`"))
+/// What is wrong with the path of the file of a page whose titles from the
+/// vault root down are `chain`.
+pub fn misnamed_page_file(
+    bare: &str,
+    vault_root: &Path,
+    chain: &[String],
+    file: &str,
+) -> Option<String> {
+    let expected = holon_filesystem::VaultPath::page_file_from_name_chain(vault_root, chain)
+        .unwrap_or_else(|e| panic!("the titles of page `{bare}` name no file: {e:#}"));
+    (Path::new(file) != expected.as_path()).then(|| {
+        format!(
+            "page `{bare}` is in the file `{file}`, but its titles name `{}`",
+            expected.as_path().display()
+        )
+    })
 }
 
 /// The file's own doc-root id: the bare value of its `#+ID:` header line, if
@@ -202,8 +216,9 @@ mod tests {
         fn next_sibling(&self, _: &EntityUri) -> Option<EntityUri> {
             None
         }
-        fn parent_of(&self, _: &EntityUri) -> Option<EntityUri> {
-            None
+        /// The page `c` lies below the page `p`; all others are at the top.
+        fn parent_of(&self, id: &EntityUri) -> Option<EntityUri> {
+            (id.id() == "c").then(|| EntityUri::block("p"))
         }
         fn grandparent(&self, _: &EntityUri) -> Option<EntityUri> {
             None
@@ -270,6 +285,10 @@ mod tests {
         ) -> Vec<(String, String, String)> {
             self.pairs.clone()
         }
+
+        async fn vault_root(&self) -> std::path::PathBuf {
+            "/v".into()
+        }
     }
 
     async fn check(pages: &[(&str, &'static str)], files: &[(&str, &str)]) -> InvariantResult {
@@ -282,10 +301,7 @@ mod tests {
     async fn every_page_with_its_own_file_is_ok() {
         let r = check(
             &[("journal-2026-07-10", "2026-07-10")],
-            &[(
-                "Journals/2026-07-10.org",
-                "#+ID: journal-2026-07-10\nbody\n",
-            )],
+            &[("/v/2026-07-10.org", "#+ID: journal-2026-07-10\nbody\n")],
         )
         .await;
         assert!(matches!(r, InvariantResult::Ok), "got {r:?}");
@@ -296,8 +312,8 @@ mod tests {
         let r = check(
             &[("archive", "Archivea"), ("keeper", "Keeper")],
             &[
-                ("Archive.org", "#+ID: archive\n"),
-                ("Keeper.org", "#+ID: keeper\n"),
+                ("/v/Archive.org", "#+ID: archive\n"),
+                ("/v/Keeper.org", "#+ID: keeper\n"),
             ],
         )
         .await;
@@ -308,6 +324,51 @@ mod tests {
             ),
             other => panic!("a file with the old title must FAIL, got {other:?}"),
         }
+    }
+
+    /// The file that the product names for a page is right, and the file that
+    /// it named before the parent page got its new title is not.
+    fn judged_like_the_product(title: &'static str, old_parent: &str) -> Result<(), String> {
+        let file = |parent: &str| {
+            holon_filesystem::VaultPath::page_file_from_name_chain(
+                std::path::Path::new("/v"),
+                &[parent.to_string(), title.to_string()],
+            )
+            .expect("the product names a file")
+            .as_path()
+            .to_string_lossy()
+            .to_string()
+        };
+        let pages = [("p", "Parent"), ("c", title)];
+        for (parent, right) in [("Parent", true), (old_parent, false)] {
+            let child = file(parent);
+            let files = [
+                ("/v/Parent.org", "#+ID: p\n"),
+                (child.as_str(), "#+ID: c\n"),
+            ];
+            let r = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(check(&pages, &files));
+            if matches!(r, InvariantResult::Ok) != right {
+                return Err(format!("{title:?} in {child}, right {right}: {r:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_file_is_judged_like_the_product_names_it() {
+        use proptest::prelude::*;
+        let mut wrong: Vec<String> = [("plain", "Old"), ("read/write", "Old")]
+            .into_iter()
+            .filter_map(|(t, old)| judged_like_the_product(t, old).err())
+            .collect();
+        let drawn = proptest::test_runner::TestRunner::default().run(
+            &("[a-z]{1,4}(/[a-z]{1,4}){0,2}", "[A-O][a-z]{1,4}"),
+            |(title, old)| judged_like_the_product(title.leak(), &old).map_err(TestCaseError::fail),
+        );
+        wrong.extend(drawn.err().map(|e| e.to_string()));
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[tokio::test]
@@ -354,8 +415,8 @@ mod tests {
         let r = check(
             &[("keeper", "Keeper")],
             &[
-                ("Keeper.org", "#+ID: keeper\n"),
-                ("Origin.org", "#+ID: origin\n"),
+                ("/v/Keeper.org", "#+ID: keeper\n"),
+                ("/v/Origin.org", "#+ID: origin\n"),
             ],
         )
         .await;
@@ -372,7 +433,7 @@ mod tests {
     async fn an_emptied_file_fails() {
         let r = check(
             &[("keeper", "Keeper")],
-            &[("Keeper.org", "#+ID: keeper\n"), ("Origin.org", "")],
+            &[("/v/Keeper.org", "#+ID: keeper\n"), ("/v/Origin.org", "")],
         )
         .await;
         match r {

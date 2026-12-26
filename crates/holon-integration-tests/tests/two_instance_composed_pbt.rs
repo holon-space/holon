@@ -1088,18 +1088,23 @@ async fn judge_typed(
     );
 }
 
-/// The file of each page has the name of the page's title.
+/// The file of each page has the path that the titles of the page and of the
+/// pages above it name.
 async fn judge_page_file_names(side: &str, caps: &CapMap, state: &TreeState) {
-    let files = caps
-        .expect::<dyn SutOrgRender>()
-        .snapshot_org_render_pairs(&Default::default())
-        .await;
+    let sut = caps.expect::<dyn SutOrgRender>();
+    let files = sut.snapshot_org_render_pairs(&Default::default()).await;
+    let vault_root = sut.vault_root().await;
     let misnamed: Vec<String> = files
         .iter()
         .filter_map(|(path, disk, _)| {
             let page = file_root_id(disk)?;
-            let content = &state.get(&format!("block:{page}"))?.block.content;
-            misnamed_page_file(&page, content, path)
+            let own = state.get(&format!("block:{page}"))?;
+            let mut chain: Vec<String> =
+                std::iter::successors(Some(own), |b| state.get(b.block.parent_id.as_str()))
+                    .map(|b| b.block.title())
+                    .collect();
+            chain.reverse();
+            misnamed_page_file(&page, &vault_root, &chain, path)
         })
         .collect();
     assert!(misnamed.is_empty(), "{side}: {misnamed:#?}");
@@ -4283,3 +4288,24 @@ proptest! {
 }
 
 mod vault_replication;
+
+fn v_title(text: &str) {
+    let script = [PairStep::Write {
+        on_owner: true,
+        pick: 3,
+        op: PairOp::Type(text.to_string()),
+    }];
+    let rt = rt();
+    let ref_state = wide_e2e_ref();
+    let (owner, receiver, writes, lag, vvs) = rt.block_on(run_pair_script(&ref_state, &script));
+    eprintln!("V TITLE {:?}", receiver["block:archive"].block.title());
+    assert_converged(&owner, &receiver, writes, &lag, &vvs, "v title");
+}
+#[test]
+fn v_title_slash() {
+    v_title("/b");
+}
+#[test]
+fn v_title_plain() {
+    v_title("b");
+}

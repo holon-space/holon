@@ -683,3 +683,31 @@ fn a_query_block_in_each_view_is_judged() {
     }
     assert!(red.is_empty(), "red views: {red:?}");
 }
+
+fn v_page_from(content: &str) {
+    let line = format!(
+        r#"{{"name": "v", "transitions": [{{"CreateBlockUnderFocus": {{"content": "{content}", "id": "block:vorigin"}}}}, {{"BlockToPage": {{"origin_id": "block:vorigin"}}}}]}}"#
+    );
+    let case: HandAuthoredCase = serde_json::from_str(&line).expect("parses");
+    ComposedSut::<WideE2E>::test_sequential(
+        Config {
+            verbose: 1,
+            ..Config::default()
+        },
+        wide_e2e_ref(),
+        case.transitions,
+        None,
+    );
+}
+#[test]
+fn v_page_plain() {
+    v_page_from("readwrite");
+}
+#[test]
+fn v_page_slash() {
+    v_page_from("read/write");
+}
+#[test]
+fn v_page_dot() {
+    v_page_from("read.write v1.2");
+}

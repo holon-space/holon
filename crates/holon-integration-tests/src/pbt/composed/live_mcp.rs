@@ -517,6 +517,20 @@ impl SutOrgRender for LiveMcp {
         }
         out
     }
+
+    /// The folder of the oracle's document, a page at the top of the vault.
+    async fn vault_root(&self) -> std::path::PathBuf {
+        let (_, path) = self
+            .oracle_org_aliases()
+            .await
+            .into_iter()
+            .next()
+            .expect("the live app holds the oracle's document");
+        Path::new(&path)
+            .parent()
+            .expect("the oracle's document lies in a folder")
+            .to_path_buf()
+    }
 }
 
 impl LiveMcp {

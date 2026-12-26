@@ -2522,6 +2522,9 @@ pub trait SutOrgRender {
         &self,
         copies: &CopiesByFile,
     ) -> Vec<(String, String, String)>;
+
+    /// The vault folder that the paths of the snapshot lie in.
+    async fn vault_root(&self) -> std::path::PathBuf;
 }
 
 // ─── The home-profile binding ────────────────────────────────────────

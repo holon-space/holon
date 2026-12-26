@@ -380,6 +380,10 @@ impl<'a, S: SutOrgRender> SutOrgRender for CachingProxy<'a, S> {
     ) -> Vec<(String, String, String)> {
         self.inner.snapshot_org_render_pairs(copies).await
     }
+
+    async fn vault_root(&self) -> std::path::PathBuf {
+        self.inner.vault_root().await
+    }
 }
 
 // ─── SutOrgRead ───────────────────────────────────────────────────────

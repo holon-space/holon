@@ -3174,8 +3174,8 @@ impl SutRenderer for HeadlessFrontendComponent {
         // composed path, all snapshot-reading invariants in one check tick
         // share ONE recompute. OFF by default, so every other consumer
         // recomputes the snapshot exactly as before — no stale-frame risk. The
-        // composed harness clears the memo before each mutation, so an armed
-        // memo only ever holds settled state.
+        // composed harness clears the memo before each mutation and at the
+        // start of each check.
         let armed = self
             .render_cache_enabled
             .load(std::sync::atomic::Ordering::Acquire);
@@ -3764,6 +3764,10 @@ impl SutHomeProfile for HeadlessFrontendComponent {
 
 #[async_trait::async_trait(?Send)]
 impl SutOrgRender for HeadlessFrontendComponent {
+    async fn vault_root(&self) -> PathBuf {
+        self.org_root().clone()
+    }
+
     async fn snapshot_org_render_pairs(
         &self,
         copies: &holon_pbt_core::capabilities::CopiesByFile,

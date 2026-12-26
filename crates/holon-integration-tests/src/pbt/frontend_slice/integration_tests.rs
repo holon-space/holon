@@ -732,6 +732,10 @@ impl holon_pbt_core::capabilities::SutOrgRender for DivergentOrgRender {
         first.1 = format!("* a totally different on-disk heading\n{}", first.1);
         pairs
     }
+
+    async fn vault_root(&self) -> std::path::PathBuf {
+        self.0.vault_root().await
+    }
 }
 
 /// E1 teeth: the relocated `SutOrgRead` (production `holon_orgmode` parser)

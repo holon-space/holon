@@ -66,13 +66,13 @@ fn nearest_page_ancestor<R: RefBlockTree>(state: &R, origin: &EntityUri) -> Opti
     None
 }
 
-/// The `/`-joined page path (root→leaf) of an existing page, reconstructed by
-/// walking its page-ancestor chain and collecting each page's trimmed `content`
-/// title. Mirrors the backend planner's `page_path_of` so `PageId::for_path`
-/// hashes the SAME string on both sides. Returns `None` if any page in the
-/// chain has empty content (the backend would then produce an empty path
-/// segment and fail `PageId::for_path` — such candidates are gated out).
-fn page_path_of<R: RefBlockTree>(state: &R, page: &EntityUri) -> Option<String> {
+/// The titles (root→leaf) of an existing page and its page ancestors, each
+/// page's trimmed `content` title. Joined with `/` they are the backend
+/// planner's `page_path_of`, so `PageId::for_path` hashes the SAME string on
+/// both sides. Returns `None` if any page in the chain has empty content (the
+/// backend would then produce an empty path segment and fail
+/// `PageId::for_path` — such candidates are gated out).
+pub(crate) fn page_name_chain<R: RefBlockTree>(state: &R, page: &EntityUri) -> Option<Vec<String>> {
     let mut segments: Vec<String> = Vec::new();
     let mut seen: BTreeSet<EntityUri> = BTreeSet::new();
     let mut cursor = Some(page.clone());
@@ -93,7 +93,7 @@ fn page_path_of<R: RefBlockTree>(state: &R, page: &EntityUri) -> Option<String> 
         cursor = state.parent_of(&id);
     }
     segments.reverse();
-    Some(segments.join("/"))
+    Some(segments)
 }
 
 /// The page leaf title for an origin block's content: trimmed, with any
@@ -117,7 +117,7 @@ pub(crate) fn sanitize_page_leaf(content: &str) -> Option<String> {
 /// ref effect so all three agree on candidacy.
 fn plan_new_page<R: RefBlockTree>(state: &R, origin: &EntityUri) -> Option<(EntityUri, EntityUri)> {
     let ancestor = nearest_page_ancestor(state, origin)?;
-    let ancestor_path = page_path_of(state, &ancestor)?;
+    let ancestor_path = page_name_chain(state, &ancestor)?.join("/");
     let origin_content = state.block_content(origin)?;
     // The origin's content is the page TITLE — a single leaf segment, NOT a
     // `/`-path. Mirror the backend planner's `PageId::for_page_under` so an

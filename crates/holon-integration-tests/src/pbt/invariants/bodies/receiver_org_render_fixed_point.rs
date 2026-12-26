@@ -35,6 +35,10 @@ impl<S: SutPairSides> SutOrgRender for ReceiverRender<'_, S> {
     ) -> Vec<(String, String, String)> {
         self.0.org_render_pairs(false, copies).await
     }
+
+    async fn vault_root(&self) -> std::path::PathBuf {
+        unreachable!("the render fixed point judges no file name")
+    }
 }
 
 #[allow(async_fn_in_trait)]
