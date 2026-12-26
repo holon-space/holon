@@ -116,6 +116,7 @@ fn two_instance_static_examples() -> Vec<(&'static str, ReferenceState, Vec<E2ET
     vec![
         outside_edit_of_a_shared_page_reaches_the_receiver(),
         a_shared_container_is_equal_after_a_round(),
+        outside_edits_in_a_row_are_shown_at_the_first_look(),
     ]
 }
 
@@ -143,10 +144,6 @@ fn a_shared_container_is_equal_after_a_round() -> (&'static str, ReferenceState,
 /// round runs: after each round the receiver must read the model's text.
 fn outside_edit_of_a_shared_page_reaches_the_receiver()
 -> (&'static str, ReferenceState, Vec<E2ETransition>) {
-    use holon_integration_tests::pbt::transitions::ExternalLineEdit;
-    use holon_pbt_core::TransitionRef;
-    use holon_pbt_core::types::ExternalFileEdit;
-
     let initial = wide_e2e_ref();
     let page = initial
         .shareable_pages()
@@ -158,26 +155,60 @@ fn outside_edit_of_a_shared_page_reaches_the_receiver()
             owner_to_receiver: true,
         })
     };
-    let added = vec![
-        E2ETransition::SharePage(SharePage { page: page.clone() }),
-        E2ETransition::ExternalLineEdit(ExternalLineEdit {
-            doc: page.clone(),
-            edit: ExternalFileEdit::AddIdlessHeadline {
-                title: "outside".to_string(),
-            },
-        }),
-        round(),
-    ];
-    let state = added.iter().fold(initial.clone(), Machine::apply);
+    let [add, edit] = outside_line_then_its_edit(&initial, &page);
+    (
+        "outside-edit-of-a-shared-page-reaches-the-receiver",
+        initial,
+        vec![
+            E2ETransition::SharePage(SharePage { page }),
+            add,
+            round(),
+            edit,
+            round(),
+        ],
+    )
+}
+
+/// The same two edits with nothing shared and no round between them: the view
+/// of each step is judged right after its edit.
+fn outside_edits_in_a_row_are_shown_at_the_first_look()
+-> (&'static str, ReferenceState, Vec<E2ETransition>) {
+    let initial = wide_e2e_ref();
+    let edits =
+        outside_line_then_its_edit(&initial, &holon_api::EntityUri::block("structural-page"));
+    (
+        "outside-edits-in-a-row-are-shown-at-the-first-look",
+        initial,
+        edits.into(),
+    )
+}
+
+/// An outside editor adds the headline `outside` to the file of `page`, then
+/// changes its text.
+fn outside_line_then_its_edit(
+    initial: &ReferenceState,
+    page: &holon_api::EntityUri,
+) -> [E2ETransition; 2] {
+    use holon_integration_tests::pbt::transitions::ExternalLineEdit;
+    use holon_pbt_core::TransitionRef;
+    use holon_pbt_core::types::ExternalFileEdit;
+
+    let add = E2ETransition::ExternalLineEdit(ExternalLineEdit {
+        doc: page.clone(),
+        edit: ExternalFileEdit::AddIdlessHeadline {
+            title: "outside".to_string(),
+        },
+    });
+    let state = Machine::apply(initial.clone(), &add);
     let blocks = &state.domain.block_state;
     let [block] = blocks
         .block_documents
         .iter()
-        .filter(|(id, doc)| **doc == page && blocks.blocks[*id].content == "outside")
+        .filter(|(id, doc)| *doc == page && blocks.blocks[*id].content == "outside")
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>()
         .try_into()
-        .expect("the model holds exactly one `outside` headline in the shared page");
+        .expect("the model holds exactly one `outside` headline in the page");
     let edit = ExternalLineEdit {
         doc: page.clone(),
         edit: ExternalFileEdit::EditLine {
@@ -190,13 +221,7 @@ fn outside_edit_of_a_shared_page_reaches_the_receiver()
         edit.preconditions(&state).is_good(),
         "the added headline is a line the outside editor can edit: {edit:?}"
     );
-    let mut transitions = added;
-    transitions.extend([E2ETransition::ExternalLineEdit(edit), round()]);
-    (
-        "outside-edit-of-a-shared-page-reaches-the-receiver",
-        initial,
-        transitions,
-    )
+    [add, E2ETransition::ExternalLineEdit(edit)]
 }
 
 /// The executed-witness, in the vocabulary of whichever wire ran. Every
