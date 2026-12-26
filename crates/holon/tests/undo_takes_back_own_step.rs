@@ -11,7 +11,9 @@ use holon::testing::person_undo_page::Counts;
 use holon::testing::person_undo_page::JoinWithLinesBelow;
 use holon::testing::person_undo_page::Kind;
 use holon::testing::person_undo_page::Page;
+use holon::testing::person_undo_page::SplitInsideAText;
 use holon::testing::person_undo_page::joins_with_lines_below;
+use holon::testing::person_undo_page::splits_inside_a_text;
 use holon::testing::person_undo_page::undo_gives_the_page_back;
 use holon_api::EntityName;
 use holon_api::EntityUri;
@@ -307,6 +309,74 @@ fn a_join_with_lines_below_is_written_whole_or_not_at_all() {
         // An empty joined line leaves the text as it is, without a write.
         let writes = case.below + 1 + usize::from(!case.texts[1].is_empty());
         run(&case, refused.index(writes))?;
+    });
+    runtime.block_on(close(&engine));
+}
+
+/// Runs `step` while the store refuses `event` on a row that `rows` selects.
+async fn with_a_refused_write<T: std::fmt::Debug>(
+    engine: &BackendEngine,
+    (event, rows): (&str, &str),
+    step: impl Future<Output = anyhow::Result<T>>,
+) -> Result<(), TestCaseError> {
+    let db = engine.db_handle();
+    db.execute_ddl(&format!(
+        "CREATE TRIGGER refuse_one_write BEFORE {event} ON {BLOCK_WRITE_TABLE} \
+         WHEN {rows} BEGIN SELECT RAISE(ABORT, 'one write refused'); END"
+    ))
+    .await
+    .expect("create the trigger");
+    let outcome = step.await;
+    db.execute_ddl("DROP TRIGGER refuse_one_write")
+        .await
+        .expect("drop the trigger");
+    let error = outcome.expect_err("the trigger refuses a write of the step");
+    prop_assert!(
+        format!("{error:#}").contains("one write refused"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+/// A split and its undo, each first with one of its two writes refused: of the
+/// line that is made or removed, or of the text of the line that stays.
+async fn split_with_a_refused_write(
+    engine: &BackendEngine,
+    number: usize,
+    case: &SplitInsideAText,
+    text_refused: bool,
+) -> Result<(), TestCaseError> {
+    let read = async |root: &EntityUri| page(engine, root).await;
+    let page = case.write(engine, "sentinel:no_parent", number, read).await;
+    let root = &page.before[0][0].id;
+    let text = ("UPDATE", format!("NEW.id = '{}'", page.line));
+    let made = ("INSERT", format!("NEW.parent_id = '{root}'"));
+    let (event, rows) = if text_refused { &text } else { &made };
+    with_a_refused_write(engine, (event, rows), page.split(engine)).await?;
+    page.is_as_before(&read(root).await)?;
+
+    page.split(engine).await.expect("a split");
+    page.is_split(&read(root).await)?;
+    let removed = ("DELETE", format!("OLD.parent_id = '{root}'"));
+    let (event, rows) = if text_refused { &text } else { &removed };
+    let undo = async {
+        match engine.undo().await? {
+            UndoOutcome::StaleDropped { reason } => Err(anyhow::anyhow!(reason)),
+            other => Ok(other),
+        }
+    };
+    with_a_refused_write(engine, (event, rows), undo).await?;
+    page.is_split(&read(root).await)
+}
+
+#[test]
+fn a_split_and_its_undo_are_written_whole_or_not_at_all() {
+    let runtime = runtime();
+    let engine = runtime.block_on(block_engine());
+    let number = std::cell::Cell::new(0);
+    proptest!(cases(32), |(case in splits_inside_a_text(), text_refused in any::<bool>())| {
+        number.set(number.get() + 1);
+        runtime.block_on(split_with_a_refused_write(&engine, number.get(), &case, text_refused))?;
     });
     runtime.block_on(close(&engine));
 }

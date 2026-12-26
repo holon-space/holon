@@ -67,6 +67,12 @@ pub enum PageStep {
         line: usize,
         to: usize,
     },
+    /// `line` points to the line `to` and to no other.
+    Edge {
+        line: usize,
+        field: EdgeField,
+        to: usize,
+    },
 }
 
 impl PageStep {
@@ -78,7 +84,8 @@ impl PageStep {
             | PageStep::Child { line, .. }
             | PageStep::Move { line, .. }
             | PageStep::Op { line, .. }
-            | PageStep::Bold { line, .. } => line,
+            | PageStep::Bold { line, .. }
+            | PageStep::Edge { line, .. } => line,
         }
     }
 
@@ -92,6 +99,7 @@ impl PageStep {
             PageStep::Move { .. } => "move into another line",
             PageStep::Op { name, .. } => name,
             PageStep::Bold { .. } => "bold",
+            PageStep::Edge { field, .. } => field.column(),
         }
     }
 }
@@ -132,6 +140,13 @@ pub struct Case {
     pub steps: Vec<PageStep>,
     pub expect: Expect,
 }
+
+/// The edges that point to a line.
+const REFERENCES: [EdgeField; 3] = [
+    EdgeField::Requires,
+    EdgeField::AdviceSuppressed,
+    EdgeField::ContributesTo,
+];
 
 /// The step that a test is about.
 #[derive(Clone, Copy, Debug)]
@@ -502,6 +517,11 @@ async fn take(
         PageStep::Delete(line) => try_op(engine, "delete", params(vec![id(*line)]), origin).await,
         PageStep::Write { line, field, value } => {
             let write = field_write(&at(*line).id, field, value.clone());
+            try_op(engine, "set_field", write, origin).await
+        }
+        PageStep::Edge { line, field, to } => {
+            let targets = Value::Array(vec![at(*to).id.to_string().into()]);
+            let write = field_write(&at(*line).id, field.column(), targets);
             try_op(engine, "set_field", write, origin).await
         }
         PageStep::Child { line, number } => {
@@ -931,7 +951,7 @@ fn plain(content: &str) -> Block {
 fn text() -> impl Strategy<Value = String> {
     prop_oneof![
         1 => Just(String::new()),
-        6 => "[a-zä]([a-zä ]{0,6}[a-zä])?",
+        6 => "[a-zä😀]([a-zä😀 ]{0,6}[a-zä😀])?",
         // A split before the keyword makes a task.
         1 => "[a-zä]{1,3} TODO [a-zä]{1,3}",
     ]
@@ -955,12 +975,13 @@ fn line() -> impl Strategy<Value = Block> {
     ]);
     let key = proptest::sample::select(vec!["Probe", "my_probe"]);
     let deadline = proptest::option::of(Just("<2026-12-30 Wed>"));
+    let priority = proptest::option::of(1..=3_i64);
     (
         text(),
         mark,
         [edges(), edges(), edges()],
         proptest::collection::vec(proptest::sample::select(vec!["urgent", "home"]), 0..3),
-        (state, deadline, (key, free)),
+        (state, deadline, priority, (key, free)),
         any::<[bool; 2]>(),
     )
         .prop_map(
@@ -976,10 +997,11 @@ fn line() -> impl Strategy<Value = Block> {
                     };
                     vec![MarkSpan { start, end, mark }]
                 });
-                let (state, deadline, (key, free)) = bag;
+                let (state, deadline, priority, (key, free)) = bag;
                 let properties = [
                     ("task_state", state.map(Value::from)),
                     ("DEADLINE", deadline.map(Value::from)),
+                    ("priority", priority.map(Value::from)),
                     (key, free),
                 ];
                 Block {
@@ -1101,7 +1123,7 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
             .boxed();
     }
     if let Kind::Split = kind {
-        let foreign = proptest::option::of((0..6_usize, 0..3_usize));
+        let foreign = proptest::option::of((0..11_usize, 0..3_usize));
         return (lines(), 0..3_usize, 0..9_usize, foreign)
             .prop_map(move |(lines, line, at, foreign)| {
                 let new = match at == 0 || lines[line].content.is_empty() {
@@ -1123,6 +1145,13 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
                         4 => PageStep::Child {
                             line: new,
                             number: 0,
+                        },
+                        5 => write("widget_only", true.into()),
+                        6 => write("block_type", EntityName::new("person").into()),
+                        7..=9 => PageStep::Edge {
+                            line: new,
+                            field: REFERENCES[what - 7],
+                            to: (new + 1 + other) % 4,
                         },
                         _ => PageStep::Move {
                             line: new,
@@ -1154,6 +1183,7 @@ fn full(content: &str) -> Block {
         properties: HashMap::from([
             ("task_state".into(), "TODO".into()),
             ("DEADLINE".into(), "<2026-12-30 Wed>".into()),
+            ("priority".into(), Value::Integer(2)),
             ("Probe".into(), Value::Integer(7)),
         ]),
         marks: Some(vec![
@@ -1230,7 +1260,7 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                             tags: Tags::from(vec!["home".to_string()]),
                             ..plain("one")
                         },
-                        whole("ab cd two"),
+                        whole("ab cd two 😀"),
                         whole("ab cd three"),
                         source.clone(),
                     ],
@@ -1351,7 +1381,31 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                 KeepsForeign(write(0, "content", "the agent's text".into())),
             ),
         ],
-        Kind::Split => vec![
+        Kind::Split => [
+            ("widget_only", write(2, "widget_only", true.into())),
+            (
+                "block_type",
+                write(2, "block_type", EntityName::new("person").into()),
+            ),
+        ]
+        .into_iter()
+        .chain(REFERENCES.map(|field| {
+            let edge = PageStep::Edge {
+                line: 2,
+                field,
+                to: 0,
+            };
+            (field.column(), edge)
+        }))
+        .map(|(field, foreign)| {
+            case(
+                &format!("another writer writes the {field} of the new line"),
+                page(),
+                vec![PageStep::Split { line: 1, at: 4 }],
+                KeepsForeign(foreign),
+            )
+        })
+        .chain([
             case(
                 "another writer moves the first half away before the redo",
                 vec![plain("one"), plain("two"), plain("three")],
@@ -1438,29 +1492,47 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                     name: "move_down",
                 }),
             ),
-        ],
+        ])
+        .collect(),
+    }
+}
+
+fn writes_to_the_new_line(field: &str, foreign: PageStep) -> Case {
+    Case {
+        name: format!("another writer writes the {field} of the new line"),
+        lines: vec![plain("one two")],
+        steps: vec![PageStep::Split { line: 0, at: 3 }],
+        expect: Expect::KeepsForeign(foreign),
     }
 }
 
 /// Another writer writes a field of the new line that only the SQL store
 /// changes by a write of one field.
 pub fn sql_field_examples() -> Vec<Case> {
+    let bold = holon_api::marks_to_json(&[MarkSpan {
+        start: 0,
+        end: 2,
+        mark: InlineMark::Bold,
+    }]);
     [
-        ("content_type", "source"),
-        ("source_language", "python"),
-        ("source_name", "a name"),
+        ("content_type", "source".into()),
+        ("source_language", "python".into()),
+        ("source_name", "a name".into()),
+        ("marks", bold.into()),
     ]
-    .map(|(field, value)| Case {
-        name: format!("another writer writes the {field} of the new line"),
-        lines: vec![plain("one two")],
-        steps: vec![PageStep::Split { line: 0, at: 3 }],
-        expect: Expect::KeepsForeign(PageStep::Write {
-            line: 1,
-            field,
-            value: value.into(),
-        }),
+    .map(|(field, value)| {
+        let line = 1;
+        writes_to_the_new_line(field, PageStep::Write { line, field, value })
     })
     .into()
+}
+
+/// The same with the operation that only the Loro store has.
+pub fn loro_field_examples() -> Vec<Case> {
+    vec![writes_to_the_new_line(
+        "marks",
+        PageStep::Bold { line: 1, to: 2 },
+    )]
 }
 
 /// A line of each kind that Backspace does not join.
@@ -1613,5 +1685,66 @@ impl JoinPage {
 
     pub fn is_joined(&self, actual: &Page) -> Result<(), TestCaseError> {
         same(&self.after, actual, "a join".into())
+    }
+}
+
+/// Enter inside the text of the second of three lines, so that the split writes
+/// both the text that stays and the new line.
+#[derive(Clone, Debug)]
+pub struct SplitInsideAText {
+    lines: Vec<Block>,
+    at: usize,
+}
+
+/// The page of a [`SplitInsideAText`].
+pub struct SplitPage {
+    pub line: EntityUri,
+    pub before: Page,
+    split: PageStep,
+}
+
+pub fn splits_inside_a_text() -> impl Strategy<Value = SplitInsideAText> {
+    let text = "[a-zä😀]{2,6}";
+    (lines(), text, any::<proptest::sample::Index>()).prop_map(|(mut lines, text, at)| {
+        let at = 1 + at.index(text.chars().count() - 1);
+        lines[1].marks = None;
+        lines[1].content = text;
+        SplitInsideAText { lines, at }
+    })
+}
+
+impl SplitInsideAText {
+    /// `number` is new for each case of an engine.
+    pub async fn write(
+        &self,
+        engine: &BackendEngine,
+        above: &str,
+        number: usize,
+        read: impl AsyncFn(&EntityUri) -> Page,
+    ) -> SplitPage {
+        let root = EntityUri::block(&format!("splitpage{number}"));
+        let before = write_page(engine, above, &root, &self.lines, &read).await;
+        SplitPage {
+            line: before[0][2].id.clone(),
+            before,
+            split: PageStep::Split {
+                line: 1,
+                at: self.at,
+            },
+        }
+    }
+}
+
+impl SplitPage {
+    pub async fn split(&self, engine: &BackendEngine) -> anyhow::Result<()> {
+        take(engine, &self.before, &self.split, OpOrigin::User).await
+    }
+
+    pub fn is_as_before(&self, actual: &Page) -> Result<(), TestCaseError> {
+        same(&self.before, actual, "a split that is not there".into())
+    }
+
+    pub fn is_split(&self, actual: &Page) -> Result<(), TestCaseError> {
+        wrote_the_texts(&self.split, &self.before, actual)
     }
 }

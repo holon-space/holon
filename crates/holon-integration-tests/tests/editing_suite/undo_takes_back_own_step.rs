@@ -14,6 +14,7 @@ use holon::testing::person_undo_page::Counts;
 use holon::testing::person_undo_page::Kind;
 use holon::testing::person_undo_page::Page;
 use holon::testing::person_undo_page::joins_with_lines_below;
+use holon::testing::person_undo_page::splits_inside_a_text;
 use holon::testing::person_undo_page::undo_gives_the_page_back;
 use holon_api::ApiError;
 use holon_api::EntityName;
@@ -245,7 +246,11 @@ fn page_undo(kind: Kind) {
             &counts,
         ))
     };
-    let red: Vec<String> = person_undo_page::examples(kind)
+    let mut examples = person_undo_page::examples(kind);
+    if let Kind::Split = kind {
+        examples.extend(person_undo_page::loro_field_examples());
+    }
+    let red: Vec<String> = examples
         .iter()
         .filter_map(|case| Some(format!("{}: {}", case.name, run(case).err()?)))
         .collect();
@@ -308,6 +313,67 @@ fn nodes(doc: &loro::LoroDoc, page: &str) -> Vec<String> {
         .collect();
     nodes.sort();
     nodes
+}
+
+/// The commits of `step` that leave another document than its last one, which
+/// is the document with a part of the step.
+async fn partial_commits(
+    app: &TestEnvironment,
+    name: &str,
+    step: impl Future<Output = ()>,
+) -> usize {
+    let store = app.loro_doc_store().expect("a Loro session").clone();
+    let document = store.read().await.get_doc(DocScope::Global).await;
+    let document = document.expect("global doc");
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    // ALLOW(loro_doc_escape): the callback only reads what a commit left.
+    let doc = document.doc().clone();
+    let name = name.to_string();
+    let subscription = document.doc().subscribe_root(Arc::new({
+        let commits = commits.clone();
+        move |_| commits.lock().unwrap().push(nodes(&doc, &name))
+    }));
+    step.await;
+    app.settle().await;
+    drop(subscription);
+    let commits = commits.lock().unwrap();
+    let whole = commits.last().expect("the step commits");
+    commits.iter().filter(|left| *left != whole).count()
+}
+
+#[test]
+fn a_split_its_undo_and_its_redo_are_one_commit_each_with_loro() {
+    let (runtime, app) = session();
+    let number = std::cell::Cell::new(0);
+    let config = ProptestConfig {
+        cases: 16,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(case in splits_inside_a_text())| {
+        number.set(number.get() + 1);
+        runtime.block_on(async {
+            let read = async |root: &EntityUri| page(&app, root).await;
+            let page = case.write(app.engine(), "block:journals", number.get(), read).await;
+            let root = page.before[0][0].id.clone();
+            // The new line has an id of its own, so its parent finds it.
+            let name = root.id();
+            let engine = app.engine();
+            let split = partial_commits(&app, name, async {
+                page.split(engine).await.expect("a split");
+            })
+            .await;
+            let after = read(&root).await;
+            page.is_split(&after)?;
+            let applied = |outcome| assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+            let undo = partial_commits(&app, name, async { applied(engine.undo().await) }).await;
+            page.is_as_before(&read(&root).await)?;
+            let redo = partial_commits(&app, name, async { applied(engine.redo().await) }).await;
+            page.is_split(&read(&root).await)?;
+            prop_assert_eq!([split, undo, redo], [0, 0, 0], "commits with a part of split, undo, redo");
+            Ok(())
+        })?;
+    });
 }
 
 /// Another device and a crash get the document as a commit leaves it, so no
