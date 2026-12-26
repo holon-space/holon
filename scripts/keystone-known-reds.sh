@@ -124,7 +124,7 @@ say_by_time() {
     started=$(awk '/^ +Starting [0-9]+ tests? across / { n++ } END { print n + 0 }' "$work/log.1")
     ended=$(awk '/^ +Summary \[/ { n++ } END { print n + 0 }' "$work/log.1")
     if [ "$started" -ne "$ended" ]; then
-        echo "[known-reds] INCOMPLETE: the log starts $started nextest run(s) and ends $ended." >&2
+        echo "[known-reds] INCOMPLETE: the log starts $started test run(s) and ends $ended." >&2
         return 3
     fi
     if [ "$novel" -gt 0 ] && [ "$novel" -eq "$stopped" ] && [ "$cross" -eq 0 ] && [ "$sample_bad" -eq 0 ]; then echo by-time >&3; else echo other >&3; fi
