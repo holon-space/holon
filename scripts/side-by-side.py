@@ -75,19 +75,39 @@ def send(pids, signum):
             pass
 
 
+def signal_group(check, signum):
+    try:
+        os.killpg(check.process.pid, signum)
+    except (ProcessLookupError, PermissionError):  # macOS answers PermissionError for a group of ended processes
+        pass
+
+
 def end(running):
-    """Ends the checks and all processes below them: TERM, then KILL for those that stay."""
-    targets = processes_below(check.process.pid for check in running)
-    send(targets, signal.SIGTERM)
+    """Ends the checks and all processes below them: TERM, then KILL for those that stay. Without a list of `ps` only the
+    processes that share the group of a check, or stand in an earlier list, are known."""
+    targets, error = {check.process.pid for check in running}, None
     deadline = time.monotonic() + GRACE_SECONDS
-    while targets and time.monotonic() < deadline:
-        time.sleep(0.05)
-        for check in running:
-            check.process.poll()
+    try:
         targets = processes_below(targets)
+        send(targets, signal.SIGTERM)
+        while targets and time.monotonic() < deadline:
+            time.sleep(0.05)
+            for check in running:
+                check.process.poll()
+            targets = processes_below(targets)
+    except (subprocess.CalledProcessError, OSError) as e:
+        error = e
+        for check in running:
+            signal_group(check, signal.SIGTERM)
+        while any(check.process.poll() is None for check in running) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        for check in running:
+            signal_group(check, signal.SIGKILL)
     send(targets, signal.SIGKILL)
     for check in running:
         check.process.wait()
+    if error:  # last, because a print without a reader raises
+        print(f"side-by-side: ps gave no list, a process outside the groups of the checks may live: {error}", flush=True)
 
 
 def start(check, folder, seconds):
@@ -132,10 +152,7 @@ def settle(check, recipe, seconds, over_time):
 
 def end_group(check):
     """Ends what an ended check left in its group, so nothing writes to its log any more."""
-    try:
-        os.killpg(check.process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):  # macOS answers PermissionError for a group of ended processes
-        pass
+    signal_group(check, signal.SIGKILL)
 
 
 def show(check):
