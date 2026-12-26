@@ -5746,85 +5746,87 @@ impl CoreOperations for LoroBackend {
         &self,
         traversal: holon_api::repository::Traversal,
     ) -> Result<Vec<Block>, ApiError> {
-        // Collect mount node info from personal tree so we can follow them
-        // after
-        let shared_trees = self.shared_trees.clone();
+        self.under_main_guard(|| {
+            // Collect mount node info from personal tree so we can follow them
+            // after
+            let shared_trees = self.shared_trees.clone();
 
-        let (mut result, mounts) = self
-            .collab_doc
-            .with_read(|doc| {
-                let tree = doc.get_tree(TREE_NAME);
-                let mut blocks = Vec::new();
-                let mut mount_infos = Vec::new();
+            let (mut result, mounts) = self
+                .collab_doc
+                .with_read(|doc| {
+                    let tree = doc.get_tree(TREE_NAME);
+                    let mut blocks = Vec::new();
+                    let mut mount_infos = Vec::new();
 
-                for tree_node in tree.get_nodes(false) {
-                    if matches!(
-                        tree_node.parent,
-                        loro::TreeParentId::Deleted | loro::TreeParentId::Unexist
-                    ) {
-                        continue;
-                    }
-
-                    let depth = compute_depth(&tree, tree_node.parent);
-
-                    if !traversal.includes_level(depth) {
-                        continue;
-                    }
-
-                    // Check if this is a mount node — skip it and record info
-                    // for later
-                    if is_mount_node(&tree, tree_node.id) {
-                        if let Some(info) = scan_mount_info(&tree, tree_node.id) {
-                            let mount_parent = match tree_node.parent {
-                                loro::TreeParentId::Node(pid) => {
-                                    let meta = tree.get_meta(pid)?;
-                                    block_uri_from_meta(&meta, pid)
-                                }
-                                _ => EntityUri::no_parent(),
-                            };
-                            mount_infos.push((info, mount_parent, depth));
+                    for tree_node in tree.get_nodes(false) {
+                        if matches!(
+                            tree_node.parent,
+                            loro::TreeParentId::Deleted | loro::TreeParentId::Unexist
+                        ) {
+                            continue;
                         }
-                        continue;
+
+                        let depth = compute_depth(&tree, tree_node.parent);
+
+                        if !traversal.includes_level(depth) {
+                            continue;
+                        }
+
+                        // Check if this is a mount node — skip it and record
+                        // info for later
+                        if is_mount_node(&tree, tree_node.id) {
+                            if let Some(info) = scan_mount_info(&tree, tree_node.id) {
+                                let mount_parent = match tree_node.parent {
+                                    loro::TreeParentId::Node(pid) => {
+                                        let meta = tree.get_meta(pid)?;
+                                        block_uri_from_meta(&meta, pid)
+                                    }
+                                    _ => EntityUri::no_parent(),
+                                };
+                                mount_infos.push((info, mount_parent, depth));
+                            }
+                            continue;
+                        }
+
+                        let parent_tid = match tree_node.parent {
+                            loro::TreeParentId::Node(pid) => Some(pid),
+                            _ => None,
+                        };
+                        let block = read_block_from_tree(&tree, tree_node.id, parent_tid);
+                        blocks.push(block);
                     }
 
-                    let parent_tid = match tree_node.parent {
-                        loro::TreeParentId::Node(pid) => Some(pid),
-                        _ => None,
-                    };
-                    let block = read_block_from_tree(&tree, tree_node.id, parent_tid);
-                    blocks.push(block);
-                }
+                    Ok((blocks, mount_infos))
+                })
+                .map_err(|e| ApiError::InternalError {
+                    message: format!("Failed to get all blocks: {}", e),
+                })?;
 
-                Ok((blocks, mount_infos))
-            })
-            .map_err(|e| ApiError::InternalError {
-                message: format!("Failed to get all blocks: {}", e),
-            })?;
+            // The device-local layout lives in its own doc; it is part of THIS
+            // device's block set even though it is outside the replication set.
+            result.extend(self.layout_blocks(&traversal)?);
 
-        // The device-local layout lives in its own doc; it is part of THIS
-        // device's block set even though it is outside the replication set.
-        result.extend(self.layout_blocks(&traversal)?);
-
-        // ALLOW(loro_doc_escape): the hold reads the address of the document.
-        #[cfg(test)]
-        crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc.doc());
-        // Follow mount nodes into shared trees
-        if let Some(store) = &shared_trees {
-            for (mount_info, mount_parent, mount_depth) in &mounts {
-                if let Some(shared_doc) = store.get_shared_doc(&mount_info.shared_tree_id) {
-                    let shared_tree = shared_doc.get_tree(TREE_NAME);
-                    collect_shared_tree_blocks(
-                        &shared_tree,
-                        mount_parent.clone(),
-                        *mount_depth,
-                        &traversal,
-                        &mut result,
-                    );
+            // ALLOW(loro_doc_escape): the hold is keyed by the document.
+            #[cfg(test)]
+            crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc.doc());
+            // Follow mount nodes into shared trees
+            if let Some(store) = &shared_trees {
+                for (mount_info, mount_parent, mount_depth) in &mounts {
+                    if let Some(shared_doc) = store.get_shared_doc(&mount_info.shared_tree_id) {
+                        let shared_tree = shared_doc.get_tree(TREE_NAME);
+                        collect_shared_tree_blocks(
+                            &shared_tree,
+                            mount_parent.clone(),
+                            *mount_depth,
+                            &traversal,
+                            &mut result,
+                        );
+                    }
                 }
             }
-        }
 
-        Ok(result)
+            Ok(result)
+        })
     }
 
     async fn list_children(&self, parent_id: &str) -> Result<Vec<String>, ApiError> {
