@@ -1503,7 +1503,7 @@ const MARKED: [&str; 3] = ["**bold** word", "`code` word", "[[Journals]] word"];
 enum Slot {
     Empty,
     OneLine(String),
-    Marked(&'static str),
+    Marked(String),
     Wrapped,
 }
 
@@ -1512,7 +1512,7 @@ impl Slot {
         match self {
             Slot::Empty => String::new(),
             Slot::OneLine(s) => s.clone(),
-            Slot::Marked(s) => s.to_string(),
+            Slot::Marked(s) => s.clone(),
             Slot::Wrapped => [CARD_LEFT_SPACE; 3].join(" "),
         }
     }
@@ -1528,7 +1528,7 @@ fn slot() -> impl proptest::strategy::Strategy<Value = Slot> {
     proptest::prop_oneof![
         Just(Slot::Empty),
         "[A-Za-z]{1,8}( [A-Za-z]{1,6})?".prop_map(Slot::OneLine),
-        proptest::sample::select(MARKED.to_vec()).prop_map(Slot::Marked),
+        proptest::sample::select(MARKED.to_vec()).prop_map(|s| Slot::Marked(s.to_string())),
         Just(Slot::Wrapped),
     ]
 }
@@ -1577,7 +1577,7 @@ fn fixed_pitch_cases() -> Vec<PitchCase> {
             slots: [
                 Slot::OneLine("Echo".to_string()),
                 Slot::Empty,
-                Slot::Marked(MARKED[2]),
+                Slot::Marked(MARKED[2].to_string()),
                 Slot::Wrapped,
             ],
             keyword: "TODO".to_string(),
@@ -1588,13 +1588,13 @@ fn fixed_pitch_cases() -> Vec<PitchCase> {
 
 /// A row whose text is one line and whose source text fills the line of a
 /// narrow window.
-fn long_source_in_the_editor(marked: &'static str) -> PitchCase {
+fn long_source_in_the_editor(marked: &str) -> PitchCase {
     PitchCase {
         width: 300.0,
         slots: [
             Slot::Empty,
-            Slot::Marked(marked),
-            Slot::Marked(MARKED[0]),
+            Slot::Marked(marked.to_string()),
+            Slot::Marked(MARKED[0].to_string()),
             Slot::Empty,
         ],
         keyword: "LATER".to_string(),
@@ -1758,6 +1758,24 @@ impl<'a> Pitch<'a> {
                 format!("{upper} starts {pitch}px above {lower} ({mode})")
             })
             .collect()
+    }
+
+    /// The shortest row of bold letters whose source needs more lines in the
+    /// editor than its text needs, with the font of this machine.
+    fn source_that_wraps(&self) -> String {
+        (1..)
+            .map(|words| vec!["**a**"; words].join(" "))
+            .find(|source| {
+                let case = long_source_in_the_editor(source);
+                self.win.blur();
+                self.apply(&case);
+                let height = |els: &[RenderedElement]| {
+                    self.win.text_rect(els, PT_SLOTS[1], case.width).height
+                };
+                let read = height(&self.win.rows_painted(&[PT_SLOTS[1]], None, case.width));
+                height(&self.win.edit(PT_SLOTS[1], case.width)) > read + TOLERANCE
+            })
+            .expect("a source of any length is tried")
     }
 
     fn check(&self, case: &PitchCase) -> Result<(), TestCaseError> {
@@ -2058,11 +2076,12 @@ fn one_line_rows_take_the_pitch_of_the_width() {
                 "task",
             ],
         );
+        let wraps = pitch.source_that_wraps();
         run_part(
             "pitch",
             fixed_pitch_cases()
                 .into_iter()
-                .chain([MARKED[2], MARKED[0]].map(long_source_in_the_editor))
+                .chain([MARKED[2], MARKED[0], &wraps].map(long_source_in_the_editor))
                 .collect(),
             pitch_case(),
             CASES,
@@ -2242,16 +2261,11 @@ fn row_markers_sit_on_the_first_text_line() {
     });
 }
 
-/// (width, title row, image block, code block): their heights with the
-/// desktop padding, measured.
-const DESKTOP_PADDING_HEIGHTS: [(f32, f32, f32, f32); 6] = [
-    (360.0, 52.0, 60.0, 32.0),
-    (393.0, 32.0, 60.0, 32.0),
-    (599.0, 32.0, 34.0, 32.0),
-    (600.0, 52.0, 60.0, 32.0),
-    (1200.0, 32.0, 34.0, 32.0),
-    (1512.0, 32.0, 34.0, 32.0),
-];
+/// (row, its height with one line of text, the height of a line), measured on
+/// the base.
+const TITLE_ROW_H: (&str, f32, f32) = ("title row", 32.0, 20.0);
+const IMAGE_BLOCK_H: (&str, f32, f32) = ("image block", 34.0, 26.0);
+const CODE_BLOCK_H: f32 = 32.0;
 
 /// The tree row `el` is drawn in.
 fn tree_row<'a>(els: &'a [RenderedElement], el: &RenderedElement) -> &'a RenderedElement {
@@ -2271,7 +2285,7 @@ fn rows_without_a_bullet_keep_their_base_height() {
             holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID
         );
         let mut reds = Vec::new();
-        for (width, title_h, image_h, code_h) in DESKTOP_PADDING_HEIGHTS {
+        for width in PITCH_WIDTHS {
             win.blur();
             win.resize(width, WRAP_WINDOW_H);
             let els = win.rows_painted(&[PT_PLAIN_A, PT_PARK], None, width);
@@ -2283,18 +2297,19 @@ fn rows_without_a_bullet_keep_their_base_height() {
                     "vacuity: at {width}px the {what} paints {} boxes",
                     hits.len()
                 );
-                tree_row(&els, hits[0])
+                hits[0]
             };
-            let title = only("title", &|e: &RenderedElement| e.el_id == title_id);
-            let image = only("image block", &|e: &RenderedElement| {
+            let title_text = only("title", &|e: &RenderedElement| e.el_id == title_id);
+            let label = only("image block", &|e: &RenderedElement| {
                 e.widget_type == "image"
             });
             let park = only("park row", &|e: &RenderedElement| {
                 e.entity_id == Some(EntityUri::block(PT_PARK)) && e.widget_type == "rendered_text"
             });
+            let image = tree_row(&els, label);
             // `graft_pitch_page` puts only the code block between the image
             // block and the park row, and its row carries no entity id.
-            let (image_box, park_box) = (win.layout(image), win.layout(park));
+            let (image_box, park_box) = (win.layout(image), win.layout(tree_row(&els, park)));
             let between: Vec<&RenderedElement> = els
                 .iter()
                 .filter(|e| {
@@ -2316,18 +2331,23 @@ fn rows_without_a_bullet_keep_their_base_height() {
                 .filter(|e| ancestors(&els, e).iter().any(|a| a.el_id == code.el_id))
                 .map(|e| format!("{}:{:?}", e.widget_type, e.displayed_text))
                 .collect();
-            let (title, image, code) = (
-                win.layout(title).height,
-                image_box.height,
-                win.layout(code).height,
-            );
+            let title = win.layout(tree_row(&els, title_text)).height;
+            let code = win.layout(code).height;
+            let with_lines = |(what, one_line, line): (&'static str, f32, f32), text| {
+                let lines = ((win.layout(text).height + UNCHANGED) / line).floor();
+                (what, one_line + (lines - 1.0) * line, lines)
+            };
+            let (title_row, title_h, title_lines) = with_lines(TITLE_ROW_H, title_text);
+            let (image_row, image_h, image_lines) = with_lines(IMAGE_BLOCK_H, label);
             eprintln!(
-                "[r6] width={width} title={title} image={image} code={code} code_row={inside:?}"
+                "[r6] width={width} title={title} ({title_lines} lines) image={} ({image_lines} \
+                 lines) code={code} code_row={inside:?}",
+                image_box.height
             );
             for (what, got, base) in [
-                ("title row", title, title_h),
-                ("image block", image, image_h),
-                ("code block", code, code_h),
+                (title_row, title, title_h),
+                (image_row, image_box.height, image_h),
+                ("code block", code, CODE_BLOCK_H),
             ] {
                 if (got - base).abs() > UNCHANGED {
                     reds.push(format!(
