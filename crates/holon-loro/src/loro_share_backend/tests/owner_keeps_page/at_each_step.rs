@@ -61,7 +61,10 @@ enum Before {
     WalkOverAll,
 }
 
-async fn within<T>(what: &str, wait: impl Future<Output = T>) -> std::result::Result<T, String> {
+pub(super) async fn within<T>(
+    what: &str,
+    wait: impl Future<Output = T>,
+) -> std::result::Result<T, String> {
     tokio::time::timeout(STOP_HANG, wait)
         .await
         .map_err(|_| format!("{what}: hung"))

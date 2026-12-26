@@ -1,10 +1,12 @@
-//! What stands beside the end of an owner's share: a guest who leaves, and the
-//! pairing of a vault that shared a page before.
+//! What stands beside the end of an owner's share: a guest who leaves, an open
+//! editor, and the pairing of a vault that shared a page before.
 
+use super::at_each_step::within;
 use super::*;
 use crate::device_pairing_op::DevicePairing;
 use crate::device_pairing_op::DevicePairingOperations;
 use crate::device_pairing_op::unreached_pairing_parts::UnreachedParts;
+use crate::iroh_advertiser::holds::arm_share_lookup;
 use crate::join_at_start::AtStart;
 use crate::join_at_start::finish_ready_join;
 
@@ -91,6 +93,252 @@ async fn a_guest_leaves(page: DrawnPage) -> CaseResult {
 #[serial_test::serial]
 fn a_guest_who_unshares_loses_the_page_and_the_owner_keeps_sharing_it() {
     on_drawn_pages(a_guest_leaves);
+}
+
+/// A pass over all rows of the guest's device read the shares and the rows when
+/// the guest leaves. The whole end runs before the pass goes on.
+async fn a_guest_leaves_in_the_middle_of_a_pass(page: DrawnPage) -> CaseResult {
+    let share = OwnedShare::start(&page, false).await?;
+    let projection = Arc::new(MainRows::default());
+    let (guest, sql, dir) = make_backend_with_sql_and_projection(Some(projection.clone()));
+    projection.attach(&guest, &sql, &dir).await;
+    seed_page(&guest, "root-b", None, "Root B").await;
+    guest
+        .accept_shared_subtree("block:root-b", holon_api::Secret::new(share.ticket.clone()))
+        .await
+        .map_err(|e| format!("accept: {e:#}"))?;
+    guest
+        .wait_for_workers_idle(SettleScope::IncludingSync)
+        .await;
+    let read_rows = || async {
+        holon_core::SinkReader::read_blocks(sql.as_ref())
+            .await
+            .map_err(|e| format!("read the rows: {e:#}"))
+    };
+    if !read_rows()
+        .await?
+        .contains_key(&format!("block:{ROOT_LINE}"))
+    {
+        return Err("the guest has no row of the page before the end".into());
+    }
+    let handle = match page.kind {
+        SharedKind::Page => share.handle.clone(),
+        SharedKind::Block => mount_id_on(&guest, &share.id).await.to_string(),
+    };
+    seed_block(&guest, "own-line", Some("root-b"), "a line of the guest").await;
+
+    // ALLOW(loro_doc_escape): the hold is keyed by the document.
+    let asks = arm_share_lookup(&guest.global_doc().await.unwrap().doc());
+    drop(projection.projection().hold_passes().await);
+    let passing = projection.clone();
+    let pass = tokio::spawn(async move { passing.projection().flush().await });
+    within("the pass has read the rows", asks.reached()).await?;
+    let left = within("the guest's end", guest.unshare(&handle)).await;
+    asks.release();
+    left?.map_err(|e| format!("the guest's unshare: {e:#}"))?;
+    within("the pass", pass)
+        .await?
+        .expect("the pass does not panic")
+        .map_err(|e| format!("the pass: {e:#}"))?;
+
+    for when in ["the pass that the end met", "the next pass"] {
+        let held = authority_of(&guest).await.snapshot_blocks().await;
+        if !held.contains_key("block:own-line") {
+            return Err(format!("after {when} the guest's own line is gone"));
+        }
+        if let Some(difference) = unlike_the_document(&held, &read_rows().await?) {
+            return Err(format!("after {when}: {difference}"));
+        }
+        projection
+            .projection()
+            .flush()
+            .await
+            .map_err(|e| format!("the next pass: {e:#}"))?;
+    }
+    guest
+        .stop_workers()
+        .await
+        .map_err(|e| format!("stop the workers: {e:#}"))?;
+    guest.advertiser_for_test().close_all().await.unwrap();
+    share.close().await;
+    Ok(())
+}
+
+/// A guest who leaves in the middle of a pass over all rows keeps the rows of
+/// the lines that the device holds, and no row of the page.
+#[test]
+#[serial_test::serial]
+fn a_guest_who_leaves_in_the_middle_of_a_pass_keeps_only_the_own_rows() {
+    on_drawn_pages(a_guest_leaves_in_the_middle_of_a_pass);
+}
+
+const TYPED_LINE: &str = "typed";
+
+/// An editor that is open on the line [`TYPED_LINE`], with the product's cell.
+struct OpenEditor {
+    cell: holon_core::cell::Cell<String>,
+    from_others: futures::stream::BoxStream<'static, holon_core::cell::TextDelta>,
+    /// What the person sees.
+    seen: String,
+    /// What the cell took of it.
+    taken: String,
+    refused: usize,
+}
+
+impl OpenEditor {
+    async fn open(device: &Arc<LoroShareBackend>) -> std::result::Result<Self, String> {
+        use holon_core::cell_registry::EntityCellRegistryExt;
+        let registry = registry_of(device)
+            .await
+            .with_condition_bus(device.degraded_bus().clone());
+        let registry: &dyn holon_core::cell_registry::EntityCellRegistry = &registry;
+        let cell = registry
+            .editable_field::<String>(&EntityUri::block(TYPED_LINE), "content")
+            .map_err(|e| format!("open the editor: {e:#}"))?;
+        let seen = cell.current();
+        Ok(Self {
+            from_others: cell.remote_deltas(),
+            taken: seen.clone(),
+            seen,
+            refused: 0,
+            cell,
+        })
+    }
+
+    /// One key: the cell gets every letter that it has not taken yet.
+    fn key(&mut self, letter: char) {
+        self.seen.push(letter);
+        let op = holon_core::cell::TextOp::Insert {
+            pos_codepoint: self.taken.chars().count(),
+            text: self.seen[self.taken.len()..].to_string(),
+        };
+        match self.cell.apply_text_op(op) {
+            Ok(()) => self.taken = self.seen.clone(),
+            Err(e)
+                if e.downcast_ref::<crate::doc_lock::DocumentClosed>()
+                    .is_some() =>
+            {
+                self.refused += 1;
+            }
+            Err(e) => panic!("the editor reads {e:#}"),
+        }
+    }
+
+    /// Goes on typing until `ended`, and then three letters more.
+    fn type_until(mut self, ended: tokio::sync::oneshot::Receiver<()>) -> Self {
+        let mut ended = Some(ended);
+        let mut after = 3;
+        for letter in ('a'..='z').cycle() {
+            if ended.as_mut().is_some_and(|e| e.try_recv().is_ok()) {
+                ended = None;
+            }
+            if ended.is_none() {
+                if after == 0 {
+                    break;
+                }
+                after -= 1;
+            }
+            self.key(letter);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self
+    }
+
+    /// The end is over: the keys after it were refused with a notice, and
+    /// nothing took the letters away from the person's eyes.
+    fn refusals_are_told(&mut self, device: &LoroShareBackend) -> CaseResult {
+        if self.refused == 0 {
+            return Err(format!(
+                "the closed page took {:?} without an error",
+                &self.seen[self.seen.len() - 3..]
+            ));
+        }
+        let line = EntityUri::block(TYPED_LINE).to_string();
+        let told = device.degraded_bus().current().iter().any(|c| {
+            c.subject == line && matches!(c.reason, ConditionKind::LocalEditNotApplied { .. })
+        });
+        if !told {
+            return Err("no notice names the line whose keys were refused".into());
+        }
+        let other =
+            futures::FutureExt::now_or_never(futures::StreamExt::next(&mut self.from_others));
+        match other {
+            None => Ok(()),
+            Some(delta) => Err(format!("the end changed the text in the editor: {delta:?}")),
+        }
+    }
+}
+
+/// `device` ends its part of the share while a person types on it.
+async fn typing_while_it_ends(
+    device: &Arc<LoroShareBackend>,
+    handle: &str,
+) -> std::result::Result<OpenEditor, String> {
+    let mut editor = OpenEditor::open(device).await?;
+    editor.key('1');
+    let (ended, until) = tokio::sync::oneshot::channel();
+    let typing = tokio::task::spawn_blocking(move || editor.type_until(until));
+    let answer = within("the end while somebody types", device.unshare(handle)).await;
+    ended.send(()).expect("the person still types");
+    let editor = typing.await.expect("the editor does not panic");
+    answer?.map_err(|e| format!("unshare: {e:#}"))?;
+    Ok(editor)
+}
+
+async fn typed_line(share: &OwnedShare) -> CaseResult {
+    let line = plain_line(BlockContent::text("words "));
+    write_line(&share.owner, ROOT_LINE, TYPED_LINE, &line).await
+}
+
+async fn typing_while_the_owner_unshares(page: DrawnPage) -> CaseResult {
+    let share = OwnedShare::start(&page, false).await?;
+    typed_line(&share).await?;
+    let mut editor = typing_while_it_ends(&share.owner, &share.handle).await?;
+    editor.refusals_are_told(&share.owner)?;
+    let OpenEditor { seen, taken, .. } = editor;
+    let mut again = OpenEditor::open(&share.owner).await?;
+    if again.seen != taken {
+        return Err(format!("the page has {:?} of {taken:?}", again.seen));
+    }
+    for letter in seen[taken.len()..].chars() {
+        again.key(letter);
+    }
+    if (again.refused, again.cell.current()) != (0, seen) {
+        return Err(format!("the opened page refused {} keys", again.refused));
+    }
+    share.close().await;
+    Ok(())
+}
+
+/// The owner unshares a page while somebody types in it: each key is in the
+/// page, or the editor keeps it and a notice says so.
+#[test]
+#[serial_test::serial]
+fn no_key_is_lost_in_silence_while_the_owner_unshares() {
+    on_drawn_pages(typing_while_the_owner_unshares);
+}
+
+async fn typing_while_the_guest_leaves(page: DrawnPage) -> CaseResult {
+    let share = OwnedShare::start(&page, true).await?;
+    typed_line(&share).await?;
+    share.sync().await?;
+    let guest = share.guest.as_ref().expect("the share has a guest");
+    let handle = match page.kind {
+        SharedKind::Page => share.handle.clone(),
+        SharedKind::Block => mount_id_on(guest, &share.id).await.to_string(),
+    };
+    let mut editor = typing_while_it_ends(guest, &handle).await?;
+    editor.refusals_are_told(guest)?;
+    share.close().await;
+    Ok(())
+}
+
+/// The page leaves the device of a guest while somebody types in it: the
+/// editor keeps the keys that come after the end, and a notice says so.
+#[test]
+#[serial_test::serial]
+fn no_key_is_lost_in_silence_after_the_guest_left() {
+    on_drawn_pages(typing_while_the_guest_leaves);
 }
 
 /// The pairing operations of `device`, over its own store, identity and rows.

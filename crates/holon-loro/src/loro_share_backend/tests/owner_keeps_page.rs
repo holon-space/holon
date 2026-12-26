@@ -629,6 +629,8 @@ pub(super) struct OwnedShare {
     pub(super) handle: String,
     /// The id of the mount's own node.
     mount: String,
+    /// What another device takes to join.
+    ticket: String,
     added: usize,
     dirs: Vec<TempDir>,
 }
@@ -741,13 +743,13 @@ impl OwnedShare {
                 .map_err(|e| format!("move the shared page between its brothers: {e}"))?;
         }
 
+        let ticket = answer["ticket"].as_str().unwrap().to_string();
         let guest = if with_guest {
             let (guest, dir) = make_backend();
             dirs.push(dir);
             seed_page(&guest, "root-b", None, "Root B").await;
-            let ticket = answer["ticket"].as_str().unwrap().to_string();
             guest
-                .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
+                .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket.clone()))
                 .await
                 .map_err(|e| format!("accept: {e:#}"))?;
             Some(guest)
@@ -762,6 +764,7 @@ impl OwnedShare {
             id,
             handle,
             mount: mount.trim_start_matches("block:").to_string(),
+            ticket,
             added: 0,
             dirs,
         })
