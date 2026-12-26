@@ -212,8 +212,9 @@ pub enum UndoOutcome {
     Applied,
     /// Nothing to undo/redo (the stack was empty).
     Empty,
-    /// The top entry's precondition no longer matches current state; the entry
-    /// was dropped. `reason` is user-surfaceable.
+    /// The top entry's precondition no longer matches current state, or its
+    /// replay failed; the entry was dropped. `reason` is user-surfaceable and,
+    /// after a failure part-way, names what was replayed and what was not.
     StaleDropped { reason: String },
     /// The entry was consumed but its inverse (or forward, on redo) replay
     /// produced NO observable state change — every reported field delta was

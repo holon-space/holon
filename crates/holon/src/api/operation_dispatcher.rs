@@ -1797,8 +1797,8 @@ impl OperationDispatcher {
                         .ok_or("block set_field: missing 'field' parameter")?;
                     let field = holon_api::BlockWriteField::parse(field)
                         .map_err(|e| format!("intent boundary: {e}"))?;
-                    // The removal sentinel is no value of the field: it is how an
-                    // undo gives back "not set", and the store judges it.
+                    // The removal sentinel is no value of the field: it is how
+                    // an undo gives back "not set", and the store judges it.
                     if let Some(value) = params.remove("value") {
                         let value = if value.is_removed() {
                             value

@@ -4321,6 +4321,119 @@ impl DispatchingOperationEngine {
         Ok(response)
     }
 
+    /// Replay `entry`, the top step of `leg`, and take it off its list. Every
+    /// failure drops the step with a reason, so no step can stay on top and
+    /// refuse each later press.
+    async fn take_step(&self, leg: HistoryLeg, entry: UndoEntry) -> Result<UndoOutcome> {
+        let (ops, precondition) = match leg {
+            HistoryLeg::Undo => (entry.inverse_ops(), &entry.precondition),
+            HistoryLeg::Redo => (entry.ops(), &entry.redo_precondition),
+        };
+        match self.check_stale(precondition).await {
+            Ok(None) => {}
+            Ok(Some(reason)) => return self.drop_step(leg, reason).await,
+            Err(e) => {
+                let reason = format!("the text and fields it changed cannot be read: {e:#}");
+                return self.drop_step(leg, reason).await;
+            }
+        }
+
+        // An op that reports no delta (a write of an edge field) can have
+        // changed something, whatever the other ops of its step report.
+        let mut vacuous = true;
+        let mut done = 0;
+        let mut opposites = Vec::new();
+        let count = ops.len();
+        let replay_all = async {
+            for (idx, op) in ops.iter().enumerate() {
+                let replayed = self.replay(op, &mut opposites).await.map_err(|e| {
+                    anyhow::anyhow!(
+                        "composite {} op {idx} of {count} ('{}' on '{}') failed: {e}",
+                        leg.op_kind(),
+                        op.op_name,
+                        op.entity_name
+                    )
+                })?;
+                vacuous &= Self::changes_are_vacuous(&replayed);
+                done = idx + 1;
+            }
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        if let Err(e) = self.judged_run(ops, &OpOrigin::User, replay_all).await {
+            let parts = |ops: &[Operation]| {
+                let names: Vec<String> = ops.iter().map(|op| self.part_in_words(op)).collect();
+                names.join(", ")
+            };
+            let step = entry.ops().first().map(|op| self.part_in_words(op));
+            let step = step.unwrap_or_else(|| "a step without parts".to_string());
+            let halves = match (done, count - done) {
+                (0, _) => format!("no part of it was {}", leg.past()),
+                (_, 0) => format!("all of it was {}", leg.past()),
+                _ => format!(
+                    "{past}: {}; not {past}: {}",
+                    parts(&ops[..done]),
+                    parts(&ops[done..]),
+                    past = leg.past(),
+                ),
+            };
+            return self
+                .drop_step(leg, format!("{step} failed; {halves}; cause: {e}"))
+                .await;
+        }
+
+        // A step that changed nothing is consumed too, but never reported as
+        // undone.
+        {
+            let mut stack = self.undo_stack.write().await;
+            match leg {
+                HistoryLeg::Undo => stack.commit_undo(opposites),
+                HistoryLeg::Redo => stack.commit_redo(opposites),
+            };
+        }
+        self.persist().await?;
+        if vacuous {
+            tracing::warn!("{leg:?}: the replay produced no observable change (no-op entry)");
+            return Ok(UndoOutcome::NoChange);
+        }
+        Ok(UndoOutcome::Applied)
+    }
+
+    async fn drop_step(&self, leg: HistoryLeg, reason: String) -> Result<UndoOutcome> {
+        {
+            let mut stack = self.undo_stack.write().await;
+            match leg {
+                HistoryLeg::Undo => stack.drop_undo(),
+                HistoryLeg::Redo => stack.drop_redo(),
+            };
+        }
+        self.persist().await?;
+        tracing::error!("{leg:?}: dropped the top step ({reason})");
+        Ok(UndoOutcome::StaleDropped { reason })
+    }
+
+    /// `op` as a person knows it: the field it sets, or the name its entity
+    /// gives the operation.
+    fn part_in_words(&self, op: &Operation) -> String {
+        if let ("set_field", Some(field)) = (
+            op.op_name.as_str(),
+            op.params.get("field").and_then(|v| v.as_string()),
+        ) {
+            return match field {
+                "content" => "the change of the text".to_string(),
+                "collapsed" => "the fold or unfold of a line".to_string(),
+                field => format!("the change of \"{field}\""),
+            };
+        }
+        self.dispatcher
+            .operations()
+            .into_iter()
+            .find(|known| known.entity_name == op.entity_name && known.name == op.op_name)
+            .map_or_else(
+                || format!("\"{}\"", op.op_name),
+                |known| format!("\"{}\"", known.display_name),
+            )
+    }
+
     /// Verify a precondition against live state. An EMPTY precondition asserts
     /// nothing and needs no reader. A non-empty one cannot be verified without
     /// a reader: every reversible op journals one, so refusing outright would
@@ -4343,6 +4456,29 @@ impl DispatchingOperationEngine {
                 );
                 Ok(None)
             }
+        }
+    }
+}
+
+/// The list of steps a press takes from.
+#[derive(Clone, Copy, Debug)]
+enum HistoryLeg {
+    Undo,
+    Redo,
+}
+
+impl HistoryLeg {
+    fn past(self) -> &'static str {
+        match self {
+            Self::Undo => "undone",
+            Self::Redo => "redone",
+        }
+    }
+
+    fn op_kind(self) -> &'static str {
+        match self {
+            Self::Undo => "inverse",
+            Self::Redo => "forward",
         }
     }
 }
@@ -5093,69 +5229,7 @@ impl OperationEngine for DispatchingOperationEngine {
             }
         };
 
-        // Ruling #4: verify BEFORE replaying; a stale entry is dropped loudly,
-        // never silently skipped to the next entry.
-        if let Some(reason) = self.check_stale(&entry.precondition).await? {
-            self.undo_stack.write().await.drop_undo();
-            self.persist().await?;
-            tracing::error!("undo: dropped stale entry ({reason})");
-            return Ok(UndoOutcome::StaleDropped { reason });
-        }
-
-        // An op that reports no delta (a write of an edge field) can have
-        // changed something, whatever the other ops of its step report.
-        let mut vacuous = true;
-        // Partial-failure discipline (Inc1): a composite entry replays N
-        // inverses in order. On the FIRST failure, stop and fail loud naming
-        // the failing inverse index — never silently swallow a half-applied
-        // undo. (The already-replayed inverses are NOT rolled back; the entry
-        // stays on the undo stack, un-committed, so the loud error is the
-        // single source of truth about the partial state.)
-        let mut opposites = Vec::new();
-        let inverse_count = entry.inverse_ops().len();
-        let replay_all = async {
-            for (idx, op) in entry.inverse_ops().iter().enumerate() {
-                let replayed = self.replay(op, &mut opposites).await.map_err(|e| {
-                    anyhow::anyhow!(
-                        "undo: composite inverse op {idx} of {inverse_count} ('{}' on '{}') \
-                         failed — stopping (partial undo, earlier inverses already applied): {e}",
-                        op.op_name,
-                        op.entity_name
-                    )
-                })?;
-                vacuous &= Self::changes_are_vacuous(&replayed);
-            }
-            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-        };
-        // A step the shape gate refuses wrote nothing; it is dropped like a
-        // stale one, so it cannot stay on top and refuse every later press.
-        if let Err(e) = self
-            .judged_run(entry.inverse_ops(), &OpOrigin::User, replay_all)
-            .await
-        {
-            if e.downcast_ref::<holon_core::shape_gate::ShapeRefused>()
-                .is_none()
-            {
-                return Err(anyhow::anyhow!("undo refused: {e}"));
-            }
-            self.undo_stack.write().await.drop_undo();
-            self.persist().await?;
-            tracing::error!("undo: dropped shape-refused entry ({e})");
-            return Ok(UndoOutcome::StaleDropped {
-                reason: e.to_string(),
-            });
-        }
-        // Fail-loud (CLAUDE.md): the entry is consumed either way — a stale-top
-        // poison entry must not be re-attempted — but if the inverse replay
-        // proved no observable change, report `NoChange` so the caller never
-        // claims "undone" for a no-op press (BugFunnel 2026-07-13 undo row).
-        self.undo_stack.write().await.commit_undo(opposites);
-        self.persist().await?;
-        if vacuous {
-            tracing::warn!("undo: inverse replay produced no observable change (no-op entry)");
-            return Ok(UndoOutcome::NoChange);
-        }
-        Ok(UndoOutcome::Applied)
+        self.take_step(HistoryLeg::Undo, entry).await
     }
 
     async fn redo(&self) -> Result<UndoOutcome> {
@@ -5175,57 +5249,7 @@ impl OperationEngine for DispatchingOperationEngine {
             }
         };
 
-        if let Some(reason) = self.check_stale(&entry.redo_precondition).await? {
-            self.undo_stack.write().await.drop_redo();
-            self.persist().await?;
-            tracing::error!("redo: dropped stale entry ({reason})");
-            return Ok(UndoOutcome::StaleDropped { reason });
-        }
-
-        let mut vacuous = true;
-        // Symmetric partial-failure discipline (Inc1): a composite redo replays
-        // N forwards in order; the first failure stops and names its index.
-        let mut opposites = Vec::new();
-        let forward_count = entry.ops().len();
-        let replay_all = async {
-            for (idx, op) in entry.ops().iter().enumerate() {
-                let replayed = self.replay(op, &mut opposites).await.map_err(|e| {
-                    anyhow::anyhow!(
-                        "redo: composite forward op {idx} of {forward_count} ('{}' on '{}') \
-                         failed — stopping (partial redo, earlier ops already applied): {e}",
-                        op.op_name,
-                        op.entity_name
-                    )
-                })?;
-                vacuous &= Self::changes_are_vacuous(&replayed);
-            }
-            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-        };
-        // A step the shape gate refuses wrote nothing; it is dropped like a
-        // stale one, so it cannot stay on top and refuse every later press.
-        if let Err(e) = self
-            .judged_run(entry.ops(), &OpOrigin::User, replay_all)
-            .await
-        {
-            if e.downcast_ref::<holon_core::shape_gate::ShapeRefused>()
-                .is_none()
-            {
-                return Err(anyhow::anyhow!("redo refused: {e}"));
-            }
-            self.undo_stack.write().await.drop_redo();
-            self.persist().await?;
-            tracing::error!("redo: dropped shape-refused entry ({e})");
-            return Ok(UndoOutcome::StaleDropped {
-                reason: e.to_string(),
-            });
-        }
-        self.undo_stack.write().await.commit_redo(opposites);
-        self.persist().await?;
-        if vacuous {
-            tracing::warn!("redo: forward replay produced no observable change (no-op entry)");
-            return Ok(UndoOutcome::NoChange);
-        }
-        Ok(UndoOutcome::Applied)
+        self.take_step(HistoryLeg::Redo, entry).await
     }
 
     async fn can_undo(&self) -> bool {
@@ -5749,6 +5773,163 @@ mod instantiate_template_tests {
         );
     }
 
+    /// The reason of an undo that drops its step.
+    async fn dropped(engine: &BackendEngine) -> String {
+        let outcome = engine.undo().await.expect("a failed step is an outcome");
+        let UndoOutcome::StaleDropped { reason } = outcome else {
+            panic!("expected the step dropped, got {outcome:?}");
+        };
+        reason
+    }
+
+    /// Where a drawn step fails.
+    #[derive(Clone, Copy, Debug)]
+    enum Failure {
+        /// The shape gate refuses the step before its first part.
+        Refused,
+        /// The part itself fails, after the parts before it.
+        AtPart,
+    }
+
+    /// The parts of a step, and the part that fails.
+    type DrawnStep = (usize, Option<(usize, Failure)>);
+
+    fn drawn_steps() -> impl proptest::strategy::Strategy<Value = Vec<DrawnStep>> {
+        use proptest::prelude::*;
+        let failure = proptest::sample::select(vec![Failure::Refused, Failure::AtPart]);
+        let step = (1usize..=4).prop_flat_map(move |parts| {
+            (
+                Just(parts),
+                proptest::option::of((0..parts, failure.clone())),
+            )
+        });
+        proptest::collection::vec(step, 1..=4)
+    }
+
+    /// Presses undo (or redo) through `steps` and once more. Each step fails
+    /// as drawn, leaves its list with a notice of both halves, and the press
+    /// after it takes the next step.
+    async fn press_through(leg: HistoryLeg, steps: &[DrawnStep]) {
+        let engine = block_engine().await;
+        let id = |k: usize, i: usize| format!("block:s{k}-{i}");
+        let create = |id: String| {
+            let params = [
+                ("id".to_string(), Value::String(id.clone())),
+                ("content".to_string(), Value::String(id)),
+                (
+                    "parent_id".to_string(),
+                    EntityUri::no_parent().to_string().into(),
+                ),
+            ];
+            Operation::from_params(EntityName::new("block"), "create", "create", params)
+        };
+        for (k, &(parts, failure)) in steps.iter().enumerate() {
+            for i in 0..parts {
+                let params = create(id(k, i)).params;
+                let params: StorageEntity =
+                    params.into_iter().map(|(k, v)| (Arc::from(k), v)).collect();
+                engine
+                    .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::Sync)
+                    .await
+                    .expect("create a block");
+            }
+            let mut ops: Vec<Operation> = (0..parts).map(|i| create(id(k, i))).collect();
+            let mut inverse_ops: Vec<Operation> = (0..parts)
+                .map(|i| id_op("block", "delete", &id(k, i)))
+                .collect();
+            let replayed = match leg {
+                HistoryLeg::Undo => &mut inverse_ops,
+                HistoryLeg::Redo => &mut ops,
+            };
+            match failure {
+                Some((at, Failure::Refused)) => {
+                    replayed[at] = Operation::new("block", "delete", "Delete", HashMap::new());
+                }
+                Some((at, Failure::AtPart)) => {
+                    replayed[at] =
+                        Operation::new("block", "rewrite_link_resolution", "", HashMap::new());
+                }
+                None => {}
+            }
+            let entry = UndoEntry::of_ops(
+                ops,
+                inverse_ops,
+                OpOrigin::User,
+                0,
+                Precondition::default(),
+                Precondition::default(),
+            );
+            engine.push_undo_entry_for_test(entry).await;
+        }
+        let mut order: Vec<usize> = (0..steps.len()).rev().collect();
+        if let HistoryLeg::Redo = leg {
+            for _ in steps {
+                assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::Applied);
+            }
+            order.reverse();
+        }
+        for k in order {
+            let (parts, failure) = steps[k];
+            let outcome = match leg {
+                HistoryLeg::Undo => engine.undo().await,
+                HistoryLeg::Redo => engine.redo().await,
+            }
+            .unwrap_or_else(|e| panic!("step {k} of {steps:?} gives an error: {e:#}"));
+            let done = match failure {
+                None => parts,
+                Some((at, Failure::AtPart)) => at,
+                Some((_, Failure::Refused)) => 0,
+            };
+            for i in 0..parts {
+                let there = ids_present(&engine, &[&id(k, i)]).await == 1;
+                let replayed = there == matches!(leg, HistoryLeg::Redo);
+                assert_eq!(replayed, i < done, "part {i} of step {k} of {steps:?}");
+            }
+            match (failure, outcome) {
+                (None, UndoOutcome::Applied) => {}
+                (Some(_), UndoOutcome::StaleDropped { reason }) => {
+                    let past = leg.past();
+                    let words = if done == 0 {
+                        format!("no part of it was {past}")
+                    } else {
+                        format!("; not {past}: ")
+                    };
+                    assert!(reason.contains(&words), "step {k} of {steps:?}: {reason}");
+                }
+                (_, other) => panic!("step {k} of {steps:?} gives {other:?}"),
+            }
+        }
+        let last = match leg {
+            HistoryLeg::Undo => engine.undo().await,
+            HistoryLeg::Redo => engine.redo().await,
+        };
+        assert_eq!(last.expect("one more press"), UndoOutcome::Empty);
+    }
+
+    /// The fixed steps hold each failure at the first, a middle and the last
+    /// part, above a step that runs.
+    #[test]
+    fn a_failing_step_leaves_its_list_and_the_next_press_takes_the_next_step() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        for leg in [HistoryLeg::Undo, HistoryLeg::Redo] {
+            for failure in [Failure::Refused, Failure::AtPart] {
+                for at in 0..3 {
+                    let failing = (3, Some((at, failure)));
+                    runtime.block_on(press_through(leg, &[(1, None), failing, (1, None)]));
+                }
+            }
+        }
+        let config = proptest::test_runner::Config {
+            cases: 24,
+            failure_persistence: None,
+            ..Default::default()
+        };
+        proptest::proptest!(config, |(steps in drawn_steps(), redo: bool)| {
+            let leg = if redo { HistoryLeg::Redo } else { HistoryLeg::Undo };
+            runtime.block_on(press_through(leg, &steps));
+        });
+    }
+
     /// Amendment 2: a composite undo that fails PART-WAY through its inverses
     /// stops loud and names the failing inverse index (never a silent
     /// half-undo). Forced with a hand-crafted entry because the SQL
@@ -5791,14 +5972,10 @@ mod instantiate_template_tests {
         };
         engine.push_undo_entry_for_test(entry).await;
 
-        let err = engine
-            .undo()
-            .await
-            .expect_err("a mid-inverse failure must surface, not be swallowed");
-        let msg = format!("{err:#}");
+        let msg = dropped(&engine).await;
         assert!(
-            msg.contains("composite inverse op 1"),
-            "error must name the failing inverse index (1): {msg}"
+            msg.contains("undone: \"Delete\"; not undone: \"Rewrite Link Resolution\""),
+            "the notice must name both halves: {msg}"
         );
         assert!(
             msg.contains("missing 'from' parameter"),
@@ -5840,8 +6017,8 @@ mod instantiate_template_tests {
         };
         engine.push_undo_entry_for_test(entry).await;
 
-        let err = engine.undo().await.expect_err("the undo is refused");
-        let msg = format!("{err:#}");
+        let msg = dropped(&engine).await;
+        assert!(msg.contains("no part of it was undone"), "{msg}");
         assert!(msg.contains("could not be simulated"), "{msg}");
         assert_eq!(
             ids_present(&engine, &["block:keep"]).await,

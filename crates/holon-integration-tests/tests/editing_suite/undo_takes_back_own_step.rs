@@ -18,7 +18,7 @@ use holon_loro::DocScope;
 use holon_loro::loro_backend::LoroBackend;
 use proptest::prelude::*;
 
-async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
+async fn backend(app: &TestEnvironment) -> LoroBackend {
     let store = app.loro_doc_store().expect("a Loro session");
     let doc = store
         .read()
@@ -26,13 +26,15 @@ async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
         .get_doc(DocScope::Global)
         .await
         .expect("global doc");
-    let block = LoroBackend::from_document(doc, Arc::new(holon_api::SystemClock))
-        .get_block(id)
-        .await;
-    match block {
+    LoroBackend::from_document(doc, Arc::new(holon_api::SystemClock))
+}
+
+async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
+    match backend(app).await.get_block(id).await {
         Ok(block) => Some(Doc::new(
             block.parent_id.to_string(),
             block.content.clone(),
+            block.collapsed,
             &block.properties,
         )),
         Err(ApiError::BlockNotFound { .. }) => None,
@@ -79,6 +81,63 @@ fn a_fold_does_not_stop_the_undo_of_the_text_before_it_with_loro() {
         type_fold_undo(app.engine(), read).await
     });
     assert_eq!(presses.len(), 2, "with Loro:\n{}", presses.join("\n"));
+}
+
+/// The typed fields read "not set" and `false` (or null) as one value, so the
+/// shared property cannot tell them apart; the document can. Fixed cases: the
+/// values before a write of the three fields are a closed set.
+#[test]
+fn undo_puts_back_what_the_document_held_before_a_typed_field_was_written() {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    runtime.clone().block_on(async {
+        let app = TestEnvironment::new(runtime.clone()).expect("environment");
+        app.start_app(true).await.expect("start_app");
+        create_blocks(app.engine(), "block:journals").await;
+        let held = async |field: &str| {
+            let read = backend(&app).await.stored_property(BLOCK, field).await;
+            read.expect("read the document")
+        };
+        for (field, on, off) in [
+            ("collapsed", Value::Boolean(true), Value::Boolean(false)),
+            ("widget_only", Value::Boolean(true), Value::Boolean(false)),
+            ("block_type", "person".into(), Value::Null),
+        ] {
+            let writes = [on.clone(), off, on];
+            let mut before = Vec::new();
+            for value in &writes {
+                before.push(held(field).await);
+                let params = [("id", BLOCK.into()), ("field", field.into())]
+                    .into_iter()
+                    .chain([("value", value.clone())])
+                    .map(|(k, v)| (k.into(), v))
+                    .collect();
+                app.engine()
+                    .execute_operation(
+                        &EntityName::new("block"),
+                        "set_field",
+                        params,
+                        OpOrigin::User,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{field} = {value:?}: {e:#}"));
+            }
+            assert_eq!(before[0], None, "{field} is not set at the start");
+            for (k, before) in before.iter().enumerate().rev() {
+                assert_eq!(
+                    app.engine().undo().await.expect("undo"),
+                    UndoOutcome::Applied
+                );
+                assert_eq!(&held(field).await, before, "{field} before write {k}");
+            }
+            for value in writes {
+                assert_eq!(
+                    app.engine().redo().await.expect("redo"),
+                    UndoOutcome::Applied
+                );
+                assert_eq!(held(field).await, Some(value), "{field} after a redo");
+            }
+        }
+    });
 }
 
 /// The row lags behind the document for a few milliseconds, so the drawn cases

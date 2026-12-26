@@ -13,12 +13,16 @@ use holon::api::operation_engine::DispatchingOperationEngine;
 use holon::api::operation_engine::OperationEngine;
 use holon_api::EntityName;
 use holon_api::OpOrigin;
+use holon_api::Operation;
 use holon_api::OperationDescriptor;
 use holon_api::UndoOutcome;
 use holon_api::Value;
 use holon_core::OperationProvider;
 use holon_core::OperationResult;
+use holon_core::Precondition;
 use holon_core::Result as DatasourceResult;
+use holon_core::UndoEntry;
+use holon_core::UndoStack;
 use holon_core::UndoStateReader;
 use holon_core::UndoStore;
 use holon_core::storage::types::StorageEntity;
@@ -473,6 +477,53 @@ async fn a_restart_discards_the_journal_and_counts_what_it_dropped() {
         "a discarded journal reports an empty stack, not a stale drop"
     );
     assert_eq!(replay_count(&fx.log), 0, "nothing may be replayed");
+}
+
+/// A fold step whose inverse cannot run (no precondition, and a removal as the
+/// value) is discarded like every other, however many lie on top. Fixed case:
+/// the stored list is read whole or not at all, so its length is the only
+/// input.
+#[tokio::test]
+async fn a_restart_discards_stored_fold_steps_and_the_next_edit_is_undone() {
+    for steps in [1, 3] {
+        let fx = fixture().await;
+        fx.reader.set(BLOCK_ID, FIELD, NEW);
+        let mut stored = UndoStack::default();
+        for _ in 0..steps {
+            let fold = |value: Value| {
+                let params = [
+                    ("id".to_string(), Value::from(BLOCK_ID)),
+                    ("field".to_string(), Value::from("collapsed")),
+                    ("value".to_string(), value),
+                ];
+                Operation::from_params(EntityName::new("block"), "set_field", "", params)
+            };
+            let group = stored.next_group_id();
+            stored.push(UndoEntry::of_ops(
+                vec![fold(true.into())],
+                vec![fold(Value::REMOVED)],
+                OpOrigin::User,
+                group,
+                Precondition::default(),
+                Precondition::default(),
+            ));
+        }
+        let json = serde_json::to_string(&stored).expect("the list as JSON");
+        fx.store.save(&json, 1).await.expect("store the list");
+
+        let engine = DispatchingOperationEngine::new_persistent(
+            fx.dispatcher.clone(),
+            fx.reader.clone(),
+            fx.store.clone(),
+            Arc::new(holon_api::SystemClock),
+        )
+        .await
+        .expect("the next start");
+        assert_eq!(engine.discarded_at_boot(), steps);
+        execute_edit(&engine, OpOrigin::User).await;
+        assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::Applied);
+        assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::Empty);
+    }
 }
 
 /// And a SECOND restart discards nothing, because the first one overwrote the

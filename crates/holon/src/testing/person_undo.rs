@@ -43,13 +43,16 @@ pub enum Step {
     Note(Value),
     /// The person moves the block, possibly to the parent it already has.
     Move(&'static str),
-    /// An agent's edit writes a parent, a title, a state, the property, or
-    /// several of them.
+    /// The person folds the line, or unfolds it, possibly as it already is.
+    Fold(bool),
+    /// An agent's edit writes a parent, a title, a state, the property, the
+    /// fold, or several of them.
     AgentEdit {
         parent: Option<&'static str>,
         title: Option<&'static str>,
         state: Option<&'static str>,
         note: Option<Value>,
+        fold: Option<bool>,
     },
     Undo,
     Redo,
@@ -114,17 +117,20 @@ fn step() -> impl Strategy<Value = Step> {
         1 => text().prop_map(Step::Paste),
         4 => note().prop_map(Step::Note),
         3 => parent().prop_map(Step::Move),
+        4 => any::<bool>().prop_map(Step::Fold),
         3 => (
             proptest::option::of(parent()),
             proptest::option::of(text()),
             proptest::option::of(keyword()),
             proptest::option::of(note()),
+            proptest::option::of(any::<bool>()),
         )
-            .prop_map(|(parent, title, state, note)| Step::AgentEdit {
+            .prop_map(|(parent, title, state, note, fold)| Step::AgentEdit {
                 parent,
                 title,
                 state,
                 note,
+                fold,
             }),
         5 => Just(Step::Undo),
         2 => Just(Step::Redo),
@@ -137,6 +143,7 @@ enum Field {
     Content,
     State,
     Note,
+    Collapsed,
 }
 
 impl Field {
@@ -146,6 +153,7 @@ impl Field {
             Field::Content => "content",
             Field::State => "task_state",
             Field::Note => "Probe",
+            Field::Collapsed => "collapsed",
         }
     }
 }
@@ -157,10 +165,16 @@ pub struct Doc {
     content: Value,
     state: Value,
     note: Value,
+    collapsed: Value,
 }
 
 impl Doc {
-    pub fn new(parent: String, content: String, properties: &HashMap<String, Value>) -> Self {
+    pub fn new(
+        parent: String,
+        content: String,
+        collapsed: bool,
+        properties: &HashMap<String, Value>,
+    ) -> Self {
         let property = |field: Field| {
             let value = properties.get(field.name()).cloned();
             shown(value.unwrap_or(Value::REMOVED))
@@ -170,6 +184,7 @@ impl Doc {
             content: Value::String(content),
             state: property(Field::State),
             note: property(Field::Note),
+            collapsed: Value::Boolean(collapsed),
         }
     }
 
@@ -179,6 +194,7 @@ impl Doc {
             Field::Content => &mut self.content,
             Field::State => &mut self.state,
             Field::Note => &mut self.note,
+            Field::Collapsed => &mut self.collapsed,
         }
     }
 }
@@ -204,8 +220,11 @@ impl Model {
     /// Writes the field and gives the value before it.
     fn write(&mut self, field: Field, after: Value) -> Value {
         let before = std::mem::replace(self.doc.at(field), after.clone());
-        if before != after && matches!(field, Field::Parent | Field::Content) {
-            let text = |value: &Value| value.as_string_owned().expect("a column of text");
+        if before != after && matches!(field, Field::Parent | Field::Content | Field::Collapsed) {
+            let text = |value: &Value| match value {
+                Value::Boolean(flag) => flag.to_string(),
+                value => value.as_string_owned().expect("a column of text"),
+            };
             self.history
                 .push([field.name().into(), text(&before), text(&after)]);
         }
@@ -335,7 +354,7 @@ async fn set(engine: &BackendEngine, field: Field, value: Value, origin: OpOrigi
 /// The block as its SQL row holds it, `None` before the row exists.
 pub async fn projected(engine: &BackendEngine) -> Option<Doc> {
     let sql = format!(
-        "SELECT parent_id, content, properties, property_kinds FROM {BLOCK_WRITE_TABLE} \
+        "SELECT parent_id, content, collapsed, properties, property_kinds FROM {BLOCK_WRITE_TABLE} \
          WHERE id = '{BLOCK}'"
     );
     let rows = engine
@@ -351,6 +370,10 @@ pub async fn projected(engine: &BackendEngine) -> Option<Doc> {
     Some(Doc::new(
         text("parent_id").expect("a parent"),
         text("content").expect("text"),
+        match row.get("collapsed") {
+            Some(Value::Integer(flag @ (0 | 1))) => *flag == 1,
+            other => panic!("collapsed is no flag: {other:?}"),
+        },
         properties,
     ))
 }
@@ -380,8 +403,7 @@ pub async fn type_fold_undo(engine: &BackendEngine, read: impl AsyncFn() -> Doc)
     let start = read().await.content;
     let typed = Value::from(format!("{}x", start.as_string().expect("text")));
     set(engine, Field::Content, typed, OpOrigin::User).await;
-    let fold = [("field", "collapsed".into()), ("value", true.into())];
-    write(engine, "set_field", &fold, OpOrigin::User).await;
+    set(engine, Field::Collapsed, true.into(), OpOrigin::User).await;
     let mut presses = Vec::new();
     while presses.len() < 4 && read().await.content != start {
         let answer = engine.undo().await;
@@ -443,17 +465,24 @@ pub async fn undo_takes_back_own_steps(
                 model.person_writes(Field::Parent, (*parent).into(), None);
                 None
             }
+            Step::Fold(fold) => {
+                set(engine, Field::Collapsed, (*fold).into(), OpOrigin::User).await;
+                model.person_writes(Field::Collapsed, (*fold).into(), None);
+                None
+            }
             Step::AgentEdit {
                 parent,
                 title,
                 state,
                 note,
+                fold,
             } => {
                 for (field, value) in [
                     (Field::Parent, parent.map(Value::from)),
                     (Field::Content, title.map(Value::from)),
                     (Field::State, state.map(Value::from)),
                     (Field::Note, note.clone()),
+                    (Field::Collapsed, fold.map(Value::from)),
                 ] {
                     if let Some(value) = value {
                         let agent = OpOrigin::Agent {
@@ -503,6 +532,7 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
         title: None,
         state: Some(state),
         note: None,
+        fold: None,
     };
     let mut examples = vec![
         (
@@ -541,6 +571,40 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
             .flat_map(|_| [Step::Move(PARENTS[1]), Step::Undo, Step::Redo, Step::Undo])
             .collect(),
     ));
+    let there_and_back = || {
+        std::iter::repeat_n(Step::Undo, 4)
+            .chain(std::iter::repeat_n(Step::Redo, 4))
+            .chain(std::iter::repeat_n(Step::Undo, 4))
+    };
+    examples.push((
+        "fold, unfold and fold again after a letter, there and back".into(),
+        [
+            Step::Type('a'),
+            Step::Fold(true),
+            Step::Fold(false),
+            Step::Fold(true),
+        ]
+        .into_iter()
+        .chain(there_and_back())
+        .collect(),
+    ));
+    let agent_fold = |fold| Step::AgentEdit {
+        parent: None,
+        title: None,
+        state: None,
+        note: None,
+        fold: Some(fold),
+    };
+    examples.push((
+        "an agent unfolds the line that the person folded".into(),
+        vec![
+            Step::Type('a'),
+            Step::Fold(true),
+            agent_fold(false),
+            Step::Undo,
+            Step::Undo,
+        ],
+    ));
     examples.push((
         "2.0 over 2 is a step".into(),
         vec![
@@ -572,6 +636,7 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
                 title: Some("water"),
                 state: None,
                 note: None,
+                fold: None,
             },
             Step::Type('b'),
             Step::Undo,
