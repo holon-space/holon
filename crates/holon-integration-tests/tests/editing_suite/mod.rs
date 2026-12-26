@@ -8,6 +8,7 @@ mod empty_question_loro_arm;
 mod merge_blocks_pbt;
 mod multiline_property_write_boundary;
 mod outside_write_while_keys_wait;
+mod redo_of_a_split_on_two_devices;
 mod schedule_boundary_observables;
 mod split_block_content_pbt;
 mod split_undo_redo_reconcile;
