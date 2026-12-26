@@ -140,16 +140,25 @@ fn styled_offset_to_buffer_offset(styled_byte_offset: usize) -> usize {
     styled_byte_offset
 }
 
+/// The byte offset of the painted text nearest to `position`: behind a line its
+/// end, in the padding above or below the text the letter in that column. An
+/// editor that was open before keeps its old caret, so a click must name one.
+/// The bottom edge itself lies in no line.
+fn nearest_offset(layout: &gpui::TextLayout, mut position: gpui::Point<gpui::Pixels>) -> usize {
+    let text = layout.bounds();
+    position.y = position.y.clamp(text.top(), text.bottom() - px(1.0));
+    match layout.index_for_position(position) {
+        Ok(offset) | Err(offset) => offset,
+    }
+}
+
 /// Plain (mark-less) content whose click focuses the block AND seeds the caret
 /// at the clicked offset.
 ///
 /// Renders the content as a `StyledText` (no highlights — visually identical to
 /// `static_inner`'s metrics) so we can clone its `TextLayout` and hit-test the
-/// mouse-down position. A click inside the glyphs arms
-/// `set_focus_with_caret(block, offset)`; a click past the glyphs (where
-/// `TextLayout::index_for_position` returns `Err`) falls back to plain
-/// `set_focus` — a disclosed degradation (caret defaults to end-of-text), never
-/// a fabricated offset.
+/// mouse-down position. A click past the glyphs seeds the caret at the
+/// [`nearest_offset`].
 fn plain_caret_click(
     el_id: &str,
     content: &str,
@@ -173,12 +182,11 @@ fn plain_caret_click(
         .child(styled)
         .on_mouse_down(
             MouseButton::Left,
-            move |ev: &MouseDownEvent, _window, _cx| match layout.index_for_position(ev.position) {
-                Ok(byte_offset) => services.set_focus_with_caret(
+            move |ev: &MouseDownEvent, _window, _cx| {
+                services.set_focus_with_caret(
                     block.clone(),
-                    styled_offset_to_buffer_offset(byte_offset),
-                ),
-                Err(_) => services.set_focus(Some(block.clone())),
+                    styled_offset_to_buffer_offset(nearest_offset(&layout, ev.position)),
+                );
             },
         )
         .into_any_element()
@@ -245,10 +253,10 @@ fn styled_run_render(
             MouseButton::Left,
             move |ev: &MouseDownEvent, _window, cx| {
                 let Ok(byte_offset) = layout.index_for_position(ev.position) else {
-                    // Click past the glyphs: plain focus, caret defaults to
-                    // end-of-text (disclosed degradation, never a fabricated
-                    // offset).
-                    services.set_focus(Some(block.clone()));
+                    services.set_focus_with_caret(
+                        block.clone(),
+                        styled_offset_to_buffer_offset(nearest_offset(&layout, ev.position)),
+                    );
                     return;
                 };
                 let action = link_click_action(

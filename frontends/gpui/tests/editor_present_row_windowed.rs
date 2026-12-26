@@ -853,6 +853,14 @@ impl Probe<'_> {
         }
     }
 
+    /// The caret at `at` of `row` after the click of `case`. A click behind the
+    /// text has put it at the end already.
+    fn caret_after_click(&self, case: &Case, shown: &str, row: &Row, at: At) {
+        if (case.click, at) != (Click::Behind, At::End) {
+            self.caret_to(anchors(shown, row, at, end_word(row))[0]);
+        }
+    }
+
     fn settle_all(&self) {
         self.win.settle();
         self.win.runtime.block_on(self.win.env.settle());
@@ -1037,7 +1045,7 @@ impl Probe<'_> {
                 self.click(id, case);
                 self.check_shown(id, &w_start, "at the click")?;
                 if let Some(at) = case.action.place() {
-                    self.caret_to(anchors(&w_start, &case.start, at, end_word(&case.start))[0]);
+                    self.caret_after_click(case, &w_start, &case.start, at);
                 }
                 match case.action {
                     Action::ReplaceHeld(_) => self.select_two(),
@@ -1069,7 +1077,7 @@ impl Probe<'_> {
                 self.click(id, case);
                 self.check_shown(id, &w_start, "at the click")?;
                 let at = case.action.place().expect("normalized: a key between keys");
-                self.caret_to(anchors(&w_start, &case.start, at, end_word(&case.start))[0]);
+                self.caret_after_click(case, &w_start, &case.start, at);
                 self.key("x");
                 self.change(id, case, &present);
                 match case.action {
@@ -1126,7 +1134,7 @@ impl Probe<'_> {
             | Action::KeyThenLeave(at) => {
                 let at_caret = match case.moment {
                     Moment::BeforeClick => {
-                        self.caret_to(anchors(&w_now, &present, at, end_word(&present))[0]);
+                        self.caret_after_click(case, &w_now, &present, at);
                         &present
                     }
                     Moment::Open | Moment::BetweenKeys => &case.start,
@@ -1947,6 +1955,15 @@ fn fixed_place_cases() -> Vec<Case> {
             ),
             case(plain("DONE"), Never, Nothing, Open, Erase(At::InFirst)),
             case(plain(""), Opened, Text, BeforeClick, Erase(At::InRest)),
+            // The caret stood at the start when the person left the line.
+            behind(case(
+                plain("TODO"),
+                Opened,
+                Nothing,
+                BeforeClick,
+                Paste(At::End),
+            )),
+            behind(case(plain(""), Never, All, BeforeClick, Split(At::End))),
             case(plain("TODO"), Never, Marks, Open, Paste(At::InRest)),
             case(plain(""), Never, Slash, Open, Replace(At::InRest)),
             behind(case(
