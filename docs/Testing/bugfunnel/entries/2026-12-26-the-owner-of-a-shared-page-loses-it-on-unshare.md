@@ -4,7 +4,7 @@ date: 2026-12-26
 gap: COVERAGE
 secondary: null
 model: UNMODELLED
-status: OPEN
+status: PARTIAL
 summary: >-
   The owner of a shared page who stops the sharing loses the page and all its
   lines on the own device, without a notice.
@@ -23,6 +23,20 @@ it unregisters that document, deletes the mount, the rows and the snapshot.
 Nothing puts the lines back into the main document, and the disclosure is
 `None` for an owner who unshares.
 
+The same end had a second class of fault, found while the order of its steps was
+tested: a reader asks "is the line in the main document?" and "is it in a
+share?" without one guard over both questions. When the lines move home between
+the two, both answers are no, and the reader takes the page for gone. Four
+places asked so:
+- `create_entities` (`crates/holon-loro/src/block_cell_registry.rs`): the
+  ingest makes the line a second time.
+- `get_all_blocks` (`crates/holon-loro/src/loro_backend.rs`): the walk has the
+  page zero times.
+- `project_pass` (`crates/holon-loro/src/loro_sync_controller.rs`): the full
+  walk deletes the rows of the whole page; the next pass writes them again.
+- The lookup of a write (`resolve_write_target_sync` in `loro_backend.rs`): the
+  writer gets "Block not found".
+
 ## Missing piece
 - COVERAGE litmus: no transition sequence of the keystone reaches the state,
   because the catalog has no `unshare`.
@@ -30,10 +44,29 @@ Nothing puts the lines back into the main document, and the disclosure is
   because the reference keeps the owner's lines.
 - The one test of an owner's `unshare`,
   `unshare_tears_down_share_and_prevents_resurrection`, asserted the loss.
-- Model litmus: no `Models:` line names `unshare` or `teardown_share`.
+- No test asked a reader or a writer anything while a share ended, so no order
+  of the two questions and the move was ever drawn or forced.
+- No test looked at the documents after a guest's `unshare`, or paired a vault
+  after its owner had unshared.
+- Model litmus: no `Models:` line named `unshare` or `teardown_share`.
   `ShareStopWorkers.tla` models the stop of a session, not the end of a share.
 
 ## Remedy
-Open. `an_owner_who_unshares_keeps_the_page` (in-crate property test) states the
-expected result; the spec candidate is the order of the steps of `unshare`
-(end of the network, copy, close, save, delete of the share's file).
+- An owner's `unshare` copies the lines into the main document in one write
+  batch with the delete of the mount (`unshare_as_owner`,
+  `loro_share_backend/owner_unshare.rs`). A guest's `unshare` is unchanged.
+- The four places have one answer to both questions: three hold the main
+  document's guard over them, and `project_pass` reads the shares again after
+  the rows.
+- `an_owner_who_unshares_keeps_the_page` compares the whole main document before
+  and after; `the_page_has_one_home_before` (`at_each_step.rs`) holds the end at
+  each step against writers, readers and a restart; `beside_the_owners_end.rs`
+  covers the guest and the pairing.
+- `docs/Testing/ModelChecking/ShareEndKeeps.tla` models the order of the steps
+  and the two questions; `ShareEndKeeps_twoquestions.cfg` is red with the guard
+  taken out.
+- Open: the end is refused while the page's file is held, and a share without a
+  recorded role ends like the owner's. The spec has both rules.
+- Open: the keystone transition for an owner's `unshare`.
+- Open: the incremental path of `project_pass` (`registered_share_rows`) asks in
+  the same order, for a page shared and unshared within one pass.
