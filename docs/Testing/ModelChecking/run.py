@@ -516,6 +516,8 @@ WORK_RUNTIME = {
         "NeverRoundUnreachable": ("PROPERTY", True, "witness of UnreachableTracksRound and LagShown"),
         "NeverRoundRefused": ("PROPERTY", True, "witness: the action RoundRefused occurs"),
         "NeverCut": ("PROPERTY", True, "witness: the action Cut occurs"),
+        "NeverSave": ("PROPERTY", True, "witness: the action Save occurs"),
+        "NeverLosesImport": ("PROPERTY", True, "witness of LedgerTrue and CutWithinDevices"),
         "NeverStop": ("PROPERTY", True, "witness: the action Stop occurs"),
         "NeverStopped": ("PROPERTY", True, "witness: the action Stopped occurs"),
         "NeverKill": ("PROPERTY", True, "witness: the action Kill occurs"),
@@ -573,6 +575,10 @@ WORK_RUNTIME = {
     "PairedSync_owndial": {
         "UnreachableTracksRound": ("INVARIANT", True, "planted bug: only the own dial clears the failure mark"),
         "NoStaleNoticeWhenCalm": ("INVARIANT", True, "planted bug: only the own dial clears the failure mark"),
+    },
+    "PairedSync_unsaved": {
+        "LedgerTrue": ("INVARIANT", True, "planted bug: a device tells a peer a version that is not on its own disk"),
+        "CutWithinDevices": ("INVARIANT", True, "planted bug: a device tells a peer a version that is not on its own disk"),
     },
     "PairedSync_pingpong": {
         "RoundsEnd": ("PROPERTY", True, "planted bug: a device that served a round dials back"),

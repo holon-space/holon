@@ -23,6 +23,8 @@
 (*   "servedsync" - a served round also counts as the own round of the     *)
 (*                  device that served, before the answer has arrived      *)
 (*   "pingpong"   - a device that served a round dials back                *)
+(*   "unsaved"    - a device tells a peer the version of its document, not *)
+(*                  the version that is on its own disk                    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -33,20 +35,21 @@ CONSTANTS Design, Devices, Owner,
 ASSUME /\ Design \in {"good", "echo", "swapround", "swapserve", "stopleak",
                       "noledger", "reachedonly", "lateenroll", "latelist", "quietfail",
                       "nostart", "noresume", "clearearly", "owndial",
-                      "servedsync", "pingpong"}
+                      "servedsync", "pingpong", "unsaved"}
        /\ Owner \in Devices
        /\ MaxEdits \in Nat
        /\ MaxEvents \in Nat
 
 VARIABLES
     \* On disk, survive a restart.
-    have,       \* have[d][e]: the number of e's edits in d's document
+    saved,      \* saved[d][e]: the number of e's edits in d's document on disk
     cut,        \* cut[d]: the version up to which d has cut its history
     ledger,     \* ledger[d][p]: [on, v], the version d knows p to have
     list,       \* list[d]: the peers in d's device list (the place Enrolled)
     swap,       \* swap[d]: "unpaired", "swapping" (the marker is set), "done"
     staged,     \* staged[d]: the owner's document that the swap puts in place
-    \* In the process, empty after a restart.
+    \* In the process. After a restart `have` is `saved`, the others are empty.
+    have,       \* have[d][e]: the number of e's edits in d's document
     phase,      \* phase[d]: "running", "stopping", "stopped"
     pending,    \* pending[d]: an edit waits for the debounced adapter
     seq,        \* seq[d]: the register LocalCommit
@@ -56,13 +59,15 @@ VARIABLES
     mark,       \* mark[d][p]: the failure mark of (Round, p) at d
     last,       \* last[d][p]: history variable, d's last round with p, dialled or
                 \* served, found p unreachable
+    lost,       \* lost[d]: history variable, a kill took an import of d, and no
+                \* round that d dialled has succeeded since
     \* The environment.
     up,         \* the devices reach each other
     budget      \* the environment steps already used
 
-disk == <<have, cut, ledger, list, swap, staged>>
+disk == <<saved, cut, ledger, list, swap, staged>>
 net == <<pending, seq, resume, synced, flight, mark, last>>
-vars == <<disk, phase, net, up, budget>>
+vars == <<disk, have, lost, phase, net, up, budget>>
 
 Zero == [e \in Devices |-> 0]
 Leq(v, w) == \A e \in Devices : v[e] <= w[e]
@@ -71,7 +76,8 @@ Max(x, y) == IF x >= y THEN x ELSE y
 Join(v, w) == [e \in Devices |-> Max(v[e], w[e])]
 
 NoSync == [on |-> Design = "nostart", seq |-> 0, resume |-> 0]
-NoFlight == [at |-> "idle", seq |-> 0, resume |-> 0, doc |-> Zero]
+NoFlight == [at |-> "idle", seq |-> 0, resume |-> 0, doc |-> Zero,
+             says |-> Zero]
 NoMark == [kind |-> "none", seq |-> 0, resume |-> 0]
 NoRow == [on |-> FALSE, v |-> Zero]
 
@@ -79,6 +85,7 @@ PerPeer(x) == [d \in Devices |-> [p \in Devices |-> x]]
 
 Init ==
     /\ have = [d \in Devices |-> Zero]
+    /\ saved = [d \in Devices |-> Zero]
     /\ cut = [d \in Devices |-> Zero]
     /\ ledger = PerPeer(NoRow)
     /\ list = [d \in Devices |-> {}]
@@ -92,6 +99,7 @@ Init ==
     /\ flight = PerPeer(NoFlight)
     /\ mark = PerPeer(NoMark)
     /\ last = PerPeer(FALSE)
+    /\ lost = [d \in Devices |-> FALSE]
     /\ up = TRUE
     /\ budget = [edits |-> 0, events |-> 0]
 
@@ -116,7 +124,7 @@ Enroll(d, p) ==
     /\ d # Owner => swap[d] # "unpaired"
     /\ list' = [list EXCEPT ![d] = @ \cup {p}]
     /\ ledger' = [ledger EXCEPT ![d][p] = NewRow]
-    /\ UNCHANGED <<have, cut, swap, staged, phase, net, up, budget>>
+    /\ UNCHANGED <<lost, have, saved, cut, swap, staged, phase, net, up, budget>>
 
 \* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:swap_begun
 \* The receiver puts Swapping and
@@ -127,7 +135,7 @@ SwapBegin(d) ==
     /\ Design = "lateenroll" \/ d \in list[Owner]
     /\ swap' = [swap EXCEPT ![d] = "swapping"]
     /\ staged' = [staged EXCEPT ![d] = have[Owner]]
-    /\ UNCHANGED <<have, cut, ledger, list, phase, net, up, budget>>
+    /\ UNCHANGED <<lost, have, saved, cut, ledger, list, phase, net, up, budget>>
 
 \* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:swap_ended
 \* The staged store replaces the
@@ -138,19 +146,23 @@ SwapEnd(d) ==
     /\ Design = "latelist" \/ Owner \in list[d]
     /\ swap' = [swap EXCEPT ![d] = "done"]
     /\ have' = [have EXCEPT ![d] = staged[d]]
+    /\ saved' = [saved EXCEPT ![d] = staged[d]]
     /\ staged' = [staged EXCEPT ![d] = Zero]
-    /\ UNCHANGED <<cut, ledger, list, phase, net, up, budget>>
+    /\ UNCHANGED <<lost, cut, ledger, list, phase, net, up, budget>>
 
 -----------------------------------------------------------------------------
 (* Inputs of the net *)
 
-\* Modelling choice: the person; saved at once, reported later.
+\* Modelling choice: the person; saved at once, reported later. A device writes
+\* under a new peer id in each process, so an own edit that a stop loses never
+\* comes back under the same number.
 Edit(d) ==
     /\ phase[d] = "running" /\ swap[d] = "done"
     /\ Use("edits", MaxEdits)
     /\ have' = [have EXCEPT ![d][d] = @ + 1]
+    /\ saved' = [saved EXCEPT ![d][d] = @ + 1]
     /\ pending' = [pending EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<cut, ledger, list, swap, staged, phase, seq, resume,
+    /\ UNCHANGED <<lost, cut, ledger, list, swap, staged, phase, seq, resume,
                    synced, flight, mark, last, up>>
 
 \* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:follow_local_commits
@@ -160,7 +172,7 @@ LocalCommit(d) ==
     /\ pending[d]
     /\ pending' = [pending EXCEPT ![d] = FALSE]
     /\ seq' = [seq EXCEPT ![d] = @ + 1]
-    /\ UNCHANGED <<disk, phase, resume, synced, flight, mark, last, up, budget>>
+    /\ UNCHANGED <<disk, have, lost, phase, resume, synced, flight, mark, last, up, budget>>
 
 \* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:resumed
 \* The app comes to the front.
@@ -168,10 +180,22 @@ Resume(d) ==
     /\ phase[d] = "running"
     /\ Use("events", MaxEvents)
     /\ resume' = [resume EXCEPT ![d] = @ + 1]
-    /\ UNCHANGED <<disk, phase, pending, seq, synced, flight, mark, last, up>>
+    /\ UNCHANGED <<disk, have, lost, phase, pending, seq, synced, flight, mark, last, up>>
+
+\* Models: crates/holon-loro/src/peer_versions.rs:saved
+\* What d imported gets on its disk.
+Save(d) ==
+    /\ phase[d] = "running"
+    /\ saved[d] # have[d]
+    /\ saved' = [saved EXCEPT ![d] = have[d]]
+    /\ UNCHANGED <<lost, have, cut, ledger, list, swap, staged, phase, net, up, budget>>
 
 -----------------------------------------------------------------------------
 (* The transition Round *)
+
+\* Models: crates/holon-loro/src/peer_versions.rs:hello
+\* ORDER-D: a device never tells a peer a version that is not on its own disk.
+Says(document, onDisk) == IF Design = "unsaved" THEN document ELSE onDisk
 
 \* The input of (Round, p) is newer than the last round and has no mark.
 Bind(d, p) ==
@@ -192,9 +216,10 @@ RoundStart(d, p) ==
     /\ flight[d][p].at = "idle"
     /\ Bind(d, p)
     /\ flight' = [flight EXCEPT ![d][p] = [at |-> "sent", seq |-> seq[d],
-                                           resume |-> resume[d], doc |-> have[d]]]
+                                           resume |-> resume[d], doc |-> have[d],
+                                           says |-> Says(have[d], saved[d])]]
     /\ mark' = IF Design = "clearearly" THEN [mark EXCEPT ![d][p] = NoMark] ELSE mark
-    /\ UNCHANGED <<disk, phase, pending, seq, resume, synced, last, up, budget>>
+    /\ UNCHANGED <<disk, have, lost, phase, pending, seq, resume, synced, last, up, budget>>
 
 Serves(p, d) ==
     /\ up
@@ -207,9 +232,10 @@ Learn(d, p, v) ==
     ledger' = IF Design = "noledger" THEN ledger
               ELSE [ledger EXCEPT ![d][p] = [on |-> TRUE, v |-> Join(@.v, v)]]
 
-\* An import writes no input of the net.
+\* An import writes no input of the net. It is on the disk at once or later.
 Import(d, v) ==
     /\ have' = [have EXCEPT ![d] = Join(@, v)]
+    /\ saved' \in {saved, [saved EXCEPT ![d] = have'[d]]}
     /\ seq' = IF Design = "echo" /\ ~Leq(v, have[d])
                 THEN [seq EXCEPT ![d] = @ + 1] ELSE seq
 
@@ -222,8 +248,9 @@ Serve(d, p) ==
     /\ flight[d][p].at = "sent"
     /\ Serves(p, d)
     /\ Import(p, flight[d][p].doc)
-    /\ Learn(p, d, flight[d][p].doc)
-    /\ flight' = [flight EXCEPT ![d][p].at = "reply", ![d][p].doc = have'[p]]
+    /\ Learn(p, d, flight[d][p].says)
+    /\ flight' = [flight EXCEPT ![d][p].at = "reply", ![d][p].doc = have'[p],
+                               ![d][p].says = Says(have'[p], saved'[p])]
     /\ mark' = IF Design = "owndial" THEN mark ELSE [mark EXCEPT ![p][d] = NoMark]
     /\ last' = [last EXCEPT ![p][d] = FALSE]
     /\ synced' = CASE Design = "pingpong" -> [synced EXCEPT ![p][d] = NoSync]
@@ -231,7 +258,7 @@ Serve(d, p) ==
                         [synced EXCEPT ![p][d] = [on |-> TRUE, seq |-> seq[p],
                                                   resume |-> resume[p]]]
                    [] OTHER -> synced
-    /\ UNCHANGED <<cut, list, swap, staged, phase, pending, resume, up, budget>>
+    /\ UNCHANGED <<lost, cut, list, swap, staged, phase, pending, resume, up, budget>>
 
 \* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:round
 \* The dialer imports the answer and
@@ -239,7 +266,8 @@ Serve(d, p) ==
 RoundOk(d, p) ==
     /\ flight[d][p].at = "reply"
     /\ Import(d, flight[d][p].doc)
-    /\ Learn(d, p, flight[d][p].doc)
+    /\ lost' = [lost EXCEPT ![d] = FALSE]
+    /\ Learn(d, p, flight[d][p].says)
     /\ synced' = [synced EXCEPT ![d][p] = [on |-> TRUE, seq |-> flight[d][p].seq,
                                            resume |-> flight[d][p].resume]]
     /\ flight' = [flight EXCEPT ![d][p] = NoFlight]
@@ -266,7 +294,7 @@ RoundUnreachable(d, p) ==
     /\ flight[d][p].at # "idle"
     /\ ~Serves(p, d)
     /\ Fails(d, p, "unreachable")
-    /\ UNCHANGED <<disk, phase, pending, seq, resume, up, budget>>
+    /\ UNCHANGED <<disk, have, lost, phase, pending, seq, resume, up, budget>>
 
 \* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:round
 \* The store of the peer refuses.
@@ -275,7 +303,7 @@ RoundRefused(d, p) ==
     /\ Serves(p, d)
     /\ Use("events", MaxEvents)
     /\ Fails(d, p, "refused")
-    /\ UNCHANGED <<disk, phase, pending, seq, resume, up>>
+    /\ UNCHANGED <<disk, have, lost, phase, pending, seq, resume, up>>
 
 -----------------------------------------------------------------------------
 (* History *)
@@ -289,13 +317,15 @@ CutPoint(d) ==
             /\ \/ n = have[d][e]
                \/ \E p \in rows : n = ledger[d][p].v[e]]
 
-\* Modelling choice: the compaction of the main document, at any moment.
+\* Modelling choice: the compaction of the main document, at any moment. It
+\* writes the document to the disk.
 Cut(d) ==
     /\ phase[d] = "running" /\ swap[d] = "done"
     /\ Leq(cut[d], CutPoint(d))
     /\ cut[d] # CutPoint(d)
     /\ cut' = [cut EXCEPT ![d] = CutPoint(d)]
-    /\ UNCHANGED <<have, ledger, list, swap, staged, phase, net, up, budget>>
+    /\ saved' = [saved EXCEPT ![d] = have[d]]
+    /\ UNCHANGED <<lost, have, ledger, list, swap, staged, phase, net, up, budget>>
 
 -----------------------------------------------------------------------------
 (* Lifecycle and environment *)
@@ -309,7 +339,7 @@ Stop(d) ==
     /\ phase[d] = "running"
     /\ Use("events", MaxEvents)
     /\ phase' = [phase EXCEPT ![d] = "stopping"]
-    /\ UNCHANGED <<disk, net, up>>
+    /\ UNCHANGED <<disk, have, lost, net, up>>
 
 \* The process memory of d is gone; `flight` and `mark` are given.
 Forget(d) ==
@@ -321,13 +351,14 @@ Forget(d) ==
     /\ last' = [last EXCEPT ![d] = [p \in Devices |-> FALSE]]
 
 \* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:drive
-\* The stop returns after its rounds.
+\* The stop returns after its rounds; the checkpoint follows.
 Stopped(d) ==
     /\ phase[d] = "stopping"
     /\ Design = "stopleak" \/ InFlight(d) = {}
     /\ phase' = [phase EXCEPT ![d] = "stopped"]
+    /\ saved' = [saved EXCEPT ![d] = have[d]]
     /\ Forget(d)
-    /\ UNCHANGED <<disk, flight, up, budget>>
+    /\ UNCHANGED <<lost, cut, ledger, list, swap, staged, have, flight, up, budget>>
 
 \* Modelling choice: the system ends the process at any moment.
 Kill(d) ==
@@ -335,6 +366,8 @@ Kill(d) ==
     /\ Use("events", MaxEvents)
     /\ phase' = [phase EXCEPT ![d] = "stopped"]
     /\ flight' = [flight EXCEPT ![d] = [p \in Devices |-> NoFlight]]
+    /\ have' = [have EXCEPT ![d] = saved[d]]
+    /\ lost' = [lost EXCEPT ![d] = @ \/ have[d] # saved[d]]
     /\ Forget(d)
     /\ UNCHANGED <<disk, up>>
 
@@ -344,25 +377,25 @@ Kill(d) ==
 Restart(d) ==
     /\ phase[d] = "stopped"
     /\ phase' = [phase EXCEPT ![d] = "running"]
-    /\ UNCHANGED <<disk, net, up, budget>>
+    /\ UNCHANGED <<disk, have, lost, net, up, budget>>
 
 \* Modelling choice: the environment; a bounded number of outages.
 Partition ==
     /\ up
     /\ Use("events", MaxEvents)
     /\ up' = FALSE
-    /\ UNCHANGED <<disk, phase, net>>
+    /\ UNCHANGED <<disk, have, lost, phase, net>>
 
 \* Modelling choice: the environment; an outage always ends.
 Reconnect ==
     /\ ~up
     /\ up' = TRUE
-    /\ UNCHANGED <<disk, phase, net, budget>>
+    /\ UNCHANGED <<disk, have, lost, phase, net, budget>>
 
 Next ==
     \/ \E d \in Devices :
          \/ SwapBegin(d) \/ SwapEnd(d) \/ Edit(d) \/ LocalCommit(d) \/ Resume(d)
-         \/ Cut(d) \/ Stop(d) \/ Stopped(d) \/ Kill(d) \/ Restart(d)
+         \/ Save(d) \/ Cut(d) \/ Stop(d) \/ Stopped(d) \/ Kill(d) \/ Restart(d)
     \/ \E d, p \in Devices :
          \/ Enroll(d, p) \/ RoundStart(d, p) \/ Serve(d, p) \/ RoundOk(d, p)
          \/ RoundUnreachable(d, p) \/ RoundRefused(d, p)
@@ -395,15 +428,15 @@ StoppedRunsNoRound ==
 \* repeat of a failed round, whose mark the same step clears, has its own input.
 ImportStartsNoRound ==
     [][\A q \in Pairs :
-         (\E e \in Devices \ {q[1]} : have'[q[1]][e] # have[q[1]][e])
+         (\E e \in Devices \ {q[1]} : have'[q[1]][e] > have[q[1]][e])
            => (Bind(q[1], q[2])' => \/ Bind(q[1], q[2])
                                     \/ mark[q[1]][q[2]].kind # "none")]_vars
 
 \* Rounds do not cause each other for ever.
 RoundsEnd == <>[](\A d \in Devices : InFlight(d) = {})
 
-\* The document p has, or gets when its swap ends.
-Holds(p) == IF swap[p] = "swapping" THEN staged[p] ELSE have[p]
+\* The document p has after a kill at this moment.
+Holds(p) == IF swap[p] = "swapping" THEN staged[p] ELSE saved[p]
 
 \* The ledger never says more than the peer has.
 LedgerTrue ==
@@ -427,18 +460,21 @@ BothEnrolled(d, p) == p \in list[d] /\ d \in list[p]
 Lags(d, p) == have[p][d] < have[d][d]
 Shown(d, p) == mark[d][p].kind # "none"
 
-\* An edit that p lacks and that no step of d is about to send is shown.
+\* An edit that p lacks and that no step of d is about to send is shown. What
+\* p had and lost at a kill, p gets by the round of its restart.
 LagShown ==
     \A q \in Pairs : LET d == q[1] p == q[2] IN
       (/\ BothEnrolled(d, p) /\ phase[d] = "running" /\ swap[d] = "done"
        /\ ~pending[d] /\ flight[d][p].at = "idle" /\ ~Bind(d, p)
-       /\ Lags(d, p))
+       /\ Lags(d, p) /\ ~lost[p])
         => Shown(d, p)
 
 \* In the end each device has the edits of the other, or its user sees why not.
+\* The device that lost an import shows that its own round failed.
 ConvergesOrShown ==
     \A q \in Pairs :
-      <>[](BothEnrolled(q[1], q[2]) => (~Lags(q[1], q[2]) \/ Shown(q[1], q[2])))
+      <>[](BothEnrolled(q[1], q[2]) => \/ ~Lags(q[1], q[2]) \/ Shown(q[1], q[2])
+                                          \/ (lost[q[2]] /\ Shown(q[2], q[1])))
 
 \* Each input ends in a round for it, good or failed.
 Answered(d, p) ==
@@ -464,6 +500,7 @@ NeverServe == [][~Two(Serve)]_vars
 NeverRoundOk == [][~Two(RoundOk)]_vars
 NeverRoundUnreachable == [][~Two(RoundUnreachable)]_vars
 NeverRoundRefused == [][~Two(RoundRefused)]_vars
+NeverSave == [][~One(Save)]_vars
 NeverCut == [][~One(Cut)]_vars
 NeverStop == [][~One(Stop)]_vars
 NeverStopped == [][~One(Stopped)]_vars
@@ -490,6 +527,9 @@ NeverUnreachedHoldsCut ==
 NeverCutAfterRound ==
     ~\A d \in Devices : \E p \in list[d] :
         ledger[d][p].on /\ ledger[d][p].v[d] > 0 /\ cut[d][d] > 0
+\* A kill takes an import that was not on the disk yet.
+NeverLosesImport ==
+    [][\A d \in Devices : Kill(d) => have[d] = saved[d]]_vars
 \* A served round clears a mark, and the failed round is due again.
 NeverRepeat ==
     [][~\E q \in Pairs : Serve(q[2], q[1]) /\ ~Bind(q[1], q[2]) /\ Bind(q[1], q[2])']_vars

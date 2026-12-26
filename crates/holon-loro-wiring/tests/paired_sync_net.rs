@@ -481,6 +481,7 @@ impl State {
         };
         [
             format!("have' = {}", per_device(&|s| tla_version(s.have))),
+            format!("lost' = {}", per_device(&|_| boolean(false).to_string())),
             format!(
                 "ledger' = {}",
                 per_peer(&|s, p| {
@@ -531,7 +532,10 @@ impl State {
                     let at = flight.map_or("idle", |f| f.at);
                     let (seq, resume) = flight.map_or((0, 0), |f| f.input);
                     let doc = tla_version(flight.map_or([0; 4], |f| f.version));
-                    format!("[at |-> \"{at}\", seq |-> {seq}, resume |-> {resume}, doc |-> {doc}]")
+                    format!(
+                        "[at |-> \"{at}\", seq |-> {seq}, resume |-> {resume}, doc |-> {doc}, \
+                         says |-> {doc}]"
+                    )
                 })
             ),
             format!(
@@ -1309,7 +1313,8 @@ impl SpecModel {
         let line = |s: &Step| {
             let state = s.state.as_ref().map(|s| format!(" /\\ {}", s.primed()));
             let state = state.unwrap_or_default();
-            format!("action: {}; {}{state}\n", s.action, s.cell)
+            // The devices of this test save each import at once.
+            format!("action: {}; {} /\\ saved' = have'{state}\n", s.action, s.cell)
         };
         let text: String = steps.iter().map(line).collect();
         let scenario = tla_checker::scenario::parse_scenario(&text)
