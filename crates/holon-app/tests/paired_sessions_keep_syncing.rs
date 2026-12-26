@@ -559,6 +559,11 @@ async fn the_page_files_are_read_before_the_first_round() {
     let o = owner.boot_as(SessionConfig::without_wait).await;
     until("the scan is held", || scan_held.try_recv().is_ok()).await;
     until("the owner has its key", || o.has_key()).await;
+    // The MCP server of the desktop app takes this handle while the scan runs,
+    // and that starts the paired sync.
+    o.injector
+        .resolve_async::<holon_loro::LoroSyncControllerHandle>()
+        .await;
     let doc = o
         .store()
         .get_doc(holon_loro::DocScope::Global)
@@ -574,9 +579,8 @@ async fn the_page_files_are_read_before_the_first_round() {
                 .any(|k| k == ConditionKind::PEER_UNREACHABLE)
     })
     .await;
-    let served = stored("of the joiner");
     assert!(!stored("of the editor"), "the scan is not held");
-    eprintln!("CASE served {served}");
+    assert!(!stored("of the joiner"), "a round ran before the scan");
     release.send(()).expect("the scan goes on");
 
     o.write("owner-after", "the last line of the owner").await;
@@ -586,7 +590,6 @@ async fn the_page_files_are_read_before_the_first_round() {
     j.stop().await;
     o.stop().await;
     let pages = owner.pages();
-    eprintln!("CASE pages\n{pages}\nCASE end");
     for text in [
         "line one of the editor",
         "line two of the joiner",
