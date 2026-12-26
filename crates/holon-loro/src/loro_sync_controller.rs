@@ -1702,6 +1702,9 @@ impl LoroProjection {
         // written before its projection writes a row, so every share row the
         // snapshot holds is named here.
         let sql_rows = self.read_sql_snapshot().await?;
+        // ALLOW(loro_doc_escape): the hold is keyed by the document.
+        #[cfg(test)]
+        crate::iroh_advertiser::holds::at_share_lookup(&collab.doc());
         let share_rows =
             collab.with_read(|doc| registered_share_rows(doc, self.shared_trees.as_deref()))?;
         let before: Arc<HashMap<String, SnapshotBlock>> = Arc::new(

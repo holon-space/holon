@@ -1120,11 +1120,18 @@ async fn fail_the_end(share: &OwnedShare) -> CaseResult {
 
 /// The share's own projection has brought the text of each line to its row.
 async fn rows_follow_the_share(share: &OwnedShare) -> CaseResult {
-    let doc = share.owner.manager.get_doc(&share.id).expect("shared");
+    rows_follow(
+        share,
+        &share.owner.manager.get_doc(&share.id).expect("shared"),
+    )
+    .await
+}
+
+async fn rows_follow(share: &OwnedShare, doc: &LoroDoc) -> CaseResult {
     let read = holon_core::SinkReader::read_blocks(share.sql.as_ref())
         .await
         .map_err(|e| format!("read the rows: {e:#}"))?;
-    for (id, line) in crate::loro_backend::snapshot_blocks_from_doc(&doc) {
+    for (id, line) in crate::loro_backend::snapshot_blocks_from_doc(doc) {
         let row = read.get(&id).map(|row| &row.block.content);
         if row != Some(&line.block.content) {
             return Err(format!(

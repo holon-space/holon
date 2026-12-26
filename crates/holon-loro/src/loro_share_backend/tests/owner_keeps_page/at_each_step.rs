@@ -544,6 +544,37 @@ async fn began_before(page: DrawnPage, before: Before, tally: &Tally) -> CaseRes
     case.close().await
 }
 
+/// A pass over all rows read the main document without the lines when the end
+/// begins, and asks for the shares after the lines moved: it keeps their rows.
+async fn a_pass_is_half_way(page: DrawnPage, tally: &Tally) -> CaseResult {
+    let case = BeforeTheEnd::start(&page, false).await?;
+    let projection = case.share.owner.downstream_projection.clone();
+    let projection = projection.expect("the rig projects the main document");
+    // ALLOW(loro_doc_escape): the hold is keyed by the document.
+    let asks = arm_share_lookup(&case.main.doc());
+    let pass = tokio::spawn(async move { projection.flush_against_sink().await });
+    within("the pass asks for the shares", asks.reached()).await?;
+    let hold = case.hold(Hold::OwnerUnshare(UnshareStep::ProjectMain));
+    let ending = case.end();
+    within("the lines moved", hold.reached()).await?;
+    asks.release();
+    within("the pass", pass)
+        .await?
+        .expect("the pass does not panic")
+        .map_err(|e| format!("the pass: {e:#}"))?;
+    rows_follow(&case.share, &case.old_doc)
+        .await
+        .map_err(|e| format!("after the pass: {e}"))?;
+    hold.release();
+    within("the end", ending)
+        .await?
+        .expect("the end does not panic")
+        .map_err(|e| format!("unshare: {e:#}"))?;
+    tally.hit("a pass is half way");
+    case.page_is_home(false).await?;
+    case.close().await
+}
+
 /// `path` cannot be written or deleted as a file until the answer is dropped.
 struct Blocked(std::path::PathBuf);
 
@@ -833,6 +864,9 @@ fn the_page_has_one_home_when_the_end_meets_a_round_or_a_lookup() {
             began_before(page, before, &tally)
         });
     }
+    on_drawn_pages("a pass is half way", |page| {
+        a_pass_is_half_way(page, &tally)
+    });
     println!("reached: {:?}", tally.0.lock().unwrap());
 }
 
