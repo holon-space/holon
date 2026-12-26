@@ -78,7 +78,7 @@ design without that delivery is already a red replay of the spec
   a change from another device only after you leave it. Each row that reaches the
   editor carries write number 0, so the echo rule takes it for older than the
   typed letter. No letter is lost. If you change the keyword of such a line, or
-  type directly at a mark, the old formatting can come back, and a link that the
+  type at or in a mark, the old formatting can come back, and a link that the
   other device added can be lost. Main did the same before this change; the
   property counts these cases.
 - The first form of the fix moved the caret to a wrong letter when a mark or a
