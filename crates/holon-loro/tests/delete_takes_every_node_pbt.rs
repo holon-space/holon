@@ -1,7 +1,8 @@
 //! Two devices that made the same ids apart leave several live nodes for one
 //! id. A person sees one row per id (its smallest node), under the id that the
 //! row's node hangs below. A delete removes what the person sees under the
-//! deleted row, on every node of it, and nothing else.
+//! deleted row, on every node of it, and nothing else. The children of a row
+//! have one order, in the tree and in the projected sort keys.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -94,6 +95,39 @@ fn children(rows: &Rows, parent: &str) -> Vec<String> {
         .collect()
 }
 
+/// The children of every row, as a reader of the projected rows orders them.
+/// A fork, which no `LoroDocument` wraps, projects the same rows.
+fn projected_order(doc: &LoroDocument) -> BTreeMap<String, Vec<String>> {
+    let (blocks, of_fork) = doc
+        .with_read(|d| {
+            Ok((
+                snapshot_blocks_from_doc(d),
+                snapshot_blocks_from_doc(&d.fork()),
+            ))
+        })
+        .unwrap();
+    assert_eq!(blocks, of_fork, "the rows of a fork");
+    let mut placed: Vec<_> = blocks
+        .iter()
+        .map(|(id, row)| (&row.sort_key, id, row.block.parent_id.to_string()))
+        .collect();
+    placed.sort();
+    let mut order: BTreeMap<String, Vec<String>> =
+        blocks.keys().map(|id| (id.clone(), Vec::new())).collect();
+    for (_, id, parent) in placed {
+        order.entry(parent).or_default().push(id.clone());
+    }
+    order
+}
+
+/// The tree and the projected rows give the children of each row in one order.
+async fn assert_one_order(doc: &Arc<LoroDocument>, at: &str) {
+    for (row, projected) in projected_order(doc) {
+        let listed = backend(doc).list_children(&row).await.unwrap();
+        assert_eq!(listed, projected, "the children of {row} {at}");
+    }
+}
+
 fn backend(doc: &Arc<LoroDocument>) -> LoroBackend {
     LoroBackend::from_document(doc.clone(), Arc::new(holon_api::SystemClock))
 }
@@ -138,7 +172,11 @@ impl Moves {
         self.offered.fetch_add(1, Relaxed);
         let before = rows(doc);
         match backend.update_block_position(row, to, None).await {
-            Ok(()) => true,
+            Ok(()) => {
+                let listed = backend.list_children(to).await.unwrap();
+                assert_eq!(listed[0], row, "a row placed first under {to} is first");
+                true
+            }
             Err(ApiError::CyclicMove { .. }) => {
                 assert_eq!(rows(doc), before, "a refused move changes nothing");
                 self.refused.fetch_add(1, Relaxed);
@@ -169,6 +207,8 @@ async fn check(case: &Case, moves: &Moves) {
     plant(&ours, &case.ours, "ours").await;
     plant(&theirs, &case.theirs, "theirs").await;
     exchange(&ours, &theirs);
+    assert_one_order(&ours, "after the exchange").await;
+    assert_eq!(projected_order(&ours), projected_order(&theirs));
     for &(i, to) in &case.moves {
         let (now, moved, to) = (rows(&ours), id(i), parent(to));
         let held = |uri: &EntityUri| now.contains_key(uri.as_str());
@@ -183,6 +223,7 @@ async fn check(case: &Case, moves: &Moves) {
             .await;
     }
     exchange(&ours, &theirs);
+    assert_one_order(&ours, "after the moves").await;
 
     let before = rows(&ours);
 
@@ -255,11 +296,8 @@ async fn check(case: &Case, moves: &Moves) {
     assert_eq!(rows(&ours), before, "our device after the undo");
     exchange(&ours, &theirs);
     assert_eq!(rows(&theirs), before, "the other device after the undo");
-    for row in before.keys() {
-        let mut listed = ours_backend.list_children(row).await.unwrap();
-        listed.sort();
-        assert_eq!(listed, children(&before, row), "the children of {row}");
-    }
+    assert_one_order(&ours, "after the undo").await;
+    assert_eq!(projected_order(&ours), projected_order(&theirs));
 }
 
 fn run(case: &Case, moves: &Moves) {

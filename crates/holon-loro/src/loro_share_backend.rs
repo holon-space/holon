@@ -692,7 +692,7 @@ impl ShareRoot {
     fn placement(&self, global: &LoroDoc) -> anyhow::Result<RootPlacement> {
         let tree = global.get_tree(crate::loro_backend::TREE_NAME);
         let parent = crate::loro_backend::node_parent_uri(&tree, self.mount)?;
-        let sort_key = crate::loro_backend::node_sort_key(&tree, self.mount).ok_or_else(|| {
+        let sort_key = crate::loro_backend::node_sort_key(global, self.mount).ok_or_else(|| {
             anyhow::anyhow!(
                 "mount node {:?} has no fractional index, so the row it places has no position",
                 self.mount
@@ -1340,11 +1340,8 @@ impl LoroShareBackend {
             .with_read(|doc| {
                 let node = find_tree_id_by_stable_id(doc, &mount)
                     .ok_or_else(|| anyhow::anyhow!("no mount node in the global doc"))?;
-                crate::loro_backend::node_sort_key(
-                    &doc.get_tree(crate::loro_backend::TREE_NAME),
-                    node,
-                )
-                .ok_or_else(|| anyhow::anyhow!("the mount node has no fractional index"))
+                crate::loro_backend::node_sort_key(doc, node)
+                    .ok_or_else(|| anyhow::anyhow!("the mount node has no fractional index"))
             })
             .map_err(|e| err(format!("read the position of mount {mount}: {e:#}")))?;
         let mut row = holon_api::Block::new_text(mount, EntityUri::parse(parent_block_uri)?, "");

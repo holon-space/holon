@@ -45,18 +45,31 @@ fn row_of(doc: &LoroDoc, tree: &LoroTree, node: TreeID) -> TreeID {
     row_carrier(tree, nodes_of_same_id(doc, tree, node)).expect("`node` itself is no mount")
 }
 
-/// The children of every node of `parent`'s id, `parent`'s own first, without
-/// the nodes whose row stands elsewhere. `None` lists the top of the tree.
+/// The children of `nodes`, all nodes of one id, node by node in ascending
+/// order: the one sibling order that a reader sees. A block placed after its
+/// sibling joins that sibling's node, so it stands right behind it here.
+pub(crate) fn children_of_all(tree: &LoroTree, mut nodes: Vec<TreeID>) -> Vec<TreeID> {
+    nodes.sort();
+    nodes
+        .into_iter()
+        .flat_map(|node| tree.children(node).unwrap_or_default())
+        .collect()
+}
+
+/// [`children_of_all`] for the id of `parent`. `None` lists the top of the
+/// tree.
+pub(crate) fn sibling_nodes(doc: &LoroDoc, parent: Option<TreeID>) -> Vec<TreeID> {
+    let tree = doc.get_tree(TREE_NAME);
+    match parent {
+        None => tree.roots(),
+        Some(parent) => children_of_all(&tree, nodes_of_same_id(doc, &tree, parent)),
+    }
+}
+
+/// [`sibling_nodes`] without the nodes whose row stands elsewhere.
 pub(crate) fn child_rows(doc: &LoroDoc, parent: Option<TreeID>) -> Vec<TreeID> {
     let tree = doc.get_tree(TREE_NAME);
-    let nodes = match parent {
-        None => tree.roots(),
-        Some(parent) => nodes_of_same_id(doc, &tree, parent)
-            .into_iter()
-            .flat_map(|node| tree.children(node).unwrap_or_default())
-            .collect(),
-    };
-    nodes
+    sibling_nodes(doc, parent)
         .into_iter()
         .filter(|&node| row_of(doc, &tree, node) == node)
         .collect()
