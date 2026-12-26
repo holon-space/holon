@@ -92,7 +92,8 @@ use crate::write_origin::WriteOrigin;
 
 mod owner_unshare;
 
-pub use owner_unshare::{SavesEndFailed, UnshareRefusal};
+pub use owner_unshare::SavesEndFailed;
+pub use owner_unshare::UnshareRefusal;
 
 /// The history row of a share placed on this device at `handle`.
 fn share_placed(handle: &str, shared_tree_id: &str) -> FieldDelta {
@@ -10625,6 +10626,70 @@ mod tests {
     /// Only detects a hang of an event wait.
     const STOP_HANG: Duration = Duration::from_secs(60);
 
+    /// Wait until `backend`'s copy of the share holds the line `line`.
+    async fn line_arrives(backend: &LoroShareBackend, id: &SharedTreeId, line: &str) -> bool {
+        let uri = EntityUri::block(line);
+        tokio::time::timeout(STOP_HANG, async {
+            while !backend
+                .manager
+                .get_doc(id)
+                .is_some_and(|doc| find_tree_id_by_stable_id(&doc, &uri).is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    fn add_line(backend: &LoroShareBackend, id: &SharedTreeId, line: &str) {
+        let doc = backend.manager.get_doc(id).expect("the share is loaded");
+        let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+        let node = tree.create(None::<TreeID>).unwrap();
+        crate::stable_id_index::write_stable_id(&doc, node, line).unwrap();
+        doc.commit();
+    }
+
+    /// A share whose end failed before a change is shared as before: a guest
+    /// can join, the workers alone carry an edit of each side to the other,
+    /// and the owner's edits reach the disk.
+    async fn goes_on(
+        owner: &Arc<LoroShareBackend>,
+        id: &SharedTreeId,
+        ticket: &str,
+    ) -> std::result::Result<(), String> {
+        let (guest, _dir) = make_backend();
+        seed_block(&guest, "root-b", None, "root-b").await;
+        tokio::time::timeout(
+            STOP_HANG,
+            guest.accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket.into())),
+        )
+        .await
+        .map_err(|_| "a guest never joined: hung".to_string())?
+        .map_err(|e| format!("a guest cannot join: {e:#}"))?;
+        add_line(owner, id, "from-the-owner");
+        if !line_arrives(&guest, id, "from-the-owner").await {
+            return Err("the owner's edit never reached the guest".to_string());
+        }
+        add_line(&guest, id, "from-the-guest");
+        if !line_arrives(owner, id, "from-the-guest").await {
+            return Err("the guest's edit never reached the owner".to_string());
+        }
+        owner.wait_for_workers_idle(SettleScope::LocalWrites).await;
+        let doc = owner.manager.get_doc(id).expect("the share is loaded");
+        let on_disk = owner
+            .snapshot_store()
+            .load(id)
+            .map_err(|e| format!("the snapshot does not load: {e:#}"))?;
+        if on_disk.oplog_vv() != doc.oplog_vv() {
+            return Err("the snapshot misses an edit".to_string());
+        }
+        guest
+            .stop_workers()
+            .await
+            .map_err(|e| format!("stop the guest: {e:#}"))
+    }
+
     fn stop_inside_case(
         commits: usize,
         at: StopInside,
@@ -10652,7 +10717,13 @@ mod tests {
                 other => panic!("unexpected response: {other:?}"),
             };
             let mount = json["mount_block_id"].as_str().unwrap().to_string();
+            let ticket = json["ticket"].as_str().unwrap().to_string();
             let id: SharedTreeId = serde_json::from_value(json["shared_tree_id"].clone()).unwrap();
+            // An owner's end that fails in its first step changed nothing.
+            let still_shared = matches!(
+                (end, at),
+                (End::Unshare, StopInside::KickDial { panics: true })
+            );
             // Peers that take a connection and never answer on it.
             let mut silent = Vec::new();
             if let StopInside::KickDial { .. } = at {
@@ -10980,7 +11051,7 @@ mod tests {
             let dial_ran = unserved_dial
                 .as_ref()
                 .is_some_and(|(running, ..)| running.strong_count() != 0);
-            let at_end = backend.snapshot_store().write_count();
+            let mut at_end = backend.snapshot_store().write_count();
             let shares = backend.snapshot_store().shares_dir().to_path_buf();
             let sidecars = || {
                 [
@@ -10993,7 +11064,7 @@ mod tests {
                     Err(e) => panic!("read {}: {e}", path.display()),
                 })
             };
-            let sidecars_at_end = sidecars();
+            let mut sidecars_at_end = sidecars();
             // An accept handler that passed enrollment before the end runs its
             // callback after the end took the admissions.
             if late_admission {
@@ -11056,7 +11127,7 @@ mod tests {
                     }
                 };
                 tokio::select! {
-                    _ = accept(other) => failures.push(
+                    _ = accept(other), if !still_shared => failures.push(
                         "the kick-sync dialled the next peer after the end returned".to_string(),
                     ),
                     ended = tokio::time::timeout(STOP_HANG, kicks_end) => {
@@ -11066,7 +11137,7 @@ mod tests {
                     }
                 }
             }
-            if !finished.is_empty() {
+            if !still_shared && !finished.is_empty() {
                 failures.push(format!(
                     "{} worker task(s) still ran when the end returned",
                     finished.len()
@@ -11108,24 +11179,54 @@ mod tests {
             let expected = match (fails, end) {
                 (false, _) => "Ok".to_string(),
                 (true, End::Stop) => format!("an Err naming share {named}, {planted:?}"),
-                (true, _) => format!("an Err naming share {named} and the {end:?}, {planted:?}"),
+                (true, End::Unshare) if still_shared => {
+                    format!("StillShared for {named}, {planted:?}")
+                }
+                (true, End::Unshare) => format!("SavesEndFailed for {named}"),
+                (true, End::Delete) => {
+                    format!("an Err naming share {named} and the Delete, {planted:?}")
+                }
+            };
+            let as_expected = |e: &(dyn std::error::Error + Send + Sync + 'static)| match end {
+                End::Stop => {
+                    let text = format!("{e:#}");
+                    text.contains(named) && text.contains(planted)
+                }
+                End::Delete => {
+                    let text = format!("{e:#}");
+                    text.contains(named) && text.contains(planted) && text.contains("Delete")
+                }
+                End::Unshare if still_shared => matches!(
+                    e.downcast_ref::<UnshareRefusal>(),
+                    Some(UnshareRefusal::StillShared { share, failures, .. })
+                        if *share == id && failures.contains(planted)
+                ),
+                End::Unshare => e
+                    .downcast_ref::<SavesEndFailed>()
+                    .is_some_and(|failed| failed.share == id),
             };
             match (&ended, fails) {
                 (Ok(()), false) => {}
                 (Ok(()), true) => failures.push(format!(
                     "the failed worker's {end:?}: expected {expected}, got Ok"
                 )),
-                (Err(e), true)
-                    if format!("{e:#}").contains(named)
-                        && format!("{e:#}").contains(planted)
-                        && (matches!(end, End::Stop)
-                            || format!("{e:#}").contains(&format!("{end:?}"))) => {}
+                (Err(e), true) if as_expected(e.as_ref()) => {}
                 (Err(e), _) => {
                     failures.push(format!("{end:?}: expected {expected}, got Err: {e:#}"))
                 }
             }
             drop(release);
             backend.release_held_admission();
+            if still_shared {
+                if let Err(e) = goes_on(&backend, &id, &ticket).await {
+                    failures.push(format!("after the failed Unshare: {e}"));
+                }
+                if let Err(e) = backend.unshare(&mount).await {
+                    failures.push(format!("the second Unshare: {e:#}"));
+                }
+                at_end = backend.snapshot_store().write_count();
+                sidecars_at_end = sidecars();
+            }
             let admissions = backend
                 .admissions
                 .lock()
@@ -11157,7 +11258,7 @@ mod tests {
             if late != 0 {
                 failures.push(format!("{late} snapshot write(s) after the end returned"));
             }
-            match (end, fails) {
+            match (end, fails && !still_shared) {
                 (_, true) => {}
                 (End::Stop, false) => match backend.snapshot_store().load(&id) {
                     Ok(on_disk) if on_disk.oplog_vv() == doc.oplog_vv() => {}
