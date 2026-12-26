@@ -18,7 +18,11 @@ landed.
 - You compose a letter (a dead key, an input method), another device sets TODO,
   the letter is finished. The editor sent the text with the old keyword to the
   channel that reads the keyword.
-- In the window on main neither of them shows: the kept editor still read the
+- With Loro: you type a keyword in front of a line, press Enter at once and
+  click the first line again. The editor showed the text from before the Enter,
+  and a caret that Enter or a join had set was counted on that text. The window
+  test for the first two faults found this one.
+- In the window on main neither of the first two shows: the kept editor still read the
   keyword of its first row
   (`2026-12-26-a-kept-editor-joins-new-text-with-old-marks-and-keyword`). The
   headless editor of the keystone reads the present row and has the first fault
@@ -33,6 +37,10 @@ landed.
   its keyword length were those of the other row.
 - Each step that counts a place from the start of the content used the wrong
   length.
+- The editor takes the present row when a paint sees the focus arrive. After
+  Enter the first line was not painted without the focus, so the editor still
+  remembered itself as focused, and no paint saw the focus arrive. The caret
+  place was set before that paint, on the old text.
 
 ## Missing piece
 - COVERAGE: no test changed the keyword from outside in a line in which the
@@ -65,6 +73,9 @@ the real view model.
   of the document.
 - A row that waited for the end of a composition comes in below the finished
   letter, before the letter is written (`EditorView::replay_pending_directive`).
+- When the focus comes back to an editor, the focus binding clears the focus
+  that the editor remembers. The next paint takes the present row, and only then
+  sets the caret place (`EditorView::seed_caret`).
 - Tests:
   - `a_place_in_the_shown_text_is_counted_on_the_shown_version` draws rows from
     outside, letters, keywords, echoes, compositions and undo on the view model

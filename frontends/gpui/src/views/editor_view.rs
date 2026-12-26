@@ -105,7 +105,9 @@ pub struct EditorView {
     /// Last window-focus state observed by the render-path reconcile gate
     /// (`focus_transition`). Used to detect the frame where focus first arrives
     /// (false→true), the moment the builder may converge a focused editor
-    /// before the user has typed.
+    /// before the user has typed. The focus binding clears it when the focus
+    /// authority comes back, because an editor that is not painted meanwhile
+    /// sees no frame without focus.
     prev_focused: std::cell::Cell<bool>,
     /// The soft-keyboard focus generation this editor claimed on its last
     /// focus-gain (see `crate::soft_keyboard::editor_focus_gained`). Passed
@@ -382,18 +384,12 @@ impl EditorView {
                             }
                             services_clone.set_focus(Some(my_uri));
                         }
-                        // Focus edge: take a row that waited for the end of an
-                        // IME composition (Amendment 3).
-                        this.replay_pending_directive(window, cx);
                         let _ = entity;
                     }
                     InputEvent::Blur => {
                         this.note_blur_event(entity, window, cx);
 
-                        // Leaving ends a composition: what stands in the input
-                        // is committed below.
-                        entity.update(cx, |state, cx| state.unmark_text(window, cx));
-                        let value = this.replay_pending_directive(window, cx);
+                        let value = entity.read(cx).value().to_string();
                         let action = ctrl.lock().unwrap().on_blur(&value);
                         execute_action(action, &services_clone, this.input.entity_id(), cx);
                         // Cursor position is no longer persisted on blur:
@@ -749,8 +745,8 @@ impl EditorView {
 
     /// Apply a convergence `ConvergeDirective` now, or defer it on the view
     /// model when an IME composition is in progress (`ime_marked_range()` is
-    /// `Some`). Deferred directives are taken on the composition-end / focus
-    /// edge by `replay_pending_directive` (Amendment 3) — a converge that lands
+    /// `Some`). A deferred directive is taken when the composition ends by
+    /// `replay_pending_directive` (Amendment 3) — a converge that lands
     /// mid-composition must never overwrite the in-flight composed text, but it
     /// also must not be silently dropped, or the buffer stays stale until an
     /// unrelated later echo.
@@ -823,6 +819,24 @@ impl EditorView {
         };
         let (target, _) = self.surface_of(&row);
         self.converge_to(source, &target, window, cx);
+    }
+
+    /// Set the caret that an operation armed for this row, once the editor
+    /// shows the present row.
+    pub(crate) fn seed_caret(
+        &mut self,
+        row: &holon_api::EntityUri,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        apply_caret_seed(
+            &self.input,
+            window,
+            cx,
+            self.services.as_ref(),
+            &self.controller,
+            row,
+        );
     }
 
     /// The editable surface of ONE stored version of the block, with its write
@@ -983,14 +997,40 @@ fn typed_into(before: &str, typed: &str, target: &str) -> String {
 }
 
 /// Where the caret at byte `prior` of `old` stands in `new`: at the same letter
-/// of its word when the word is still there, else behind the nearest letter to
-/// its left that is still there, else before the next one to its right. Words
-/// go first because single letters repeat: the last `a` of `beta` is not the
-/// one of an added `gamma`. When no letter of `old` is left there is nothing to
+/// when text came in or went at one place only, or of its word when the word is
+/// still there. A changed word lies between the kept words and the unchanged
+/// ends of the text: there the caret stands behind the same letter, else behind
+/// the nearest letter to its left that is still there, else before the next one
+/// to its right. Of several equal words or letters it is the one where the text
+/// beside it fits best. When no letter of `old` is left there is nothing to
 /// follow, and the byte offset is clamped.
 fn caret_after_converge(prior: usize, old: &str, new: &str) -> usize {
     use holon_loro::typed_splice::places;
     let at = preserved_caret(prior, old);
+    let start_letters = common(old.chars(), new.chars());
+    let end_letters = common(old.chars().rev(), new.chars().rev());
+    let start = bytes(old.chars().take(start_letters));
+    let end = bytes(old.chars().rev().take(end_letters));
+    let shifted = at + new.len();
+    if end == old.len() {
+        return shifted - old.len();
+    }
+    if start + end >= old.len().min(new.len()) {
+        return match at {
+            _ if at <= start => at,
+            _ if at >= old.len() - end => shifted - old.len(),
+            _ => start,
+        };
+    }
+    // Where the caret is when one change between the unchanged ends is all.
+    let ends = start_letters + end_letters;
+    let (single, ends) = match at {
+        _ if at <= start => (at..=at, ends),
+        _ if at > old.len() - end => (shifted - old.len()..=shifted - old.len(), ends),
+        _ => (start..=new.len() - end, 0),
+    };
+    let mut low = if at > start { start } else { 0 };
+    let mut high = new.len() - if at > old.len() - end { 0 } else { end };
     let (from, to) = (words(old), words(new));
     let mut seen = std::collections::HashMap::new();
     let mut coded = |words: &[(usize, &str)]| -> String {
@@ -1001,23 +1041,58 @@ fn caret_after_converge(prior: usize, old: &str, new: &str) -> usize {
         };
         words.iter().map(|(_, word)| code(word)).collect()
     };
-    let word_places = places(&coded(&from), &coded(&to));
-    let caret_word = |(start, word): &(usize, &str)| *start < at && at <= start + word.len();
-    let kept = from
-        .iter()
-        .zip(&word_places)
-        .find(|(word, _)| caret_word(word));
-    if let Some(((start, _), Some(place))) = kept {
-        return to[*place].0 + (at - start);
+    let kept = places(&coded(&from), &coded(&to));
+    let mut same_word = Vec::new();
+    for (i, (start, word)) in from.iter().enumerate() {
+        let there = kept[i].map(|place| to[place].0);
+        if *start < at && at <= start + word.len() {
+            // An equal word that another old word has is not the caret's.
+            let free = |place: &usize| !kept.contains(&Some(*place)) || kept[i] == Some(*place);
+            let equal = (0..to.len()).filter(|place| to[*place].1 == *word && free(place));
+            same_word = equal.map(|place| to[place].0 + at - start).collect();
+        } else if *start < at {
+            low = low.max(there.map_or(0, |there| there + word.len()));
+        } else {
+            high = high.min(there.unwrap_or(high));
+        }
+    }
+    let high = high.max(low);
+    let (front, rest) = old.split_at(at);
+    // How much text around a place is the text around the caret. The end of the
+    // text counts as one more letter.
+    let fit = |caret: &usize| {
+        let (new_front, new_rest) = new.split_at(*caret);
+        let left = common(front.chars().rev(), new_front.chars().rev());
+        let right = common(rest.chars().chain(['\n']), new_rest.chars().chain(['\n']));
+        let ends = if single.contains(caret) { ends } else { 0 };
+        (left > 0).then_some(ends.max(left + right))
+    };
+    let best = |carets: Vec<usize>| {
+        let nearer = |caret: &usize| std::cmp::Reverse(caret.abs_diff(at));
+        let fitting = carets.into_iter().filter(|caret| fit(caret).is_some());
+        fitting.max_by_key(|caret| (fit(caret), single.contains(caret), nearer(caret)))
+    };
+    let between = (low + 1..=high).filter(|caret| new.is_char_boundary(*caret));
+    if let Some(caret) = best(same_word).or_else(|| best(between.collect())) {
+        return caret;
     }
     let letters = places(old, new);
-    let chars = old[..at].chars().count();
+    let chars = front.chars().count();
     let behind_left = letters[..chars].iter().flatten().next_back().map(|i| i + 1);
     let before_right = letters[chars..].iter().flatten().next().copied();
     match behind_left.or(before_right) {
-        Some(chars) => new.chars().take(chars).map(char::len_utf8).sum(),
+        Some(letters) => bytes(new.chars().take(letters)).clamp(low, high),
         None => preserved_caret(prior, new),
     }
+}
+
+fn bytes(letters: impl Iterator<Item = char>) -> usize {
+    letters.map(char::len_utf8).sum()
+}
+
+/// How many letters both texts start with.
+fn common(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+    a.zip(b).take_while(|(a, b)| a == b).count()
 }
 
 /// The words of `text`, each with the byte where it starts.
@@ -1126,7 +1201,14 @@ fn spawn_focus_binding(
                 }
                 for window_handle in cx.windows() {
                     let _ = window_handle.update(cx, |_, window, cx| {
-                        if focused {
+                        let has_focus = input.read(cx).focus_handle(cx).is_focused(window);
+                        if focused && !has_focus {
+                            // The next paint reads the present row before it
+                            // sets the caret of an armed seed: this editor may
+                            // show the text it had when it was last painted.
+                            view.read(cx).prev_focused.set(false);
+                            window.focus(&input.read(cx).focus_handle(cx), cx);
+                        } else if focused {
                             // Fires on every focus arrival, including after the
                             // user/driver already positioned the caret —
                             // applies only an armed seed, never resets an
@@ -1140,9 +1222,7 @@ fn spawn_focus_binding(
                                 &row,
                                 false,
                             );
-                        } else if blur_on_focus_leave()
-                            && input.read(cx).focus_handle(cx).is_focused(window)
-                        {
+                        } else if blur_on_focus_leave() && has_focus {
                             // The authority moved away (split/join op response,
                             // navigation) but this editor still holds WINDOW
                             // focus — the new block's editor may not have
@@ -1246,6 +1326,26 @@ fn grab_focus_and_seed_caret(
     if !input.read(cx).focus_handle(cx).is_focused(window) {
         window.focus(&input.read(cx).focus_handle(cx), cx);
     }
+    let seeded = apply_caret_seed(input, window, cx, services, controller, row);
+    if !seeded && default_caret_to_end {
+        input.update(cx, |state, cx| {
+            let end = state.text().len();
+            let pos = state.text().offset_to_position(end);
+            state.set_cursor_position(pos, window, cx);
+        });
+    }
+}
+
+/// Set the caret that a split, a join or a navigation armed for `row`, in the
+/// text the editor shows now. Returns whether there was one.
+fn apply_caret_seed(
+    input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut App,
+    services: &dyn BuilderServices,
+    controller: &Arc<Mutex<EditorViewModel>>,
+    row: &holon_api::EntityUri,
+) -> bool {
     // The seed arrives in CONTENT coordinates (`join_block` reports the merge
     // boundary, `split_block` reports 0) while this buffer holds the SURFACE,
     // so it crosses the keyword prefix on any tasked target (task #93).
@@ -1268,18 +1368,13 @@ fn grab_focus_and_seed_caret(
     input.update(cx, |state, cx| {
         if caret_probe() {
             eprintln!(
-                "[caret-seed] row={row} seed={seed:?} default_end={default_caret_to_end} \
-                 text={:?} window_active={}",
+                "[caret-seed] row={row} seed={seed:?} text={:?} window_active={}",
                 state.text().to_string(),
                 window.is_window_active(),
             );
         }
         if let Some(offset) = seed {
             let pos = state.text().offset_to_position(offset);
-            state.set_cursor_position(pos, window, cx);
-        } else if default_caret_to_end {
-            let end = state.text().len();
-            let pos = state.text().offset_to_position(end);
             state.set_cursor_position(pos, window, cx);
         }
     });
@@ -1295,6 +1390,7 @@ fn grab_focus_and_seed_caret(
     if seed.is_some() {
         services.consume_caret_seed(row);
     }
+    seed.is_some()
 }
 
 impl EditorView {
@@ -2749,6 +2845,24 @@ mod source_projection_caret {
             );
         }
 
+        /// Letters join the word at the caret, as when the line below is joined
+        /// to this one: the caret stays in front of them.
+        #[test]
+        fn a_caret_stays_in_front_of_letters_that_join_its_word(
+            word in 0usize..4,
+            comes in "[a-z]{1,6}",
+            letter in 1usize..=5,
+        ) {
+            let old = ["alpha", "beta", "delta", "zeta"];
+            let start: usize = old[..word].iter().map(|w| w.len() + 1).sum();
+            let prior = start + letter.min(old[word].len());
+            let old = old.join(" ");
+            let new = format!("{}{comes}{}", &old[..prior], &old[prior..]);
+            // `a` in front of `alpha` or behind its first letter: the same text.
+            proptest::prop_assume!(!new.ends_with(&old));
+            proptest::prop_assert_eq!(caret_after_converge(prior, &old, &new), prior, "{}", new);
+        }
+
         /// With repeated letters, and text that comes in anywhere, also at the
         /// caret: the letter to its left is the same one.
         #[test]
@@ -2779,6 +2893,31 @@ mod source_projection_caret {
             ("TODO al|pha", "DONE [[al|pha]] beta"),
             ("alpha de|lta", "alpha |"),
             ("na\u{ef}ve be|ta", "*na\u{ef}ve* be|ta"),
+            ("TODO beta|", "DONE beta|omega"),
+            (" \u{fc}|", "\u{fc}\u{fc}|"),
+            ("\u{fc}\u{fc} \u{fc}|", "\u{fc}\u{fc}|a"),
+            ("\u{fc}a\u{fc}|", "\u{fc}a|a"),
+            ("a\u{fc}n|", "\u{fc}nn|"),
+            ("beta alpha|", "alpha gamma alpha|"),
+            ("alpha| beta", "TODO alpha| gamma beta"),
+            ("\u{fc}|\u{fc}", "a|\u{fc}"),
+            (
+                "\u{fc} a\u{fc}\u{fc}|a\u{fc}",
+                "\u{fc}b\u{fc}\u{fc}|a\u{fc}",
+            ),
+            ("al|pha", "alias al|phax"),
+            ("\u{fc} \u{fc}|", "\u{fc} |a"),
+            (
+                "a\u{fc}\u{fc}aaaaa\u{fc}|",
+                "a\u{fc}\u{fc}aaa\u{fc}a\u{fc}|",
+            ),
+            (
+                "TODO \u{fc}\u{fc}q\u{fc}\u{fc}\u{fc}|",
+                "TODO \u{fc}q\u{fc}\u{fc}\u{fc}\u{fc}|",
+            ),
+            ("TODO a\u{fc}\u{fc}|", "TODO \u{fc}\u{fc}a\u{fc}|"),
+            ("dux|", "uxwgx|"),
+            ("TODO [[Journals]] beta|", "[[Journals]] beta|omega"),
         ] {
             let caret = |s: &str| s.find('|').expect("a caret");
             let (plain_old, plain_new) = (old.replace('|', ""), new.replace('|', ""));

@@ -238,17 +238,28 @@ impl<'a> Rig<'a> {
     fn stored(&mut self, at: usize, removed: usize, text: &str) {
         let added: Vec<char> = text.chars().collect();
         self.store.splice(at..at + removed, added.iter().copied());
-        let content: String = self.store.iter().collect();
-        self.line.read_with(self.cx, |line, _| {
-            let mut props = line.vm.props.lock_mut();
-            props.insert("content".into(), Value::String(content));
-        });
+        self.store_row();
         self.draw();
         self.follow(Some((at + self.prefix, removed, added.len())));
     }
 
+    /// The node and its row hold the text of the store. The row has the token
+    /// of the first typing, so its own channel drops it as an old echo.
+    fn store_row(&self) {
+        let content = Value::String(self.store.iter().collect());
+        let mut data = DataRow::clone(&self.row.get_cloned());
+        data.insert("content".into(), content.clone());
+        data.insert("write_seq".into(), Value::Integer(-1));
+        self.line.read_with(self.cx, |line, _| {
+            line.vm.props.lock_mut().insert("content".into(), content);
+        });
+        self.row.set(Arc::new(data));
+    }
+
     /// The row's own channel brings the text of another device.
-    fn arrived(&mut self, at: usize, removed: usize, text: &str) {
+    fn arrived(&mut self, at: usize, removed: usize, text: &str) -> Result<(), TestCaseError> {
+        // Else two changes come at once, and the texts cannot tell them apart.
+        let showed_the_store = self.shown == surface(self.prefix, &self.store);
         self.store.splice(at..at + removed, text.chars());
         let content = Value::String(self.store.iter().collect());
         let mut data = DataRow::clone(&self.row.get_cloned());
@@ -262,15 +273,27 @@ impl<'a> Rig<'a> {
             line.vm.props.lock_mut().insert("content".into(), content);
         });
         self.draw();
-        let was: String = std::mem::take(&mut self.shown).iter().collect();
+        let was = std::mem::take(&mut self.shown);
         self.shown = surface(self.prefix, &self.store);
         self.settled = self.shown.clone();
-        let now: String = self.shown.iter().collect();
-        if was == now {
-            return;
+        if was == self.shown {
+            return Ok(());
         }
-        self.caret = caret_after_foreign_text(&was, &now, self.caret);
-        self.anchor = self.caret;
+        let drawn = self.caret_now();
+        let at_its_letter = carets_after_foreign_text(&was, &self.shown, self.caret)
+            .iter()
+            .any(|places| places.contains(&drawn));
+        prop_assert!(
+            !self.focused || !showed_the_store || at_its_letter,
+            "the caret at {} of {:?} went to {} of {:?}",
+            self.caret,
+            was,
+            drawn,
+            &self.shown
+        );
+        self.caret = drawn;
+        self.anchor = drawn;
+        Ok(())
     }
 
     /// The line shows the store again, when it may.
@@ -333,17 +356,12 @@ impl<'a> Rig<'a> {
             self.prefix = 0;
         }
         self.store = self.shown[self.prefix..].to_vec();
-        let content = Value::String(self.store.iter().collect());
-        self.line.read_with(self.cx, |line, _| {
-            let mut props = line.vm.props.lock_mut();
-            props.insert("content".into(), content.clone());
-        });
         if was_task && self.prefix == 0 {
             let mut data = DataRow::clone(&self.row.get_cloned());
-            data.insert("content".into(), content);
             data.insert("task_state".into(), Value::String(String::new()));
             self.row.set(Arc::new(data));
         }
+        self.store_row();
         self.draw();
         Ok(())
     }
@@ -382,7 +400,7 @@ impl<'a> Rig<'a> {
                 if self.composing.is_none() && !self.follows && self.shown == self.settled =>
             {
                 let at = at % (self.store.len() + 1);
-                self.arrived(at, *count.min(&(self.store.len() - at)), text);
+                self.arrived(at, *count.min(&(self.store.len() - at)), text)?;
             }
             Act::Key(key) if !self.focused => {
                 self.cx.simulate_input(&key.to_string());
@@ -548,21 +566,28 @@ fn caret_after_piece(
         .expect("the change has a place")
 }
 
-/// Where the caret stands after the text of another device: it moves with
-/// letters that came in front of the whole text, and else keeps its byte
-/// offset, as far as the text has one.
-fn caret_after_foreign_text(was: &str, now: &str, caret: usize) -> usize {
-    let bytes: usize = was.chars().take(caret).map(char::len_utf8).sum();
-    let bytes = match now.strip_suffix(was) {
-        Some(added) => bytes + added.len(),
-        None => bytes,
-    };
-    now.char_indices()
-        .skip(1)
-        .map(|(at, _)| at)
-        .chain([now.len()])
-        .filter(|end| *end <= bytes)
-        .count()
+/// Where the caret may stand after another device put text in place of other
+/// text: at the letter where it stood. When that letter went, in the new text
+/// or at its ends. The texts cannot tell which of two equal letters came in, so
+/// each place that explains the change counts.
+fn carets_after_foreign_text(
+    was: &[char],
+    now: &[char],
+    caret: usize,
+) -> Vec<std::ops::RangeInclusive<usize>> {
+    let same = |pair: &(&char, &char)| pair.0 == pair.1;
+    let front = was.iter().zip(now).take_while(same).count();
+    let back = was.iter().rev().zip(now.iter().rev()).take_while(same);
+    let back = back.count();
+    let kept = (front + back).min(was.len()).min(now.len());
+    let (removed, added) = (was.len() - kept, now.len() - kept);
+    (kept.saturating_sub(back)..=front.min(kept))
+        .map(|at| match caret {
+            _ if caret < at || (caret == at && at > 0 && removed == 0) => caret..=caret,
+            _ if caret > at + removed => caret + added - removed..=caret + added - removed,
+            _ => at..=at + added,
+        })
+        .collect()
 }
 
 fn run(cx: &mut TestAppContext, case: &Case) -> Result<(), TestCaseError> {

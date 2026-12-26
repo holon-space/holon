@@ -256,8 +256,7 @@ pub struct EditorViewModel {
     /// A convergence directive deferred because an IME composition was in
     /// progress at converge time. Stashed by `set_pending_directive`,
     /// superseded by any newer row the editor accepts, and replayed by the
-    /// adapter on the composition-end / focus edge via
-    /// `take_pending_directive`.
+    /// adapter when the composition ends via `take_pending_directive`.
     pending_directive: Option<ConvergeDirective>,
     /// Handle to the reaper's registry, when this editor was mounted by a
     /// frontend that births blocks from creation affordances. `None` for
@@ -444,6 +443,7 @@ impl EditorViewModel {
         seq: i64,
     ) {
         self.shown = seed.clone();
+        self.pending_directive = None;
         self.last_local_seq = self.last_local_seq.max(seq);
         self.handler.set_baseline(seed.text.clone());
     }
@@ -759,8 +759,8 @@ impl EditorViewModel {
         self.pending_directive = Some(directive);
     }
 
-    /// Take the deferred directive for replay on a composition-end / focus
-    /// edge, clearing the pending slot. Returns `None` — discarding it — when a
+    /// Take the deferred directive for replay at the end of a composition,
+    /// clearing the pending slot. Returns `None` — discarding it — when a
     /// newer local write (a committed composition, which stamped a higher
     /// `write_seq`) superseded it since it was deferred.
     pub fn take_pending_directive(&mut self) -> Option<ConvergeDirective> {

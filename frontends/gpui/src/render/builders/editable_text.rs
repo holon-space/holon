@@ -169,6 +169,9 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
                 let before = input.read(cx).value();
                 entity.update(cx, |this, cx| {
                     this.converge_input(source, window, cx);
+                    if just_focused {
+                        this.seed_caret(&reseed_row, window, cx);
+                    }
                 });
                 if reseed && input.read(cx).value() != before {
                     tracing::info!(

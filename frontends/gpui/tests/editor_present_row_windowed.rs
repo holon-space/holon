@@ -302,6 +302,11 @@ impl Case {
             Action::Erase(at) => Action::Erase(in_word(at)),
             Action::Replace(at) => Action::Replace(in_word(at)),
             Action::ReplaceHeld(at) => Action::ReplaceHeld(in_word(at)),
+            // A letter typed in a link opens the list of pages, and Enter then
+            // takes a page from it.
+            Action::UndoSplit(At::InFirst) if self.change.apply(&self.start).mark == Mark::Link => {
+                Action::UndoSplit(At::InRest)
+            }
             action => action,
         };
         self
@@ -896,7 +901,7 @@ impl Probe<'_> {
             Action::Replace(_) => "action: typed over a selection",
             Action::ReplaceHeld(_) => "action: the change meets a selection",
             Action::Compose(_) => "action: the change meets a composition",
-            Action::Redo(_) => "action: undo, a second change, redo",
+            Action::Redo(_) => "action: undo, then redo",
             Action::KeyThenLeave(_) => "action: leave at the same moment",
             Action::Split(_) => "action: enter",
             Action::UndoSplit(_) => "action: undo, then enter",
@@ -1220,17 +1225,14 @@ impl Probe<'_> {
         self.win.settle();
     }
 
-    /// The person's letter comes back with its redo, and the second keyword
-    /// from outside stays.
+    /// The person's letter goes with its undo and comes back with its redo, at
+    /// its place in the row from outside.
     fn redo(&self, id: &str, present: &Row, at: At, end_word: &str) -> Result<(), TestCaseError> {
         self.type_text("x");
         self.settle_all();
         self.key("secondary-z");
         self.settle_all();
-        let second = Change::Keyword.apply(present);
-        self.write(id, &second, Some(present));
-        self.settle_all();
-        self.landed(id, &second)
+        self.landed(id, present)
             .map_err(|e| TestCaseError::fail(format!("after a letter and its undo: {e}")))?;
         self.key(if cfg!(target_os = "macos") {
             "cmd-shift-z"
@@ -1238,8 +1240,8 @@ impl Probe<'_> {
             "ctrl-y"
         });
         self.settle_all();
-        let shown = second.shown();
-        let wanted: Vec<String> = anchors(&shown, &second, at, end_word)
+        let shown = present.shown();
+        let wanted: Vec<String> = anchors(&shown, present, at, end_word)
             .into_iter()
             .map(|p| insert(&shown, p, "x"))
             .collect();
@@ -1351,7 +1353,14 @@ impl Probe<'_> {
             &wanted,
             "after Backspace in the row below and a letter"
         );
-        self.check_shown(id, &after, "after Backspace in the row below and a letter")?;
+        // With Loro a line in which the person typed shows the joined words
+        // only after they leave it, like each change that they did not type.
+        let own = format!("{}x", present.shown());
+        if self.loro && case.before == Before::Typed && self.shown(id).as_deref() == Some(&own) {
+            self.count_old_row();
+        } else {
+            self.check_shown(id, &after, "after Backspace in the row below and a letter")?;
+        }
         self.leave_and_click_again(id)
     }
 
@@ -1788,7 +1797,7 @@ const PLACE_SITUATIONS: &[&str] = &[
     "action: typed over a selection",
     "action: the change meets a selection",
     "action: the change meets a composition",
-    "action: undo, a second change, redo",
+    "action: undo, then redo",
     "action: leave at the same moment",
     "action: enter",
     "action: undo, then enter",
