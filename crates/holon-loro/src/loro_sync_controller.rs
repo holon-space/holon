@@ -1665,13 +1665,19 @@ impl LoroProjection {
         // and re-establishes `live == block_raw` on success. This path is not
         // steady-state (cold boot / unsettled / orphan / oversized bootstrap),
         // so the extra sink read is not on the hot path.
-        let (mut after, mut after_settled, current, cover) = self.read_full(
-            &collab,
-            &self.pending,
-            &self.commit_spans[0],
-            &self.tid_index[0],
-            CommitSource::LoroGlobal,
-        )?;
+        let (mut share_rows, (mut after, mut after_settled, current, cover)) =
+            collab.with_read(|doc| {
+                Ok((
+                    registered_share_rows(doc, self.shared_trees.as_deref())?,
+                    self.read_full(
+                        &collab,
+                        &self.pending,
+                        &self.commit_spans[0],
+                        &self.tid_index[0],
+                        CommitSource::LoroGlobal,
+                    )?,
+                ))
+            })?;
         let (layout_after, layout_settled, layout_current, layout_cover) = self.read_full(
             &layout,
             &self.layout_pending,
@@ -1698,15 +1704,16 @@ impl LoroProjection {
         // doc, which this walk never reads; diffing them here would delete
         // them. Which rows those are comes from the shares loaded right now,
         // never from a row's `shared-tree-id` property, which any file can
-        // carry. Read AFTER the SQL snapshot: a share is registered and its doc
-        // written before its projection writes a row, so every share row the
-        // snapshot holds is named here.
+        // carry. Read with the walk, because a share that ends after it leaves
+        // its lines to the next pass, and again AFTER the SQL snapshot: a share
+        // is registered and its doc written before its projection writes a row.
         let sql_rows = self.read_sql_snapshot().await?;
         // ALLOW(loro_doc_escape): the hold is keyed by the document.
         #[cfg(test)]
         crate::iroh_advertiser::holds::at_share_lookup(&collab.doc());
-        let share_rows =
-            collab.with_read(|doc| registered_share_rows(doc, self.shared_trees.as_deref()))?;
+        share_rows.extend(
+            collab.with_read(|doc| registered_share_rows(doc, self.shared_trees.as_deref()))?,
+        );
         let before: Arc<HashMap<String, SnapshotBlock>> = Arc::new(
             sql_rows
                 .into_iter()
