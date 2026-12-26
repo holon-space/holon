@@ -93,7 +93,7 @@ get_meta() LoroMap:
 - One-time "export and forget" sharing → `None` is fine (smallest snapshot)
 - Collaboration where you might unshare later → must use `Full` or `Since`
 
-Today the product shares only with `None` (`Retention` in `crates/holon-loro/src/loro_share_backend.rs`), and it calls neither `unmount` nor `gc_after_extraction`.
+Today the product shares only with `None` (`Retention` in `crates/holon-loro/src/loro_share_backend.rs`), and it calls neither `unmount` nor `gc_after_extraction`. An owner who unshares keeps the page without a merge: `unshare` copies the current lines into the main document (`crates/holon-loro/src/subtree_copy.rs`), which needs no history.
 
 **Reparent before delete is mandatory.** `LoroTree.delete()` hides all descendants. The subtree root must be moved to the tree root *before* deleting its parent in the fork-and-prune algorithm.
 

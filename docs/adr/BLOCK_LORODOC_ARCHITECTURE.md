@@ -144,6 +144,8 @@ A single `tree.mov(X, Y)` in the shared LoroDoc. LoroTree CRDT guarantees no cyc
 
 ### Unsharing
 
+The shipped `unshare` does steps 1, 2 and 4, without a content `LoroDoc` and without encryption; see "Mount nodes" in [SUBTREE_SHARING.md](../Reference/SUBTREE_SHARING.md).
+
 1. Owner stops syncing the shared LoroTree + content LoroDocs with collaborators
 2. Owner extracts current state back into personal tree, removes mount node
 3. If encrypted: rotate symmetric key. Revoked peers can't decrypt future updates.

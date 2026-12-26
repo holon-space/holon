@@ -113,7 +113,9 @@ refuses loudly and names what blocks it:
 
 So the exclusion holds in both directions (share then pair, pair then share)
 and on both devices. The user unshares every share first, in either role, then
-pairs. The pair-accept refusal is the existing D73.a refusal; the other three
+pairs. The owner of a share keeps the page and its lines, and the pair carries
+them; a guest who unshares loses the page on the own device. A share without a
+recorded role ends like the owner's. The pair-accept refusal is the existing D73.a refusal; the other three
 are proposed (impl card "Refuse pairing and sharing together until shares
 replicate", §8). They stay until a later card carries shares across a pair
 (the Overlay proposal's Q5 direction).

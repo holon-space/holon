@@ -385,13 +385,28 @@ subtree hangs here.
   the loaded shared doc, the workers, the projected rows and the local snapshot
   go, and a `left-shared-page` notice says so. The shared doc is never written,
   so the owner's page is unchanged. An owner's delete of `P` revokes the share
-  (below). A mount without a recorded role refuses the delete and warns that
-  unsharing deletes the page.
+  (below). A mount without a recorded role refuses the delete and names
+  `unshare`, which keeps the lines (next point); then the page can be deleted.
+- **An owner's `unshare` keeps the page.** The lines go back into the main
+  document at the place of the mount, with their ids, content, marks,
+  properties and order, and only the connection ends. The guests keep their
+  copy and get no more edits. An edit of a guest that did not reach the owner
+  before the end is not in the owner's page. A block share whose root was
+  deleted has no line to keep; one with several roots keeps the lines of each.
+  - A recipient's `unshare` leaves the share, as its delete of `P` does.
+  - A mount without a recorded role ends like the owner's: the lines stay, and
+    a notice says that Holon does not know who shared the page first.
+  - The end is refused while the file of the page is held, because the exits of
+    a hold work only on a shared page. The error names the page, the hold and
+    its exits, and nothing changes. After an exit the end works. The question
+    comes before the first step and again right before the lines are taken; a
+    hold that begins after that is not seen.
 - **Every delete that removes a mount goes through the share's exit**: a delete
   of the mount by its own id, of any block above it, or of the page it places,
   for either share kind and on either side. A recipient leaves the share, as
-  above. An owner revokes it as `unshare` does, and a `deleted-shared-page`
-  notice says its recipients lose it. The delete is irreversible (no undo, no
+  above. An owner's delete ends the share and destroys the page on this device
+  (only `unshare` keeps it), and a `deleted-shared-page` notice says its
+  recipients lose it. The delete is irreversible (no undo, no
   redo). `LoroBackend::delete_exiting_shares` checks what can refuse before the
   first exit; an error after an exit names the shares already exited.
   `LoroBackend::delete_block` refuses every other removal of a mount.
@@ -423,7 +438,8 @@ and the two-instance keystone transitions `SharePage` / `MovePlacedRoot` /
 **Sibling position is not preserved.** `commit_share_prune` deletes the subtree
 and `create_mount_node` appends a fresh node at the end of the parent's child
 list, so the mounted content jumps to the bottom of its siblings. Preserve the
-original fractional index.
+original fractional index. An owner's `unshare` puts the lines where the mount
+stands then, so it does not bring back the position from before the share.
 
 ## End-to-end flow
 
@@ -471,18 +487,33 @@ share do not merge back into the personal tree on unmount. This is not a
 silent drop: reintegration now fails loudly (see
 `none_retention_reintegration_fails_loudly` in
 `crates/holon-loro/src/shared_tree.rs`) rather than quietly discarding the
-divergent edits.
+divergent edits. `unshare` does not reintegrate: it copies the current lines of
+the share (`subtree_copy.rs`), so it needs no history, and the main document
+gets none of the share's.
 
 ## Lifecycle & robustness gaps (MAJOR)
 
 - **Teardown exists.** `unshare` and `gc_orphans` are both registered
   operations on entity `tree`, alongside `share_subtree` and
   `accept_shared_subtree`; `list_operations` on that entity returns all four.
-  `unshare` takes the share's handle (see "Mount nodes") and tears down in a
+  `unshare` takes the share's handle (see "Mount nodes"). A recipient's
+  `unshare` and every delete tear down in a
   resurrection-safe order — the shared-doc registration first, under the
   doc's guard, so no write reaches the doc after that point; then the
   per-share workers, so no worker can re-write the snapshot after it is
-  deleted; then the share leaves the device endpoint, then the mount node. An owner's bare
+  deleted; then the share leaves the device endpoint, then the mount node.
+  An owner's `unshare` has an order of its own (`unshare_as_owner`), so that the
+  page has one home at every moment, also after a crash:
+  1. End the network, then the projection of the share.
+  2. Take the lines home in one write batch, under the write guards of the main
+     document and then the share: copy the lines, delete the mount, close and
+     unregister the share's document. A writer that still holds that document
+     gets an error.
+  3. Save the main document, then project it.
+  4. End the saves of the share, then delete its file and its secret.
+
+  A failure before the end of step 2 leaves the page shared, with its network
+  and its projection running again. `ShareEndKeeps.tla` checks this order. An owner's bare
   delete of its shared page asks that teardown to refuse, before anything is
   torn down, when the page has a child. `gc_orphans` deletes
   `shares/<id>.loro` and its `.peers.json` sidecar for shares with no
