@@ -716,6 +716,24 @@ enum Fault {
     Lines,
 }
 
+async fn panicked_worker()
+-> std::result::Result<debounced_commit_worker::DebouncedCommitWorkerHandle, String> {
+    let doc = Arc::new(LoroDoc::new());
+    let worker = debounced_commit_worker::spawn(
+        doc.clone(),
+        debounced_commit_worker::any_commit(),
+        Duration::ZERO,
+        "planted",
+        || async { panic!("{PLANTED_PANIC}") },
+    );
+    doc.get_map("m").insert("k", 1).unwrap();
+    doc.commit();
+    within("the planted worker ends", worker.finished()).await?;
+    Ok(worker)
+}
+
+const PLANTED_PANIC: &str = "planted panic of a worker";
+
 /// The end fails before the lines moved: the share goes on, for the guest too,
 /// and a second end works.
 async fn fails_before_the_move(page: DrawnPage, fault: Fault, tally: &Tally) -> CaseResult {
@@ -736,17 +754,7 @@ async fn fails_before_the_move(page: DrawnPage, fault: Fault, tally: &Tally) -> 
             type_into(&case.old, "not in its row ").map_err(|e| format!("type: {e:#}"))?;
         }
         Fault::Worker => {
-            let doc = Arc::new(LoroDoc::new());
-            let worker = debounced_commit_worker::spawn(
-                doc.clone(),
-                debounced_commit_worker::any_commit(),
-                Duration::ZERO,
-                "planted",
-                || async { panic!("planted panic of a projection") },
-            );
-            doc.get_map("m").insert("k", 1).unwrap();
-            doc.commit();
-            within("the planted worker ends", worker.finished()).await?;
+            let worker = panicked_worker().await?;
             let mut workers = owner.projection_workers.write().await;
             let projection = workers.get_mut(case.share.id.as_str()).expect("projected");
             let replaced = std::mem::replace(&mut projection.content, worker);
@@ -820,33 +828,79 @@ async fn fails_before_the_move(page: DrawnPage, fault: Fault, tally: &Tally) -> 
 }
 
 /// `step` fails after the lines moved: the owner reads the error, the page is
-/// home, and the next save and later starts keep it.
-async fn fails_after_the_move(page: DrawnPage, step: UnshareStep, tally: &Tally) -> CaseResult {
+/// home, and the next save and later starts keep it. With `two`, the projection
+/// after the save, or the end of the saves before the share is forgotten, fails
+/// too, and the answer names both errors.
+async fn fails_after_the_move(
+    page: DrawnPage,
+    step: UnshareStep,
+    two: bool,
+    tally: &Tally,
+) -> CaseResult {
     let case = BeforeTheEnd::start(&page, false).await?;
+    let owner = case.share.owner.clone();
+    let before = match step {
+        UnshareStep::SaveMain => UnshareStep::TakeLines,
+        UnshareStep::ForgetShare => UnshareStep::EndSaves,
+        other => panic!("{other:?} does not come after the move"),
+    };
+    let hold_before = case.hold(Hold::OwnerUnshare(before));
     let hold = case.hold(Hold::OwnerUnshare(step));
     let ending = case.end();
+    within("the end reaches the step before", hold_before.reached()).await?;
+    let batches_fail = &case.share.sql.batches_fail;
+    if two && step == UnshareStep::SaveMain {
+        // Before the lines move, so no pass of the projection's own worker
+        // brings their rows into the store first.
+        batches_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    } else if two {
+        let worker = panicked_worker().await?;
+        let mut workers = owner.save_workers.write().await;
+        let saves = workers.get_mut(case.share.id.as_str()).expect("saved");
+        let replaced = std::mem::replace(&mut saves.handle, worker);
+        drop(workers);
+        replaced.cancel().await.unwrap();
+    }
+    hold_before.release();
     within("the end reaches the step", hold.reached()).await?;
-    let owner = case.share.owner.clone();
     let folder = case.share.dirs[0].path();
     let share_file = owner.snapshot_store.snapshot_path(&case.share.id);
-    let blocked: Vec<Blocked> = match step {
+    let (files, own_error) = match step {
         // A save writes one of the two.
         UnshareStep::SaveMain => {
             let snapshot = folder.join(crate::loro_document_store::GLOBAL_SNAPSHOT_NAME);
-            vec![crate::update_log::log_path(&snapshot), snapshot]
+            let files = vec![crate::update_log::log_path(&snapshot), snapshot];
+            (files, "global doc save_all after unshare")
         }
-        UnshareStep::ForgetShare => vec![share_file.clone()],
-        other => panic!("{other:?} does not come after the move"),
+        _ => (vec![share_file.clone()], "delete_snapshot("),
+    };
+    let mut blocked: Vec<Blocked> = files.into_iter().map(Blocked::new).collect();
+    if two && step == UnshareStep::SaveMain {
+        // The projection saves the document itself before it writes rows, so
+        // the files are free again when it starts.
+        let projects = case.hold(Hold::OwnerUnshare(UnshareStep::ProjectMain));
+        hold.release();
+        within("the end reaches the projection", projects.reached()).await?;
+        blocked.clear();
+        projects.release();
     }
-    .into_iter()
-    .map(Blocked::new)
-    .collect();
     hold.release();
     let ended = within("the end", ending)
         .await?
         .expect("the end does not panic");
-    if ended.is_ok() {
-        return Err(format!("the end hides that {step:?} failed"));
+    batches_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let answer = match ended {
+        Ok(_) => return Err(format!("the end hides that {step:?} failed")),
+        Err(e) => format!("{e:#}"),
+    };
+    let other_error = match step {
+        UnshareStep::SaveMain => "planted: the store takes no batch",
+        _ => PLANTED_PANIC,
+    };
+    if !answer.contains(own_error) || answer.contains(other_error) != two {
+        return Err(format!(
+            "{step:?} failed, another step too: {two}; the answer is {answer}"
+        ));
     }
     let save_failed = owner
         .degraded_bus()
@@ -868,7 +922,7 @@ async fn fails_after_the_move(page: DrawnPage, step: UnshareStep, tally: &Tally)
         .await
         .map_err(|e| format!("the next save: {e:#}"))?;
     drop(owner);
-    tally.hit(&format!("{step:?} fails"));
+    tally.hit(&format!("{step:?} fails, another step too: {two}"));
     match case.starts_again_on(None).await? {
         "restart finds the page" => Ok(()),
         other => Err(format!("after the next save: {other}")),
@@ -1009,9 +1063,12 @@ fn the_page_has_one_home_when_a_step_fails() {
         });
     }
     for step in [UnshareStep::SaveMain, UnshareStep::ForgetShare] {
-        on_drawn_pages(&format!("{step:?} fails"), |page| {
-            fails_after_the_move(page, step, &tally)
-        });
+        for two in [false, true] {
+            on_drawn_pages(
+                &format!("{step:?} fails, another step too: {two}"),
+                |page| fails_after_the_move(page, step, two, &tally),
+            );
+        }
     }
     println!("reached: {:?}", tally.0.lock().unwrap());
 }

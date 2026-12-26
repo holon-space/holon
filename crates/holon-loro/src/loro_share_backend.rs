@@ -3400,24 +3400,33 @@ impl LoroShareBackend {
         let saved = self.save_main_document(subject).await;
         #[cfg(test)]
         self.hold_before(UnshareStep::ProjectMain).await;
-        self.project_main_document().await?;
-        if let Some(container) = container {
-            self.delete_row(container).await?;
+        let projected = self.project_main_document().await;
+        let row_deleted = match container {
+            Some(container) if projected.is_ok() => self.delete_row(container).await,
+            _ => Ok(()),
+        };
+        let failures: Vec<String> = [saved, projected, row_deleted]
+            .into_iter()
+            .filter_map(|step| step.err().map(|e| format!("{e:#}")))
+            .collect();
+        if !failures.is_empty() {
+            return Err(err(failures.join("; ")));
         }
-        saved?;
         #[cfg(test)]
         self.hold_before(UnshareStep::EndSaves).await;
-        let failures = self.end_saves(id).await;
+        let mut failures = self.end_saves(id).await;
         #[cfg(test)]
         self.hold_before(UnshareStep::ForgetShare).await;
-        self.forget_share(id).await?;
+        let forgotten = self.forget_share(id).await;
         if !failures.is_empty() {
+            failures.extend(forgotten.err().map(|e| format!("{e:#}")));
             return Err(Box::new(SavesEndFailed {
                 page: subject.to_string(),
                 share: id.clone(),
                 failures: failures.join("; "),
             }));
         }
+        forgotten?;
         Ok(kept)
     }
 
