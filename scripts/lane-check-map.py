@@ -53,7 +53,7 @@ SCOPES = {
                      "wait-profile-pbt", "just-calls-once", "side-by-side", "android", "arch-gaps-items",
                      "arch-gaps-errors", "check-gate-attestations", "copy-tree", "merged-test-list", "just-record-nested",
                      "target-gc", "known-reds-gating-seed", "gate-run",
-                     "gate-run-trouble"), SCRIPTS),
+                     "gate-run-trouble", "two-recipe-runs"), SCRIPTS),
 }
 
 

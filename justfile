@@ -1677,6 +1677,7 @@ cargo-free-checks *skip:
     check script gate-run target/gate-logs/gate-arch-gate-run.log 'test-gate-run: 0 failure(s) *' ./scripts/test-gate-run.py
     check script gate-run-trouble target/gate-logs/gate-arch-gate-run-trouble.log 'trouble: 0 of * cases red *' ./scripts/test-gate-run-trouble.py .
     check script side-by-side target/gate-logs/gate-arch-side-by-side.log 'test-side-by-side: 0 failure(s) *' ./scripts/test-side-by-side.py
+    check script two-recipe-runs target/gate-logs/gate-arch-two-recipe-runs.log 'two-recipes: 0 verdict differences, 0 text differences *' ./scripts/test-two-recipe-runs.py .
     check script android target/gate-logs/gate-arch-android.log '* passed*' ./scripts/test-android.sh
     check script arch-gaps-items target/gate-logs/gate-arch-arch-gaps-items.log 'ok' uv run --no-project --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-items.py
     check script arch-gaps-errors target/gate-logs/gate-arch-arch-gaps-errors.log 'ok' uv run --no-project --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-errors.py

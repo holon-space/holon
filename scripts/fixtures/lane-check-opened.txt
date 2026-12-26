@@ -260,3 +260,5 @@ gate-run	scripts/test-gate-run.py
 gate-run-trouble	scripts/gate-run.py
 gate-run-trouble	scripts/test-gate-run-trouble.py
 gate-run-trouble	scripts/test-gate-run.py
+two-recipe-runs	scripts/side-by-side.py
+two-recipe-runs	scripts/test-two-recipe-runs.py
