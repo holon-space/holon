@@ -210,6 +210,41 @@ fn a_check_judges_the_new_text_when_the_view_was_read_before_the_edit_arrived() 
     <Sut as StateMachineTest>::check_invariants(&sut, &ref_state);
 }
 
+/// A check clears the receiver's view too. Example-based, because no invariant
+/// reads that view.
+#[test]
+fn a_check_clears_the_view_of_the_receiver() {
+    use holon_pbt_core::capabilities::SutRenderer;
+
+    let ref_state = wide_e2e_ref();
+    let sut = <Sut as StateMachineTest>::init_test(&ref_state);
+    let receiver = sut
+        .handle()
+        .receiver()
+        .frontend()
+        .expect("the receiver renders");
+    let before = sut.runtime().block_on(async {
+        let before = receiver.widget_tree_snapshot().await;
+        receiver
+            .apply_navigate_focus(
+                CapRegion::Main,
+                &holon_api::EntityUri::block("receiver-root"),
+            )
+            .await;
+        before
+    });
+    sut.settle_projections();
+    <Sut as StateMachineTest>::check_invariants(&sut, &ref_state);
+    let (after, fresh) = sut.runtime().block_on(async {
+        (
+            receiver.widget_tree_snapshot().await,
+            receiver.widget_tree_snapshot_fresh().await,
+        )
+    });
+    assert_ne!(before, fresh, "the receiver shows another page");
+    assert_eq!(after, fresh, "the check kept the receiver's old view");
+}
+
 /// An outside editor adds the headline `outside` to the file of `page`, then
 /// changes its text.
 fn outside_line_then_its_edit(
