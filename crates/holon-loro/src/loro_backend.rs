@@ -1590,7 +1590,7 @@ fn decode_version(version: &Version) -> Result<loro::Frontiers, ApiError> {
 /// the node between enumeration and the per-node reads — from a genuine
 /// ordering-invariant violation on a live node. `Err` from `is_node_deleted`
 /// means the tree no longer knows the node at all: the same torn shape.
-fn node_deleted_now(tree: &loro::LoroTree, node: loro::TreeID) -> bool {
+pub(crate) fn node_deleted_now(tree: &loro::LoroTree, node: loro::TreeID) -> bool {
     tree.is_node_deleted(&node).unwrap_or(true)
 }
 
@@ -2259,7 +2259,7 @@ fn is_node_alive(tree: &loro::LoroTree, node: loro::TreeID) -> anyhow::Result<bo
 /// The node whose fields are the row of the id that the live nodes `carriers`
 /// carry: the smallest, as the stable-id index resolves it. A mount is a
 /// placement record, not a block: the share projection owns its row.
-fn row_carrier(
+pub(crate) fn row_carrier(
     tree: &loro::LoroTree,
     carriers: impl IntoIterator<Item = loro::TreeID>,
 ) -> Option<loro::TreeID> {
@@ -2372,13 +2372,14 @@ fn read_alive_into(
 /// child is withheld rather than erred; unreadable meta on a live child is
 /// corruption and fails loud.
 fn children_of_node(
-    tree: &loro::LoroTree,
+    doc: &loro::LoroDoc,
     parent: loro::TreeID,
     parent_id: &str,
 ) -> Result<Vec<String>, ApiError> {
+    let tree = doc.get_tree(TREE_NAME);
     let mut result = Vec::new();
-    for tid in tree.children(parent).unwrap_or_default() {
-        match classify(tree, tid) {
+    for tid in crate::row_nodes::child_rows(doc, Some(parent)) {
+        match classify(&tree, tid) {
             LiveNode::Settled(sid) => result.push(EntityUri::block(&sid).to_string()),
             LiveNode::HalfBorn => warn_half_born("list_children", tid, parent_id),
             LiveNode::MetaUnreadable => {
@@ -2887,7 +2888,8 @@ impl LoroBackend {
         parent: loro::TreeID,
         parent_id: &str,
     ) -> Result<Vec<String>, ApiError> {
-        children_of_node(&doc.get_tree(TREE_NAME), parent, parent_id)
+        let doc = LoroDocument::from_existing(doc.clone(), parent_id.to_string());
+        children_of_node(&doc.doc(), parent, parent_id)
     }
 
     /// Every live block in the layout doc, at the depths `traversal` admits.
@@ -2934,8 +2936,7 @@ impl LoroBackend {
     ) -> Result<Vec<String>, ApiError> {
         self.layout_doc()
             .with_read(|doc| {
-                children_of_node(&doc.get_tree(TREE_NAME), parent, parent_id)
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))
+                children_of_node(doc, parent, parent_id).map_err(|e| anyhow::anyhow!("{e:?}"))
             })
             .map_err(|e| ApiError::InternalError {
                 message: format!("list_children({parent_id}) in the layout doc: {e:#}"),
@@ -3198,30 +3199,17 @@ impl LoroBackend {
         target: &WriteTarget,
         id: &str,
     ) -> Result<(), ApiError> {
-        let (mounts, doc) = match target {
+        let doc = match target {
             WriteTarget::Global(_) => return Ok(()),
-            WriteTarget::Layout(node) => (
-                self.layout_doc()
-                    .with_read(|doc| {
-                        Ok(crate::shared_tree::mounts_in_subtree(
-                            &doc.get_tree(TREE_NAME),
-                            *node,
-                        ))
-                    })
-                    .map_err(|e| ApiError::InternalError {
-                        message: format!("read the layout doc under {id}: {e:#}"),
-                    })?,
-                "the layout doc".to_string(),
-            ),
-            WriteTarget::Shared {
-                shared_tree_id,
-                doc,
-                tree_id,
-            } => (
-                crate::shared_tree::mounts_in_subtree(&doc.get_tree(TREE_NAME), *tree_id),
-                format!("shared tree {shared_tree_id}"),
-            ),
+            WriteTarget::Layout(_) => "the layout doc".to_string(),
+            WriteTarget::Shared { shared_tree_id, .. } => format!("shared tree {shared_tree_id}"),
         };
+        let (held_in, node) = self.target_doc(target);
+        let mounts = held_in
+            .with_read(|doc| Ok(crate::row_nodes::mounts_deleted_with(doc, node)))
+            .map_err(|e| ApiError::InternalError {
+                message: format!("read {doc} under {id}: {e:#}"),
+            })?;
         match mounts.first() {
             None => Ok(()),
             Some((_, info)) => Err(ApiError::InternalError {
@@ -3261,7 +3249,7 @@ impl LoroBackend {
             .with_read(|doc| {
                 let tree = doc.get_tree(TREE_NAME);
                 let mut shares = Vec::new();
-                for (node, info) in crate::shared_tree::mounts_in_subtree(&tree, *root) {
+                for (node, info) in crate::row_nodes::mounts_deleted_with(doc, *root) {
                     let handle = match info.kind()? {
                         crate::shared_tree::ShareKind::Page { root: page } => {
                             EntityUri::block(page)
@@ -5593,10 +5581,8 @@ impl LoroBackend {
                 // param (accepts both id formats)
                 let parent_uri = EntityUri::from_raw(parent_id);
                 // `Ok(None)` ⇒ no_parent/sentinel ⇒ the tree roots.
-                let children_tids = match resolve_parent_tree_id(doc, &parent_uri)? {
-                    None => tree.roots(),
-                    Some(tree_id) => tree.children(tree_id).unwrap_or_default(),
-                };
+                let parent = resolve_parent_tree_id(doc, &parent_uri)?;
+                let children_tids = crate::row_nodes::child_rows(doc, parent);
 
                 let mut result = Vec::new();
                 for tid in &children_tids {
@@ -5841,9 +5827,10 @@ impl CoreOperations for LoroBackend {
         Ok(())
     }
 
-    /// Delete a block from the Loro tree. Idempotent: already-deleted and
-    /// never-seeded blocks are a no-op success (no `Change::Deleted` emitted —
-    /// the concurrent deleter or prior operation already handled it).
+    /// Delete a block from the Loro tree, on every node of its id. Idempotent:
+    /// already-deleted and never-seeded blocks are a no-op success (no
+    /// `Change::Deleted` emitted — the concurrent deleter or prior operation
+    /// already handled it).
     async fn delete_block(&self, id: &str) -> Result<(), ApiError> {
         // Route to the doc that actually holds the live node (global or a
         // shared subtree). `BlockNotFound` means already-gone (never seeded or
@@ -5861,25 +5848,9 @@ impl CoreOperations for LoroBackend {
         let mut did_delete = false;
         write_doc
             .with_write(WriteOrigin::BlockOps, |doc| {
-                let tree = doc.get_tree(TREE_NAME);
-                // A block's mergeable children are ROOT containers, which
-                // `tree.delete` leaves alive holding the block's content. Name
-                // them while the subtree still exists, purge them once it is
-                // gone.
-                let roots = crate::deleted_container_purge::subtree_roots(&tree, tree_id)?;
-                match tree.delete(tree_id) {
-                    Ok(()) => {
-                        crate::deleted_container_purge::purge_roots(doc, &roots)?;
-                        doc.commit();
-                        did_delete = true;
-                        Ok(())
-                    }
-                    Err(loro::LoroError::TreeError(
-                        loro::LoroTreeError::TreeNodeNotExist(_)
-                        | loro::LoroTreeError::TreeNodeDeletedOrNotExist(_),
-                    )) => Ok(()),
-                    Err(e) => Err(e.into()),
-                }
+                did_delete = crate::row_nodes::delete_rows(doc, &[tree_id])?;
+                doc.commit();
+                Ok(())
             })
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to delete block: {}", e),
@@ -6142,18 +6113,7 @@ impl CoreOperations for LoroBackend {
 
         self.collab_doc
             .with_write(WriteOrigin::BlockOps, move |doc| {
-                let tree = doc.get_tree(TREE_NAME);
-                // Name every doomed subtree's root containers before ANY
-                // delete: one id in the batch may be an ancestor of another,
-                // and a deleted node no longer names its roots.
-                let mut roots = Vec::new();
-                for tid in &resolved {
-                    roots.extend(crate::deleted_container_purge::subtree_roots(&tree, *tid)?);
-                }
-                for tid in &resolved {
-                    tree.delete(*tid)?;
-                }
-                crate::deleted_container_purge::purge_roots(doc, &roots)?;
+                crate::row_nodes::delete_rows(doc, &resolved)?;
                 doc.commit();
                 Ok(())
             })

@@ -4,6 +4,7 @@ mod a_listener_joins_during_an_event;
 mod batch_rollback_guard;
 mod block_source_boundaries;
 mod compacted_peer_receives_concurrent_edits;
+mod delete_takes_every_node_pbt;
 #[cfg(unix)]
 mod device_key_account_pbt;
 mod ending_a_share_is_warned_of;

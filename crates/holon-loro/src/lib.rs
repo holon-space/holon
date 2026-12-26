@@ -119,6 +119,7 @@ mod revert_to_rollback_probe;
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 pub mod roster_sidecar;
+mod row_nodes;
 /// The settled-read policy every structural reader of the Loro block tree
 /// routes through (half-born withholding + its reachability closure).
 mod settled_read;
