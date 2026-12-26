@@ -260,22 +260,23 @@ impl Device {
         self.types_line(&line).await;
     }
 
-    fn show_stored(&mut self) {
+    fn stored_seed(&self) -> holon_frontend::editor_source::SurfaceSeed {
         let block = stored(&self.doc);
         let marks = block.block.marks.clone().unwrap_or_default();
-        let seed =
-            self.vm
-                .project_authority(&block.block.content, &marks, task_state(&block).as_deref());
-        let seq = self.vm.last_local_seq();
+        self.vm
+            .project_authority(&block.block.content, &marks, task_state(&block).as_deref())
+    }
+
+    fn show_stored(&mut self) {
+        let (seed, seq) = (self.stored_seed(), self.vm.last_local_seq());
         self.vm.set_buffer_from_authority(&seed, seq);
     }
 
     /// The editor has drawn only `part` of the stored text.
     fn show_part(&mut self, part: &str) {
-        self.show_stored();
-        let line = self.vm.buffer().replace(&source(&stored(&self.doc)), part);
-        let seq = self.vm.last_local_seq();
-        self.vm.set_buffer_from_authority(&line, seq);
+        let (mut seed, seq) = (self.stored_seed(), self.vm.last_local_seq());
+        seed.text = seed.text.replace(&source(&stored(&self.doc)), part);
+        self.vm.set_buffer_from_authority(&seed, seq);
     }
 
     async fn press(&mut self, key: Key, device: usize) {

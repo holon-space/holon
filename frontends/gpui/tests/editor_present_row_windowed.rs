@@ -209,7 +209,7 @@ enum Action {
     Split(At),
     /// A letter, its undo, then Enter.
     UndoSplit(At),
-    /// A letter and its undo, a second keyword from outside, then the redo.
+    /// After the change a letter, its undo, then the redo.
     Redo(At),
     /// A letter, the change and the leaving with no frame between them.
     KeyThenLeave(At),
