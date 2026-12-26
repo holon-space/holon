@@ -30,6 +30,7 @@ use holon_loro::join_at_start::AtStart;
 use holon_loro::loro_backend::LoroBackend;
 use holon_loro::loro_backend::NewBlockWithProperties;
 use holon_loro::pairing_swap::PairingMarker;
+use holon_loro::peer_versions::PeerVersions;
 use holon_loro::share_identity::IdentitySlot;
 use holon_loro::share_identity::ShareIdentity;
 
@@ -631,6 +632,7 @@ async fn a_join_that_an_older_program_left_half_done_keeps_its_archive_and_names
         let dir = tempfile::tempdir().expect("the device's folder");
         let archive = old_half_join(dir.path(), stop).await;
         let kept = std::fs::read(global_snapshot(&archive)).expect("the archived document");
+        let device = PeerVersions::open(dir.path()).expect("the ledger").device();
         for start in 1..=2 {
             let end = holon_loro::join_at_start::finish_ready_join(
                 dir.path(),
@@ -648,6 +650,12 @@ async fn a_join_that_an_older_program_left_half_done_keeps_its_archive_and_names
                 std::fs::read(global_snapshot(&archive)).ok().as_ref(), // ALLOW(ok): a missing file is the fault
                 Some(&kept),
                 "{stop:?}, start {start}: the archive is not what the old program left"
+            );
+            let ledger = store.peer_versions().expect("the ledger");
+            assert_eq!(
+                ledger.device(),
+                device,
+                "{stop:?}, start {start}: the owner knows this device under another number"
             );
             let told = format!("{:?}", bus.current());
             let back = live_ids(&store).await.expect("the blocks");

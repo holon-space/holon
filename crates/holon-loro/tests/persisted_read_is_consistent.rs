@@ -1,46 +1,48 @@
 //! A reader of the persisted document (snapshot plus log) is excluded while a
-//! save or a file swap holds the store's save lock, so it never sees a
-//! snapshot and a log that belong to different moments.
+//! save holds the store's save lock, so it never sees a snapshot and a log that
+//! belong to different moments. Nothing to draw: one writer beside one reader.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use holon_loro::DocScope;
-use holon_loro::GLOBAL_SNAPSHOT_NAME;
 use holon_loro::LoroDocumentStore;
 
+const EDITS: usize = 200;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reader_waits_out_a_swap_instead_of_seeing_its_middle() {
+async fn a_read_beside_saves_holds_each_acknowledged_edit() {
     let dir = tempfile::TempDir::new().unwrap();
-    let snapshot = dir.path().join(GLOBAL_SNAPSHOT_NAME);
     let store = LoroDocumentStore::new(dir.path().to_path_buf());
     let doc = store.get_doc(DocScope::Global).await.unwrap();
-    doc.insert_text("body", 0, "before ").unwrap();
+    doc.insert_text("body", 0, &"text ".repeat(4000)).unwrap();
     store.save_all().await.unwrap();
-    let stale_snapshot = std::fs::read(&snapshot).unwrap();
-    doc.insert_text("body", 0, "acknowledged ").unwrap();
-    let expected = doc.with_read(|d| Ok(d.get_deep_value())).unwrap();
+    let start = doc.with_read(|d| Ok(d.get_text("body").len_unicode()));
+    let start = start.unwrap();
 
-    let reader = {
-        let store = store.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            store.read_persisted(DocScope::Global).await.unwrap().0
-        })
-    };
+    let saved = Arc::new(AtomicUsize::new(0));
+    let writer = tokio::spawn({
+        let (store, saved) = (store.clone(), Arc::clone(&saved));
+        async move {
+            for n in 1..=EDITS {
+                doc.insert_text("body", 0, "x").unwrap();
+                // Into the log first, then into a snapshot with an empty log.
+                store.save_all().await.unwrap();
+                saved.store(n, Ordering::SeqCst);
+                store.checkpoint().await.unwrap();
+            }
+        }
+    });
 
-    // The swap checkpoints first, then passes through a state with the
-    // previous snapshot and an empty log, which lacks the acknowledged text.
-    let swapped = store
-        .replace_global_files(|_| {
-            let current = std::fs::read(&snapshot).unwrap();
-            std::fs::write(&snapshot, &stale_snapshot).unwrap();
-            std::thread::sleep(Duration::from_millis(400));
-            std::fs::write(&snapshot, &current).unwrap();
-            Ok(())
-        })
-        .await;
-    swapped.unwrap();
-
-    let read = reader.await.unwrap();
-    assert_eq!(read.get_deep_value(), expected);
+    let mut reads = 0;
+    while !writer.is_finished() {
+        let before = saved.load(Ordering::SeqCst);
+        let (read, _) = store.read_persisted(DocScope::Global).await.unwrap();
+        let held = read.get_text("body").len_unicode() - start;
+        assert!(held >= before, "read {held} edits, {before} were saved");
+        reads += 1;
+    }
+    writer.await.unwrap();
+    assert!(reads > 10, "only {reads} reads ran beside the saves");
 }

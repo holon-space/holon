@@ -423,22 +423,6 @@ impl LoroDocumentStore {
         self.checkpoint_locked(&mut saved).await
     }
 
-    /// Run `swap` on the storage dir while no save can run, with the global
-    /// document checkpointed first: its snapshot is the whole document and its
-    /// log holds no record. The next save writes a fresh snapshot, so whatever
-    /// global snapshot `swap` leaves in place is replaced, never appended to.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub async fn replace_global_files<R>(
-        &self,
-        swap: impl FnOnce(&Path) -> Result<R>,
-    ) -> Result<R> {
-        let mut saved = self.saved.lock().await;
-        self.checkpoint_locked(&mut saved).await?;
-        let result = swap(&self.storage_dir);
-        saved.remove(DocScope::Global.doc_id());
-        result
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     async fn checkpoint_locked(&self, saved: &mut HashMap<&'static str, Persisted>) -> Result<()> {
         for (scope, doc) in self.loaded_docs().await {

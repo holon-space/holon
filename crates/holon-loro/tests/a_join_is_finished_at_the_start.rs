@@ -34,6 +34,8 @@ use proptest::prelude::*;
 
 const OWNER: u64 = 7;
 const STAMP: &str = "20261226T080000.000Z";
+/// Of an archive that an older pairing left.
+const OLDER: &str = "20250101T080000.000Z";
 
 #[derive(Debug, Clone, Copy)]
 enum Fault {
@@ -54,6 +56,8 @@ enum Index {
 #[derive(Debug, Clone)]
 struct Case {
     owner_is_cut: bool,
+    /// The own store has a document without a block.
+    own_is_empty: bool,
     index: Index,
     /// The person types before each of these starts, as long as the store is
     /// still this device's own.
@@ -66,11 +70,13 @@ fn case() -> impl Strategy<Value = Case> {
     let index = proptest::sample::select(vec![Index::NoFile, Index::Behind, Index::Ahead]);
     (
         any::<bool>(),
+        any::<bool>(),
         index,
         proptest::collection::vec(fault, 0..5),
     )
-        .prop_map(|(owner_is_cut, index, starts)| Case {
+        .prop_map(|(owner_is_cut, own_is_empty, index, starts)| Case {
             owner_is_cut,
+            own_is_empty,
             index,
             starts,
         })
@@ -161,7 +167,19 @@ fn store_holds_the_index(dir: &Path) -> bool {
     synced.iter().all(|id| doc.oplog_vv().includes_id(id))
 }
 
-/// A device with a block of its own, and a complete copy of the owner's store.
+fn archive(dir: &Path, stamp: &str) -> PathBuf {
+    dir.join("archive").join(stamp)
+}
+
+/// A store with a document and no block.
+async fn empty_session(dir: &Path) {
+    let store = LoroDocumentStore::new(dir.to_path_buf());
+    store.get_doc(DocScope::Global).await.expect("the document");
+    store.save_all().await.expect("the save");
+}
+
+/// A device with its own store, the archive of an older pairing, and a complete
+/// copy of the owner's store.
 async fn ready(dir: &Path, owner_is_cut: bool) -> PathBuf {
     let owner = tempfile::tempdir().expect("the owner's folder");
     session(owner.path(), "owner").await;
@@ -177,14 +195,14 @@ async fn ready(dir: &Path, owner_is_cut: bool) -> PathBuf {
     let copy = pairing_swap::global_snapshot(&staging);
     std::fs::write(copy, doc.export(form).expect("the copy")).expect("the copy");
 
-    session(dir, "first").await;
+    session(&archive(dir, OLDER), "older").await;
     let own = PeerVersions::open(dir).expect("the ledger");
     PeerVersions::create(&staging, own.device())
         .expect("the ledger of the copy")
         .record(&PeerVersions::in_memory(OWNER).hello(&doc.oplog_vv()))
         .expect("the version of the owner");
     let marker = PairingMarker {
-        archive: dir.join("archive").join(STAMP),
+        archive: archive(dir, STAMP),
         staging: staging.clone(),
         owner: "owner".to_string(),
         started_at: STAMP.to_string(),
@@ -209,12 +227,18 @@ fn start(dir: &Path, fault: Option<Fault>) -> Option<AtStart> {
 async fn check(case: Case) {
     let dir = tempfile::tempdir().expect("the device's folder");
     let dir = dir.path();
+    let mut ids = Vec::new();
+    if case.own_is_empty {
+        empty_session(dir).await;
+    } else {
+        ids.extend(session(dir, "first").await);
+    }
     ready(dir, case.owner_is_cut).await;
+    let older = files(&archive(dir, OLDER));
     write_watermark(dir, case.index);
     let owners = PeerVersions::open(&dir.join(format!("staging-{STAMP}")))
         .expect("the ledger of the copy")
         .known();
-    let mut ids = typed_in("first").to_vec();
 
     // A stop leaves the files to the next start: nobody opens them between.
     let mut stopped = false;
@@ -256,6 +280,12 @@ async fn check(case: Case) {
         );
     }
 
+    assert_eq!(
+        blocks(&archive(dir, STAMP)),
+        all(&ids),
+        "the archive of this join: {case:?}"
+    );
+    assert!(files(&archive(dir, OLDER)) == older, "{case:?}");
     ids.extend(typed_in("owner"));
     assert_eq!(blocks(dir), all(&ids), "the joined store: {case:?}");
     assert_eq!(PeerVersions::open(dir).unwrap().known(), owners, "{case:?}");
@@ -301,12 +331,14 @@ fn a_start_that_stops_or_fails_at_a_step_loses_nothing() {
     for second in faults() {
         run(Case {
             owner_is_cut: false,
+            own_is_empty: false,
             index: Index::Behind,
             starts: vec![second],
         });
         for first in Step::ALL.map(Fault::Stop) {
             run(Case {
                 owner_is_cut: true,
+                own_is_empty: true,
                 index: Index::Ahead,
                 starts: vec![first, second],
             });
@@ -322,11 +354,35 @@ proptest! {
     }
 }
 
+/// One state, nothing to draw: the document of the own store is gone, and an
+/// older pairing left an archive with one.
+#[test]
+fn a_device_without_a_document_takes_none_from_an_older_archive() {
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        ready(dir, false).await;
+        let older = files(&archive(dir, OLDER));
+
+        let end = start(dir, None);
+        assert!(matches!(end, Some(AtStart::Failed(_))), "{end:?}");
+        assert!(!pairing_swap::global_snapshot(dir).exists());
+
+        let mut ids = session(dir, "typed").await.to_vec();
+        let end = start(dir, None);
+        assert!(matches!(end, Some(AtStart::Joined { .. })), "{end:?}");
+        ids.extend(typed_in("owner"));
+        assert_eq!(blocks(dir), all(&ids));
+        assert!(files(&archive(dir, OLDER)) == older);
+    });
+}
+
 /// One state, nothing to draw: a share that the person opened after the copy.
 #[test]
 fn a_device_with_an_open_share_keeps_its_own_store() {
     runtime().block_on(async {
         let dir = tempfile::tempdir().unwrap();
+        session(dir.path(), "first").await;
         let staging = ready(dir.path(), false).await;
         let store = LoroDocumentStore::new(dir.path().to_path_buf());
         let doc = store.get_doc(DocScope::Global).await.unwrap();

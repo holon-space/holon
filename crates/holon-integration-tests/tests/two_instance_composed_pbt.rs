@@ -2777,29 +2777,51 @@ fn reimported<'a>(
     block
 }
 
+/// Whether the receiver refuses the note under the recipe, and how a user edit
+/// of it ends there.
+async fn recipe_note_verdict(
+    handle: &std::sync::Arc<
+        holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+    >,
+    text: &str,
+) -> (Option<String>, Result<(), String>) {
+    use holon_pbt_core::capabilities::SutReadOnlyEditAttempt;
+
+    let refusal = write_tier_of(handle, false)
+        .await
+        .refusal_for(SOLO_RECIPE_NOTE)
+        .expect("the receiver's authority answers")
+        .map(|refusal| format!("{refusal:?}"));
+    let edit = handle
+        .receiver()
+        .frontend()
+        .expect("the receiver boots the full_headless frontend")
+        .attempt_read_only_edit(SOLO_RECIPE_NOTE, text)
+        .await;
+    (refusal, edit)
+}
+
 /// **The third write-tier seam, in the composed two-instance slice (D118.a).**
 ///
 /// The whole-store pairing re-import writes through `BlockOrdering`, never the
 /// operation dispatcher, so nothing it does is judged by the dispatcher's
-/// write-tier gate. A block it places under a document homed in a
-/// `WriteTier::ReadOnly` file must inherit that home's refusal, or the pair
-/// leaves this device holding text it can edit and no writer can ever put into
-/// the authoritative file.
+/// write-tier gate. The re-import runs at the start, so a block it places under
+/// a document homed in a `WriteTier::ReadOnly` file must get the verdict that
+/// the same block has after any other restart, never a weaker one.
 ///
 /// Driven through the shipping path: `device.pair_offer` on the owner and
 /// `device.pair_with_owner` on the receiver, both dispatched on their own
 /// production engines, and the verdict read off the RECEIVER's own authority.
 ///
-/// Two oracles and a standing negative control:
-/// (a) the re-imported block earns the recipe's refusal;
-/// (b) a user edit aimed at it through the receiver's production engine is
-///     refused, and names the format;
+/// The receiver restarts once before the pair, which gives the expected values:
+/// (a) the verdict on the re-imported block is the one from that restart;
+/// (b) a user edit aimed at it through the receiver's production engine ends as
+///     it did after that restart;
 /// (c) a second block, re-imported the same way under an ORDINARY parent, is
-///     NOT refused and DOES take a user edit — so (a) and (b) cannot be
-///     satisfied by an authority that refuses everything, which is the way
-///     this rung would otherwise rot into a tautology.
+///     NOT refused and DOES take a user edit, while the recipe's own step stays
+///     refused.
 #[test]
-fn a_pairing_reimport_under_a_read_only_home_inherits_its_refusal() {
+fn a_pairing_reimport_under_a_read_only_home_is_refused_as_after_any_restart() {
     use holon_pbt_core::capabilities::SutReadOnlyEditAttempt;
 
     let rt = rt();
@@ -2823,7 +2845,10 @@ fn a_pairing_reimport_under_a_read_only_home_inherits_its_refusal() {
         let day = receiver_day_block(&handle).await;
         seed_the_receivers_pre_pair_notes(&handle, &day).await;
         drop(receiver_tier);
-        let (handle, _, accepted) = run_production_pairing(caps, handle).await;
+        let handle = handle.restart_receiver(caps).await;
+        let after_restart = recipe_note_verdict(&handle, "rewritten once").await;
+        let (handle, _, accepted) =
+            run_production_pairing(holon_pbt_core::composition::CapMap::new(), handle).await;
         accepted.unwrap_or_else(|e| {
             panic!("pairing a receiver that holds its own content was REFUSED: {e}")
         });
@@ -2833,45 +2858,31 @@ fn a_pairing_reimport_under_a_read_only_home_inherits_its_refusal() {
         reimported(&receiver_tree, SOLO_ORDINARY_NOTE, day.as_str());
         let receiver_tier = write_tier_of(&handle, false).await;
 
-        // (a) the tier verdict, from the receiving device's own authority.
+        // (a) and (b)
+        assert_eq!(
+            recipe_note_verdict(&handle, "rewritten twice").await,
+            after_restart,
+            "`{SOLO_RECIPE_NOTE}` is judged in another way after the join than after a plain \
+             restart (the refusal, the end of an edit)"
+        );
         assert!(
             receiver_tier
-                .refusal_for(SOLO_RECIPE_NOTE)
+                .refusal_for(RECEIVER_RECIPE_STEP)
                 .expect("the receiver's authority answers")
                 .is_some(),
-            "`{SOLO_RECIPE_NOTE}` was re-imported under `{RECEIVER_RECIPE_STEP}`, a block of the \
-             read-only-format recipe, yet the receiver's production WriteTierAuthority still \
-             lets it be edited. The pair reopened the hole the refusal closed."
-        );
-
-        // (b) and the writer that reads that verdict actually refuses.
-        let refusal = handle
-            .receiver()
-            .frontend()
-            .expect("the receiver boots the full_headless frontend")
-            .attempt_read_only_edit(SOLO_RECIPE_NOTE, "rewritten")
-            .await
-            .expect_err(
-                "a user edit to the re-imported block was ACCEPTED; the store would hold text no \
-                 writer can ever put into the recipe file",
-            );
-        assert!(
-            refusal.contains("read-only format"),
-            "the refusal must name the tier so the UI can disclose it; got: {refusal}"
+            "the join took the refusal from `{RECEIVER_RECIPE_STEP}`, a block of the recipe file"
         );
 
         // (c) the control. Same device, same seeding route, same re-import,
         // ordinary parent — so a `Some` here would mean the authority refuses
-        // by something other than the home, and (a) and (b) above would prove
-        // nothing about the recipe.
+        // by something other than the home.
         assert_eq!(
             receiver_tier
                 .refusal_for(SOLO_ORDINARY_NOTE)
                 .expect("the receiver's authority answers"),
             None,
             "`{SOLO_ORDINARY_NOTE}` hangs under an ordinary parent, yet the receiver's authority \
-             refuses it too — the tier verdict is not reading the home, so the oracles above are \
-             satisfied by a gate that refuses everything"
+             refuses it too — the tier verdict is not reading the home"
         );
         handle
             .receiver()
@@ -3725,6 +3736,19 @@ async fn check_rebuilt_receiver(
         .collect();
     let owner = handle.loro_tree_state(true, &device_local).await;
     let receiver = handle.loro_tree_state(false, &device_local).await;
+    let text_of = |tree: &TreeState, id: &str| tree.get(id).map(|b| b.block.content.clone());
+    let changed: Vec<String> = owner_before
+        .keys()
+        .filter(|id| !device_local.iter().any(|local| local.as_str() == id.as_str()))
+        .map(|id| (id, text_of(&owner_before, id), text_of(&owner, id)))
+        .filter(|(_, before, now)| before != now)
+        .map(|(id, before, now)| format!("{id}: {before:?} -> {now:?}"))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "the join changed the owner's own text ({case:?}):\n  {}",
+        changed.join("\n  ")
+    );
     let differ = blocks_that_differ(&owner, &receiver);
     assert!(
         differ.is_empty(),
