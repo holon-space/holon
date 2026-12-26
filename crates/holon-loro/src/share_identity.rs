@@ -126,4 +126,17 @@ impl IdentitySlot {
             .expect("the slot owns its sender");
         self.require()
     }
+
+    /// The identity, however late the keychain gives it.
+    pub async fn filled(&self) -> Arc<ShareIdentity> {
+        let mut state = self.state.subscribe();
+        let state = state
+            .wait_for(|state| matches!(state, State::Ready(_)))
+            .await
+            .expect("the slot owns its sender");
+        let State::Ready(identity) = &*state else {
+            unreachable!("waited for a filled slot")
+        };
+        identity.clone()
+    }
 }

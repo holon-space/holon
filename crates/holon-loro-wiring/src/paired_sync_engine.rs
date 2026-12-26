@@ -1,7 +1,6 @@
 //! The rounds of the paired-sync net over iroh: the main document, the device
 //! list and the ledger of one store.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +13,7 @@ use holon_conditions::condition_bus::Condition;
 use holon_conditions::condition_bus::ConditionBus;
 use holon_conditions::condition_bus::ConditionKey;
 use holon_conditions::condition_bus::ConditionKind;
+use holon_core::SyncGateWatcher;
 use holon_loro::DocScope;
 use holon_loro::LoroDocumentStore;
 use holon_loro::container_registry::ROOT_CONTAINER_ID;
@@ -30,6 +30,7 @@ use holon_loro::pairing_swap;
 use holon_loro::peer_import::PeerReadAccess;
 use holon_loro::peer_versions::PeerVersions;
 use holon_loro::share_enrollment::CapabilitySecret;
+use holon_loro::share_identity::IdentitySlot;
 use iroh::EndpointAddr;
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
@@ -43,19 +44,27 @@ use crate::paired_sync_net::RoundFailure;
 
 pub const ADDRESSES_FILE: &str = "paired-peers.json";
 
-/// Where each paired device was reached last.
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reach {
+    /// The port the peers know this device by.
+    port: Option<u16>,
+    /// Where each paired device was reached last.
+    peers: Vec<EndpointAddr>,
+}
+
 struct Addresses {
     path: PathBuf,
-    known: std::sync::Mutex<BTreeMap<EndpointId, EndpointAddr>>,
+    known: std::sync::Mutex<Reach>,
 }
 
 impl Addresses {
     fn open(store_dir: &Path) -> Result<Self> {
         let path = store_dir.join(ADDRESSES_FILE);
-        let known: Vec<EndpointAddr> = match std::fs::read(&path) {
+        let known = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse the peer addresses {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Reach::default(),
             Err(e) => {
                 return Err(e)
                     .with_context(|| format!("read the peer addresses {}", path.display()));
@@ -63,25 +72,41 @@ impl Addresses {
         };
         Ok(Self {
             path,
-            known: std::sync::Mutex::new(known.into_iter().map(|a| (a.id, a)).collect()),
+            known: std::sync::Mutex::new(known),
         })
     }
 
+    fn port(&self) -> Option<u16> {
+        self.known.lock().unwrap().port
+    }
+
     fn of(&self, peer: EndpointId) -> Option<EndpointAddr> {
-        self.known.lock().unwrap().get(&peer).cloned()
+        let known = self.known.lock().unwrap();
+        known.peers.iter().find(|a| a.id == peer).cloned()
     }
 
     fn remember(&self, addr: EndpointAddr) -> Result<()> {
+        self.change(|reach| {
+            reach.peers.retain(|a| a.id != addr.id);
+            reach.peers.push(addr);
+            reach.peers.sort();
+        })
+    }
+
+    fn remember_port(&self, port: u16) -> Result<()> {
+        self.change(|reach| reach.port = Some(port))
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Reach)) -> Result<()> {
         let mut known = self.known.lock().unwrap();
-        if known.get(&addr.id) == Some(&addr) {
+        let mut changed = known.clone();
+        change(&mut changed);
+        if changed == *known {
             return Ok(());
         }
-        let mut changed = known.clone();
-        changed.insert(addr.id, addr);
-        let stored: Vec<_> = changed.values().collect();
         holon_filesystem::fs_port::write_durable_blocking(
             &self.path,
-            &serde_json::to_vec(&stored)?,
+            &serde_json::to_vec(&changed)?,
         )
         .with_context(|| format!("write the peer addresses {}", self.path.display()))?;
         *known = changed;
@@ -99,18 +124,15 @@ pub struct IrohPairedSync {
     advertiser: IrohAdvertiser,
     bus: Arc<ConditionBus>,
     clock: Arc<dyn Clock>,
-    port: Option<u16>,
 }
 
 impl IrohPairedSync {
-    /// The engine over `store`, and the marking its net starts with. The
-    /// peers know this device by the port of its last session, `port`.
+    /// The engine over `store`, and the marking its net starts with.
     pub async fn open(
         store: LoroDocumentStore,
         advertiser: IrohAdvertiser,
         bus: Arc<ConditionBus>,
         clock: Arc<dyn Clock>,
-        port: Option<u16>,
     ) -> Result<(Self, Boot)> {
         let dir = store.storage_dir();
         let devices = DeviceList::open(dir)?;
@@ -128,7 +150,6 @@ impl IrohPairedSync {
             bus,
             clock,
             store,
-            port,
         };
         Ok((this, boot))
     }
@@ -141,12 +162,13 @@ impl IrohPairedSync {
     /// engine and decides for each dialled round whether it is served.
     pub async fn advertise(&self, net: &Arc<PairedSyncNet<Self>>) -> Result<EndpointAddr> {
         let net = Arc::downgrade(net);
-        self.advertiser
+        let addr = self
+            .advertiser
             .start_share_taken(
                 ROOT_CONTAINER_ID.to_owned(),
                 self.roster.clone(),
                 Capabilities::read_write(),
-                self.port,
+                self.addresses.port(),
                 Arc::new(move |conn, access| {
                     let net = net.clone();
                     Box::pin(async move {
@@ -161,7 +183,10 @@ impl IrohPairedSync {
                     })
                 }),
             )
-            .await
+            .await?;
+        let port = addr.ip_addrs().next().context("the endpoint has no port")?;
+        self.addresses.remember_port(port.port())?;
+        Ok(addr)
     }
 
     /// Ends the swap of a joining device whose new store is in place. The
@@ -233,21 +258,27 @@ impl PairedSyncEngine for IrohPairedSync {
         let exchange = self
             .advertiser
             // A boot round can bind the endpoint before `advertise` does.
-            .dial(ROOT_CONTAINER_ID, addr, self.port, move |conn| async move {
-                // The peer admits this device by its key, whatever the secret.
-                let secret = CapabilitySecret::generate();
-                let grant = Capabilities::read_write();
-                sync_on_connection_enrolled(
-                    conn,
-                    &doc,
-                    &secret,
-                    ROOT_CONTAINER_ID,
-                    grant,
-                    Some(&versions),
-                )
-                .await
-                .map(drop)
-            })
+            .dial(
+                ROOT_CONTAINER_ID,
+                addr,
+                self.addresses.port(),
+                move |conn| async move {
+                    // The peer admits this device by its key, whatever the
+                    // secret.
+                    let secret = CapabilitySecret::generate();
+                    let grant = Capabilities::read_write();
+                    sync_on_connection_enrolled(
+                        conn,
+                        &doc,
+                        &secret,
+                        ROOT_CONTAINER_ID,
+                        grant,
+                        Some(&versions),
+                    )
+                    .await
+                    .map(drop)
+                },
+            )
             .await;
         self.ended(peer, exchange)
     }
@@ -265,4 +296,50 @@ impl PairedSyncEngine for IrohPairedSync {
         self.ended(peer, exchange)?;
         self.addresses.remember(addr).map_err(RoundFailure::Refused)
     }
+}
+
+/// The sync of one session with its paired devices: it starts once `scanned`
+/// opens and the keychain gave the device key, and returns after `stopping`
+/// with every round ended. A device without a paired one does nothing.
+pub(crate) async fn run_session(
+    store: LoroDocumentStore,
+    identity: Arc<IdentitySlot>,
+    bus: Arc<ConditionBus>,
+    clock: Arc<dyn Clock>,
+    mut scanned: SyncGateWatcher,
+    stopping: impl Future<Output = ()>,
+) -> Result<()> {
+    tokio::pin!(stopping);
+    if DeviceList::open(store.storage_dir())?.records().is_empty() {
+        return Ok(());
+    }
+    // An edit made in a page file while no session ran is in the store before
+    // the first round reads it.
+    let ready = async {
+        scanned.wait_open().await?;
+        anyhow::Ok(identity.filled().await)
+    };
+    let identity = tokio::select! {
+        () = &mut stopping => return Ok(()),
+        identity = ready => identity.context("the first scan of the vault")?,
+    };
+    let advertiser = (**identity.advertiser()).clone();
+    let (engine, boot) =
+        IrohPairedSync::open(store, advertiser.clone(), bus.clone(), clock.clone()).await?;
+    let engine = Arc::new(engine);
+    let net = Arc::new(PairedSyncNet::start(
+        engine.clone(),
+        engine.doc(),
+        bus,
+        clock,
+        boot,
+    ));
+    let advertised = engine.advertise(&net).await;
+    if advertised.is_ok() {
+        stopping.await;
+    }
+    let ended = advertiser.end_share(ROOT_CONTAINER_ID).await;
+    net.stop().await?;
+    advertised?;
+    ended
 }

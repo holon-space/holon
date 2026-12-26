@@ -531,6 +531,11 @@ pub enum ConditionKind {
         container: String,
         last_success_ms: Option<i64>,
     },
+    /// The sync with the paired devices did not start, or ended before the
+    /// session. `subject` is the container; `cause` names the remedy.
+    ///
+    /// All-clear: none in this process.
+    PairedSyncNotStarted { cause: String },
     /// This device minted its owner identity key on its first share, and the
     /// one-time recovery code that key produced could not be shown to anyone —
     /// no surface exists yet that can display it (ADR 0028 D1 defers the mint
@@ -1018,6 +1023,7 @@ impl ConditionKind {
     pub const PEER_UPDATE_REFUSED: &'static str = "peer-update-refused";
     pub const SYNC_PROTOCOL_MISMATCH: &'static str = "sync-protocol-mismatch";
     pub const PEER_UNREACHABLE: &'static str = "peer-unreachable";
+    pub const PAIRED_SYNC_NOT_STARTED: &'static str = "paired-sync-not-started";
     pub const OWNER_RECOVERY_CODE_NOT_SHOWN: &'static str = "owner-recovery-code-not-shown";
     pub const SHARE_WAITING_ON_KEYCHAIN: &'static str = "share-waiting-on-keychain";
     pub const NESTED_SHARE_LOADED: &'static str = "nested-share-loaded";
@@ -1134,6 +1140,7 @@ impl ConditionKind {
             Self::PeerUpdateRefused { .. } => Self::PEER_UPDATE_REFUSED,
             Self::SyncProtocolMismatch { .. } => Self::SYNC_PROTOCOL_MISMATCH,
             Self::PeerUnreachable { .. } => Self::PEER_UNREACHABLE,
+            Self::PairedSyncNotStarted { .. } => Self::PAIRED_SYNC_NOT_STARTED,
             Self::OwnerRecoveryCodeNotShown => Self::OWNER_RECOVERY_CODE_NOT_SHOWN,
             Self::ShareWaitingOnKeychain => Self::SHARE_WAITING_ON_KEYCHAIN,
             Self::NestedShareLoaded { .. } => Self::NESTED_SHARE_LOADED,

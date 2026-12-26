@@ -499,6 +499,11 @@ impl ConditionKind {
                 ))
             }
 
+            Self::PairedSyncNotStarted { cause } => ConditionDetail::prose(format!(
+                "Holon does not sync {subject} with your paired devices: {cause}. Your edits are \
+                 kept on this device"
+            )),
+
             // Says what is and is not at risk, because "no recovery code"
             // reads as "my data is one keychain away from gone" and that is
             // not what happened.

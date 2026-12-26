@@ -311,7 +311,6 @@ impl World {
             advertiser.clone(),
             bus.clone(),
             clock.clone(),
-            device.port,
         )
         .await?;
         let engine = Arc::new(engine);
@@ -409,9 +408,11 @@ impl World {
         self.stop(p).await?;
         // Only `d` dials, so its one round is the only reason for it to save.
         let addresses = self.devices[p].dir.path().join(ADDRESSES_FILE);
-        let mut known: Vec<EndpointAddr> = serde_json::from_slice(&std::fs::read(&addresses)?)?;
+        let mut reach: serde_json::Value = serde_json::from_slice(&std::fs::read(&addresses)?)?;
+        let mut known: Vec<EndpointAddr> = serde_json::from_value(reach["peers"].take())?;
         known.retain(|a| a.id != key(d));
-        std::fs::write(&addresses, serde_json::to_vec(&known)?)?;
+        reach["peers"] = serde_json::to_value(known)?;
+        std::fs::write(&addresses, reach.to_string())?;
 
         self.write(d)?;
         let saved = self.run(d).version()?;

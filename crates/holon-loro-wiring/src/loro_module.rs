@@ -584,6 +584,12 @@ impl Module for LoroModule {
                 .resolve_async::<holon_api::lifecycle::SessionShutdown>()
                 .await;
 
+            #[cfg(all(
+                feature = "iroh-sync",
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
+            spawn_paired_sync(&resolver, &shutdown, gate.watcher());
+
             match controller.start_gated(block_live, &gate, shutdown).await {
                 Ok(handle) => Shared::new(handle),
                 Err(e) => {
@@ -648,6 +654,51 @@ fn disclose_legacy_key_files(
             reason: ConditionKind::DeviceKeyFileNotRemoved { files },
         });
     }
+}
+
+/// The boot goes on without waiting for the sync with the paired devices.
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+fn spawn_paired_sync(
+    resolver: &Injector,
+    shutdown: &holon_api::lifecycle::SessionShutdown,
+    scanned: holon_core::SyncGateWatcher,
+) {
+    use holon_conditions::condition_bus::Condition;
+    use holon_conditions::condition_bus::ConditionBus;
+    use holon_conditions::condition_bus::ConditionKind;
+
+    let bus = resolver.resolve::<Arc<ConditionBus>>();
+    let not_started = {
+        let bus = (*bus).clone();
+        move |cause: String| {
+            tracing::error!("[paired-sync] {cause}");
+            bus.emit(Condition {
+                subject: holon_loro::container_registry::ROOT_CONTAINER_ID.to_owned(),
+                reason: ConditionKind::PairedSyncNotStarted { cause },
+            });
+        }
+    };
+    let session = crate::paired_sync_engine::run_session(
+        (*resolver.resolve::<LoroDocumentStore>()).clone(),
+        (*resolver.resolve::<Arc<holon_loro::share_identity::IdentitySlot>>()).clone(),
+        (*bus).clone(),
+        resolver.resolve::<holon_api::InjectedClock>().0.clone(),
+        scanned,
+        shutdown.cancelled(),
+    );
+    let on_panic = not_started.clone();
+    shutdown.spawn_disclosing_panic(
+        "paired-sync",
+        async move {
+            if let Err(e) = session.await {
+                not_started(format!("{e:#}"));
+            }
+        },
+        move |message| on_panic(message.to_owned()),
+    );
 }
 
 // arch-gap: PN-DI-READS

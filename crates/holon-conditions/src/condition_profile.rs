@@ -808,6 +808,15 @@ const PEER_UNREACHABLE: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const PAIRED_SYNC_NOT_STARTED: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Paired devices do not sync",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::UntilRestart,
+    &[],
+);
+
 const SHARE_WAITING_ON_KEYCHAIN: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Share waiting on the keychain",
@@ -1323,6 +1332,7 @@ impl ConditionKind {
             Self::PeerUpdateRefused { .. } => PEER_UPDATE_REFUSED,
             Self::SyncProtocolMismatch { .. } => SYNC_PROTOCOL_MISMATCH,
             Self::PeerUnreachable { .. } => PEER_UNREACHABLE,
+            Self::PairedSyncNotStarted { .. } => PAIRED_SYNC_NOT_STARTED,
             Self::OwnerRecoveryCodeNotShown => OWNER_RECOVERY_CODE_NOT_SHOWN,
             Self::ShareWaitingOnKeychain => SHARE_WAITING_ON_KEYCHAIN,
             Self::NestedShareLoaded { .. } => NESTED_SHARE_LOADED,
