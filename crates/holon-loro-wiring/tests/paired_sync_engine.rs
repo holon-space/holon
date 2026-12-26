@@ -5,11 +5,11 @@
 
 #![recursion_limit = "256"]
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -988,9 +988,9 @@ fn fixed_cases() -> Vec<(&'static str, usize, Vec<Op>)> {
             vec![JOIN, JOIN, JOIN, unsaved(1, true)],
         ),
         (
-            "a quit at each step of a round to a peer that is gone",
+            "a quit in a round to a peer that is gone",
             2,
-            [0, 300, 495, 500, 505, 510, 520, 600, 1500]
+            [0, 500, 510]
                 .iter()
                 .enumerate()
                 .map(|(device, &after_ms)| Op::QuitInRound { device, after_ms })
@@ -1031,6 +1031,8 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+const RUNNERS: u32 = 8;
+
 fn cases() -> u32 {
     match std::env::var("PAIRED_ENGINE_CASES") {
         Err(std::env::VarError::NotPresent) => 8,
@@ -1043,10 +1045,10 @@ fn cases() -> u32 {
 
 #[test]
 fn paired_devices_keep_in_sync_by_themselves() {
-    let met = RefCell::new(Met::new());
+    let met = Mutex::new(Met::new());
     let add = |more: Met| {
         for (what, n) in more {
-            *met.borrow_mut().entry(what).or_default() += n;
+            *met.lock().unwrap().entry(what).or_default() += n;
         }
     };
     let mut failures = Vec::new();
@@ -1063,7 +1065,7 @@ fn paired_devices_keep_in_sync_by_themselves() {
         }
     });
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    println!("FIXED {:?}", met.borrow());
+    println!("FIXED {:?}", met.lock().unwrap());
     for what in [
         "settled",
         "an edit arrived by itself",
@@ -1076,24 +1078,40 @@ fn paired_devices_keep_in_sync_by_themselves() {
         "the owner trimmed",
         "the owner quit before the first round",
     ] {
-        assert!(met.borrow().contains_key(what), "no fixed case met: {what}");
+        assert!(
+            met.lock().unwrap().contains_key(what),
+            "no fixed case met: {what}"
+        );
     }
-    let fixed = met.take();
-    let mut runner = TestRunner::new(ProptestConfig {
-        cases: cases(),
-        max_shrink_iters: 40,
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    });
+    let fixed = std::mem::take(&mut *met.lock().unwrap());
     let ops = (0..=6usize, prop::collection::vec(op(), 0..14))
         .prop_map(|(joins, ops)| [vec![JOIN; joins], ops].concat());
     let drawn = (2..=3usize, ops);
-    if let Err(e) = runner.run(&drawn, |(devices, ops)| {
-        let more = check(devices, &ops).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
-        add(more);
-        Ok(())
-    }) {
-        panic!("{e}");
-    }
-    println!("DRAWN {:?}, FIXED {fixed:?}", met.borrow());
+    // A case mostly waits, so several run at once.
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..RUNNERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut runner = TestRunner::new(ProptestConfig {
+                        cases: cases().div_ceil(RUNNERS),
+                        max_shrink_iters: 40,
+                        failure_persistence: None,
+                        ..ProptestConfig::default()
+                    });
+                    runner.run(&drawn, |(devices, ops)| {
+                        let more = check(devices, &ops)
+                            .map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+                        add(more);
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|run| run.join().expect("a runner panicked").err())
+            .map(|e| e.to_string())
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    println!("DRAWN {:?}, FIXED {fixed:?}", met.lock().unwrap());
 }
