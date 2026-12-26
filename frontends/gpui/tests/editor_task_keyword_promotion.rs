@@ -282,8 +282,14 @@ fn a_task_state_that_arrives_under_an_open_editor_is_shown(cx: &mut TestAppConte
 }
 
 /// A row with "alpha" as its first word, which carries the mark.
-fn marked_row(content: &str, mark: Option<holon_api::InlineMark>, keyword: &str) -> Arc<DataRow> {
+fn marked_row(
+    content: &str,
+    mark: Option<holon_api::InlineMark>,
+    keyword: &str,
+    write_seq: i64,
+) -> Arc<DataRow> {
     let mut m = (*tasked_row(content, keyword)).clone();
+    m.insert("write_seq".to_string(), Value::Integer(write_seq));
     let marks: Vec<_> = mark
         .map(|mark| holon_api::MarkSpan::new(0, "alpha".len(), mark))
         .into_iter()
@@ -296,9 +302,9 @@ fn marked_row(content: &str, mark: Option<holon_api::InlineMark>, keyword: &str)
 }
 
 /// An editor whose row cell changes shows each version of the row, text,
-/// marks and keyword, with no builder that binds it again. A builder that
-/// binds the version it already has, from the same cell or from a copy, asks
-/// for no paint.
+/// marks and keyword, with no builder that binds it again. A version that is
+/// older than a typed letter changes nothing. A builder that binds the version
+/// it already has, from the same cell or from a copy, asks for no paint.
 #[gpui::test]
 fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
     use holon_api::InlineMark::Bold;
@@ -310,31 +316,51 @@ fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
             prop::sample::select(vec!["alpha", "alpha beta", "alpha beta gamma"]),
             prop::sample::select(vec![None, Some(Bold), Some(Italic)]),
             prop::sample::select(vec!["", "TODO", "DONE", "LATER"]),
+            any::<bool>(),
         ),
         1..6,
     );
-    let data = Mutable::new(marked_row("alpha", None, ""));
-    let (entity, vcx, _services) = mount_editor(cx, &data);
+    let data = Mutable::new(marked_row("alpha", None, "", 0));
+    let (entity, vcx, services) = mount_editor(cx, &data);
     let paints = Rc::new(std::cell::Cell::new(0));
     let seen = paints.clone();
     let _observer = vcx.update(|_, cx| cx.observe(&entity, move |_, _| seen.set(seen.get() + 1)));
     let vcx = RefCell::new(vcx);
-    let counts = Counts::new(&["only the text", "only the marks", "only the keyword"]);
+    let counts = Counts::new(&[
+        "only the text",
+        "only the marks",
+        "only the keyword",
+        "an old version after a letter",
+    ]);
     let last = RefCell::new(("alpha", None, ""));
+    let letter_seq = std::cell::Cell::new(0);
     run_part(
         "row cell",
         vec![vec![
-            ("alpha", Some(Bold), ""),
-            ("alpha beta", Some(Bold), ""),
-            ("alpha beta", Some(Bold), "TODO"),
-            ("alpha beta", None, "TODO"),
+            ("alpha", Some(Bold), "", false),
+            ("alpha beta", Some(Bold), "", false),
+            ("alpha beta", Some(Bold), "TODO", false),
+            ("alpha beta", None, "TODO", true),
         ]],
         versions,
         64,
         &counts,
         |versions| {
-            for (content, mark, keyword) in versions {
-                let now = marked_row(content, mark.clone(), keyword);
+            for (content, mark, keyword, letter_first) in versions {
+                let mut vcx = vcx.borrow_mut();
+                let version = |seq| marked_row(content, mark.clone(), keyword, seq);
+                if *letter_first {
+                    type_char(&mut vcx, &entity, "x");
+                    let sent = services.recorded_intents();
+                    let letter = sent.last().expect("a typed letter is written");
+                    letter_seq.set(letter.params["write_seq"].as_i64().expect("a number"));
+                    let typed = visible(&mut vcx, &entity);
+                    data.set(version(letter_seq.get() - 1));
+                    vcx.run_until_parked();
+                    prop_assert_eq!(visible(&mut vcx, &entity), typed, "an old version is shown");
+                    counts.hit("an old version after a letter");
+                }
+                let now = version(letter_seq.get());
                 let was = last.replace((*content, mark.clone(), *keyword));
                 match (was.0 != *content, was.1 != *mark, was.2 != *keyword) {
                     (true, false, false) => counts.hit("only the text"),
@@ -343,7 +369,6 @@ fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
                     _ => {}
                 }
                 data.set(now.clone());
-                let mut vcx = vcx.borrow_mut();
                 vcx.run_until_parked();
                 prop_assert_eq!(visible(&mut vcx, &entity), surface(&now));
 
