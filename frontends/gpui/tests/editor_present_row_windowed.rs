@@ -110,6 +110,8 @@ enum Change {
     WordAtCursor,
     /// The word the caret stands in is deleted.
     DeleteAtCursor,
+    /// Another text, with no word and no mark of the old one.
+    Replaced,
     Deleted,
     Moved,
 }
@@ -140,6 +142,11 @@ impl Change {
             }
             Change::WordAtCursor => row.rest = "zeta".to_string(),
             Change::DeleteAtCursor => row.rest = String::new(),
+            Change::Replaced => {
+                row.first = "new";
+                row.rest = String::new();
+                row.mark = Mark::None;
+            }
             Change::Nothing | Change::Deleted | Change::Moved => {}
         }
         row
@@ -154,6 +161,7 @@ impl Change {
             Change::All => "change: all",
             Change::WordAtCursor => "change: the word at the caret",
             Change::DeleteAtCursor => "change: the word at the caret deleted",
+            Change::Replaced => "change: another text",
             Change::Deleted => "change: row deleted",
             Change::Moved => "change: row moved",
         }
@@ -218,6 +226,8 @@ enum Action {
     KeywordSplit(At),
     /// Backspace at the start of the row below brings its text into this row.
     JoinBelow,
+    /// The menu of pages is open when the change comes; then Enter.
+    Menu,
 }
 
 impl Action {
@@ -239,7 +249,7 @@ impl Action {
             | Action::Redo(at)
             | Action::KeyThenLeave(at)
             | Action::KeywordSplit(at) => Some(at),
-            Action::Leave | Action::TypeKeyword | Action::JoinBelow => None,
+            Action::Leave | Action::TypeKeyword | Action::JoinBelow | Action::Menu => None,
         }
     }
 }
@@ -270,7 +280,9 @@ impl std::fmt::Debug for Case {
 impl Case {
     /// A change at the caret needs a caret in the second word of an open
     /// editor; a change between two keys needs keys; a row that goes away
-    /// does so while it edits.
+    /// does so while it edits; a line gets another text while it is closed,
+    /// and then the row below joins it. No new text comes beside an open menu:
+    /// with Loro the store may then place the entry at another letter.
     fn normalized(mut self) -> Self {
         match self.change {
             Change::WordAtCursor | Change::DeleteAtCursor => {
@@ -278,6 +290,10 @@ impl Case {
                     self.moment = Moment::Open;
                 }
                 self.action = Action::Key(At::InRest);
+            }
+            Change::Replaced => {
+                self.moment = Moment::BeforeClick;
+                self.action = Action::JoinBelow;
             }
             Change::Deleted | Change::Moved => {
                 self.moment = Moment::Open;
@@ -288,6 +304,12 @@ impl Case {
         match self.action {
             Action::KeyThenLeave(_) => self.moment = Moment::BetweenKeys,
             Action::Compose(_) | Action::ReplaceHeld(_) => self.moment = Moment::Open,
+            Action::Menu => {
+                self.moment = Moment::Open;
+                if matches!(self.change, Change::Text | Change::All) {
+                    self.change = Change::Keyword;
+                }
+            }
             Action::Key(_) => {}
             _ if self.moment == Moment::BetweenKeys => self.action = Action::Key(At::End),
             _ => {}
@@ -861,6 +883,7 @@ impl Probe<'_> {
                 self.key("backspace");
                 self.settle_all();
             }
+            self.caret_to(0);
             self.win.blur();
             self.settle_all();
             self.landed(&id, &case.start)
@@ -907,6 +930,7 @@ impl Probe<'_> {
             Action::UndoSplit(_) => "action: undo, then enter",
             Action::KeywordSplit(_) => "action: keyword by hand, then enter at once",
             Action::JoinBelow => "action: backspace joins the row below",
+            Action::Menu => "action: the change meets an open menu",
         });
         c.hit(case.change.situation());
         if case.action.is_place_step() {
@@ -928,6 +952,9 @@ impl Probe<'_> {
         let w_now = present.shown();
         if case.action == Action::JoinBelow {
             return self.join_below(id, case, &present);
+        }
+        if case.action == Action::Menu {
+            return self.pick_from_menu(id, case, &present);
         }
         let typed = case.typed().1;
         // The row the editor shows when the action starts.
@@ -1073,7 +1100,7 @@ impl Probe<'_> {
                 }
                 self.settle_all();
             }
-            Action::JoinBelow => unreachable!("returned above"),
+            Action::JoinBelow | Action::Menu => unreachable!("returned above"),
         }
         let after = surface(&self.stored_row(id));
         // Without Loro a key's write can overwrite what came between the key
@@ -1313,7 +1340,7 @@ impl Probe<'_> {
     }
 
     /// Backspace at the start of the row below: its text stands behind this
-    /// row's, the caret between them.
+    /// row's, the caret between them, wherever it stood in this row before.
     fn join_below(&self, id: &str, case: &Case, present: &Row) -> Result<(), TestCaseError> {
         const BELOW: &str = "omega";
         let below = format!("{id}-below");
@@ -1326,6 +1353,7 @@ impl Probe<'_> {
         if case.moment != Moment::BeforeClick {
             self.win.edit(id, WIDTH);
             self.check_shown(id, &case.start.shown(), "at the click")?;
+            self.caret_to(0);
         }
         self.change(id, case, present);
         self.settle_all();
@@ -1360,6 +1388,43 @@ impl Probe<'_> {
             self.count_old_row();
         } else {
             self.check_shown(id, &after, "after Backspace in the row below and a letter")?;
+        }
+        self.leave_and_click_again(id)
+    }
+
+    /// The entry of the open menu stands in place of the letters that were
+    /// typed for it, and no other letter goes.
+    fn pick_from_menu(&self, id: &str, case: &Case, present: &Row) -> Result<(), TestCaseError> {
+        const TYPED: &str = " [[qq";
+        let with = |row: &Row, end: &str| Row {
+            rest: format!("{}{end}", row.rest),
+            ..row.clone()
+        };
+        let menu = |when: &str| {
+            self.win.frame_until(
+                || format!("no menu {when}: {case:?}"),
+                |els| els.iter().any(|e| e.widget_type == "popup_item_selected"),
+            )
+        };
+        self.win.edit(id, WIDTH);
+        self.check_shown(id, &case.start.shown(), "at the click")?;
+        self.key("end");
+        self.type_text(TYPED);
+        menu("after the letters that open it");
+        self.settle_all();
+        self.write(id, &with(present, TYPED), Some(&with(&case.start, TYPED)));
+        self.settle_all();
+        menu("after the change from outside");
+        self.key("enter");
+        self.settle_all();
+        let after = surface(&self.stored_row(id));
+        let entry = with(present, " [[qq]]").shown();
+        prop_assert_eq!(&after, &entry, "after Enter in the open menu");
+        let own = with(&case.start, " [[qq]]").shown();
+        if self.loro && self.shown(id).as_deref() == Some(&own) {
+            self.count_old_row();
+        } else {
+            self.check_shown(id, &after, "after Enter in the open menu")?;
         }
         self.leave_and_click_again(id)
     }
@@ -1654,6 +1719,7 @@ fn arb_place_case() -> impl Strategy<Value = Case> {
         Change::Keyword,
         Change::Keyword,
         Change::All,
+        Change::Replaced,
     ]);
     let moment = prop::sample::select(vec![Moment::BeforeClick, Moment::Open]);
     let at = prop::sample::select(vec![At::Start, At::InFirst, At::InRest, At::End]);
@@ -1670,6 +1736,7 @@ fn arb_place_case() -> impl Strategy<Value = Case> {
             Action::KeyThenLeave(at),
             Action::KeywordSplit(at),
             Action::JoinBelow,
+            Action::Menu,
         ])
     });
     let before = prop::sample::select(vec![Before::Never, Before::Opened, Before::Typed]);
@@ -1704,6 +1771,8 @@ fn fixed_place_cases() -> Vec<Case> {
         ("LATER", KeywordSplit(At::InRest)),
         ("", JoinBelow),
         ("LATER", JoinBelow),
+        ("", Menu),
+        ("LATER", Menu),
     ]
     .map(|(keyword, action)| case(plain(keyword), Typed, Change::Keyword, Open, action));
     // The same in a marked row, and in a row with nothing from outside.
@@ -1734,7 +1803,12 @@ fn fixed_place_cases() -> Vec<Case> {
                 Split(At::InRest),
             ),
             case(link, Opened, Change::Keyword, BeforeClick, JoinBelow),
+            // The place of the join is not in the text the editor showed.
+            case(plain(""), Opened, Text, BeforeClick, JoinBelow),
+            // The same place is beside another letter there.
+            case(plain(""), Opened, Replaced, BeforeClick, JoinBelow),
             case(bold, Never, All, BeforeClick, Split(At::End)),
+            case(plain("TODO"), Never, Marks, Open, Menu),
             case(plain("TODO"), Never, Marks, Open, Split(At::InRest)),
             case(plain(""), Never, Text, Open, Split(At::End)),
             // The row reaches the editor, or waits for the end of a
@@ -1793,11 +1867,13 @@ const PLACE_SITUATIONS: &[&str] = &[
     "action: undo, then enter",
     "action: keyword by hand, then enter at once",
     "action: backspace joins the row below",
+    "action: the change meets an open menu",
     "change: nothing",
     "change: text",
     "change: marks",
     "change: keyword",
     "change: all",
+    "change: another text",
     "keyword stays",
     "keyword comes",
     "keyword goes",

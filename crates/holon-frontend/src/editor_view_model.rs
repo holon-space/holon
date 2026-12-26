@@ -277,6 +277,10 @@ pub struct EditorViewModel {
     /// real keystroke produces a different line and is handled normally instead
     /// of being swallowed.
     restoring_to: Option<String>,
+    /// Where the command of the open menu starts on its line. The menu keeps
+    /// the place it had when it opened; a row that is shown meanwhile can move
+    /// the command.
+    command_start: usize,
     /// The owning document's `#+TODO:` vocabulary, read once per focus. It
     /// governs what the editable surface SHOWS (the source projection and its
     /// refusals) and, through [`Self::surface`], which channel its commits
@@ -312,6 +316,7 @@ impl EditorViewModel {
             ephemeral_newborns: None,
             hidden_command: None,
             restoring_to: None,
+            command_start: 0,
             vocabulary: None,
         }
     }
@@ -951,6 +956,9 @@ impl EditorViewModel {
         let view_event = input_trigger::check_triggers(&self.triggers, current_line, cursor_byte);
 
         let result = if let Some(event) = view_event {
+            if let ViewEvent::TriggerFired { prefix_start, .. } = &event {
+                self.command_start = *prefix_start;
+            }
             self.handler.handle(event)
         } else if self.handler.is_overlay_active() {
             self.handler.handle(ViewEvent::TriggerDismissed)
@@ -1237,7 +1245,7 @@ impl EditorViewModel {
             PopupResult::NotActive => EditorAction::None,
             PopupResult::Updated => EditorAction::UpdatePopup,
             PopupResult::PhaseAdvanced { hide: Some(span) } => EditorAction::HideCommandText {
-                prefix_start: span.prefix_start,
+                prefix_start: self.command_start,
                 len: span.len,
             },
             // A caller that manages its own editor text (the headless mirror)
@@ -1258,26 +1266,23 @@ impl EditorViewModel {
             } => {
                 let intent = OperationIntent::new(entity_name, op_name, params);
                 match strip_prefix_start {
-                    Some(strip_prefix_start) => EditorAction::ExecuteAndStripCommand {
+                    Some(_) => EditorAction::ExecuteAndStripCommand {
                         intent,
-                        strip_prefix_start,
+                        strip_prefix_start: self.command_start,
                     },
                     None => EditorAction::Execute(intent),
                 }
             }
-            PopupResult::InsertText {
+            PopupResult::InsertText { replacement, .. } => EditorAction::InsertText {
                 replacement,
-                prefix_start,
-            } => EditorAction::InsertText {
-                replacement,
-                prefix_start,
+                prefix_start: self.command_start,
             },
             PopupResult::Failed {
                 message,
                 strip_prefix_start,
             } => EditorAction::CommandFailed {
                 message,
-                strip_prefix_start,
+                strip_prefix_start: strip_prefix_start.map(|_| self.command_start),
             },
         }
     }
