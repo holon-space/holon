@@ -17,10 +17,14 @@ use holon_integration_tests::pbt::composed::two_instance::SutPairSides;
 use holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle;
 use holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on;
 use holon_integration_tests::pbt::composed::two_instance_transport::TransportChoice;
+use holon_integration_tests::pbt::composed::wide_e2e::WideHandle;
 use holon_integration_tests::pbt::composed::wide_e2e::converge_handle;
 use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref;
 use holon_integration_tests::pbt::frontend_slice::components::HeadlessFrontendComponent;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
+use holon_loro::DocScope;
+use holon_pbt_core::capabilities::SutAppLifecycle;
+use holon_pbt_core::capabilities::SutBackend;
 use holon_pbt_core::capabilities::SutClockAdvance;
 use holon_pbt_core::capabilities::SutFsWrites;
 
@@ -36,7 +40,7 @@ use super::run_production_pairing;
 const TODAY: &str = "@today";
 const TOP: &str = "@top";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Edit {
     Page(&'static str, &'static str, &'static str),
     Entry(&'static str, &'static str, &'static str),
@@ -47,7 +51,7 @@ enum Edit {
 }
 use Edit::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Step {
     Owner(Edit),
     Receiver(Edit),
@@ -124,6 +128,7 @@ async fn write(
         TOP => EntityUri::no_parent().to_string(),
         id => id.to_string(),
     };
+    let block_id = parent_id;
     match edit {
         Page(id, parent, title) => {
             let parent = parent_id(parent);
@@ -141,6 +146,8 @@ async fn write(
                 .insert(id.to_string(), (parent, text.to_string()));
         }
         Text(id, text) => {
+            let id = block_id(id);
+            let id = id.as_str();
             let mut params = holon_api::StorageEntity::new();
             for (key, value) in [("id", id), ("field", "content"), ("value", text)] {
                 params.insert(key.into(), holon_api::Value::String(value.to_string()));
@@ -163,6 +170,8 @@ async fn write(
             expected.gone_texts.insert(old);
         }
         Move(id, parent) => {
+            let id = block_id(id);
+            let id = id.as_str();
             let parent = parent_id(parent);
             device.move_block(id, &parent).await;
             expected
@@ -172,6 +181,8 @@ async fn write(
                 .0 = parent;
         }
         Delete(id) => {
+            let id = block_id(id);
+            let id = id.as_str();
             let page = EntityUri::parse(id).expect("a script id is a URI");
             handle.delete_subtree_on(owner, &page).await;
             expected.delete(id);
@@ -325,8 +336,140 @@ async fn judge(handle: &Arc<TwoInstanceHandle>, expected: &Expected) -> Vec<Stri
     broken
 }
 
+/// The live nodes of the replicated tree that carry one of `ids`: node, id,
+/// parent and children.
+async fn nodes(device: &HeadlessFrontendComponent, ids: &BTreeSet<String>) -> Vec<String> {
+    let doc = device
+        .loro_doc_store()
+        .expect("both instances boot with Loro")
+        .get_doc(DocScope::Global)
+        .await
+        .unwrap_or_else(|e| panic!("the replicated document: {e:#}"));
+    doc.with_read(|d| {
+        let tree = d.get_tree(holon_loro::loro_backend::TREE_NAME);
+        let index = holon_loro::loro_backend::build_tid_index(d);
+        let mut lines: Vec<String> = index
+            .iter()
+            .filter(|(_, id)| ids.contains(*id))
+            .map(|(node, id)| {
+                let parent = match tree.parent(*node) {
+                    Some(loro::TreeParentId::Node(p)) => format!("{p} {:?}", index.get(&p)),
+                    other => format!("{other:?}"),
+                };
+                let children: Vec<_> = tree
+                    .children(*node)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|child| index.get(child).cloned())
+                    .collect();
+                format!("{id} node {node} parent {parent} children {children:?}")
+            })
+            .collect();
+        lines.sort();
+        Ok(lines)
+    })
+    .unwrap_or_else(|e| panic!("reading the replicated document: {e:#}"))
+}
+
+/// Everything a restart must keep on one device: nodes, SQL rows and files.
+async fn kept(
+    device: &HeadlessFrontendComponent,
+    ids: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let (root, _) = device.vault_write_targets().await;
+    let mut kept = BTreeMap::new();
+    for line in nodes(device, ids).await {
+        kept.insert(format!("node {line}"), String::new());
+    }
+    for block in device.block_raw_snapshot().await {
+        kept.insert(
+            format!("row {}", block.id),
+            format!("under {}: {:?}", block.parent_id, block.content),
+        );
+    }
+    for (path, text) in device.disk_org_contents().await {
+        let below = path.strip_prefix(&root).expect("a vault file");
+        kept.insert(format!("file {}", below.display()), text);
+    }
+    kept
+}
+
+fn watched(expected: &Expected) -> BTreeSet<String> {
+    expected
+        .blocks
+        .keys()
+        .chain(&expected.gone_ids)
+        .cloned()
+        .chain(["block:journals".to_string()])
+        .collect()
+}
+
+/// The nodes of `journals` and of each block the script knows, on both devices.
+async fn trace(name: &str, after: &str, handle: &TwoInstanceHandle, expected: &Expected) {
+    let ids = watched(expected);
+    for owner in [true, false] {
+        let side = if owner { "owner" } else { "receiver" };
+        for line in nodes(device(handle, owner), &ids).await {
+            eprintln!("MEASURE {name} TRACE {side} after {after}: {line}");
+        }
+    }
+}
+
+/// Restart both devices over their stores and report what is not as before.
+async fn restart_both(
+    name: &str,
+    handle: Arc<TwoInstanceHandle>,
+    ids: &BTreeSet<String>,
+) -> Vec<String> {
+    let devices = [true, false].map(|owner| device(&handle, owner).clone());
+    let mut before = Vec::new();
+    for device in &devices {
+        before.push(kept(device, ids).await);
+    }
+    drop(handle);
+    let mut broken = Vec::new();
+    for ((side, device), before) in ["owner", "receiver"].iter().zip(&devices).zip(&before) {
+        for (what, text) in before {
+            let shown = what.starts_with("node")
+                || ids.iter().any(|id| {
+                    *what == format!("row {id}")
+                        || what.starts_with("file")
+                            && text.contains(EntityUri::parse(id).expect("a URI").id())
+                });
+            if shown && what != "row block:journals" {
+                eprintln!("MEASURE {name} STATE {side}: {what} {text:?}");
+            }
+        }
+        SutAppLifecycle::reboot(&**device).await;
+        converge_handle(&WideHandle::of_frontend(device.clone()), PAIR_SETTLE).await;
+        let after = kept(device, ids).await;
+        for what in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            if before.get(what) != after.get(what) {
+                broken.push(format!(
+                    "RESTART {side}: {what} was {:?}, is {:?}",
+                    before.get(what),
+                    after.get(what)
+                ));
+            }
+        }
+    }
+    broken
+}
+
 /// Boot, `before` on two strangers, pair through the product, then `after`.
 fn run(name: &str, before: &[Step], after: &[Step]) {
+    let broken = measure(name, before, after, false);
+    assert!(
+        broken.is_empty(),
+        "{name}: {} law(s) broken after the pairing:\n{}",
+        broken.len(),
+        broken.join("\n")
+    );
+}
+
+/// The laws that broke in one script; with `restart`, both devices restart at
+/// its end and must hold what they held.
+fn measure(name: &str, before: &[Step], after: &[Step], restart: bool) -> Vec<String> {
     let rt = rt();
     let ref_state = wide_e2e_ref();
     let broken = rt.block_on(async {
@@ -344,6 +487,7 @@ fn run(name: &str, before: &[Step], after: &[Step]) {
         let mut expected = Expected::default();
 
         let mut paired = false;
+        trace(name, "the boot", &handle, &expected).await;
         for step in before
             .iter()
             .map(Some)
@@ -355,6 +499,7 @@ fn run(name: &str, before: &[Step], after: &[Step]) {
                 accepted.unwrap_or_else(|e| panic!("{name}: the pairing failed: {e}"));
                 two.share_container("holon_tree", "receiver").await;
                 paired = true;
+                trace(name, "the pairing", &handle, &expected).await;
                 continue;
             };
             match *step {
@@ -374,18 +519,19 @@ fn run(name: &str, before: &[Step], after: &[Step]) {
                     }
                 }
             }
+            trace(name, &format!("{step:?}"), &handle, &expected).await;
         }
-        judge(&handle, &expected).await
+        let mut broken = judge(&handle, &expected).await;
+        if restart {
+            drop((two, caps));
+            broken.extend(restart_both(name, handle, &watched(&expected)).await);
+        }
+        broken
     });
     for line in &broken {
         eprintln!("MEASURE {name} BROKEN {line}");
     }
-    assert!(
-        broken.is_empty(),
-        "{name}: {} law(s) broken after the pairing:\n{}",
-        broken.len(),
-        broken.join("\n")
-    );
+    broken
 }
 
 const OWNER_LINE: &str = "block:1709-owner-line";
@@ -573,4 +719,73 @@ fn edits_of_both_devices_in_nested_pages_reach_each_other() {
             Settle,
         ],
     );
+}
+
+const TRIPS: &str = "block:1709-trips";
+
+/// One `edit` of a day page that both devices hold with an entry of each, then
+/// a round and a restart of both. The control is the same script on a day page
+/// that only the owner made, so a law that breaks there too is not caused by
+/// the second node.
+fn edit_of_a_doubled_day_page(name: &str, by_owner: bool, edit: Edit) {
+    let mut broken = Vec::new();
+    for doubled in [true, false] {
+        let mut after = vec![
+            Owner(Page(TRIPS, TOP, "Trips 1709")),
+            Settle,
+            Owner(NextDay),
+        ];
+        if !doubled {
+            after.push(Settle);
+        }
+        after.extend([
+            Receiver(NextDay),
+            Owner(Entry(OWNER_LINE, TODAY, "coffee with Ada")),
+            Receiver(Entry(RECEIVER_LINE, TODAY, "train at nine")),
+            Settle,
+            if by_owner {
+                Owner(edit)
+            } else {
+                Receiver(edit)
+            },
+            Settle,
+        ]);
+        let side = if by_owner { "owner" } else { "receiver" };
+        let nodes = if doubled { "doubled" } else { "single" };
+        let name = format!("{name}/{side}/{nodes}");
+        broken.extend(
+            measure(&name, &[], &after, true)
+                .into_iter()
+                .map(|line| format!("{name}: {line}")),
+        );
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+macro_rules! doubled_day {
+    ($($name:ident: $edit:expr;)*) => {$(
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn by_the_owner() {
+                edit_of_a_doubled_day_page(stringify!($name), true, $edit);
+            }
+
+            #[test]
+            fn by_the_receiver() {
+                edit_of_a_doubled_day_page(stringify!($name), false, $edit);
+            }
+        }
+    )*};
+}
+
+doubled_day! {
+    doubled_day_page_deleted: Delete(TODAY);
+    doubled_day_page_renamed: Text(TODAY, "Day at the lake");
+    doubled_day_page_moved: Move(TODAY, TRIPS);
+    doubled_day_owner_entry_deleted: Delete(OWNER_LINE);
+    doubled_day_receiver_entry_deleted: Delete(RECEIVER_LINE);
+    doubled_day_owner_entry_edited: Text(OWNER_LINE, "tea with Grace");
+    doubled_day_receiver_entry_edited: Text(RECEIVER_LINE, "bus at ten");
 }
