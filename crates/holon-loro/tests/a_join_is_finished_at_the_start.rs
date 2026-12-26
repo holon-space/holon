@@ -21,7 +21,6 @@ use holon_loro::join_at_start::Step;
 use holon_loro::join_at_start::finish_ready_join;
 use holon_loro::loro_backend::LoroBackend;
 use holon_loro::loro_backend::NewBlockWithProperties;
-use holon_loro::loro_backend::STABLE_ID;
 use holon_loro::loro_backend::snapshot_blocks_from_doc;
 use holon_loro::loro_sync_controller::SIDECAR_FILENAME;
 use holon_loro::pairing_swap;
@@ -411,8 +410,7 @@ fn a_device_with_an_open_share_keeps_its_own_store() {
             let tree = txn.get_tree(holon_loro::loro_backend::TREE_NAME);
             let share = SharedTreeId::root();
             let mount = create_mount_node(&tree, None, &share, loro::TreeID::new(1, 0))?;
-            tree.get_meta(mount)?.insert(STABLE_ID, "shared-page")?;
-            Ok(())
+            holon_loro::write_stable_id(txn, mount, "shared-page")
         })
         .expect("the mount");
         store.save_all().await.unwrap();

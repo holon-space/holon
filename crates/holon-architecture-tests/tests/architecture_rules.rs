@@ -728,8 +728,9 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
     ("crates/holon-loro/src/deleted_container_purge.rs", 2),
     // Both are long-lived transport sites: the advertiser retains the document
     // for the life of a pairing invite, and the iroh dial owns it for the
-    // length of the sync.
-    ("crates/holon-loro/src/device_pairing_op.rs", 2),
+    // length of the sync. The third is a test that names the document whose
+    // import waits.
+    ("crates/holon-loro/src/device_pairing_op.rs", 3),
     ("crates/holon-loro/src/import_atomicity_probe.rs", 7),
     // cfg(test) probe that measures raw-doc `revert_to` semantics on purpose
     // (D146).
