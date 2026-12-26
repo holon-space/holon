@@ -13,6 +13,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use holon_api::EntityName;
@@ -26,11 +29,16 @@ use holon_core::storage::types::StorageEntity;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
+use holon_frontend::reactive::BuilderServicesSlot;
+use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::reactive::RenderInterpreterInjectorExt;
+use holon_frontend::reactive::make_interpret_fn;
 use holon_loro::LoroDocumentStore;
 use holon_loro::container_registry::ROOT_CONTAINER_ID;
 use holon_loro::device_key_custody::testing::shared_store;
 use holon_loro::fleet_roster::DeviceKey;
 use holon_loro::fleet_roster::DeviceList;
+use holon_loro::loro_document_store::DocScope;
 use holon_loro::share_identity::IdentitySlot;
 
 const PAGE_ORG: &str = "* Paired page\n:PROPERTIES:\n:ID: paired-page\n:END:\n";
@@ -47,7 +55,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 struct Session {
     engine: Arc<holon::api::BackendEngine>,
     injector: fluxdi::Injector,
-    _session: Arc<holon_frontend::FrontendSession>,
+    session: Arc<holon_frontend::FrontendSession>,
 }
 
 impl Session {
@@ -123,6 +131,16 @@ impl Session {
             .collect()
     }
 
+    /// What a window shows as failed from now on.
+    fn failures(&self) -> Arc<Mutex<Vec<String>>> {
+        let shown: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = shown.clone();
+        self.injector
+            .resolve::<ReactiveEngine>()
+            .set_op_failure_sink(Arc::new(move |text| sink.lock().unwrap().push(text)));
+        shown
+    }
+
     async fn stop(self) {
         holon_app::shutdown_session(&self.injector)
             .await
@@ -175,6 +193,8 @@ impl Device {
             Arc::new(ConditionBus::new()),
             |injector| {
                 holon::testing::database_stuck_guard::report_database_stuck_in(injector);
+                let slot = injector.resolve::<BuilderServicesSlot>();
+                injector.set_render_interpreter(make_interpret_fn(slot.0.clone()));
                 Ok(())
             },
             |injector| injector.clone(),
@@ -184,7 +204,7 @@ impl Device {
         Session {
             engine,
             injector,
-            _session: session,
+            session,
         }
     }
 
@@ -599,4 +619,154 @@ async fn the_page_files_are_read_before_the_first_round() {
         assert_eq!(pages.matches(text).count(), 1, "`{text}` in:\n{pages}");
     }
     assert_eq!(pages, joiner.pages());
+}
+
+/// The next import into the main document of `s` panics in the middle, as a
+/// fault of the document library does: its locks are held at that moment.
+async fn panic_in_the_next_import(s: &Session) -> (Arc<AtomicBool>, impl Sized + use<>) {
+    let doc = s.store().get_doc(DocScope::Global).await.expect("the doc");
+    let reached = Arc::new(AtomicBool::new(false));
+    let subscription = doc.doc().subscribe_root(Arc::new({
+        let reached = reached.clone();
+        move |event| {
+            if event.triggered_by.is_import() && !reached.swap(true, Ordering::SeqCst) {
+                panic!("forced: a panic inside the import of a round");
+            }
+        }
+    }));
+    (reached, subscription)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Typed {
+    /// The person types until the panic and no key after it.
+    Before,
+    After,
+}
+
+/// Keys into one block, as the editor sends them: each over the text that the
+/// person sees, whatever the store answered before.
+struct Editor {
+    text: String,
+    keys: usize,
+}
+
+impl Editor {
+    async fn key(&mut self, s: &Session) -> anyhow::Result<()> {
+        self.keys += 1;
+        let before = self.text.clone();
+        self.text = format!("{before} k{}", self.keys);
+        crate::close_keeps_typed_text::type_text(&s.session, "block:first", &before, &self.text)
+            .await
+            .map(drop)
+    }
+}
+
+/// A round panics on the joiner while a person types there. `dialled`: the
+/// joiner's own round; else a round that the owner dialled.
+async fn typed_text_survives_a_panic(dialled: bool, typed: Typed) {
+    eprintln!("CASE dialled={dialled} typed={typed:?}");
+    let (owner, joiner, owner_key) = paired().await;
+    let (o, mut j) = boot_pair(&owner, &joiner, owner_key).await;
+    o.write("first", "start").await;
+    joiner.shows("start").await;
+    if dialled {
+        j.stop().await;
+        o.write("second", "written while the joiner is away").await;
+        owner.shows("written while the joiner is away").await;
+        joiner.keychain().block();
+        j = joiner.boot().await;
+    }
+    let failures = j.failures();
+    let (reached, _subscription) = panic_in_the_next_import(&j).await;
+    let mut editor = Editor {
+        text: "start".into(),
+        keys: 0,
+    };
+    if typed == Typed::Before {
+        editor
+            .key(&j)
+            .await
+            .expect("the store takes text before the panic");
+    }
+    if dialled {
+        joiner.keychain().clear_faults();
+    } else {
+        o.write("second", "the text that meets the panic").await;
+    }
+    let end = tokio::time::Instant::now() + BUDGET;
+    while !reached.load(Ordering::SeqCst) {
+        assert!(tokio::time::Instant::now() < end, "not in time: the panic");
+        if typed == Typed::Before {
+            eprintln!("SENT before the panic: {:?}", editor.key(&j).await);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if typed == Typed::After {
+        for _ in 0..3 {
+            eprintln!("SENT after the panic: {:?}", editor.key(&j).await);
+        }
+        let shown = failures.lock().unwrap().clone();
+        assert!(
+            shown.iter().any(|notice| notice.contains(&editor.text)),
+            "no notice names the text: {shown:?}"
+        );
+    }
+    until("the notice that the sync ended", || {
+        j.raised()
+            .iter()
+            .any(|k| k == ConditionKind::PAIRED_SYNC_NOT_STARTED)
+    })
+    .await;
+    assert!(!j.offers_rounds().await, "the device still serves rounds");
+
+    let stopped = holon_app::shutdown_session(&j.injector).await;
+    eprintln!("STOPPED {stopped:?}");
+    drop(j);
+    let file = joiner
+        .state
+        .path()
+        .join(crate::close_keeps_typed_text::UNSAVED_FILE);
+    let j = joiner.boot().await;
+    let shown = j.failures().lock().unwrap().clone();
+    assert_eq!(
+        shown
+            .iter()
+            .any(|n| n.contains(&file.display().to_string())),
+        file.exists(),
+        "the start names the file when there is one: {shown:?}"
+    );
+    o.write("third", "after the restart").await;
+    joiner.shows("after the restart").await;
+    until("equal pages", || owner.pages() == joiner.pages()).await;
+    let kept = crate::close_keeps_typed_text::unsaved_texts(&file);
+    assert!(
+        joiner.pages().contains(&editor.text)
+            || kept.last().is_some_and(|text| text.value == editor.text),
+        "`{}` is lost; the file: {kept:?}; the pages: {}",
+        editor.text,
+        joiner.pages()
+    );
+    j.stop().await;
+    o.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_before_a_panic_in_a_served_round_survives() {
+    typed_text_survives_a_panic(false, Typed::Before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_after_a_panic_in_a_served_round_survives() {
+    typed_text_survives_a_panic(false, Typed::After).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_before_a_panic_in_a_dialled_round_survives() {
+    typed_text_survives_a_panic(true, Typed::Before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_after_a_panic_in_a_dialled_round_survives() {
+    typed_text_survives_a_panic(true, Typed::After).await;
 }
