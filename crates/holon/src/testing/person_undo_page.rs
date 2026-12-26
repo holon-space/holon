@@ -45,6 +45,11 @@ pub enum PageStep {
     },
     /// A new line inside `line`.
     Child(usize),
+    /// `line` becomes the first line inside `under`.
+    Move {
+        line: usize,
+        under: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -330,7 +335,23 @@ async fn take(engine: &BackendEngine, page: &Page, step: &PageStep, origin: OpOr
             ]);
             op(engine, "create", create, origin).await
         }
+        PageStep::Move { line, under } => {
+            let under = Value::from(at(*under).id.to_string());
+            let to = params(vec![id(*line), ("parent_id", under)]);
+            op(engine, "move_block", to, origin).await
+        }
     }
+}
+
+fn same(expected: &Page, actual: &Page, when: String) -> Result<(), TestCaseError> {
+    let differences = differences(expected, actual);
+    if differences.is_empty() {
+        return Ok(());
+    }
+    Err(TestCaseError::fail(format!(
+        "{when}\n    {}",
+        differences.join("\n    ")
+    )))
 }
 
 /// Runs `case` on a new page below `above`. `number` is new for each case of an
@@ -349,16 +370,6 @@ pub async fn undo_gives_the_page_back(
         pages.push(read(&root).await);
     }
     let last = pages.last().expect("a page");
-    let same = |expected: &Page, actual: &Page, when: String| {
-        let differences = differences(expected, actual);
-        if differences.is_empty() {
-            return Ok(());
-        }
-        Err(TestCaseError::fail(format!(
-            "{when}\n    {}",
-            differences.join("\n    ")
-        )))
-    };
     match &case.expect {
         Expect::JoinRefused(line) => {
             let outcome = join(engine, last, *line).await;
@@ -553,11 +564,39 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
             })
             .boxed();
     }
-    let step = (0..3_usize, 0..9_usize).prop_map(move |(line, at)| match kind {
+    if let Kind::Split = kind {
+        let foreign = proptest::option::of((0..4_usize, 0..3_usize));
+        return (lines(), 0..3_usize, 0..9_usize, foreign)
+            .prop_map(move |(lines, line, at, foreign)| {
+                let new = match at == 0 || lines[line].content.is_empty() {
+                    true => line,
+                    false => line + 1,
+                };
+                let write = |field, value| PageStep::Write {
+                    line: new,
+                    field,
+                    value,
+                };
+                let expect = match foreign {
+                    None => Expect::ThereAndBack,
+                    Some((what, other)) => Expect::KeepsForeign(match what {
+                        0 => write("content", "the agent's text".into()),
+                        1 => write("Probe", 8_i64.into()),
+                        2 => PageStep::Child(new),
+                        _ => PageStep::Move {
+                            line: new,
+                            under: (new + 1 + other) % 4,
+                        },
+                    }),
+                };
+                case(lines, PageStep::Split { line, at }, expect)
+            })
+            .boxed();
+    }
+    let step = (0..3_usize).prop_map(move |line| match kind {
         Kind::Delete => PageStep::Delete(line),
         Kind::Join => PageStep::Join(line),
-        Kind::Split => PageStep::Split { line, at },
-        Kind::RefusedJoin => unreachable!("drawn above"),
+        Kind::Split | Kind::RefusedJoin => unreachable!("drawn above"),
     });
     (lines(), step)
         .prop_map(move |(lines, step)| case(lines, step, Expect::ThereAndBack))
@@ -729,6 +768,18 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                 vec![PageStep::Split { line: 1, at: 4 }],
                 KeepsForeign(PageStep::Child(2)),
             ),
+            case(
+                "another writer moves the new line into the line above the split",
+                page(),
+                vec![PageStep::Split { line: 1, at: 4 }],
+                KeepsForeign(PageStep::Move { line: 2, under: 0 }),
+            ),
+            case(
+                "another writer moves the new line into its first half",
+                page(),
+                vec![PageStep::Split { line: 1, at: 4 }],
+                KeepsForeign(PageStep::Move { line: 2, under: 1 }),
+            ),
         ],
     }
 }
@@ -777,4 +828,111 @@ fn refused_joins() -> Vec<Case> {
             expect: Expect::JoinRefused(1),
         })
         .collect()
+}
+
+/// Backspace at the start of a line that has lines below it.
+#[derive(Clone, Debug)]
+pub struct JoinWithLinesBelow {
+    /// Lines below the upper line.
+    pub above: usize,
+    /// The upper line hides its lines and takes the text; unfolded, the last
+    /// line below it does.
+    pub folded: bool,
+    /// Lines below the line that is joined.
+    pub below: usize,
+    pub texts: [String; 2],
+}
+
+/// The page of a [`JoinWithLinesBelow`].
+pub struct JoinPage {
+    /// The line that takes the text.
+    pub target: EntityUri,
+    pub joined: EntityUri,
+    pub below: Vec<EntityUri>,
+    pub before: Page,
+    pub after: Page,
+}
+
+pub fn joins_with_lines_below() -> impl Strategy<Value = JoinWithLinesBelow> {
+    (0..3_usize, any::<bool>(), 1..5_usize, [text(), text()]).prop_map(
+        |(above, folded, below, texts)| JoinWithLinesBelow {
+            above,
+            folded,
+            below,
+            texts,
+        },
+    )
+}
+
+impl JoinWithLinesBelow {
+    /// `number` is new for each case of an engine.
+    pub async fn write(
+        &self,
+        engine: &BackendEngine,
+        above: &str,
+        number: usize,
+        read: impl AsyncFn(&EntityUri) -> Page,
+    ) -> JoinPage {
+        let root = EntityUri::block(&format!("joinpage{number}"));
+        let upper = Block {
+            collapsed: self.folded,
+            ..plain(&self.texts[0])
+        };
+        let lines = [upper, plain(&self.texts[1])];
+        let page = write_page(engine, above, &root, &lines, &read).await;
+        for (parent, count) in [(&page[0][1].id, self.above), (&page[0][2].id, self.below)] {
+            let id = |n: usize| Value::from(format!("{parent}-{n}"));
+            for n in 0..count {
+                let mut create = params(vec![
+                    ("id", id(n)),
+                    ("parent_id", parent.to_string().into()),
+                    ("content", format!("inside {n}").into()),
+                ]);
+                if n > 0 {
+                    create.insert("after_block_id".into(), id(n - 1));
+                }
+                op(engine, "create", create, OpOrigin::Sync).await;
+            }
+        }
+        let before = read(&root).await;
+        let joined_at = 2 + self.above;
+        let target_at = match self.folded {
+            true => 1,
+            false => 1 + self.above,
+        };
+        let line = |at: usize| before[0][at].id.clone();
+        let (target, joined) = (line(target_at), line(joined_at));
+        let mut after = before.clone();
+        for copy in &mut after {
+            assert_eq!(copy.len(), joined_at + 1 + self.below, "{copy:?}");
+            let removed = copy.remove(joined_at);
+            copy[target_at].content += &removed.content;
+            for moved in &mut copy[joined_at..] {
+                moved.parent_id = target.clone();
+            }
+        }
+        JoinPage {
+            below: (joined_at + 1..before[0].len()).map(line).collect(),
+            target,
+            joined,
+            before,
+            after,
+        }
+    }
+}
+
+impl JoinPage {
+    pub async fn join(&self, engine: &BackendEngine) -> anyhow::Result<()> {
+        let joined = self.joined.to_string();
+        let join = params(vec![("id", joined.into()), ("position", 0_i64.into())]);
+        try_op(engine, "join_block", join, OpOrigin::User).await
+    }
+
+    pub fn is_as_before(&self, actual: &Page) -> Result<(), TestCaseError> {
+        same(&self.before, actual, "a join that was refused".into())
+    }
+
+    pub fn is_joined(&self, actual: &Page) -> Result<(), TestCaseError> {
+        same(&self.after, actual, "a join".into())
+    }
 }

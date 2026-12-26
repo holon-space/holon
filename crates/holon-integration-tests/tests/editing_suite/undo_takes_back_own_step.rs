@@ -4,6 +4,7 @@
 //! the SQL row, which follows the document later.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use holon::core::sql_write_authority::SqlWriteAuthority;
 use holon::storage::BLOCK_WRITE_TABLE;
@@ -11,6 +12,7 @@ use holon::testing::person_undo::*;
 use holon::testing::person_undo_page;
 use holon::testing::person_undo_page::Kind;
 use holon::testing::person_undo_page::Page;
+use holon::testing::person_undo_page::joins_with_lines_below;
 use holon::testing::person_undo_page::undo_gives_the_page_back;
 use holon_api::ApiError;
 use holon_api::EntityName;
@@ -23,6 +25,7 @@ use holon_core::traits::WriteAuthorityReads;
 use holon_integration_tests::test_environment::TestEnvironment;
 use holon_loro::DocScope;
 use holon_loro::LoroBlockOperations;
+use holon_loro::TREE_NAME;
 use holon_loro::loro_backend::LoroBackend;
 use proptest::prelude::*;
 
@@ -214,14 +217,19 @@ async fn page(app: &TestEnvironment, root: &EntityUri) -> Page {
     page
 }
 
-/// The fixed cases, then drawn cases of `kind`, all in one session.
-fn page_undo(kind: Kind) {
+fn session() -> (Arc<tokio::runtime::Runtime>, TestEnvironment) {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let app = runtime.block_on(async {
         let app = TestEnvironment::new(runtime.clone()).expect("environment");
         app.start_app(true).await.expect("start_app");
         app
     });
+    (runtime, app)
+}
+
+/// The fixed cases, then drawn cases of `kind`, all in one session.
+fn page_undo(kind: Kind) {
+    let (runtime, app) = session();
     let number = std::cell::Cell::new(0);
     let run = |case: &person_undo_page::Case| {
         number.set(number.get() + 1);
@@ -267,4 +275,67 @@ fn undo_gives_a_split_line_back_whole_with_loro() {
 #[test]
 fn a_line_of_another_kind_is_not_joined_with_loro() {
     page_undo(Kind::RefusedJoin);
+}
+
+/// Each node of the document whose id holds `page`, with its place and all it
+/// holds but the time of its last write.
+fn nodes(doc: &loro::LoroDoc, page: &str) -> Vec<String> {
+    let tree = doc.get_tree(TREE_NAME);
+    let mut nodes: Vec<String> = tree
+        .get_nodes(false)
+        .into_iter()
+        .filter_map(|node| {
+            let meta = tree.get_meta(node.id).expect("the meta map of a node");
+            let mut held = meta.get_deep_value().into_map().expect("a map");
+            held.make_mut().remove("updated_at");
+            let mut held: Vec<String> = held.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
+            held.sort();
+            let held = held.join(" ");
+            let place = (node.parent, tree.fractional_index(node.id));
+            held.contains(page).then(|| format!("{held} {place:?}"))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+/// Another device and a crash get the document as a commit leaves it, so no
+/// commit of a join may leave a part of the join.
+#[test]
+fn a_join_with_lines_below_is_one_commit_with_loro() {
+    let (runtime, app) = session();
+    let store = app.loro_doc_store().expect("a Loro session").clone();
+    let document = runtime
+        .block_on(async { store.read().await.get_doc(DocScope::Global).await })
+        .expect("global doc");
+    let number = std::cell::Cell::new(0);
+    let config = ProptestConfig {
+        cases: 16,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(case in joins_with_lines_below())| {
+        number.set(number.get() + 1);
+        runtime.block_on(async {
+            let read = async |root: &EntityUri| page(&app, root).await;
+            let page = case.write(app.engine(), "block:journals", number.get(), read).await;
+            let root = page.before[0][0].id.clone();
+            let name = format!("{}-line", root.id());
+            let commits = Arc::new(Mutex::new(Vec::new()));
+            // ALLOW(loro_doc_escape): the callback only reads what a commit left.
+            let doc = document.doc().clone();
+            let subscription = document.doc().subscribe_root(Arc::new({
+                let commits = commits.clone();
+                move |_| commits.lock().unwrap().push(nodes(&doc, &name))
+            }));
+            page.join(app.engine()).await.expect("a join");
+            page.is_joined(&read(&root).await)?;
+            drop(subscription);
+            let commits = commits.lock().unwrap();
+            let joined = commits.last().expect("the join commits");
+            let parts = commits.iter().filter(|left| *left != joined).count();
+            prop_assert_eq!(parts, 0, "commits that leave a part of the join");
+            Ok(())
+        })?;
+    });
 }

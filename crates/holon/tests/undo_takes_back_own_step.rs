@@ -7,8 +7,10 @@ use holon::core::sql_write_authority::SqlWriteAuthority;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon::testing::person_undo::*;
 use holon::testing::person_undo_page;
+use holon::testing::person_undo_page::JoinWithLinesBelow;
 use holon::testing::person_undo_page::Kind;
 use holon::testing::person_undo_page::Page;
+use holon::testing::person_undo_page::joins_with_lines_below;
 use holon::testing::person_undo_page::undo_gives_the_page_back;
 use holon_api::EntityName;
 use holon_api::EntityUri;
@@ -216,4 +218,78 @@ fn undo_gives_a_split_line_back_whole() {
 #[test]
 fn a_line_of_another_kind_is_not_joined() {
     page_undo(Kind::RefusedJoin);
+}
+
+/// Joins with one write refused: of a line below the joined line, of the
+/// joined line, or of the line that takes the text. Then joins without that.
+async fn join_with_a_refused_write(
+    engine: &BackendEngine,
+    number: usize,
+    case: &JoinWithLinesBelow,
+    refused: usize,
+) -> Result<(), TestCaseError> {
+    let read = async |root: &EntityUri| page(engine, root).await;
+    let page = case.write(engine, "sentinel:no_parent", number, read).await;
+    let root = &page.before[0][0].id;
+    let (event, row, line) = match refused.checked_sub(page.below.len()) {
+        None => ("UPDATE", "NEW", &page.below[refused]),
+        Some(0) => ("DELETE", "OLD", &page.joined),
+        Some(_) => ("UPDATE", "NEW", &page.target),
+    };
+    let db = engine.db_handle();
+    db.execute_ddl(&format!(
+        "CREATE TRIGGER refuse_one_write BEFORE {event} ON {BLOCK_WRITE_TABLE} \
+         WHEN {row}.id = '{line}' BEGIN SELECT RAISE(ABORT, 'one write refused'); END"
+    ))
+    .await
+    .expect("create the trigger");
+    let outcome = page.join(engine).await;
+    db.execute_ddl("DROP TRIGGER refuse_one_write")
+        .await
+        .expect("drop the trigger");
+    let error = outcome.expect_err("the trigger refuses a write of the join");
+    prop_assert!(
+        format!("{error:#}").contains("one write refused"),
+        "{error:#}"
+    );
+    page.is_as_before(&read(root).await)?;
+    page.join(engine).await.expect("a join");
+    page.is_joined(&read(root).await)
+}
+
+#[test]
+fn a_join_with_lines_below_is_written_whole_or_not_at_all() {
+    let runtime = runtime();
+    let engine = runtime.block_on(block_engine());
+    let number = std::cell::Cell::new(0);
+    let run = |case: &JoinWithLinesBelow, refused: usize| {
+        number.set(number.get() + 1);
+        runtime.block_on(join_with_a_refused_write(
+            &engine,
+            number.get(),
+            case,
+            refused,
+        ))
+    };
+    let three = JoinWithLinesBelow {
+        above: 0,
+        folded: false,
+        below: 3,
+        texts: ["one".into(), "two".into()],
+    };
+    let red: Vec<String> = [
+        ("the first line below", 0),
+        ("the second line below", 1),
+        ("the joined line", 3),
+        ("the text", 4),
+    ]
+    .into_iter()
+    .filter_map(|(name, refused)| Some(format!("{name}: {}", run(&three, refused).err()?)))
+    .collect();
+    assert!(red.is_empty(), "{}", red.join("\n"));
+    let drawn = (joins_with_lines_below(), any::<prop::sample::Index>());
+    proptest!(cases(64), |((case, refused) in drawn)| {
+        run(&case, refused.index(case.below + 2))?;
+    });
+    runtime.block_on(close(&engine));
 }
