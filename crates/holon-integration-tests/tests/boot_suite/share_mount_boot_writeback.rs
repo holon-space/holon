@@ -24,6 +24,7 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
+use std::time::Instant;
 
 use holon_conditions::ConditionBus;
 use holon_conditions::condition_bus::ConditionKind;
@@ -436,6 +437,7 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
         };
         builder = builder.with_org_file(file, content);
     }
+    let started = Instant::now();
     let mut env = builder
         .build(rt)
         .await
@@ -446,6 +448,7 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
         .await
         .map_err(|e| format!("the first boot mints a key: {e}"))?;
     env.settle().await;
+    eprintln!("[case] start took {:.1?}", started.elapsed());
     let mount = match case.target {
         ShareTarget::Page => format!("block:{}", page_id(case.shared)),
         ShareTarget::Block => block_id(case.shared),
@@ -619,6 +622,9 @@ fn tally_label(case: &Case) -> String {
 }
 
 fn check_case(case: &Case) -> Result<(), String> {
+    // Before the run, so that the log of a hang ends with the case that hangs.
+    eprintln!("[case] {case:?}");
+    let started = Instant::now();
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -626,9 +632,9 @@ fn check_case(case: &Case) -> Result<(), String> {
             .build()
             .expect("tokio runtime"),
     );
-    rt.clone()
-        .block_on(run_case(rt, case))
-        .map_err(|e| format!("{case:?}: {e}"))
+    let checked = rt.clone().block_on(run_case(rt, case));
+    eprintln!("[case] took {:.1?}", started.elapsed());
+    checked.map_err(|e| format!("{case:?}: {e}"))
 }
 
 fn init_tracing() {
