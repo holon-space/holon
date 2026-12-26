@@ -306,7 +306,8 @@ mod endless {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             // The call of the tool `put`.
             let put = host.shell.apply(|exec, now| {
-                exec.write("P0", "a", Default::default(), now).map(holon_net::exec::Stepped::from)
+                exec.write("P0", "a", Default::default(), now)
+                    .map(holon_net::exec::Stepped::from)
             });
             let end = tokio::time::timeout(std::time::Duration::from_secs(10), loop_).await;
             println!("ring {ring}: put {put:?}; the loop: {end:?}");

@@ -190,7 +190,7 @@ enum Op {
     FailJob(u32),
     /// Completes the nth attempt in flight while no call quiesces.
     Spin(usize),
-    /// Steps around the executor's `next_due` (#1462).
+    /// Steps around the executor's `next_due`.
     StepAtDue(AtDue),
     Old(Old),
 }

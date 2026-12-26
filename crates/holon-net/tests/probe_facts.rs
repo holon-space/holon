@@ -229,7 +229,7 @@ fn a_probe_runs_once_at_start_and_then_one_interval_after_each_settle() {
 
 proptest::proptest! {
     /// A probe interval of zero does not parse: the probe would run again at
-    /// once after each run, and a host would loop (#1462).
+    /// once after each run, and a host would loop.
     #[test]
     fn a_probe_interval_of_zero_does_not_parse(secs in proptest::prop_oneof![1 => proptest::strategy::Just(0u64), 3 => 1u64..100]) {
         let text = NET.replace("interval: 10s", &format!("interval: {secs}s"));

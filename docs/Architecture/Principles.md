@@ -683,7 +683,8 @@ engine transaction: `doc.transact(|view| plan(text, view))`.
   `Clock`.
 
 Built today: the next-due output. `Executor::next_due` reads the same list of
-timers that a step fires from. `Shell::due` of `holon-net-shell` waits for it, for
+timers that a step fires from; after a call that ran out of rounds the net is due
+at once. `Shell::due` of `holon-net-shell` waits for it, for
 a due time of the owner, or for a queued effect, and netd waits on it with the due
 time of its probes. Not built: the `Tick` transition. The `petri-workflow` executor
 takes `now: Duration` on each call that can move time. The other bullets above are

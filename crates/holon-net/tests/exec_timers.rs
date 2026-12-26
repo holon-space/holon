@@ -3,7 +3,7 @@
 //!
 //! Twin: `HOLON_NET_TWIN=no-count-bound` retries without the count bound.
 //!
-//! `StepAtDue` steps around the executor's `next_due` (#1462); [`Driver`]
+//! `StepAtDue` steps around the executor's `next_due`; [`Driver`]
 //! checks it against a copy of the model.
 
 use std::time::Duration;
