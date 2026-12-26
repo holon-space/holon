@@ -146,6 +146,22 @@ impl Joiner {
         self.run("block", "set_field", &params).await
     }
 
+    /// A person undoes a change that the screen shows. An undo that comes
+    /// before the row has the change is refused as stale, with or without a
+    /// join.
+    async fn shown(&self, id: &str, content: &str) {
+        let id = uri(id);
+        loop {
+            let rows = self.session.block_query().snapshot().await.expect("rows");
+            let row = rows.iter_blocks().find(|b| b.id.as_str() == id);
+            if row.is_some_and(|b| b.content == content) {
+                return;
+            }
+            drop(rows);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn act(&self, action: Action) -> anyhow::Result<()> {
         let id = action.target();
         match action {
@@ -156,6 +172,7 @@ impl Joiner {
             }
             Action::EditThenUndo => {
                 self.write(id, "changed").await?;
+                self.shown(id, "changed").await;
                 let outcome = self.session.undo().await?;
                 anyhow::ensure!(outcome.applied(), "the undo gave {outcome:?}");
                 Ok(())
@@ -334,7 +351,7 @@ fn run(case: &Case) {
 
 #[test]
 fn an_action_beside_a_join_ends_and_is_kept_fixed_cases() {
-    for (exchange_at, settled) in [(ACTIONS.len(), true), (0, false), (0, true)] {
+    for (exchange_at, settled) in [(0, true), (0, false), (ACTIONS.len(), true)] {
         run(&Case {
             actions: ACTIONS.to_vec(),
             exchange_at,
