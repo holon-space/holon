@@ -1,0 +1,247 @@
+--------------------------- MODULE ShareEndKeeps ---------------------------
+(***************************************************************************)
+(* The owner stops a share and keeps the page as a private page. One page  *)
+(* with the line "b"; the owner adds "o", a guest adds "g". The page lives *)
+(* in the document of the share or in the main document, each with a file  *)
+(* on the disk. A crash can come at any step.                              *)
+(*                                                                         *)
+(* Beside the end runs one asker that wants to know whether the page       *)
+(* exists. It asks the main document and then the share. What it does with *)
+(* the answer "there is no such page" depends on its kind:                 *)
+(*   "writeback" - it removes the file of the page                         *)
+(*   "ingest"    - it makes the line again in the main document            *)
+(*   "pass"      - it deletes the rows of the page                         *)
+(*                                                                         *)
+(* The rules of the end, each with a switch:                               *)
+(*   Move      - "one": lines in and mount out in one write batch;         *)
+(*               "in-first", "out-first": two batches                      *)
+(*   NetFirst  - no guest can write any more when the lines are copied     *)
+(*   CloseOld  - a writer that still holds the old document is refused     *)
+(*   SaveFirst - the main document is on the disk before the file of the   *)
+(*               share is deleted                                          *)
+(*   OneGuard  - an asker holds the main document over both questions      *)
+(*   MainFirst - the end takes the main document before the share          *)
+(*                                                                         *)
+(* Not in the model: a step that returns an error, the projection worker   *)
+(* of the share, and a wait for a guard that ends with an error after a    *)
+(* time (here such a wait lasts for ever, so Ends finds it).               *)
+(***************************************************************************)
+EXTENDS Naturals
+
+CONSTANTS Move, NetFirst, CloseOld, SaveFirst, OneGuard, MainFirst, MaxCrashes
+
+ASSUME /\ Move \in {"one", "in-first", "out-first"}
+       /\ {NetFirst, CloseOld, SaveFirst, OneGuard, MainFirst} \subseteq BOOLEAN
+       /\ MaxCrashes \in Nat
+
+VARIABLES
+    gm, gd,    \* the main document in memory and on the disk
+    sm, sd,    \* the lines of the share in memory; on the disk, {} = no file
+    reg,       \* a lookup finds the document of the share
+    closed,    \* the document of the share refuses writes
+    net,       \* guests can write into the document of the share
+    pc,        \* the step of the end
+    by,        \* who holds the guard of the main document and of the share
+    w,         \* the owner's edit
+    g,         \* the guest's edit
+    ask,       \* the asker: its kind, and the question where it stands
+    harm,      \* what askers did because the page seemed to be gone
+    durable,   \* lines that a restart has found at some time
+    crashes
+
+vars == <<gm, gd, sm, sd, reg, closed, net, pc, by, w, g, ask, harm, durable, crashes>>
+
+Kinds == {"writeback", "ingest", "pass"}
+Idle == [kind |-> "none", at |-> "idle"]
+Free == [main |-> "none", share |-> "none"]
+First == IF MainFirst THEN "main" ELSE "share"
+Second == IF MainFirst THEN "share" ELSE "main"
+
+Doc(mount, page, lines) == [mount |-> mount, page |-> page, lines |-> lines]
+
+(* The lines of the page that a restart finds. *)
+Found(main, share) ==
+    IF main.page THEN main.lines
+    ELSE IF main.mount /\ share # {} THEN share
+    ELSE {}
+
+Init ==
+    /\ gm = Doc(TRUE, FALSE, {}) /\ gd = gm
+    /\ sm = {"b"} /\ sd = {"b"}
+    /\ reg = TRUE /\ closed = FALSE /\ net = TRUE
+    /\ pc = "shared" /\ by = Free
+    /\ w = "idle" /\ g = "away" /\ ask = Idle /\ harm = {}
+    /\ durable = {"b"}
+    /\ crashes = 0
+
+Disk(main, share) ==
+    /\ gd' = main /\ sd' = share
+    /\ durable' = durable \cup Found(main, share)
+
+\* Models: crates/holon-loro/src/loro_share_backend.rs:start_share_network (a
+\* round of a guest imports its edit into the document of the share).
+GuestWrites ==
+    /\ net /\ g = "away" /\ by.share = "none"
+    /\ g' = "arrived" /\ sm' = sm \cup {"g"}
+    /\ UNCHANGED <<gm, gd, sd, reg, closed, net, pc, by, w, ask, harm, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_backend.rs:resolve_write_target_sync (the
+\* writer finds the document of the line and writes later).
+WriterFinds ==
+    /\ w = "idle" /\ by.main = "none"
+    /\ w' = IF gm.page THEN "main" ELSE IF gm.mount /\ reg THEN "share" ELSE "refused"
+    /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, net, pc, by, g, ask, harm, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_document.rs:with_write (a closed document
+\* refuses the write, and the writer gets an error).
+WriterWrites ==
+    /\ \/ /\ w = "main" /\ by.main = "none" /\ w' = "ok"
+          /\ gm' = [gm EXCEPT !.lines = @ \cup {"o"}] /\ UNCHANGED sm
+       \/ /\ w = "share" /\ by.share = "none" /\ closed
+          /\ w' = "refused" /\ UNCHANGED <<gm, sm>>
+       \/ /\ w = "share" /\ by.share = "none" /\ ~closed
+          /\ w' = "ok" /\ sm' = sm \cup {"o"} /\ UNCHANGED gm
+    /\ UNCHANGED <<gd, sd, reg, closed, net, pc, by, g, ask, harm, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_backend.rs:under_main_guard, with the
+\* walk crates/holon-loro/src/loro_backend.rs:get_all_blocks, the ingest
+\* crates/holon-loro/src/block_cell_registry.rs:create_entities and the pass
+\* crates/holon-loro/src/loro_sync_controller.rs:project_pass. The pass has no
+\* guard over both questions: it asks the shares again after the rows, which
+\* gives the same answer as one guard here.
+AskMain ==
+    \/ /\ ask = Idle /\ by.main = "none"
+       /\ \E k \in Kinds : ask' = [kind |-> k, at |-> "main"]
+       /\ by' = [by EXCEPT !.main = "ask"]
+       /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, net, pc, w, g, harm, durable, crashes>>
+    \/ /\ ask.at = "main"
+       /\ ask' = IF gm.page THEN Idle ELSE [ask EXCEPT !.at = "share"]
+       /\ by' = [by EXCEPT !.main = IF OneGuard /\ ~gm.page THEN "ask" ELSE "none"]
+       /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, net, pc, w, g, harm, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_backend.rs:shared_target_by_stable_id
+AskShare ==
+    /\ ask.at = "share" /\ by.share = "none"
+    /\ ask' = IF reg THEN Idle ELSE [ask EXCEPT !.at = "none"]
+    /\ by' = [by EXCEPT !.main = IF @ = "ask" THEN "none" ELSE @]
+    /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, net, pc, w, g, harm, durable, crashes>>
+
+\* Modelling choice: `harm` keeps what the asker did to a page that exists. The
+\* rows that a pass deletes come back with the next pass; the model keeps them
+\* as harm, because the person sees the page go.
+ActOnNone ==
+    /\ ask.at = "none" /\ by.main = "none"
+    /\ harm' = harm \cup (IF ask.kind = "ingest" /\ ~gm.page THEN {} ELSE {ask.kind})
+    /\ ask' = Idle
+    /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, net, pc, by, w, g, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_share_backend.rs:spawn_save_worker
+SaveShare ==
+    /\ sd # {} /\ sd # sm /\ pc # "done" /\ by.share # "end"
+    /\ Disk(gd, sm)
+    /\ UNCHANGED <<gm, sm, reg, closed, net, pc, by, w, g, ask, harm, crashes>>
+
+\* Models: crates/holon-loro/src/loro_document_store.rs:save_all (the end saves
+\* the main document as a step, and any other save can come before it).
+SaveMain ==
+    /\ gd # gm /\ by.main # "end"
+    /\ Disk(gm, sd)
+    /\ UNCHANGED <<gm, sm, reg, closed, net, pc, by, w, g, ask, harm, crashes>>
+
+\* Models: crates/holon-loro/src/loro_share_backend.rs:unshare_as_owner
+Begin ==
+    /\ pc = "shared" /\ gm.mount /\ pc' = "begun"
+    /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, net, by, w, g, ask, harm, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_share_backend/owner_unshare.rs:end_network
+EndNet ==
+    /\ net /\ (pc = IF NetFirst THEN "begun" ELSE "moved")
+    /\ net' = FALSE
+    /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, pc, by, w, g, ask, harm, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_share_backend/owner_unshare.rs:take_lines_home
+\* (the two write guards; its order is the LOCK ORDER of doc_lock.rs).
+EndTakes ==
+    /\ pc \in {"begun", "half"} /\ (NetFirst => ~net)
+    /\ \/ by[First] = "none" /\ by' = [by EXCEPT ![First] = "end"]
+       \/ by[First] = "end" /\ by[Second] = "none" /\ by' = [by EXCEPT ![Second] = "end"]
+    /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, net, pc, w, g, ask, harm, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_share_backend/owner_unshare.rs:take_lines_home
+\* and crates/holon-loro/src/loro_document.rs:close_after
+MoveLines ==
+    /\ by.main = "end" /\ by.share = "end" /\ by' = Free
+    /\ \/ /\ Move = "one" /\ pc = "begun" /\ pc' = "moved"
+          /\ gm' = Doc(FALSE, TRUE, sm) /\ reg' = FALSE /\ closed' = CloseOld
+       \/ /\ Move = "in-first" /\ pc = "begun" /\ pc' = "half"
+          /\ gm' = Doc(TRUE, TRUE, sm) /\ reg' = FALSE /\ closed' = CloseOld
+       \/ /\ Move = "in-first" /\ pc = "half" /\ pc' = "moved"
+          /\ gm' = [gm EXCEPT !.mount = FALSE] /\ UNCHANGED <<reg, closed>>
+       \/ /\ Move = "out-first" /\ pc = "begun" /\ pc' = "half"
+          /\ gm' = Doc(FALSE, FALSE, {}) /\ reg' = FALSE /\ closed' = CloseOld
+       \/ /\ Move = "out-first" /\ pc = "half" /\ pc' = "moved"
+          /\ gm' = Doc(FALSE, TRUE, sm) /\ UNCHANGED <<reg, closed>>
+    /\ UNCHANGED <<gd, sm, sd, net, w, g, ask, harm, durable, crashes>>
+
+\* Models: crates/holon-loro/src/loro_share_backend/owner_unshare.rs:forget_share
+DeleteShareFile ==
+    /\ pc = "moved" /\ ~net
+    /\ SaveFirst => gd.page /\ ~gd.mount
+    /\ pc' = "done"
+    /\ Disk(gd, {})
+    /\ UNCHANGED <<gm, sm, reg, closed, net, by, w, g, ask, harm, crashes>>
+
+\* Models: crates/holon-loro/src/loro_share_backend.rs:rehydrate_shared_trees (a
+\* crash and the next start: the memory is what the disk holds, and an end that
+\* did not get to the disk is given up).
+Crash ==
+    /\ crashes < MaxCrashes /\ crashes' = crashes + 1
+    /\ gm' = gd
+    /\ sm' = sd
+    /\ reg' = (gd.mount /\ sd # {}) /\ closed' = FALSE
+    /\ net' = (gd.mount /\ sd # {})
+    /\ pc' = IF gd.mount THEN "shared" ELSE "done"
+    /\ by' = Free
+    /\ w' = "lost" /\ g' = "lost" /\ ask' = Idle
+    /\ UNCHANGED <<gd, sd, harm, durable>>
+
+Next ==
+    \/ GuestWrites \/ WriterFinds \/ WriterWrites
+    \/ AskMain \/ AskShare \/ ActOnNone
+    \/ SaveShare \/ SaveMain
+    \/ Begin \/ EndNet \/ EndTakes \/ MoveLines \/ DeleteShareFile
+    \/ Crash
+
+\* Modelling choice: the end gets each guard at some time (strong fairness).
+\* In the code a reader can pass a waiting writer; the end then fails with an
+\* error after LOCK_WAIT_BUDGET of doc_lock.rs, and the page stays shared.
+Fair ==
+    /\ WF_vars(AskMain) /\ WF_vars(AskShare)
+    /\ WF_vars(SaveMain) /\ WF_vars(Begin) /\ WF_vars(EndNet)
+    /\ SF_vars(EndTakes) /\ WF_vars(MoveLines) /\ WF_vars(DeleteShareFile)
+
+Spec == Init /\ [][Next]_vars /\ Fair
+
+Lines == IF gm.page THEN gm.lines ELSE sm
+
+(* A line that a restart could find once is found by each later restart. *)
+DiskKeeps == durable \subseteq Found(gd, sd)
+(* An edit that was taken in, by the owner or from a guest, is in the page. *)
+EditsKept == pc \in {"moved", "done"} =>
+    /\ (w = "ok" => "o" \in Lines) /\ (g = "arrived" => "g" \in Lines)
+OneHome == ~(gm.mount /\ gm.page) /\ ~(gd.mount /\ gd.page)
+(* A page that exists is never "not found", and what follows for each asker. *)
+PageFound == ask.at # "none"
+FileStays == "writeback" \notin harm
+NoLineTwice == "ingest" \notin harm
+RowsStay == "pass" \notin harm
+(* The end and an asker do not wait for each other. *)
+NoCircle == ~(ask.at = "share" /\ by.main = "ask" /\ by.share = "end")
+Ends == <>[](pc = "done" /\ gd.page /\ ~net)
+
+(* Each must FAIL: the case is reached. *)
+NeverLateWriter == ~(w = "refused" /\ pc = "moved")
+NeverCrashPoint == ~(pc = "moved" /\ gd.page /\ sd # {})
+NeverBothEdits == ~(pc = "done" /\ {"b", "o", "g"} \subseteq gm.lines)
+NeverEndWaitsForAsker == ~(pc = "begun" /\ ~net /\ ask.at = "share" /\ by.main = "ask")
+=============================================================================

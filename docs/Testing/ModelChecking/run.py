@@ -106,6 +106,8 @@ SHARE_STOP_ENTRY = "bugfunnel 2026-12-09-share-worker-outlives-session-stop"
 SHARE_WORKER_OUTLIVES_STOP = ("known defect: a stopped session's share worker writes the snapshot "
                               "again, so a quarantined snapshot loads at the next boot (bugfunnel "
                               "2026-12-09-share-worker-outlives-session-stop)")
+SHARE_END_PROPERTIES = ("DiskKeeps", "EditsKept", "OneHome", "PageFound", "FileStays", "NoLineTwice", "RowsStay",
+                        "NoCircle")
 WORK_RUNTIME = {
     "WorkRuntime_l0": {
         "AtMostPoolJobs": ("INVARIANT", False, "property"),
@@ -492,6 +494,25 @@ WORK_RUNTIME = {
         "NeverRebooted": ("INVARIANT", True, "witness of PortFreeAtBoot"),
         "NeverDialAfterStop": ("INVARIANT", True, "witness of PortFreeAtBoot for a late dial"),
     },
+    **{f"ShareEndKeeps_{design}": {
+        **{p: ("INVARIANT", False, "property") for p in SHARE_END_PROPERTIES},
+        "Ends": ("PROPERTY", False, "property"),
+        "NeverLateWriter": ("INVARIANT", True, "witness of EditsKept: a writer holds the old document"),
+        "NeverCrashPoint": ("INVARIANT", True, "witness of DiskKeeps: both files hold the page"),
+        "NeverBothEdits": ("INVARIANT", True, "witness of EditsKept and Ends"),
+        "NeverEndWaitsForAsker": ("INVARIANT", True, "witness of NoCircle and PageFound"),
+    } for design in ("nocrash", "keeps")},
+    "ShareEndKeeps_netlate": {"EditsKept": ("INVARIANT", True, "teeth: the network ends after the copy")},
+    "ShareEndKeeps_oldopen": {"EditsKept": ("INVARIANT", True, "teeth: the old document takes writes")},
+    "ShareEndKeeps_filefirst": {"DiskKeeps": ("INVARIANT", True, "teeth: the share's file goes before the save")},
+    "ShareEndKeeps_infirst": {"OneHome": ("INVARIANT", True, "teeth: lines in and mount out in two batches")},
+    "ShareEndKeeps_outfirst": {"DiskKeeps": ("INVARIANT", True, "teeth: mount out and lines in in two batches")},
+    "ShareEndKeeps_twoquestions": {
+        p: ("INVARIANT", True, "teeth: an asker holds no guard over its two questions")
+        for p in ("PageFound", "FileStays", "NoLineTwice", "RowsStay")},
+    "ShareEndKeeps_sharefirst": {
+        "NoCircle": ("INVARIANT", True, "teeth: the end takes the share before the main document"),
+        "Ends": ("PROPERTY", True, "teeth: the end takes the share before the main document")},
 }
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,
 # why). The design and world of each config are its constants (Keystroke.tla).
