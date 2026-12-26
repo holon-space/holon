@@ -3,17 +3,17 @@
 //!
 //! Pairing replaces this device's global document with the owner's. The
 //! replacement is fetched into `<store>/staging-<ts>/` first, so the live store
-//! is untouched until a complete owner document exists on disk. The swap is
-//! then two renames — the live document into `<store>/archive/<ts>/`, the
-//! staged one into its place — bracketed by [`MARKER_NAME`], which names both
-//! directories.
+//! is untouched until a complete owner document exists on disk. The swap then
+//! moves the live document into `<store>/archive/<ts>/` and copies the staged
+//! one into its place, under [`MARKER_NAME`], which names both directories.
 //!
-//! A process killed anywhere in that sequence leaves the marker behind, and
-//! [`complete_interrupted_swap`] decides from the three files which side of the
-//! swap the device is on: before the archive rename it rolls back to the
-//! pre-pair document, after it rolls forward to the owner's. Neither outcome is
-//! an empty store, and a state where both documents are gone is an error naming
-//! the archive rather than a silent fresh start.
+//! The adoption goes on after that and saves the live document in between, once
+//! with no block in it. So the staged document stays until the live one holds
+//! the whole result, and while it is there the live one counts for nothing:
+//! [`complete_interrupted_swap`] puts the staged one in its place again. Before
+//! the archive rename it rolls back to the pre-pair document instead. A state
+//! where both documents are gone is an error naming the archive rather than a
+//! silent fresh start.
 //!
 //! The device-local layout document is not part of a pair and is never moved.
 
@@ -25,7 +25,7 @@ use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
-/// Written before the first rename, removed after the re-import finishes.
+/// Written before the archive rename, removed after the re-import finishes.
 pub const MARKER_NAME: &str = "pairing-in-progress.json";
 
 /// Records which owner this device belongs to, written once a pair completes.
@@ -39,7 +39,7 @@ pub struct PairingMarker {
     /// Holds this device's pre-pair global document, and is the only copy of
     /// anything the re-import does not carry.
     pub archive: PathBuf,
-    /// Holds the owner's document until the swap moves it into the store.
+    /// Holds the owner's document until the store holds the whole result.
     pub staging: PathBuf,
     /// The owner's endpoint id, as the invite advertised it.
     pub owner: String,
@@ -140,13 +140,24 @@ pub fn archive_global(store_dir: &Path, stamp: &str) -> anyhow::Result<PathBuf> 
     Ok(dir)
 }
 
-/// Move the staged owner document into the store, then drop the staging
-/// directory.
-pub fn promote_staged(store_dir: &Path, staging: &Path) -> anyhow::Result<()> {
+/// Make the store's global document the staged one, whatever it holds. A stop
+/// inside it is repaired by the next call.
+pub fn place_staged(store_dir: &Path, staging: &Path) -> anyhow::Result<()> {
     let staged = global_snapshot(staging);
     let live = global_snapshot(store_dir);
-    std::fs::rename(&staged, &live)
-        .with_context(|| format!("promoting {} to {}", staged.display(), live.display()))?;
+    let document =
+        std::fs::read(&staged).with_context(|| format!("reading {}", staged.display()))?;
+    holon_filesystem::fs_port::write_durable_blocking(&live, &document)
+        .with_context(|| format!("copying {} to {}", staged.display(), live.display()))?;
+    crate::update_log::reset(&crate::update_log::log_path(&live))
+}
+
+/// Call it once the store's global document holds the whole result on disk:
+/// from then on the next start keeps that document.
+pub fn drop_staged(staging: &Path) -> anyhow::Result<()> {
+    if !staging.exists() {
+        return Ok(());
+    }
     std::fs::remove_dir_all(staging)
         .with_context(|| format!("removing the staging directory {}", staging.display()))
 }
@@ -166,7 +177,7 @@ pub enum SwapOutcome {
 /// store boots as the pre-pair device or as the owner's.
 ///
 /// Runs before anything opens the store, because opening a store whose global
-/// document is mid-swap would create a fresh empty one and save over the pair.
+/// document is mid-swap would show a half-adopted one.
 pub fn complete_interrupted_swap(store_dir: &Path) -> anyhow::Result<SwapOutcome> {
     let Some(marker) = read_marker(store_dir)? else {
         return Ok(SwapOutcome::Settled);
@@ -193,19 +204,18 @@ pub fn complete_interrupted_swap(store_dir: &Path) -> anyhow::Result<SwapOutcome
         return Ok(SwapOutcome::Settled);
     }
 
-    if !live {
-        if !staged {
-            bail!(
-                "pairing to {} archived this device's global document to {} but the owner's \
+    if staged {
+        place_staged(store_dir, &marker.staging)?;
+    } else if !live {
+        bail!(
+            "pairing to {} archived this device's global document to {} but the owner's \
                  document is at neither {} nor {}; recover by moving the archived document back \
                  before opening this store",
-                marker.owner,
-                global_snapshot(&marker.archive).display(),
-                global_snapshot(&marker.staging).display(),
-                global_snapshot(store_dir).display()
-            );
-        }
-        promote_staged(store_dir, &marker.staging)?;
+            marker.owner,
+            global_snapshot(&marker.archive).display(),
+            global_snapshot(&marker.staging).display(),
+            global_snapshot(store_dir).display()
+        );
     }
 
     Ok(SwapOutcome::ReimportOwed(marker))
@@ -265,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kill_between_the_two_renames_finishes_the_promote() {
+    fn a_kill_after_the_archive_rename_places_the_owners_document() {
         let dir = TempDir::new().expect("tempdir");
         let marker = marker_for(dir.path());
         touch(&global_snapshot(&marker.archive), "phone");
@@ -278,21 +288,52 @@ mod tests {
             std::fs::read_to_string(global_snapshot(dir.path())).expect("read"),
             "owner"
         );
-        assert!(!marker.staging.exists());
+        assert!(
+            global_snapshot(&marker.staging).exists(),
+            "the adoption still has to run, and it can stop again"
+        );
     }
 
     #[test]
-    fn a_kill_after_the_promote_still_owes_the_reimport() {
+    fn a_kill_inside_the_adoption_places_the_owners_document_again() {
         let dir = TempDir::new().expect("tempdir");
         let marker = marker_for(dir.path());
+        let log = crate::update_log::log_path(&global_snapshot(dir.path()));
         touch(&global_snapshot(&marker.archive), "phone");
-        touch(&global_snapshot(dir.path()), "owner");
+        touch(&global_snapshot(&marker.staging), "owner");
+        touch(&global_snapshot(dir.path()), "wiped");
+        crate::update_log::reset(&log).expect("a log");
+        let acked = crate::update_log::MAGIC.len() as u64;
+        crate::update_log::append(&log, b"of the wiped document", acked).expect("a record");
         write_marker(dir.path(), &marker).expect("marker");
 
         assert!(matches!(
             complete_interrupted_swap(dir.path()).expect("swap"),
             SwapOutcome::ReimportOwed(_)
         ));
+        assert_eq!(
+            std::fs::read_to_string(global_snapshot(dir.path())).expect("read"),
+            "owner"
+        );
+        assert!(!crate::update_log::holds_records(&log).expect("the log"));
+    }
+
+    #[test]
+    fn a_kill_after_the_adoption_keeps_the_live_document() {
+        let dir = TempDir::new().expect("tempdir");
+        let marker = marker_for(dir.path());
+        touch(&global_snapshot(&marker.archive), "phone");
+        touch(&global_snapshot(dir.path()), "owner and phone");
+        write_marker(dir.path(), &marker).expect("marker");
+
+        assert!(matches!(
+            complete_interrupted_swap(dir.path()).expect("swap"),
+            SwapOutcome::ReimportOwed(_)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(global_snapshot(dir.path())).expect("read"),
+            "owner and phone"
+        );
     }
 
     #[test]

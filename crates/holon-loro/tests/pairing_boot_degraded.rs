@@ -188,6 +188,10 @@ async fn interrupted_pair(also_archived: Vec<NewBlockWithProperties>) -> Result<
     )
     .await?;
     store.save_all().await?;
+    let staging = store_dir.join("staging-20260905T101500Z");
+    std::fs::create_dir_all(&staging)?;
+    let owners = store.get_doc(DocScope::Global).await?;
+    owners.save_to_file(&holon_loro::pairing_swap::global_snapshot(&staging))?;
 
     let archive = store_dir.join("archive").join("20260905T101500Z");
     std::fs::create_dir_all(&archive)?;
@@ -203,7 +207,7 @@ async fn interrupted_pair(also_archived: Vec<NewBlockWithProperties>) -> Result<
 
     let marker = PairingMarker {
         archive: archive.clone(),
-        staging: store_dir.join("staging-20260905T101500Z"),
+        staging,
         owner: "owner-endpoint".to_string(),
         started_at: "2026-09-05T10:15:00Z".to_string(),
     };
@@ -456,6 +460,53 @@ async fn the_reimport_completes_once_its_parent_appears_and_lifts_the_banner() -
         }),
         "the deferred-re-import banner must be lifted once the re-import ran: {still_raised:?}"
     );
+    Ok(())
+}
+
+/// Blocks stay owed for as long as the owner's store lacks their parent, and
+/// the person edits it all that time.
+// One order of steps, no input to draw.
+#[tokio::test]
+async fn an_edit_after_a_deferred_boot_outlives_the_next_boot() -> Result<()> {
+    let f = interrupted_pair_with_no_home_for_the_archive().await?;
+    let store_dir = f.store.storage_dir().to_path_buf();
+    let done = f.pairing.complete_interrupted_pairing(&f.marker).await?;
+    assert!(matches!(done, PairingCompletion::Deferred { .. }));
+    write_into(
+        &f.store,
+        vec![new_block(EntityUri::no_parent(), "typed", "typed")],
+    )
+    .await?;
+    f.store.save_all().await?;
+
+    holon_loro::pairing_swap::complete_interrupted_swap(&store_dir)?;
+    let next = LoroDocumentStore::new(store_dir);
+    let blocks = next
+        .get_doc(DocScope::Global)
+        .await?
+        .with_read(|d| Ok(holon_loro::loro_backend::snapshot_blocks_from_doc(d)))?;
+    for id in ["block:owner-root", "block:typed"] {
+        assert!(blocks.contains_key(id), "{id} is lost: {blocks:?}");
+    }
+    Ok(())
+}
+
+/// An exchange that ended with an error leaves a half-adopted store in the
+/// running session. A retry there would make it the final one.
+// One state, no input to draw.
+#[tokio::test]
+async fn the_retry_action_refuses_a_half_adopted_store() -> Result<()> {
+    let f = interrupted_pair_with_no_home_for_the_archive().await?;
+    let refused = f
+        .pairing
+        .pair_retry_reimport()
+        .await
+        .expect_err("the staged document is still there");
+    assert!(
+        format!("{refused:#}").contains("start it again"),
+        "the refusal says what to do: {refused:#}"
+    );
+    assert!(f.marker.staging.exists(), "the next boot needs the copy");
     Ok(())
 }
 

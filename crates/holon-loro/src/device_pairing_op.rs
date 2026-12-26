@@ -227,6 +227,13 @@ pub enum PairingRefused {
     )]
     NoDeferredReimport,
 
+    /// The store is half adopted, so the archive has no whole store to go
+    /// into. Only the next boot puts the owner's document in place again.
+    #[error(
+        "the join with {owner} did not finish; close Holon and start it again, which finishes it"
+    )]
+    ExchangeUnfinished { owner: String },
+
     /// This device already belongs to an owner. Adopting a second store would
     /// capture the first owner's content as "this device's own" and re-import
     /// it into the second owner's store, which replicates it there.
@@ -1237,25 +1244,37 @@ impl DevicePairing {
         self.refuse_present_state().await?;
         self.refuse_trimmed_owner(&copy).await?;
 
-        // From here the live store changes. The marker names both directories,
-        // so a process killed at any point between the two renames is finished
-        // by `complete_interrupted_swap` at the next boot instead of opening a
-        // store with no global document.
+        // From here the live store changes. A process killed at any point
+        // before the marker goes is finished by `complete_interrupted_swap` and
+        // `complete_interrupted_pairing` at the next boot.
         let store_dir = self.store.storage_dir().to_path_buf();
         let marker = crate::pairing_swap::PairingMarker {
             archive: store_dir.join("archive").join(&copy.stamp),
-            staging: copy.staging,
-            owner: copy.owner,
+            staging: copy.staging.clone(),
+            owner: copy.owner.clone(),
             started_at: copy.stamp.clone(),
         };
         crate::pairing_swap::write_marker(&store_dir, &marker)?;
+        self.adopt(copy, marker).await.context(
+            "the join began to replace this device's store and did not finish; close Holon and \
+             start it again, which finishes the join or undoes it. Text that you type before that \
+             can be lost",
+        )
+    }
+
+    async fn adopt(
+        &self,
+        copy: OwnerCopy,
+        marker: crate::pairing_swap::PairingMarker,
+    ) -> anyhow::Result<Value> {
+        let store_dir = self.store.storage_dir().to_path_buf();
         #[cfg(feature = "test-helpers")]
         self.at_place(SwapPlace::Marked).await;
 
         self.store
             .replace_global_files(|dir| {
                 crate::pairing_swap::archive_global(dir, &copy.stamp)?;
-                crate::pairing_swap::promote_staged(dir, &marker.staging)
+                crate::pairing_swap::place_staged(dir, &marker.staging)
             })
             .await
             .context("archiving this device's global document for the owner's")?;
@@ -1275,6 +1294,7 @@ impl DevicePairing {
             .save_all()
             .await
             .context("flushing the adopted store to disk")?;
+        crate::pairing_swap::drop_staged(&marker.staging)?;
         crate::pairing_swap::write_record(
             &store_dir,
             &crate::pairing_swap::PairingRecord {
@@ -1402,6 +1422,9 @@ impl DevicePairing {
             .save_all()
             .await
             .context("flushing the store an interrupted pair left behind")?;
+        // Before the deferral: the person edits this store from here on, and
+        // the next boot must not put the staged document over it.
+        crate::pairing_swap::drop_staged(&marker.staging)?;
         if !reimported.orphans.is_empty() {
             self.disclose(&marker.archive, &reimported);
             return Ok(self.defer_reimport(marker, reimported.orphans));
@@ -1578,6 +1601,12 @@ impl DevicePairingOperations<()> for DevicePairing {
         let Some(marker) = crate::pairing_swap::read_marker(&store_dir)? else {
             return Err(PairingRefused::NoDeferredReimport.into());
         };
+        if marker.staging.exists() {
+            return Err(PairingRefused::ExchangeUnfinished {
+                owner: marker.owner,
+            }
+            .into());
+        }
         match self.complete_interrupted_pairing(&marker).await? {
             PairingCompletion::Completed(done) => Ok(OperationResult::declared_irreversible(
                 vec![],

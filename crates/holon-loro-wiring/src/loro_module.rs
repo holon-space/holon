@@ -109,10 +109,10 @@ impl Module for LoroModule {
         injector.provide::<LoroDocumentStore>(Provider::root(|resolver| {
             let config = resolver.resolve::<LoroConfig>();
             let bus = resolver.resolve::<Arc<holon_conditions::ConditionBus>>();
-            // Before the store can hand out a document: a pair killed between
-            // its two renames left the global document in the staging or the
-            // archive directory, and opening the store first would create an
-            // empty one and save over the pair.
+            // Before the store can hand out a document: a pair killed inside
+            // its swap left the owner's document only in the staging
+            // directory, and a store opened first would show an empty one.
+            #[cfg(not(target_arch = "wasm32"))]
             holon_loro::pairing_swap::complete_interrupted_swap(&config.storage_dir)
                 .expect("[LoroModule] finishing an interrupted pairing swap");
             Shared::new(
