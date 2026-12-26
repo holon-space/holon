@@ -15,8 +15,10 @@ Two calls of one step, for each step of the script: the older call has printed h
 and ends while the newer one still runs. Each ends with the exit, the output and the failed ids of the same call alone,
 and the names in target/gate-logs hold the log of the newer call. OVERLAPS=<n> draws n more pairs, default 12.
 """
+import difflib
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -105,19 +107,23 @@ class Call:
             env.pop(name, None)
         if step == "extra-nextest":  # it takes the ids from a junit file, which the stub does not write
             del env["GATE_IDS_FILE"]
-        self.out = open(self.dir / "out", "w+")
-        self.process = subprocess.Popen(["bash", "scripts/gate-integrate-steps.sh", step], cwd=root, env=env, stdout=self.out, stderr=subprocess.STDOUT)
+        with open(self.dir / "out", "w") as out, open(self.dir / "err", "w") as err:
+            self.process = subprocess.Popen(["bash", "scripts/gate-integrate-steps.sh", step], cwd=root, env=env, stdout=out, stderr=err)
         deadline = time.monotonic() + 60
         while not (self.dir / "half").exists():
-            assert self.process.poll() is None and time.monotonic() < deadline, f"{step} did not start its command:\n{(self.dir / 'out').read_text()}"
+            assert self.process.poll() is None and time.monotonic() < deadline, f"{step} did not start its command: {self.said()}"
             time.sleep(0.01)
+
+    def said(self):
+        """Output and errors, without the folder of the tree, of the log and of the classifier's scratch files."""
+        folders = rf"{re.escape(str(self.dir.parent.resolve()))}/|{re.escape(str(self.dir.parent))}/|target/gate-logs/(?:runs/[^/\s]+/)?|/[^\s=]*/tmp\.\w+/"
+        return [re.sub(folders, "", (self.dir / name).read_text()) for name in ("out", "err")]
 
     def end(self):
         (self.dir / "go").touch()
         code = self.process.wait(timeout=120)
-        self.out.close()
         ids = self.dir / "ids"
-        return code, (self.dir / "out").read_text(), ids.read_text() if ids.exists() else ""
+        return "\n".join([f"exit {code}", *self.said(), ids.read_text() if ids.exists() else ""])
 
 
 def overlap_failures(fresh, step, older_text, newer_text):
@@ -133,7 +139,8 @@ def overlap_failures(fresh, step, older_text, newer_text):
     older = Call(root, step, "older", older_text)
     newer = Call(root, step, "newer", newer_text)
     ends = [older.end(), newer.end()]
-    bad = [f"{step}: the {name} of two calls differs from the same call alone:\n  want {want}\n  got  {got}"
+    bad = [f"{step}: the {name} of two calls differs from the same call alone:\n"
+           + "\n".join(difflib.unified_diff(want.split("\n"), got.split("\n"), "alone", name, n=0, lineterm=""))
            for name, want, got in zip(("older", "newer"), alone, ends) if want != got]
     if (root / f"target/gate-logs/{GATE}-{LOG_OF_STEP[step]}.log").read_text() != newer_text:
         bad.append(f"{step}: target/gate-logs does not hold the log of the newer call")
