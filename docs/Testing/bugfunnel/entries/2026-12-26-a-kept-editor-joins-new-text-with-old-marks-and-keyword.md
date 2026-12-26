@@ -77,10 +77,15 @@ design without that delivery is already a red replay of the spec
 - OPEN, holon-space/holon-work#2385: with Loro, a line in which you typed shows
   a change from another device only after you leave it. Each row that reaches the
   editor carries write number 0, so the echo rule takes it for older than the
-  typed letter. No letter is lost. If you change the keyword of such a line, or
+  typed letter. If you change the keyword of such a line, or
   type at or in a mark, the old formatting can come back, and a link that the
   other device added can be lost. Main did the same before this change; the
   property counts these cases.
+- OPEN, holon-space/holon-work#2512: in such a line the store looks for the
+  place of a typed or deleted letter by single letters. When the other device
+  wrote words before the line, mostly together with words behind it, the letter
+  can land in a wrong word, and a deletion can take a letter of the other
+  device. Not changed here; the property writes text only behind the line.
 - The first form of the fix moved the caret to a wrong letter when a mark or a
   keyword came in before it. The caret now follows its letter
   (`caret_after_converge`).
