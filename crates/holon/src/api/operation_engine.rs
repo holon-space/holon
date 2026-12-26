@@ -3283,8 +3283,6 @@ impl DispatchingOperationEngine {
         };
         // A task-state change is a change even when the content constituent is
         // a no-op (`TODO ` on an empty block re-writes the same empty content).
-        // The provider reports property writes without a field delta, so the
-        // delta-only vacuity test would judge that gesture unundoable.
         let keyword_changed = prior_keyword != keyword;
         Ok(SourceWrite {
             content_params: constituent("content", &content),
@@ -5104,8 +5102,8 @@ impl OperationEngine for DispatchingOperationEngine {
             return Ok(UndoOutcome::StaleDropped { reason });
         }
 
-        // An op that reports no delta (a property write) can have changed
-        // something, whatever the other ops of its step report.
+        // An op that reports no delta (a write of an edge field) can have
+        // changed something, whatever the other ops of its step report.
         let mut vacuous = true;
         // Partial-failure discipline (Inc1): a composite entry replays N
         // inverses in order. On the FIRST failure, stop and fail loud naming
