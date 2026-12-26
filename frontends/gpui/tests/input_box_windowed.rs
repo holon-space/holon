@@ -17,8 +17,8 @@
 //!   2. a successful dispatch leaves the box empty
 //!   3. a failed dispatch gives the text back — the user never loses typed text
 //!   4. what is typed while a send is on its way stays what it is, whatever the
-//!      answer, and "Put back" adds the message to it
-//!      (`typed_text_outlives_every_answer`)
+//!      answer, and "Put back" adds the message to it (the tests
+//!      `typed_text_outlives_every_answer_*`)
 //!
 //! Run: cargo test -p holon-gpui --features pbt --test
 //! main input_box_windowed:: -- --test-threads=1
@@ -1133,8 +1133,9 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 /// The height of the window, and what the person does in it.
-fn case() -> impl Strategy<Value = (f32, Vec<Step>)> {
-    ((400..=1400u16).prop_map(f32::from), steps())
+fn case(opening: impl Strategy<Value = Vec<Step>>) -> impl Strategy<Value = (f32, Vec<Step>)> {
+    let height = prop_oneof![1 => 400..600u16, 2 => 600..=1400u16];
+    (height.prop_map(f32::from), steps(opening))
 }
 
 /// An answer while the person looks at another place than the caret, or while a
@@ -1166,14 +1167,15 @@ fn put_back() -> impl Strategy<Value = Vec<Step>> {
     let maybe = move || prop::option::weighted(0.7, typed());
     (
         typed(),
+        prop_oneof![3 => Just(Step::Enter), 1 => Just(Step::Click)],
         maybe(),
         prop_oneof![4 => maybe(), 1 => Just(Some(Step::Enter))],
         0..4usize,
         maybe(),
         prop::option::of(Just(Step::Enter)),
     )
-        .prop_map(|(before, during, after, button, later, enter)| {
-            [before, Step::Enter]
+        .prop_map(|(before, send, during, after, button, later, enter)| {
+            [before, send]
                 .into_iter()
                 .chain(during)
                 .chain([Step::Answer(Answer::Refused)])
@@ -1185,27 +1187,31 @@ fn put_back() -> impl Strategy<Value = Vec<Step>> {
         })
 }
 
-/// The situations that the other parts seldom reach, from a box without a past.
-fn opening() -> impl Strategy<Value = Vec<Step>> {
-    let sent = |then: Vec<Step>| [vec![Step::Type("ok".into()), Step::Enter], then].concat();
+/// A long message is read to its end before its answer.
+fn read_long() -> impl Strategy<Value = Vec<Step>> {
     let lines = prop_oneof![1 => Just(6), 2 => 7..=200usize];
-    let read = (lines, answer()).prop_map(|(n, answer)| {
+    (lines, answer()).prop_map(|(n, answer)| {
         vec![
             Step::Lines(n),
             Step::Enter,
             Step::Read,
             Step::Answer(answer),
         ]
-    });
-    let away = (prop::option::of(answer()), answer())
+    })
+}
+
+/// The view or its focus goes away during a send.
+fn away() -> impl Strategy<Value = Vec<Step>> {
+    let sent = |then: Vec<Step>| [vec![Step::Type("ok".into()), Step::Enter], then].concat();
+    let gone = (prop::option::of(answer()), answer())
         .prop_map(move |(without, after)| sent(vec![Step::Away(without), Step::Answer(after)]));
     let blurred = Just(sent(vec![Step::Blurred(Answer::Refused)]));
-    prop_oneof![5 => put_back(), 5 => read, 4 => away, 1 => blurred]
+    prop_oneof![2 => gone, 1 => blurred]
 }
 
 /// An opening, then single steps, and whole sends with one step before the
 /// answer.
-fn steps() -> impl Strategy<Value = Vec<Step>> {
+fn steps(opening: impl Strategy<Value = Vec<Step>>) -> impl Strategy<Value = Vec<Step>> {
     let send = (step(), answer())
         .prop_map(|(during, answer)| vec![Step::Enter, during, Step::Answer(answer)]);
     let parts = prop::collection::vec(
@@ -1217,10 +1223,10 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         ],
         6..24,
     );
-    (opening(), parts).prop_map(|(opening, parts)| [opening, parts.concat()].concat())
+    (opening, parts).prop_map(|(opening, parts)| [opening, parts.concat()].concat())
 }
 
-/// The fixed sequences, run before the drawn ones.
+/// The fixed sequences.
 fn static_examples() -> Vec<(&'static str, Vec<Step>)> {
     use Step::*;
 
@@ -1404,19 +1410,15 @@ struct Model {
 /// How often the drawn cases reach each situation of interest.
 type Counts = BTreeMap<&'static str, usize>;
 
-const SITUATIONS: [&str; 32] = [
+/// What every test with drawn cases reaches, whatever its opening.
+const REACHED_BY_EACH: [&str; 20] = [
     "letters during a send, then proven",
-    "letters during a send, then unproven",
     "letters during a send, then refused",
     "Enter during a send with new text in the box",
-    "answer after the view was built again",
-    "answer while there is no view",
     "refused with an empty box",
     "refused with a full box",
-    "refused while a composition is the whole box",
     "send while a refused text is in the strip",
     "send while an unconfirmed text is in the strip",
-    "put back with an empty box",
     "put back with a full box",
     "put back to text typed during the send",
     "put back to text typed after the answer",
@@ -1427,15 +1429,33 @@ const SITUATIONS: [&str; 32] = [
     "send with the button",
     "more than six lines on their way",
     "more than six lines refused",
-    "more than six lines not confirmed",
     "a long line without a break in a strip",
-    "a strip in a window under 600 px",
-    "a long strip is read to its end",
     "more strips than fit",
-    "six lines in a strip, whole",
     "caret in a text longer than the box",
-    "answer while the caret is scrolled away",
+];
+
+// What only the tests with that opening reach often enough to demand it.
+const AFTER_PUT_BACK: [&str; 2] = [
+    "put back with an empty box",
+    "a strip in a window under 600 px",
+];
+
+const AFTER_READ_LONG: [&str; 3] = [
+    "more than six lines not confirmed",
+    "a long strip is read to its end",
+    "six lines in a strip, whole",
+];
+
+const AFTER_AWAY: [&str; 3] = [
+    "answer after the view was built again",
+    "answer while there is no view",
     "a text comes back while the focus is elsewhere",
+];
+
+const AFTER_ELSEWHERE: [&str; 4] = [
+    "letters during a send, then unproven",
+    "refused while a composition is the whole box",
+    "answer while the caret is scrolled away",
     "put back during a composition",
 ];
 
@@ -2230,16 +2250,20 @@ fn run_case(
     }
 }
 
-const DRAWN_CASES: u32 = 96;
+/// Of each test with drawn cases.
+const DRAWN_CASES: u32 = 32;
 
-/// PRIMARY (typing during a send). Whatever a person types, sends, puts back
-/// and dismisses, and whenever each answer comes: no letter is lost, each
-/// message goes out once with the text that was in the box at Enter, and the
-/// box is touched only by the person or by a text that comes back into an empty
-/// box. "Put back" adds the message to the text of the person. However long the
-/// texts are, the box and its caret stay in the window.
+// PRIMARY (typing during a send). Whatever a person types, sends, puts back
+// and dismisses, and whenever each answer comes: no letter is lost, each
+// message goes out once with the text that was in the box at Enter, and the
+// box is touched only by the person or by a text that comes back into an empty
+// box. "Put back" adds the message to the text of the person. However long the
+// texts are, the box and its caret stay in the window.
+//
+// One property in many tests, because the time limit counts for each test.
+
 #[gpui::test]
-fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
+fn typed_text_outlives_every_answer_fixed_cases(cx: &mut TestAppContext) {
     let mut failed = Vec::new();
     for (name, steps) in static_examples() {
         if let Err(report) = run_case(cx, 1080.0, &steps, &mut Counts::new()) {
@@ -2247,17 +2271,45 @@ fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
         }
     }
     assert!(failed.is_empty(), "fixed cases:\n{}", failed.join("\n"));
-    drawn_cases(cx);
 }
 
-/// The same property on as many cases again, in a test of its own because the
-/// time limit counts for each test.
 #[gpui::test]
-fn typed_text_outlives_every_answer_more_cases(cx: &mut TestAppContext) {
-    drawn_cases(cx);
+fn typed_text_outlives_every_answer_put_back(cx: &mut TestAppContext) {
+    drawn_cases(cx, put_back(), &AFTER_PUT_BACK);
 }
 
-fn drawn_cases(cx: &mut TestAppContext) {
+#[gpui::test]
+fn typed_text_outlives_every_answer_put_back_more_cases(cx: &mut TestAppContext) {
+    drawn_cases(cx, put_back(), &AFTER_PUT_BACK);
+}
+
+#[gpui::test]
+fn typed_text_outlives_every_answer_read_long(cx: &mut TestAppContext) {
+    drawn_cases(cx, read_long(), &AFTER_READ_LONG);
+}
+
+#[gpui::test]
+fn typed_text_outlives_every_answer_read_long_more_cases(cx: &mut TestAppContext) {
+    drawn_cases(cx, read_long(), &AFTER_READ_LONG);
+}
+
+#[gpui::test]
+fn typed_text_outlives_every_answer_away(cx: &mut TestAppContext) {
+    drawn_cases(cx, away(), &AFTER_AWAY);
+}
+
+#[gpui::test]
+fn typed_text_outlives_every_answer_elsewhere(cx: &mut TestAppContext) {
+    drawn_cases(cx, elsewhere(), &AFTER_ELSEWHERE);
+}
+
+/// Run cases that start with `opening`; they must reach what every test
+/// reaches, and `reached`.
+fn drawn_cases(
+    cx: &mut TestAppContext,
+    opening: impl Strategy<Value = Vec<Step>>,
+    reached: &[&'static str],
+) {
     let cx = RefCell::new(cx);
     let counts = RefCell::new(Counts::new());
     TestRunner::new(Config {
@@ -2265,7 +2317,7 @@ fn drawn_cases(cx: &mut TestAppContext) {
         failure_persistence: None,
         ..Config::default()
     })
-    .run(&case(), |(height, steps)| {
+    .run(&case(opening), |(height, steps)| {
         run_case(
             &mut cx.borrow_mut(),
             height,
@@ -2277,11 +2329,12 @@ fn drawn_cases(cx: &mut TestAppContext) {
     .unwrap_or_else(|e| panic!("{e}"));
 
     let counts = counts.into_inner();
-    for what in SITUATIONS {
-        println!("{:>5}  {what}", counts.get(what).copied().unwrap_or(0));
+    for (what, n) in &counts {
+        println!("{n:>5}  {what}");
     }
-    let never: Vec<_> = SITUATIONS
+    let never: Vec<_> = REACHED_BY_EACH
         .iter()
+        .chain(reached)
         .filter(|what| !counts.contains_key(*what))
         .collect();
     assert!(never.is_empty(), "no drawn case reached {never:?}");
