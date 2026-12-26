@@ -155,9 +155,18 @@ snapshot, so undo across the pairing boundary is gone. What is bought: the share
 history never holds a duplicate fixed id, and pairing writes no CRDT DELETE on
 the strength of a guess about user intent.
 
-**Boot assertion.** Every fixed id resolves to exactly one live node; a violation
-fails loud. That assertion is what keeps the re-parent table honest when a new
-fixed id is added and its row is forgotten.
+**One node per id: what is checked.** No start checks the whole store. The
+re-import compares the live nodes of each id before and after itself, and fails
+loud when it gave an id one more. A start that still owes a re-import repeats it,
+and the check with it. That keeps the re-parent table honest when a new fixed id
+is added and its row is forgotten.
+
+An id can name several live nodes without a fault of the pairing: two paired
+devices that each make the page of one day, before they exchange, leave two. The
+check lets these pass, so such a device starts, and can pair one more device. The
+person sees one page: the node with the smallest id is the row, the row lists the
+children of all its nodes, and a delete takes all of them (module `row_nodes` of
+`holon-loro`).
 
 Lazy seeding rides along: `block:journals` and the day block are not seeded until
 the user's first write, so a phone installed and paired before any write mints
