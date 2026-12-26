@@ -1240,6 +1240,10 @@ impl ComposedSlice for LiveMcpE2E {
             .expect("refresh_ui after settle failed");
     }
 
+    /// The app's view lives in the driver, and `settle_after_apply` replaces it
+    /// whole; an emptied one would leave the check nothing to read.
+    fn invalidate_render_caches(_: &Self::Handle) {}
+
     /// The app is reached only over MCP, whose quiescence is a blocking call
     /// with no progress to read.
     fn owed_probe(_: &Self::Handle) -> crate::pbt::invariants::fixed_point::OwedProbe {

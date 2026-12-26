@@ -787,6 +787,10 @@ mod tests {
         fn owed_probe(_: &()) -> crate::pbt::invariants::fixed_point::OwedProbe {
             crate::pbt::invariants::fixed_point::no_tracked_stages()
         }
+
+        /// Renders nothing, so it holds no memo.
+        fn invalidate_render_caches(_: &()) {}
+
         const REQUIRED_INVARIANTS: &'static [&'static str] = &["inv-no-observed-errors"];
         const SETTLE: std::time::Duration = std::time::Duration::ZERO;
         const MULTI_THREAD: bool = true;

@@ -503,11 +503,9 @@ pub struct HeadlessFrontendComponent {
     /// invariants read the SAME root tree each check tick; without sharing,
     /// each recomputes the full snapshot — measured at ~96% of per-tick wall
     /// (median ~1.9s/tick) on the composed keystone. Populated on the first
-    /// snapshot read of a tick, served to the rest, and CLEARED before every
-    /// mutation (`ComposedSlice::invalidate_render_caches`, called in the
-    /// harness `apply` BEFORE `apply_transition`). Because the memo is empty
-    /// throughout every mutate+settle window, it can only ever hold a snapshot
-    /// of already-settled state — a stale frame is unrepresentable.
+    /// snapshot read of a check, served to the rest, and cleared before every
+    /// mutation and at the start of every check
+    /// (`ComposedSlice::invalidate_render_caches`).
     ///
     /// Only consulted/populated when `render_cache_enabled` is set (armed by
     /// the composed builder, whose harness guarantees the before-mutation
@@ -2050,11 +2048,8 @@ impl HeadlessFrontendComponent {
         self.booted().session.clone()
     }
 
-    /// Drop the per-tick `widget_tree_snapshot` memo. Invoked before every SUT
-    /// mutation (`ComposedSlice::invalidate_render_caches`, called in the
-    /// harness `apply` just before `apply_transition`), so the memo is
-    /// empty across the entire mutate+settle window and can never serve a
-    /// pre-mutation frame.
+    /// Drop the `widget_tree_snapshot` memo
+    /// (`ComposedSlice::invalidate_render_caches`).
     pub(crate) fn invalidate_render_cache(&self) {
         *self
             .render_snapshot_cache

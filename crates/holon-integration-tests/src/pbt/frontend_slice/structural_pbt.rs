@@ -320,6 +320,10 @@ impl ComposedSlice for FrontendStructural {
         boot_and_seed(resolver).await
     }
 
+    fn invalidate_render_caches(comp: &Arc<HeadlessFrontendComponent>) {
+        comp.invalidate_render_cache();
+    }
+
     async fn settle_after_apply(comp: &Arc<HeadlessFrontendComponent>, _: &CapMap) {
         comp.settle().await;
     }

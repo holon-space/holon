@@ -492,15 +492,11 @@ pub trait ComposedSlice: 'static {
     /// the slice's [`Handle`](Self::Handle); a synchronous store does nothing.
     async fn settle_after_apply(handle: &Self::Handle, caps: &CapMap);
 
-    /// Invalidate any per-tick render memo the SUT holds, called in `apply`
-    /// immediately BEFORE `apply_transition` — i.e. before the state mutates.
-    /// Default: nothing (a synchronous store has no memo). `WideE2E` clears the
-    /// frontend component's `widget_tree_snapshot` cache so that ~12
-    /// snapshot-reading invariants share ONE recompute per tick (the snapshot
-    /// is the same settled tree for all of them) while a stale frame stays
-    /// unrepresentable: the memo is empty across the whole mutate+settle window
-    /// and only ever repopulated by the first check-time read of settled state.
-    fn invalidate_render_caches(_: &Self::Handle) {}
+    /// Clear every render memo the SUT holds. Called before each mutation and
+    /// at the start of each check, so the snapshot-reading invariants of one
+    /// check share one recompute and none reads a view older than the check.
+    /// No default: a slice whose memo is never cleared judges old views.
+    fn invalidate_render_caches(handle: &Self::Handle);
 
     /// Align SUT-minted ids with the oracle. Called once after `build` (the
     /// initial seed) and after every apply. Default: nothing — the
@@ -1676,6 +1672,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
     /// invariant must fail such a test, not pass it vacuously.
     pub fn run_report_now(&self, ref_state: &ReferenceState) -> RunReport {
         (self.settle)();
+        S::invalidate_render_caches(&self.handle);
         let unmodeled = self.unmodeled_ids();
         self.rt.block_on(S::run_report(
             self.owed_probe(),
@@ -1721,6 +1718,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
         // headlessly — see `SettleHook`). Mirrors the sim windowed per-tick
         // hook's `settle_to_fixed_point` before its check.
         (sut.settle)();
+        S::invalidate_render_caches(&sut.handle);
         // A parked run is a write the reference already applied but the test
         // holds out of the store, so the tick's store state is judged at the
         // release instead.

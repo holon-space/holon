@@ -183,6 +183,32 @@ fn outside_edits_in_a_row_are_shown_at_the_first_look()
     )
 }
 
+/// The view is read after the last clear before an edit, and the edit arrives
+/// behind that read: the next check still judges the new text. Example-based,
+/// because the harness clears before each step it drives, so no drawn sequence
+/// has this order.
+#[test]
+fn a_check_judges_the_new_text_when_the_view_was_read_before_the_edit_arrived() {
+    use holon_pbt_core::capabilities::SutWriteFaults;
+
+    let mut ref_state = wide_e2e_ref();
+    let [add, edit] =
+        outside_line_then_its_edit(&ref_state, &holon_api::EntityUri::block("structural-page"));
+    let sut = <Sut as StateMachineTest>::init_test(&ref_state);
+    let sut = page_share_step(sut, &mut ref_state, add);
+    <Sut as StateMachineTest>::check_invariants(&sut, &ref_state);
+
+    ref_state = Machine::apply(ref_state, &edit);
+    let E2ETransition::ExternalLineEdit(edit) = edit else {
+        unreachable!("the second step is a line edit")
+    };
+    let owner = sut.handle().owner().frontend().expect("the owner renders");
+    sut.runtime()
+        .block_on(owner.external_file_edit(&edit.doc, &edit.edit));
+    sut.settle_projections();
+    <Sut as StateMachineTest>::check_invariants(&sut, &ref_state);
+}
+
 /// An outside editor adds the headline `outside` to the file of `page`, then
 /// changes its text.
 fn outside_line_then_its_edit(
