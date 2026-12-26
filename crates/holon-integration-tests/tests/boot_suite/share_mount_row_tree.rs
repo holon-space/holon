@@ -120,13 +120,13 @@ fn any_case() -> impl Strategy<Value = Case> {
         })
 }
 
-/// Page [Before, Root(A, B), After], Root shared, which puts the mount last:
-/// every sibling op of the mount, and the delete and the unpaging of the page
-/// above the mount. Then the share of the page itself.
+/// Page [Before, Root(A, B), After, After], Root shared, which puts the mount
+/// last of four children: every sibling op of the mount, and the delete and the
+/// unpaging of the page above the mount. Then the share of the page itself.
 fn static_cases() -> Vec<Case> {
     let shape = PageShape {
         before: 1,
-        after: 1,
+        after: 2,
         under_block: false,
         depth: 1,
         fan: 2,
