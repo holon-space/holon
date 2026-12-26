@@ -55,6 +55,9 @@ impl ProjectionPass {
     }
 }
 
+/// Holds the passes of a [`DownstreamProjection`] while it lives.
+pub type PassHold<'a> = Box<dyn Send + 'a>;
+
 /// Pull edge of the consolidator → sink convergent feed.
 #[async_trait]
 pub trait DownstreamProjection: Send + Sync {
@@ -68,11 +71,12 @@ pub trait DownstreamProjection: Send + Sync {
     /// success either.
     async fn flush(&self) -> Result<ProjectionPass>;
 
-    /// Like [`flush`](Self::flush), but compares every row the sink holds, not
-    /// only the changes since the last pass. For a caller after which rows that
-    /// another writer wrote belong to this projection: a pass over the changes
-    /// leaves a value of such a row that the consolidator does not hold.
-    async fn flush_against_sink(&self) -> Result<ProjectionPass>;
+    /// No pass runs until the answer is dropped, and the first pass after it
+    /// compares every row the sink holds, not only the changes. For a caller
+    /// that moves blocks into the consolidator whose rows another writer wrote:
+    /// a pass over the changes creates such a row again, and the sink refuses
+    /// that when the row has another title.
+    async fn hold_passes(&self) -> PassHold<'_>;
 
     /// Raise the projection's degraded banner with `why` as its reason, for a
     /// caller that stops re-driving a pass it can still proceed past. The

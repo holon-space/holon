@@ -79,6 +79,21 @@ fn text_of(doc: &LoroDocument, line: &str) -> String {
     .unwrap()
 }
 
+/// Writes `words` before the text of the line [`WRITTEN`], as an editor does.
+fn type_into(doc: &LoroDocument, words: &str) -> anyhow::Result<()> {
+    doc.with_write(WriteOrigin::BlockOps, |txn| {
+        let node = find_tree_id_by_stable_id(txn.doc(), &EntityUri::block(WRITTEN))
+            .expect("the editor's line");
+        let tree = txn.doc().get_tree(crate::loro_backend::TREE_NAME);
+        match tree.get_meta(node)?.get("content_raw") {
+            Some(loro::ValueOrContainer::Container(Container::Text(text))) => {
+                Ok(text.insert(0, words)?)
+            }
+            other => panic!("the words are {other:?}"),
+        }
+    })
+}
+
 fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -223,6 +238,26 @@ impl BeforeTheEnd {
         .await
     }
 
+    /// The lines moved a moment ago and one of them is edited again: the first
+    /// pass over the main document makes every row say what the document says.
+    async fn first_pass_after_the_move(&self) -> CaseResult {
+        type_into(&self.main, "after the move ").map_err(|e| format!("type: {e:#}"))?;
+        let owner = &self.share.owner;
+        let projection = owner.downstream_projection.as_ref().expect("the rig's");
+        projection
+            .flush()
+            .await
+            .map_err(|e| format!("the first pass after the move: {e}"))?;
+        let rows = holon_core::SinkReader::read_blocks(self.share.sql.as_ref())
+            .await
+            .map_err(|e| format!("read the rows: {e:#}"))?;
+        let held = authority_of(owner).await.snapshot_blocks().await;
+        match unlike_the_document(&held, &rows) {
+            Some(difference) => Err(format!("after the first pass: {difference}")),
+            None => Ok(()),
+        }
+    }
+
     async fn close(self) -> CaseResult {
         for backend in [Some(&self.share.owner), self.share.guest.as_ref()]
             .into_iter()
@@ -354,19 +389,7 @@ async fn acts_at(page: DrawnPage, step: UnshareStep, actor: Actor, tally: &Tally
     let accepted = match actor {
         Actor::OpenEditor => {
             let old = LoroDocument::from_existing(case.old_doc.clone(), case.share.id.to_string());
-            let typing = tokio::task::spawn_blocking(move || {
-                old.with_write(WriteOrigin::BlockOps, |txn| {
-                    let node = find_tree_id_by_stable_id(txn.doc(), &EntityUri::block(WRITTEN))
-                        .expect("the editor's line");
-                    let tree = txn.doc().get_tree(crate::loro_backend::TREE_NAME);
-                    match tree.get_meta(node)?.get("content_raw") {
-                        Some(loro::ValueOrContainer::Container(Container::Text(text))) => {
-                            Ok(text.insert(0, LATE)?)
-                        }
-                        other => panic!("the words are {other:?}"),
-                    }
-                })
-            });
+            let typing = tokio::task::spawn_blocking(move || type_into(&old, LATE));
             BeforeTheEnd::ended_or_blocked("the editor", &typing, &case.old_doc).await?;
             hold.release();
             let typed = typing.await.expect("the editor does not panic");
@@ -445,9 +468,7 @@ async fn acts_at(page: DrawnPage, step: UnshareStep, actor: Actor, tally: &Tally
     };
     if let Some(moved) = moved {
         within("the lines moved", moved.reached()).await?;
-        rows_follow(&case.share, &case.old_doc)
-            .await
-            .map_err(|e| format!("a line moved before its row was up to date: {e}"))?;
+        case.first_pass_after_the_move().await?;
         moved.release();
     }
     within("the end", ending)
@@ -568,32 +589,82 @@ async fn began_before(page: DrawnPage, before: Before, tally: &Tally) -> CaseRes
 }
 
 /// A pass over all rows read the main document without the lines when the end
-/// begins, and asks for the shares after the lines moved: it keeps their rows.
+/// begins. The lines wait for the end of that pass, and it keeps their rows.
 async fn a_pass_is_half_way(page: DrawnPage, tally: &Tally) -> CaseResult {
     let case = BeforeTheEnd::start(&page, false).await?;
     let projection = case.share.owner.downstream_projection.clone();
     let projection = projection.expect("the rig projects the main document");
     // ALLOW(loro_doc_escape): the hold is keyed by the document.
     let asks = arm_share_lookup(&case.main.doc());
-    let pass = tokio::spawn(async move { projection.flush_against_sink().await });
+    drop(projection.hold_passes().await);
+    let pass = tokio::spawn(async move { projection.flush().await });
     within("the pass asks for the shares", asks.reached()).await?;
+    let take = case.hold(Hold::OwnerUnshare(UnshareStep::TakeLines));
     let hold = case.hold(Hold::OwnerUnshare(UnshareStep::ProjectMain));
     let ending = case.end();
-    within("the lines moved", hold.reached()).await?;
+    within("the end is about to take the lines", take.reached()).await?;
+    take.release();
+    if tokio::time::timeout(Duration::from_millis(100), hold.reached())
+        .await
+        .is_ok()
+    {
+        return Err("the lines moved in the middle of a pass".into());
+    }
     asks.release();
     within("the pass", pass)
         .await?
         .expect("the pass does not panic")
         .map_err(|e| format!("the pass: {e:#}"))?;
-    rows_follow(&case.share, &case.old_doc)
-        .await
-        .map_err(|e| format!("after the pass: {e}"))?;
+    within("the lines moved", hold.reached()).await?;
+    case.first_pass_after_the_move().await?;
     hold.release();
     within("the end", ending)
         .await?
         .expect("the end does not panic")
         .map_err(|e| format!("unshare: {e:#}"))?;
     tally.hit("a pass is half way");
+    case.page_is_home(false).await?;
+    case.close().await
+}
+
+/// Somebody types without a pause until the end answers: the end does not wait
+/// for a pause, and each letter is in the page.
+async fn typed_without_a_pause(page: DrawnPage, tally: &Tally) -> CaseResult {
+    let case = BeforeTheEnd::start(&page, false).await?;
+    let old = LoroDocument::from_existing(case.old_doc.clone(), case.share.id.to_string());
+    let main = LoroDocument::from_existing(case.main.doc(), "main".to_string());
+    let before = text_of(&case.old, WRITTEN).chars().count();
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = ended.clone();
+    let typing = tokio::task::spawn_blocking(move || {
+        let (mut in_share, mut in_main) = (0, 0);
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            match type_into(&old, "x") {
+                Ok(()) => in_share += 1,
+                Err(e) if e.downcast_ref::<DocumentClosed>().is_some() => {
+                    type_into(&main, "x").expect("the page is home");
+                    in_main += 1;
+                }
+                Err(e) => panic!("the editor reads {e:#}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (in_share, in_main)
+    });
+    let answer = within("the end while somebody types", case.end()).await;
+    ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (in_share, in_main) = typing.await.expect("the editor does not panic");
+    answer?
+        .expect("the end does not panic")
+        .map_err(|e| format!("unshare: {e:#}"))?;
+    let typed = text_of(&case.main, WRITTEN).chars().count() - before;
+    if typed != in_share + in_main {
+        return Err(format!("{typed} letters of {in_share} and {in_main}"));
+    }
+    tally.hit("typed without a pause");
+    if in_main > 0 {
+        tally.hit("typed after the move");
+    }
     case.page_is_home(false).await?;
     case.close().await
 }
@@ -625,17 +696,37 @@ impl Drop for Blocked {
     }
 }
 
-/// `step` fails before the lines moved: the share goes on, for the guest too,
+/// What makes an end fail before the lines moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// A worker of the projection panicked.
+    Worker,
+    /// The store refuses the rows of the last pass.
+    LastPass,
+    /// The main document refuses the lines.
+    Lines,
+}
+
+/// The end fails before the lines moved: the share goes on, for the guest too,
 /// and a second end works.
-async fn fails_before_the_move(page: DrawnPage, step: UnshareStep, tally: &Tally) -> CaseResult {
+async fn fails_before_the_move(page: DrawnPage, fault: Fault, tally: &Tally) -> CaseResult {
+    let step = match fault {
+        Fault::Worker | Fault::LastPass => UnshareStep::EndProjection,
+        Fault::Lines => UnshareStep::TakeLines,
+    };
     let mut case = BeforeTheEnd::start(&page, true).await?;
     let hold = case.hold(Hold::OwnerUnshare(step));
     let ending = case.end();
     within("the end reaches the step", hold.reached()).await?;
     let owner = case.share.owner.clone();
     let mut in_the_way = None;
-    match step {
-        UnshareStep::EndProjection => {
+    let batches_fail = &case.share.sql.batches_fail;
+    match fault {
+        Fault::LastPass => {
+            batches_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+            type_into(&case.old, "not in its row ").map_err(|e| format!("type: {e:#}"))?;
+        }
+        Fault::Worker => {
             let doc = Arc::new(LoroDoc::new());
             let worker = debounced_commit_worker::spawn(
                 doc.clone(),
@@ -654,7 +745,7 @@ async fn fails_before_the_move(page: DrawnPage, step: UnshareStep, tally: &Tally
             replaced.cancel().await.unwrap();
         }
         // A line of the main document has the id of a line of the page.
-        UnshareStep::TakeLines => {
+        Fault::Lines => {
             let node = case
                 .main
                 .with_write(WriteOrigin::BlockOps, |txn| {
@@ -666,12 +757,12 @@ async fn fails_before_the_move(page: DrawnPage, step: UnshareStep, tally: &Tally
                 .unwrap();
             in_the_way = Some(node);
         }
-        other => panic!("{other:?} does not come before the move"),
     }
     hold.release();
     let ended = within("the end", ending)
         .await?
         .expect("the end does not panic");
+    batches_fail.store(false, std::sync::atomic::Ordering::SeqCst);
     if !ended.as_ref().is_err_and(|e| {
         matches!(
             e.downcast_ref::<UnshareRefusal>(),
@@ -691,9 +782,9 @@ async fn fails_before_the_move(page: DrawnPage, step: UnshareStep, tally: &Tally
     if raw_forest(&case.main) != case.main_before {
         return Err("the failed end changed the main document".into());
     }
-    let notices = format!("{:?}", owner.degraded_bus().current());
-    if notices != case.notices {
-        return Err(format!("the failed end left the notices {notices}"));
+    let notices = || format!("{:?}", owner.degraded_bus().current());
+    if (notices() != case.notices) != (fault == Fault::LastPass) {
+        return Err(format!("{fault:?} left the notices {}", notices()));
     }
     for who in [Who::Guest, Who::Owner] {
         let line = plain_line(BlockContent::text("after the failed end"));
@@ -712,7 +803,10 @@ async fn fails_before_the_move(page: DrawnPage, step: UnshareStep, tally: &Tally
     rows_follow_the_share(&case.share)
         .await
         .map_err(|e| format!("after the failed end: {e}"))?;
-    tally.hit(&format!("{step:?} fails"));
+    if notices() != case.notices {
+        return Err(format!("the next pass left the notices {}", notices()));
+    }
+    tally.hit(&format!("{fault:?} fails"));
     end_keeps_the_page(case.share, &case.kind).await
 }
 
@@ -890,6 +984,9 @@ fn the_page_has_one_home_when_the_end_meets_a_round_or_a_lookup() {
     on_drawn_pages("a pass is half way", |page| {
         a_pass_is_half_way(page, &tally)
     });
+    on_drawn_pages("typed without a pause", |page| {
+        typed_without_a_pause(page, &tally)
+    });
     println!("reached: {:?}", tally.0.lock().unwrap());
 }
 
@@ -897,9 +994,9 @@ fn the_page_has_one_home_when_the_end_meets_a_round_or_a_lookup() {
 #[serial_test::serial]
 fn the_page_has_one_home_when_a_step_fails() {
     let tally = Tally::default();
-    for step in [UnshareStep::EndProjection, UnshareStep::TakeLines] {
-        on_drawn_pages(&format!("{step:?} fails"), |page| {
-            fails_before_the_move(page, step, &tally)
+    for fault in [Fault::Worker, Fault::LastPass, Fault::Lines] {
+        on_drawn_pages(&format!("{fault:?} fails"), |page| {
+            fails_before_the_move(page, fault, &tally)
         });
     }
     for step in [UnshareStep::SaveMain, UnshareStep::ForgetShare] {

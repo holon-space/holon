@@ -17,6 +17,8 @@
 //! LOCK ORDER: a thread that holds two documents took the main document first
 //! and the share second. The end of an owner's share holds both write guards,
 //! so a thread with the opposite order and that end would wait for each other.
+//! The lock of the main projection's passes comes before both: a pass reads the
+//! documents under it, and that end takes it before the two guards.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -241,6 +243,16 @@ fn check_order(doc_id: &str, key: DocKey) {
     assert!(
         !reversed,
         "lock order: doc '{doc_id}' is locked inside a document that is also locked inside it"
+    );
+}
+
+/// Panics when this thread holds a document. For `lock`, which comes first.
+#[cfg(test)]
+pub(crate) fn check_no_document_is_held(lock: &str) {
+    let held = HELD.with(|h| h.borrow().len());
+    assert!(
+        held == 0,
+        "lock order: {lock} is taken inside {held} document(s)"
     );
 }
 
@@ -486,6 +498,20 @@ mod tests {
             inner.read("b", || outer.read("a", || Ok(())))
         }));
         assert!(swapped.is_err());
+    }
+
+    /// One fixed case: the check has no input but "a document is held".
+    #[test]
+    fn the_lock_of_the_passes_is_refused_inside_a_document() {
+        check_no_document_is_held("the passes");
+        let lock = DocLock::for_doc(&doc());
+        let inside = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock.read("t", || {
+                check_no_document_is_held("the passes");
+                Ok(())
+            })
+        }));
+        assert!(inside.is_err());
     }
 
     #[test]

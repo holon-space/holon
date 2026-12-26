@@ -507,8 +507,8 @@ impl holon_core::DownstreamProjection for MainRows {
         self.projection().flush().await
     }
 
-    async fn flush_against_sink(&self) -> holon_core::traits::Result<holon_core::ProjectionPass> {
-        self.projection().flush_against_sink().await
+    async fn hold_passes(&self) -> holon_core::PassHold<'_> {
+        self.projection().hold_passes().await
     }
 
     fn disclose_degraded(&self, why: String) {

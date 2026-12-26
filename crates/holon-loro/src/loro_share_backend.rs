@@ -3353,31 +3353,34 @@ impl LoroShareBackend {
         self.hold_before(UnshareStep::EndProjection).await;
         let projection = self.projection_of(id).await;
         let mut failures = self.end_projection(id).await;
-        let mut held = Ok(());
-        let mut kept = None;
-        while failures.is_empty() && kept.is_none() {
-            // The file can be held since the first question.
-            held = self.refuse_held_file(handle).await;
-            if held.is_err() {
-                break;
-            }
-            // The main document's projection creates a row for each line that
-            // moves, and a create refuses a row with another title.
-            let projected = shared.oplog_frontiers();
-            if let Some(projection) = &projection
-                && let Err(e) = projection.pass().await
-            {
-                failures.push(format!("bring its rows up to date: {e}"));
-                break;
-            }
-            #[cfg(test)]
-            self.hold_before(UnshareStep::TakeLines).await;
-            match self.take_lines_home(&collab, mount, &info, &shared, &projected) {
-                Ok(root) => kept = Some(root),
-                Err(e) if e.is::<owner_unshare::EditedSinceProjected>() => {}
-                Err(e) => failures.push(format!("{e:#}")),
-            }
+        // The file can be held since the first question.
+        let held = self.refuse_held_file(handle).await;
+        if let Some(projection) = &projection
+            && failures.is_empty()
+            && held.is_ok()
+            && let Err(e) = projection.pass().await
+        {
+            failures.push(format!("bring its rows up to date: {e}"));
         }
+        #[cfg(test)]
+        self.hold_before(UnshareStep::TakeLines).await;
+        let kept = if failures.is_empty() && held.is_ok() {
+            // The share can take an edit after its last pass, so the main
+            // document's next pass must look at the rows themselves.
+            let _passes = match &self.downstream_projection {
+                Some(projection) => Some(projection.hold_passes().await),
+                None => None,
+            };
+            match self.take_lines_home(&collab, mount, &info, &shared) {
+                Ok(root) => Some(root),
+                Err(e) => {
+                    failures.push(format!("{e:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let Some(kept) = kept else {
             if let Err(e) = self.resume_projection(id, &shared).await {
                 failures.push(format!("project the share again: {e}"));
@@ -6682,11 +6685,14 @@ mod tests {
 
     /// In-memory `OriginTaggedWrites` that records block rows keyed by `id`,
     /// with the UPSERT create semantics of the SQL `block` table the
-    /// projection targets. Lets backend-only tests assert what the sharer
-    /// projected without the full DI/SQL stack.
+    /// projection targets. A batch is atomic, and its create refuses a row
+    /// with other words, as the store's does. Lets backend-only tests assert
+    /// what the sharer projected without the full DI/SQL stack.
     #[derive(Default)]
     struct RecordingSqlOps {
         rows: std::sync::Mutex<HashMap<String, StorageEntity>>,
+        /// Every batch fails while this is set.
+        batches_fail: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingSqlOps {
@@ -6750,6 +6756,22 @@ mod tests {
             operations: Vec<holon_core::BatchOp>,
             _: crate::event_bus::EventOrigin,
         ) -> Result<Vec<OperationResult>> {
+            if self.batches_fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(err("planted: the store takes no batch"));
+            }
+            for op in operations.iter().filter(|op| op.op_name == "create") {
+                let id = op.params["id"].as_string().expect("an id");
+                let words = |row: &StorageEntity| row.get("content").cloned();
+                if let Some(held) = self.get(id)
+                    && words(&held) != words(&op.params)
+                {
+                    return Err(err(format!(
+                        "{}: id {id} is held with {:?}",
+                        holon_api::IDENTITY_COLLISION_MARKER,
+                        words(&held)
+                    )));
+                }
+            }
             let mut out = Vec::with_capacity(operations.len());
             for op in operations {
                 self.apply(&op.op_name, op.params);
@@ -6809,10 +6831,8 @@ mod tests {
             Ok(self.0)
         }
 
-        async fn flush_against_sink(
-            &self,
-        ) -> holon_core::traits::Result<holon_core::ProjectionPass> {
-            Ok(self.0)
+        async fn hold_passes(&self) -> holon_core::PassHold<'_> {
+            Box::new(())
         }
 
         fn disclose_degraded(&self, why: String) {

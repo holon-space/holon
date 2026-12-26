@@ -45,11 +45,6 @@ pub struct SavesEndFailed {
     pub failures: String,
 }
 
-/// The share has an edit that its last projection pass did not see.
-#[derive(Debug, thiserror::Error)]
-#[error("the share was edited after its rows were written")]
-pub(super) struct EditedSinceProjected;
-
 impl LoroShareBackend {
     #[cfg(test)]
     pub(super) async fn hold_before(&self, step: UnshareStep) {
@@ -167,24 +162,18 @@ impl LoroShareBackend {
     /// Answers the id of the root line; `None` for a share without a line,
     /// because any of its devices can delete the root of a shared block. A
     /// batch that is taken back on two devices makes that root twice.
-    /// Refused with [`EditedSinceProjected`] when the share is not at
-    /// `projected` any more.
     pub(super) fn take_lines_home(
         &self,
         collab: &LoroDocument,
         mount: TreeID,
         info: &shared_tree::MountInfo,
         shared: &Arc<LoroDoc>,
-        projected: &loro::Frontiers,
     ) -> anyhow::Result<Option<String>> {
         let shared_tree_id = &info.shared_tree_id;
         let shared = LoroDocument::from_existing(shared.clone(), shared_tree_id.to_string());
         // Main document first: the LOCK ORDER of `doc_lock`.
         collab.with_write(WriteOrigin::ShareLifecycle, |txn| {
             shared.close_after(|source| {
-                if source.oplog_frontiers() != *projected {
-                    return Err(EditedSinceProjected.into());
-                }
                 let mut roots = source.get_tree(crate::loro_backend::TREE_NAME).roots();
                 roots.sort_by_key(|root| *root != info.shared_root);
                 let tree = txn.doc().get_tree(crate::loro_backend::TREE_NAME);
@@ -228,14 +217,13 @@ impl LoroShareBackend {
         Ok(())
     }
 
-    /// Bring the main document's rows into SQL, also the rows that the share's
-    /// projection wrote before.
+    /// Bring the main document's rows into SQL.
     pub(super) async fn project_main_document(&self) -> Result<()> {
         let Some(projection) = self.downstream_projection.as_ref() else {
             return Ok(());
         };
         let pass = projection
-            .flush_against_sink()
+            .flush()
             .await
             .map_err(|e| err(format!("project the kept page: {e:#}")))?;
         if pass.withheld() > 0 {

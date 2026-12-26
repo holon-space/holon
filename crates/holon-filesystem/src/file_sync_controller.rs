@@ -17568,8 +17568,8 @@ mod downstream_flush_tests {
                 .unwrap_or(ProjectionPass::Converged))
         }
 
-        async fn flush_against_sink(&self) -> holon_core::traits::Result<ProjectionPass> {
-            panic!("the file sync takes over no rows");
+        async fn hold_passes(&self) -> holon_core::PassHold<'_> {
+            unreachable!("no share ends here")
         }
 
         async fn consolidator_behind_sink(&self) -> holon_core::traits::Result<bool> {

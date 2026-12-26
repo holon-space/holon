@@ -871,7 +871,7 @@ pub struct LoroProjection {
     sidecar_absent_at_boot: bool,
     /// Serializes concurrent `project()` calls (controller run loop vs org
     /// flush) so two callers can't both fork at the same watermark and emit
-    /// overlapping diffs.
+    /// overlapping diffs. Its place among the locks: LOCK ORDER of `doc_lock`.
     project_lock: tokio::sync::Mutex<()>,
     /// Delete-pass gate. `false` until the Loro authority is fully seeded (from
     /// the bundled Org assets via `create_in_tree` intents) → [`Self::arm`].
@@ -1335,8 +1335,14 @@ impl LoroProjection {
         pass
     }
 
+    async fn lock_passes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        crate::doc_lock::check_no_document_is_held("the lock of the passes");
+        self.project_lock.lock().await
+    }
+
     async fn project_pass(&self) -> Result<ProjectionPass> {
-        let _guard = self.project_lock.lock().await;
+        let _guard = self.lock_passes().await;
         let t0 = std::time::Instant::now();
 
         let (collab, layout) = self.docs().await?;
@@ -2327,15 +2333,12 @@ impl holon_core::DownstreamProjection for LoroProjection {
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { format!("{e:#}").into() })
     }
 
-    async fn flush_against_sink(&self) -> holon_core::traits::Result<ProjectionPass> {
-        {
-            // A running pass read the documents before this call; its end must
-            // not count as the pass that is asked for.
-            let _guard = self.project_lock.lock().await;
-            self.seeded.store(false, Ordering::SeqCst);
-            *self.pending_reseed_reason.lock().unwrap() = Some(FullReason::RowsTakenOver);
-        }
-        self.flush().await
+    async fn hold_passes(&self) -> holon_core::PassHold<'_> {
+        // Cleared under the lock: a running pass sets it again at its end.
+        let passes = self.lock_passes().await;
+        self.seeded.store(false, Ordering::SeqCst);
+        *self.pending_reseed_reason.lock().unwrap() = Some(FullReason::RowsTakenOver);
+        Box::new(passes)
     }
 
     fn disclose_degraded(&self, why: String) {

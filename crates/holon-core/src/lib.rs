@@ -72,6 +72,7 @@ pub use consolidator::ReplicaId;
 pub use consolidator::Seen;
 pub use consolidator::Version;
 pub use downstream_projection::DownstreamProjection;
+pub use downstream_projection::PassHold;
 pub use downstream_projection::ProjectionPass;
 pub use entity_cache::CacheFactory;
 pub use entity_cache::EntityCache;

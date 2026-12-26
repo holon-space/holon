@@ -51,7 +51,7 @@ impl DownstreamProjection for UnreachedParts {
     async fn flush(&self) -> Result<ProjectionPass> {
         panic!("{PROJECTION}")
     }
-    async fn flush_against_sink(&self) -> Result<ProjectionPass> {
+    async fn hold_passes(&self) -> holon_core::PassHold<'_> {
         panic!("{PROJECTION}")
     }
     fn disclose_degraded(&self, why: String) {

@@ -94,8 +94,8 @@ impl holon_core::DownstreamProjection for Flushes {
             _ => Ok(ProjectionPass::Converged),
         }
     }
-    async fn flush_against_sink(&self) -> holon_core::traits::Result<ProjectionPass> {
-        self.flush().await
+    async fn hold_passes(&self) -> holon_core::PassHold<'_> {
+        unreachable!("no share ends here")
     }
     fn disclose_degraded(&self, why: String) {
         panic!("a converged projection has nothing to disclose: {why}");
