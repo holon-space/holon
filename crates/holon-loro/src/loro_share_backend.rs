@@ -664,6 +664,7 @@ async fn end_kicks(kicks: Vec<(SharedTreeId, tokio::task::JoinHandle<()>)>) -> V
 /// global doc), diffs the current state against a watermark and projects
 /// creates/updates/deletes into the SQL block table. Debounced.
 struct ProjectionWorker {
+    projection: Arc<ShareProjection>,
     /// Woken by the shared doc's commits.
     content: DebouncedCommitWorkerHandle,
     /// Woken by the global doc's commits, which is where the mount moves.
@@ -1004,8 +1005,9 @@ fn spawn_projection_worker(
             any_commit(),
             PROJECTION_DEBOUNCE,
             "share.place",
-            driver(projection),
+            driver(projection.clone()),
         ),
+        projection,
     })
 }
 
@@ -3349,22 +3351,33 @@ impl LoroShareBackend {
         }
         #[cfg(test)]
         self.hold_before(UnshareStep::EndProjection).await;
+        let projection = self.projection_of(id).await;
         let mut failures = self.end_projection(id).await;
-        #[cfg(test)]
-        self.hold_before(UnshareStep::TakeLines).await;
-        // The file can be held since the first question.
-        let held = self.refuse_held_file(handle).await;
-        let kept = if failures.is_empty() && held.is_ok() {
-            match self.take_lines_home(&collab, mount, &info, &shared) {
-                Ok(kept) => Some(kept),
-                Err(e) => {
-                    failures.push(format!("{e:#}"));
-                    None
-                }
+        let mut held = Ok(());
+        let mut kept = None;
+        while failures.is_empty() && kept.is_none() {
+            // The file can be held since the first question.
+            held = self.refuse_held_file(handle).await;
+            if held.is_err() {
+                break;
             }
-        } else {
-            None
-        };
+            // The main document's projection creates a row for each line that
+            // moves, and a create refuses a row with another title.
+            let projected = shared.oplog_frontiers();
+            if let Some(projection) = &projection
+                && let Err(e) = projection.pass().await
+            {
+                failures.push(format!("bring its rows up to date: {e}"));
+                break;
+            }
+            #[cfg(test)]
+            self.hold_before(UnshareStep::TakeLines).await;
+            match self.take_lines_home(&collab, mount, &info, &shared, &projected) {
+                Ok(root) => kept = Some(root),
+                Err(e) if e.is::<owner_unshare::EditedSinceProjected>() => {}
+                Err(e) => failures.push(format!("{e:#}")),
+            }
+        }
         let Some(kept) = kept else {
             if let Err(e) = self.resume_projection(id, &shared).await {
                 failures.push(format!("project the share again: {e}"));

@@ -45,6 +45,11 @@ pub struct SavesEndFailed {
     pub failures: String,
 }
 
+/// The share has an edit that its last projection pass did not see.
+#[derive(Debug, thiserror::Error)]
+#[error("the share was edited after its rows were written")]
+pub(super) struct EditedSinceProjected;
+
 impl LoroShareBackend {
     #[cfg(test)]
     pub(super) async fn hold_before(&self, step: UnshareStep) {
@@ -112,7 +117,19 @@ impl LoroShareBackend {
         }
     }
 
-    /// End the share's projection into SQL and wait for it.
+    /// The share's projection into SQL; `None` without a SQL store.
+    pub(super) async fn projection_of(
+        &self,
+        shared_tree_id: &SharedTreeId,
+    ) -> Option<Arc<ShareProjection>> {
+        let workers = self.projection_workers.read().await;
+        workers
+            .get(shared_tree_id.as_str())
+            .map(|worker| worker.projection.clone())
+    }
+
+    /// End the share's projection into SQL and wait for it. An edit in its
+    /// debounce window does not reach the rows.
     pub(super) async fn end_projection(&self, shared_tree_id: &SharedTreeId) -> Vec<String> {
         let projection = self
             .projection_workers
@@ -150,18 +167,24 @@ impl LoroShareBackend {
     /// Answers the id of the root line; `None` for a share without a line,
     /// because any of its devices can delete the root of a shared block. A
     /// batch that is taken back on two devices makes that root twice.
+    /// Refused with [`EditedSinceProjected`] when the share is not at
+    /// `projected` any more.
     pub(super) fn take_lines_home(
         &self,
         collab: &LoroDocument,
         mount: TreeID,
         info: &shared_tree::MountInfo,
         shared: &Arc<LoroDoc>,
+        projected: &loro::Frontiers,
     ) -> anyhow::Result<Option<String>> {
         let shared_tree_id = &info.shared_tree_id;
         let shared = LoroDocument::from_existing(shared.clone(), shared_tree_id.to_string());
         // Main document first: the LOCK ORDER of `doc_lock`.
         collab.with_write(WriteOrigin::ShareLifecycle, |txn| {
             shared.close_after(|source| {
+                if source.oplog_frontiers() != *projected {
+                    return Err(EditedSinceProjected.into());
+                }
                 let mut roots = source.get_tree(crate::loro_backend::TREE_NAME).roots();
                 roots.sort_by_key(|root| *root != info.shared_root);
                 let tree = txn.doc().get_tree(crate::loro_backend::TREE_NAME);
