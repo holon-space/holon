@@ -145,6 +145,8 @@ struct SharingRuntime {
 
 /// The two booted instances plus everything between them.
 pub struct TwoInstanceHandle {
+    /// The peer ids of the owner and of the receiver.
+    peers: (u64, u64),
     owner: WideHandle,
     receiver: WideHandle,
     /// Read caps captured from each side's CapMap. Captured (rather than
@@ -383,7 +385,7 @@ impl TwoInstanceHandle {
         self.authoring_peers(true)
             .await
             .into_iter()
-            .filter(|(_, peers)| !peers.contains(&OWNER_PEER_ID))
+            .filter(|(_, peers)| !peers.contains(&self.peers.0))
             .map(|(id, _)| id)
             .collect()
     }
@@ -570,7 +572,7 @@ impl TwoInstanceHandle {
 #[async_trait::async_trait(?Send)]
 impl SutTwoInstance for TwoInstanceHandle {
     async fn instance_peer_ids(&self) -> (u64, u64) {
-        (OWNER_PEER_ID, RECEIVER_PEER_ID)
+        self.peers
     }
 
     async fn live_doc_peer_ids(&self) -> (u64, u64) {
@@ -609,14 +611,9 @@ impl SutTwoInstance for TwoInstanceHandle {
 
     async fn sync_now(&self, owner_to_receiver: bool) -> SyncRoundWitness {
         let (publisher, consumer, sender, publisher_side) = if owner_to_receiver {
-            (&self.owner, &self.receiver, OWNER_PEER_ID, Side::Owner)
+            (&self.owner, &self.receiver, self.peers.0, Side::Owner)
         } else {
-            (
-                &self.receiver,
-                &self.owner,
-                RECEIVER_PEER_ID,
-                Side::Receiver,
-            )
+            (&self.receiver, &self.owner, self.peers.1, Side::Receiver)
         };
         let pub_registry = Self::registry(publisher, "publishing");
         let con_registry = Self::registry(consumer, "consuming");
@@ -679,11 +676,7 @@ impl SutTwoInstance for TwoInstanceHandle {
     }
 
     async fn locally_authored_ids(&self, owner: bool) -> BTreeSet<EntityUri> {
-        let own_peer = if owner {
-            OWNER_PEER_ID
-        } else {
-            RECEIVER_PEER_ID
-        };
+        let own_peer = if owner { self.peers.0 } else { self.peers.1 };
         self.authoring_peers(owner)
             .await
             .into_iter()
@@ -1242,33 +1235,42 @@ async fn boot_two_instances_with_receiver_caps_on(
     .await
 }
 
-/// The boot core. `receiver_seed` is the receiver's own vault content — the
-/// disjoint seed for every convergence test, empty for a pairing receiver.
-// The harness holds single-threaded SUT parts in `Arc` because the
-// production trait signatures it feeds require `Arc`, not `Rc`.
-#[allow(clippy::arc_with_non_send_sync)]
+/// The boot with the default peer ids; `receiver_seed` as in
+/// [`boot_two_instances_with_peers_on`].
 pub async fn boot_two_instances_seeded_on(
     resolver: &IdResolver,
     ref_state: &ReferenceState,
     transport: TransportChoice,
     receiver_seed: &[(&str, &str)],
 ) -> (CapMap, CapMap, Arc<TwoInstanceHandle>, BTreeSet<EntityUri>) {
+    let peers = (OWNER_PEER_ID, RECEIVER_PEER_ID);
+    boot_two_instances_with_peers_on(resolver, ref_state, transport, receiver_seed, peers).await
+}
+
+/// The boot core. `receiver_seed` is the receiver's own vault content — the
+/// disjoint seed for every convergence test, empty for a pairing receiver.
+/// `peers` are the owner's and the receiver's peer id.
+// The harness holds single-threaded SUT parts in `Arc` because the
+// production trait signatures it feeds require `Arc`, not `Rc`.
+#[allow(clippy::arc_with_non_send_sync)]
+pub async fn boot_two_instances_with_peers_on(
+    resolver: &IdResolver,
+    ref_state: &ReferenceState,
+    transport: TransportChoice,
+    receiver_seed: &[(&str, &str)],
+    peers: (u64, u64),
+) -> (CapMap, CapMap, Arc<TwoInstanceHandle>, BTreeSet<EntityUri>) {
     let (mut owner_caps, owner, scaffold) =
-        boot_and_seed_wide_with_peer_id(resolver, ref_state, Some(OWNER_PEER_ID)).await;
+        boot_and_seed_wide_with_peer_id(resolver, ref_state, Some(peers.0)).await;
 
     // The receiver boots the SAME wiring over its OWN vault and its OWN peer
     // id, from a disjoint seed. A second `IdResolver` keeps its mints out of
     // the owner-side reconcile map — the oracle models the OWNER.
     let receiver_resolver = IdResolver::default();
     let set = set_for_wiring(&ref_state.harness.wiring);
-    let receiver_bundle = compose_sut_seeded_with_peer_id(
-        &set,
-        &receiver_resolver,
-        receiver_seed,
-        &[],
-        RECEIVER_PEER_ID,
-    )
-    .await;
+    let receiver_bundle =
+        compose_sut_seeded_with_peer_id(&set, &receiver_resolver, receiver_seed, &[], peers.1)
+            .await;
     let receiver = WideHandle::from_bundle(&receiver_bundle);
     let receiver_caps = receiver_bundle.caps;
 
@@ -1276,6 +1278,7 @@ pub async fn boot_two_instances_seeded_on(
     let receiver_boot_ids = backend_ids(&receiver_backend).await;
 
     let handle = Arc::new(TwoInstanceHandle {
+        peers,
         owner,
         receiver,
         owner_backend: owner_caps.expect::<dyn SutBackend>(),

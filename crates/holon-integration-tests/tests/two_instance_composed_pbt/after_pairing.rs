@@ -13,9 +13,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use holon_api::EntityUri;
+use holon_integration_tests::pbt::composed::two_instance::OWNER_PEER_ID;
+use holon_integration_tests::pbt::composed::two_instance::RECEIVER_PEER_ID;
 use holon_integration_tests::pbt::composed::two_instance::SutPairSides;
 use holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle;
-use holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on;
+use holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_peers_on;
 use holon_integration_tests::pbt::composed::two_instance_transport::TransportChoice;
 use holon_integration_tests::pbt::composed::wide_e2e::WideHandle;
 use holon_integration_tests::pbt::composed::wide_e2e::converge_handle;
@@ -38,6 +40,8 @@ use super::run_production_pairing;
 
 /// Stands for the page of the day the acting device is in.
 const TODAY: &str = "@today";
+/// Stands for the page of the day before that.
+const YESTERDAY: &str = "@yesterday";
 const TOP: &str = "@top";
 
 #[derive(Clone, Copy, Debug)]
@@ -70,10 +74,17 @@ struct Expected {
     blocks: BTreeMap<String, (String, String)>,
     gone_ids: BTreeSet<String>,
     gone_texts: BTreeSet<String>,
+    /// Day pages made since the last round.
+    new_days: BTreeSet<String>,
+    /// Day pages that both devices made before a round: these have two nodes.
+    doubled_days: BTreeSet<String>,
 }
 
 impl Expected {
     fn delete(&mut self, id: &str) {
+        if self.gone_ids.contains(id) {
+            return;
+        }
         let children: Vec<String> = self
             .blocks
             .iter()
@@ -114,7 +125,7 @@ async fn write(
     handle: &Arc<TwoInstanceHandle>,
     owner: bool,
     edit: Edit,
-    today: &mut [String; 2],
+    days: &mut [Vec<String>; 2],
     expected: &mut Expected,
 ) {
     let side = if owner {
@@ -124,7 +135,10 @@ async fn write(
     };
     let device = device(handle, owner);
     let parent_id = |parent: &str| match parent {
-        TODAY => day_page(&today[usize::from(owner)]),
+        TODAY | YESTERDAY => {
+            let days = &days[usize::from(owner)];
+            day_page(&days[days.len() - if parent == TODAY { 1 } else { 2 }])
+        }
         TOP => EntityUri::no_parent().to_string(),
         id => id.to_string(),
     };
@@ -191,10 +205,13 @@ async fn write(
             let date = device.advance_clock_days(1).await;
             let page = day_page(&date);
             expected.pages.insert(page.clone());
+            if !expected.new_days.insert(page.clone()) {
+                expected.doubled_days.insert(page.clone());
+            }
             expected
                 .blocks
                 .insert(page, ("block:journals".to_string(), date.clone()));
-            today[usize::from(owner)] = date;
+            days[usize::from(owner)].push(date);
         }
     }
     converge_handle(side, PAIR_SETTLE).await;
@@ -257,7 +274,8 @@ async fn judge(handle: &Arc<TwoInstanceHandle>, expected: &Expected) -> Vec<Stri
 
         for twin in duplicate_ids(&handle.live_node_counts(owner).await, None) {
             let id = twin.split(" ×").next().expect("an `id ×n` line");
-            if !layout.contains(id) {
+            let two_makers = expected.doubled_days.contains(id) && twin == format!("{id} ×2");
+            if !layout.contains(id) && !two_makers {
                 broken.push(format!("TWIN {side}: {twin}"));
             }
         }
@@ -458,7 +476,13 @@ async fn restart_both(
 
 /// Boot, `before` on two strangers, pair through the product, then `after`.
 fn run(name: &str, before: &[Step], after: &[Step]) {
-    let broken = measure(name, before, after, false);
+    let broken = measure(
+        name,
+        before,
+        after,
+        false,
+        (OWNER_PEER_ID, RECEIVER_PEER_ID),
+    );
     assert!(
         broken.is_empty(),
         "{name}: {} law(s) broken after the pairing:\n{}",
@@ -469,21 +493,29 @@ fn run(name: &str, before: &[Step], after: &[Step]) {
 
 /// The laws that broke in one script; with `restart`, both devices restart at
 /// its end and must hold what they held.
-fn measure(name: &str, before: &[Step], after: &[Step], restart: bool) -> Vec<String> {
+fn measure(
+    name: &str,
+    before: &[Step],
+    after: &[Step],
+    restart: bool,
+    peers: (u64, u64),
+) -> Vec<String> {
     let rt = rt();
     let ref_state = wide_e2e_ref();
     let broken = rt.block_on(async {
         let resolver = IdResolver::default();
-        let (caps, handle, _) = boot_two_instances_with_an_empty_receiver_on(
+        let (caps, _, handle, _) = boot_two_instances_with_peers_on(
             &resolver,
             &ref_state,
             TransportChoice::Iroh,
+            &[],
+            peers,
         )
         .await;
         let two = caps_two(&caps);
         let boot_day =
             holon_integration_tests::pbt::frontend_slice::components::keystone_boot_journal_date();
-        let mut today = [boot_day.clone(), boot_day];
+        let mut days = [vec![boot_day.clone()], vec![boot_day]];
         let mut expected = Expected::default();
 
         let mut paired = false;
@@ -503,10 +535,13 @@ fn measure(name: &str, before: &[Step], after: &[Step], restart: bool) -> Vec<St
                 continue;
             };
             match *step {
-                Owner(edit) => write(&handle, true, edit, &mut today, &mut expected).await,
-                Receiver(edit) => write(&handle, false, edit, &mut today, &mut expected).await,
+                Owner(edit) => write(&handle, true, edit, &mut days, &mut expected).await,
+                Receiver(edit) => write(&handle, false, edit, &mut days, &mut expected).await,
                 Settle | OneRound(_) if !paired => panic!("{name}: a round before the pair"),
-                Settle => drive_to_sync_fixpoint(&two, &handle).await,
+                Settle => {
+                    drive_to_sync_fixpoint(&two, &handle).await;
+                    expected.new_days.clear();
+                }
                 OneRound(receiver_dials) => {
                     let w = two.sync_now(receiver_dials).await;
                     eprintln!(
@@ -723,38 +758,60 @@ fn edits_of_both_devices_in_nested_pages_reach_each_other() {
 
 const TRIPS: &str = "block:1709-trips";
 
-/// One `edit` of a day page that both devices hold with an entry of each, then
-/// a round and a restart of both. The control is the same script on a day page
-/// that only the owner made, so a law that breaks there too is not caused by
-/// the second node.
-fn edit_of_a_doubled_day_page(name: &str, by_owner: bool, edit: Edit) {
+/// Which device made the day page before the first round, and whose node of it
+/// is the row: the one of the smaller peer id.
+#[derive(Clone, Copy, Debug)]
+enum DayPage {
+    /// Only the owner's: the control. A law that breaks there too is not caused
+    /// by a second node.
+    Single,
+    OwnersRow,
+    ReceiversRow,
+}
+
+/// The laws that broke when `steps` follow on a day page with an entry of each
+/// device, then a round and, with `restart`, a restart of both.
+fn day_page_script(name: &str, day: DayPage, steps: &[Step], restart: bool) -> Vec<String> {
+    let mut after = vec![
+        Owner(Page(TRIPS, TOP, "Trips 1709")),
+        Settle,
+        Owner(NextDay),
+    ];
+    if matches!(day, DayPage::Single) {
+        after.push(Settle);
+    }
+    after.extend([
+        Receiver(NextDay),
+        Owner(Entry(OWNER_LINE, TODAY, "coffee with Ada")),
+        Receiver(Entry(RECEIVER_LINE, TODAY, "train at nine")),
+        Settle,
+    ]);
+    after.extend(steps);
+    after.push(Settle);
+    let peers = match day {
+        DayPage::ReceiversRow => (RECEIVER_PEER_ID, OWNER_PEER_ID),
+        DayPage::Single | DayPage::OwnersRow => (OWNER_PEER_ID, RECEIVER_PEER_ID),
+    };
+    measure(name, &[], &after, restart, peers)
+}
+
+/// `steps(me, other)` for each device as the acting one, on each kind of page.
+fn on_each_day_page(
+    name: &str,
+    steps: impl Fn(fn(Edit) -> Step, fn(Edit) -> Step) -> Vec<Step>,
+    by_owner: bool,
+    restart: bool,
+) {
+    let (side, steps) = if by_owner {
+        ("owner", steps(Owner, Receiver))
+    } else {
+        ("receiver", steps(Receiver, Owner))
+    };
     let mut broken = Vec::new();
-    for doubled in [true, false] {
-        let mut after = vec![
-            Owner(Page(TRIPS, TOP, "Trips 1709")),
-            Settle,
-            Owner(NextDay),
-        ];
-        if !doubled {
-            after.push(Settle);
-        }
-        after.extend([
-            Receiver(NextDay),
-            Owner(Entry(OWNER_LINE, TODAY, "coffee with Ada")),
-            Receiver(Entry(RECEIVER_LINE, TODAY, "train at nine")),
-            Settle,
-            if by_owner {
-                Owner(edit)
-            } else {
-                Receiver(edit)
-            },
-            Settle,
-        ]);
-        let side = if by_owner { "owner" } else { "receiver" };
-        let nodes = if doubled { "doubled" } else { "single" };
-        let name = format!("{name}/{side}/{nodes}");
+    for day in [DayPage::Single, DayPage::OwnersRow, DayPage::ReceiversRow] {
+        let name = format!("{name}/{side}/{day:?}");
         broken.extend(
-            measure(&name, &[], &after, true)
+            day_page_script(&name, day, &steps, restart)
                 .into_iter()
                 .map(|line| format!("{name}: {line}")),
         );
@@ -762,30 +819,112 @@ fn edit_of_a_doubled_day_page(name: &str, by_owner: bool, edit: Edit) {
     assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
 
+/// The new day of both devices, so that the page under test is no longer the
+/// one that a start makes when it is absent.
+fn day_after(steps: impl IntoIterator<Item = Step>) -> Vec<Step> {
+    let mut all = vec![Owner(NextDay), Settle, Receiver(NextDay), Settle];
+    all.extend(steps);
+    all
+}
+
 macro_rules! doubled_day {
-    ($($name:ident: $edit:expr;)*) => {$(
+    ($($name:ident, restart: $restart:expr, $steps:expr;)*) => {$(
         mod $name {
             use super::*;
 
             #[test]
             fn by_the_owner() {
-                edit_of_a_doubled_day_page(stringify!($name), true, $edit);
+                on_each_day_page(stringify!($name), $steps, true, $restart);
             }
 
             #[test]
             fn by_the_receiver() {
-                edit_of_a_doubled_day_page(stringify!($name), false, $edit);
+                on_each_day_page(stringify!($name), $steps, false, $restart);
             }
         }
     )*};
 }
 
 doubled_day! {
-    doubled_day_page_deleted: Delete(TODAY);
-    doubled_day_page_renamed: Text(TODAY, "Day at the lake");
-    doubled_day_page_moved: Move(TODAY, TRIPS);
-    doubled_day_owner_entry_deleted: Delete(OWNER_LINE);
-    doubled_day_receiver_entry_deleted: Delete(RECEIVER_LINE);
-    doubled_day_owner_entry_edited: Text(OWNER_LINE, "tea with Grace");
-    doubled_day_receiver_entry_edited: Text(RECEIVER_LINE, "bus at ten");
+    // No restart: a start makes the page of the current day again, empty.
+    doubled_today_deleted, restart: false, |me, _| vec![me(Delete(TODAY))];
+    doubled_day_page_deleted, restart: true, |me, _| day_after([me(Delete(YESTERDAY))]);
+    doubled_day_page_deleted_on_both, restart: true, |me, other| {
+        day_after([me(Delete(YESTERDAY)), other(Delete(YESTERDAY))])
+    };
+    doubled_day_page_renamed_then_deleted, restart: true, |me, other| {
+        day_after([
+            me(Text(YESTERDAY, "Day at the lake")),
+            Settle,
+            other(Delete(YESTERDAY)),
+        ])
+    };
+    doubled_day_page_moved_then_deleted, restart: true, |me, _| {
+        day_after([me(Move(YESTERDAY, TRIPS)), me(Delete(YESTERDAY))])
+    };
+    doubled_day_page_renamed, restart: true, |me, _| vec![me(Text(TODAY, "Day at the lake"))];
+    doubled_day_page_moved, restart: true, |me, _| vec![me(Move(TODAY, TRIPS))];
+    doubled_day_owner_entry_deleted, restart: true, |me, _| vec![me(Delete(OWNER_LINE))];
+    doubled_day_receiver_entry_deleted, restart: true, |me, _| vec![me(Delete(RECEIVER_LINE))];
+    doubled_day_owner_entry_edited, restart: true, |me, _| {
+        vec![me(Text(OWNER_LINE, "tea with Grace"))]
+    };
+    doubled_day_receiver_entry_edited, restart: true, |me, _| {
+        vec![me(Text(RECEIVER_LINE, "bus at ten"))]
+    };
+    doubled_day_owner_entry_moved, restart: true, |me, _| vec![me(Move(OWNER_LINE, TRIPS))];
+    doubled_day_receiver_entry_moved, restart: true, |me, _| {
+        vec![me(Move(RECEIVER_LINE, TRIPS))]
+    };
+}
+
+/// One device deletes the page while the other writes an entry into it. What
+/// happens to that entry must not depend on the second node.
+#[test]
+fn a_delete_beside_an_unseen_entry_breaks_the_same_with_one_node_or_two() {
+    for (side, me, other) in [
+        (
+            "owner",
+            Owner as fn(Edit) -> Step,
+            Receiver as fn(Edit) -> Step,
+        ),
+        ("receiver", Receiver, Owner),
+    ] {
+        let steps = day_after([
+            me(Delete(YESTERDAY)),
+            other(Entry("block:1709-unseen", YESTERDAY, "lunch with Kay")),
+        ]);
+        let [single, owners, receivers] =
+            [DayPage::Single, DayPage::OwnersRow, DayPage::ReceiversRow].map(|day| {
+                let name = format!("unseen-entry/{side}/{day:?}");
+                day_page_script(&name, day, &steps, true)
+            });
+        assert_eq!(
+            owners, single,
+            "{side} deletes, the row is the owner's node"
+        );
+        assert_eq!(
+            receivers, single,
+            "{side} deletes, the row is the receiver's node"
+        );
+    }
+}
+
+/// Ten days that begin on each device before a round. Each `Settle` ends in a
+/// round that moves neither store, so a quiet round writes nothing.
+#[test]
+fn ten_days_apart_in_a_row_hold_every_entry() {
+    let mut after = vec![Settle];
+    for day in 1..=10 {
+        let line = |side: &str| -> &'static str { format!("block:1709-{side}-{day}").leak() };
+        let text = |side: &str| -> &'static str { format!("{side} wrote on day {day}.").leak() };
+        after.extend([
+            Owner(NextDay),
+            Receiver(NextDay),
+            Owner(Entry(line("owner"), TODAY, text("Ada"))),
+            Receiver(Entry(line("receiver"), TODAY, text("Kay"))),
+            Settle,
+        ]);
+    }
+    run("ten-days-apart", &[], &after);
 }
