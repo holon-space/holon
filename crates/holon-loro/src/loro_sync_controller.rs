@@ -2275,7 +2275,7 @@ impl holon_core::DownstreamProjection for LoroProjection {
 /// Replaces the sidecar atomically: an undecodable sidecar fails the boot, so a
 /// crash mid-write must leave the previous one in place.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn write_sidecar(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_sidecar(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
 
     let parent = path
@@ -2304,7 +2304,7 @@ fn write_sidecar(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// `None` when no sidecar exists.
-fn load_sidecar_blocking(path: &std::path::Path) -> Result<Option<Frontiers>> {
+pub(crate) fn load_sidecar_blocking(path: &std::path::Path) -> Result<Option<Frontiers>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

@@ -25,6 +25,9 @@ use crate::device_pairing_op::plan_reimport;
 use crate::loro_backend::LoroBackend;
 use crate::loro_backend::NewBlockWithProperties;
 use crate::loro_backend::snapshot_blocks_from_doc;
+use crate::loro_sync_controller::SIDECAR_FILENAME;
+use crate::loro_sync_controller::load_sidecar_blocking;
+use crate::loro_sync_controller::write_sidecar;
 use crate::pairing_swap;
 use crate::pairing_swap::PairingMarker;
 use crate::pairing_swap::PairingRecord;
@@ -47,7 +50,7 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Archived,
         Self::Built,
         Self::Committed,
@@ -55,6 +58,7 @@ impl Step {
         Self::Placed(2),
         Self::Placed(3),
         Self::Placed(4),
+        Self::Placed(5),
     ];
 }
 
@@ -78,13 +82,14 @@ pub enum AtStart {
 }
 
 /// The files that make up one store: the document, its log, what other devices
-/// hold of it, and the owner it belongs to.
-fn store_files(dir: &Path) -> [PathBuf; 4] {
+/// hold of it, the owner it belongs to, and how far the index followed it.
+fn store_files(dir: &Path) -> [PathBuf; 5] {
     let snapshot = pairing_swap::global_snapshot(dir);
     [
         update_log::log_path(&snapshot),
         peer_versions::ledger_path(dir),
         pairing_swap::record_path(dir),
+        dir.join(SIDECAR_FILENAME),
         snapshot,
     ]
 }
@@ -123,7 +128,10 @@ async fn finish(
         }
         Err(why) => return Ok(AtStart::Failed(why)),
     };
-    if !marker.staging.exists() {
+    // The older program moved the copy out of its folder and could stop there.
+    let copy_waits = marker.staging.join(JOINED).exists()
+        || pairing_swap::global_snapshot(&marker.staging).exists();
+    if !copy_waits {
         remove_leftovers(store_dir);
         return Ok(match pairing_swap::read_record(store_dir) {
             Ok(None) => AtStart::ReimportOwed(marker),
@@ -206,6 +214,12 @@ async fn join(
 }
 
 fn archive_own(store_dir: &Path, archive: &Path) -> anyhow::Result<()> {
+    // The older program moved the document here, so this is the only copy.
+    if !pairing_swap::global_snapshot(store_dir).exists()
+        && pairing_swap::global_snapshot(archive).exists()
+    {
+        return Ok(());
+    }
     if archive.exists() {
         std::fs::remove_dir_all(archive)
             .with_context(|| format!("removing the older archive {}", archive.display()))?;
@@ -317,6 +331,17 @@ async fn build(
         &peer_versions::ledger_path(&marker.archive),
         &peer_versions::ledger_path(joining),
     )?;
+    // Without a watermark the start reads each page file again, to bring back
+    // what the own document had lost and the index still has.
+    if let Some(synced) = load_sidecar_blocking(&marker.archive.join(SIDECAR_FILENAME))? {
+        let held = own.with_read(|d| Ok(d.oplog_vv()))?;
+        if synced.iter().all(|id| held.includes_id(id)) {
+            write_sidecar(
+                &joining.join(SIDECAR_FILENAME),
+                &loro::Frontiers::default().encode(),
+            )?;
+        }
+    }
     PeerVersions::open(joining)?.merge_from(&PeerVersions::open_existing(&marker.staging)?)?;
     if reimport.orphans.is_empty() {
         pairing_swap::write_record(

@@ -1878,6 +1878,16 @@ async fn pair_and_settle(
     )
 }
 
+/// Each block of `owner` that `receiver` lacks or holds otherwise, with both
+/// forms, so that a red names the field.
+fn blocks_that_differ(owner: &TreeState, receiver: &TreeState) -> Vec<String> {
+    owner
+        .iter()
+        .filter(|(id, block)| receiver.get(*id) != Some(*block))
+        .map(|(id, block)| format!("{id}\n   owner: {block:?}\nreceiver: {:?}", receiver.get(id)))
+        .collect()
+}
+
 /// The `block:__default__` subtree — every block the bundled `index.org` layout
 /// contributes, closed over `parent_id`. This is the set D68.b rules
 /// DEVICE-LOCAL, so it is the set the layout container has to carry.
@@ -2184,10 +2194,7 @@ fn production_pairing_replicates_over(transport: TransportChoice) {
             "the owner's replicated tree is empty outside the device-local layout, so convergence \
              here would be vacuous"
         );
-        let missing: Vec<&String> = owner
-            .keys()
-            .filter(|id| receiver.get(*id) != owner.get(*id))
-            .collect();
+        let missing = blocks_that_differ(&owner, &receiver);
         assert!(
             missing.is_empty(),
             "after `{PAIRING_ENTITY}.{PAIR_OFFER_OP}` + `{PAIRING_ENTITY}.{PAIR_ACCEPT_OP}` and a \
@@ -3483,12 +3490,14 @@ enum RebuiltFile {
 /// store whose snapshot was undecodable: only the snapshot and its log were
 /// replaced, so the pairing record beside them survived. `drawer_ids`: before
 /// the pair, a sync write puts each edited headline's drawer, its org id
-/// included, into the `org_properties` carrier as well.
+/// included, into the `org_properties` carrier as well. `lost_bases`: the
+/// merge bases of the vault files are gone at the start that joins.
 #[derive(Debug, Clone)]
 struct RebuiltReceiver {
     files: Vec<RebuiltFile>,
     kept_record: bool,
     drawer_ids: bool,
+    lost_bases: bool,
 }
 
 fn rebuilt_receiver() -> impl Strategy<Value = RebuiltReceiver> {
@@ -3503,12 +3512,34 @@ fn rebuilt_receiver() -> impl Strategy<Value = RebuiltReceiver> {
         ),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
     )
-        .prop_map(|(files, kept_record, drawer_ids)| RebuiltReceiver {
-            files,
-            kept_record,
-            drawer_ids,
-        })
+        .prop_map(
+            |(files, kept_record, drawer_ids, lost_bases)| RebuiltReceiver {
+                files,
+                kept_record,
+                drawer_ids,
+                lost_bases,
+            },
+        )
+}
+
+/// Takes the merge bases of the receiver's vault away.
+fn lose_merge_bases(
+    handle: &holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+) {
+    use holon_filesystem::FileSystem;
+    let frontend = handle.receiver().frontend().expect("the receiver's session");
+    let bases = frontend.org_root().join(".holon").join("bases");
+    let fs = frontend.org_fs();
+    let mut there = fs.write_targets();
+    there.retain(|path| path.parent() == Some(&bases) && fs.exists(path));
+    there.sort();
+    there.dedup();
+    assert!(!there.is_empty(), "the receiver's vault has no merge base");
+    for base in there {
+        fs.remove_file(&base).expect("removing a merge base");
+    }
 }
 
 /// `body` with its first headline's text changed: a block the owner holds under
@@ -3655,6 +3686,9 @@ async fn check_rebuilt_receiver(
         accepted
             .clone()
             .unwrap_or_else(|e| panic!("the pair of a rebuilt receiver must be accepted: {e}"));
+        if case.lost_bases {
+            lose_merge_bases(&handle);
+        }
         handle = handle.restart_receiver(owner_caps).await;
         drive_to_sync_fixpoint(&two_of(&handle), &handle).await;
     }
@@ -3691,10 +3725,7 @@ async fn check_rebuilt_receiver(
         .collect();
     let owner = handle.loro_tree_state(true, &device_local).await;
     let receiver = handle.loro_tree_state(false, &device_local).await;
-    let differ: Vec<&String> = owner
-        .keys()
-        .filter(|id| receiver.get(*id) != owner.get(*id))
-        .collect();
+    let differ = blocks_that_differ(&owner, &receiver);
     assert!(
         differ.is_empty(),
         "{} of {} owner block(s) differ on the rebuilt receiver after the pair ({case:?}): \
@@ -3745,21 +3776,24 @@ async fn assert_receiver_writes_back(
 /// The fixed cases run first: the whole vault rebuilt after the snapshot broke
 /// (the pairing record survived), after the whole store was deleted, and with
 /// every file edited while the device was alone, so each first headline is
-/// kept as a conflict copy, once with its org id also in the drawer carrier.
+/// kept as a conflict copy, once with its org id also in the drawer carrier and
+/// once with no merge base left.
 #[test]
 fn a_rebuilt_receiver_pairs_without_a_second_node_per_id_fixed_cases() {
     let rt = rt();
     let ref_state = wide_e2e_ref();
-    for (file, kept_record, drawer_ids) in [
-        (RebuiltFile::Same, true, false),
-        (RebuiltFile::Same, false, false),
-        (RebuiltFile::Edited, false, false),
-        (RebuiltFile::Edited, false, true),
+    for (file, kept_record, drawer_ids, lost_bases) in [
+        (RebuiltFile::Same, true, false, false),
+        (RebuiltFile::Same, false, false, false),
+        (RebuiltFile::Edited, false, false, false),
+        (RebuiltFile::Edited, false, true, false),
+        (RebuiltFile::Edited, false, false, true),
     ] {
         let case = RebuiltReceiver {
             files: vec![file; 8],
             kept_record,
             drawer_ids,
+            lost_bases,
         };
         rt.block_on(check_rebuilt_receiver(&ref_state, &case));
     }

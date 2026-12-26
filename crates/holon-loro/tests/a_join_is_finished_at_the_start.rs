@@ -22,6 +22,7 @@ use holon_loro::loro_backend::LoroBackend;
 use holon_loro::loro_backend::NewBlockWithProperties;
 use holon_loro::loro_backend::STABLE_ID;
 use holon_loro::loro_backend::snapshot_blocks_from_doc;
+use holon_loro::loro_sync_controller::SIDECAR_FILENAME;
 use holon_loro::pairing_swap;
 use holon_loro::pairing_swap::PairingMarker;
 use holon_loro::peer_versions;
@@ -41,9 +42,19 @@ enum Fault {
     Error(Step),
 }
 
+/// How far the index followed this device's own store, by its watermark file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Index {
+    NoFile,
+    Behind,
+    /// The store lost an edit that the index has.
+    Ahead,
+}
+
 #[derive(Debug, Clone)]
 struct Case {
     owner_is_cut: bool,
+    index: Index,
     /// The person types before each of these starts, as long as the store is
     /// still this device's own.
     starts: Vec<Fault>,
@@ -52,12 +63,17 @@ struct Case {
 fn case() -> impl Strategy<Value = Case> {
     let step = || proptest::sample::select(Step::ALL.to_vec());
     let fault = prop_oneof![step().prop_map(Fault::Stop), step().prop_map(Fault::Error)];
-    (any::<bool>(), proptest::collection::vec(fault, 0..5)).prop_map(|(owner_is_cut, starts)| {
-        Case {
+    let index = proptest::sample::select(vec![Index::NoFile, Index::Behind, Index::Ahead]);
+    (
+        any::<bool>(),
+        index,
+        proptest::collection::vec(fault, 0..5),
+    )
+        .prop_map(|(owner_is_cut, index, starts)| Case {
             owner_is_cut,
+            index,
             starts,
-        }
-    })
+        })
 }
 
 type Blocks = BTreeMap<String, String>;
@@ -115,10 +131,34 @@ fn files(dir: &Path) -> Vec<Option<Vec<u8>>> {
         snapshot,
         peer_versions::ledger_path(dir),
         dir.join(pairing_swap::RECORD_NAME),
+        dir.join(SIDECAR_FILENAME),
     ]
     .iter()
     .map(|file| std::fs::read(file).ok())
     .collect()
+}
+
+fn write_watermark(dir: &Path, index: Index) {
+    let (own, _) = update_log::read_persisted(&pairing_swap::global_snapshot(dir))
+        .expect("this device's own store");
+    let synced = match index {
+        Index::NoFile => return,
+        Index::Behind => own.oplog_frontiers(),
+        Index::Ahead => loro::Frontiers::from_id(loro::ID::new(own.peer_id(), i32::MAX - 1)),
+    };
+    std::fs::write(dir.join(SIDECAR_FILENAME), synced.encode()).expect("the watermark");
+}
+
+/// What a start asks before it trusts the hash of a page file: does the store
+/// hold all that the index has? Without a watermark nothing says so.
+fn store_holds_the_index(dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(dir.join(SIDECAR_FILENAME)) else {
+        return false;
+    };
+    let synced = loro::Frontiers::decode(&bytes).expect("a watermark");
+    let (doc, _) =
+        update_log::read_persisted(&pairing_swap::global_snapshot(dir)).expect("the store");
+    synced.iter().all(|id| doc.oplog_vv().includes_id(id))
 }
 
 /// A device with a block of its own, and a complete copy of the owner's store.
@@ -170,6 +210,7 @@ async fn check(case: Case) {
     let dir = tempfile::tempdir().expect("the device's folder");
     let dir = dir.path();
     ready(dir, case.owner_is_cut).await;
+    write_watermark(dir, case.index);
     let owners = PeerVersions::open(&dir.join(format!("staging-{STAMP}")))
         .expect("the ledger of the copy")
         .known();
@@ -218,6 +259,12 @@ async fn check(case: Case) {
     ids.extend(typed_in("owner"));
     assert_eq!(blocks(dir), all(&ids), "the joined store: {case:?}");
     assert_eq!(PeerVersions::open(dir).unwrap().known(), owners, "{case:?}");
+    assert_eq!(
+        store_holds_the_index(dir),
+        case.index == Index::Behind,
+        "the next start reads each page file again exactly when the own store had lost an edit, \
+         or nothing says that it had not: {case:?}"
+    );
     assert!(pairing_swap::read_record(dir).unwrap().is_some());
     assert!(pairing_swap::read_marker(dir).unwrap().is_none());
     let left: Vec<_> = std::fs::read_dir(dir)
@@ -254,11 +301,13 @@ fn a_start_that_stops_or_fails_at_a_step_loses_nothing() {
     for second in faults() {
         run(Case {
             owner_is_cut: false,
+            index: Index::Behind,
             starts: vec![second],
         });
         for first in Step::ALL.map(Fault::Stop) {
             run(Case {
                 owner_is_cut: true,
+                index: Index::Ahead,
                 starts: vec![first, second],
             });
         }

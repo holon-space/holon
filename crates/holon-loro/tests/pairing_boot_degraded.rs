@@ -165,6 +165,23 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
+fn device_over(store: &LoroDocumentStore) -> (DevicePairing, Arc<ConditionBus>) {
+    let bus = Arc::new(ConditionBus::new());
+    let pairing = DevicePairing::new(
+        store.clone(),
+        IdentitySlot::with_identity(ShareIdentity::new(iroh::SecretKey::generate(), bus.clone())),
+        Arc::new(LiveOrdering(store.clone())),
+        Arc::new(CountingProjection(Mutex::new(0))),
+        // No vault, so no read-only-format document to inherit a home from.
+        // The seam itself is pinned by
+        // `holon-integration-tests/tests/pairing_reimport_read_only_home.rs`,
+        // which boots a real vault holding one.
+        None,
+        bus.clone(),
+    );
+    (pairing, bus)
+}
+
 /// A device whose start joined the stores and left blocks without a home: the
 /// marker is on disk, the archive holds the phone's journals subtree, and the
 /// adopted store has no `block:journals` to hang it under.
@@ -211,19 +228,7 @@ async fn interrupted_pair(also_archived: Vec<NewBlockWithProperties>) -> Result<
     };
     holon_loro::pairing_swap::write_marker(&store_dir, &marker)?;
 
-    let bus = Arc::new(ConditionBus::new());
-    let pairing = DevicePairing::new(
-        store.clone(),
-        IdentitySlot::with_identity(ShareIdentity::new(iroh::SecretKey::generate(), bus.clone())),
-        Arc::new(LiveOrdering(store.clone())),
-        Arc::new(CountingProjection(Mutex::new(0))),
-        // No vault, so no read-only-format document to inherit a home from.
-        // The seam itself is pinned by
-        // `holon-integration-tests/tests/pairing_reimport_read_only_home.rs`,
-        // which boots a real vault holding one.
-        None,
-        bus.clone(),
-    );
+    let (pairing, bus) = device_over(&store);
 
     Ok(Fixture {
         pairing,
@@ -555,4 +560,105 @@ async fn the_retry_action_refuses_by_name_until_the_parent_is_back() -> Result<(
         "pressing retry twice must say there is nothing owed; got: {again:#}"
     );
     Ok(())
+}
+
+/// Where a program that joined in the running session could stop, by what it
+/// left on the disk.
+#[derive(Debug, Clone, Copy)]
+enum OldStop {
+    /// The own document is in the archive, and no document is in its place.
+    Archived,
+    /// The owner's document is in place; the folder of the copy is still there.
+    Promoted,
+    /// The own document is in place with each block deleted.
+    Wiped,
+}
+
+/// Leaves `dir` as `stop` did and gives the archive.
+async fn old_half_join(dir: &std::path::Path, stop: OldStop) -> std::path::PathBuf {
+    use holon_loro::pairing_swap::global_snapshot;
+    let own = LoroDocumentStore::new(dir.to_path_buf());
+    let note = new_block(EntityUri::no_parent(), PHONE_NOTE, "bought milk");
+    write_into(&own, vec![note]).await.expect("the own block");
+    own.checkpoint().await.expect("the own store");
+    let archive = dir.join("archive").join("20260905T101500Z");
+    std::fs::create_dir_all(&archive).expect("the archive");
+    std::fs::rename(global_snapshot(dir), global_snapshot(&archive)).expect("the archiving");
+
+    let staging = dir.join("staging-20260905T101500Z");
+    let owner = LoroDocumentStore::new(staging.clone());
+    let root = new_block(EntityUri::no_parent(), "owner-root", "Owner root");
+    write_into(&owner, vec![root]).await.expect("the owner's block");
+    owner.checkpoint().await.expect("the copy");
+    let marker = PairingMarker {
+        archive: archive.clone(),
+        staging: staging.clone(),
+        owner: "owner-endpoint".to_string(),
+        started_at: "2026-09-05T10:15:00Z".to_string(),
+    };
+    holon_loro::pairing_swap::write_marker(dir, &marker).expect("the marker");
+
+    match stop {
+        OldStop::Archived => {}
+        OldStop::Promoted => {
+            std::fs::rename(global_snapshot(&staging), global_snapshot(dir)).expect("the move");
+        }
+        OldStop::Wiped => {
+            std::fs::remove_dir_all(&staging).expect("the end of the copy");
+            let doc = own.get_doc(DocScope::Global).await.expect("the document");
+            doc.with_write(holon_loro::WriteOrigin::DevicePairing, |txn| {
+                let tree = txn.get_tree(holon_loro::loro_backend::TREE_NAME);
+                for root in tree.roots() {
+                    tree.delete(root)?;
+                }
+                Ok(())
+            })
+            .expect("the wipe");
+            let updates = doc.with_read(|d| Ok(d.export(loro::ExportMode::Snapshot)?));
+            std::fs::write(global_snapshot(dir), updates.expect("the wiped document"))
+                .expect("the save of the wiped document");
+        }
+    }
+    archive
+}
+
+/// Every state that such a stop leaves, so nothing is drawn. The second start
+/// meets the store that the first one opened.
+#[tokio::test]
+async fn a_join_that_an_older_program_left_half_done_keeps_its_archive_and_names_it() {
+    use holon_loro::pairing_swap::global_snapshot;
+    for stop in [OldStop::Archived, OldStop::Promoted, OldStop::Wiped] {
+        let dir = tempfile::tempdir().expect("the device's folder");
+        let archive = old_half_join(dir.path(), stop).await;
+        let kept = std::fs::read(global_snapshot(&archive)).expect("the archived document");
+        for start in 1..=2 {
+            let end = holon_loro::join_at_start::finish_ready_join(
+                dir.path(),
+                Arc::new(holon_api::SystemClock),
+                &mut |_| Ok(()),
+            )
+            .unwrap_or_else(|e| panic!("{stop:?}, start {start}: {e:#}"));
+            let store = LoroDocumentStore::new(dir.path().to_path_buf());
+            store.get_doc(DocScope::Global).await.expect("the store");
+            let (pairing, bus) = device_over(&store);
+            pairing.after_start(end).await;
+            store.save_all().await.expect("the save");
+
+            assert_eq!(
+                std::fs::read(global_snapshot(&archive)).ok().as_ref(), // ALLOW(ok): a missing file is the fault
+                Some(&kept),
+                "{stop:?}, start {start}: the archive is not what the old program left"
+            );
+            let told = format!("{:?}", bus.current());
+            let back = live_ids(&store).await.expect("the blocks");
+            assert!(
+                back.contains(&EntityUri::block(PHONE_NOTE).to_string()),
+                "{stop:?}, start {start}: this device's own text is not in the store: {back:?}"
+            );
+            assert!(
+                start == 2 || told.contains(&archive.display().to_string()),
+                "{stop:?}: no notice names the archive: {told}"
+            );
+        }
+    }
 }
