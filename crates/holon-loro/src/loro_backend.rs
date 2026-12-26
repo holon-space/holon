@@ -5805,6 +5805,9 @@ impl CoreOperations for LoroBackend {
         // device's block set even though it is outside the replication set.
         result.extend(self.layout_blocks(&traversal)?);
 
+        // ALLOW(loro_doc_escape): the hold reads the address of the document.
+        #[cfg(test)]
+        crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc.doc());
         // Follow mount nodes into shared trees
         if let Some(store) = &shared_trees {
             for (mount_info, mount_parent, mount_depth) in &mounts {

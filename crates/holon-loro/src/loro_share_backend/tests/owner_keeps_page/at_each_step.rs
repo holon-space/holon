@@ -1,6 +1,8 @@
 //! The end of an owner's share, stopped before each of its steps while
 //! somebody uses the page, the device stops, or the step fails.
 
+use holon_api::repository::CoreOperations;
+use holon_api::repository::Traversal;
 use holon_core::block_ordering::BlockCreateRequest;
 use holon_core::cell_registry::EntityCellRegistry;
 
@@ -52,6 +54,8 @@ enum Before {
     NewChildLooksUp,
     /// The same for a file that names the line and is read again.
     IngestLooksUp,
+    /// A walk over all blocks read the main document, but not the shares.
+    WalkOverAll,
 }
 
 async fn within<T>(what: &str, wait: impl Future<Output = T>) -> std::result::Result<T, String> {
@@ -471,6 +475,13 @@ async fn began_before(page: DrawnPage, before: Before, tally: &Tally) -> CaseRes
         let write = tokio::spawn(async move {
             let line = EntityUri::block(WRITTEN);
             match before {
+                Before::WalkOverAll => {
+                    let all = authority.get_all_blocks(Traversal::ALL).await.unwrap();
+                    match all.iter().filter(|block| block.id == line).count() {
+                        1 => Ok(()),
+                        n => Err(format!("a walk over all blocks has the line {n} times")),
+                    }
+                }
                 Before::IngestLooksUp => registry
                     .create_entities(&[BlockCreateRequest {
                         parent_id: EntityUri::block(ROOT_LINE),
@@ -816,6 +827,7 @@ fn the_page_has_one_home_when_the_end_meets_a_round_or_a_lookup() {
         Before::WriteLooksUp,
         Before::NewChildLooksUp,
         Before::IngestLooksUp,
+        Before::WalkOverAll,
     ] {
         on_drawn_pages(&format!("{before:?}"), |page| {
             began_before(page, before, &tally)
