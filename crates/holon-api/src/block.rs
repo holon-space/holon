@@ -915,10 +915,13 @@ impl Block {
 
     /// The fields that a step which makes or removes a line names in its undo
     /// entry.
-    pub const LINE_FIELDS: [&'static str; 12] = [
+    pub const LINE_FIELDS: [&'static str; 15] = [
         "id",
         "parent_id",
         "content",
+        "content_type",
+        "source_language",
+        "source_name",
         "marks",
         "collapsed",
         "widget_only",
@@ -940,6 +943,15 @@ impl Block {
             "id" => self.id.to_string().into(),
             "parent_id" => self.parent_id.to_string().into(),
             "content" => self.content.clone().into(),
+            "content_type" => self.content_type.to_string().into(),
+            "source_language" => match &self.source_language {
+                Some(language) => language.to_string().into(),
+                None => Value::Null,
+            },
+            "source_name" => match &self.source_name {
+                Some(name) => name.clone().into(),
+                None => Value::Null,
+            },
             "marks" => match self.marks.as_deref() {
                 None | Some([]) => Value::Null,
                 Some(marks) => crate::marks_to_json(marks).into(),
