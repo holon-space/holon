@@ -1010,6 +1010,15 @@ impl<T> FrontendSession<T> {
         })
     }
 
+    /// Whether a complete copy of another device waits for the next start. A
+    /// session that offers no pairing has none.
+    pub fn join_copy_is_ready(&self) -> Result<bool> {
+        match &self.device_joins {
+            Some(joins) => joins.copy_is_ready(),
+            None => Ok(false),
+        }
+    }
+
     /// Execute an intent as the user's gesture. A typed text goes after the
     /// typed text of its block that is still on the way.
     pub fn execute_intent(

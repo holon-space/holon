@@ -17,4 +17,7 @@ pub enum JoinEnd {
 pub trait DeviceJoins: Send + Sync {
     /// Waits for the end of the join `number`.
     async fn end(&self, number: i64) -> JoinEnd;
+
+    /// Whether a complete copy waits for the next start, read from the disk.
+    fn copy_is_ready(&self) -> anyhow::Result<bool>;
 }

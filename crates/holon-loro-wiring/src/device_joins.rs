@@ -104,6 +104,10 @@ impl DeviceJoins for DeviceJoinProvider {
         let end = self.ends.lock().unwrap()[number as usize].clone();
         end.await
     }
+
+    fn copy_is_ready(&self) -> anyhow::Result<bool> {
+        self.pairing.copy_is_ready()
+    }
 }
 
 #[async_trait]
