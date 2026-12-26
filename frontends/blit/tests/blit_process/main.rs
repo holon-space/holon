@@ -10,6 +10,7 @@
 mod sort_notice;
 mod terminal;
 
+use std::cell::Cell;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -211,8 +212,14 @@ fn handled_keys(keys: &[u8], when: Typed) -> Vec<String> {
 /// The session's parser is the one decoder: keys typed while holon-blit
 /// boots are handled as the same keys typed after the first frame.
 fn boot_keys_are_the_session_keys(keys: &[u8], during_boot: Typed) {
-    let after_first_frame = handled_keys(keys, Typed::AfterTheFirstFrame);
-    let during = handled_keys(keys, during_boot);
+    let (after_first_frame, during) = std::thread::scope(|scope| {
+        let after = scope.spawn(|| handled_keys(keys, Typed::AfterTheFirstFrame));
+        let during = handled_keys(keys, during_boot);
+        (
+            after.join().expect("the run typed after the first frame"),
+            during,
+        )
+    });
     assert_eq!(
         during, after_first_frame,
         "{keys:?} typed {during_boot:?} were handled differently than after the first frame"
@@ -224,38 +231,68 @@ fn boot_keys_are_the_session_keys(keys: &[u8], during_boot: Typed) {
 /// types Ctrl+C during the boot.
 const SIGNAL_BYTES: &[u8] = &[0x03, 0x1c, 0x1a];
 
-fn boot_window() -> impl Strategy<Value = Typed> {
-    prop_oneof![Just(Typed::BeforeTheQuery), Just(Typed::WhileTheProbeWaits)]
+#[test]
+fn fixed_keys_typed_before_the_query_are_handled_as_after_the_first_frame() {
+    for keys in [
+        b"ab\x7f".as_slice(),
+        b"a\r",
+        b" \x1b[Z",
+        b" \x1b[1;5B",
+        b" \x1b[1;2A",
+        // Ctrl+S: as flow control it would stop the terminal's output.
+        b"\x13",
+    ] {
+        boot_keys_are_the_session_keys(keys, Typed::BeforeTheQuery);
+    }
 }
 
 #[test]
-fn keys_typed_during_boot_are_handled_as_after_the_first_frame() {
-    for keys in [b"ab\x7f".as_slice(), b"a\r"] {
-        boot_keys_are_the_session_keys(keys, Typed::BeforeTheQuery);
-    }
-    for keys in [b" \x1b[Z".as_slice(), b" \x1b[1;5B", b" \x1b[1;2A"] {
-        boot_keys_are_the_session_keys(keys, Typed::BeforeTheQuery);
+fn fixed_keys_typed_while_the_probe_waits_are_handled_as_after_the_first_frame() {
+    for keys in [
+        b" \x1b[Z".as_slice(),
+        b" \x1b[1;5B",
+        b" \x1b[1;2A",
+        b"\x11\x1bi",
+    ] {
         boot_keys_are_the_session_keys(keys, Typed::WhileTheProbeWaits);
     }
-    boot_keys_are_the_session_keys(b"\x11\x1bi", Typed::WhileTheProbeWaits);
-    // Ctrl+S: as flow control it would stop the terminal's output.
-    boot_keys_are_the_session_keys(b"\x13", Typed::BeforeTheQuery);
+}
+
+fn drawn_boot_keys_are_the_session_keys(during_boot: Typed) {
+    let cases_with_typed_keys = Cell::new(0);
     proptest!(
         ProptestConfig {
-            cases: 12,
+            cases: 6,
             failure_persistence: None,
             ..ProptestConfig::default()
         },
-        |(keys in typed_bytes(), window in boot_window())| {
-            let keys: Vec<u8> = match window {
+        |(keys in typed_bytes())| {
+            let keys: Vec<u8> = match during_boot {
                 Typed::BeforeTheQuery => {
                     keys.into_iter().filter(|b| !SIGNAL_BYTES.contains(b)).collect()
                 }
                 _ => keys,
             };
-            boot_keys_are_the_session_keys(&keys, window)
+            boot_keys_are_the_session_keys(&keys, during_boot);
+            if !keys.is_empty() {
+                cases_with_typed_keys.set(cases_with_typed_keys.get() + 1);
+            }
         }
     );
+    assert!(
+        cases_with_typed_keys.get() > 0,
+        "no drawn case typed a key {during_boot:?}"
+    );
+}
+
+#[test]
+fn drawn_keys_typed_before_the_query_are_handled_as_after_the_first_frame() {
+    drawn_boot_keys_are_the_session_keys(Typed::BeforeTheQuery);
+}
+
+#[test]
+fn drawn_keys_typed_while_the_probe_waits_are_handled_as_after_the_first_frame() {
+    drawn_boot_keys_are_the_session_keys(Typed::WhileTheProbeWaits);
 }
 
 /// How a run of holon-blit ends.
