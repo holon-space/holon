@@ -28,8 +28,25 @@ pub fn armed() -> Option<&'static str> {
     *ARMED.lock().expect("crash-injection lock")
 }
 
+type Act = Box<dyn FnOnce() + Send>;
+
+static ACT: Mutex<Option<(&'static str, Act)>> = Mutex::new(None);
+
+/// The next time the file sync reaches `point`, it runs `act` there and goes
+/// on when `act` returns. One shot.
+pub fn act_at(point: &'static str, act: impl FnOnce() + Send + 'static) {
+    *ACT.lock().expect("crash-injection lock") = Some((point, Box::new(act)));
+}
+
 /// Whether `point` is armed; reaching it disarms it.
 pub fn fires(point: &'static str) -> bool {
+    let act = ACT
+        .lock()
+        .expect("crash-injection lock")
+        .take_if(|(at, _)| *at == point);
+    if let Some((_, act)) = act {
+        act();
+    }
     let mut armed = ARMED.lock().expect("crash-injection lock");
     if *armed == Some(point) {
         *armed = None;

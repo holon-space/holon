@@ -18,6 +18,7 @@ use std::time::Duration;
 use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::Value;
+use holon_api::lifecycle::DEFAULT_SHUTDOWN_TIMEOUT;
 use holon_api::lifecycle::SessionShutdown;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKind;
@@ -152,6 +153,10 @@ impl Device {
     }
 
     async fn boot(&self) -> Session {
+        self.boot_as(|config| config).await
+    }
+
+    async fn boot_as(&self, change: impl FnOnce(SessionConfig) -> SessionConfig) -> Session {
         let holon_config = HolonConfig {
             db_path: Some(self.state.path().join("holon.db")),
             vault: VaultConfig {
@@ -161,10 +166,10 @@ impl Device {
         };
         let (session, engine, injector) = crate::isolated_boot::new_from_config_with_di(
             holon_config,
-            SessionConfig::new(
+            change(SessionConfig::new(
                 holon_api::UiInfo::permissive(),
                 Arc::new(holon_api::SystemClock),
-            ),
+            )),
             self.state.path().to_path_buf(),
             HashSet::new(),
             Arc::new(ConditionBus::new()),
@@ -342,6 +347,38 @@ async fn a_stop_does_not_wait_for_the_keychain() {
     stopped.expect("the session stops while the keychain waits");
 }
 
+/// The rounds and their notices end with the tasks of the session, not with the
+/// device endpoint that a later step of the quit closes: a round between the
+/// two would bring edits that no task writes into the page files.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rounds_end_with_the_tasks_of_the_session() {
+    let (owner, joiner, owner_key) = paired().await;
+    let (o, j) = boot_pair(&owner, &joiner, owner_key).await;
+    o.write("by-owner", "text of the owner").await;
+    joiner.shows("text of the owner").await;
+    o.stop().await;
+    j.write("by-joiner", "text of the joiner").await;
+    joiner.shows("text of the joiner").await;
+    let away = || {
+        j.raised()
+            .iter()
+            .any(|k| k == ConditionKind::PEER_UNREACHABLE)
+    };
+    until("the notice of the device that is away", away).await;
+    assert!(j.offers_rounds().await);
+
+    j.injector
+        .resolve::<SessionShutdown>()
+        .shutdown(DEFAULT_SHUTDOWN_TIMEOUT)
+        .await
+        .expect("the tasks of the session end");
+    assert!(!j.offers_rounds().await, "the session still serves rounds");
+    assert!(!away(), "the notice outlives the rounds");
+    holon_app::shutdown_session(&j.injector)
+        .await
+        .expect("the rest of the quit");
+}
+
 /// A store that was paired before the device list existed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pair_without_a_device_list_is_disclosed_and_the_session_runs() {
@@ -487,4 +524,76 @@ async fn an_edit_that_only_the_page_file_kept_survives_the_kill() {
             assert_eq!(owner, joiner, "{author:?} {edit:?}");
         }
     }
+}
+
+/// The outside editor changes a page of the stopped owner, and the joiner
+/// changes the same page meanwhile. The restarted owner is held before it reads
+/// its page files, until the joiner's first round is over.
+#[cfg(feature = "crash-injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_files_are_read_before_the_first_round() {
+    let (owner, joiner, owner_key) = paired().await;
+    let (o, j) = boot_pair(&owner, &joiner, owner_key).await;
+    o.write("one", "line one").await;
+    o.write("two", "line two").await;
+    joiner.shows("line two").await;
+    owner.shows("line two").await;
+    o.stop().await;
+
+    j.rewrite("two", "line two of the joiner").await;
+    j.write("three", "line three of the joiner").await;
+    joiner.shows("line three of the joiner").await;
+    j.stop().await;
+    let page = owner.vault.path().join("page.org");
+    let text = std::fs::read_to_string(&page).expect("read the page");
+    let text = text.replace("line one", "line one of the editor");
+    std::fs::write(&page, format!("{text}** line four of the editor\n"))
+        .expect("the editor saves the page");
+
+    let (at_scan, mut scan_held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    holon_filesystem::crash_injection::act_at("initial_scan_ingest", move || {
+        at_scan.send(()).expect("the test waits for the scan");
+        tokio::task::block_in_place(|| released.recv()).expect("the test releases the scan");
+    });
+    let o = owner.boot_as(SessionConfig::without_wait).await;
+    until("the scan is held", || scan_held.try_recv().is_ok()).await;
+    until("the owner has its key", || o.has_key()).await;
+    let doc = o
+        .store()
+        .get_doc(holon_loro::DocScope::Global)
+        .await
+        .expect("the document of the owner");
+    let stored = |text: &str| format!("{:?}", doc.doc().get_deep_value()).contains(text);
+
+    let j = joiner.boot().await;
+    until("the joiner's first round is over", || {
+        stored("of the joiner")
+            || j.raised()
+                .iter()
+                .any(|k| k == ConditionKind::PEER_UNREACHABLE)
+    })
+    .await;
+    let served = stored("of the joiner");
+    assert!(!stored("of the editor"), "the scan is not held");
+    eprintln!("CASE served {served}");
+    release.send(()).expect("the scan goes on");
+
+    o.write("owner-after", "the last line of the owner").await;
+    joiner.shows("the last line of the owner").await;
+    j.write("joiner-after", "the last line of the joiner").await;
+    owner.shows("the last line of the joiner").await;
+    j.stop().await;
+    o.stop().await;
+    let pages = owner.pages();
+    eprintln!("CASE pages\n{pages}\nCASE end");
+    for text in [
+        "line one of the editor",
+        "line two of the joiner",
+        "line three of the joiner",
+        "line four of the editor",
+    ] {
+        assert_eq!(pages.matches(text).count(), 1, "`{text}` in:\n{pages}");
+    }
+    assert_eq!(pages, joiner.pages());
 }
