@@ -1802,7 +1802,7 @@ impl<'a> Pitch<'a> {
             if empty {
                 proptest::prop_assert!(
                     (h - one_line_h).abs() <= TOLERANCE,
-                    "R4 empty block at {}px: {} is {}px high, a one-line block {}px",
+                    "Empty block at {}px: {} is {}px high, a one-line block {}px",
                     width,
                     upper,
                     h,
@@ -1836,7 +1836,7 @@ impl<'a> Pitch<'a> {
             if matches!(case.slots[i], Slot::Empty) {
                 proptest::prop_assert!(
                     (after.height - one_line_h).abs() <= TOLERANCE,
-                    "R4 empty block at {}px: the editor of {} is {}px high, a one-line block {}px",
+                    "Empty block at {}px: the editor of {} is {}px high, a one-line block {}px",
                     width,
                     id,
                     after.height,
@@ -1856,7 +1856,7 @@ impl<'a> Pitch<'a> {
                 proptest::prop_assert!(
                     (more - lines * line_h).abs() <= TOLERANCE
                         && (lines == 0.0 || (lines > 0.0 && chars(&edit) > chars(&read))),
-                    "R1 editor height at {}px: {} is {}px high as text ({} characters) and {}px \
+                    "Editor height at {}px: {} is {}px high as text ({} characters) and {}px \
                      in the editor ({} characters), a line is {}px",
                     width,
                     id,
@@ -1956,7 +1956,7 @@ impl<'a> Pitch<'a> {
         }
         proptest::prop_assert!(
             misses.is_empty(),
-            "R1/R2 pitch after a resize over the breakpoint: {:?}",
+            "Pitch after a resize over the breakpoint: {:?}",
             misses
         );
         Ok(())
@@ -1966,7 +1966,7 @@ impl<'a> Pitch<'a> {
 fn assert_pitch(misses: Vec<String>, width: f32) -> Result<(), TestCaseError> {
     proptest::prop_assert!(
         misses.is_empty(),
-        "R1/R2 pitch at {}px: the pitch for this width is {}px, but {:?}",
+        "Pitch at {}px: the pitch for this width is {}px, but {:?}",
         width,
         expected_pitch(width),
         misses
@@ -1974,7 +1974,7 @@ fn assert_pitch(misses: Vec<String>, width: f32) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-/// R3: the editor box has the x, y and width of the text box.
+/// The editor box has the x, y and width of the text box.
 fn check_same_box(
     read: &holon_frontend::geometry::Rect,
     edit: &holon_frontend::geometry::Rect,
@@ -1985,7 +1985,7 @@ fn check_same_box(
         (read.x - edit.x).abs() <= TOLERANCE
             && (read.y - edit.y).abs() <= TOLERANCE
             && (read.width - edit.width).abs() <= TOLERANCE,
-        "R3 editor box at {}px on {}: text box {} but editor box {}",
+        "Editor box at {}px on {}: text box {} but editor box {}",
         width,
         what,
         fmt_rect(read),
@@ -2039,9 +2039,9 @@ fn with_pitch_page(title: &'static str, extra_slots: bool, run: impl FnOnce(Win<
     .shutdown();
 }
 
-/// R1, R2, R4 and the resize case: two adjacent one-line blocks start 32px
-/// apart below the breakpoint and 42px apart from it on, as text and while
-/// one edits; an empty block is as high as a one-line block.
+/// Two adjacent one-line blocks start 32px apart below the breakpoint and
+/// 42px apart from it on, as text and while one edits; an empty block is as
+/// high as a one-line block.
 #[test]
 fn one_line_rows_take_the_pitch_of_the_width() {
     with_pitch_page("Holon-Row-Pitch", true, |win| {
@@ -2072,9 +2072,9 @@ fn one_line_rows_take_the_pitch_of_the_width() {
     });
 }
 
-/// Resize: an open window that goes over the breakpoint in both directions
+/// An open window that goes over the breakpoint in both directions
 /// has the pitch of its new width, as text and during an edit, and the
-/// editor follows the new width (R3).
+/// editor follows the new width.
 #[test]
 fn an_open_window_takes_the_pitch_of_its_new_width() {
     with_pitch_page("Holon-Row-Pitch-Resize", false, |win| {
@@ -2085,8 +2085,8 @@ fn an_open_window_takes_the_pitch_of_its_new_width() {
     });
 }
 
-/// Rows whose bullet (and task circle) R5 judges, with the situation each
-/// one counts.
+/// Rows whose bullet (and task circle) must sit on the first text line, with
+/// the situation each one counts.
 const MARK_ROWS: [(&str, &str); 7] = [
     (PT_PLAIN_A, "one line"),
     (PT_TASK_A, "task"),
@@ -2115,7 +2115,7 @@ fn marker_middle(
         .map(|r| r.y + r.height / 2.0)
 }
 
-/// R5 on one frame: the bullet of each row of [`MARK_ROWS`], the circle of
+/// On one frame the bullet of each row of [`MARK_ROWS`], the circle of
 /// each task row and the bullet of the creation row sit on the middle of
 /// their first text line.
 fn check_marks(
@@ -2138,7 +2138,7 @@ fn check_marks(
                 .unwrap_or_else(|| panic!("vacuity: at {width}px ({mode}) {el_id} is not painted"));
             proptest::prop_assert!(
                 (middle - line_middle).abs() <= TOLERANCE,
-                "R5 at {}px ({}): the {} of {} ({}) has its middle at {}, the first text line at {}",
+                "Marker at {}px ({}): the {} of {} ({}) has its middle at {}, the first text line at {}",
                 width,
                 mode,
                 marker,
@@ -2171,7 +2171,7 @@ fn check_marks(
             .unwrap_or_else(|| panic!("vacuity: at {width}px {el_id} is not painted"));
         proptest::prop_assert!(
             (middle - line_middle).abs() <= TOLERANCE,
-            "R5 at {}px ({}): the creation row's bullet has its middle at {}, its text line at {}",
+            "Marker at {}px ({}): the creation row's bullet has its middle at {}, its text line at {}",
             width,
             mode,
             middle,
@@ -2183,7 +2183,8 @@ fn check_marks(
     Ok(())
 }
 
-/// R3 and R5 at one width, read mode and then while `edited` edits.
+/// The editor box and the markers at one width, read mode and then while
+/// `edited` edits.
 fn check_alignment(
     win: &Win<'_>,
     width: f32,
@@ -2214,9 +2215,9 @@ fn check_alignment(
     Ok(())
 }
 
-/// R3 and R5: the editor box has the x, y and width of the text box, and the
-/// bullet and the task circle sit on the middle of the first text line, for
-/// each kind of row, at each width.
+/// The editor box has the x, y and width of the text box, and the bullet and
+/// the task circle sit on the middle of the first text line, for each kind of
+/// row, at each width.
 #[test]
 fn row_markers_sit_on_the_first_text_line() {
     with_pitch_page("Holon-Row-Markers", false, |win| {
@@ -2241,9 +2242,9 @@ fn row_markers_sit_on_the_first_text_line() {
     });
 }
 
-/// R6 on the base layout: (width, title row, image block, code block)
-/// heights, measured.
-const R6_BASE: [(f32, f32, f32, f32); 6] = [
+/// (width, title row, image block, code block): their heights with the
+/// desktop padding, measured.
+const DESKTOP_PADDING_HEIGHTS: [(f32, f32, f32, f32); 6] = [
     (360.0, 52.0, 60.0, 32.0),
     (393.0, 32.0, 60.0, 32.0),
     (599.0, 32.0, 34.0, 32.0),
@@ -2260,7 +2261,7 @@ fn tree_row<'a>(els: &'a [RenderedElement], el: &RenderedElement) -> &'a Rendere
         .unwrap_or_else(|| panic!("{} is not drawn in a tree row", el.el_id))
 }
 
-/// R6: the page title row, an image block and a code block on the pitch
+/// The page title row, an image block and a code block on the pitch
 /// page are as high as on the base, at each fixed width.
 #[test]
 fn rows_without_a_bullet_keep_their_base_height() {
@@ -2270,7 +2271,7 @@ fn rows_without_a_bullet_keep_their_base_height() {
             holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID
         );
         let mut reds = Vec::new();
-        for (width, title_h, image_h, code_h) in R6_BASE {
+        for (width, title_h, image_h, code_h) in DESKTOP_PADDING_HEIGHTS {
             win.blur();
             win.resize(width, WRAP_WINDOW_H);
             let els = win.rows_painted(&[PT_PLAIN_A, PT_PARK], None, width);
@@ -2330,7 +2331,7 @@ fn rows_without_a_bullet_keep_their_base_height() {
             ] {
                 if (got - base).abs() > UNCHANGED {
                     reds.push(format!(
-                        "R6 at {width}px: the {what} is {got}px high, on the base {base}px"
+                        "Height at {width}px: the {what} is {got}px high, on the base {base}px"
                     ));
                 }
             }
