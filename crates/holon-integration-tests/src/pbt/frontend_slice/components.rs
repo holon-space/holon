@@ -2004,7 +2004,7 @@ impl HeadlessFrontendComponent {
     /// window RENDERS the same reactive tree the composed backend/storage
     /// caps read — the windowed repoint reuses this headless boot and
     /// attaches the window as a pure renderer (§ Round 5).
-    pub(crate) fn session(&self) -> Arc<FrontendSession> {
+    pub fn session(&self) -> Arc<FrontendSession> {
         self.booted().session.clone()
     }
 

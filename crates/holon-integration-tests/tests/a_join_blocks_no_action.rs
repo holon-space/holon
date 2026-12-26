@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use holon_api::EntityName;
 use holon_api::EntityUri;
+use holon_api::JoinEnd;
 use holon_api::Value;
 use holon_frontend::FrontendSession;
 use holon_integration_tests::pbt::composed::builder::ComposedSut;
@@ -207,12 +208,13 @@ impl Joiner {
 
     /// Admitted at this call, before every later action.
     fn join(&self, invite: &str) -> JoinHandle<anyhow::Result<()>> {
-        let join = self.session.execute_operation(
-            &EntityName::new("device"),
-            "pair_with_owner",
-            HashMap::from([("invite".to_string(), text(invite))]),
-        );
-        tokio::spawn(async move { join.await.map(|_| ()) })
+        let join = self.session.join_device(invite.to_string());
+        tokio::spawn(async move {
+            match join.await? {
+                JoinEnd::Joined(_) => Ok(()),
+                end => anyhow::bail!("{end:?}"),
+            }
+        })
     }
 
     async fn settle(&self) {

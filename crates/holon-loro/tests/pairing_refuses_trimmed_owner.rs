@@ -70,6 +70,16 @@ async fn trimmed_owner(dir: &TempDir) -> Result<LoroDocumentStore> {
     Ok(owner)
 }
 
+/// The two steps of a join, without the net and the engine between them.
+async fn join(joiner: &DevicePairing, invite: String) -> holon_core::Result<()> {
+    let copy = joiner
+        .copy_from_owner(holon_api::Secret::new(invite))
+        .await?;
+    let name = copy.stamp().to_string();
+    let _answer = joiner.hand_over(copy);
+    joiner.pair_exchange(name).await.map(|_| ())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pairing_with_a_trimmed_owner_fails_visibly_and_changes_nothing() -> Result<()> {
     let owner_dir = TempDir::new()?;
@@ -101,11 +111,8 @@ async fn pairing_with_a_trimmed_owner_fails_visibly_and_changes_nothing() -> Res
     let before = joiner_doc.with_read(|d| Ok(d.oplog_vv()))?;
     let joiner = pairing(joiner_store.clone(), joiner_bus.clone());
 
-    let refused = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        joiner.pair_with_owner(holon_api::Secret::new(invite)),
-    )
-    .await?;
+    let refused =
+        tokio::time::timeout(std::time::Duration::from_secs(60), join(&joiner, invite)).await?;
     let error = match refused {
         Ok(_) => anyhow::bail!("the joiner paired with an owner that refuses its edits"),
         Err(e) => e.to_string(),
@@ -179,11 +186,8 @@ async fn joining_with_this_devices_own_invite_is_refused_by_name() -> Result<()>
                 .map_err(|e| anyhow::anyhow!("pair_cancel: {e}"))?;
         }
 
-        let joined = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            device.pair_with_owner(holon_api::Secret::new(invite)),
-        )
-        .await?;
+        let joined =
+            tokio::time::timeout(std::time::Duration::from_secs(60), join(&device, invite)).await?;
         let error = match joined {
             Ok(_) => anyhow::bail!("withdrawn={withdrawn}: the device paired with itself"),
             Err(e) => e.to_string(),

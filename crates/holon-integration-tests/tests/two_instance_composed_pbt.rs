@@ -2115,28 +2115,20 @@ async fn pairing_response(
     >,
     invite: &str,
 ) -> Result<serde_json::Value, String> {
-    let mut params = holon_api::StorageEntity::new();
-    params.insert(
-        "invite".into(),
-        holon_api::Value::String(invite.to_string()),
-    );
-    let outcome = dispatch_pairing_op(handle.receiver(), "receiver", PAIR_ACCEPT_OP, params).await;
+    let session = handle.receiver().frontend().map(|f| f.session());
+    let session = session.unwrap_or_else(|| panic!("the receiver has no session"));
+    let end = session.join_device(invite.to_string()).await;
     handle
         .assert_no_logged_operation_holds(invite, "pairing invite")
         .await;
-    let outcome = outcome.map_err(|e| format!("`{PAIR_ACCEPT_OP}` failed: {e:#}"))?;
-    let text = outcome
-        .response
-        .as_ref()
-        .and_then(holon_api::Value::as_string)
-        .ok_or_else(|| {
-            format!(
-                "`{PAIR_ACCEPT_OP}` returned no string response: {:?}",
-                outcome.response
-            )
-        })?
-        .to_string();
-    serde_json::from_str(&text).map_err(|e| {
+    let end = end.map_err(|e| format!("`{PAIR_ACCEPT_OP}` failed: {e:#}"))?;
+    let holon_api::JoinEnd::Joined(answer) = end else {
+        return Err(format!("`{PAIR_ACCEPT_OP}` failed: {end:?}"));
+    };
+    let text = answer
+        .as_string()
+        .ok_or_else(|| format!("`{PAIR_ACCEPT_OP}` returned no string response: {answer:?}"))?;
+    serde_json::from_str(text).map_err(|e| {
         format!("`{PAIR_ACCEPT_OP}` returned a response that is not JSON ({e}): {text}")
     })
 }
