@@ -117,8 +117,12 @@ enum Step {
     /// Clipboard holds the drawn invite; Paste fills the field and asks to
     /// confirm when the field is not blank.
     Paste(Drawn, Input),
-    /// The drawn invite typed into the field from the keyboard.
+    /// The drawn invite entered into the field from the keyboard; its last
+    /// [`TYPED_CHARS`] key by key, what is before them with the paste shortcut.
     Type(Drawn),
+    /// The drawn invite entered key by key to its last char. Only a fixed case
+    /// has it, because it costs seconds.
+    TypeWhole(Drawn),
     Join(Input),
     ConfirmAdopt(Input),
     Dismiss(Input),
@@ -200,6 +204,12 @@ fn static_examples() -> Vec<Vec<Step>> {
             Step::Dismiss(Key),
         ],
         // A whole invite entered by keyboard, over a pasted one.
+        vec![
+            Step::Paste(Drawn::ClosedOffer, Click),
+            Step::TypeWhole(Drawn::UnknownContainer),
+            Step::Join(Key),
+            Step::ConfirmAdopt(Key),
+        ],
         vec![
             Step::Paste(Drawn::ClosedOffer, Click),
             Step::Type(Drawn::UnknownContainer),
@@ -360,13 +370,13 @@ impl Booted {
         ))
     }
 
-    /// Clear the invite field and enter `text`: its last [`TYPED_CHARS`] key by
-    /// key, what is before them with the paste shortcut.
-    fn type_into_field(&self, text: &str) -> Result<(), String> {
+    /// Clear the invite field and enter `text`: at most its last `typed` chars
+    /// key by key, what is before them with the paste shortcut.
+    fn type_into_field(&self, text: &str, typed: usize) -> Result<(), String> {
         self.focus_by_tab(FIELD)?;
         self.shortcut("a");
         self.key("backspace", None);
-        let pasted = text.chars().count().saturating_sub(TYPED_CHARS);
+        let pasted = text.chars().count().saturating_sub(typed);
         if pasted > 0 {
             self.set_clipboard(&text.chars().take(pasted).collect::<String>());
             self.shortcut("v");
@@ -706,10 +716,14 @@ fn apply(booted: &Booted, fx: &mut Fixture, step: Step) -> Result<(), String> {
             fx.field = Some(kind);
             ask_to_confirm(booted, fx, PASTE, input, &text)?;
         }
-        Step::Type(kind) => {
+        Step::Type(kind) | Step::TypeWhole(kind) => {
             let text = drawn_text(fx, kind, "   ");
             let paired_before = booted.paired();
-            booted.type_into_field(&text)?;
+            let typed = match step {
+                Step::TypeWhole(_) => usize::MAX,
+                _ => TYPED_CHARS,
+            };
+            booted.type_into_field(&text, typed)?;
             if booted.paired() != paired_before {
                 return Err("typing dispatched a join; only Confirm adopt may".into());
             }
