@@ -21,6 +21,7 @@ use anyhow::ensure;
 use holon_api::SystemClock;
 use holon_api::Value;
 use holon_api::sharing::Capabilities;
+use holon_conditions::condition_bus::Condition;
 use holon_conditions::condition_bus::ConditionBus;
 use holon_conditions::condition_bus::ConditionKind;
 use holon_loro::DocScope;
@@ -43,6 +44,7 @@ use holon_loro_wiring::paired_sync_net::GLOBAL;
 use holon_loro_wiring::paired_sync_net::PairedSyncEngine;
 use holon_loro_wiring::paired_sync_net::PairedSyncNet;
 use holon_loro_wiring::paired_sync_net::RESUME;
+use holon_loro_wiring::paired_sync_net::RoundFailure;
 use holon_loro_wiring::paired_sync_net::SYNCED;
 use holon_net::exec::Payload;
 use iroh::EndpointAddr;
@@ -115,6 +117,19 @@ enum Op {
         device: usize,
         dials: bool,
     },
+    /// The store of `device` is put back from a backup that lacks its last
+    /// `behind` edits, and gets another edit before it starts. `trims`: its
+    /// peer trims before that.
+    PutBack {
+        device: usize,
+        behind: usize,
+        trims: bool,
+    },
+    /// A phone with a store from a backup makes an edit, and the owner passes
+    /// it on to `to`, the other phone, which trimmed what the edit builds on.
+    OldEdit {
+        to: usize,
+    },
     Settle,
     /// The next joining device goes one step on: the owner enrolls it, gives
     /// it the history, or it starts.
@@ -179,6 +194,12 @@ impl Running {
         ensure!(bad.is_empty(), "conditions: {bad:?}");
         Ok(())
     }
+}
+
+fn refusals(bus: &ConditionBus) -> Vec<Condition> {
+    let mut now = bus.current();
+    now.retain(|c| matches!(c.reason, ConditionKind::PeerUpdateRefused { .. }));
+    now
 }
 
 fn round_ended(net: &PairedSyncNet<IrohPairedSync>, peer: &str) -> bool {
@@ -405,8 +426,12 @@ impl World {
     }
 
     async fn stop(&mut self, d: usize) -> Result<()> {
+        self.run(d).no_refusal()?;
+        self.stop_refused(d).await
+    }
+
+    async fn stop_refused(&mut self, d: usize) -> Result<()> {
         let run = self.devices[d].run.take().expect("the device runs");
-        run.no_refusal()?;
         tokio::time::timeout(STOP_LIMIT, run.engine.stop(&run.net))
             .await
             .with_context(|| format!("device {d} did not stop"))??;
@@ -502,11 +527,7 @@ impl World {
             self.meet("an edit went out unsaved");
         }
         if trims {
-            for _ in 0..2 {
-                self.stop(p).await?;
-                self.start(p, false).await?;
-                self.run(p).store.save_all().await?;
-            }
+            self.trim(p).await?;
             if self.run(p).doc.with_read(|d| Ok(d.is_shallow()))? {
                 self.meet("a trim while the peer was gone");
             }
@@ -514,6 +535,206 @@ impl World {
         self.start(d, false).await?;
         self.write(d)?;
         self.first_round_again(d, p).await?;
+        self.settle().await
+    }
+
+    async fn trim(&mut self, d: usize) -> Result<()> {
+        for _ in 0..2 {
+            self.stop(d).await?;
+            self.start(d, false).await?;
+            self.run(d).store.save_all().await?;
+        }
+        Ok(())
+    }
+
+    fn disk(&self, d: usize) -> PathBuf {
+        self.devices[d].dir.path().to_path_buf()
+    }
+
+    async fn saved_version(&self, d: usize) -> Result<VersionVector> {
+        let store = LoroDocumentStore::new(self.disk(d));
+        let (saved, _) = store.read_persisted(DocScope::Global).await?;
+        Ok(saved.oplog_vv())
+    }
+
+    /// Stops `d` and copies its disk to `to`.
+    async fn back_up(&mut self, d: usize, to: &Path) -> Result<()> {
+        self.stop(d).await?;
+        copy_dir(&self.disk(d), to)
+    }
+
+    /// `d` does not run.
+    fn put_disk(&self, d: usize, from: &Path) -> Result<()> {
+        std::fs::remove_dir_all(self.disk(d))?;
+        copy_dir(from, &self.disk(d))
+    }
+
+    /// Waits for the notice of `d` that it refused what `from` sent: one
+    /// notice, which names `from`, however many rounds follow.
+    async fn until_refused(&self, d: usize, from: usize) -> Result<()> {
+        let run = self.run(d);
+        self.until("a notice that the round was refused", || {
+            Ok(!refusals(&run.bus).is_empty())
+        })
+        .await?;
+        let refused = async || {
+            let round = run.engine.round(key(from)).await;
+            ensure!(matches!(round, Err(RoundFailure::Refused(_))), "{round:?}");
+            Ok(())
+        };
+        refused().await?;
+        let mut later = run.bus.subscribe().changes;
+        for _ in 0..3 {
+            refused().await?;
+        }
+        while let Ok(change) = later.try_recv() {
+            if let Some(Condition {
+                reason: reason @ ConditionKind::PeerUpdateRefused { .. },
+                ..
+            }) = change.raised()
+            {
+                anyhow::bail!("a later round raised the notice again: {reason:?}");
+            }
+        }
+        let now = refusals(&run.bus);
+        let name = key(from).to_string();
+        let [
+            Condition {
+                subject,
+                reason: ConditionKind::PeerUpdateRefused { peer, .. },
+            },
+        ] = &now[..]
+        else {
+            anyhow::bail!("one refusal, several notices: {now:?}");
+        };
+        ensure!(
+            (subject, peer) == (&name, &name),
+            "the notice does not name device {from}, {name}: {now:?}"
+        );
+        Ok(())
+    }
+
+    /// An edit in the store of `d`, which does not run.
+    async fn write_stopped(&mut self, d: usize) -> Result<VersionVector> {
+        let store = LoroDocumentStore::new(self.disk(d));
+        let doc = store.get_doc(DocScope::Global).await?;
+        self.write_to(&doc, d)?;
+        store.save_all().await?;
+        doc.with_read(|d| Ok(d.oplog_vv()))
+    }
+
+    /// See [`Op::PutBack`]. `d` has one peer, `p`.
+    async fn put_back(&mut self, d: usize, p: usize, behind: usize, trims: bool) -> Result<()> {
+        self.settle().await?;
+        let copies = TempDir::new()?;
+        let (backup, newest) = (copies.path().join("backup"), copies.path().join("newest"));
+        self.back_up(d, &backup).await?;
+        self.start(d, false).await?;
+        for _ in 0..behind {
+            self.write(d)?;
+        }
+        self.settle().await?;
+        self.back_up(d, &newest).await?;
+        if trims {
+            self.trim(p).await?;
+        }
+
+        self.put_disk(d, &backup)?;
+        let old = self.saved_version(d).await?;
+        let (base, root) = self
+            .run(p)
+            .doc
+            .with_read(|d| Ok((d.shallow_since_vv(), d.shallow_since_frontiers())))?;
+        let written = self.written.clone();
+        let edited = self.write_stopped(d).await?;
+        // The history of `p` starts with the edits `root`: what builds on less
+        // does not fit in there.
+        if root.iter().all(|id| old.includes_id(id)) {
+            self.start(d, false).await?;
+            self.first_round_again(d, p).await?;
+            self.meet("a store from a backup caught up");
+            return self.settle().await;
+        }
+
+        let theirs = self.run(p).version()?;
+        self.start(d, false).await?;
+        if old.includes_vv(&base.to_vv()) {
+            self.until_refused(p, d).await?;
+            self.until(
+                "the store from the backup gets the edits of its peer",
+                || Ok(self.run(d).version()?.includes_vv(&theirs)),
+            )
+            .await?;
+            self.meet("an edit on a backup was refused");
+        } else {
+            self.until_refused(d, p).await?;
+            ensure!(
+                self.run(d).version()? == edited,
+                "data that waits is in the document"
+            );
+            self.meet("a store from a backup was refused");
+        }
+        ensure!(self.run(p).version()? == theirs, "a refused edit is there");
+        self.stop_refused(d).await?;
+        let saved = self.saved_version(d).await?;
+        ensure!(saved.includes_vv(&edited), "the edit is not saved");
+
+        self.put_disk(d, &newest)?;
+        self.written = written;
+        self.start(d, false).await?;
+        self.first_round_again(d, p).await?;
+        self.settle().await
+    }
+
+    /// See [`Op::OldEdit`]. `from` is the phone with the backup.
+    async fn old_edit(&mut self, to: usize, from: usize) -> Result<()> {
+        self.settle().await?;
+        let copies = TempDir::new()?;
+        let (backup, whole) = (copies.path().join("backup"), copies.path().join("whole"));
+        self.back_up(from, &backup).await?;
+        self.start(from, false).await?;
+        self.write(0)?;
+        self.write(0)?;
+        self.settle().await?;
+        self.back_up(to, &whole).await?;
+        self.start(to, false).await?;
+        self.trim(to).await?;
+        self.stop(to).await?;
+        self.stop(from).await?;
+
+        self.write(0)?;
+        let fits = self.run(0).version()?;
+        self.put_disk(from, &backup)?;
+        let old_edit = self.write_stopped(from).await?;
+        self.start(from, false).await?;
+        self.until("the owner takes the old edit", || {
+            Ok(self.run(0).version()?.includes_vv(&old_edit))
+        })
+        .await?;
+
+        self.start(to, false).await?;
+        self.until_refused(to, 0).await?;
+        let run = self.run(to);
+        ensure!(
+            run.version()? == fits,
+            "the edit of the owner that fits came not in alone: {:?}, expected {fits:?}",
+            run.version()?
+        );
+        // The process is gone without the save of a quit.
+        let run = self.devices[to].run.take().expect("the device runs");
+        drop(run.net);
+        run.advertiser.close_all().await?;
+        let saved = self.saved_version(to).await?;
+        ensure!(saved == fits, "saved {saved:?}, expected {fits:?}");
+        self.start(to, false).await?;
+        self.until_refused(to, 0).await?;
+        ensure!(self.run(to).version()? == fits, "a start changed it");
+        self.stop_refused(to).await?;
+        self.meet("a part of a round was refused");
+
+        self.put_disk(to, &whole)?;
+        self.start(to, false).await?;
+        self.first_round_again(to, 0).await?;
         self.settle().await
     }
 
@@ -936,6 +1157,28 @@ impl World {
                 };
                 self.sleep(d, p, dials).await?;
             }
+            Op::PutBack {
+                device,
+                behind,
+                trims,
+            } => {
+                let started = self.started();
+                let d = started[device % started.len()];
+                let [p] = self.peers(d)[..] else {
+                    return Ok(());
+                };
+                if !self.pending() {
+                    self.put_back(d, p, behind, trims).await?;
+                }
+            }
+            Op::OldEdit { to } => {
+                let trimmed = |d| self.run(d).doc.with_read(|doc| Ok(doc.is_shallow()));
+                // Each store must take what the phone with the backup lacks.
+                if self.started().len() < 3 || trimmed(0)? || trimmed(1)? || trimmed(2)? {
+                    return Ok(());
+                }
+                self.old_edit(to, 3 - to).await?;
+            }
             Op::Settle => self.settle().await?,
             Op::Join(halt) => {
                 let next = self.devices.iter().position(|d| d.stage != Stage::Started);
@@ -1066,6 +1309,37 @@ fn sleep_cases() -> Vec<FixedCase> {
     ]
 }
 
+fn backup_cases() -> Vec<FixedCase> {
+    let put_back = |device, behind, trims| Op::PutBack {
+        device,
+        behind,
+        trims,
+    };
+    let joined = |ops: &[Op]| [&[JOIN; 3], ops].concat();
+    vec![
+        (
+            "a store is put back from a backup",
+            2,
+            joined(&[put_back(0, 1, false), put_back(1, 1, false)]),
+        ),
+        (
+            "a store is put back from a backup that is older than the trim of its peer",
+            2,
+            joined(&[put_back(1, 2, true)]),
+        ),
+        (
+            "an edit on a backup does not fit in the trimmed store of its peer",
+            2,
+            joined(&[put_back(1, 1, true)]),
+        ),
+        (
+            "an edit on a backup reaches a phone that trimmed",
+            3,
+            joined(&[JOIN, JOIN, JOIN, Op::OldEdit { to: 1 }]),
+        ),
+    ]
+}
+
 fn fixed_cases() -> Vec<FixedCase> {
     let restart = |device| Op::Restart {
         device,
@@ -1190,6 +1464,9 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0..3usize).prop_map(|device| Op::Kill { device }),
         1 => (0..3usize, any::<bool>()).prop_map(|(device, trims)| unsaved(device, trims)),
         1 => (0..3usize, 0..1200u64).prop_map(|(device, after_ms)| Op::QuitInRound { device, after_ms }),
+        1 => (0..3usize, 1..3usize, any::<bool>())
+            .prop_map(|(device, behind, trims)| Op::PutBack { device, behind, trims }),
+        1 => (1..3usize).prop_map(|to| Op::OldEdit { to }),
         1 => Just(Op::Settle),
         4 => halt.prop_map(Op::Join),
     ]
@@ -1243,6 +1520,17 @@ fn check_fixed(cases: Vec<FixedCase>, wanted: &[&str]) -> Met {
 fn a_phone_that_slept_in_a_round_syncs_again_by_itself() {
     let wanted = ["a sleep in a dialled round", "a sleep in a served round"];
     check_fixed(sleep_cases(), &wanted);
+}
+
+#[test]
+fn a_store_from_a_backup_catches_up_or_a_notice_says_that_it_cannot() {
+    let wanted = [
+        "a store from a backup caught up",
+        "a store from a backup was refused",
+        "an edit on a backup was refused",
+        "a part of a round was refused",
+    ];
+    check_fixed(backup_cases(), &wanted);
 }
 
 #[test]

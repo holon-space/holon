@@ -470,7 +470,7 @@ impl ConditionKind {
             Self::PeerUpdateRefused { peer, error } => ConditionDetail::with_body(
                 format!(
                     "this device refused edits from peer {peer}: they build on history this \
-                     device no longer holds. The edits stay on the peer"
+                     device does not hold. The edits stay on the peer"
                 ),
                 vec![error.clone()],
             ),

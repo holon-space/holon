@@ -510,17 +510,17 @@ pub enum ConditionKind {
     /// revoked.
     BearerTicketEnrollment { peer: String },
     /// This device refused a peer's update: the update depends on history
-    /// this device no longer holds, so the peer's edits do not reach it.
+    /// this device does not hold, so the peer's edits do not reach it.
     /// `peer` is the peer's node key; `error` is the import error.
     ///
-    /// All-clear: never automatic — the refused edits stay on the peer until
-    /// it pairs again.
+    /// All-clear: the next good round with a paired device, which brings all
+    /// that it has. For a share and a pairing: never automatic.
     PeerUpdateRefused { peer: String, error: String },
     /// A peer spoke a sync protocol this device does not speak, so the sync
     /// was refused before any data was exchanged. `peer` is its node key.
     ///
-    /// All-clear: never automatic — it ends when both devices run the same
-    /// Holon version.
+    /// All-clear: the next good round with a paired device. For a share:
+    /// never automatic.
     SyncProtocolMismatch { peer: String },
     /// The last sync round with a paired device failed because the device, or
     /// its answer, did not arrive. `subject` is the device's node key;

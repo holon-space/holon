@@ -238,13 +238,23 @@ impl IrohPairedSync {
     }
 
     fn ended(&self, peer: EndpointId, exchange: Result<()>) -> Result<(), RoundFailure> {
+        let subject = peer.to_string();
         exchange.map_err(|e| {
-            if disclose_sync_refusal(&self.bus, ROOT_CONTAINER_ID, &e) {
+            if disclose_sync_refusal(&self.bus, &subject, &e) {
                 RoundFailure::Refused(e)
             } else {
                 RoundFailure::Unreachable(e)
             }
         })?;
+        for kind in [
+            ConditionKind::PEER_UPDATE_REFUSED,
+            ConditionKind::SYNC_PROTOCOL_MISMATCH,
+        ] {
+            self.bus.clear(&ConditionKey {
+                subject: subject.clone(),
+                kind,
+            });
+        }
         self.versions
             .reached(DeviceKey(peer))
             .map_err(RoundFailure::Refused)

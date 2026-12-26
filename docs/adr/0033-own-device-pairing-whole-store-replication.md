@@ -252,7 +252,8 @@ carry convergence (Model invariant 11).
 A round that cannot reach a paired device raises a sticky condition that names
 the device and the time of the last successful round (proposed
 `PairedPeerUnreachable`). The next successful round clears it. An update the
-store refuses keeps raising `PeerUpdateRefused`. Nothing retries silently
+store refuses raises one `PeerUpdateRefused` that names the device and stands
+until a round with it succeeds. Nothing retries silently
 forever, and nothing is dropped without a condition.
 
 Continuous sync also keeps the history trim moving: the owner trims only below

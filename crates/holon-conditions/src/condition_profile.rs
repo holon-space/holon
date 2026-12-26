@@ -786,7 +786,7 @@ const PEER_UPDATE_REFUSED: ConditionProfile = ConditionProfile::new(
     "A peer's edits were refused",
     icons::WARN,
     ConditionPlacement::Toast,
-    AllClear::UntilRestart,
+    AllClear::NextSuccessOf(ClearingEvent::PairedRound),
     &[],
 );
 
@@ -795,7 +795,7 @@ const SYNC_PROTOCOL_MISMATCH: ConditionProfile = ConditionProfile::new(
     "A peer runs another sync protocol",
     icons::WARN,
     ConditionPlacement::Toast,
-    AllClear::UntilRestart,
+    AllClear::NextSuccessOf(ClearingEvent::PairedRound),
     &[],
 );
 

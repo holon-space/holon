@@ -119,24 +119,29 @@ mod adapter {
 
     /// Raise on `bus` the condition a failed sync stands for, when it is a
     /// refused peer update or a protocol mismatch. Returns whether it was one.
+    /// A condition that stands is not raised again: each round ends the same
+    /// way until something changes.
     pub fn disclose_sync_refusal(bus: &ConditionBus, subject: &str, err: &anyhow::Error) -> bool {
         let reason = if let Some(refused) = err.downcast_ref::<PeerUpdateRefused>() {
             ConditionKind::PeerUpdateRefused {
-                peer: format!("{:?}", refused.peer),
+                peer: hex::encode(refused.peer.as_bytes()),
                 error: refused.error.clone(),
             }
         } else if let Some(mismatch) = err.downcast_ref::<SyncProtocolMismatch>() {
             ConditionKind::SyncProtocolMismatch {
-                peer: format!("{:?}", mismatch.peer),
+                peer: hex::encode(mismatch.peer.as_bytes()),
             }
         } else {
             return false;
         };
         warn!("[sync] {subject}: {err:#}");
-        bus.emit(Condition {
+        let condition = Condition {
             subject: subject.to_string(),
             reason,
-        });
+        };
+        if !bus.current().contains(&condition) {
+            bus.emit(condition);
+        }
         true
     }
 
