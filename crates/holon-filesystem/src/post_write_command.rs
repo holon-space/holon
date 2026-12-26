@@ -32,6 +32,7 @@ use holon_net::exec::NetDef;
 use holon_net::exec::Output;
 use holon_net::exec::Reader;
 use holon_net::exec::Receiver;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
@@ -144,7 +145,7 @@ impl PostWriteCommand {
                 paths.retain(|p| *p != path);
                 paths.push(&path);
                 let paths = content(PATHS, paths.join("\n"));
-                exec.write(WANTED, VAULT, paths, now).map(|q| q.requests)
+                exec.write(WANTED, VAULT, paths, now).map(Stepped::from)
             })
             .expect("a write to the net of the command has quiescence");
         self.start();
