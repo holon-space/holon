@@ -146,9 +146,7 @@ impl Joiner {
         self.run("block", "set_field", &params).await
     }
 
-    /// A person undoes a change that the screen shows. An undo that comes
-    /// before the row has the change is refused as stale, with or without a
-    /// join.
+    /// The undo reads the row, which gets an edit a moment after the write.
     async fn shown(&self, id: &str, content: &str) {
         let id = uri(id);
         loop {
