@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt;
 use holon_api::EntityName;
@@ -625,17 +626,21 @@ async fn check(rt: Arc<tokio::runtime::Runtime>, loro: bool, scenarios: &[Scenar
             builder = builder.with_org_file(path, text);
         }
     }
+    let started = std::time::Instant::now();
     let session = builder.build(rt).await.expect("boot");
     session.settle().await;
+    eprintln!("[turn-into-page] start took {:.1?}", started.elapsed());
     // Each scenario has a page of its own, so one red hides no other.
     let mut reds = Vec::new();
     for (n, scenario) in scenarios.iter().enumerate() {
         let what = format!("loro={loro} #{n} {scenario:?}");
         eprintln!("[turn-into-page] {what}");
+        let started = std::time::Instant::now();
         let judged = AssertUnwindSafe(judge(&session, n, scenario, loro, &what));
         if judged.catch_unwind().await.is_err() {
             reds.push(what);
         }
+        eprintln!("[turn-into-page] #{n} took {:.1?}", started.elapsed());
     }
     assert!(reds.is_empty(), "red scenarios: {reds:#?}");
 }
@@ -655,15 +660,17 @@ async fn judge_path(
         page.make(session).await;
     }
     let before = seen(session).await;
+    let hold = match pages.iter().any(late) {
+        true => {
+            let projector = session.loro_sync_handle().expect("the projector");
+            Some(projector.hold_outbound().await)
+        }
+        false => None,
+    };
     for page in pages.iter().filter(|page| late(page)) {
         page.make(session).await;
     }
     let could = history(session).await;
-    for page in pages.iter().filter(|page| late(page)) {
-        let sql = format!("SELECT id FROM block_raw WHERE id = '{}'", page.id);
-        let rows = session.query_sql(&sql).await.expect("read the page row");
-        assert!(rows.is_empty(), "{what}: SQL has the page already");
-    }
 
     let names: Vec<_> = pages.iter().map(|page| page.name.as_str()).collect();
     let path = names.join("/");
@@ -681,7 +688,42 @@ async fn judge_path(
         .into_iter()
         .map(|(k, v)| (k.to_string(), Value::String(v)))
         .collect();
-    let outcome = session.execute_operation("block", op, params).await;
+    for page in pages.iter().filter(|page| late(page)) {
+        let sql = format!("SELECT id FROM block_raw WHERE id = '{}'", page.id);
+        let rows = session.query_sql(&sql).await.expect("read the page row");
+        assert!(
+            rows.is_empty(),
+            "RIG: the hold of the projection let the page {} into SQL before the command: {what}",
+            page.name
+        );
+    }
+    let refused = pages.iter().enumerate().find(|(i, page)| {
+        let has_page_below = pages.get(i + 1).is_some_and(|below| below.stop.at_place());
+        match page.stop.page {
+            Page::Absent => false,
+            // SQL shows the id free, or held at another place.
+            Page::MovedAway | Page::EmptyMovedAway => late(page),
+            Page::Empty => !page.stop.titled && has_page_below,
+            Page::Text | Page::Tag | Page::Property | Page::Child => !page.stop.titled,
+        }
+    });
+    let command = session.execute_operation("block", op, params);
+    let outcome = match (hold, refused) {
+        (Some(hold), None) => {
+            // The command itself can wait for the late page. Ok is right in
+            // both orders, so this time decides no verdict.
+            let release = async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                drop(hold);
+            };
+            tokio::join!(command, release).0
+        }
+        (hold, _) => {
+            let outcome = command.await;
+            drop(hold);
+            outcome
+        }
+    };
 
     let now = seen(session).await;
     let holds = held(session).await;
@@ -718,16 +760,6 @@ async fn judge_path(
             format!("+ {}: #+ID: {id}", file.display())
         })
         .collect();
-    let refused = pages.iter().enumerate().find(|(i, page)| {
-        let has_page_below = pages.get(i + 1).is_some_and(|below| below.stop.at_place());
-        match page.stop.page {
-            Page::Absent => false,
-            // SQL shows the id free, or held at another place.
-            Page::MovedAway | Page::EmptyMovedAway => late(page),
-            Page::Empty => !page.stop.titled && has_page_below,
-            Page::Text | Page::Tag | Page::Property | Page::Child => !page.stop.titled,
-        }
-    });
     match (outcome, refused) {
         (Err(notice), Some((_, page))) => {
             let what = format!("{what}: {notice:#}");
@@ -819,22 +851,50 @@ fn each_kind_of_page_and_each_spelling_without_loro() {
     run(false, &members());
 }
 
-/// Holds the projection to SQL back, so that a page just made is late.
-fn hold_the_projection_back() {
-    // SAFETY: nextest gives each test a process, and no thread of a session
-    // runs yet.
-    unsafe { std::env::set_var("HOLON_TEST_PROJECTOR_LAG_MS", "600") };
+/// Every name is one part of `path_members()` and one test for each storage,
+/// so that no single test needs the time of the whole list.
+macro_rules! path_parts {
+    ($($part:ident)+) => {
+        const PATH_PARTS: &[&str] = &[$(stringify!($part)),+];
+
+        mod each_kind_of_page_on_a_path_with_loro {
+            $(#[test]
+            fn $part() {
+                super::run(true, &super::path_part(stringify!($part)));
+            })+
+        }
+
+        mod each_kind_of_page_on_a_path_without_loro {
+            $(#[test]
+            fn $part() {
+                super::run(false, &super::path_part(stringify!($part)));
+            })+
+        }
+    };
 }
 
-#[test]
-fn each_kind_of_page_on_a_path_with_loro() {
-    hold_the_projection_back();
-    run(true, &path_members());
+// An odd number, so each part has both kinds: every second case goes by a link.
+path_parts!(part_1 part_2 part_3 part_4 part_5);
+
+fn path_part(name: &str) -> Vec<Scenario> {
+    let part = PATH_PARTS.iter().position(|part| *part == name);
+    path_members()
+        .into_iter()
+        .skip(part.expect("a part of the list"))
+        .step_by(PATH_PARTS.len())
+        .collect()
 }
 
+/// A fixed list has no input to draw, so this is no property test.
 #[test]
-fn each_kind_of_page_on_a_path_without_loro() {
-    run(false, &path_members());
+fn the_parts_of_the_path_list_hold_each_case_once() {
+    let sorted = |scenarios: Vec<Scenario>| {
+        let mut cases: Vec<_> = scenarios.iter().map(|s| format!("{s:?}")).collect();
+        cases.sort();
+        cases
+    };
+    let parts = PATH_PARTS.iter().flat_map(|part| path_part(part)).collect();
+    assert_eq!(sorted(parts), sorted(path_members()));
 }
 
 proptest! {
@@ -857,7 +917,6 @@ proptest! {
         loro in any::<bool>(),
         scenarios in proptest::collection::vec(scenario(some_path()), 3..8)
     ) {
-        hold_the_projection_back();
         run(loro, &scenarios);
     }
 }

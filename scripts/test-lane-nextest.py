@@ -31,11 +31,15 @@ judges that step log as it judges the run's own stream log, for a novel red and 
 Live stream, first: a fake nextest (`fake_cargo` of scripts/nextest_fixture.py) prints drawn lines whose output up to
 a drawn line k is under, or over, the 8 KB buffer, then blocks on a fifo this test holds. While it blocks, the run's
 stdout and stream.log hold lines 1..k byte-equal; after the release both hold every line, byte-equal and in order.
+Release and end of the run share one limit; planted fakes that never get there are red at the step they stop.
 """
+import contextlib
+import errno
 import os
 import random
 import re
 import select
+import signal
 import string
 import subprocess
 import sys
@@ -238,6 +242,13 @@ BUFFER = 8192
 LIVE_DEADLINE = 120
 # Live-stream cases: (nextest's lines, the line after which it blocks).
 LIVE_EXAMPLES = [(["first line"], 1), (["a", "", "c d"], 2), ([f"line {i}" for i in range(5)], 5)]
+OPEN, WRITE, END = "a reader opens the fifo", "the fifo takes the byte", "the run ends"
+# Fakes that stand still: (name, code before the first line, code in place of the read, the step the test names).
+PLANTED = [("never opens the fifo", "", "time.sleep(600)", OPEN),
+           ("opens the fifo and never reads on",
+            'fd = os.open(os.path.join(d, "release"), os.O_RDONLY | os.O_NONBLOCK)', "time.sleep(600)", END),
+           ("ends early", "", "sys.exit(0)", OPEN)]
+PLANTED_LIMIT = 0.5
 
 
 def read_until(fd, size, deadline):
@@ -253,7 +264,46 @@ def read_until(fd, size, deadline):
     return got
 
 
-def check_live_stream(lines, k):
+def open_writer(fifo, deadline):
+    """A write end of `fifo`, once a reader has opened it; TimeoutError when none has at `deadline`."""
+    while True:
+        try:
+            return os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno != errno.ENXIO:
+                raise
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"no reader of {fifo}")
+        time.sleep(0.005)
+
+
+def end_group(proc):
+    """Ends the process group that `proc` leads. `proc` is not reaped yet, so its id still names that group."""
+    # A group of ended processes only: macOS answers EPERM.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait(LIVE_DEADLINE)
+
+
+def release_and_finish(proc, fifo, limit, label):
+    """Writes the byte that releases the fake nextest; the rest of the run's stdout and its stderr."""
+    deadline = time.monotonic() + limit
+    step, fd = OPEN, None
+    try:
+        fd = open_writer(fifo, deadline)
+        step = WRITE
+        os.write(fd, b"x")
+        step = END
+        # The write end stays open until here: macOS can lose the wake-up of a reader when it closes at once.
+        return proc.communicate(timeout=max(0, deadline - time.monotonic()))
+    except (TimeoutError, BrokenPipeError, subprocess.TimeoutExpired) as e:
+        raise AssertionError(f"{label}\nlimit {limit} s, stood at the step: {step}") from e
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def check_live_stream(lines, k, limit=LIVE_DEADLINE, **planted):
     """While nextest blocks after line k, the run's stdout and stream.log hold lines 1..k byte-equal; at the end both
     hold every line byte-equal and in order."""
     before = "".join(f"{l}\n" for l in lines[:k]).encode()
@@ -262,16 +312,18 @@ def check_live_stream(lines, k):
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         out = d / "out"
-        env = {**os.environ, "PATH": f"{fake_cargo(d, before, after)}:{os.environ['PATH']}", "FAKE_DIR": str(d),
+        env = {**os.environ, "PATH": f"{fake_cargo(d, before, after, **planted)}:{os.environ['PATH']}", "FAKE_DIR": str(d),
                "LANE_NEXTEST_DIR": str(out), "HOLON_CARGO_RECORD": str(d / "calls.jsonl"),
                "CARGO_TARGET_DIR": str(d / "target")}
         proc = subprocess.Popen([sys.executable, str(SCRIPT), "run", NO_TESTS], cwd=d, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
-        at_block = read_until(proc.stdout.fileno(), len(before), time.monotonic() + LIVE_DEADLINE)
-        log_at_block = (out / "stream.log").read_bytes()
-        with open(d / "release", "wb"):
-            pass
-        rest, err = proc.communicate()
+                                stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            at_block = read_until(proc.stdout.fileno(), len(before), time.monotonic() + LIVE_DEADLINE)
+            log_at_block = (out / "stream.log").read_bytes()
+            rest, err = release_and_finish(proc, d / "release", limit, label)
+        finally:
+            if proc.returncode is None:
+                end_group(proc)
         log = (out / "stream.log").read_bytes()
     stdout = at_block + rest
     assert at_block == before, f"{label}\nstdout while nextest blocks: {len(at_block)} of {len(before)} bytes\n{err}"
@@ -279,6 +331,15 @@ def check_live_stream(lines, k):
     assert proc.returncode == 0, f"{label}\nexit {proc.returncode}\n{stdout}\n{err}"
     assert stdout.startswith(before + after), f"{label}\nstdout does not start with nextest's bytes\n{stdout}"
     assert log == before + after, f"{label}\nstream.log is not nextest's bytes"
+
+
+def check_planted(name, first, block, step):
+    try:
+        check_live_stream(["first line", "last line"], 1, PLANTED_LIMIT, first=first, block=block)
+    except AssertionError as e:
+        assert str(e).endswith(f"stood at the step: {step}"), f"planted {name!r}: want the step {step!r}, got\n{e}"
+    else:
+        raise AssertionError(f"planted {name!r}: green")
 
 
 def draw_live(rng, over):
@@ -302,6 +363,9 @@ def main():
     for lines, k in LIVE_EXAMPLES + live:
         check_live_stream(lines, k)
         print(f"ok live stream: {len(lines)} lines, block at {k}", flush=True)
+    for planted in PLANTED:
+        check_planted(*planted)
+        print(f"ok planted, red as it must be: {planted[0]}", flush=True)
     plans =["".join(rng.choice("PPKUCD") for _ in TESTS) for _ in range(cases)]
     generated = [(plan, draw_excluded(rng), draw_block(rng, plan), rng.random() < 0.5) for plan in plans]
     with tempfile.TemporaryDirectory() as tmp:
