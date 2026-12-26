@@ -2018,7 +2018,7 @@ impl HeadlessFrontendComponent {
         }
     }
 
-    pub(crate) fn org_root(&self) -> &PathBuf {
+    pub fn org_root(&self) -> &PathBuf {
         self.store.org_root()
     }
 

@@ -599,6 +599,8 @@ pub enum SwapPlace {
     Wiped,
     /// The live document holds the owner's blocks only.
     Adopted,
+    /// It is known which own blocks are missing, and none is written yet.
+    Planned,
     /// The own text is back, and the file of the store does not hold it yet.
     Reimported,
     /// The pairing is recorded, and the marker is still there.
@@ -607,11 +609,12 @@ pub enum SwapPlace {
 
 #[cfg(feature = "test-helpers")]
 impl SwapPlace {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Marked,
         Self::Saved,
         Self::Wiped,
         Self::Adopted,
+        Self::Planned,
         Self::Reimported,
         Self::Recorded,
     ];
@@ -645,7 +648,7 @@ fn swap_hold(
 static NEXT_BOOT_HOLD: std::sync::Mutex<Option<SwapHold>> = std::sync::Mutex::new(None);
 
 /// [`DevicePairing::hold_next_swap`] for the exchange that the next boot
-/// finishes. Its places are `Reimported` and `Recorded`.
+/// finishes. Its places are `Planned`, `Reimported` and `Recorded`.
 #[cfg(feature = "test-helpers")]
 pub fn hold_next_boot(
     place: SwapPlace,
@@ -1099,6 +1102,8 @@ impl DevicePairing {
         own: &[(String, holon_api::SnapshotBlock)],
     ) -> anyhow::Result<Reimport> {
         let plan = plan_reimport(own, &self.live_blocks().await?);
+        #[cfg(feature = "test-helpers")]
+        self.at_place(SwapPlace::Planned).await;
         if !plan.requests.is_empty() {
             self.adopt_into_read_only_homes(&plan.requests).await?;
             self.ordering

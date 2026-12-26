@@ -2,6 +2,7 @@
 //! of the person ends, and each is in the store that the join leaves.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -42,6 +43,13 @@ const PAGE: &str = "join-page";
 
 /// The block that only a change of the page's file changes.
 const IN_FILE: &str = "join-file";
+
+/// A page of the joining device that nobody touches.
+const QUIET_PAGE: &str = "quiet-page";
+
+/// A page that both devices have, each with a block of its own on it.
+const BOTH_PAGE: &str = "both-page";
+const BOTH_NOTE: &str = "both-note";
 
 const OWNER_PAGE: &str = "owner-page";
 const OWNER_NOTE: &str = "owner-note";
@@ -101,6 +109,71 @@ type Seen = Option<(String, Option<String>)>;
 
 /// Each block with its content, its task state and its parent.
 type Blocks = BTreeMap<String, (String, Option<String>, String)>;
+
+/// The lines of each org file, by its path in the vault.
+type Files = BTreeMap<PathBuf, BTreeSet<String>>;
+
+/// The file of a page that both devices have holds the lines of both.
+fn joined_files(own: &Files, owner: &Files) -> Files {
+    let mut joined = own.clone();
+    for (path, lines) in owner {
+        joined
+            .entry(path.clone())
+            .or_default()
+            .extend(lines.iter().cloned());
+    }
+    joined
+}
+
+fn replace_line(files: &mut Files, from: &str, to: &str) {
+    let lines = files
+        .values_mut()
+        .find(|lines| lines.contains(from))
+        .unwrap_or_else(|| panic!("no file holds `{from}`"));
+    lines.remove(from);
+    lines.insert(to.to_string());
+}
+
+fn wrong_files(now: &Files, whole: &Files) -> Vec<String> {
+    let none = BTreeSet::new();
+    let paths: BTreeSet<_> = now.keys().chain(whole.keys()).collect();
+    paths
+        .into_iter()
+        .filter(|path| now.get(*path) != whole.get(*path))
+        .map(|path| {
+            let (has, wants) = (now.get(path), whole.get(path));
+            let (lines, wanted) = (has.unwrap_or(&none), wants.unwrap_or(&none));
+            format!(
+                "{} (there {}, expected {}) lacks {:?} and has besides {:?}",
+                path.display(),
+                has.is_some(),
+                wants.is_some(),
+                wanted.difference(lines).collect::<Vec<_>>(),
+                lines.difference(wanted).collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+fn wrong_blocks(now: &Blocks, whole: &Blocks) -> Vec<String> {
+    let ids: BTreeSet<_> = now.keys().chain(whole.keys()).collect();
+    ids.into_iter()
+        .filter(|id| now.get(*id) != whole.get(*id))
+        .map(|id| format!("{id} is {:?}, not {:?}", now.get(id), whole.get(id)))
+        .collect()
+}
+
+/// What `look` still finds wrong after at most [`LIMIT`].
+async fn still_wrong<F: Future<Output = Vec<String>>>(look: impl Fn() -> F) -> Vec<String> {
+    let end = tokio::time::Instant::now() + LIMIT;
+    loop {
+        let wrong = look().await;
+        if wrong.is_empty() || tokio::time::Instant::now() > end {
+            return wrong;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 fn described(block: &Block) -> (String, Option<String>, String) {
     (
@@ -296,31 +369,53 @@ impl Joiner {
         Some((content, state))
     }
 
-    /// Waits until the person sees `blocks`.
-    async fn rows_show(&self, blocks: &Blocks) -> Result<(), String> {
-        let mut wrong = Vec::new();
-        let same = async {
-            loop {
+    async fn files(&self) -> Files {
+        let root = self.frontend.org_root();
+        let files = self.frontend.disk_org_contents().await;
+        files
+            .into_iter()
+            .map(|(path, org)| {
+                let path = path.strip_prefix(root).expect("a file of the vault");
+                (path.into(), org.lines().map(str::to_string).collect())
+            })
+            .collect()
+    }
+
+    async fn write_back_settled(&self) {
+        let sync = self.frontend.org_idle_signal().expect("a file sync");
+        let busy = still_wrong(|| async {
+            let busy = sync.writeback_unsettled();
+            busy.into_iter().map(str::to_string).collect()
+        })
+        .await;
+        assert!(busy.is_empty(), "the write-back is not settled: {busy:?}");
+    }
+
+    /// What differs from `blocks` and `files` in the document, in the rows that
+    /// the person sees and on the disk, once nothing is on its way any more.
+    async fn differs_from(&self, blocks: &Blocks, files: &Files) -> Vec<String> {
+        let mut wrong = still_wrong(|| async { wrong_blocks(&self.blocks().await, blocks) }).await;
+        if !wrong.is_empty() {
+            return wrong;
+        }
+        wrong.extend(
+            still_wrong(|| async {
                 let rows = self.session.block_query().snapshot().await.expect("rows");
-                let rows: Blocks = rows
+                let rows = rows
                     .iter_blocks()
                     .map(|b| (b.id.to_string(), described(b)))
+                    .filter(|(id, _)| blocks.contains_key(id))
                     .collect();
-                wrong = blocks
-                    .iter()
-                    .filter(|(id, block)| rows.get(*id) != Some(block))
-                    .map(|(id, block)| format!("{id}: {:?}, not {block:?}", rows.get(id)))
-                    .collect();
-                if wrong.is_empty() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        match tokio::time::timeout(LIMIT, same).await {
-            Ok(()) => Ok(()),
-            Err(_) => Err(wrong.join("; ")),
-        }
+                wrong_blocks(&rows, blocks)
+            })
+            .await,
+        );
+        still_wrong(|| async { wrong_files(&self.files().await, files) }).await;
+        self.write_back_settled().await;
+        wrong.extend(wrong_files(&self.files().await, files));
+        // A late read of an old file takes blocks away again.
+        wrong.extend(wrong_blocks(&self.blocks().await, blocks));
+        wrong
     }
 
     /// Admitted at this call, before every later action.
@@ -387,9 +482,16 @@ async fn rig() -> Rig {
     ] {
         joiner.create(id, Some(PAGE)).await;
     }
+    joiner.create(QUIET_PAGE, None).await;
+    joiner.create("quiet-note", Some(QUIET_PAGE)).await;
     let owning = Joiner::of(owner.frontend.as_ref().expect("a frontend"));
     owning.create(OWNER_PAGE, None).await;
     owning.create(OWNER_NOTE, Some(OWNER_PAGE)).await;
+    for (device, own_note) in [(&joiner, "both-own"), (&owning, "both-owner")] {
+        device.create(BOTH_PAGE, None).await;
+        device.create(BOTH_NOTE, Some(BOTH_PAGE)).await;
+        device.create(own_note, Some(BOTH_PAGE)).await;
+    }
 
     let offer = owner
         .session
@@ -426,6 +528,46 @@ async fn rig() -> Rig {
         invite,
         open,
         _devices: (owner, bundle),
+    }
+}
+
+/// What a device holds: its own store, and the one that the join leaves.
+struct Whole {
+    own: (Blocks, Files),
+    joined: (Blocks, Files),
+}
+
+impl Whole {
+    async fn of(rig: &Rig) -> Self {
+        let joiner = &rig.joiner;
+        for (page, last) in [
+            (PAGE, "* join-file"),
+            (QUIET_PAGE, "* quiet-note"),
+            (BOTH_PAGE, "* both-own"),
+        ] {
+            joiner.page_file(page, last).await;
+        }
+        let owner = Joiner::of(rig._devices.0.frontend.as_ref().expect("a frontend"));
+        owner.page_file(OWNER_PAGE, "* owner-note").await;
+        owner.page_file(BOTH_PAGE, "* both-owner").await;
+        joiner.write_back_settled().await;
+        owner.write_back_settled().await;
+
+        let own = (joiner.blocks().await, joiner.files().await);
+        let mut blocks = owner.blocks().await;
+        blocks.extend(own.0.clone());
+        let files = joined_files(&own.1, &owner.files().await);
+        Self {
+            own,
+            joined: (blocks, files),
+        }
+    }
+
+    fn change(&mut self, id: &str, to: &str) {
+        for (blocks, files) in [&mut self.own, &mut self.joined] {
+            blocks.get_mut(&uri(id)).expect("the block").0 = to.to_string();
+            replace_line(files, &format!("* {id}"), &format!("* {to}"));
+        }
     }
 }
 
@@ -511,20 +653,34 @@ fn an_action_beside_a_join_ends_and_is_kept() {
 
 /// Every place of the exchange, so nothing is left to draw. A person types, and
 /// another program changes the page's file, while the exchange stands there.
+/// No file of the vault is lost or older then, nor after the next start.
 #[test]
 fn an_edit_inside_the_exchange_is_kept() {
-    let mut lost = Vec::new();
-    for place in SwapPlace::ALL {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        lost.extend(runtime.block_on(edits_lost_at(place)));
-    }
+    let lost: Vec<_> = SwapPlace::ALL
+        .into_iter()
+        .flat_map(|place| {
+            let runtime = || tokio::runtime::Runtime::new().expect("a runtime");
+            let first = runtime();
+            let (stopped, whole, mut lost) = first.block_on(edits_lost_at(place));
+            drop(first);
+            if lost.is_empty() {
+                runtime().block_on(async {
+                    let joiner = Joiner::of(&Arc::new(stopped.boot().await));
+                    let (blocks, files) = &whole.joined;
+                    lost = joiner.differs_from(blocks, files).await;
+                    lost.iter_mut().for_each(|l| *l = format!("restarted: {l}"));
+                });
+            }
+            lost.into_iter().map(move |l| format!("{place:?}: {l}"))
+        })
+        .collect();
     assert!(lost.is_empty(), "lost edits:\n{}", lost.join("\n"));
 }
 
-async fn edits_lost_at(place: SwapPlace) -> Vec<String> {
+async fn edits_lost_at(place: SwapPlace) -> (AfterStop, Whole, Vec<String>) {
     let rig = rig().await;
     let joiner = &rig.joiner;
-    joiner.page_file(PAGE, "* join-file").await;
+    let mut whole = Whole::of(&rig).await;
     let (reached, go_on) = joiner.pairing.hold_next_swap(place);
     rig.open.send_replace(true);
     let join = joiner.join(&rig.invite);
@@ -532,6 +688,9 @@ async fn edits_lost_at(place: SwapPlace) -> Vec<String> {
         .await
         .expect("the exchange comes to its place within 60 s")
         .expect("the exchange goes on to its place");
+
+    let held = wrong_files(&joiner.files().await, &whole.own.1);
+    assert!(held.is_empty(), "{place:?}: {}", held.join("; "));
 
     let edit = Action::Edit;
     let change = joiner.change_file().await;
@@ -553,108 +712,115 @@ async fn edits_lost_at(place: SwapPlace) -> Vec<String> {
     join.await.expect("the join's task").expect("the join");
     assert!(joiner.read_in(change, LIMIT).await, "{place:?}: not read");
 
-    let mut lost = Vec::new();
-    for (id, text) in [(edit.target(), "changed"), (IN_FILE, "changed in the file")] {
-        let seen = joiner.seen(id).await;
-        if seen != Some((text.to_string(), None)) {
-            lost.push(format!("{place:?}: `{id}` is {seen:?}, not `{text}`"));
-        }
-    }
-    if lost.is_empty() {
-        joiner.page_file(PAGE, "* changed\n").await;
-        joiner.page_file(PAGE, "* changed in the file").await;
-    }
-    lost
+    whole.change(edit.target(), "changed");
+    whole.change(IN_FILE, "changed in the file");
+    let (blocks, files) = &whole.joined;
+    let lost = joiner.differs_from(blocks, files).await;
+    (joiner.frontend.after_stop(), whole, lost)
 }
 
 /// Every place of the exchange, so nothing is left to draw. Holon stops there
-/// and starts again: the device holds its old store or the joined one, whole.
+/// and starts again: the device holds its old store or the joined one, whole,
+/// with a change that another program made to a file before the stop.
 #[test]
 fn a_stop_inside_the_exchange_leaves_one_whole_store() {
-    let broken: Vec<_> = SwapPlace::ALL
-        .into_iter()
-        .filter_map(|place| broken_after_stops(place, None).err())
-        .collect();
-    assert!(broken.is_empty(), "{}", broken.join("\n"));
+    let broken = SwapPlace::ALL.into_iter().filter_map(|place| {
+        let (stopped, whole) = stop_at(place);
+        let wrong = wrong_after(&stopped, &whole, None)?;
+        Some(format!("{place:?}, {wrong}"))
+    });
+    assert_none(broken);
 }
 
 /// The start after the first stop finishes the exchange, and Holon stops in
 /// that too. A stop at `Marked` leaves nothing to finish.
 #[test]
 fn a_second_stop_inside_the_repair_leaves_one_whole_store() {
-    let mut broken = Vec::new();
-    for place in SwapPlace::ALL {
-        for second in [SwapPlace::Reimported, SwapPlace::Recorded] {
-            if place != SwapPlace::Marked {
-                broken.extend(broken_after_stops(place, Some(second)).err());
-            }
-        }
-    }
+    let places = SwapPlace::ALL.into_iter().skip(1);
+    let broken = places.flat_map(|place| {
+        IN_BOOT.into_iter().filter_map(move |second| {
+            let (stopped, whole) = stop_at(place);
+            stop_in_boot(&stopped, second);
+            let wrong = wrong_after(&stopped, &whole, None)?;
+            Some(format!("{place:?}, then {second:?}, {wrong}"))
+        })
+    });
+    assert_none(broken);
+}
+
+/// The file sync of a start waits until the exchange is finished: a page that
+/// it reads before that is in the store twice.
+#[test]
+fn a_start_that_finishes_the_exchange_reads_no_file_before() {
+    let places = SwapPlace::ALL.into_iter().skip(1);
+    let broken = places.flat_map(|place| {
+        IN_BOOT.into_iter().filter_map(move |slow| {
+            let (stopped, whole) = stop_at(place);
+            let wrong = wrong_after(&stopped, &whole, Some(slow))?;
+            Some(format!("{place:?}, slow at {slow:?}, {wrong}"))
+        })
+    });
+    assert_none(broken);
+}
+
+fn assert_none(broken: impl Iterator<Item = String>) {
+    // Printed at once: each red place costs `LIMIT`, and the runner has its
+    // own.
+    let broken: Vec<_> = broken.inspect(|b| eprintln!("{b}")).collect();
     assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
 
-fn broken_after_stops(place: SwapPlace, second: Option<SwapPlace>) -> Result<(), String> {
-    let runtime = || tokio::runtime::Runtime::new().expect("a runtime");
-    let within = Duration::from_secs(60);
+/// The places that a start comes to when it finishes an exchange.
+const IN_BOOT: [SwapPlace; 3] = [
+    SwapPlace::Planned,
+    SwapPlace::Reimported,
+    SwapPlace::Recorded,
+];
 
-    let first = runtime();
-    let (stopped, go_on, own, joined) = first.block_on(async {
+fn stop_at(place: SwapPlace) -> (AfterStop, Whole) {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let (stopped, go_on, whole) = runtime.block_on(async {
         let rig = rig().await;
         let joiner = &rig.joiner;
-        joiner.page_file(PAGE, "* join-file").await;
-        let own = joiner.blocks().await;
-        let owner = rig._devices.0.frontend.as_ref().expect("a frontend");
-        let mut joined = Joiner::of(owner).blocks().await;
-        joined.extend(own.clone());
+        let mut whole = Whole::of(&rig).await;
 
         let (reached, go_on) = joiner.pairing.hold_next_swap(place);
         rig.open.send_replace(true);
         let _join = joiner.join(&rig.invite);
-        tokio::time::timeout(within, reached)
+        tokio::time::timeout(Duration::from_secs(60), reached)
             .await
             .expect("the exchange comes to its place within 60 s")
             .expect("the exchange goes on to its place");
-        (joiner.frontend.after_stop(), go_on, own, joined)
+        joiner.change_file().await;
+        whole.change(IN_FILE, "changed in the file");
+        (joiner.frontend.after_stop(), go_on, whole)
     });
-    drop(first);
+    drop(runtime);
     assert!(go_on.send(()).is_err(), "{place:?}: the exchange went on");
+    (stopped, whole)
+}
 
-    if let Some(second) = second {
-        stop_in_boot(&stopped, second);
-    }
-
-    let last = runtime();
-    last.block_on(async {
-        let frontend = Arc::new(stopped.boot().await);
-        let joiner = Joiner::of(&frontend);
-        let whole = if joiner.paired() { &joined } else { &own };
-        let after = joiner.blocks().await;
-        let mut wrong: Vec<_> = whole
-            .iter()
-            .filter(|(id, block)| after.get(*id) != Some(block))
-            .map(|(id, block)| format!("{id} is {:?}, not {block:?}", after.get(id)))
-            .collect();
-        wrong.extend(
-            after
-                .keys()
-                .filter(|id| !whole.contains_key(*id))
-                .map(|id| format!("{id} is new")),
-        );
-        if wrong.is_empty() {
-            wrong.extend(joiner.rows_show(whole).await.err());
-        }
-        if wrong.is_empty() {
-            joiner.page_file(PAGE, "* join-file").await;
-            if joiner.paired() {
-                joiner.page_file(OWNER_PAGE, "* owner-note").await;
+/// What the next start gets wrong; it stands for a moment at `slow`.
+fn wrong_after(stopped: &AfterStop, whole: &Whole, slow: Option<SwapPlace>) -> Option<String> {
+    let hold = slow.map(hold_next_boot);
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    runtime.block_on(async {
+        let (frontend, ()) = tokio::join!(Box::pin(stopped.boot()), async {
+            if let Some((reached, go_on)) = hold {
+                reached.await.expect("the start goes on to its place");
+                // Longer than the first scan of this small vault takes.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                go_on.send(()).expect("the start waits");
             }
-            return Ok(());
-        }
-        Err(format!(
-            "{place:?}, then {second:?}, paired {}: {}",
-            joiner.paired(),
-            wrong.join("; ")
-        ))
+        });
+        let joiner = Joiner::of(&Arc::new(frontend));
+        let (blocks, files) = if joiner.paired() {
+            &whole.joined
+        } else {
+            &whole.own
+        };
+        let wrong = joiner.differs_from(blocks, files).await;
+        (!wrong.is_empty()).then(|| format!("paired {}: {}", joiner.paired(), wrong.join("; ")))
     })
 }
 
