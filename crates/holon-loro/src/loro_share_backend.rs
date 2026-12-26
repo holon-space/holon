@@ -6694,6 +6694,8 @@ mod tests {
         rows: std::sync::Mutex<HashMap<String, StorageEntity>>,
         /// Every batch fails while this is set.
         batches_fail: std::sync::atomic::AtomicBool,
+        /// The next batch stops here before it writes.
+        next_batch: std::sync::Mutex<Option<Arc<crate::iroh_advertiser::holds::HoldPoint>>>,
     }
 
     impl RecordingSqlOps {
@@ -6757,6 +6759,10 @@ mod tests {
             operations: Vec<holon_core::BatchOp>,
             _: crate::event_bus::EventOrigin,
         ) -> Result<Vec<OperationResult>> {
+            let hold = self.next_batch.lock().unwrap().take();
+            if let Some(hold) = hold {
+                hold.pass().await;
+            }
             if self.batches_fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(err("planted: the store takes no batch"));
             }

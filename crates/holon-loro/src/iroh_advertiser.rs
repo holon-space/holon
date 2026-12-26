@@ -1445,7 +1445,7 @@ pub(crate) mod holds {
     }
 
     impl HoldPoint {
-        fn new() -> Arc<Self> {
+        pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 reached: watch::channel(false).0,
                 released: watch::channel(false).0,
@@ -1464,7 +1464,7 @@ pub(crate) mod holds {
             self.released.send_replace(true);
         }
 
-        async fn pass(&self) {
+        pub(crate) async fn pass(&self) {
             self.reached.send_replace(true);
             self.released
                 .subscribe()

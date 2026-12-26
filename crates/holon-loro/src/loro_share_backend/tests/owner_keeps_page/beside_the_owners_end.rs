@@ -6,6 +6,7 @@ use super::*;
 use crate::device_pairing_op::DevicePairing;
 use crate::device_pairing_op::DevicePairingOperations;
 use crate::device_pairing_op::unreached_pairing_parts::UnreachedParts;
+use crate::iroh_advertiser::holds::HoldPoint;
 use crate::iroh_advertiser::holds::arm_share_lookup;
 use crate::join_at_start::AtStart;
 use crate::join_at_start::finish_ready_join;
@@ -96,20 +97,26 @@ fn a_guest_who_unshares_loses_the_page_and_the_owner_keeps_sharing_it() {
 }
 
 /// A pass over all rows of the guest's device read the shares and the rows when
-/// the guest leaves. The whole end runs before the pass goes on.
-async fn a_guest_leaves_in_the_middle_of_a_pass(page: DrawnPage) -> CaseResult {
+/// the guest leaves. The whole end runs before the pass goes on. With `again`
+/// the guest joins once more before that pass writes.
+async fn a_guest_leaves_in_the_middle_of_a_pass(page: DrawnPage, again: bool) -> CaseResult {
     let share = OwnedShare::start(&page, false).await?;
     let projection = Arc::new(MainRows::default());
     let (guest, sql, dir) = make_backend_with_sql_and_projection(Some(projection.clone()));
     projection.attach(&guest, &sql, &dir).await;
     seed_page(&guest, "root-b", None, "Root B").await;
-    guest
-        .accept_shared_subtree("block:root-b", holon_api::Secret::new(share.ticket.clone()))
-        .await
-        .map_err(|e| format!("accept: {e:#}"))?;
-    guest
-        .wait_for_workers_idle(SettleScope::IncludingSync)
-        .await;
+    let join = || async {
+        let ticket = holon_api::Secret::new(share.ticket.clone());
+        guest
+            .accept_shared_subtree("block:root-b", ticket)
+            .await
+            .map_err(|e| format!("accept: {e:#}"))?;
+        guest
+            .wait_for_workers_idle(SettleScope::IncludingSync)
+            .await;
+        CaseResult::Ok(())
+    };
+    join().await?;
     let read_rows = || async {
         holon_core::SinkReader::read_blocks(sql.as_ref())
             .await
@@ -134,15 +141,33 @@ async fn a_guest_leaves_in_the_middle_of_a_pass(page: DrawnPage) -> CaseResult {
     let pass = tokio::spawn(async move { passing.projection().flush().await });
     within("the pass has read the rows", asks.reached()).await?;
     let left = within("the guest's end", guest.unshare(&handle)).await;
+    let writes = HoldPoint::new();
+    if again {
+        *sql.next_batch.lock().unwrap() = Some(writes.clone());
+    }
     asks.release();
     left?.map_err(|e| format!("the guest's unshare: {e:#}"))?;
+    let mut page_rows = HashMap::new();
+    if again {
+        within("the pass is about to write", writes.reached()).await?;
+        let joined = within("the guest joins again", join()).await;
+        let held = authority_of(&guest).await.snapshot_blocks().await;
+        page_rows = read_rows().await?;
+        page_rows.retain(|id, _| !held.contains_key(id));
+        writes.release();
+        joined??;
+        if !page_rows.contains_key(&format!("block:{ROOT_LINE}")) {
+            return Err("the guest who joined again has no row of the page".into());
+        }
+    }
     within("the pass", pass)
         .await?
         .expect("the pass does not panic")
         .map_err(|e| format!("the pass: {e:#}"))?;
 
     for when in ["the pass that the end met", "the next pass"] {
-        let held = authority_of(&guest).await.snapshot_blocks().await;
+        let mut held = authority_of(&guest).await.snapshot_blocks().await;
+        held.extend(page_rows.clone());
         if !held.contains_key("block:own-line") {
             return Err(format!("after {when} the guest's own line is gone"));
         }
@@ -169,7 +194,15 @@ async fn a_guest_leaves_in_the_middle_of_a_pass(page: DrawnPage) -> CaseResult {
 #[test]
 #[serial_test::serial]
 fn a_guest_who_leaves_in_the_middle_of_a_pass_keeps_only_the_own_rows() {
-    on_drawn_pages(a_guest_leaves_in_the_middle_of_a_pass);
+    on_drawn_pages(|page| a_guest_leaves_in_the_middle_of_a_pass(page, false));
+}
+
+/// A guest who leaves and joins again inside one pass over all rows has the
+/// rows of the page after it.
+#[test]
+#[serial_test::serial]
+fn a_guest_who_joins_again_in_the_middle_of_a_pass_keeps_the_rows_of_the_page() {
+    on_drawn_pages(|page| a_guest_leaves_in_the_middle_of_a_pass(page, true));
 }
 
 const TYPED_LINE: &str = "typed";
