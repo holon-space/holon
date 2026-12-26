@@ -33,6 +33,7 @@ use holon_pbt_core::capabilities::SutAppLifecycle;
 use holon_pbt_core::capabilities::SutBackend;
 use holon_pbt_core::capabilities::SutClockAdvance;
 use holon_pbt_core::capabilities::SutFsWrites;
+use holon_pbt_core::capabilities::SutOrderKeys;
 
 use super::PAIR_ACCEPT_OP;
 use super::PAIR_SETTLE;
@@ -41,7 +42,7 @@ use super::dispatch_pairing_op;
 use super::drive_to_sync_fixpoint;
 use super::duplicate_ids;
 use super::layout_subtree;
-use super::mint_pairing_invite;
+use super::mint_pairing_invite_of;
 use super::rt;
 use super::run_production_pairing;
 
@@ -446,9 +447,9 @@ async fn trace(name: &str, after: &str, handle: &TwoInstanceHandle, expected: &E
 /// Boot one more device, pair it with the owner and report what it does not
 /// hold as the owner does. The caller keeps the device running.
 async fn pair_new_device(
-    handle: &Arc<TwoInstanceHandle>,
+    owner: &WideHandle,
     ref_state: &ReferenceState,
-    expected: &Expected,
+    blocks: &BTreeSet<String>,
 ) -> (ComposedSut, Vec<String>) {
     let bundle = compose_sut_seeded_with_peer_id(
         &set_for_wiring(&ref_state.harness.wiring),
@@ -459,15 +460,7 @@ async fn pair_new_device(
     )
     .await;
     let side = WideHandle::from_bundle(&bundle);
-    dispatch_pairing_op(
-        handle.owner(),
-        "owner",
-        "pair_cancel",
-        holon_api::StorageEntity::new(),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("withdrawing the offer of the first pairing: {e:#}"));
-    let invite = mint_pairing_invite(handle, "write")
+    let invite = mint_pairing_invite_of(owner, "write")
         .await
         .unwrap_or_else(|e| panic!("the owner offers no second pairing: {e}"));
     let params = [("invite".into(), holon_api::Value::String(invite))]
@@ -477,12 +470,12 @@ async fn pair_new_device(
     if let Err(e) = dispatch_pairing_op(&side, "new device", PAIR_ACCEPT_OP, params).await {
         broken.push(format!("NEW DEVICE: the pairing failed: {e:#}"));
     }
-    for side in [handle.owner(), &side] {
+    for side in [owner, &side] {
         converge_handle(side, PAIR_SETTLE).await;
     }
-    let ids: BTreeSet<String> = expected.blocks.keys().cloned().collect();
     let new_device = side.frontend().expect("the new device boots a frontend");
-    let [owner, new] = [device(handle, true), new_device].map(|device| kept(device, &ids));
+    let owner = owner.frontend().expect("the owner boots a frontend");
+    let [owner, new] = [owner, new_device].map(|device| kept(device, blocks));
     let (owner, new) = (owner.await, new.await);
     for what in owner.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
         let (owner, new) = (owner.get(what), new.get(what));
@@ -490,7 +483,7 @@ async fn pair_new_device(
             && [owner, new]
                 .iter()
                 .flatten()
-                .any(|text| names_one(what, text, &ids))
+                .any(|text| names_one(what, text, blocks))
         {
             broken.push(format!(
                 "NEW DEVICE: {what} is {owner:?} on the owner and {new:?} there"
@@ -618,7 +611,19 @@ fn measure(
                     expected.new_days.clear();
                 }
                 NewDevice => {
-                    let (new_device, lost) = pair_new_device(&handle, &ref_state, &expected).await;
+                    dispatch_pairing_op(
+                        handle.owner(),
+                        "owner",
+                        "pair_cancel",
+                        holon_api::StorageEntity::new(),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("withdrawing the offer of the first pairing: {e:#}")
+                    });
+                    let blocks = expected.blocks.keys().cloned().collect();
+                    let (new_device, lost) =
+                        pair_new_device(handle.owner(), &ref_state, &blocks).await;
                     new_devices.push(new_device);
                     broken.extend(lost);
                 }
@@ -1024,4 +1029,207 @@ fn ten_days_apart_in_a_row_hold_every_entry() {
         ]);
     }
     run("ten-days-apart", &[], &after);
+}
+
+/// Two vaults that an older build stopped in order after some restarts, one per
+/// row of the doubled day. Its tied sort keys had put `tea with Grace` before
+/// the entry of the other device's node.
+const OLDER_STORES: &[u8] = include_bytes!("../fixtures/stores_with_a_doubled_day.tar.xz");
+
+/// What each device of the older pair wrote on the doubled day.
+const OLDER_ENTRIES: [(&str, &str); 4] = [
+    (OWNER_LINE, "tea with Grace"),
+    ("block:1709-owner-late", "evening walk"),
+    (RECEIVER_LINE, "train at nine"),
+    ("block:1709-receiver-late", "bought stamps"),
+];
+
+/// Unpack [`OLDER_STORES`] below `to`.
+fn unpack_older_stores(to: &std::path::Path) {
+    let packed = to.join("stores.tar.xz");
+    std::fs::write(&packed, OLDER_STORES).expect("write the packed stores");
+    let tar = std::process::Command::new("tar")
+        .arg("-xJf")
+        .arg(&packed)
+        .arg("-C")
+        .arg(to)
+        .output()
+        .expect("run tar");
+    assert!(tar.status.success(), "tar: {tar:?}");
+}
+
+/// The entries of the day in the order of their first place in `file`.
+fn order_in(file: &str) -> Vec<&'static str> {
+    let mut found: Vec<_> = OLDER_ENTRIES
+        .iter()
+        .filter_map(|(id, text)| Some((file.find(text)?, *id)))
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The ids below `day` in the order of `block.sort_key`, then of the id.
+async fn listed(device: &HeadlessFrontendComponent, day: &str) -> Vec<(String, String)> {
+    let keys: BTreeMap<_, _> = device.live_block_order_keys().await.into_iter().collect();
+    let mut rows: Vec<(String, String)> = device
+        .block_raw_snapshot()
+        .await
+        .into_iter()
+        .filter(|block| block.parent_id.as_str() == day)
+        .map(|block| (keys[&block.id].clone(), block.id.to_string()))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// A vault that an older build left with a doubled day opens, and opens again.
+/// Fixed cases: only the older build can write such a store.
+#[test]
+fn a_store_of_an_older_build_keeps_its_doubled_day() {
+    let rt = rt();
+    let ref_state = wide_e2e_ref();
+    let stores = tempfile::tempdir().expect("a folder for the stores");
+    unpack_older_stores(stores.path());
+    let mut broken = Vec::new();
+    for (row, peer, expected) in [
+        (
+            "owners_row",
+            OWNER_PEER_ID,
+            [
+                OWNER_LINE,
+                "block:1709-owner-late",
+                "block:1709-receiver-late",
+                RECEIVER_LINE,
+            ],
+        ),
+        (
+            "receivers_row",
+            RECEIVER_PEER_ID,
+            [
+                RECEIVER_LINE,
+                "block:1709-receiver-late",
+                "block:1709-owner-late",
+                OWNER_LINE,
+            ],
+        ),
+    ] {
+        let lost = rt.block_on(open_older_store(
+            row,
+            &stores.path().join(row),
+            peer,
+            &expected,
+            &ref_state,
+        ));
+        broken.extend(lost.into_iter().map(|line| format!("{row}: {line}")));
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+/// Start twice over the store `saved` and report the laws that broke. The first
+/// start may change the order of the day once, to `expected`.
+async fn open_older_store(
+    name: &str,
+    saved: &std::path::Path,
+    peer: u64,
+    expected: &[&str],
+    ref_state: &ReferenceState,
+) -> Vec<String> {
+    let bundle = compose_sut_seeded_with_peer_id(
+        &set_for_wiring(&ref_state.harness.wiring),
+        &IdResolver::default(),
+        &[],
+        &[],
+        peer,
+    )
+    .await;
+    let device = bundle
+        .frontend
+        .clone()
+        .expect("the device boots a frontend");
+    drop(bundle);
+    let date = device.advance_clock_days(1).await;
+    let day = day_page(&date);
+    let day_file = format!("Journals/{date}.org");
+    let mut ids: BTreeSet<String> = OLDER_ENTRIES.map(|(id, _)| id.to_string()).into();
+    ids.extend([TRIPS.to_string(), day.clone()]);
+    let older = std::fs::read_to_string(saved.join("vault").join(&day_file))
+        .expect("the older store has the day file");
+    assert_ne!(
+        order_in(&older),
+        expected,
+        "{name}: the store must hold the older order"
+    );
+
+    let mut broken = Vec::new();
+    let mut starts = Vec::new();
+    for start in ["the first start", "the second start"] {
+        let writes = |(root, targets): (String, Vec<String>)| {
+            let file = format!("{root}/{day_file}");
+            targets.into_iter().filter(|path| *path == file).count()
+        };
+        let before = writes(device.vault_write_targets().await);
+        // One write of the first start is the harness's, which lays the file.
+        let allowed = if starts.is_empty() {
+            device.reboot_over(saved).await;
+            2
+        } else {
+            SutAppLifecycle::reboot(&*device).await;
+            0
+        };
+        converge_handle(&WideHandle::of_frontend(device.clone()), PAIR_SETTLE).await;
+        let written = writes(device.vault_write_targets().await) - before;
+        if written > allowed {
+            broken.push(format!(
+                "{start} wrote the day file {written} times, not {allowed}"
+            ));
+        }
+
+        let state = kept(&device, &ids).await;
+        let rows = listed(&device, &day).await;
+        eprintln!("MEASURE {name} {start}: {written} writes of the day file, rows {rows:?}");
+        for (what, text) in &state {
+            if names_one(what, text, &ids) && what != "row block:journals" {
+                eprintln!("MEASURE {name} {start}: {what} {text:?}");
+            }
+        }
+        let keys: BTreeSet<&String> = rows.iter().map(|(key, _)| key).collect();
+        if keys.len() != rows.len() {
+            broken.push(format!("{start}: two entries share a sort key: {rows:?}"));
+        }
+        let order: Vec<&str> = rows.iter().map(|(_, id)| id.as_str()).collect();
+        if order != expected {
+            broken.push(format!("{start}: the rows are {order:?}"));
+        }
+        let file = state
+            .get(&format!("file {day_file}"))
+            .cloned()
+            .unwrap_or_default();
+        for (id, text) in OLDER_ENTRIES {
+            let row = state.get(&format!("row {id}"));
+            if row != Some(&format!("under {day}: {text:?}")) {
+                broken.push(format!("{start}: the row of `{id}` is {row:?}"));
+            }
+            let holding = state
+                .iter()
+                .filter(|(what, body)| what.starts_with("file") && body.contains(text))
+                .count();
+            if holding != 1 || file.matches(text).count() != 1 {
+                broken.push(format!(
+                    "{start}: {text:?} stands in {holding} files, day file {file:?}"
+                ));
+            }
+        }
+        let in_file = order_in(&file);
+        if in_file != expected {
+            broken.push(format!("{start}: the file has {in_file:?}"));
+        }
+        starts.push((state, rows));
+    }
+    if starts[0] != starts[1] {
+        broken.push(format!(
+            "the second start changed {:?} to {:?}",
+            starts[0], starts[1]
+        ));
+    }
+    broken
 }

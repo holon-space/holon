@@ -2096,12 +2096,19 @@ async fn mint_pairing_invite(
     >,
     capability: &str,
 ) -> Result<String, String> {
+    mint_pairing_invite_of(handle.owner(), capability).await
+}
+
+async fn mint_pairing_invite_of(
+    owner: &holon_integration_tests::pbt::composed::wide_e2e::WideHandle,
+    capability: &str,
+) -> Result<String, String> {
     let mut params = holon_api::StorageEntity::new();
     params.insert(
         "capability".into(),
         holon_api::Value::String(capability.into()),
     );
-    match dispatch_pairing_op(handle.owner(), "owner", PAIR_OFFER_OP, params).await {
+    match dispatch_pairing_op(owner, "owner", PAIR_OFFER_OP, params).await {
         Ok(outcome) => match outcome.response {
             Some(v) => invite_from_response(&v),
             None => Err(format!("`{PAIR_OFFER_OP}` returned no response payload")),
