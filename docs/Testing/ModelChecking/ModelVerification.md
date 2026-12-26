@@ -215,7 +215,8 @@ node (a carrier) per device. The designs and their configs:
 
 - `BlockCarriers_today.cfg`: the import is the notify path, and a delete
   removes only the smallest carrier. TLC finds the deleted block live again
-  with the other device's content, and two carriers at quiescence.
+  with the other device's content, and two carriers at quiescence. The code
+  imports this way, but a delete removes every carrier.
 - `BlockCarriers_fixed.cfg`: `RemoteMerge(batch)` applies a batch, stamps the
   frontier, and enables `CarrierMerge(id)` for each id of its delta.
   `CarrierMerge` is a separate step that folds the extra carriers into the
