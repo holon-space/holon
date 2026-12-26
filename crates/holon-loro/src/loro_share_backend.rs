@@ -3974,6 +3974,8 @@ fn block_uri_from_bare(stored: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod owner_keeps_page;
+
     use holon_core::TreeDelete;
     use tempfile::TempDir;
 
@@ -4519,23 +4521,22 @@ mod tests {
         content: &str,
     ) {
         let collab = backend.global_doc().await.unwrap();
-        // ALLOW(loro_doc_escape): single-threaded test assertion; no concurrent
-        // writer exists to observe.
-        let doc_arc = collab.doc();
-        let doc = &*doc_arc;
-        let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
-        let parent_tid = parent_stable_id.map(|pid| {
-            let parent_uri = EntityUri::block(pid);
-            find_tree_id_by_stable_id(doc, &parent_uri)
-                .unwrap_or_else(|| panic!("parent {pid} not found"))
-        });
-        let node = tree.create(parent_tid).unwrap();
-        let meta = tree.get_meta(node).unwrap();
-        meta.insert(STABLE_ID, loro::LoroValue::from(stable_id))
+        collab
+            .with_write(WriteOrigin::BlockOps, |txn| {
+                let doc = txn.doc();
+                let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+                let parent_tid = parent_stable_id.map(|pid| {
+                    find_tree_id_by_stable_id(doc, &EntityUri::block(pid))
+                        .unwrap_or_else(|| panic!("parent {pid} not found"))
+                });
+                let node = tree.create(parent_tid)?;
+                let meta = tree.get_meta(node)?;
+                meta.insert(STABLE_ID, loro::LoroValue::from(stable_id))?;
+                let text: loro::LoroText = meta.ensure_mergeable_text("content_raw")?;
+                text.insert(0, content)?;
+                Ok(())
+            })
             .unwrap();
-        let text: loro::LoroText = meta.ensure_mergeable_text("content_raw").unwrap();
-        text.insert(0, content).unwrap();
-        doc.commit();
     }
 
     /// Like [`seed_block`], but tags the node as a `Page` (writes the `tags`
@@ -4549,18 +4550,17 @@ mod tests {
     ) {
         seed_block(backend, stable_id, parent_stable_id, content).await;
         let collab = backend.global_doc().await.unwrap();
-        // ALLOW(loro_doc_escape): single-threaded test assertion; no concurrent
-        // writer exists to observe.
-        let doc_arc = collab.doc();
-        let doc = &*doc_arc;
-        let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
-        let uri = EntityUri::block(stable_id);
-        let tid = find_tree_id_by_stable_id(doc, &uri).unwrap();
-        let meta = tree.get_meta(tid).unwrap();
-        let tags_json = serde_json::to_string(&[holon_api::block::PAGE_TAG]).unwrap();
-        meta.insert("tags", loro::LoroValue::from(tags_json.as_str()))
+        collab
+            .with_write(WriteOrigin::BlockOps, |txn| {
+                let doc = txn.doc();
+                let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+                let tid = find_tree_id_by_stable_id(doc, &EntityUri::block(stable_id)).unwrap();
+                let tags_json = serde_json::to_string(&[holon_api::block::PAGE_TAG])?;
+                tree.get_meta(tid)?
+                    .insert("tags", loro::LoroValue::from(tags_json.as_str()))?;
+                Ok(())
+            })
             .unwrap();
-        doc.commit();
     }
 
     async fn read_text(backend: &LoroShareBackend, stable_id: &str) -> Option<String> {
@@ -6634,7 +6634,9 @@ mod tests {
                 // create is an UPSERT; update / set_field merge the written
                 // columns into the row, as an SQL UPDATE does.
                 _ => {
-                    rows.entry(id).or_default().extend(params);
+                    let row = rows.entry(id).or_default();
+                    row.extend(params);
+                    row.retain(|_, value| !value.is_removed());
                 }
             }
         }

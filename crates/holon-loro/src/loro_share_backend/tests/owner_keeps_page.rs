@@ -1,0 +1,1225 @@
+//! An owner who stops a share keeps the page.
+//!
+//! The generators, the raw view of a document and the two-device rig live
+//! here once, for every property about the end of an owner's share.
+
+use std::collections::BTreeMap;
+
+use holon_api::BlockContent;
+use holon_api::BlockEdges;
+use holon_api::InlineMark;
+use holon_api::MarkSpan;
+use holon_api::SourceBlock;
+use holon_api::repository::CoreOperations;
+use loro::Container;
+use loro::ContainerTrait;
+use loro::LoroValue;
+use proptest::prelude::*;
+
+use super::*;
+use crate::loro_document::LoroDocument;
+
+type CaseResult = std::result::Result<(), String>;
+
+// ---- What a case draws ----
+
+/// One of the lines that the page has when the pick is used.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pick(usize);
+
+impl Pick {
+    fn index(self, len: usize) -> usize {
+        self.0 % len
+    }
+
+    fn get<T>(self, from: &[T]) -> &T {
+        &from[self.index(from.len())]
+    }
+}
+
+fn drawn_pick() -> impl Strategy<Value = Pick> {
+    (0usize..64).prop_map(Pick)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DrawnLine {
+    /// Which of the lines before it is its parent.
+    parent: Pick,
+    content: BlockContent,
+    properties: HashMap<String, Value>,
+    edges: BlockEdges,
+    times: (i64, i64),
+    /// List containers under the line, a kind that no writer uses today.
+    lists: bool,
+    /// The line holds the share's mark as a property, as after an ingest of
+    /// the page's file.
+    marked_as_shared: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DrawnPage {
+    kind: SharedKind,
+    root: DrawnLine,
+    lines: Vec<DrawnLine>,
+    brothers_before: usize,
+    brothers_after: usize,
+    /// A block that hangs under a plain block when it is shared.
+    under_plain_block: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Who {
+    Owner,
+    Guest,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Edit {
+    Write {
+        line: Pick,
+        content: BlockContent,
+    },
+    Add {
+        parent: Pick,
+        line: DrawnLine,
+    },
+    Move {
+        line: Pick,
+        parent: Pick,
+        after: Option<Pick>,
+    },
+    Delete {
+        line: Pick,
+    },
+    /// Removes every property of a line.
+    DropProperties {
+        line: Pick,
+    },
+    /// The owner moves the page among its brothers.
+    PlacePage {
+        after: Option<Pick>,
+    },
+    /// The owner writes a new brother of the page.
+    AddBrother {
+        after: Option<Pick>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SharedLife {
+    page: DrawnPage,
+    edits: Vec<(Who, Edit)>,
+    /// The owner ends the share while the rows wait for the last edits.
+    ends_at_once: bool,
+}
+
+fn drawn_words() -> impl Strategy<Value = String> {
+    proptest::string::string_regex("[a-zé🍳]{1,6}( [a-zü]{1,5}){0,2}").unwrap()
+}
+
+fn marked(text: String, from: Pick, to: Pick, mark: InlineMark) -> BlockContent {
+    let len = text.chars().count();
+    let (a, b) = (from.index(len), to.index(len));
+    let marks = vec![MarkSpan::new(a.min(b), a.max(b) + 1, mark)];
+    BlockContent::RichText { text, marks }
+}
+
+pub(super) fn drawn_content() -> impl Strategy<Value = BlockContent> {
+    let mark = prop_oneof![
+        Just(InlineMark::Bold),
+        Just(InlineMark::Code),
+        "[a-z]{1,5}".prop_map(|name| InlineMark::Link {
+            target: holon_api::inline_mark::EntityRef::External {
+                url: format!("https://example.invalid/{name}"),
+            },
+            label: name,
+        }),
+    ];
+    prop_oneof![
+        1 => Just(BlockContent::Text { raw: String::new() }),
+        3 => drawn_words().prop_map(|raw| BlockContent::Text { raw }),
+        4 => (drawn_words(), drawn_pick(), drawn_pick(), mark)
+            .prop_map(|(text, from, to, mark)| marked(text, from, to, mark)),
+        2 => (drawn_words(), proptest::option::of("[a-z]{1,5}")).prop_map(|(source, name)| {
+            BlockContent::Source(SourceBlock {
+                language: Some("python".into()),
+                source: format!("{source}\n  print(1)"),
+                name,
+                header_args: HashMap::from([("results".into(), Value::String("table".into()))]),
+            })
+        }),
+        1 => "[a-z]{1,5}".prop_map(|n| BlockContent::Image { path: format!("attachments/{n}.png") }),
+    ]
+}
+
+fn drawn_edges() -> impl Strategy<Value = BlockEdges> {
+    let targets =
+        || proptest::collection::vec("[a-z]{1,4}".prop_map(|t| EntityUri::block(&t)), 0..3);
+    (
+        proptest::sample::subsequence(vec!["decision", "two_words"], 0..=2),
+        targets(),
+        targets(),
+        targets(),
+    )
+        .prop_map(
+            |(tags, requires, advice_suppressed, contributes_to)| BlockEdges {
+                tags: holon_api::Tags::from_tag_iter(tags.into_iter().map(str::to_string)),
+                requires,
+                advice_suppressed,
+                contributes_to,
+            },
+        )
+}
+
+pub(super) fn drawn_line() -> impl Strategy<Value = DrawnLine> {
+    let property = prop_oneof![
+        Just((
+            "_drawer_order".to_string(),
+            Value::String("effort,note".into())
+        )),
+        Just(("empty".to_string(), Value::String(String::new()))),
+        Just(("note".to_string(), Value::String("one\ntwo".into()))),
+        (1i64..9).prop_map(|n| ("effort".to_string(), Value::Integer(n))),
+    ];
+    (
+        drawn_pick(),
+        drawn_content(),
+        proptest::collection::vec(property, 0..4),
+        drawn_edges(),
+        (1i64..1_000_000, 1i64..1_000_000),
+        proptest::bool::weighted(0.2),
+        proptest::bool::weighted(0.2),
+    )
+        .prop_map(
+            |(parent, content, properties, edges, times, lists, marked_as_shared)| DrawnLine {
+                parent,
+                content,
+                properties: properties.into_iter().collect(),
+                edges,
+                times,
+                lists,
+                marked_as_shared,
+            },
+        )
+}
+
+pub(super) fn drawn_page() -> impl Strategy<Value = DrawnPage> {
+    (
+        prop_oneof![Just(SharedKind::Page), Just(SharedKind::Block)],
+        drawn_line(),
+        proptest::collection::vec(drawn_line(), 0..12),
+        0usize..3,
+        0usize..3,
+        any::<bool>(),
+    )
+        .prop_map(
+            |(kind, mut root, lines, brothers_before, brothers_after, plain)| {
+                let under_plain_block = plain && matches!(kind, SharedKind::Block);
+                if matches!(kind, SharedKind::Page) {
+                    root.content = BlockContent::Text {
+                        raw: "Recipes é".into(),
+                    };
+                    let tags = root.edges.tags.to_vec();
+                    root.edges.tags = holon_api::Tags::from_tag_iter(
+                        tags.into_iter()
+                            .chain([holon_api::block::PAGE_TAG.to_string()]),
+                    );
+                }
+                DrawnPage {
+                    kind,
+                    root,
+                    lines,
+                    brothers_before,
+                    brothers_after,
+                    under_plain_block,
+                }
+            },
+        )
+}
+
+fn drawn_edit() -> impl Strategy<Value = Edit> {
+    let index = drawn_pick;
+    prop_oneof![
+        3 => (index(), drawn_content()).prop_map(|(line, content)| Edit::Write { line, content }),
+        2 => (index(), drawn_line()).prop_map(|(parent, line)| Edit::Add { parent, line }),
+        3 => (index(), index(), proptest::option::of(index()))
+            .prop_map(|(line, parent, after)| Edit::Move { line, parent, after }),
+        1 => index().prop_map(|line| Edit::Delete { line }),
+        1 => index().prop_map(|line| Edit::DropProperties { line }),
+    ]
+}
+
+/// An edit beside the shared page, where only its owner sees it.
+fn drawn_edit_beside() -> impl Strategy<Value = Edit> {
+    let after = || proptest::option::of(drawn_pick());
+    prop_oneof![
+        after().prop_map(|after| Edit::PlacePage { after }),
+        after().prop_map(|after| Edit::AddBrother { after }),
+    ]
+}
+
+fn shared_life() -> impl Strategy<Value = SharedLife> {
+    let who = prop_oneof![Just(Who::Owner), Just(Who::Guest)];
+    let edit = prop_oneof![
+        3 => (who, drawn_edit()),
+        1 => (Just(Who::Owner), drawn_edit_beside()),
+    ];
+    (
+        drawn_page(),
+        proptest::collection::vec(edit, 0..6),
+        any::<bool>(),
+    )
+        .prop_map(|(page, edits, ends_at_once)| SharedLife {
+            page,
+            edits,
+            ends_at_once,
+        })
+}
+
+// ---- The raw view of a document ----
+
+/// A line as the document holds it: every key of its `meta` by the kind of
+/// its container, read without the block model, which drops times and empty
+/// values.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RawLine {
+    id: String,
+    meta: BTreeMap<String, RawValue>,
+    children: Vec<RawLine>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum RawValue {
+    Plain(LoroValue),
+    Text(ChildKind, String),
+    Map(ChildKind, BTreeMap<String, RawValue>),
+    List(Vec<LoroValue>),
+    MovableList(Vec<LoroValue>),
+}
+
+/// Whether two devices that make the child at the same time get one child.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ChildKind {
+    Mergeable,
+    Own,
+}
+
+fn child_kind(id: loro::ContainerID) -> ChildKind {
+    match id {
+        loro::ContainerID::Root { .. } => ChildKind::Mergeable,
+        loro::ContainerID::Normal { .. } => ChildKind::Own,
+    }
+}
+
+fn raw_map(map: &loro::LoroMap) -> BTreeMap<String, RawValue> {
+    map.keys()
+        .map(|key| {
+            let value = match map.get(&key).expect("a key that `keys` names") {
+                loro::ValueOrContainer::Value(v) => RawValue::Plain(v),
+                loro::ValueOrContainer::Container(Container::Text(t)) => {
+                    RawValue::Text(child_kind(t.id()), format!("{:?}", t.get_richtext_value()))
+                }
+                loro::ValueOrContainer::Container(Container::Map(m)) => {
+                    RawValue::Map(child_kind(m.id()), raw_map(&m))
+                }
+                loro::ValueOrContainer::Container(Container::List(l)) => RawValue::List(l.to_vec()),
+                loro::ValueOrContainer::Container(Container::MovableList(l)) => {
+                    RawValue::MovableList(match l.get_deep_value() {
+                        LoroValue::List(items) => items.to_vec(),
+                        other => panic!("a movable list reads as {other:?}"),
+                    })
+                }
+                other => panic!("no raw view of {key}: {other:?}"),
+            };
+            (key.to_string(), value)
+        })
+        .collect()
+}
+
+fn raw_line(tree: &loro::LoroTree, node: TreeID) -> RawLine {
+    RawLine {
+        id: read_stable_id(tree, node).expect("a settled line has an id"),
+        meta: raw_map(&tree.get_meta(node).unwrap()),
+        children: raw_children(tree, tree.children(node).unwrap_or_default()),
+    }
+}
+
+fn raw_children(tree: &loro::LoroTree, nodes: Vec<TreeID>) -> Vec<RawLine> {
+    nodes.into_iter().map(|n| raw_line(tree, n)).collect()
+}
+
+pub(super) fn raw_forest(doc: &LoroDocument) -> Vec<RawLine> {
+    doc.with_read(|doc| {
+        let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+        Ok(raw_children(&tree, tree.roots()))
+    })
+    .unwrap()
+}
+
+impl RawLine {
+    fn walk<'a>(&'a self, out: &mut Vec<&'a RawLine>) {
+        out.push(self);
+        self.children.iter().for_each(|c| c.walk(out));
+    }
+
+    fn properties(&self) -> Vec<&String> {
+        match self.meta.get("properties_map") {
+            Some(RawValue::Map(_, properties)) => properties.keys().collect(),
+            None => Vec::new(),
+            other => panic!("the properties of {} are {other:?}", self.id),
+        }
+    }
+
+    fn without_share_mark(mut self) -> Self {
+        if let Some(RawValue::Map(_, properties)) = self.meta.get_mut("properties_map") {
+            properties.remove(SHARED_TREE_ID_PROPERTY);
+        }
+        self.children = self
+            .children
+            .into_iter()
+            .map(Self::without_share_mark)
+            .collect();
+        self
+    }
+}
+
+pub(super) fn lines_of(forest: &[RawLine]) -> Vec<&RawLine> {
+    let mut out = Vec::new();
+    forest.iter().for_each(|root| root.walk(&mut out));
+    out
+}
+
+/// `forest` with the line `id` replaced by `page`.
+fn with_page_at(forest: Vec<RawLine>, id: &str, page: &RawLine) -> Vec<RawLine> {
+    forest
+        .into_iter()
+        .map(|mut line| {
+            if line.id == id {
+                return page.clone();
+            }
+            line.children = with_page_at(line.children, id, page);
+            line
+        })
+        .collect()
+}
+
+// ---- The rows of the main document ----
+
+/// The product's projection of the main document over the rows of the rig. It
+/// needs the documents of a backend that takes the projection when it is made.
+#[derive(Default)]
+struct MainRows(std::sync::OnceLock<crate::loro_sync_controller::LoroProjection>);
+
+impl MainRows {
+    async fn attach(&self, backend: &LoroShareBackend, sql: &Arc<RecordingSqlOps>, dir: &TempDir) {
+        let clock = Arc::new(holon_api::commit_clock::CommitClock::new());
+        let views = holon_views::engine::ViewEngine::start(clock.clone(), |error| {
+            panic!("the view engine stopped: {error}")
+        });
+        let projection = crate::loro_sync_controller::LoroProjection::new(
+            backend.store.clone(),
+            loro::Frontiers::default(),
+            sql.clone(),
+            sql.clone(),
+            dir.path().join("rows.sync"),
+            holon_api::block_read_model::BlockReadModel::new(),
+            Arc::new(ConditionBus::new()),
+            clock,
+            Arc::new(views),
+        )
+        .with_shared_trees(backend.manager.clone());
+        projection.install_doc_subscriptions().await.unwrap();
+        projection.arm();
+        assert!(self.0.set(projection).is_ok(), "one device, one projection");
+    }
+
+    fn projection(&self) -> &crate::loro_sync_controller::LoroProjection {
+        self.0.get().expect("the rig attaches the device")
+    }
+}
+
+#[async_trait]
+impl holon_core::DownstreamProjection for MainRows {
+    async fn flush(&self) -> holon_core::traits::Result<holon_core::ProjectionPass> {
+        self.projection().flush().await
+    }
+
+    fn disclose_degraded(&self, why: String) {
+        panic!("no pass of this rig fails: {why}");
+    }
+
+    async fn consolidator_behind_sink(&self) -> holon_core::traits::Result<bool> {
+        self.projection().consolidator_behind_sink().await
+    }
+}
+
+#[async_trait]
+impl holon_core::SinkReader for RecordingSqlOps {
+    async fn read_blocks(
+        &self,
+    ) -> anyhow::Result<HashMap<String, holon_api::block::SnapshotBlock>> {
+        let rows = self.rows.lock().unwrap();
+        rows.iter()
+            .map(|(id, row)| {
+                let columns = holon_api::schema::BLOCK.columns_with_source();
+                let (mut row, properties): (StorageEntity, StorageEntity) =
+                    row.clone().into_iter().partition(|(key, _)| {
+                        columns.iter().any(|(name, _)| *name == &**key)
+                            || holon_api::EdgeField::ALL
+                                .iter()
+                                .any(|f| f.column() == &**key)
+                    });
+                row.insert(
+                    "properties".into(),
+                    Value::Object(
+                        properties
+                            .into_iter()
+                            .map(|(key, value)| (key.to_string(), value))
+                            .collect(),
+                    ),
+                );
+                for field in holon_api::EdgeField::ALL {
+                    row.entry(field.column().into())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                }
+                row.entry("block_type".into()).or_insert(Value::Null);
+                // The store stamps a row that is made without its times.
+                for time in ["created_at", "updated_at"] {
+                    row.entry(time.into()).or_insert(Value::Integer(0));
+                }
+                let sort_key = row["sort_key"].as_string().expect("a key").to_string();
+                let block = holon_api::block::Block::try_from(row)?;
+                Ok((
+                    id.clone(),
+                    holon_api::block::SnapshotBlock { block, sort_key },
+                ))
+            })
+            .collect()
+    }
+}
+
+/// The first line that the rows and the document do not say alike. A line that
+/// the document holds without its times has the times of the store in its row.
+fn unlike_the_document(
+    held: &HashMap<String, holon_api::block::SnapshotBlock>,
+    rows: &HashMap<String, holon_api::block::SnapshotBlock>,
+) -> Option<String> {
+    let ids: std::collections::BTreeSet<&String> = held.keys().chain(rows.keys()).collect();
+    let as_row = |id: &String| {
+        let mut line = held.get(id)?.clone();
+        if let Some(row) = rows.get(id)
+            && line.block.created_at == 0
+        {
+            line.block.created_at = row.block.created_at;
+            line.block.updated_at = row.block.updated_at;
+        }
+        Some(line)
+    };
+    ids.into_iter()
+        .find(|id| as_row(id).as_ref() != rows.get(*id))
+        .map(|id| {
+            format!(
+                "the row of {id} is {:?}, the document holds {:?}",
+                rows.get(id),
+                held.get(id)
+            )
+        })
+}
+
+/// The first line of `forest` whose children are others, or in another order,
+/// than the rows draw.
+fn misdrawn(forest: &[RawLine], rows: &HashMap<String, StorageEntity>) -> Option<String> {
+    let text = |row: &StorageEntity, key: &str| row[key].as_string().unwrap().to_string();
+    lines_of(forest).into_iter().find_map(|line| {
+        let id = format!("block:{}", line.id);
+        let mut drawn: Vec<(String, &String)> = rows
+            .iter()
+            .filter(|(_, row)| text(row, "parent_id") == id)
+            .map(|(child, row)| (text(row, "sort_key"), child))
+            .collect();
+        drawn.sort();
+        let drawn: Vec<&str> = drawn.iter().map(|(_, child)| child.as_str()).collect();
+        let held: Vec<String> = line
+            .children
+            .iter()
+            .map(|c| format!("block:{}", c.id))
+            .collect();
+        (drawn != held).then(|| {
+            format!("the rows draw the lines {drawn:?} under {id}, the document holds {held:?}")
+        })
+    })
+}
+
+// ---- The rig: an owner and a guest ----
+
+pub(super) struct OwnedShare {
+    pub(super) owner: Arc<LoroShareBackend>,
+    sql: Arc<RecordingSqlOps>,
+    guest: Option<Arc<LoroShareBackend>>,
+    pub(super) id: SharedTreeId,
+    /// What `unshare` takes: the page, or the container of a block share.
+    pub(super) handle: String,
+    /// The id of the mount's own node.
+    mount: String,
+    added: usize,
+    _dirs: Vec<TempDir>,
+}
+
+const ROOT_LINE: &str = "recipes";
+
+async fn write_line(
+    backend: &Arc<LoroShareBackend>,
+    parent: &str,
+    id: &str,
+    line: &DrawnLine,
+) -> CaseResult {
+    let authority = authority_of(backend).await;
+    let mut properties = line.properties.clone();
+    if line.marked_as_shared {
+        properties.insert(
+            SHARED_TREE_ID_PROPERTY.into(),
+            Value::String("the share".into()),
+        );
+    }
+    authority
+        .create_block_with_properties(
+            EntityUri::block(parent),
+            line.content.clone(),
+            Some(EntityUri::block(id)),
+            &properties,
+            &line.edges,
+        )
+        .await
+        .map_err(|e| format!("write line {id}: {e}"))?;
+    let (doc, node) = authority
+        .resolve_node(&format!("block:{id}"))
+        .map_err(|e| format!("find line {id}: {e}"))?;
+    LoroDocument::from_existing(doc, "a drawn line".to_string())
+        .with_write(WriteOrigin::BlockOps, |txn| {
+            let meta = txn
+                .doc()
+                .get_tree(crate::loro_backend::TREE_NAME)
+                .get_meta(node)?;
+            meta.insert("created_at", line.times.0)?;
+            meta.insert("updated_at", line.times.1)?;
+            if line.lists {
+                let list = meta.insert_container("a_list", loro::LoroList::new())?;
+                list.push("one")?;
+                list.push(2)?;
+                let movable =
+                    meta.insert_container("a_movable_list", loro::LoroMovableList::new())?;
+                movable.push("first")?;
+                movable.push("second")?;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("write the raw keys of line {id}: {e:#}"))
+}
+
+impl OwnedShare {
+    pub(super) async fn start(
+        page: &DrawnPage,
+        with_guest: bool,
+    ) -> std::result::Result<Self, String> {
+        let projection = Arc::new(MainRows::default());
+        let (owner, sql, dir) = make_backend_with_sql_and_projection(Some(projection.clone()));
+        projection.attach(&owner, &sql, &dir).await;
+        let mut dirs = vec![dir];
+        seed_page(&owner, "host", None, "Host").await;
+        for n in 0..page.brothers_before {
+            seed_block(&owner, &format!("before-{n}"), Some("host"), "a brother").await;
+        }
+        seed_block(&owner, "plain", Some("host"), "a plain block").await;
+        let parent = if page.under_plain_block {
+            "plain"
+        } else {
+            "host"
+        };
+        write_line(&owner, parent, ROOT_LINE, &page.root).await?;
+        let mut ids = vec![ROOT_LINE.to_string()];
+        for (n, line) in page.lines.iter().enumerate() {
+            let id = format!("line-{n}");
+            write_line(&owner, line.parent.get(&ids), &id, line).await?;
+            ids.push(id);
+        }
+        for n in 0..page.brothers_after {
+            seed_block(&owner, &format!("after-{n}"), Some("host"), "a brother").await;
+        }
+
+        let answer = owner
+            .share_subtree(&format!("block:{ROOT_LINE}"), Retention::None)
+            .await
+            .map_err(|e| format!("share: {e:#}"))?;
+        let answer = response_json(answer);
+        let mount = answer["mount_block_id"].as_str().unwrap().to_string();
+        let id: SharedTreeId = serde_json::from_value(answer["shared_tree_id"].clone()).unwrap();
+        let handle = match page.kind {
+            SharedKind::Page => format!("block:{ROOT_LINE}"),
+            SharedKind::Block => mount.clone(),
+        };
+        // The share puts its mount last; the user moves it to where the page
+        // was.
+        if page.brothers_after > 0 {
+            authority_of(&owner)
+                .await
+                .move_block(
+                    &EntityUri::parse(&handle).unwrap(),
+                    EntityUri::block("host"),
+                    Some(EntityUri::block("plain")),
+                )
+                .await
+                .map_err(|e| format!("move the shared page between its brothers: {e}"))?;
+        }
+
+        let guest = if with_guest {
+            let (guest, dir) = make_backend();
+            dirs.push(dir);
+            seed_page(&guest, "root-b", None, "Root B").await;
+            let ticket = answer["ticket"].as_str().unwrap().to_string();
+            guest
+                .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
+                .await
+                .map_err(|e| format!("accept: {e:#}"))?;
+            Some(guest)
+        } else {
+            None
+        };
+        Ok(Self {
+            owner,
+            sql,
+            guest,
+            id,
+            handle,
+            mount: mount.trim_start_matches("block:").to_string(),
+            added: 0,
+            _dirs: dirs,
+        })
+    }
+
+    fn shared_doc(&self, backend: &LoroShareBackend) -> LoroDocument {
+        let doc = backend
+            .manager
+            .get_doc(&self.id)
+            .expect("the share is loaded");
+        LoroDocument::from_existing(doc, self.id.to_string())
+    }
+
+    /// The guest dials the owner: both hold every edit of the other after it.
+    async fn sync(&self) -> CaseResult {
+        let Some(guest) = &self.guest else {
+            return Ok(());
+        };
+        let peers = guest
+            .sync_with_peers(&self.id)
+            .await
+            .map_err(|e| format!("sync: {e:#}"))?;
+        if peers != 1 {
+            return Err(format!("the guest reached {peers} peers, not its owner"));
+        }
+        Ok(())
+    }
+
+    /// A child of the page's parent page that is not `own`, as an edit names
+    /// it.
+    async fn brother(&self, pick: &Option<Pick>, own: &str) -> Option<EntityUri> {
+        let main = raw_forest(&self.owner.global_doc().await.unwrap());
+        let brothers: Vec<&RawLine> = lines_of(&main)
+            .into_iter()
+            .find(|line| line.id == "host")
+            .expect("the rig writes the parent page")
+            .children
+            .iter()
+            .filter(|line| line.id != own)
+            .collect();
+        let brother = pick.as_ref()?.get::<&RawLine>(&brothers);
+        Some(if brother.id == self.mount {
+            EntityUri::parse(&self.handle).unwrap()
+        } else {
+            EntityUri::block(&brother.id)
+        })
+    }
+
+    /// Moves a line of the main document to a place under the parent page.
+    async fn place(
+        &self,
+        line: &str,
+        after: Option<EntityUri>,
+    ) -> std::result::Result<(), holon_api::ApiError> {
+        authority_of(&self.owner)
+            .await
+            .move_block(
+                &EntityUri::parse(line).unwrap(),
+                EntityUri::block("host"),
+                after,
+            )
+            .await
+    }
+
+    /// Runs `edit` where `who` sees the page. Answers what it did, `None`
+    /// when the page has no line for it.
+    pub(super) async fn edit(
+        &mut self,
+        who: Who,
+        edit: &Edit,
+    ) -> std::result::Result<Option<&'static str>, String> {
+        self.sync().await?;
+        let backend = match who {
+            Who::Owner => self.owner.clone(),
+            Who::Guest => self
+                .guest
+                .clone()
+                .expect("a case with a guest's edit has a guest"),
+        };
+        let forest = raw_forest(&self.shared_doc(&backend));
+        let lines = lines_of(&forest);
+        let below: Vec<&RawLine> = lines
+            .iter()
+            .copied()
+            .filter(|l| l.id != ROOT_LINE)
+            .collect();
+        let authority = authority_of(&backend).await;
+        let uri = |line: &RawLine| EntityUri::block(&line.id);
+        let done = match edit {
+            Edit::Write { line, content } if !below.is_empty() => {
+                let line = line.get::<&RawLine>(&below);
+                let is_source = line.meta.contains_key("source_code");
+                let id = uri(line).to_string();
+                let (text, mut marks) = match content {
+                    BlockContent::RichText { text, marks } => (text.clone(), marks.clone()),
+                    BlockContent::Text { raw } => (raw.clone(), Vec::new()),
+                    BlockContent::Source(source) => (source.source.clone(), Vec::new()),
+                    BlockContent::Image { path } => (path.clone(), Vec::new()),
+                };
+                // The writer refuses marks in a source line.
+                if is_source {
+                    marks.clear();
+                }
+                authority
+                    .update_block_marked(&id, &text, &marks)
+                    .await
+                    .map(|()| if is_source { "write source" } else { "write" })
+            }
+            Edit::Add { parent, line } => {
+                let id = format!("added-{}", self.added);
+                self.added += 1;
+                write_line(&backend, &parent.get(&lines).id, &id, line).await?;
+                Ok("add")
+            }
+            Edit::Move {
+                line,
+                parent,
+                after,
+            } if !below.is_empty() => {
+                let moved = line.get(&below);
+                let mut own = Vec::new();
+                moved.walk(&mut own);
+                let places: Vec<&RawLine> = lines
+                    .iter()
+                    .copied()
+                    .filter(|l| own.iter().all(|o| o.id != l.id))
+                    .collect();
+                let parent = parent.get(&places);
+                let brothers: Vec<&RawLine> = parent
+                    .children
+                    .iter()
+                    .filter(|c| c.id != moved.id)
+                    .collect();
+                let after = after
+                    .filter(|_| !brothers.is_empty())
+                    .map(|after| uri(after.get::<&RawLine>(&brothers)));
+                authority
+                    .move_block(&uri(moved), uri(parent), after)
+                    .await
+                    .map(|()| "move")
+            }
+            Edit::Delete { line } if !below.is_empty() => authority
+                .delete_block(uri(line.get::<&RawLine>(&below)).as_str())
+                .await
+                .map(|()| "delete"),
+            Edit::DropProperties { line } => {
+                let holders: Vec<(&RawLine, Vec<&String>)> = lines
+                    .iter()
+                    .map(|line| (*line, line.properties()))
+                    .filter(|(_, properties)| !properties.is_empty())
+                    .collect();
+                if holders.is_empty() {
+                    return Ok(None);
+                }
+                let (line, properties) = line.get(&holders);
+                let removed = properties
+                    .iter()
+                    .map(|key| (key.to_string(), Value::REMOVED))
+                    .collect();
+                authority
+                    .update_block_properties(uri(line).as_str(), &removed)
+                    .await
+                    .map(|()| "properties dropped")
+            }
+            Edit::PlacePage { after } => {
+                let after = self.brother(after, &self.mount).await;
+                self.place(&self.handle, after).await.map(|()| "page moved")
+            }
+            Edit::AddBrother { after } => {
+                let id = format!("added-{}", self.added);
+                self.added += 1;
+                seed_block(&self.owner, &id, Some("host"), "a new brother").await;
+                let after = self.brother(after, &id).await;
+                self.place(&format!("block:{id}"), after)
+                    .await
+                    .map(|()| "new brother")
+            }
+            _ => return Ok(None),
+        }
+        .map_err(|e| format!("{who:?} {edit:?}: {e}"))?;
+        self.sync().await?;
+        Ok(Some(done))
+    }
+
+    async fn close(self) {
+        for backend in [Some(self.owner), self.guest].into_iter().flatten() {
+            backend.advertiser_for_test().close_all().await.unwrap();
+        }
+    }
+}
+
+// ---- The property ----
+
+/// What the runs of one property drew, so that a kind that never came up is a
+/// failure of the generator and not a green.
+#[derive(Default)]
+struct Tally(std::sync::Mutex<BTreeMap<String, usize>>);
+
+impl Tally {
+    const KINDS: [&str; 26] = [
+        "page share",
+        "block share",
+        "block from under a plain block",
+        "brother after the page",
+        "bold",
+        "link",
+        "text of more than one byte",
+        "source",
+        "image",
+        "_drawer_order",
+        "empty property",
+        "property with a line break",
+        "requires",
+        "advice_suppressed",
+        "contributes_to",
+        "tags",
+        "list",
+        "share mark in a line",
+        "guest's edit",
+        "move",
+        "write source",
+        "page moved",
+        "new brother",
+        "properties dropped",
+        "row of a deleted line at the end",
+        "row with a dropped property at the end",
+    ];
+
+    fn hit(&self, kind: &str) {
+        *self.0.lock().unwrap().entry(kind.to_string()).or_default() += 1;
+    }
+
+    fn count_page(&self, page: &DrawnPage, forest: &[RawLine]) {
+        self.hit(match page.kind {
+            SharedKind::Page => "page share",
+            SharedKind::Block => "block share",
+        });
+        if page.under_plain_block {
+            self.hit("block from under a plain block");
+        }
+        if page.brothers_after > 0 {
+            self.hit("brother after the page");
+        }
+        for line in lines_of(forest) {
+            let meta = format!("{:?}", line.meta);
+            let edge = |field: holon_api::EdgeField| line.meta.contains_key(field.column());
+            for (kind, seen) in [
+                ("bold", meta.contains("bold")),
+                ("link", meta.contains("example.invalid")),
+                ("text of more than one byte", !meta.is_ascii()),
+                ("source", meta.contains("print(1)")),
+                ("image", meta.contains("attachments/")),
+                ("_drawer_order", meta.contains("_drawer_order")),
+                ("empty property", meta.contains("\"empty\"")),
+                ("property with a line break", meta.contains("\"note\"")),
+                ("requires", edge(holon_api::EdgeField::Requires)),
+                (
+                    "advice_suppressed",
+                    edge(holon_api::EdgeField::AdviceSuppressed),
+                ),
+                ("contributes_to", edge(holon_api::EdgeField::ContributesTo)),
+                ("tags", edge(holon_api::EdgeField::Tags)),
+                ("list", line.meta.contains_key("a_list")),
+                (
+                    "share mark in a line",
+                    meta.contains(SHARED_TREE_ID_PROPERTY),
+                ),
+            ] {
+                if seen {
+                    self.hit(kind);
+                }
+            }
+        }
+    }
+
+    /// What the rows still say at the end that the shared page does not.
+    fn count_late_rows(
+        &self,
+        page: &RawLine,
+        main: &[RawLine],
+        rows: &HashMap<String, StorageEntity>,
+    ) {
+        let lines = lines_of(std::slice::from_ref(page));
+        let held: HashSet<String> = lines
+            .iter()
+            .copied()
+            .chain(lines_of(main))
+            .map(|line| format!("block:{}", line.id))
+            .collect();
+        if rows.keys().any(|id| !held.contains(id)) {
+            self.hit("row of a deleted line at the end");
+        }
+        let dropped = |line: &&RawLine| {
+            let held = line.properties();
+            rows.get(&format!("block:{}", line.id)).is_some_and(|row| {
+                ["_drawer_order", "empty", "note", "effort"]
+                    .iter()
+                    .any(|key| row.contains_key(*key) && !held.iter().any(|h| h == key))
+            })
+        };
+        if lines.iter().any(dropped) {
+            self.hit("row with a dropped property at the end");
+        }
+    }
+
+    fn assert_every_kind_was_drawn(&self) {
+        let drawn = self.0.lock().unwrap();
+        println!("drawn: {drawn:?}");
+        for kind in Self::KINDS {
+            assert!(drawn.contains_key(kind), "no case drew {kind}: {drawn:?}");
+        }
+    }
+}
+
+/// The page as the main document must hold it after the end: the lines the
+/// share holds now, without the share's mark, where the mount stands now.
+fn forest_after_the_end(share: &OwnedShare, main: Vec<RawLine>) -> (RawLine, Vec<RawLine>) {
+    let mut held = raw_forest(&share.shared_doc(&share.owner));
+    assert_eq!(held.len(), 1, "a share has one root");
+    let page = held.remove(0).without_share_mark();
+    let after = with_page_at(main, &share.mount, &page);
+    (page, after)
+}
+
+fn first_difference(want: &[RawLine], got: &[RawLine]) -> Option<String> {
+    let (want, got) = (lines_of(want), lines_of(got));
+    let ids = |lines: &[&RawLine]| lines.iter().map(|l| l.id.clone()).collect::<Vec<_>>();
+    if ids(&want) != ids(&got) {
+        return Some(format!(
+            "the order of the lines is {:?}, not {:?}",
+            ids(&got),
+            ids(&want)
+        ));
+    }
+    want.iter().zip(&got).find_map(|(want, got)| {
+        let children = |l: &RawLine| l.children.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        (want.meta != got.meta || children(want) != children(got)).then(|| {
+            format!(
+                "line {}: {:?} with children {:?}, not {:?} with children {:?}",
+                want.id,
+                got.meta,
+                children(got),
+                want.meta,
+                children(want)
+            )
+        })
+    })
+}
+
+async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
+    let with_guest = life.edits.iter().any(|(who, _)| *who == Who::Guest);
+    let mut share = OwnedShare::start(&life.page, with_guest).await?;
+    for (who, edit) in &life.edits {
+        if let Some(done) = share.edit(*who, edit).await? {
+            tally.hit(done);
+            if *who == Who::Guest {
+                tally.hit("guest's edit");
+            }
+        }
+    }
+    if !life.ends_at_once {
+        share
+            .owner
+            .wait_for_workers_idle(SettleScope::IncludingSync)
+            .await;
+        let projection = share.owner.downstream_projection.as_ref();
+        projection
+            .expect("the rig projects the main document")
+            .flush()
+            .await
+            .map_err(|e| format!("project the edits beside the page: {e}"))?;
+    }
+    let main_doc = share.owner.global_doc().await.map_err(|e| e.to_string())?;
+    let main = raw_forest(&main_doc);
+    let (page, want) = forest_after_the_end(&share, main.clone());
+    if let Some(guest) = &share.guest {
+        let theirs = raw_forest(&share.shared_doc(guest));
+        if let Some(difference) =
+            first_difference(&raw_forest(&share.shared_doc(&share.owner)), &theirs)
+        {
+            return Err(format!(
+                "the rig did not bring both devices in step: {difference}"
+            ));
+        }
+    }
+    tally.count_page(&life.page, &raw_forest(&share.shared_doc(&share.owner)));
+    tally.count_late_rows(&page, &main, &share.sql.rows.lock().unwrap());
+    let notices_before = share.owner.degraded_bus().current();
+
+    share
+        .owner
+        .unshare(&share.handle)
+        .await
+        .map_err(|e| format!("unshare: {e:#}"))?;
+
+    let got = raw_forest(&main_doc);
+    let kept: HashSet<&str> = lines_of(&got).iter().map(|l| l.id.as_str()).collect();
+    let lost: Vec<&str> = lines_of(std::slice::from_ref(&page))
+        .iter()
+        .map(|l| l.id.as_str())
+        .filter(|id| !kept.contains(id))
+        .collect();
+    if !lost.is_empty() {
+        return Err(format!("lines {lost:?} are in no document"));
+    }
+    if let Some(difference) = first_difference(&want, &got) {
+        return Err(difference);
+    }
+
+    let rows = share.sql.rows.lock().unwrap().clone();
+    let held = authority_of(&share.owner).await.snapshot_blocks().await;
+    let read = holon_core::SinkReader::read_blocks(share.sql.as_ref())
+        .await
+        .map_err(|e| format!("read the rows: {e:#}"))?;
+    if let Some(difference) = unlike_the_document(&held, &read) {
+        return Err(difference);
+    }
+    if let Some(misdrawn) = misdrawn(&got, &rows) {
+        return Err(misdrawn);
+    }
+    if matches!(life.page.kind, SharedKind::Block) && share.sql.get(&share.handle).is_some() {
+        return Err("the container of the block share still has a row".into());
+    }
+
+    let notices = share.owner.degraded_bus().current();
+    if format!("{notices:?}") != format!("{notices_before:?}") {
+        return Err(format!("the owner lost nothing and reads {notices:?}"));
+    }
+    let mounts = main_doc
+        .with_read(|doc| {
+            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+            Ok(shared_tree::find_mount_node(&tree, &share.id).is_some())
+        })
+        .unwrap();
+    if mounts {
+        return Err("the main document still mounts the share".into());
+    }
+    share
+        .owner
+        .share_subtree(&format!("block:{ROOT_LINE}"), Retention::None)
+        .await
+        .map_err(|e| format!("share the page again: {e:#}"))?;
+    share.close().await;
+    Ok(())
+}
+
+fn plain_line(content: BlockContent) -> DrawnLine {
+    DrawnLine {
+        parent: Pick(0),
+        content,
+        properties: HashMap::new(),
+        edges: BlockEdges::default(),
+        times: (11, 22),
+        lists: false,
+        marked_as_shared: false,
+    }
+}
+
+/// After an owner's `unshare` the main document holds the page as the share
+/// held it: each line with its id, place, text with marks, properties, edge
+/// fields and times.
+#[test]
+#[serial_test::serial]
+fn an_owner_who_unshares_keeps_the_page() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let tally = Tally::default();
+    let text = |raw: &str| BlockContent::Text { raw: raw.into() };
+    let page = |kind| {
+        let mut root = plain_line(text("Recipes"));
+        if matches!(kind, SharedKind::Page) {
+            root.edges.tags =
+                holon_api::Tags::from_tag_iter([holon_api::block::PAGE_TAG.to_string()]);
+        }
+        DrawnPage {
+            kind,
+            root,
+            lines: vec![plain_line(text("Eggs"))],
+            brothers_before: 1,
+            brothers_after: 1,
+            under_plain_block: false,
+        }
+    };
+    // The guest adds "2 eggs", for each kind of share.
+    for kind in [SharedKind::Page, SharedKind::Block] {
+        let life = SharedLife {
+            page: page(kind),
+            edits: vec![(
+                Who::Guest,
+                Edit::Add {
+                    parent: Pick(0),
+                    line: plain_line(text("2 eggs")),
+                },
+            )],
+            ends_at_once: false,
+        };
+        rt.block_on(keeps_the_page(life, &tally))
+            .unwrap_or_else(|e| panic!("{kind:?} share with a guest's line: {e}"));
+    }
+    // The owner drops a property and deletes a line, then ends the share before
+    // the rows follow.
+    for kind in [SharedKind::Page, SharedKind::Block] {
+        let mut page = page(kind);
+        page.lines[0].properties = HashMap::from([("effort".to_string(), Value::Integer(3))]);
+        page.lines.push(plain_line(text("Milk")));
+        let life = SharedLife {
+            page,
+            edits: vec![
+                (Who::Owner, Edit::DropProperties { line: Pick(0) }),
+                (Who::Owner, Edit::Delete { line: Pick(1) }),
+            ],
+            ends_at_once: true,
+        };
+        rt.block_on(keeps_the_page(life, &tally))
+            .unwrap_or_else(|e| panic!("{kind:?} share that ends at once: {e}"));
+    }
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 48,
+        failure_persistence: None,
+        ..Default::default()
+    });
+    runner
+        .run(&shared_life(), |life| {
+            rt.block_on(keeps_the_page(life, &tally))
+                .map_err(TestCaseError::fail)
+        })
+        .unwrap();
+    tally.assert_every_kind_was_drawn();
+}
