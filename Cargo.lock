@@ -6027,6 +6027,7 @@ dependencies = [
  "loro",
  "proptest 1.11.0",
  "proptest-state-machine",
+ "serde_json",
  "tempfile",
  "tla-checker",
  "tokio",
