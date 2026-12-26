@@ -2433,15 +2433,14 @@ impl HeadlessFrontendComponent {
         }
         let deadline = tokio::time::Instant::now() + soak_deadline(Duration::from_secs(5));
         let mut snap = view_model_to_snapshot(&self.reactive().snapshot(&root_uri));
-        let mut last = (usize::MAX, usize::MAX);
+        let mut last: Option<WidgetSnapshot> = None;
         let mut stable = 0u32;
         loop {
-            let total = snap.walk().count();
             let pending = snap
                 .walk()
                 .filter(|n| n.kind == "loading" || n.kind == "unknown")
                 .count();
-            if (total, pending) == last {
+            if last.as_ref() == Some(&snap) {
                 stable += 1;
                 // FULLY-RESOLVED fixed point (no loading/unknown placeholders):
                 // one confirming resample suffices — the composed harness has
@@ -2458,7 +2457,7 @@ impl HeadlessFrontendComponent {
                 }
             } else {
                 stable = 0;
-                last = (total, pending);
+                last = Some(snap.clone());
             }
             if tokio::time::Instant::now() >= deadline {
                 return inject_display_placed(snap);

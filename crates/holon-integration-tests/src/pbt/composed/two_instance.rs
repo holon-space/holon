@@ -80,6 +80,7 @@ use crate::pbt::composed::two_instance_transport::TransportChoice;
 use crate::pbt::composed::two_instance_transport::TwoInstanceTransport;
 use crate::pbt::composed::wide_e2e::CONVERGE_BUDGET;
 use crate::pbt::composed::wide_e2e::SETTLE;
+use crate::pbt::composed::wide_e2e::WideE2E;
 use crate::pbt::composed::wide_e2e::WideHandle;
 use crate::pbt::composed::wide_e2e::boot_and_seed_wide_with_peer_id;
 use crate::pbt::composed::wide_e2e::converge_handle;
@@ -2283,6 +2284,11 @@ impl ComposedSlice for TwoInstanceE2E {
                 stops.join("; ")
             );
         }
+    }
+
+    fn invalidate_render_caches(handle: &Arc<TwoInstanceHandle>) {
+        WideE2E::invalidate_render_caches(handle.owner());
+        WideE2E::invalidate_render_caches(handle.receiver());
     }
 
     fn owed_probe(
