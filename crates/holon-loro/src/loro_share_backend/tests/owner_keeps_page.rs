@@ -111,6 +111,9 @@ pub(super) struct SharedLife {
     edits: Vec<(Who, Edit)>,
     /// The owner ends the share while the rows wait for the last edits.
     ends_at_once: bool,
+    /// Before which of the edits, or after the last, an end of the share
+    /// fails in its first step.
+    failed_end: Option<Pick>,
 }
 
 fn drawn_words() -> impl Strategy<Value = String> {
@@ -268,11 +271,13 @@ fn shared_life() -> impl Strategy<Value = SharedLife> {
         drawn_page(),
         proptest::collection::vec(edit, 0..6),
         any::<bool>(),
+        proptest::option::of(drawn_pick()),
     )
-        .prop_map(|(page, edits, ends_at_once)| SharedLife {
+        .prop_map(|(page, edits, ends_at_once, failed_end)| SharedLife {
             page,
             edits,
             ends_at_once,
+            failed_end,
         })
 }
 
@@ -916,7 +921,7 @@ impl OwnedShare {
 struct Tally(std::sync::Mutex<BTreeMap<String, usize>>);
 
 impl Tally {
-    const KINDS: [&str; 26] = [
+    const KINDS: [&str; 27] = [
         "page share",
         "block share",
         "block from under a plain block",
@@ -943,6 +948,7 @@ impl Tally {
         "properties dropped",
         "row of a deleted line at the end",
         "row with a dropped property at the end",
+        "edit after a failed end",
     ];
 
     fn hit(&self, kind: &str) {
@@ -1079,16 +1085,71 @@ fn first_difference(want: &[RawLine], got: &[RawLine]) -> Option<String> {
     })
 }
 
+/// An end of the share that fails in its first step, because a sync of the
+/// share panicked. The owner reads the error and no notice.
+async fn fail_the_end(share: &OwnedShare) -> CaseResult {
+    let notices_before = share.owner.degraded_bus().current();
+    let kick = tokio::spawn(async { panic!("{PLANTED_IN_KICK}") });
+    share
+        .owner
+        .kicks
+        .lock()
+        .unwrap()
+        .push((share.id.clone(), kick));
+    let ended = share.owner.unshare(&share.handle).await;
+    if !ended.as_ref().is_err_and(|e| {
+        matches!(
+            e.downcast_ref::<UnshareRefusal>(),
+            Some(UnshareRefusal::StillShared { share: id, .. }) if *id == share.id
+        )
+    }) {
+        return Err(format!("expected StillShared, got {ended:?}"));
+    }
+    let notices = share.owner.degraded_bus().current();
+    if format!("{notices:?}") != format!("{notices_before:?}") {
+        return Err(format!("the failed end left the notices {notices:?}"));
+    }
+    Ok(())
+}
+
+/// The share's own projection has brought the text of each line to its row.
+async fn rows_follow_the_share(share: &OwnedShare) -> CaseResult {
+    let doc = share.owner.manager.get_doc(&share.id).expect("shared");
+    let read = holon_core::SinkReader::read_blocks(share.sql.as_ref())
+        .await
+        .map_err(|e| format!("read the rows: {e:#}"))?;
+    for (id, line) in crate::loro_backend::snapshot_blocks_from_doc(&doc) {
+        let row = read.get(&id).map(|row| &row.block.content);
+        if row != Some(&line.block.content) {
+            return Err(format!(
+                "the row of {id} says {row:?}, the share {:?}",
+                line.block.content
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
     let with_guest = life.edits.iter().any(|(who, _)| *who == Who::Guest);
     let mut share = OwnedShare::start(&life.page, with_guest).await?;
-    for (who, edit) in &life.edits {
+    let failed_end = life.failed_end.map(|pick| pick.index(life.edits.len() + 1));
+    for (n, (who, edit)) in life.edits.iter().enumerate() {
+        if failed_end == Some(n) {
+            fail_the_end(&share).await?;
+        }
         if let Some(done) = share.edit(*who, edit).await? {
             tally.hit(done);
+            if failed_end.is_some_and(|failed| failed <= n) {
+                tally.hit("edit after a failed end");
+            }
             if *who == Who::Guest {
                 tally.hit("guest's edit");
             }
         }
+    }
+    if failed_end == Some(life.edits.len()) {
+        fail_the_end(&share).await?;
     }
     if !life.ends_at_once {
         share
@@ -1101,6 +1162,9 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
             .flush()
             .await
             .map_err(|e| format!("project the edits beside the page: {e}"))?;
+        rows_follow_the_share(&share)
+            .await
+            .map_err(|e| format!("before the end: {e}"))?;
     }
     let main = raw_forest(&share.owner.global_doc().await.unwrap());
     let (page, _) = forest_after_the_end(&share, main.clone());
@@ -1244,9 +1308,16 @@ fn an_owner_who_unshares_keeps_the_page() {
                 },
             )],
             ends_at_once: false,
+            failed_end: None,
+        };
+        rt.block_on(keeps_the_page(life.clone(), &tally))
+            .unwrap_or_else(|e| panic!("{kind:?} share with a guest's line: {e}"));
+        let life = SharedLife {
+            failed_end: Some(Pick(0)),
+            ..life
         };
         rt.block_on(keeps_the_page(life, &tally))
-            .unwrap_or_else(|e| panic!("{kind:?} share with a guest's line: {e}"));
+            .unwrap_or_else(|e| panic!("{kind:?} share whose first end failed: {e}"));
     }
     // The owner drops a property and deletes a line, then ends the share before
     // the rows follow.
@@ -1261,6 +1332,7 @@ fn an_owner_who_unshares_keeps_the_page() {
                 (Who::Owner, Edit::Delete { line: Pick(1) }),
             ],
             ends_at_once: true,
+            failed_end: None,
         };
         rt.block_on(keeps_the_page(life, &tally))
             .unwrap_or_else(|e| panic!("{kind:?} share that ends at once: {e}"));
