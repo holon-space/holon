@@ -349,6 +349,7 @@ async fn acts_at(page: DrawnPage, step: UnshareStep, actor: Actor, tally: &Tally
         step,
         UnshareStep::EndNetwork | UnshareStep::EndProjection | UnshareStep::TakeLines
     );
+    let moved = open.then(|| case.hold(Hold::OwnerUnshare(UnshareStep::SaveMain)));
     let files = TempDir::new().unwrap();
     let accepted = match actor {
         Actor::OpenEditor => {
@@ -442,6 +443,13 @@ async fn acts_at(page: DrawnPage, step: UnshareStep, actor: Actor, tally: &Tally
             false
         }
     };
+    if let Some(moved) = moved {
+        within("the lines moved", moved.reached()).await?;
+        rows_follow(&case.share, &case.old_doc)
+            .await
+            .map_err(|e| format!("a line moved before its row was up to date: {e}"))?;
+        moved.release();
+    }
     within("the end", ending)
         .await?
         .expect("the end does not panic")
