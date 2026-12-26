@@ -37,6 +37,7 @@ mod deliver_block_content_windowed_pbt;
 mod drawn_sibling_order_windowed;
 mod editor_ime_commit_sequence;
 mod editor_ime_deferred_replay;
+mod editor_present_row_windowed;
 mod editor_task_keyword_promotion;
 mod editor_trailing_space_echo;
 mod element_builder_panic_paints_error_windowed;
