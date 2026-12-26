@@ -308,7 +308,11 @@ impl InputBoxView {
     ) -> AnyElement {
         let mut small = window.text_style();
         small.font_size = gpui::rems(0.75).into();
-        let six_lines = small.line_height_in_pixels(window.rem_size()) * 6.0;
+        // As the text element does it; `line_height_in_pixels` rounds.
+        let line = small
+            .line_height
+            .to_pixels(small.font_size, window.rem_size());
+        let six_lines = window.pixel_snap(line) * 6.0;
         let (hue, saturation, alpha) = match strip.kind {
             SendStripKind::Sending => (0.0, 0.0, 0.5),
             SendStripKind::Unconfirmed => (0.11, 0.9, 0.9),
