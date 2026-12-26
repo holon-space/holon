@@ -29,6 +29,8 @@ check() {
     [ -n "$last" ] || side_by_side_refuse "the last line of $name is empty"
     case " ${skip:-} " in *" $name "*)
         # An empty diff gives the skip line. The log gets it too, so no earlier PASS stays there.
+        # The log is a link to the file of an earlier run, which tee would write into.
+        rm -f "$log"
         ./scripts/lane-check-map.py "$name" </dev/null | tee "$log" | grep "^$name skipped: " >/dev/null \
             || side_by_side_refuse "lane-check-map.py printed no skip line for $name"
         set --
