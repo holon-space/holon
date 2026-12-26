@@ -10,8 +10,8 @@
 
 `start` is two processes. The front stays in the caller's session and passes its signals on. The runner has a session of
 its own, so what ends the caller's session does not end it: it sees the front's end and then ends the tree of the command.
-The tree is known by process number and start time: the children of its processes and every process of their sessions.
-shortcut: a process that left its session and lost its parent between two readings (SAMPLE_SECONDS) is not seen; a
+The tree is every process of the runner's session and all processes below them, known by number and start time.
+shortcut: a process that left the session and lost its parent between two readings (SAMPLE_SECONDS) is not seen; a
 reading from the kernel (Linux subreaper) would see it, macOS has none.
 """
 import datetime
@@ -56,41 +56,35 @@ def session_of(pid):
         return None
 
 
+def same(table, pid, start):
+    # Linux `ps` rounds a start time up or down from one reading to the next.
+    return pid in table and abs(table[pid][1] - start) <= 1
+
+
 class Tree:
-    """The processes of one run. `known` holds pid -> start of its living processes and of the leaders of their sessions."""
+    """The processes of one run. `known` holds pid -> start of those that the last reading saw."""
 
     def __init__(self, runner, known):
         self.runner, self.known = runner, dict(known)
-
-    def is_known(self, pid, table):
-        # Linux `ps` rounds a start time up or down from one reading to the next.
-        return pid in self.known and pid in table and abs(table[pid][1] - self.known[pid]) <= 1
 
     def living(self):
         """pid -> start of every living process of the run but the runner."""
         table = processes()
         runner_pid, runner_start = self.runner
-        runner_lives = runner_pid in table and abs(table[runner_pid][1] - runner_start) <= 1
-        runner_replaced = runner_pid in table and not runner_lives
-        sessions = {pid: session_of(pid) for pid in table}
-        # A number that names another process now is no session of this run.
-        ours = {pid for pid in self.known if pid not in table or self.is_known(pid, table)}
-        if not runner_replaced:
-            ours.add(runner_pid)
-        found = {pid for pid in self.known if self.is_known(pid, table)}
+        found = {pid for pid, start in self.known.items() if same(table, pid, start)}
+        # When the number of the runner names another process, the session with this number is not of this run.
+        if runner_pid not in table or same(table, runner_pid, runner_start):
+            found |= {pid for pid in table if session_of(pid) == runner_pid}
         size = -1
         while size != len(found):
             size = len(found)
-            found |= {pid for pid, (ppid, _) in table.items()
-                      if ppid in found or sessions[pid] in ours | found and ppid != runner_pid}
+            found |= {pid for pid, (ppid, _) in table.items() if ppid in found - {runner_pid}}
         found.discard(runner_pid)
-        leaders = {sessions[pid] for pid in found}
-        self.known = {**{pid: start for pid, start in self.known.items() if pid in leaders},
-                      **{pid: table[pid][1] for pid in found}}
-        return {pid: table[pid][1] for pid in found}
+        self.known = {pid: table[pid][1] for pid in found}
+        return dict(self.known)
 
-    def end(self, seconds=END_SECONDS, grace=GRACE_SECONDS):
-        """TERM to each process, KILL after `grace`. Returns what still lives after `seconds`."""
+    def end(self, seconds):
+        """TERM to each process, KILL after GRACE_SECONDS. Returns what still lives after `seconds`."""
         began, asked = time.monotonic(), set()
         while True:
             passed = time.monotonic() - began
@@ -105,10 +99,10 @@ class Tree:
             if not living or passed >= seconds:
                 return living
             for pid, start in living.items():
-                if passed >= grace or (pid, start) not in asked:
+                if passed >= GRACE_SECONDS or (pid, start) not in asked:
                     asked.add((pid, start))
                     try:
-                        os.kill(pid, signal.SIGKILL if passed >= grace else signal.SIGTERM)
+                        os.kill(pid, signal.SIGKILL if passed >= GRACE_SECONDS else signal.SIGTERM)
                     except ProcessLookupError:
                         pass
             time.sleep(0.1)
@@ -146,8 +140,7 @@ def earlier_runs(gate=None):
 def with_runner(tree):
     """The living processes of the run, its runner included."""
     living, (pid, start) = tree.living(), tree.runner
-    table = processes()
-    if pid in table and abs(table[pid][1] - start) <= 1:
+    if same(processes(), pid, start):
         living[pid] = start
     return living
 
@@ -180,7 +173,7 @@ def run(gate, command, folder, lock, front):
     left = tree.living() if ended_itself else {}
     if left:
         print(f"gate-run: {gate} ended and left {len(left)} process(es), ending them:\n{described(left)}", flush=True)
-    living = tree.end()
+    living = tree.end(END_SECONDS)
     if living:
         write_record(folder, gate, tree)
         print(f"gate-run: {gate}: {len(living)} process(es) live {END_SECONDS} s after the end began:\n{described(living)}", flush=True)
