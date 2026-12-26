@@ -323,6 +323,7 @@ pub(crate) async fn run_session(
         () = &mut stopping => return Ok(()),
         identity = ready => identity.context("the first scan of the vault")?,
     };
+    let document = store.get_doc(DocScope::Global).await?;
     let advertiser = (**identity.advertiser()).clone();
     let (engine, boot) =
         IrohPairedSync::open(store, advertiser.clone(), bus.clone(), clock.clone()).await?;
@@ -336,10 +337,18 @@ pub(crate) async fn run_session(
     ));
     let advertised = engine.advertise(&net).await;
     if advertised.is_ok() {
-        stopping.await;
+        tokio::select! {
+            () = &mut stopping => {}
+            () = document.until_broken() => {}
+        }
     }
     let ended = advertiser.end_share(ROOT_CONTAINER_ID).await;
     net.stop().await?;
     advertised?;
-    ended
+    ended?;
+    anyhow::ensure!(
+        !document.is_broken(),
+        "the document broke in this session; restart Holon"
+    );
+    Ok(())
 }

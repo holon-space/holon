@@ -368,6 +368,17 @@ impl LoroDocument {
         Ok(result)
     }
 
+    /// Whether a panic broke the doc for good: until the next start it takes no
+    /// write and answers no read.
+    pub fn is_broken(&self) -> bool {
+        self.lock.is_broken()
+    }
+
+    /// Returns once [`Self::is_broken`].
+    pub async fn until_broken(&self) {
+        self.lock.until_broken().await
+    }
+
     /// The raw inner doc, OUTSIDE the doc-boundary lock.
     ///
     /// Every escape is an observer that can see a write batch's interior, so

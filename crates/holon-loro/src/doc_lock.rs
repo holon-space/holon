@@ -15,6 +15,9 @@
 //! lock or the seal is decorative.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -27,6 +30,7 @@ use anyhow::Result;
 use anyhow::bail;
 use loro::LoroDoc;
 use parking_lot::RwLock;
+use tokio::sync::watch;
 
 use crate::stable_id_index::StableIds;
 
@@ -59,6 +63,7 @@ pub(crate) struct DocLock {
     /// a path that is already about to park for up to [`LOCK_WAIT_BUDGET`].
     /// An uncontended acquire never touches it.
     waiting: Arc<AtomicUsize>,
+    broken: Arc<watch::Sender<bool>>,
     #[cfg(any(test, feature = "test-helpers"))]
     after_read: HookSlot,
 }
@@ -69,6 +74,8 @@ struct Entry {
     doc: Weak<LoroDoc>,
     lock: Arc<RwLock<()>>,
     waiting: Arc<AtomicUsize>,
+    /// True once a panic left a lock inside the doc poisoned.
+    broken: Arc<watch::Sender<bool>>,
     stable_ids: StableIds,
     #[cfg(any(test, feature = "test-helpers"))]
     after_read: HookSlot,
@@ -112,6 +119,7 @@ impl DocLock {
             doc: Arc::downgrade(doc),
             lock: Arc::new(RwLock::new(())),
             waiting: Arc::new(AtomicUsize::new(0)),
+            broken: Arc::new(watch::Sender::new(false)),
             stable_ids: StableIds::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             after_read: HookSlot::default(),
@@ -120,6 +128,7 @@ impl DocLock {
             key,
             lock: entry.lock.clone(),
             waiting: entry.waiting.clone(),
+            broken: entry.broken.clone(),
             #[cfg(any(test, feature = "test-helpers"))]
             after_read: entry.after_read.clone(),
         }
@@ -276,7 +285,49 @@ impl DocLock {
             key: self.key,
             write: true,
         };
-        f()
+        self.run(doc_id, f)
+    }
+
+    /// Run `f` inside the outermost guard. The guard is still held when a
+    /// panic marks the doc as broken, so a thread parked on it sees the mark.
+    fn run<R>(&self, doc_id: &str, f: impl FnOnce() -> Result<R>) -> Result<R> {
+        if self.is_broken() {
+            bail!("doc '{doc_id}' broke in this session and takes no access; restart Holon");
+        }
+        catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+            self.mark_if_broken(doc_id);
+            resume_unwind(panic)
+        })
+    }
+
+    /// Loro panics at each access once a panic poisoned its transaction lock;
+    /// a closure that panicked outside Loro leaves the doc usable.
+    fn mark_if_broken(&self, doc_id: &str) {
+        let doc = registry()
+            .get(&self.key)
+            .and_then(|entry| entry.doc.upgrade())
+            .expect("the caller of a guarded access holds the doc");
+        if catch_unwind(AssertUnwindSafe(|| doc.get_pending_txn_len())).is_err() {
+            // Freeing the doc commits it, which would panic again.
+            std::mem::forget(doc);
+            tracing::error!("doc '{doc_id}' broke in a panic; it takes no access until a restart");
+            self.broken.send_replace(true);
+        }
+    }
+
+    /// Whether a panic broke the doc for good. A refusal that can end, such as
+    /// a lock timeout, does not count.
+    pub(crate) fn is_broken(&self) -> bool {
+        *self.broken.borrow()
+    }
+
+    /// Returns once a panic broke the doc.
+    pub(crate) async fn until_broken(&self) {
+        self.broken
+            .subscribe()
+            .wait_for(|broken| *broken)
+            .await
+            .expect("`self` holds the sender");
     }
 
     /// Run `f` with shared access to the doc. Passes through when this thread
@@ -300,7 +351,7 @@ impl DocLock {
                 key: self.key,
                 write: false,
             };
-            f()
+            self.run(doc_id, f)
         };
         #[cfg(any(test, feature = "test-helpers"))]
         {
@@ -419,5 +470,48 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(held(lock.key).writes, 0);
         lock.write("t", || Ok(())).unwrap();
+    }
+
+    /// Not a PBT: one forced order. The registry is held here, so the panicked
+    /// thread stops on its way to the mark, and the doc's lock must not be free
+    /// while it stands there.
+    #[test]
+    fn a_panic_inside_an_import_marks_the_doc_before_its_lock_is_free() {
+        let peer = LoroDoc::new();
+        peer.get_text("t").insert(0, "x").unwrap();
+        let update = peer.export(loro::ExportMode::all_updates()).unwrap();
+        let d = doc();
+        let lock = DocLock::for_doc(&d);
+        let (reached, panics) = std::sync::mpsc::channel();
+        let _subscription = d.subscribe_root(Arc::new(move |_| {
+            reached.send(()).unwrap();
+            panic!("forced: inside the import");
+        }));
+        let free_without_mark = std::thread::scope(|s| {
+            let marking = registry();
+            let import = s.spawn(|| {
+                lock.write("t", || {
+                    d.import(&update)?;
+                    Ok(())
+                })
+            });
+            let import_panics = panics.recv_timeout(Duration::from_secs(10));
+            let free = lock
+                .lock
+                .try_write_for(Duration::from_millis(250))
+                .is_some();
+            drop(marking);
+            import_panics.expect("the import reaches the subscriber");
+            assert!(import.join().is_err(), "the panic reaches the caller");
+            free
+        });
+        assert!(!free_without_mark, "a waiting thread finds no mark");
+        futures::executor::block_on(lock.until_broken());
+        let other = DocLock::for_doc(&d);
+        assert!(other.is_broken());
+        for access in [other.read("t", || Ok(())), other.write("t", || Ok(()))] {
+            let refusal = access.expect_err("a broken doc takes no access");
+            assert!(refusal.to_string().contains("restart Holon"), "{refusal}");
+        }
     }
 }
