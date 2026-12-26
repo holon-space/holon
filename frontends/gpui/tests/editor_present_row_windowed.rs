@@ -550,7 +550,7 @@ fn stored_fields(row: &DataRow) -> Stored {
 
 /// The stored row as source text: the keyword, then content with its marks
 /// rendered back to their delimiters by the product.
-fn surface(row: &DataRow) -> String {
+pub(crate) fn surface(row: &DataRow) -> String {
     let content = row
         .get("content")
         .and_then(|v| v.as_string())

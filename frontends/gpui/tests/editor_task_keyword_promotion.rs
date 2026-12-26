@@ -32,6 +32,9 @@ use holon_gpui::navigation_state::NavigationState;
 use holon_gpui::views::EditorView;
 use support::TestServices;
 
+use crate::editor_present_row_windowed::surface;
+use crate::pbt_harness::window::Counts;
+use crate::pbt_harness::window::run_part;
 use crate::support;
 
 const ROW_ID: &str = "block:task-keyword-promotion-test";
@@ -276,6 +279,84 @@ fn a_task_state_that_arrives_under_an_open_editor_is_shown(cx: &mut TestAppConte
     vcx.run_until_parked();
 
     assert_eq!(visible(vcx, &entity), "TODO milk");
+}
+
+/// A row with "alpha" as its first word, which carries the mark.
+fn marked_row(content: &str, mark: Option<holon_api::InlineMark>, keyword: &str) -> Arc<DataRow> {
+    let mut m = (*tasked_row(content, keyword)).clone();
+    let marks: Vec<_> = mark
+        .map(|mark| holon_api::MarkSpan::new(0, "alpha".len(), mark))
+        .into_iter()
+        .collect();
+    m.insert(
+        "marks".to_string(),
+        Value::String(holon_api::marks_to_json(&marks)),
+    );
+    Arc::new(m)
+}
+
+/// An editor whose row cell changes shows each version of the row, text,
+/// marks and keyword, with no builder that binds it again. A builder that
+/// binds the version it already has, from the same cell or from a copy, asks
+/// for no paint.
+#[gpui::test]
+fn an_editor_follows_each_version_of_its_row(cx: &mut TestAppContext) {
+    use holon_api::InlineMark::Bold;
+    use holon_api::InlineMark::Italic;
+    use proptest::prelude::*;
+
+    let versions = proptest::collection::vec(
+        (
+            prop::sample::select(vec!["alpha", "alpha beta", "alpha beta gamma"]),
+            prop::sample::select(vec![None, Some(Bold), Some(Italic)]),
+            prop::sample::select(vec!["", "TODO", "DONE", "LATER"]),
+        ),
+        1..6,
+    );
+    let data = Mutable::new(marked_row("alpha", None, ""));
+    let (entity, vcx, _services) = mount_editor(cx, &data);
+    let paints = Rc::new(std::cell::Cell::new(0));
+    let seen = paints.clone();
+    let _observer = vcx.update(|_, cx| cx.observe(&entity, move |_, _| seen.set(seen.get() + 1)));
+    let vcx = RefCell::new(vcx);
+    let counts = Counts::new(&["only the text", "only the marks", "only the keyword"]);
+    let last = RefCell::new(("alpha", None, ""));
+    run_part(
+        "row cell",
+        vec![vec![
+            ("alpha", Some(Bold), ""),
+            ("alpha beta", Some(Bold), ""),
+            ("alpha beta", Some(Bold), "TODO"),
+            ("alpha beta", None, "TODO"),
+        ]],
+        versions,
+        64,
+        &counts,
+        |versions| {
+            for (content, mark, keyword) in versions {
+                let now = marked_row(content, mark.clone(), keyword);
+                let was = last.replace((*content, mark.clone(), *keyword));
+                match (was.0 != *content, was.1 != *mark, was.2 != *keyword) {
+                    (true, false, false) => counts.hit("only the text"),
+                    (false, true, false) => counts.hit("only the marks"),
+                    (false, false, true) => counts.hit("only the keyword"),
+                    _ => {}
+                }
+                data.set(now.clone());
+                let mut vcx = vcx.borrow_mut();
+                vcx.run_until_parked();
+                prop_assert_eq!(visible(&mut vcx, &entity), surface(&now));
+
+                paints.set(0);
+                for cell in [data.read_only(), Mutable::new(now.clone()).read_only()] {
+                    entity.update(&mut **vcx, |editor, cx| editor.bind_row(cell, cx));
+                    vcx.run_until_parked();
+                }
+                prop_assert_eq!(paints.get(), 0, "a bind of the same row asks for a paint");
+            }
+            Ok(())
+        },
+    );
 }
 
 /// THE PROD RE-PROJECTION EDGE, pinned. `EditorView` resolves the owning
