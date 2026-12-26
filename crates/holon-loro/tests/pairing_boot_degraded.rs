@@ -670,3 +670,36 @@ async fn a_join_that_an_older_program_left_half_done_keeps_its_archive_and_names
         }
     }
 }
+
+/// The start puts the own document back, or the save of an empty store makes
+/// the next start replace the only copy.
+#[tokio::test]
+async fn an_older_half_join_whose_copy_cannot_be_read_keeps_this_devices_text() {
+    let dir = tempfile::tempdir().expect("the device's folder");
+    old_half_join(dir.path(), OldStop::Archived).await;
+    let marker = holon_loro::pairing_swap::read_marker(dir.path())
+        .expect("the marker")
+        .expect("a join is open");
+    let copy = holon_loro::pairing_swap::global_snapshot(&marker.staging);
+    std::fs::write(copy, b"not a document").expect("the broken copy");
+    for start in 1..=3 {
+        let end = holon_loro::join_at_start::finish_ready_join(
+            dir.path(),
+            Arc::new(holon_api::SystemClock),
+            &mut |_| Ok(()),
+        )
+        .unwrap_or_else(|e| panic!("start {start}: {e:#}"));
+        assert!(
+            matches!(end, holon_loro::join_at_start::AtStart::Failed(_)),
+            "start {start}: {end:?}"
+        );
+        let store = LoroDocumentStore::new(dir.path().to_path_buf());
+        store.get_doc(DocScope::Global).await.expect("the store");
+        store.save_all().await.expect("the save");
+        let back = live_ids(&store).await.expect("the blocks");
+        assert!(
+            back.contains(&EntityUri::block(PHONE_NOTE).to_string()),
+            "start {start}: this device's own text is not in the store: {back:?}"
+        );
+    }
+}

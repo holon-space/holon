@@ -214,11 +214,11 @@ async fn join(
 }
 
 fn archive_own(store_dir: &Path, archive: &Path) -> anyhow::Result<()> {
+    let live = pairing_swap::global_snapshot(store_dir);
+    let archived = pairing_swap::global_snapshot(archive);
     // The older program moved the document here, so this is the only copy.
-    if !pairing_swap::global_snapshot(store_dir).exists()
-        && pairing_swap::global_snapshot(archive).exists()
-    {
-        return Ok(());
+    if !live.exists() && archived.exists() {
+        copy_or_remove(&archived, &live)?;
     }
     if archive.exists() {
         std::fs::remove_dir_all(archive)
