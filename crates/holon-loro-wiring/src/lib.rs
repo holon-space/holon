@@ -26,6 +26,11 @@
 pub mod device_key_net;
 pub mod event_infra_module;
 pub mod focus_roots_feed;
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub mod join_net;
 pub mod loro_block_query_source;
 pub mod loro_module;
 pub mod loro_ui_watcher;
