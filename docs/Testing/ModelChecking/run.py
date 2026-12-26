@@ -591,6 +591,7 @@ NET_EXECUTOR = {
         "NeverWokenByTimer": ("INVARIANT", True, "witness of NeverEarly"),
         "NeverWriteInGap": ("INVARIANT", True, "witness of NoMissedWake"),
         "NeverDropped": ("INVARIANT", True, "witness of DueServed"),
+        "NeverWokenByUnrest": ("INVARIANT", True, "witness of DueServed"),
         "NeverRewaitAfterWake": ("INVARIANT", True, "witness of NoWakeWithoutCause"),
     },
     "DueWake_alsopassed": {
@@ -611,6 +612,14 @@ NET_EXECUTOR = {
     "DueWake_nowakecomplete": {
         "NoWakeWithoutCause": ("INVARIANT", False, "property"),
         "DueServed": ("PROPERTY", True, "teeth: complete does not wake the wait"),
+    },
+    "DueWake_nowakefailed": {
+        "NoWakeWithoutCause": ("INVARIANT", False, "property"),
+        "DueServed": ("PROPERTY", True, "teeth: a call that fails does not wake the wait"),
+    },
+    "DueWake_silentfailed": {
+        "NoWakeWithoutCause": ("INVARIANT", False, "property"),
+        "DueServed": ("PROPERTY", True, "teeth: next_due is silent on the firings a failed call left"),
     },
 }
 KEYSTROKE = {
