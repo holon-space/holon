@@ -4329,11 +4329,17 @@ impl DispatchingOperationEngine {
             HistoryLeg::Undo => (entry.inverse_ops(), &entry.precondition),
             HistoryLeg::Redo => (entry.ops(), &entry.redo_precondition),
         };
+        let step = entry.ops().first().map(|op| self.part_in_words(op));
+        let step = step.unwrap_or_else(|| "a step without parts".to_string());
         match self.check_stale(precondition).await {
             Ok(None) => {}
             Ok(Some(reason)) => return self.drop_step(leg, reason).await,
             Err(e) => {
-                let reason = format!("the text and fields it changed cannot be read: {e:#}");
+                let reason = format!(
+                    "{step} failed; no part of it was {}; cause: the text and fields it changed \
+                     cannot be read: {e:#}",
+                    leg.past()
+                );
                 return self.drop_step(leg, reason).await;
             }
         }
@@ -4364,8 +4370,6 @@ impl DispatchingOperationEngine {
                 let names: Vec<String> = ops.iter().map(|op| self.part_in_words(op)).collect();
                 names.join(", ")
             };
-            let step = entry.ops().first().map(|op| self.part_in_words(op));
-            let step = step.unwrap_or_else(|| "a step without parts".to_string());
             let halves = match (done, count - done) {
                 (0, _) => format!("no part of it was {}", leg.past()),
                 (_, 0) => format!("all of it was {}", leg.past()),
@@ -5789,6 +5793,27 @@ mod instantiate_template_tests {
         Refused,
         /// The part itself fails, after the parts before it.
         AtPart,
+        /// The state that the step left behind cannot be read.
+        Unreadable,
+    }
+
+    struct FailingReader;
+
+    #[async_trait]
+    impl UndoStateReader for FailingReader {
+        async fn field_value(&self, entity: &EntityUri, field: &str) -> Result<Option<Value>> {
+            anyhow::bail!("no read of {entity}.{field}")
+        }
+    }
+
+    /// Every stored block with its text.
+    async fn stored_texts(engine: &BackendEngine) -> Vec<(Value, Value)> {
+        let sql = "SELECT id, content FROM block_raw ORDER BY id";
+        let rows = engine.db_handle().query(sql, HashMap::new()).await;
+        rows.expect("read the blocks")
+            .into_iter()
+            .map(|row| (row["id"].clone(), row["content"].clone()))
+            .collect()
     }
 
     /// The parts of a step, and the part that fails.
@@ -5796,7 +5821,8 @@ mod instantiate_template_tests {
 
     fn drawn_steps() -> impl proptest::strategy::Strategy<Value = Vec<DrawnStep>> {
         use proptest::prelude::*;
-        let failure = proptest::sample::select(vec![Failure::Refused, Failure::AtPart]);
+        let failure =
+            proptest::sample::select(vec![Failure::Refused, Failure::AtPart, Failure::Unreadable]);
         let step = (1usize..=4).prop_flat_map(move |parts| {
             (
                 Just(parts),
@@ -5811,6 +5837,11 @@ mod instantiate_template_tests {
     /// after it takes the next step.
     async fn press_through(leg: HistoryLeg, steps: &[DrawnStep]) {
         let engine = block_engine().await;
+        let history = DispatchingOperationEngine::new(
+            engine.get_dispatcher(),
+            Arc::new(holon_api::SystemClock),
+        )
+        .with_state_reader(Arc::new(FailingReader));
         let id = |k: usize, i: usize| format!("block:s{k}-{i}");
         let create = |id: String| {
             let params = [
@@ -5849,37 +5880,55 @@ mod instantiate_template_tests {
                     replayed[at] =
                         Operation::new("block", "rewrite_link_resolution", "", HashMap::new());
                 }
-                None => {}
+                Some((_, Failure::Unreadable)) | None => {}
             }
+            let unreadable = match failure {
+                Some((at, Failure::Unreadable)) => Precondition {
+                    fields: vec![holon_core::FieldFingerprint {
+                        entity_id: EntityUri::parse(&id(k, at)).expect("a block id"),
+                        field: "content".to_string(),
+                        expected: Value::String(id(k, at)),
+                    }],
+                },
+                _ => Precondition::default(),
+            };
+            let (before_undo, before_redo) = match leg {
+                HistoryLeg::Undo => (unreadable, Precondition::default()),
+                HistoryLeg::Redo => (Precondition::default(), unreadable),
+            };
             let entry = UndoEntry::of_ops(
                 ops,
                 inverse_ops,
                 OpOrigin::User,
                 0,
-                Precondition::default(),
-                Precondition::default(),
+                before_undo,
+                before_redo,
             );
-            engine.push_undo_entry_for_test(entry).await;
+            history.push_undo_entry_for_test(entry).await;
         }
         let mut order: Vec<usize> = (0..steps.len()).rev().collect();
         if let HistoryLeg::Redo = leg {
             for _ in steps {
-                assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::Applied);
+                assert_eq!(history.undo().await.expect("undo"), UndoOutcome::Applied);
             }
             order.reverse();
         }
         for k in order {
             let (parts, failure) = steps[k];
+            let before = stored_texts(&engine).await;
             let outcome = match leg {
-                HistoryLeg::Undo => engine.undo().await,
-                HistoryLeg::Redo => engine.redo().await,
+                HistoryLeg::Undo => history.undo().await,
+                HistoryLeg::Redo => history.redo().await,
             }
             .unwrap_or_else(|e| panic!("step {k} of {steps:?} gives an error: {e:#}"));
             let done = match failure {
                 None => parts,
                 Some((at, Failure::AtPart)) => at,
-                Some((_, Failure::Refused)) => 0,
+                Some((_, Failure::Refused | Failure::Unreadable)) => 0,
             };
+            if done == 0 {
+                assert_eq!(stored_texts(&engine).await, before, "step {k} of {steps:?}");
+            }
             for i in 0..parts {
                 let there = ids_present(&engine, &[&id(k, i)]).await == 1;
                 let replayed = there == matches!(leg, HistoryLeg::Redo);
@@ -5895,13 +5944,17 @@ mod instantiate_template_tests {
                         format!("; not {past}: ")
                     };
                     assert!(reason.contains(&words), "step {k} of {steps:?}: {reason}");
+                    if let Some((_, Failure::Unreadable)) = failure {
+                        let named = reason.starts_with("\"Create\" failed; ");
+                        assert!(named, "step {k} of {steps:?}: {reason}");
+                    }
                 }
                 (_, other) => panic!("step {k} of {steps:?} gives {other:?}"),
             }
         }
         let last = match leg {
-            HistoryLeg::Undo => engine.undo().await,
-            HistoryLeg::Redo => engine.redo().await,
+            HistoryLeg::Undo => history.undo().await,
+            HistoryLeg::Redo => history.redo().await,
         };
         assert_eq!(last.expect("one more press"), UndoOutcome::Empty);
     }
@@ -5912,7 +5965,7 @@ mod instantiate_template_tests {
     fn a_failing_step_leaves_its_list_and_the_next_press_takes_the_next_step() {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         for leg in [HistoryLeg::Undo, HistoryLeg::Redo] {
-            for failure in [Failure::Refused, Failure::AtPart] {
+            for failure in [Failure::Refused, Failure::AtPart, Failure::Unreadable] {
                 for at in 0..3 {
                     let failing = (3, Some((at, failure)));
                     runtime.block_on(press_through(leg, &[(1, None), failing, (1, None)]));
