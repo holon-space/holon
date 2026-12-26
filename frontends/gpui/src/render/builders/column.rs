@@ -109,7 +109,10 @@ pub(crate) fn eager_collection_div(view: &ReactiveView, ctx: &GpuiRenderContext)
     // row's line. The default stacks them full-width — what a page tree or
     // outline wants.
     let layout = view.layout();
-    let gap = px(layout.as_ref().map(|l| l.gap).unwrap_or(0.0));
+    let gap = px(layout
+        .as_ref()
+        .map(|l| l.gap_at(super::style::window_width(ctx.services())))
+        .unwrap_or(0.0));
     let mut list_div = match layout.as_ref().map(|l| l.flow).unwrap_or_default() {
         ItemFlow::Stacked => div().flex().flex_col().w_full().gap(gap),
         ItemFlow::Row => div().flex().flex_row().items_center().gap(gap),

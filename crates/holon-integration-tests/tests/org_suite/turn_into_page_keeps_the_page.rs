@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt;
 use holon_api::EntityName;
@@ -659,15 +660,17 @@ async fn judge_path(
         page.make(session).await;
     }
     let before = seen(session).await;
+    let hold = match pages.iter().any(late) {
+        true => {
+            let projector = session.loro_sync_handle().expect("the projector");
+            Some(projector.hold_outbound().await)
+        }
+        false => None,
+    };
     for page in pages.iter().filter(|page| late(page)) {
         page.make(session).await;
     }
     let could = history(session).await;
-    for page in pages.iter().filter(|page| late(page)) {
-        let sql = format!("SELECT id FROM block_raw WHERE id = '{}'", page.id);
-        let rows = session.query_sql(&sql).await.expect("read the page row");
-        assert!(rows.is_empty(), "{what}: SQL has the page already");
-    }
 
     let names: Vec<_> = pages.iter().map(|page| page.name.as_str()).collect();
     let path = names.join("/");
@@ -685,7 +688,42 @@ async fn judge_path(
         .into_iter()
         .map(|(k, v)| (k.to_string(), Value::String(v)))
         .collect();
-    let outcome = session.execute_operation("block", op, params).await;
+    for page in pages.iter().filter(|page| late(page)) {
+        let sql = format!("SELECT id FROM block_raw WHERE id = '{}'", page.id);
+        let rows = session.query_sql(&sql).await.expect("read the page row");
+        assert!(
+            rows.is_empty(),
+            "RIG: the hold of the projection let the page {} into SQL before the command: {what}",
+            page.name
+        );
+    }
+    let refused = pages.iter().enumerate().find(|(i, page)| {
+        let has_page_below = pages.get(i + 1).is_some_and(|below| below.stop.at_place());
+        match page.stop.page {
+            Page::Absent => false,
+            // SQL shows the id free, or held at another place.
+            Page::MovedAway | Page::EmptyMovedAway => late(page),
+            Page::Empty => !page.stop.titled && has_page_below,
+            Page::Text | Page::Tag | Page::Property | Page::Child => !page.stop.titled,
+        }
+    });
+    let command = session.execute_operation("block", op, params);
+    let outcome = match (hold, refused) {
+        (Some(hold), None) => {
+            // The command itself can wait for the late page. Ok is right in
+            // both orders, so this time decides no verdict.
+            let release = async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                drop(hold);
+            };
+            tokio::join!(command, release).0
+        }
+        (hold, _) => {
+            let outcome = command.await;
+            drop(hold);
+            outcome
+        }
+    };
 
     let now = seen(session).await;
     let holds = held(session).await;
@@ -722,16 +760,6 @@ async fn judge_path(
             format!("+ {}: #+ID: {id}", file.display())
         })
         .collect();
-    let refused = pages.iter().enumerate().find(|(i, page)| {
-        let has_page_below = pages.get(i + 1).is_some_and(|below| below.stop.at_place());
-        match page.stop.page {
-            Page::Absent => false,
-            // SQL shows the id free, or held at another place.
-            Page::MovedAway | Page::EmptyMovedAway => late(page),
-            Page::Empty => !page.stop.titled && has_page_below,
-            Page::Text | Page::Tag | Page::Property | Page::Child => !page.stop.titled,
-        }
-    });
     match (outcome, refused) {
         (Err(notice), Some((_, page))) => {
             let what = format!("{what}: {notice:#}");
@@ -823,13 +851,6 @@ fn each_kind_of_page_and_each_spelling_without_loro() {
     run(false, &members());
 }
 
-/// Holds the projection to SQL back, so that a page just made is late.
-fn hold_the_projection_back() {
-    // SAFETY: nextest gives each test a process, and no thread of a session
-    // runs yet.
-    unsafe { std::env::set_var("HOLON_TEST_PROJECTOR_LAG_MS", "600") };
-}
-
 /// Every name is one part of `path_members()` and one test for each storage,
 /// so that no single test needs the time of the whole list.
 macro_rules! path_parts {
@@ -839,7 +860,6 @@ macro_rules! path_parts {
         mod each_kind_of_page_on_a_path_with_loro {
             $(#[test]
             fn $part() {
-                super::hold_the_projection_back();
                 super::run(true, &super::path_part(stringify!($part)));
             })+
         }
@@ -897,7 +917,6 @@ proptest! {
         loro in any::<bool>(),
         scenarios in proptest::collection::vec(scenario(some_path()), 3..8)
     ) {
-        hold_the_projection_back();
         run(loro, &scenarios);
     }
 }

@@ -162,7 +162,7 @@ fn a_named_gap_reaches_the_collection_layout() {
             .and_then(|v| v.layout())
             .expect("a `list` builds a collection view")
             .gap,
-        12.0,
+        Some(12.0),
         "the shadow builder must read the authored gap, not the layout default"
     );
 }

@@ -684,11 +684,11 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 params.insert("id".to_string(), Value::String(id.to_string()));
                 params.insert("field".to_string(), Value::String("content".to_string()));
                 params.insert("value".to_string(), old);
-                // `content` is a projected column the `SqlUndoStateReader` can
-                // read, so a real fingerprint arms the stale-guard: an undo
-                // that runs after the block was deleted/edited reads a
-                // divergent (or absent) value and is dropped loudly instead of
-                // replaying a stale inverse.
+                // The `SqlUndoStateReader` can read `content`, so a real
+                // fingerprint arms the stale-guard: an undo that runs after
+                // the block was deleted/edited reads a divergent (or absent)
+                // value and is dropped loudly instead of replaying a stale
+                // inverse.
                 (
                     Some(block_op("set_field", params)),
                     vec![FieldDelta::new(
@@ -709,12 +709,15 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 let mut params = HashMap::new();
                 params.insert("id".to_string(), Value::String(id.to_string()));
                 params.insert("field".to_string(), Value::String("task_state".to_string()));
-                params.insert("value".to_string(), old);
-                // `task_state` lives in the `properties` JSON blob, not a
-                // column, so the column-only reader can't fingerprint it —
-                // empty `changes` (single-writer safe). The inverse is still
-                // real, so a cycle now pushes an undoable entry.
-                (Some(block_op("set_field", params)), Vec::new())
+                params.insert("value".to_string(), old.clone());
+                let new = match holon_api::TaskStateWrite::parse(&value)? {
+                    holon_api::TaskStateWrite::Clear => Value::REMOVED,
+                    holon_api::TaskStateWrite::Set(state) => Value::String(state.keyword),
+                };
+                (
+                    Some(block_op("set_field", params)),
+                    vec![FieldDelta::new(id, field, old, new)],
+                )
             }
             f if holon_api::EdgeField::is_edge_column(f) => {
                 // Edge fields are set-valued: a write is a whole-set replace,
@@ -795,10 +798,8 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 // path), so undo of a first-time property write leaves the
                 // block genuinely property-free rather than pinning a
                 // null-valued key; a property that HELD a null inverts to that
-                // null. The properties blob is not a column the
-                // `SqlUndoStateReader` fingerprints, so `changes` stays empty
-                // (single-writer safe) while the inverse is a real,
-                // provably-correct restore.
+                // null. A block column written through this arm reports no
+                // change.
                 let old = match field {
                     "block_type" => prior.block_type.clone().map(Value::from),
                     _ => prior.get_property(field),
@@ -807,8 +808,17 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 let mut params = HashMap::new();
                 params.insert("id".to_string(), Value::String(id.to_string()));
                 params.insert("field".to_string(), Value::String(field.to_string()));
-                params.insert("value".to_string(), old);
-                (Some(block_op("set_field", params)), Vec::new())
+                params.insert("value".to_string(), old.clone());
+                let changes = if holon_api::schema::BLOCK.columns().contains(&field) {
+                    Vec::new()
+                } else {
+                    let new = value
+                        .clone()
+                        .with_canonical_json()
+                        .map_err(|e| format!("set_field('{field}'): no JSON document: {e}"))?;
+                    vec![FieldDelta::new(id, field, old, new)]
+                };
+                (Some(block_op("set_field", params)), changes)
             }
         };
 

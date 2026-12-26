@@ -467,7 +467,7 @@ struct CollectionBuilder {
     layout: &'static str,
     /// Args the call needs to reach `layout`.
     args: &'static str,
-    /// The gap it lays out at when its call site names none.
+    /// The gap it lays out at on the desktop when its call site names none.
     default_gap: f32,
     /// Whether it can lay its items side by side (`horizontal:` / `wrap:`).
     flows: bool,
@@ -599,12 +599,21 @@ impl LayoutCase {
     }
 
     /// The layout the source names, or `None` when a keyword is refused.
-    fn model(&self) -> Option<(f32, ItemFlow)> {
+    fn model(&self) -> Option<([f32; GAP_WINDOWS.len()], ItemFlow)> {
         let resolve = |kw: Option<Kw>| kw.map(|kw| kw.resolve(&self.row));
         let gap = match resolve(self.gap) {
-            None => self.collection.default_gap,
-            Some(Value::Integer(i)) => i as f32,
-            Some(Value::Float(f)) => f as f32,
+            None => {
+                let on_a_phone = match self.collection.layout {
+                    "tree" | "outline" => 0.0,
+                    _ => self.collection.default_gap,
+                };
+                GAP_WINDOWS.map(|w| match w {
+                    Some(w) if w < 600.0 => on_a_phone,
+                    _ => self.collection.default_gap,
+                })
+            }
+            Some(Value::Integer(i)) => [i as f32; GAP_WINDOWS.len()],
+            Some(Value::Float(f)) => [f as f32; GAP_WINDOWS.len()],
             Some(_) => return None,
         };
         let horizontal = match resolve(self.horizontal) {
@@ -668,13 +677,18 @@ fn layout_case() -> impl Strategy<Value = LayoutCase> {
         )
 }
 
+/// The window widths a gap is judged at: none yet, and both sides of the phone
+/// breakpoint.
+const GAP_WINDOWS: [Option<f32>; 5] = [None, Some(360.0), Some(599.0), Some(600.0), Some(1512.0)];
+
 /// What a leg made of a source: the layout it draws, or the message of the
 /// error node it draws instead.
 #[derive(Debug, PartialEq)]
 enum Answer {
     Layout {
         name: String,
-        gap: f32,
+        /// Per width of [`GAP_WINDOWS`].
+        gap: [f32; GAP_WINDOWS.len()],
         flow: ItemFlow,
     },
     Refused(String),
@@ -699,7 +713,7 @@ fn answer_of(node: &ReactiveViewModel) -> Answer {
         });
     Answer::Layout {
         name: layout.name().to_string(),
-        gap: layout.gap,
+        gap: GAP_WINDOWS.map(|w| layout.gap_at(w)),
         flow: layout.flow,
     }
 }
@@ -1225,6 +1239,38 @@ fn every_typed_param_is_honoured_or_refused() {
                 }
             },
         }
+        Ok(())
+    });
+}
+
+// ── `mt` on a widget that aligns with `first_line` is refused ──────────────
+
+#[test]
+fn mt_on_a_first_line_widget_is_refused_at_the_parse_whatever_its_value() {
+    let case = (
+        proptest::sample::select(&["icon", "state_toggle"][..]),
+        proptest::sample::select(PARAM_VALUES),
+        any::<bool>(),
+    );
+    run_property(case, |(builder, value, nested)| {
+        let call = format!("{builder}(#{{size: 12, mt: {value}}})");
+        let source = if nested {
+            format!(r#"row(text("a"), selectable({call}))"#)
+        } else {
+            call
+        };
+        let message = match holon_api::render_dsl::parse_render_dsl(&source) {
+            Ok(expr) => {
+                return Err(TestCaseError::fail(format!(
+                    "`{source}` must be refused at the parse, got {expr:?}"
+                )));
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        prop_assert!(
+            message.contains(builder) && message.contains("first_line: true"),
+            "`{source}`: the refusal must name `{builder}` and `first_line: true`: {message}"
+        );
         Ok(())
     });
 }
