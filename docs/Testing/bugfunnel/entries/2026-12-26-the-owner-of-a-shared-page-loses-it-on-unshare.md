@@ -72,6 +72,10 @@ places asked so:
   `ShareEndKeeps_oldrefused.cfg` are red without them.
 - Open: a hold that begins after the second question is not seen (#2518). The
   spec reaches it with `NeverLateHold`.
-- Open: the keystone transition for an owner's `unshare`.
+- The two-device keystone has the transition `UnsharePage`, with the page's file
+  in step, edited outside, or held.
+- Open: that transition does not draw the exit "Publish it here" of a hold.
+- Open: the first look at a page after an outside edit of its file can show the
+  old text, with and without a share (#1007).
 - Open: the incremental path of `project_pass` (`registered_share_rows`) asks in
   the same order, for a page shared and unshared within one pass.
