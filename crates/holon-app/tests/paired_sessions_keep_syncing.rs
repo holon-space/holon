@@ -414,7 +414,7 @@ async fn a_pair_without_a_device_list_is_disclosed_and_the_session_runs() {
             .iter()
             .any(|c| {
                 c.subject == ROOT_CONTAINER_ID
-                    && matches!(&c.reason, ConditionKind::PairedSyncNotStarted { cause }
+                    && matches!(&c.reason, ConditionKind::PairedSyncNotStarted { cause, store_broken: false }
                         if cause.contains("pair this device again"))
             })
     })
@@ -719,6 +719,17 @@ async fn typed_text_survives_a_panic(dialled: bool, typed: Typed) {
     })
     .await;
     assert!(!j.offers_rounds().await, "the device still serves rounds");
+    let bus = j.injector.resolve::<Arc<ConditionBus>>().subscribe();
+    let ended = bus
+        .current
+        .iter()
+        .find(|c| matches!(c.reason, ConditionKind::PairedSyncNotStarted { .. }))
+        .expect("raised above");
+    let ended = format!("{:?}", ended.reason.detail(&ended.subject));
+    assert!(
+        ended.contains("restart Holon") && !ended.contains("kept on this device"),
+        "the notice promises what is not true: {ended}"
+    );
 
     let stopped = holon_app::shutdown_session(&j.injector).await;
     eprintln!("STOPPED {stopped:?}");

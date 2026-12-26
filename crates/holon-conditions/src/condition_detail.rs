@@ -499,10 +499,20 @@ impl ConditionKind {
                 ))
             }
 
-            Self::PairedSyncNotStarted { cause } => ConditionDetail::prose(format!(
-                "Holon does not sync {subject} with your paired devices: {cause}. Your edits are \
-                 kept on this device"
-            )),
+            Self::PairedSyncNotStarted {
+                cause,
+                store_broken,
+            } => {
+                let edits = if *store_broken {
+                    "Until then edits are not saved; when you type, a notice says where that text \
+                     is"
+                } else {
+                    "Your edits are kept on this device"
+                };
+                ConditionDetail::prose(format!(
+                    "Holon does not sync {subject} with your paired devices: {cause}. {edits}"
+                ))
+            }
 
             // Says what is and is not at risk, because "no recovery code"
             // reads as "my data is one keychain away from gone" and that is

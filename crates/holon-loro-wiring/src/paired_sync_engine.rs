@@ -343,12 +343,13 @@ pub(crate) async fn run_session(
         }
     }
     let ended = advertiser.end_share(ROOT_CONTAINER_ID).await;
-    net.stop().await?;
-    advertised?;
-    ended?;
-    anyhow::ensure!(
-        !document.is_broken(),
-        "the document broke in this session; restart Holon"
-    );
-    Ok(())
+    let ended = net.stop().await.and(advertised).and(ended);
+    if document.is_broken() {
+        let broke = "the document broke in this session; restart Holon";
+        return Err(match ended {
+            Ok(()) => anyhow::anyhow!(broke),
+            Err(e) => e.context(broke),
+        });
+    }
+    ended
 }

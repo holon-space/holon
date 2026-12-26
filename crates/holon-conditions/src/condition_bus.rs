@@ -533,9 +533,10 @@ pub enum ConditionKind {
     },
     /// The sync with the paired devices did not start, or ended before the
     /// session. `subject` is the container; `cause` names the remedy.
+    /// `store_broken`: until a restart the store takes no edit.
     ///
     /// All-clear: none in this process.
-    PairedSyncNotStarted { cause: String },
+    PairedSyncNotStarted { cause: String, store_broken: bool },
     /// This device minted its owner identity key on its first share, and the
     /// one-time recovery code that key produced could not be shown to anyone —
     /// no surface exists yet that can display it (ADR 0028 D1 defers the mint

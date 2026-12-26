@@ -666,23 +666,34 @@ fn spawn_paired_sync(
     shutdown: &holon_api::lifecycle::SessionShutdown,
     scanned: holon_core::SyncGateWatcher,
 ) {
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use futures::FutureExt;
     use holon_conditions::condition_bus::Condition;
     use holon_conditions::condition_bus::ConditionBus;
     use holon_conditions::condition_bus::ConditionKind;
 
     let bus = resolver.resolve::<Arc<ConditionBus>>();
+    let store = (*resolver.resolve::<LoroDocumentStore>()).clone();
+    let store_broken = Arc::new(AtomicBool::new(false));
     let not_started = {
         let bus = (*bus).clone();
+        let store_broken = store_broken.clone();
         move |cause: String| {
             tracing::error!("[paired-sync] {cause}");
             bus.emit(Condition {
                 subject: holon_loro::container_registry::ROOT_CONTAINER_ID.to_owned(),
-                reason: ConditionKind::PairedSyncNotStarted { cause },
+                reason: ConditionKind::PairedSyncNotStarted {
+                    cause,
+                    store_broken: store_broken.load(Ordering::SeqCst),
+                },
             });
         }
     };
     let session = crate::paired_sync_engine::run_session(
-        (*resolver.resolve::<LoroDocumentStore>()).clone(),
+        store.clone(),
         (*resolver.resolve::<Arc<holon_loro::share_identity::IdentitySlot>>()).clone(),
         (*bus).clone(),
         resolver.resolve::<holon_api::InjectedClock>().0.clone(),
@@ -693,8 +704,12 @@ fn spawn_paired_sync(
     shutdown.spawn_disclosing_panic(
         "paired-sync",
         async move {
-            if let Err(e) = session.await {
-                not_started(format!("{e:#}"));
+            let ended = AssertUnwindSafe(session).catch_unwind().await;
+            store_broken.store(store.is_broken().await, Ordering::SeqCst);
+            match ended {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => not_started(format!("{e:#}")),
+                Err(panic) => std::panic::resume_unwind(panic),
             }
         },
         move |message| on_panic(message.to_owned()),
