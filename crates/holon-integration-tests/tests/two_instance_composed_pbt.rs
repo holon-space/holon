@@ -4011,4 +4011,5 @@ proptest! {
 }
 
 mod after_pairing;
+mod restarted_owner;
 mod vault_replication;
