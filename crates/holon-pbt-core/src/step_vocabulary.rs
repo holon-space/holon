@@ -742,7 +742,7 @@ step_field_via_json!(
         },
         crate::types::FileAtShareEnd::Held {
             foreign: holon_api::EntityUri::block("blk-b"),
-            keep_copy: true,
+            exit: crate::types::HeldFileExit::KeepCopy,
         },
     ]
 );

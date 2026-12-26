@@ -287,13 +287,26 @@ pub enum FileAtShareEnd {
     },
     /// An external editor has pasted `foreign`, a block of another document,
     /// into the file, so Holon holds the file. The end is refused until the
-    /// user leaves the hold: with a kept copy of the held text if `keep_copy`,
-    /// else by discarding it.
+    /// user leaves the hold by `exit`.
     Held {
         foreign: holon_api::EntityUri,
-        keep_copy: bool,
+        exit: HeldFileExit,
     },
 }
+
+/// The button by which the user leaves the hold of a shared page's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HeldFileExit {
+    /// The file goes back; a kept copy has the held text.
+    KeepCopy,
+    /// The file goes back; the held text is gone.
+    Discard,
+    /// The pasted block stays in the page as a new block under a fresh id.
+    PublishHere,
+}
+
+/// The headline an outside editor pastes for [`FileAtShareEnd::Held`].
+pub const PASTED_TITLE: &str = "pasted";
 
 /// What [`ExternalFileEdit::Empty`] with `whitespace` leaves in the file.
 pub const WHITESPACE_ONLY: &str = " \t\n  \n";

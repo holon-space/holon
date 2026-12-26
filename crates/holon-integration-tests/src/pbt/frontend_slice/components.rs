@@ -6063,17 +6063,20 @@ impl HeadlessFrontendComponent {
     /// Pastes `foreign`, a block of another document, into the file of the
     /// shared `page`, so Holon holds the file. `end`, the end of the share,
     /// must be refused and leave the file, the page's rows and the hold as they
-    /// are. Then the user leaves the hold, which puts the file back as it was
-    /// before the paste; with `keep_copy` a kept copy has the held text.
+    /// are. Then the user leaves the hold by `exit`. "Publish it here" gives
+    /// the pasted block a fresh id and leaves the rest of the held text; the
+    /// other exits put the file back as it was before the paste.
     pub async fn refuse_end_while_file_is_held(
         &self,
         page: &EntityUri,
         foreign: &EntityUri,
-        keep_copy: bool,
+        exit: holon_pbt_core::types::HeldFileExit,
         end: impl std::future::Future<Output = anyhow::Result<holon_api::OpOutcome>>,
     ) {
         use holon_conditions::ConditionKind;
         use holon_conditions::condition_profile::OpId;
+        use holon_pbt_core::types::HeldFileExit;
+        use holon_pbt_core::types::PASTED_TITLE;
         const SEAM: &str = "refuse_end_while_file_is_held";
         let path = self.doc_file(page, SEAM).await;
         let bus = self
@@ -6099,10 +6102,9 @@ impl HeadlessFrontendComponent {
         if !held.is_empty() && !held.ends_with('\n') {
             held.push('\n');
         }
-        held.push_str(&format!(
-            "* pasted\n:PROPERTIES:\n:ID: {}\n:END:\n",
-            self.resolve_id(foreign).id()
-        ));
+        let kept = held.len();
+        let pasted = |id: &str| format!("* {PASTED_TITLE}\n:PROPERTIES:\n:ID: {id}\n:END:\n");
+        held.push_str(&pasted(self.resolve_id(foreign).id()));
         self.write_org_file_and_await_ingest(&path, &held, SEAM)
             .await;
         assert!(
@@ -6138,24 +6140,42 @@ impl HeadlessFrontendComponent {
             notices()
         );
 
-        let exit = if keep_copy {
-            OpId::KeepFileCopy
-        } else {
-            OpId::DiscardFileEdit
+        let remedy = match exit {
+            HeldFileExit::KeepCopy => OpId::KeepFileCopy,
+            HeldFileExit::Discard => OpId::DiscardFileEdit,
+            HeldFileExit::PublishHere => OpId::PublishHere,
         };
-        self.fire_file_remedy(&self.resolve_id(page), exit).await;
+        self.fire_file_remedy(&self.resolve_id(page), remedy).await;
+        self.await_ingest(&path, SEAM).await;
         self.settle_projections(SEAM).await;
         let after = notices();
         assert!(
             !is_held(),
             "[{SEAM}] {path:?} is still held after {exit:?}: {after:?}"
         );
+        let now = self.read_vault_file(&path, SEAM).await;
+        if exit == HeldFileExit::PublishHere {
+            let page_now = subtree_ids(&self.all_blocks().await, &self.resolve_id(page));
+            let new: Vec<_> = page_now.difference(&rows).collect();
+            let [published] = new[..] else {
+                panic!("[{SEAM}] {exit:?} made not one new row of {page}: {new:?}");
+            };
+            assert!(
+                rows.is_subset(&page_now),
+                "[{SEAM}] {exit:?} took rows of {page}: {rows:?}, now {page_now:?}"
+            );
+            assert_eq!(
+                without_share_mark(&now),
+                without_share_mark(&format!("{}{}", &held[..kept], pasted(published.id()))),
+                "[{SEAM}] {path:?} after {exit:?}, against the held text with a fresh id"
+            );
+            return;
+        }
         assert_eq!(
-            self.read_vault_file(&path, SEAM).await,
-            before,
+            now, before,
             "[{SEAM}] {path:?} after {exit:?}, against its text before the paste"
         );
-        if keep_copy {
+        if exit == HeldFileExit::KeepCopy {
             let copies: Vec<String> = after
                 .into_iter()
                 .filter_map(|n| match n {

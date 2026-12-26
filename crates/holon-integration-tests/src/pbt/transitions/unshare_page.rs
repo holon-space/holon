@@ -22,6 +22,8 @@ use holon_pbt_core::capabilities::RefSharedViewMut;
 use holon_pbt_core::capabilities::SutTwoInstance;
 use holon_pbt_core::types::ExternalFileEdit;
 use holon_pbt_core::types::FileAtShareEnd;
+use holon_pbt_core::types::HeldFileExit;
+use holon_pbt_core::types::PASTED_TITLE;
 use holon_pbt_core::validation::Reason;
 use holon_pbt_core::validation::check;
 use proptest::prelude::*;
@@ -79,8 +81,13 @@ fn ends_of(state: &ReferenceState, page: EntityUri) -> BoxedStrategy<UnsharePage
         files.push((2, edited));
     }
     if !foreign.is_empty() {
-        let held = (prop::sample::select(foreign), any::<bool>())
-            .prop_map(|((_, foreign, _), keep_copy)| FileAtShareEnd::Held { foreign, keep_copy })
+        let exits = vec![
+            HeldFileExit::KeepCopy,
+            HeldFileExit::Discard,
+            HeldFileExit::PublishHere,
+        ];
+        let held = (prop::sample::select(foreign), prop::sample::select(exits))
+            .prop_map(|((_, foreign, _), exit)| FileAtShareEnd::Held { foreign, exit })
             .boxed();
         files.push((2, held));
     }
@@ -144,6 +151,16 @@ impl TransitionRef<ReferenceState> for UnsharePage {
     }
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
+        if let FileAtShareEnd::Held {
+            exit: HeldFileExit::PublishHere,
+            ..
+        } = &self.file
+        {
+            let id = state.ingest_external_write(&[], |state| {
+                state.create_block_under_outside_history(&self.page, PASTED_TITLE)
+            });
+            state.files.ingest_origin_blocks.insert(id);
+        }
         let mut copy = copy_of(state, &self.page);
         if let FileAtShareEnd::Edited {
             block,

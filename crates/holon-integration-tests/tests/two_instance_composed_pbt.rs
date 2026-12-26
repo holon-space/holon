@@ -3499,6 +3499,7 @@ use holon_integration_tests::pbt::transitions::MovePlacedRoot;
 use holon_integration_tests::pbt::transitions::SharePage;
 use holon_integration_tests::pbt::transitions::UnsharePage;
 use holon_pbt_core::types::FileAtShareEnd;
+use holon_pbt_core::types::HeldFileExit;
 
 /// One invariant's verdict, demanded: absent or `Skipped` is a failure, because
 /// the chain exists to put the store in exactly the state it judges.
@@ -3621,13 +3622,12 @@ fn recipient_delete_chain(subtree: bool) {
 /// **The end of a share leaves the page with its owner and a copy with the
 /// receiver.** One chain for each state of the page's file at the end: in step
 /// with the store, with an outside edit Holon has not read, with and without a
-/// watcher event for that save, or held, with each exit of the hold that makes
-/// no new block.
+/// watcher event for that save, or held, with each exit of the hold.
 #[test]
 fn an_ended_share_leaves_the_owner_its_page_and_the_receiver_its_copy() {
     share_end_chain(|_, _| FileAtShareEnd::InStep);
-    for keep_copy in [true, false] {
-        share_end_chain(|_, foreign| FileAtShareEnd::Held { foreign, keep_copy });
+    for exit in [HeldFileExit::KeepCopy, HeldFileExit::Discard] {
+        share_end_chain(|_, foreign| FileAtShareEnd::Held { foreign, exit });
     }
     for watcher_sees in [true, false] {
         share_end_chain(|line, _| FileAtShareEnd::Edited {
@@ -3637,6 +3637,18 @@ fn an_ended_share_leaves_the_owner_its_page_and_the_receiver_its_copy() {
             watcher_sees,
         });
     }
+}
+
+/// **"Publish it here", then the end: each line is there once.** The pasted
+/// line is a new block of the owner's page and of the receiver's copy, and the
+/// page it was copied from keeps its own. A test of its own, beside the chain
+/// above, because each chain boots two sessions.
+#[test]
+fn a_line_published_from_a_held_file_is_there_once_after_the_end() {
+    share_end_chain(|_, foreign| FileAtShareEnd::Held {
+        foreign,
+        exit: HeldFileExit::PublishHere,
+    });
 }
 
 /// Share a page, add the line `outside` to it and to another page, end the

@@ -820,10 +820,12 @@ impl SutTwoInstance for TwoInstanceHandle {
             .owner
             .frontend()
             .expect("the owner boots a frontend session");
-        if let holon_pbt_core::types::FileAtShareEnd::Held { foreign, keep_copy } = file {
+        if let holon_pbt_core::types::FileAtShareEnd::Held { foreign, exit } = file {
             owner
-                .refuse_end_while_file_is_held(page, foreign, *keep_copy, unshare())
+                .refuse_end_while_file_is_held(page, foreign, *exit, unshare())
                 .await;
+            // The model gives the receiver a published block too.
+            self.settle_shares().await;
         }
         let end = async {
             unshare()
