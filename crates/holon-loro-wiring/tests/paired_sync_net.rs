@@ -1740,3 +1740,118 @@ fn drawn_runs_of_the_net_are_runs_of_the_spec() {
     }
     met.into_inner().all_reached("DRAWN");
 }
+
+/// Where the stop comes, after the last round of the run.
+#[derive(Clone, Copy, Debug)]
+enum StopAt {
+    Round,
+    /// This share of the pause has passed, in percent.
+    Pause(u64),
+}
+
+/// The next dial of the device, and how long it took to come.
+async fn next_dial(dev: &Device) -> (Call, Duration) {
+    let from = tokio::time::Instant::now();
+    loop {
+        if let Some(call) = dev.calls.lock().unwrap().pop() {
+            return (call, from.elapsed());
+        }
+        assert!(from.elapsed() < 2 * net::LONGEST_PAUSE, "no dial comes");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Each number of `outages` is that many broken rounds, then a good one and an
+/// edit. After them come `last` broken rounds and the stop.
+async fn pauses_and_stop(outages: &[u32], last: u32, stop: StopAt) {
+    let near = |waited: Duration, wanted: Duration| {
+        assert!(
+            waited >= wanted && waited < wanted + Duration::from_millis(20),
+            "a dial after {waited:?} and not {wanted:?}"
+        );
+    };
+    let pause = |broken: u32| Duration::from_secs(2u64.pow(broken - 1).min(60));
+    let unreachable = |call: Call| assert!(call.answer.send(Answer::Unreachable).is_ok());
+
+    let mut dev = Device::new(OWNER);
+    dev.disk.lock().unwrap().list.insert(1);
+    dev.boot(OWNER, &TestClock::new(1_000));
+    let (mut call, _) = next_dial(&dev).await;
+    for broken in outages {
+        for n in 1..=*broken {
+            unreachable(call);
+            let (next, waited) = next_dial(&dev).await;
+            near(waited, pause(n));
+            call = next;
+        }
+        assert!(
+            call.answer
+                .send(Answer::Reply(Sent::of(&new_doc(1))))
+                .is_ok()
+        );
+        tokio::time::sleep(2 * net::LONGEST_PAUSE).await;
+        assert!(dev.calls.lock().unwrap().is_empty(), "a dial with no edit");
+        dev.doc.get_text("t").insert(0, "x").unwrap();
+        dev.doc.commit();
+        let (next, waited) = next_dial(&dev).await;
+        near(waited, net::LOCAL_COMMIT_DEBOUNCE);
+        call = next;
+    }
+    for n in 1..last {
+        unreachable(call);
+        let (next, waited) = next_dial(&dev).await;
+        near(waited, pause(n));
+        call = next;
+    }
+    let net = dev.net().clone();
+    let stopping = match stop {
+        StopAt::Round => {
+            let stopping = tokio::spawn(async move { net.stop().await });
+            tokio::time::sleep(net::LONGEST_PAUSE).await;
+            assert!(!stopping.is_finished(), "a stop left its round behind");
+            unreachable(call);
+            stopping
+        }
+        StopAt::Pause(percent) => {
+            unreachable(call);
+            tokio::time::sleep(pause(last) * percent as u32 / 100).await;
+            tokio::spawn(async move { net.stop().await })
+        }
+    };
+    settle().await;
+    assert!(stopping.is_finished(), "a stop waits for a pause");
+    stopping.await.expect("a stop does not panic").unwrap();
+    tokio::time::sleep(2 * net::LONGEST_PAUSE).await;
+    assert!(
+        dev.calls.lock().unwrap().is_empty(),
+        "a dial after the stop"
+    );
+}
+
+/// The replay above skips the length of a pause: the spec knows no times.
+#[test]
+fn pauses_grow_with_the_broken_rounds_and_end_at_a_stop() {
+    let run = |outages: &[u32], last, stop| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a runtime")
+            .block_on(pauses_and_stop(outages, last, stop));
+    };
+    run(&[9, 2], 1, StopAt::Round);
+    run(&[0], 8, StopAt::Pause(50));
+
+    let stop = prop_oneof![Just(StopAt::Round), (0u64..95).prop_map(StopAt::Pause)];
+    let drawn = (prop::collection::vec(0u32..10, 0..4), 1u32..10, stop);
+    TestRunner::new(Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&drawn, |(outages, last, stop)| {
+        run(&outages, last, stop);
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
