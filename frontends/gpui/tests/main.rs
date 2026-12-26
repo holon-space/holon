@@ -159,6 +159,7 @@ mod tracked_layout_neutrality;
 mod tree_row_first_line_alignment;
 #[cfg(feature = "pbt")]
 mod typed_line_keeps_its_letters_windowed;
+mod undo_keys_give_the_line_back_windowed;
 mod undo_redo_keybinding;
 mod undo_survives_blur_windowed;
 mod vault_loading_placeholder_windowed;

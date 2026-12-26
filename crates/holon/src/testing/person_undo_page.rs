@@ -106,7 +106,8 @@ impl PageStep {
 
 #[derive(Clone, Debug)]
 pub enum Expect {
-    /// Each undo and each redo gives the page from before or after its step.
+    /// Each undo and each redo gives the page from before or after its step,
+    /// also an undo that follows a redo.
     ThereAndBack,
     /// Another writer does this after the steps; the undo then writes nothing
     /// and says so.
@@ -553,7 +554,7 @@ async fn take(
     }
 }
 
-fn same(expected: &Page, actual: &Page, when: String) -> Result<(), TestCaseError> {
+pub fn same(expected: &Page, actual: &Page, when: String) -> Result<(), TestCaseError> {
     let differences = differences(expected, actual);
     if differences.is_empty() {
         return Ok(());
@@ -607,7 +608,7 @@ fn half(line: Block, text: &str, marks: Vec<MarkSpan>, written: &Block) -> Block
 /// A join leaves both texts, in their order, in the line above. A split shares
 /// the text between the line and a new one beside it; only blanks at the cut
 /// go. Every other line and field stays. Any other step passes.
-fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(), TestCaseError> {
+pub fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(), TestCaseError> {
     let mut expected = before.clone();
     for (page, after) in expected.iter_mut().zip(after) {
         match *step {
@@ -893,15 +894,19 @@ pub async fn undo_gives_the_page_back(
             "step {k} {step:?} writes nothing"
         );
     }
-    for (k, step) in steps.iter().enumerate().rev() {
-        let outcome = engine.undo().await;
-        same(
-            &pages[k],
-            &read(&root).await,
-            format!("undo of step {k} {step:?} answered {outcome:?}"),
-        )?;
-        prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
-    }
+    let undo_all = async |when: &str| {
+        for (k, step) in steps.iter().enumerate().rev() {
+            let outcome = engine.undo().await;
+            same(
+                &pages[k],
+                &read(&root).await,
+                format!("undo of step {k} {step:?} {when} answered {outcome:?}"),
+            )?;
+            prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+        }
+        Ok(())
+    };
+    undo_all("after the steps").await?;
     for (k, step) in steps.iter().enumerate() {
         let outcome = engine.redo().await;
         let actual = read(&root).await;
@@ -915,7 +920,7 @@ pub async fn undo_gives_the_page_back(
             count_step(counts, step, &pages[k][0], &pages[k + 1][0]);
         }
     }
-    Ok(())
+    undo_all("after the redo").await
 }
 
 fn agent() -> OpOrigin {
@@ -1747,4 +1752,93 @@ impl SplitPage {
     pub fn is_split(&self, actual: &Page) -> Result<(), TestCaseError> {
         wrote_the_texts(&self.split, &self.before, actual)
     }
+}
+
+/// A page that a window shows, and one step that a key takes in it.
+pub fn key_cases() -> impl Strategy<Value = Case> {
+    let shown = (lines(), text()).prop_map(|(mut lines, tail)| {
+        for line in &mut lines {
+            line.collapsed = false;
+            line.widget_only = false;
+        }
+        // The caret steps by letters, and a mark can have signs of its own.
+        lines[1].content += &tail;
+        (lines, tail.chars().count())
+    });
+    (shown, any::<bool>(), any::<proptest::sample::Index>()).prop_map(
+        |((mut lines, tail), backspace, left)| {
+            let step = match backspace {
+                true => PageStep::Join(1),
+                false => {
+                    with_marks_the_editor_reads(&mut lines[1]);
+                    PageStep::Split {
+                        line: 1,
+                        at: lines[1].content.chars().count() - left.index(tail + 1),
+                    }
+                }
+            };
+            key_case("drawn", lines, step)
+        },
+    )
+}
+
+/// Leaves out the marks with which Enter goes wrong before a split starts:
+/// - A link: a click in a short line opens the link menu, which takes Enter.
+/// - Bold on a part of a word: the editor shows `*a*b`, reads it back as no
+///   bold, and Enter cuts two signs too late.
+fn with_marks_the_editor_reads(line: &mut Block) {
+    let letters: Vec<char> = line.content.chars().collect();
+    let blank = |at: usize| letters.get(at).is_none_or(|letter| *letter == ' ');
+    if let Some(marks) = &mut line.marks {
+        marks.retain(|m| {
+            let word_before = m.start > 0 && !blank(m.start - 1);
+            m.mark == InlineMark::Bold
+                && !word_before
+                && !blank(m.start)
+                && !blank(m.end - 1)
+                && blank(m.end)
+        });
+    }
+    line.marks.take_if(|marks| marks.is_empty());
+}
+
+fn key_case(name: &str, lines: Vec<Block>, step: PageStep) -> Case {
+    Case {
+        name: name.into(),
+        lines,
+        steps: vec![step],
+        expect: Expect::ThereAndBack,
+    }
+}
+
+/// Each key in a task that holds something in each field that a window shows,
+/// and Enter in lines that hold less.
+pub fn key_examples() -> [Case; 4] {
+    let page = |line| vec![plain("one"), line, plain("three")];
+    let task = || full("ab cd two 😀");
+    let split = |at| PageStep::Split { line: 1, at };
+    let without_marks = Block {
+        marks: None,
+        ..task()
+    };
+    [
+        key_case("Enter in a line", page(plain("two")), split(1)),
+        key_case(
+            "Enter in a task without marks",
+            page(without_marks),
+            split(8),
+        ),
+        key_case(
+            "Backspace at the start of a task",
+            page(task()),
+            PageStep::Join(1),
+        ),
+        // Long enough that the click does not open the link menu, see
+        // `with_marks_the_editor_reads`.
+        key_case(
+            "Enter in a task with a link",
+            page(full("ab cd and a long line of text two 😀")),
+            split(32),
+        ),
+    ]
 }

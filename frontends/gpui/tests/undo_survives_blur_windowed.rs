@@ -76,7 +76,7 @@ fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
 }
 
-fn settle_frame(
+pub(crate) fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     env: &TestEnvironment,
@@ -120,7 +120,7 @@ fn stored(env: &TestEnvironment, id: &str, column: &str) -> Option<Value> {
 
 /// Every text the row currently PAINTS. Used to prove the undo was visible —
 /// the finding's sting is that nothing looked wrong before the blur.
-fn painted_texts(bounds: &BoundsRegistry, entity: &str) -> Vec<String> {
+pub(crate) fn painted_texts(bounds: &BoundsRegistry, entity: &str) -> Vec<String> {
     bounds.flush();
     let mut out: Vec<String> = bounds
         .all_elements()
@@ -155,7 +155,7 @@ const KEY_GAP_PAST_MERGE_WINDOW: Duration = Duration::from_millis(700);
 
 /// Where the editor commits its text.
 #[derive(Clone, Copy, PartialEq)]
-enum Editor {
+pub(crate) enum Editor {
     /// The SQL table, by operations.
     Sql,
     /// The text cell of the Loro document.
@@ -164,20 +164,20 @@ enum Editor {
     LoroOperations,
 }
 
-struct Rig<'a> {
-    app: &'a HeadlessAppContext,
-    env: &'a TestEnvironment,
-    engine: &'a Arc<ReactiveEngine>,
-    bounds: &'a BoundsRegistry,
-    driver: &'a SimUserDriver,
-    edit_id: &'a str,
-    blur_id: &'a str,
+pub(crate) struct Rig<'a> {
+    pub(crate) app: &'a HeadlessAppContext,
+    pub(crate) env: &'a TestEnvironment,
+    pub(crate) engine: &'a Arc<ReactiveEngine>,
+    pub(crate) bounds: &'a BoundsRegistry,
+    pub(crate) driver: &'a SimUserDriver,
+    pub(crate) edit_id: &'a str,
+    pub(crate) blur_id: &'a str,
 }
 
 /// Boots the app with one window, runs `body` on its two painted rows, and
 /// shuts it down. `suffix` keys the row ids so that no two arms share a
 /// `local_edit_epoch` entry.
-fn with_two_painted_rows(
+pub(crate) fn with_two_painted_rows(
     editor: Editor,
     suffix: &str,
     window_title: &'static str,
