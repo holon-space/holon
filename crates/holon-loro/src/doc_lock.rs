@@ -13,6 +13,10 @@
 //! wrapper — several wrappers over one inner doc
 //! (`LoroDocument::from_existing`, `LoroBackend::target_doc`) must share one
 //! lock or the seal is decorative.
+//!
+//! LOCK ORDER: a thread that holds two documents took the main document first
+//! and the share second. The end of an owner's share holds both write guards,
+//! so a thread with the opposite order and that end would wait for each other.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -120,6 +124,12 @@ impl DocLock {
         // `Arc` pins its address, so a dead entry never holds a lock still in
         // use.
         map.retain(|_, entry| entry.doc.strong_count() > 0);
+        #[cfg(test)]
+        if !map.contains_key(&key) {
+            // The address of a freed document can come again.
+            let mut nested = NESTED.lock().unwrap();
+            nested.retain(|(outer, inner)| ![*outer, *inner].contains(&key));
+        }
         let entry = map.entry(key).or_insert_with(|| Entry {
             doc: Arc::downgrade(doc),
             lock: Arc::new(RwLock::new(())),
@@ -209,6 +219,31 @@ fn held(key: DocKey) -> Held {
     HELD.with(|h| h.borrow().get(&key).copied().unwrap_or_default())
 }
 
+/// Which document was locked while which other one was held, by any thread of
+/// this process.
+#[cfg(test)]
+static NESTED: Mutex<std::collections::BTreeSet<(DocKey, DocKey)>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Panics when any thread ever took these two documents the other way round.
+/// It needs no unlucky timing: both orders of one pair are enough.
+#[cfg(test)]
+fn check_order(doc_id: &str, key: DocKey) {
+    let outer: Vec<DocKey> = HELD.with(|h| h.borrow().keys().copied().collect());
+    if outer.is_empty() {
+        return;
+    }
+    let reversed = {
+        let mut nested = NESTED.lock().unwrap();
+        nested.extend(outer.iter().map(|outer| (*outer, key)));
+        outer.iter().any(|outer| nested.contains(&(key, *outer)))
+    };
+    assert!(
+        !reversed,
+        "lock order: doc '{doc_id}' is locked inside a document that is also locked inside it"
+    );
+}
+
 fn enter(key: DocKey, write: bool) {
     HELD.with(|h| {
         let mut m = h.borrow_mut();
@@ -260,6 +295,8 @@ impl DocLock {
                  A read guard cannot be upgraded; hoist the write out of the enclosing read."
             );
         }
+        #[cfg(test)]
+        check_order(doc_id, self.key);
         // Uncontended acquires skip the counter and the timeout machinery
         // entirely; only a thread that is about to park announces itself.
         //
@@ -314,6 +351,8 @@ impl DocLock {
         if h.writes > 0 || h.reads > 0 {
             return f();
         }
+        #[cfg(test)]
+        check_order(doc_id, self.key);
         let result = {
             let Some(_guard) = self.lock.try_read_recursive_for(LOCK_WAIT_BUDGET) else {
                 bail!(
@@ -434,6 +473,19 @@ mod tests {
             .read("t", || lock.write("t", || Ok(())))
             .expect_err("upgrading a read guard must fail loud");
         assert!(err.to_string().contains("cannot be upgraded"), "{err}");
+    }
+
+    #[test]
+    fn two_docs_locked_in_both_orders_are_reported_without_a_deadlock() {
+        let (a, b) = (doc(), doc());
+        let (outer, inner) = (DocLock::for_doc(&a), DocLock::for_doc(&b));
+        for _ in 0..2 {
+            outer.read("a", || inner.write("b", || Ok(()))).unwrap();
+        }
+        let swapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner.read("b", || outer.read("a", || Ok(())))
+        }));
+        assert!(swapped.is_err());
     }
 
     #[test]

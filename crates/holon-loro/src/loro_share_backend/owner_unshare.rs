@@ -139,6 +139,7 @@ impl LoroShareBackend {
     ) -> anyhow::Result<Option<String>> {
         let shared_tree_id = &info.shared_tree_id;
         let shared = LoroDocument::from_existing(shared.clone(), shared_tree_id.to_string());
+        // Main document first: the LOCK ORDER of `doc_lock`.
         collab.with_write(WriteOrigin::ShareLifecycle, |txn| {
             shared.close_after(|source| {
                 let mut roots = source.get_tree(crate::loro_backend::TREE_NAME).roots();
