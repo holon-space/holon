@@ -14,9 +14,9 @@
 //! One gap is allowed and counted: with Loro, a line in which the person typed
 //! shows a change from another device only after they leave it. In such a case
 //! the store still gets every letter, and the next click shows the present row.
-//! A keyword or a letter typed at a mark that is out of date can bring that
-//! mark back; the store then holds the present letters with exactly the old
-//! mark.
+//! A keyword or a letter typed at or in a mark that is out of date can bring
+//! that mark back; the store then holds the present letters with exactly the
+//! old mark.
 //!
 //! Run: `cargo test -p holon-gpui --features pbt --test main
 //! editor_present_row_windowed:: -- --test-threads=1`
@@ -363,6 +363,14 @@ fn fixed_cases() -> Vec<Case> {
                 Marks,
                 BetweenKeys,
                 Key(At::End),
+            ),
+            // A link goes while the person types in it.
+            case(
+                row("alpha", "beta", Mark::Link, ""),
+                Never,
+                Marks,
+                BetweenKeys,
+                Key(At::InFirst),
             ),
             // Text, marks and keyword arrive between two keys.
             case(
@@ -954,7 +962,11 @@ impl Probe<'_> {
             mark: case.start.mark,
             ..present.clone()
         };
-        if matches!(case.action, Action::TypeKeyword | Action::Key(At::Start))
+        let at_the_mark = matches!(
+            case.action,
+            Action::TypeKeyword | Action::Key(At::Start | At::InFirst)
+        );
+        if at_the_mark
             && self.may_keep_old_row(case)
             && !expected.contains(&after)
             && edited(&old_mark).contains(&after)
