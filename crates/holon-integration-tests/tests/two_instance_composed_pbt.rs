@@ -1009,6 +1009,14 @@ async fn judge_typed(
 
 const PAIR_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
 
+fn two_of(
+    handle: &std::sync::Arc<
+        holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+    >,
+) -> std::sync::Arc<dyn SutTwoInstance> {
+    handle.clone()
+}
+
 /// Drive rounds until neither side imports anything new — the sync fixed point
 /// the oracle is stated at. Bounded: a pair that will not quiesce is a defect,
 /// not a reason to loop forever.
@@ -2035,26 +2043,39 @@ fn describe_offer(offer: &Result<String, String>) -> String {
 }
 
 /// Run the production pairing: the owner mints an invite, the receiver consumes
-/// it. Returns the two dispatch results verbatim — including their errors,
+/// it and, when its copy is ready, starts again, because the start finishes the
+/// join. Returns the two dispatch results verbatim — including their errors,
 /// which the oracles quote.
 async fn run_production_pairing(
-    handle: &std::sync::Arc<
+    caps: holon_pbt_core::composition::CapMap,
+    handle: std::sync::Arc<
         holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
     >,
-) -> (Result<String, String>, Result<(), String>) {
-    let offer = mint_pairing_invite(handle, "write").await;
+) -> (
+    std::sync::Arc<
+            holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+        >,
+    Result<String, String>,
+    Result<(), String>,
+) {
+    let offer = mint_pairing_invite(&handle, "write").await;
     let invite = match offer {
         Ok(invite) => invite,
         Err(diagnostic) => {
             // The offer's error is returned on BOTH legs: a test that only
             // reads the accept result must still see why the pair never
             // started.
-            return (Err(diagnostic.clone()), Err(diagnostic));
+            return (handle, Err(diagnostic.clone()), Err(diagnostic));
         }
     };
-    let accepted = consume_pairing_invite(handle, &invite).await;
+    let accepted = consume_pairing_invite(&handle, &invite).await;
+    let handle = if accepted.is_ok() {
+        handle.restart_receiver(caps).await
+    } else {
+        handle
+    };
     assert_no_machine_keychain_access().await;
-    (Ok(invite), accepted)
+    (handle, Ok(invite), accepted)
 }
 
 /// Judge this process's keychain custody with the catalog's own invariant, at
@@ -2104,17 +2125,6 @@ async fn consume_pairing_invite(
     >,
     invite: &str,
 ) -> Result<(), String> {
-    pairing_response(handle, invite).await.map(|_| ())
-}
-
-/// The accept leg's response payload — the JSON the pairing disclosure is
-/// composed from.
-async fn pairing_response(
-    handle: &std::sync::Arc<
-        holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
-    >,
-    invite: &str,
-) -> Result<serde_json::Value, String> {
     let session = handle.receiver().frontend().map(|f| f.session());
     let session = session.unwrap_or_else(|| panic!("the receiver has no session"));
     let end = session.join_device(invite.to_string()).await;
@@ -2125,7 +2135,7 @@ async fn pairing_response(
     let holon_api::JoinEnd::Ready = end else {
         return Err(format!("`{PAIR_ACCEPT_OP}` failed: {end:?}"));
     };
-    Ok(serde_json::Value::Null)
+    Ok(())
 }
 
 /// **D68.b + D71.b.** The production pairing operation replicates the WHOLE
@@ -2154,10 +2164,9 @@ fn production_pairing_replicates_over(transport: TransportChoice) {
     rt.block_on(async {
         let resolver = IdResolver::default();
         let (caps, handle, _) = holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&resolver, &ref_state, transport).await;
-        let two = caps_two(&caps);
 
-        let (invite, accepted) = run_production_pairing(&handle).await;
-        drive_to_sync_fixpoint(&two, &handle).await;
+        let (handle, invite, accepted) = run_production_pairing(caps, handle).await;
+        drive_to_sync_fixpoint(&two_of(&handle), &handle).await;
 
         let owner_tree = handle.loro_tree_state(true, &BTreeSet::new()).await;
         let device_local: BTreeSet<holon_api::EntityUri> = layout_subtree(&owner_tree)
@@ -2205,7 +2214,7 @@ fn production_pairing_replicates_a_store_longer_than_ten_mebibytes_over_iroh() {
     let ref_state = wide_e2e_ref();
     rt.block_on(async {
         let resolver = IdResolver::default();
-        let (_caps, handle, _) = holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&resolver, &ref_state, TransportChoice::Iroh).await;
+        let (caps, handle, _) = holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&resolver, &ref_state, TransportChoice::Iroh).await;
         let page = day_block(&handle, true).await;
         // Letters that do not compress, from a linear congruential generator.
         let mut state = 1u64;
@@ -2224,7 +2233,7 @@ fn production_pairing_replicates_a_store_longer_than_ten_mebibytes_over_iroh() {
             .collect();
         seed_notes(handle.owner(), notes.clone()).await;
 
-        let (_, accepted) = run_production_pairing(&handle).await;
+        let (handle, _, accepted) = run_production_pairing(caps, handle).await;
         accepted.unwrap_or_else(|e| panic!("pairing with a long store failed: {e}"));
 
         let receiver = handle.loro_tree_state(false, &BTreeSet::new()).await;
@@ -2252,31 +2261,35 @@ fn production_pairing_discloses_conflict_copies_and_how_to_find_them() {
     let ref_state = wide_e2e_ref();
     rt.block_on(async {
         let resolver = IdResolver::default();
-        let (_caps, handle, _) =
+        let (caps, handle, _) =
             holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_a_diverging_receiver_on(&resolver, &ref_state, TransportChoice::Relay).await;
 
-        let invite = mint_pairing_invite(&handle, "write")
-            .await
-            .expect("a write pair offer must be mintable");
-        let payload = pairing_response(&handle, &invite)
-            .await
-            .unwrap_or_else(|e| panic!("the pair must be accepted before it can disclose: {e}"));
+        let (handle, _, accepted) = run_production_pairing(caps, handle).await;
+        accepted.unwrap_or_else(|e| panic!("the pair must be accepted before it can disclose: {e}"));
 
+        let told = handle
+            .receiver()
+            .frontend()
+            .and_then(|f| f.degraded_bus())
+            .expect("the receiver's session has a condition bus")
+            .current();
+        let counts: Vec<usize> = told
+            .iter()
+            .filter_map(|c| match &c.reason {
+                holon_conditions::ConditionKind::PairingReimportedLocalContent {
+                    conflict_copies,
+                    ..
+                } => Some(*conflict_copies),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            payload.get("conflict_copies").and_then(|v| v.as_u64()),
-            Some(1),
-            "the receiver diverged on exactly one id, so the pair must write and count exactly \
-             one conflict copy — a count that cannot move names nothing; got {payload}"
+            counts,
+            [1],
+            "the receiver diverged on exactly one id, so the start must count exactly one \
+             conflict copy — a count that cannot move names nothing; got {told:?}"
         );
-        let query = payload
-            .get("conflict_query")
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| {
-                panic!(
-                    "the pairing response must carry a query that finds the conflict copies — \
-                     without it the count names blocks the user cannot reach; got {payload}"
-                )
-            });
+        let query = holon_loro::device_pairing_op::conflict_copies_query();
         assert!(
             query.contains(holon_loro::device_pairing_op::CONFLICT_OF_PROPERTY),
             "the disclosed query must select on the property the copies actually carry, so it \
@@ -2294,11 +2307,11 @@ fn production_pairing_refuses_a_receiver_that_holds_mounts() {
     let ref_state = wide_e2e_ref();
     rt.block_on(async {
         let resolver = IdResolver::default();
-        let (_caps, handle, _) =
+        let (caps, handle, _) =
             holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&resolver, &ref_state, TransportChoice::Relay).await;
 
         let mount = mount_the_owners_subtree_on_the_receiver(&handle).await;
-        let (_, accepted) = run_production_pairing(&handle).await;
+        let (handle, _, accepted) = run_production_pairing(caps, handle).await;
 
         let refusal = accepted.expect_err(
             "pairing a receiver that holds a mount SUCCEEDED; the mount's shared doc is outside \
@@ -2335,7 +2348,6 @@ fn a_read_only_pairing_cannot_write_back_to_the_owner() {
         let resolver = IdResolver::default();
         let (caps, handle, _) =
             holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&resolver, &ref_state, TransportChoice::Relay).await;
-        let two = caps_two(&caps);
 
         let invite = mint_pairing_invite(&handle, "read")
             .await
@@ -2344,6 +2356,8 @@ fn a_read_only_pairing_cannot_write_back_to_the_owner() {
             "accepting a read-only invite must succeed — the grant is valid, it is the write \
              that is not",
         );
+        let handle = handle.restart_receiver(caps).await;
+        let two = two_of(&handle);
         drive_to_sync_fixpoint(&two, &handle).await;
 
         let reverse = two.sync_now(false).await;
@@ -2614,13 +2628,13 @@ async fn solo_then_pair(
     let (caps, handle, _) = holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&resolver, ref_state, TransportChoice::Relay).await;
 
     let day = write_solo_content(&handle).await;
-    let (_, accepted) = run_production_pairing(&handle).await;
+    let (handle, _, accepted) = run_production_pairing(caps, handle).await;
 
     // The harness's own grant, so the RELAY wire carries the receiver→owner
     // leg. Pairing has already done its work by here (archive, bootstrap,
     // re-import); this is the transport scaffolding every other test in this
     // file uses, and without it the union oracle could only ever read one side.
-    let two = caps_two(&caps);
+    let two = two_of(&handle);
     two.share_container("holon_tree", "receiver").await;
     drive_to_sync_fixpoint(&two, &handle).await;
     (day, accepted, handle)
@@ -2785,7 +2799,7 @@ fn a_pairing_reimport_under_a_read_only_home_inherits_its_refusal() {
     let ref_state = wide_e2e_ref();
     rt.block_on(async {
         let resolver = IdResolver::default();
-        let (_caps, handle, _) = holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_a_read_only_homed_receiver_on(&resolver, &ref_state, TransportChoice::Relay).await;
+        let (caps, handle, _) = holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_a_read_only_homed_receiver_on(&resolver, &ref_state, TransportChoice::Relay).await;
 
         // The premise: this run armed the seam. Without it (b) could pass
         // because nothing on this device is read-only-homed at all.
@@ -2801,7 +2815,8 @@ fn a_pairing_reimport_under_a_read_only_home_inherits_its_refusal() {
 
         let day = receiver_day_block(&handle).await;
         seed_the_receivers_pre_pair_notes(&handle, &day).await;
-        let (_, accepted) = run_production_pairing(&handle).await;
+        drop(receiver_tier);
+        let (handle, _, accepted) = run_production_pairing(caps, handle).await;
         accepted.unwrap_or_else(|e| {
             panic!("pairing a receiver that holds its own content was REFUSED: {e}")
         });
@@ -2809,6 +2824,7 @@ fn a_pairing_reimport_under_a_read_only_home_inherits_its_refusal() {
         let receiver_tree = handle.loro_tree_state(false, &BTreeSet::new()).await;
         reimported(&receiver_tree, SOLO_RECIPE_NOTE, RECEIVER_RECIPE_STEP);
         reimported(&receiver_tree, SOLO_ORDINARY_NOTE, day.as_str());
+        let receiver_tier = write_tier_of(&handle, false).await;
 
         // (a) the tier verdict, from the receiving device's own authority.
         assert!(
@@ -3183,9 +3199,9 @@ fn pairing_keeps_a_page_created_under_the_device_local_layout_root() {
             .receiver_create_block(&layout_root, "my notes", &page)
             .await;
 
-        let (_, accepted) = run_production_pairing(&handle).await;
+        let (handle, _, accepted) = run_production_pairing(caps, handle).await;
         accepted.expect("pairing a receiver that holds a page under the layout root succeeds");
-        drive_to_sync_fixpoint(&caps_two(&caps), &handle).await;
+        drive_to_sync_fixpoint(&two_of(&handle), &handle).await;
 
         let tree = handle.loro_tree_state(false, &BTreeSet::new()).await;
         let block = tree.get(page.as_str()).unwrap_or_else(|| {
@@ -3602,7 +3618,7 @@ async fn check_rebuilt_receiver(
     let seed: Vec<(&str, &str)> = seed.iter().map(|(n, b)| (*n, b.as_str())).collect();
 
     let resolver = IdResolver::default();
-    let (owner_caps, _receiver_caps, handle, _) =
+    let (owner_caps, _, mut handle, _) =
         holon_integration_tests::pbt::composed::two_instance::boot_two_instances_seeded_on(
             &resolver,
             ref_state,
@@ -3610,7 +3626,6 @@ async fn check_rebuilt_receiver(
             &seed,
         )
         .await;
-    let two = caps_two(&owner_caps);
     if case.drawer_ids {
         for (&(_, body), file) in owner_files.iter().zip(&case.files) {
             if let (RebuiltFile::Edited, Some(drawer)) = (file, first_headline_drawer(body)) {
@@ -3640,7 +3655,8 @@ async fn check_rebuilt_receiver(
         accepted
             .clone()
             .unwrap_or_else(|e| panic!("the pair of a rebuilt receiver must be accepted: {e}"));
-        drive_to_sync_fixpoint(&two, &handle).await;
+        handle = handle.restart_receiver(owner_caps).await;
+        drive_to_sync_fixpoint(&two_of(&handle), &handle).await;
     }
 
     for owner in [true, false] {
@@ -3686,7 +3702,7 @@ async fn check_rebuilt_receiver(
         differ.len(),
         owner.len()
     );
-    assert_receiver_writes_back(&owner_caps, &handle, case).await;
+    assert_receiver_writes_back(&handle, case).await;
 }
 
 /// Every block the receiver's store holds reaches its org files, except the
@@ -3694,16 +3710,14 @@ async fn check_rebuilt_receiver(
 /// file's pre-pair text on disk, so the blocks the pair added are missing
 /// there.
 async fn assert_receiver_writes_back(
-    caps: &holon_pbt_core::composition::CapMap,
-    handle: &holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+    recv: &holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
     case: &RebuiltReceiver,
 ) {
     holon_integration_tests::pbt::composed::wide_e2e::converge_handle(
-        handle.receiver(),
+        recv.receiver(),
         std::time::Duration::from_secs(10),
     )
     .await;
-    let recv = caps.expect::<dyn SutReceiverBackend>();
     let owner_org = recv.owner_org_block_ids().await;
     let off_disk: BTreeSet<_> = recv
         .owner_block_ids()

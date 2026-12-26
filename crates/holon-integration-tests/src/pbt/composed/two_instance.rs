@@ -57,6 +57,7 @@ use holon_pbt_core::capabilities::SutTwoInstance;
 use holon_pbt_core::capabilities::SyncRoundWitness;
 use holon_pbt_core::capabilities::SyncTransportKind;
 use holon_pbt_core::composition::CapMap;
+use holon_pbt_core::ComponentSet;
 use holon_pbt_core::composition::InvariantId;
 use holon_sharing::lease::Issuer;
 use holon_sharing::lease::Lease;
@@ -70,6 +71,7 @@ use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 use proptest_state_machine::ReferenceStateMachine;
 
+use crate::pbt::composed::builder::compose_sut_over_existing;
 use crate::pbt::composed::builder::compose_sut_seeded_with_peer_id;
 use crate::pbt::composed::harness::ComposedSlice;
 use crate::pbt::composed::two_instance_transport::RoundRequest;
@@ -83,6 +85,7 @@ use crate::pbt::composed::wide_e2e::boot_and_seed_wide_with_peer_id;
 use crate::pbt::composed::wide_e2e::converge_handle;
 use crate::pbt::composed::wide_e2e::set_for_wiring;
 use crate::pbt::composed::wide_e2e::wide_e2e_ref;
+use crate::pbt::frontend_slice::components::RebootGap;
 use crate::pbt::op_write_cap::IdResolver;
 use crate::pbt::reference_state::ReferenceState;
 use crate::pbt::transitions::CreateBlockUnderFocus;
@@ -176,10 +179,44 @@ pub struct TwoInstanceHandle {
     /// parent has to be resolved through the owner's resolver before the
     /// receiver's create can reach it.
     owner_resolver: IdResolver,
+    receiver_resolver: IdResolver,
+    set: ComponentSet,
     state: Mutex<SharingRuntime>,
 }
 
 impl TwoInstanceHandle {
+    /// Ends the receiver's session and starts it again over its own folders,
+    /// where a join waits. Takes `caps`, because that map holds this handle.
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub async fn restart_receiver(self: Arc<Self>, caps: CapMap) -> Arc<Self> {
+        drop(caps);
+        let holders = Arc::strong_count(&self);
+        let Ok(mut two) = Arc::try_unwrap(self) else {
+            panic!("the restart needs the only handle of the two instances; {holders} are left")
+        };
+        let frontend = Arc::clone(
+            two.receiver
+                .frontend()
+                .expect("the receiver boots the full_headless frontend"),
+        );
+        // Each of these holds the session that ends.
+        drop(two.receiver);
+        drop(two.receiver_backend);
+        drop(two.receiver_org);
+        drop(two.receiver_create);
+        drop(two.receiver_order);
+        frontend.reboot_through(RebootGap::JoinReady).await;
+
+        let bundle = compose_sut_over_existing(&two.set, &two.receiver_resolver, frontend).await;
+        two.receiver = WideHandle::from_bundle(&bundle);
+        two.receiver_backend = bundle.caps.expect::<dyn SutBackend>();
+        two.receiver_org = bundle.caps.get::<dyn SutOrgRead>();
+        two.receiver_create = bundle.caps.expect::<dyn SutBlockCreate>();
+        two.receiver_order = bundle.caps.expect::<dyn SutOrderKeys>();
+        converge_handle(&two.receiver, CONVERGE_BUDGET).await;
+        Arc::new(two)
+    }
+
     pub fn owner(&self) -> &WideHandle {
         &self.owner
     }
@@ -1288,6 +1325,8 @@ pub async fn boot_two_instances_seeded_on(
         receiver_create: receiver_caps.expect::<dyn SutBlockCreate>(),
         receiver_order: receiver_caps.expect::<dyn SutOrderKeys>(),
         owner_resolver: Arc::clone(resolver),
+        receiver_resolver,
+        set,
         state: Mutex::new(SharingRuntime::default()),
     });
 

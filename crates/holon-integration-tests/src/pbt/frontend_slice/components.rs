@@ -397,6 +397,8 @@ impl AfterStop {
 #[derive(Clone, Debug)]
 pub enum RebootGap {
     Nothing,
+    /// The store of another device waits here, so the boot adds its blocks.
+    JoinReady,
     /// Boot with the consolidator flipped; it must fail with invariant 10.
     EpochFlipRejected,
     /// An external editor cuts `block_id`'s section out of `doc`'s org file.
@@ -1662,6 +1664,7 @@ impl HeadlessFrontendComponent {
                 Some(self.cut_headline_from_file(block_id, doc).await)
             }
             RebootGap::Nothing
+            | RebootGap::JoinReady
             | RebootGap::EpochFlipRejected
             | RebootGap::BacklogHeld
             | RebootGap::FunctionSetChanged
@@ -1768,8 +1771,9 @@ impl HeadlessFrontendComponent {
             .await
             .unwrap_or_else(|e| panic!("[reboot] {e:#}"));
         let backlog_held = matches!(between, RebootGap::BacklogHeld);
+        let joined = matches!(between, RebootGap::JoinReady);
         match between {
-            RebootGap::Nothing | RebootGap::DatabaseReleased => {}
+            RebootGap::Nothing | RebootGap::JoinReady | RebootGap::DatabaseReleased => {}
             RebootGap::DatabaseHeld => {
                 let held = holon_turso::db_open::held_lock_seam::hold(&self.store.db_path());
                 let earlier = self
@@ -1909,9 +1913,12 @@ impl HeadlessFrontendComponent {
                 cut.removed.iter().map(|id| id.to_string()).collect()
             }
         };
-        let expected: std::collections::BTreeSet<String> =
+        let mut expected: std::collections::BTreeSet<String> =
             before.difference(&removed).cloned().collect();
         let after = self.store_block_ids().await;
+        if joined {
+            expected.extend(after.iter().cloned());
+        }
         assert_eq!(
             expected,
             after,
