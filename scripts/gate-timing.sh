@@ -22,6 +22,9 @@ set -euo pipefail
 
 STEPS="timing-gate-build timing-gate"
 if [ "${1:-}" = --steps ]; then echo $STEPS; exit; fi
+if [ -z "${GATE_RUN_DIR:-}" ] && [ "$#" -eq 3 ]; then
+  exec python3 "$(dirname "$0")/gate-run.py" start "$1" bash "$0" "$@"
+fi
 if [ -z "${GATE_RECORD:-}" ]; then
   [ "${GATE_SELECT:-}" = 1 ] || export GATE_FULL=1
   exec bash ~/.claude/skills/orchestrator/scripts/gate-step.sh run "$0" "$@"
@@ -50,7 +53,7 @@ runner_mode() { [ "${GATE_FULL:-}" = 1 ] || [ "${GATE_SELECT:-}" = 1 ]; }
 # A step sees neither the record file of gate-step.sh's runner nor its temp folder.
 # Returns the step's exit, which `step` under the runner only writes to the record.
 gate_step() {
-  step "$1" "$2" env -u GATE_RECORD -u GATE_SELECTED -u GATE_CHANGED TMPDIR="$GATE_STEP_TMP" "${@:3}" || return
+  step "$1" "$2" env -u GATE_RUN_DIR -u GATE_RECORD -u GATE_SELECTED -u GATE_CHANGED TMPDIR="$GATE_STEP_TMP" "${@:3}" || return
   [ -z "${GATE_RECORD:-}" ] || return "$(awk -v l="red [$1] $2 (exit " 'index($0, l) == 1 { rc = substr($0, length(l) + 1) + 0 } END { print rc + 0 }' "$GATE_RECORD")"
 }
 # Prints the lines of step $1 $2 that ended with $3; fails for a red the runner's record
@@ -65,7 +68,7 @@ report() {
   echo "RED STEP [$1] $2: exit $3"
 }
 
-build_log=target/gate-logs/$GATE-timing-build.log
+build_log=$GATE_RUN_DIR/timing-build.log
 rc=0
 # The step leaves shape-red in its TMPDIR when only the shape check was red.
 gate_step 17 timing-gate-build bash -c 'shape=0; "$0" "$1" || shape=$?; just timing-gate-build || exit; [ "$shape" = 0 ] || : >"$TMPDIR/shape-red"; exit "$shape"' \
