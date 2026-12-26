@@ -192,7 +192,11 @@ fn page_undo(kind: Kind) {
             &counts,
         ))
     };
-    let red: Vec<String> = person_undo_page::examples(kind)
+    let mut examples = person_undo_page::examples(kind);
+    if let Kind::Split = kind {
+        examples.extend(person_undo_page::sql_field_examples());
+    }
+    let red: Vec<String> = examples
         .iter()
         .filter_map(|case| Some(format!("{}: {}", case.name, run(case).err()?)))
         .collect();

@@ -107,6 +107,11 @@ pub enum Expect {
     /// Another writer deletes this line after the steps; the undo gives the
     /// page from before the last step without it.
     BackWithout(usize),
+    /// The steps are a property and a last one. Another writer does this after
+    /// them, or after the undo of the last one; the undo, or the redo, of the
+    /// last step then writes nothing, says so and leaves the list, so the next
+    /// undo takes the property back.
+    Refused { foreign: PageStep, redo: bool },
     /// As [`Expect::ThereAndBack`] for the steps that write. A line is counted
     /// modulo the lines that are there; a refused step leaves the page as it is
     /// and no undo step; a step that has no undo is not taken.
@@ -580,6 +585,21 @@ async fn walk(
                 continue;
             }
         }
+        if let PageStep::Write {
+            line,
+            field: "tags",
+            value: Value::Array(tags),
+        } = &step
+        {
+            let held = &page[0][line + 1].tags;
+            let holds = |tag: &Value| held.contains(tag.as_string().expect("a tag"));
+            if tags.len() == held.iter().count() && tags.iter().all(holds) {
+                counts.add(
+                    "tags that the line holds: an undo step without a write, not taken".into(),
+                );
+                continue;
+            }
+        }
         // Two texts written into one line in a row can be one undo step.
         let typed = (name == "content").then(|| line.clone());
         if typed.is_some() && typed == typed_in {
@@ -696,6 +716,50 @@ pub async fn undo_gives_the_page_back(
             );
             return Ok(());
         }
+        Expect::Refused { foreign, redo } => {
+            let mut page = last;
+            if *redo {
+                let outcome = engine.undo().await;
+                prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+                page = &pages[steps.len() - 1];
+            }
+            let taken = take(engine, page, foreign, agent()).await;
+            taken.unwrap_or_else(|e| panic!("{foreign:?}: {e:#}"));
+            let written = read(&root).await;
+            prop_assert!(!differences(page, &written).is_empty(), "the agent's step");
+            let outcome = match redo {
+                true => engine.redo().await,
+                false => engine.undo().await,
+            };
+            same(
+                &written,
+                &read(&root).await,
+                format!("a press after another writer answered {outcome:?}"),
+            )?;
+            prop_assert!(
+                matches!(outcome, Ok(UndoOutcome::StaleDropped { .. })),
+                "a press after another writer answered {outcome:?}"
+            );
+            if *redo {
+                let outcome = engine.redo().await;
+                prop_assert!(matches!(outcome, Ok(UndoOutcome::Empty)), "{outcome:?}");
+            }
+            let mut older = written;
+            for (copy, first) in older.iter_mut().zip(&pages[0]) {
+                for line in copy {
+                    let before = first.iter().find(|before| before.id == line.id);
+                    line.properties = before.expect("a line of the case").properties.clone();
+                }
+            }
+            let outcome = engine.undo().await;
+            same(
+                &older,
+                &read(&root).await,
+                format!("the next undo answered {outcome:?}"),
+            )?;
+            prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+            return Ok(());
+        }
         Expect::ThereAndBack | Expect::WalksBack => {}
     }
     for (k, step) in steps.iter().enumerate() {
@@ -716,20 +780,6 @@ pub async fn undo_gives_the_page_back(
     for (k, step) in steps.iter().enumerate() {
         let outcome = engine.redo().await;
         let actual = read(&root).await;
-        if let PageStep::Child { .. } = step {
-            // A redone `create` gives the line the time of the redo.
-            let made = &actual[0][..];
-            let made = made
-                .iter()
-                .find(|line| pages[k][0].iter().all(|old| old.id != line.id));
-            let (id, created_at) = made
-                .map(|line| (line.id.clone(), line.created_at))
-                .expect("the new line");
-            let later = pages[k + 1..].iter_mut().flatten().flatten();
-            later
-                .filter(|line| line.id == id)
-                .for_each(|line| line.created_at = created_at);
-        }
         same(
             &pages[k + 1],
             &actual,
@@ -1063,6 +1113,12 @@ pub fn examples(kind: Kind) -> Vec<Case> {
             let op = |line, name| PageStep::Op { line, name };
             vec![
                 case(
+                    "a new line inside a line",
+                    vec![plain("one")],
+                    vec![PageStep::Child { line: 0, number: 0 }],
+                    WalksBack,
+                ),
+                case(
                     "a line with every field goes by Backspace and by delete",
                     vec![
                         Block {
@@ -1071,9 +1127,15 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                         },
                         whole("ab cd two"),
                         whole("ab cd three"),
-                        source,
+                        source.clone(),
                     ],
                     vec![PageStep::Join(1), PageStep::Delete(1), PageStep::Delete(1)],
+                    WalksBack,
+                ),
+                case(
+                    "Enter in a source block",
+                    vec![source],
+                    vec![PageStep::Split { line: 0, at: 5 }],
                     WalksBack,
                 ),
                 case(
@@ -1139,6 +1201,15 @@ pub fn examples(kind: Kind) -> Vec<Case> {
             ),
         ],
         Kind::Join => vec![
+            case(
+                "another writer moves the line above away",
+                vec![plain("one"), plain("two"), plain("three")],
+                vec![write(2, "Probe", 7_i64.into()), PageStep::Join(1)],
+                Refused {
+                    foreign: PageStep::Move { line: 0, under: 1 },
+                    redo: false,
+                },
+            ),
             case("two tasks", page(), vec![PageStep::Join(1)], ThereAndBack),
             case(
                 "a task into the line it is in",
@@ -1176,6 +1247,18 @@ pub fn examples(kind: Kind) -> Vec<Case> {
             ),
         ],
         Kind::Split => vec![
+            case(
+                "another writer moves the first half away before the redo",
+                vec![plain("one"), plain("two"), plain("three")],
+                vec![
+                    write(2, "Probe", 7_i64.into()),
+                    PageStep::Split { line: 1, at: 1 },
+                ],
+                Refused {
+                    foreign: PageStep::Move { line: 1, under: 0 },
+                    redo: true,
+                },
+            ),
             case(
                 "in a link of a task",
                 page(),
@@ -1242,12 +1325,6 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                 KeepsForeign(PageStep::Move { line: 2, under: 1 }),
             ),
             case(
-                "another writer makes the new line a source block",
-                page(),
-                vec![PageStep::Split { line: 1, at: 4 }],
-                KeepsForeign(write(2, "content_type", "source".into())),
-            ),
-            case(
                 "another writer moves the new line below the next one",
                 page(),
                 vec![PageStep::Split { line: 1, at: 4 }],
@@ -1258,6 +1335,27 @@ pub fn examples(kind: Kind) -> Vec<Case> {
             ),
         ],
     }
+}
+
+/// Another writer writes a field of the new line that only the SQL store
+/// changes by a write of one field.
+pub fn sql_field_examples() -> Vec<Case> {
+    [
+        ("content_type", "source"),
+        ("source_language", "python"),
+        ("source_name", "a name"),
+    ]
+    .map(|(field, value)| Case {
+        name: format!("another writer writes the {field} of the new line"),
+        lines: vec![plain("one two")],
+        steps: vec![PageStep::Split { line: 0, at: 3 }],
+        expect: Expect::KeepsForeign(PageStep::Write {
+            line: 1,
+            field,
+            value: value.into(),
+        }),
+    })
+    .into()
 }
 
 /// A line of each kind that Backspace does not join.
