@@ -755,10 +755,8 @@ impl World {
     fn flights(&self, wanted: impl Fn(usize, usize, &Flight) -> bool) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         for (d, dev) in self.devices.iter().enumerate() {
-            for (p, flight) in dev.flights.iter().filter(|(p, f)| wanted(d, **p, f)) {
-                let _ = flight;
-                found.push((d, *p));
-            }
+            let peers = dev.flights.iter().filter(|(p, f)| wanted(d, **p, f));
+            found.extend(peers.map(|(p, _)| (d, *p)));
         }
         found
     }
