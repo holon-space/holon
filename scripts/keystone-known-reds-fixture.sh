@@ -71,16 +71,23 @@ trap 'rm -rf "$work"' EXIT
 bless=0
 [ "${1-}" = "--bless" ] && bless=1
 
+KNOWN_REDS_PYTHON3=$(python3 -c 'import sys; print(sys.executable)')
+export KNOWN_REDS_PYTHON3
+replay_path="$repo_root/scripts/known-reds-replay:$PATH"
+
 # Runs the classifier on logs `$4...` into file `$2`, leaving its exit code in
 # `code`. Its own error (exit 2, unless `$3` wants it) or a signal (above 128)
 # is no verdict, so it stops the fixture instead of reading as a changed one.
+# In each group of labels (`$1` up to its last `/`) the first parse of a registry
+# is real and later ones replay it (scripts/known-reds-replay/python3).
 # `classify_path` replaces PATH for the classifier alone; `classifier` runs the
 # classifier of another tree.
 classify() {
-    local label="$1" out="$2" want_code="$3"
+    local label="$1" out="$2" want_code="$3" kept="$work/kept/${1%/*}"
     shift 3
     code=0
-    PATH="${classify_path:-$PATH}" "${classifier:-$repo_root/scripts/keystone-known-reds.sh}" "$@" >"$out" 2>&1 || code=$?
+    [ -d "$kept" ] || mkdir -p "$kept"
+    KNOWN_REDS_KEPT="$kept" PATH="${classify_path:-$replay_path}" "${classifier:-$repo_root/scripts/keystone-known-reds.sh}" "$@" >"$out" 2>&1 || code=$?
     if { [ "$code" -eq 2 ] && [ "$want_code" -ne 2 ]; } || [ "$code" -gt 128 ]; then
         echo "[fixture] ERROR $label: classifier exit $code" >&2
         tail -20 "$out" | sed 's/^/          | /' >&2
@@ -185,10 +192,12 @@ outcome_fail=0
 # A case whose expected verdict names a row the registry no longer has can never
 # pass; stop on it so the stale case is named instead of reported as drift.
 row_name='[a-z0-9]+(-[a-z0-9]+)+'
+row_wording="(known-red:|known-red \\\\\[|names |matches |known_red |cross-family match: )($row_name)"
+row_list=$'\n'$(cat "$registry_rows")$'\n'
 require_rows() {
     local label="$1" rows="$2" row
     for row in $rows; do
-        if ! grep -qx -- "$row" "$registry_rows"; then
+        if [[ $row_list != *$'\n'"$row"$'\n'* ]]; then
             echo "[fixture] fixture case $label names a removed row $row" >&2
             exit 2
         fi
@@ -196,17 +205,25 @@ require_rows() {
 }
 # Every wording in which a want text names a row.
 require_row() {
-    require_rows "$1" "$(grep -oE "(known-red:|known-red \\\\\[|names |matches |known_red |cross-family match: )$row_name" <<<"$2" |
-        sed -E 's/.*[ :[]//')"
+    local rest="$2" rows=""
+    while [[ $rest =~ $row_wording ]]; do
+        rows+=" ${BASH_REMATCH[2]}"
+        rest="${rest#*"${BASH_REMATCH[0]}"}"
+    done
+    require_rows "$1" "$rows"
 }
 expect_outcome() {
-    local label="$1" want_code="$2" want_line="$3" log
+    local label="$1" want_code="$2" want_line="$3" log declared
     shift 3
     require_row "$label" "$want_line"
     # The fixture's own replay logs declare a row per case.
     for log in "$@"; do
         case "$log" in
-        "$work"/*) require_rows "$label" "$(grep -ohE "known red: $row_name," "$log" | sed -E 's/known red: (.*),/\1/')" ;;
+        "$work"/*)
+            declared=$(grep -ohE "known red: $row_name," "$log") || :
+            declared="${declared//known red: /}"
+            require_rows "$label" "${declared//,/}"
+            ;;
         esac
     done
     local out="$work/outcome.txt"
@@ -1366,25 +1383,24 @@ while IFS=$'\t' read -r -u 3 name want_code want_line; do
 done 3<"$work/examples.tsv"
 # Every external command the classifier runs is a stub that fails at call k.
 # Whichever call that is, the classifier must stop with exit 2 and an ERROR line
-# instead of printing a verdict built on a partial result. The stubs count under
-# a lock because pipeline stages run at once.
+# instead of printing a verdict built on a partial result. A stub is call k when it
+# creates file k: pipeline stages run at once, and only one of them creates a file.
 stubs="$work/stubs"
 mkdir -p "$stubs"
-export STUB_DIR="$stubs"
 for cmd in awk dirname grep mktemp python3 rm sed sort tail uniq; do
-    printf '#!/bin/bash\nuntil /bin/mkdir "$STUB_DIR/lock" 2>/dev/null; do :; done\nn=$(($(/bin/cat "$STUB_DIR/count") + 1))\necho "$n" >"$STUB_DIR/count"\n/bin/rmdir "$STUB_DIR/lock"\n[ "$n" -ne "$STUB_FAIL_AT" ] || { echo "%s: simulated failure" >&2; exit 2; }\nexec %s "$@"\n' \
-        "$cmd" "$(command -v "$cmd")" >"$stubs/$cmd"
+    printf '#!/bin/bash\nset -C\nn=1\nuntil { : >"$STUB_CALLS/$n"; } 2>/dev/null; do n=$((n + 1)); done\n[ "$n" -ne "$STUB_FAIL_AT" ] || { echo "%s: simulated failure" >&2; exit 2; }\nexec %s "$@"\n' \
+        "$cmd" "$(PATH="$replay_path" command -v "$cmd")" >"$stubs/$cmd"
     chmod +x "$stubs/$cmd"
 done
 # A failed, a green and an indeterminate log reach every call site.
 stub_logs=("$work/injected-plus-real.log" "$work/injected-only.log" "$work/no-outcome.log")
-echo 0 >"$stubs/count"
-STUB_FAIL_AT=0 classify_path="$stubs:$PATH" classify stub/count "$work/stub-count.txt" 1 "${stub_logs[@]}"
-stub_calls=$(cat "$stubs/count")
+mkdir "$work/stub-calls-0"
+STUB_CALLS="$work/stub-calls-0" STUB_FAIL_AT=0 classify_path="$stubs:$PATH" classify stub/count "$work/stub-count.txt" 1 "${stub_logs[@]}"
+stub_calls=$(find "$work/stub-calls-0" -type f | wc -l | tr -d ' ')
 [ "$stub_calls" -gt 0 ] || { echo "[fixture] ERROR stub/count: the classifier ran no stubbed command" >&2; exit 2; }
 for ((k = 1; k <= stub_calls; k++)); do
-    echo 0 >"$stubs/count"
-    STUB_FAIL_AT=$k classify_path="$stubs:$PATH" expect_outcome "stub/fails-call-$k-of-$stub_calls" 2 \
+    mkdir "$work/stub-calls-$k"
+    STUB_CALLS="$work/stub-calls-$k" STUB_FAIL_AT=$k classify_path="$stubs:$PATH" expect_outcome "stub/fails-call-$k-of-$stub_calls" 2 \
         '^\[known-reds\] ERROR: .* failed (exit [0-9]*); the log is not classified\.$' "${stub_logs[@]}"
 done
 
@@ -1403,7 +1419,8 @@ classifier="$broken/scripts/keystone-known-reds.sh" expect_outcome broken-regist
     '\[read-model-never-seeded-sql-rows\] Companions cell .`not-an-inv`. is not' "${green_logs[0]}"
 
 # Every site anchor rejects its row's own evidence panic moved to another site.
-python3 "$repo_root/scripts/known-reds-site-anchors.py" >"$work/site-anchors.txt" ||
+mkdir "$work/kept/site-anchors"
+KNOWN_REDS_KEPT="$work/kept/site-anchors" PATH="$replay_path" python3 "$repo_root/scripts/known-reds-site-anchors.py" >"$work/site-anchors.txt" ||
     { cat "$work/site-anchors.txt"; echo "[fixture] FAIL site-anchors" >&2; outcome_fail=1; }
 tail -1 "$work/site-anchors.txt"
 

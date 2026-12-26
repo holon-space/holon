@@ -1,0 +1,16 @@
+#!/bin/bash
+# Stands in for `python3` on the PATH of the self-tests of scripts/keystone-known-reds.sh. The first run of
+# check-known-red-evidence.py on a registry is real; each later one prints the kept output, while that is newer than
+# the registry. KNOWN_REDS_KEPT is the folder of the kept output, KNOWN_REDS_PYTHON3 the real python3.
+set -euo pipefail
+case "${1-} ${2-} $#" in
+*/check-known-red-evidence.py\ --rows\ 3 | */check-known-red-evidence.py\ --tests\ 3 | */check-known-red-evidence.py\ --bound\ 2) ;;
+*) exec "$KNOWN_REDS_PYTHON3" "$@" ;;
+esac
+kept="$*"
+kept=$KNOWN_REDS_KEPT/${kept//\//%}
+if [ ! "$kept" -nt "${3-$1}" ]; then
+    "$KNOWN_REDS_PYTHON3" "$@" >"$kept.$$"
+    mv "$kept.$$" "$kept"
+fi
+exec cat "$kept"
