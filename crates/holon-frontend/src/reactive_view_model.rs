@@ -107,14 +107,15 @@ impl CollectionData {
 /// Layout descriptor for a collection-shaped widget.
 ///
 /// Carries the registered `LayoutSpec` (driving the streaming runtime's
-/// flat/hierarchical decision and surfacing the layout's name) plus the
-/// resolved `gap` value from the call site. Replaces the previous closed
-/// `enum` so new layouts can register without touching shared infra; see
-/// `crate::collection_layout` for the registry.
+/// flat/hierarchical decision and surfacing the layout's name) plus the `gap`
+/// the call site stated. New layouts register without touching shared infra;
+/// see `crate::collection_layout` for the registry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollectionVariant {
     pub spec: crate::collection_layout::LayoutSpec,
-    pub gap: f32,
+    /// The `gap:` the call site stated, in px; `None` when it stated none.
+    /// Renderers draw [`Self::gap_at`].
+    pub gap: Option<f32>,
     /// How the items are laid along the container's main axis.
     pub flow: ItemFlow,
 }
@@ -208,7 +209,7 @@ impl CollectionVariant {
     ) -> Result<Self, String> {
         let spec = crate::collection_layout::lookup_layout(layout)
             .unwrap_or_else(|| panic!("`{layout}` is a registered layout"));
-        let gap = parse_gap(widget, named.get("gap"), spec.default_gap)?;
+        let gap = parse_gap(widget, named.get("gap"))?;
         let flow_keyword = ["horizontal", "wrap"]
             .into_iter()
             .find(|k| named.contains_key(*k));
@@ -222,22 +223,28 @@ impl CollectionVariant {
         Ok(Self { spec, gap, flow })
     }
 
+    /// The space (px) between two items in a window `window_width` px wide:
+    /// the stated `gap:`, else the layout's default for that width.
+    pub fn gap_at(&self, window_width: Option<f32>) -> f32 {
+        self.gap
+            .unwrap_or_else(|| self.spec.default_gap_at(window_width))
+    }
+
     pub fn new(spec: crate::collection_layout::LayoutSpec, gap: f32) -> Self {
         Self {
             spec,
-            gap,
+            gap: Some(gap),
             flow: ItemFlow::Stacked,
         }
     }
 
-    /// Look up a registered layout by name and pair it with a gap. Panics
-    /// in tests / fixtures when the name isn't registered — production
-    /// callers that consume user-supplied names should use
-    /// `from_name_optional` instead.
-    pub fn from_name(name: &str, gap: f32) -> Option<Self> {
+    /// Look up a registered layout by name and pair it with a stated gap, or
+    /// with `None` for the layout's default. `None` when the name isn't
+    /// registered.
+    pub fn from_name(name: &str, gap: impl Into<Option<f32>>) -> Option<Self> {
         crate::collection_layout::lookup_layout(name).map(|spec| Self {
             spec,
-            gap,
+            gap: gap.into(),
             flow: ItemFlow::Stacked,
         })
     }
@@ -282,14 +289,13 @@ impl CollectionVariant {
     }
 }
 
-/// The `gap:` a call site of `widget` named, in pixels, or `default` when it
-/// named none. A value of the wrong type is refused rather than replaced by
-/// the default.
-fn parse_gap(widget: &str, gap: Option<&Value>, default: f32) -> Result<f32, String> {
+/// The `gap:` a call site of `widget` named, in pixels, or `None` when it named
+/// none. A value of the wrong type is refused rather than taken for no `gap:`.
+fn parse_gap(widget: &str, gap: Option<&Value>) -> Result<Option<f32>, String> {
     match gap {
-        None => Ok(default),
-        Some(Value::Float(f)) => Ok(*f as f32),
-        Some(Value::Integer(i)) => Ok(*i as f32),
+        None => Ok(None),
+        Some(Value::Float(f)) => Ok(Some(*f as f32)),
+        Some(Value::Integer(i)) => Ok(Some(*i as f32)),
         Some(other) => Err(format!(
             "{widget}(#{{gap: …}}) takes a number, and this call site gave {other:?}."
         )),
@@ -1440,11 +1446,11 @@ impl ReactiveViewModel {
                             children,
                         },
                         Some("list") => ViewKind::List {
-                            gap: view.layout().as_ref().map(|v| v.gap).unwrap_or(0.0),
+                            gap: view.layout().as_ref().map(|v| v.gap_at(None)).unwrap_or(0.0),
                             children,
                         },
                         Some("columns") => ViewKind::Columns {
-                            gap: view.layout().as_ref().map(|v| v.gap).unwrap_or(0.0),
+                            gap: view.layout().as_ref().map(|v| v.gap_at(None)).unwrap_or(0.0),
                             children,
                         },
                         _ => ViewKind::Column { gap: 0.0, children },
@@ -2091,7 +2097,7 @@ impl ReactiveViewModel {
         widget: &str,
         item_template: RenderExpr,
         data_source: std::sync::Arc<dyn holon_api::ReactiveRowProvider>,
-        gap: f32,
+        gap: impl Into<Option<f32>>,
         flow: ItemFlow,
         sort_key: Option<holon_api::render_eval::SortKey>,
         parent_space: Option<crate::render_context::AvailableSpace>,
@@ -2130,7 +2136,7 @@ impl ReactiveViewModel {
     pub fn static_collection(
         widget: &str,
         items: Vec<ReactiveViewModel>,
-        gap: f32,
+        gap: impl Into<Option<f32>>,
         flow: ItemFlow,
         props: HashMap<String, Value>,
     ) -> Self {
@@ -2143,7 +2149,7 @@ impl ReactiveViewModel {
         widget: &str,
         layout: &str,
         items: Vec<ReactiveViewModel>,
-        gap: f32,
+        gap: impl Into<Option<f32>>,
         flow: ItemFlow,
         props: HashMap<String, Value>,
     ) -> Self {
@@ -2161,7 +2167,11 @@ impl ReactiveViewModel {
         }
     }
 
-    fn widget_layout(layout: &str, gap: f32, flow: ItemFlow) -> CollectionVariant {
+    fn widget_layout(
+        layout: &str,
+        gap: impl Into<Option<f32>>,
+        flow: ItemFlow,
+    ) -> CollectionVariant {
         let mut variant = CollectionVariant::from_name(layout, gap)
             .unwrap_or_else(|| panic!("`{layout}` is not a registered collection layout"));
         variant.flow = flow;
