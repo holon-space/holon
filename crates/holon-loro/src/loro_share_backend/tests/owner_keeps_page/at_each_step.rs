@@ -9,17 +9,6 @@ use crate::iroh_advertiser::holds::arm_import;
 use crate::iroh_advertiser::holds::arm_share_lookup;
 use crate::shared_tree::SharedTreeStore;
 
-const STEPS: [UnshareStep; 8] = [
-    UnshareStep::EndNetwork,
-    UnshareStep::EndProjection,
-    UnshareStep::TakeLines,
-    UnshareStep::CommitLines,
-    UnshareStep::SaveMain,
-    UnshareStep::ProjectMain,
-    UnshareStep::EndSaves,
-    UnshareStep::ForgetShare,
-];
-
 /// The line that the actors write; the page ends with it.
 const WRITTEN: &str = "written";
 const WORDS: &str = "words";
@@ -723,63 +712,113 @@ impl BeforeTheEnd {
     }
 }
 
-/// Before each step of the end the page takes a write, a guest's round, a
-/// lookup or a crash, or the step fails: each accepted word is in the page, a
-/// refused one gives an error, each lookup finds the line, and after a restart
-/// the page has one home.
-#[test]
-#[serial_test::serial]
-fn the_page_has_one_home_at_each_step_of_the_end() {
+/// Runs `case` on pages drawn anew for this order alone.
+fn on_drawn_pages<Case: Future<Output = CaseResult>>(what: &str, case: impl Fn(DrawnPage) -> Case) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(6)
         .enable_all()
         .build()
         .unwrap();
+    proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: CASES,
+        failure_persistence: None,
+        ..Default::default()
+    })
+    .run(&drawn_page(), |page| {
+        rt.block_on(case(page)).map_err(TestCaseError::fail)
+    })
+    .unwrap_or_else(|e| panic!("{what}: {e}"));
+}
+
+/// While the end is held before `step`, the page takes a write, a guest's
+/// round, a lookup or a crash: each accepted word is in the page, a refused
+/// one gives an error, each lookup finds the line, and after a restart the
+/// page has one home.
+fn the_page_has_one_home_before(step: UnshareStep) {
     let tally = Tally::default();
-    // A runner counts its cases over all its runs, so each order has its own.
-    let run = |what: String, case: &dyn Fn(DrawnPage) -> CaseResult| {
-        proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
-            cases: CASES,
-            failure_persistence: None,
-            ..Default::default()
-        })
-        .run(&drawn_page(), |page| {
-            case(page).map_err(TestCaseError::fail)
-        })
-        .unwrap_or_else(|e| panic!("{what}: {e}"));
-    };
-    for step in STEPS {
-        for actor in ACTORS {
-            run(format!("{actor:?} before {step:?}"), &|page| {
-                rt.block_on(acts_at(page, step, actor, &tally))
-            });
+    for actor in ACTORS {
+        on_drawn_pages(&format!("{actor:?} before {step:?}"), |page| {
+            acts_at(page, step, actor, &tally)
+        });
+    }
+    let reached = tally.0.lock().unwrap();
+    println!("reached: {reached:?}");
+    assert!(reached[&format!("{step:?}")] >= 20, "{reached:?}");
+    let found = |what: &str| reached.contains_key(what);
+    let (share, page) = (
+        found("restart finds the share"),
+        found("restart finds the page"),
+    );
+    match step {
+        UnshareStep::EndNetwork
+        | UnshareStep::EndProjection
+        | UnshareStep::TakeLines
+        | UnshareStep::CommitLines => assert!(share && !page, "{reached:?}"),
+        // The main document's own save can come before the step.
+        UnshareStep::SaveMain => assert!(share || page, "{reached:?}"),
+        UnshareStep::ProjectMain | UnshareStep::EndSaves | UnshareStep::ForgetShare => {
+            assert!(page && !share, "{reached:?}")
         }
     }
+}
+
+/// One test for each step; a step without a test does not compile.
+macro_rules! a_test_for_each_step {
+    ($($name:ident: $step:ident,)*) => {
+        $(
+            #[test]
+            #[serial_test::serial]
+            fn $name() {
+                the_page_has_one_home_before(UnshareStep::$step);
+            }
+        )*
+
+        const _: fn(UnshareStep) = |step| match step {
+            $(UnshareStep::$step => (),)*
+        };
+    };
+}
+
+a_test_for_each_step! {
+    the_page_has_one_home_before_the_network_ends: EndNetwork,
+    the_page_has_one_home_before_the_projection_ends: EndProjection,
+    the_page_has_one_home_before_the_lines_are_taken: TakeLines,
+    the_page_has_one_home_before_the_lines_are_committed: CommitLines,
+    the_page_has_one_home_before_the_main_document_is_saved: SaveMain,
+    the_page_has_one_home_before_the_main_document_is_projected: ProjectMain,
+    the_page_has_one_home_before_the_saves_end: EndSaves,
+    the_page_has_one_home_before_the_share_is_forgotten: ForgetShare,
+}
+
+#[test]
+#[serial_test::serial]
+fn the_page_has_one_home_when_the_end_meets_a_round_or_a_lookup() {
+    let tally = Tally::default();
     for before in [
         Before::GuestRoundInFlight,
         Before::WriteLooksUp,
         Before::NewChildLooksUp,
     ] {
-        run(format!("{before:?}"), &|page| {
-            rt.block_on(began_before(page, before, &tally))
+        on_drawn_pages(&format!("{before:?}"), |page| {
+            began_before(page, before, &tally)
         });
     }
+    println!("reached: {:?}", tally.0.lock().unwrap());
+}
+
+#[test]
+#[serial_test::serial]
+fn the_page_has_one_home_when_a_step_fails() {
+    let tally = Tally::default();
     for step in [UnshareStep::EndProjection, UnshareStep::TakeLines] {
-        run(format!("{step:?} fails"), &|page| {
-            rt.block_on(fails_before_the_move(page, step, &tally))
+        on_drawn_pages(&format!("{step:?} fails"), |page| {
+            fails_before_the_move(page, step, &tally)
         });
     }
     for step in [UnshareStep::SaveMain, UnshareStep::ForgetShare] {
-        run(format!("{step:?} fails"), &|page| {
-            rt.block_on(fails_after_the_move(page, step, &tally))
+        on_drawn_pages(&format!("{step:?} fails"), |page| {
+            fails_after_the_move(page, step, &tally)
         });
     }
-    let reached = tally.0.lock().unwrap();
-    println!("reached: {reached:?}");
-    for step in STEPS {
-        assert!(reached[&format!("{step:?}")] >= 20, "{step:?}: {reached:?}");
-    }
-    for found in ["restart finds the share", "restart finds the page"] {
-        assert!(reached.contains_key(found), "no {found}: {reached:?}");
-    }
+    println!("reached: {:?}", tally.0.lock().unwrap());
 }
