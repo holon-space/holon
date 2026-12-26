@@ -1884,7 +1884,12 @@ fn blocks_that_differ(owner: &TreeState, receiver: &TreeState) -> Vec<String> {
     owner
         .iter()
         .filter(|(id, block)| receiver.get(*id) != Some(*block))
-        .map(|(id, block)| format!("{id}\n   owner: {block:?}\nreceiver: {:?}", receiver.get(id)))
+        .map(|(id, block)| {
+            format!(
+                "{id}\n   owner: {block:?}\nreceiver: {:?}",
+                receiver.get(id)
+            )
+        })
         .collect()
 }
 
@@ -2058,13 +2063,9 @@ fn describe_offer(offer: &Result<String, String>) -> String {
 /// which the oracles quote.
 async fn run_production_pairing(
     caps: holon_pbt_core::composition::CapMap,
-    handle: std::sync::Arc<
-        holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
-    >,
+    handle: std::sync::Arc<holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle>,
 ) -> (
-    std::sync::Arc<
-            holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
-        >,
+    std::sync::Arc<holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle>,
     Result<String, String>,
     Result<(), String>,
 ) {
@@ -3540,7 +3541,10 @@ fn lose_merge_bases(
     handle: &holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
 ) {
     use holon_filesystem::FileSystem;
-    let frontend = handle.receiver().frontend().expect("the receiver's session");
+    let frontend = handle
+        .receiver()
+        .frontend()
+        .expect("the receiver's session");
     let bases = frontend.org_root().join(".holon").join("bases");
     let fs = frontend.org_fs();
     let mut there = fs.write_targets();
@@ -3739,7 +3743,11 @@ async fn check_rebuilt_receiver(
     let text_of = |tree: &TreeState, id: &str| tree.get(id).map(|b| b.block.content.clone());
     let changed: Vec<String> = owner_before
         .keys()
-        .filter(|id| !device_local.iter().any(|local| local.as_str() == id.as_str()))
+        .filter(|id| {
+            !device_local
+                .iter()
+                .any(|local| local.as_str() == id.as_str())
+        })
         .map(|id| (id, text_of(&owner_before, id), text_of(&owner, id)))
         .filter(|(_, before, now)| before != now)
         .map(|(id, before, now)| format!("{id}: {before:?} -> {now:?}"))

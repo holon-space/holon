@@ -589,7 +589,9 @@ async fn old_half_join(dir: &std::path::Path, stop: OldStop) -> std::path::PathB
     let staging = dir.join("staging-20260905T101500Z");
     let owner = LoroDocumentStore::new(staging.clone());
     let root = new_block(EntityUri::no_parent(), "owner-root", "Owner root");
-    write_into(&owner, vec![root]).await.expect("the owner's block");
+    write_into(&owner, vec![root])
+        .await
+        .expect("the owner's block");
     owner.checkpoint().await.expect("the copy");
     let marker = PairingMarker {
         archive: archive.clone(),
@@ -646,8 +648,9 @@ async fn a_join_that_an_older_program_left_half_done_keeps_its_archive_and_names
             pairing.after_start(end).await;
             store.save_all().await.expect("the save");
 
+            let now = std::fs::read(global_snapshot(&archive)).ok(); // ALLOW(ok): the red case
             assert_eq!(
-                std::fs::read(global_snapshot(&archive)).ok().as_ref(), // ALLOW(ok): a missing file is the fault
+                now.as_ref(),
                 Some(&kept),
                 "{stop:?}, start {start}: the archive is not what the old program left"
             );

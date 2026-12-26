@@ -54,16 +54,16 @@ pub mod device_pairing;
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 pub mod device_pairing_op;
-#[cfg(all(
-    feature = "iroh-sync",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-pub mod join_at_start;
 mod doc_lock;
 pub mod event_bus;
 pub mod event_ring;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod foreign_root;
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub mod join_at_start;
 
 #[cfg(all(
     feature = "iroh-sync",
