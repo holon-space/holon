@@ -124,6 +124,26 @@ impl Value {
         }
     }
 
+    /// The `Json` document in its one spelling: a property bag is a map without
+    /// an order, so the keys are sorted.
+    ///
+    /// flutter_rust_bridge:ignore
+    pub fn canonical_json(mut document: serde_json::Value) -> Self {
+        document.sort_all_objects();
+        Value::Json(document.to_string())
+    }
+
+    /// A `Json` document in the spelling that every store reads back; each
+    /// other kind as it is.
+    ///
+    /// flutter_rust_bridge:ignore
+    pub fn with_canonical_json(self) -> Result<Self, serde_json::Error> {
+        match self {
+            Value::Json(text) => Ok(Value::canonical_json(serde_json::from_str(&text)?)),
+            other => Ok(other),
+        }
+    }
+
     /// Create a Value from a serde_json::Value
     ///
     /// flutter_rust_bridge:ignore

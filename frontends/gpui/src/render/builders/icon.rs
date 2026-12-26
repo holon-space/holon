@@ -155,9 +155,9 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     // here exactly as `text` and `card` do.
     let color = super::theme::optional_colour_prop(ctx, node.prop_str("color").as_deref())
         .unwrap_or_else(|| tc(ctx, |t| t.muted_foreground));
-    let mt = node.prop_f64("mt").unwrap_or(0.0) as f32;
+    let first_line = node.prop_bool("first_line").unwrap_or(false);
     let opacity = node.prop_f64("opacity").unwrap_or(1.0) as f32;
-    let el = render_icon_styled(&name, size, color, mt, ctx).opacity(opacity);
+    let el = render_icon_styled(&name, size, color, first_line, ctx).opacity(opacity);
     match node.row_id() {
         Some(row) if BULLET_SHAPES.contains(&name.as_str()) => crate::geometry::tracked(
             holon_frontend::block_bullet_id_for(row.as_str()),
@@ -180,19 +180,29 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
 /// builders. Uses the default `muted_foreground` tint and no top offset.
 pub(crate) fn render_icon(name: &str, size: f32, ctx: &GpuiRenderContext) -> Div {
     let color = tc(ctx, |t| t.muted_foreground);
-    render_icon_styled(name, size, color, 0.0, ctx)
+    render_icon_styled(name, size, color, false, ctx)
 }
 
-/// Render an icon glyph with an explicit tint and top offset. `mt` shifts the
-/// glyph box down so it can align to a text line's vertical center when the
-/// containing row is top-aligned (block-outline bullets, task toggles).
-fn render_icon_styled(name: &str, size: f32, color: Hsla, mt: f32, ctx: &GpuiRenderContext) -> Div {
+/// Render an icon glyph with an explicit tint. `first_line` shifts the glyph
+/// box down onto the middle of a block's first text line, for a top-aligned
+/// row (block-outline bullets).
+fn render_icon_styled(
+    name: &str,
+    size: f32,
+    color: Hsla,
+    first_line: bool,
+    ctx: &GpuiRenderContext,
+) -> Div {
+    let rem_size = f32::from(ctx.with_gpui(|window, _| window.rem_size()));
     let s = ctx.style();
-    let default_icon_size = s.icon_size;
+    let icon_size = if size > 0.0 { size } else { s.icon_size };
     let box_padding = s.icon_box_padding;
+    let mt = if first_line {
+        s.first_line_offset(icon_size, rem_size)
+    } else {
+        0.0
+    };
     drop(s);
-
-    let icon_size = if size > 0.0 { size } else { default_icon_size };
 
     // Try SVG icon first, fall back to Unicode character
     if let Some(svg_name) = icon_svg_name(name) {

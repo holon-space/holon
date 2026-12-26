@@ -124,7 +124,7 @@ pub fn decode(json: &serde_json::Value) -> Result<Value, KindEnvelopeError> {
                     found: text.to_string(),
                     source,
                 })?;
-            Ok(Value::Json(document.to_string()))
+            Ok(Value::canonical_json(document))
         }
     }
 }

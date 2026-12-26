@@ -27,17 +27,18 @@ use holon_turso::schema_modules::BlockSchemaModule;
 /// (`SqlOperationProvider`, create/set_field/delete) plus the structural
 /// provider (`SqlBlockOperations`, which owns `move_block` and its inverse) —
 /// the same two-provider split the assembly guard demands.
-async fn block_engine() -> Arc<BackendEngine> {
+pub(crate) async fn block_engine() -> Arc<BackendEngine> {
     create_test_engine_with_providers(":memory:".into(), |module| {
         module
             .with_operation_provider_factory(|backend| {
                 let db_handle =
                     tokio::task::block_in_place(|| backend.blocking_read().handle().clone());
-                Arc::new(SqlOperationProvider::new(
+                Arc::new(SqlOperationProvider::with_edge_fields(
                     db_handle,
                     BLOCK_WRITE_TABLE.to_string(),
                     "block".to_string(),
                     "block".to_string(),
+                    BlockSchemaModule.edge_fields(),
                     std::sync::Arc::new(holon_api::SystemClock),
                 )) as Arc<dyn OperationProvider>
             })
@@ -74,7 +75,7 @@ async fn block_engine() -> Arc<BackendEngine> {
     .expect("test engine with block provider")
 }
 
-async fn create_block(engine: &BackendEngine, id: &str, parent_id: &str, content: &str) {
+pub(crate) async fn create_block(engine: &BackendEngine, id: &str, parent_id: &str, content: &str) {
     let mut params: StorageEntity = HashMap::new();
     params.insert("id".into(), Value::String(id.to_string()));
     params.insert("content".into(), Value::String(content.to_string()));
@@ -293,7 +294,7 @@ fn reorder_case() -> impl Strategy<Value = ReorderCase> {
         .prop_map(|(children, steps)| ReorderCase { children, steps })
 }
 
-fn cases(cases: u32) -> ProptestConfig {
+pub(crate) fn cases(cases: u32) -> ProptestConfig {
     ProptestConfig {
         cases,
         failure_persistence: None,
@@ -301,7 +302,7 @@ fn cases(cases: u32) -> ProptestConfig {
     }
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

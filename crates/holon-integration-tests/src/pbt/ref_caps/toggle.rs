@@ -122,18 +122,22 @@ impl holon_pbt_core::capabilities::RefTaskStateToggle for ReferenceState {
         let clicks = crate::pbt::transitions::toggle_state::cycle_click_count(&current, new_state);
         let ring = self.task_state_ring(block_id);
         let mut resolved = current;
+        // Each click dispatches its own operation, so each is one undo step.
         for _ in 0..clicks {
             resolved = holon_api::render_eval::cycle_state(&resolved, &ring);
+            self.push_undo_snapshot();
+            self.apply_mutation(&holon_pbt_core::types::MutationEvent {
+                source: holon_pbt_core::types::MutationSource::UI,
+                mutation: holon_pbt_core::types::Mutation::Update {
+                    id: block_id.clone(),
+                    fields: [(
+                        "task_state".to_string(),
+                        holon_api::Value::String(resolved.clone()),
+                    )]
+                    .into(),
+                },
+            });
         }
-
-        self.push_undo_snapshot();
-        self.apply_mutation(&holon_pbt_core::types::MutationEvent {
-            source: holon_pbt_core::types::MutationSource::UI,
-            mutation: holon_pbt_core::types::Mutation::Update {
-                id: block_id.clone(),
-                fields: [("task_state".to_string(), holon_api::Value::String(resolved))].into(),
-            },
-        });
         // The editable surface shows the block's VAULT SYNTAX, so a state
         // toggle under an idle editor changes the text it displays — prod's
         // convergence re-seeds it, and the model must too.

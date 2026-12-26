@@ -577,7 +577,7 @@ pub(crate) fn creation_affordance_template() -> holon_api::render_types::RenderE
     static TEMPLATE: std::sync::LazyLock<holon_api::render_types::RenderExpr> =
         std::sync::LazyLock::new(|| {
             holon_api::render_dsl::parse_render_dsl(
-                r#"selectable(row(#{gap: 2, align: "start"}, icon("circle", #{size: 12, color: "primaryMuted", mt: 12}), text("")), #{action: navigation_focus(#{block_id: col("id")})})"#,
+                r#"selectable(row(#{gap: 2, align: "start"}, icon("circle", #{size: 12, color: "primaryMuted", first_line: true}), text("")), #{action: navigation_focus(#{block_id: col("id")})})"#,
             )
             .expect("the creation affordance template parses")
         });
@@ -5253,7 +5253,7 @@ mod tests {
             name: Option<String>,
             size: Option<f64>,
             color: Option<String>,
-            mt: Option<f64>,
+            first_line: Option<bool>,
             opacity: Option<f64>,
         }
 
@@ -5263,7 +5263,7 @@ mod tests {
                     name: vm.prop_str("name"),
                     size: vm.prop_f64("size"),
                     color: vm.prop_str("color"),
-                    mt: vm.prop_f64("mt"),
+                    first_line: vm.prop_bool("first_line"),
                     opacity: vm.prop_f64("opacity"),
                 });
             }
@@ -5297,7 +5297,7 @@ mod tests {
         }
 
         fn same_glyph(a: &Icon, b: &Icon) -> bool {
-            (&a.name, a.size, &a.color, a.mt) == (&b.name, b.size, &b.color, b.mt)
+            (&a.name, a.size, &a.color, a.first_line) == (&b.name, b.size, &b.color, b.first_line)
         }
 
         #[tokio::test]
@@ -5359,7 +5359,7 @@ mod tests {
                         let slot_icons = icons_of(&slot);
                         match caret {
                             Caret::S1Elsewhere => {
-                                let shape = |i: &Icon| (i.name.clone(), i.size, i.mt);
+                                let shape = |i: &Icon| (i.name.clone(), i.size, i.first_line);
                                 let ok = slot_icons.len() == 1
                                     && shape(&slot_icons[0]) == shape(&reference);
                                 if !ok {

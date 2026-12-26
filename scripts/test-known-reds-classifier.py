@@ -41,11 +41,12 @@ def classify(log, env=None, cwd=None):
     return r.returncode, r.stdout
 
 
-def stated(log, **kw):
-    code, out = classify(log, **kw)
+def stated(log):
+    """(the parsed verdict, stdout) of the classifier on file `log`."""
+    code, out = classify(log)
     v = logs.parse(out)
     v.exit = code
-    return v
+    return v, out
 
 
 def kept_within(small, big, restated=()):
@@ -67,13 +68,12 @@ def check(work, text, want, label):
     """Failures of P1 and P2 on `text`, whose model verdict is `want`; returns (failures, stated verdict)."""
     log = work / "case.log"
     log.write_text(text)
-    got = stated(log)
+    got, out = stated(log)
     failures = []
     if (got.exit, got.novel, got.matched, got.listed, got.note, got.dropped, got.sites) != (want.exit, want.novel, want.matched, want.listed, want.note, want.dropped, want.sites):
         failures.append(f"P1 {label}: classifier {show(got)}\n   model {show(want)}")
     env = dict(os.environ, LC_ALL="en_US.UTF-8", TMPDIR=str(work / "tmp"))
     (work / "tmp").mkdir(exist_ok=True)
-    out = classify(log)[1]
     if classify(log, env=env, cwd=work)[1] != out:
         failures.append(f"P2 {label}: LC_ALL / TMPDIR / cwd changed the output")
     entries = len(re.findall(r"^(?:PRIMARY: |  \[)", out, re.M))
@@ -259,7 +259,7 @@ def check_draw(work, clean, mixed, rng):
     if logs.SERIAL_MARKER in clean.text:
         unmarked = work / "unmarked.log"
         unmarked.write_text(clean.text.replace(logs.SERIAL_MARKER + "\n", ""))
-        got_unmarked = stated(unmarked)
+        got_unmarked, _ = stated(unmarked)
         if not kept_within(got_clean, got_unmarked):
             failures.append(f"P4: without the marker a panic left the output: {show(got_unmarked)}\n   with it {show(got_clean)}")
     for text in (clean.text, mixed.text):

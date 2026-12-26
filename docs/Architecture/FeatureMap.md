@@ -473,7 +473,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `stale-editor-buffer-drops-synced-edit`
 - `structural-fileless-page-writeback-not-materialized-load`
 - `task-state-clear-lost-across-cut-paste`
-- `task-state-closed-doing-after-dense-edit-undo`
 - `text-undo-manager-load`
 - `todo-typed-after-search-jump-task-state`
 - `toggle-state-sql-read-repeat-budget`
@@ -486,6 +485,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `two-instance-one-way-share-receiver-org-missing`
 - `two-instance-receiver-outside-sanctioned-audience`
 - `two-instance-viewmodel-stale-displayed-text`
+- `two-writer-test-reads-a-renamed-page-file`
 - `typechars-no-focused-block`
 - `typechars-sql-reads-budget`
 - `typed-link-in-pasted-decision-block-file-disagrees`
