@@ -14,6 +14,7 @@ pub mod database_stuck_guard;
 pub mod e2e_test_helpers;
 pub mod generic_provider_state;
 pub mod person_undo;
+pub mod person_undo_page;
 
 pub use e2e_test_helpers::ChangeType;
 pub use e2e_test_helpers::E2ETestContext;

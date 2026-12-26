@@ -3,12 +3,19 @@
 use std::collections::HashMap;
 
 use holon::api::backend_engine::BackendEngine;
+use holon::core::sql_write_authority::SqlWriteAuthority;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon::testing::person_undo::*;
+use holon::testing::person_undo_page;
+use holon::testing::person_undo_page::Kind;
+use holon::testing::person_undo_page::Page;
+use holon::testing::person_undo_page::undo_gives_the_page_back;
 use holon_api::EntityName;
+use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::UndoOutcome;
 use holon_api::Value;
+use holon_core::traits::WriteAuthorityReads;
 use proptest::prelude::*;
 use tokio::runtime::Runtime;
 
@@ -156,4 +163,59 @@ fn undo_takes_back_a_step_that_writes_one_field_several_times() {
     proptest!(cases(16), |(copies in 1..5_usize, agent in any::<bool>())| {
         merge_of_copies(&runtime, copies, agent)?;
     });
+}
+
+async fn page(engine: &BackendEngine, root: &EntityUri) -> Page {
+    let authority = SqlWriteAuthority::new(engine.db_handle().clone());
+    let page = authority.subtree(root).await.expect("read the page");
+    vec![page.expect("the page")]
+}
+
+/// The fixed cases, then `drawn` cases of `kind`, all on one engine.
+fn page_undo(fixed: Vec<person_undo_page::Case>, drawn: Option<Kind>) {
+    let runtime = runtime();
+    let engine = runtime.block_on(block_engine());
+    let number = std::cell::Cell::new(0);
+    let run = |case: &person_undo_page::Case| {
+        number.set(number.get() + 1);
+        let read = async |root: &EntityUri| page(&engine, root).await;
+        runtime.block_on(undo_gives_the_page_back(
+            &engine,
+            "sentinel:no_parent",
+            number.get(),
+            read,
+            case,
+        ))
+    };
+    let red: Vec<String> = fixed
+        .iter()
+        .filter_map(|case| Some(format!("{}: {}", case.name, run(case).err()?)))
+        .collect();
+    assert!(red.is_empty(), "{}", red.join("\n"));
+    if let Some(kind) = drawn {
+        proptest!(cases(64), |(case in person_undo_page::cases(kind))| {
+            run(&case)?;
+        });
+    }
+    runtime.block_on(close(&engine));
+}
+
+#[test]
+fn undo_gives_a_deleted_line_back_whole() {
+    page_undo(person_undo_page::examples(Kind::Delete), Some(Kind::Delete));
+}
+
+#[test]
+fn undo_gives_joined_lines_back_whole() {
+    page_undo(person_undo_page::examples(Kind::Join), Some(Kind::Join));
+}
+
+#[test]
+fn undo_gives_a_split_line_back_whole() {
+    page_undo(person_undo_page::examples(Kind::Split), Some(Kind::Split));
+}
+
+#[test]
+fn a_line_of_another_kind_is_not_joined() {
+    page_undo(person_undo_page::joins_that_write_nothing(), None);
 }

@@ -5,16 +5,24 @@
 
 use std::sync::Arc;
 
+use holon::core::sql_write_authority::SqlWriteAuthority;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon::testing::person_undo::*;
+use holon::testing::person_undo_page;
+use holon::testing::person_undo_page::Kind;
+use holon::testing::person_undo_page::Page;
+use holon::testing::person_undo_page::undo_gives_the_page_back;
 use holon_api::ApiError;
 use holon_api::EntityName;
+use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::UndoOutcome;
 use holon_api::Value;
 use holon_api::repository::CoreOperations;
+use holon_core::traits::WriteAuthorityReads;
 use holon_integration_tests::test_environment::TestEnvironment;
 use holon_loro::DocScope;
+use holon_loro::LoroBlockOperations;
 use holon_loro::loro_backend::LoroBackend;
 use proptest::prelude::*;
 
@@ -189,4 +197,76 @@ fn an_undo_does_not_depend_on_the_row_that_lags() {
         }
         assert!(red.is_empty(), "{}", red.join("\n"));
     });
+}
+
+/// The page in the document, then in the rows that follow it.
+async fn page(app: &TestEnvironment, root: &EntityUri) -> Page {
+    app.settle().await;
+    let store = app.loro_doc_store().expect("a Loro session").clone();
+    let document = LoroBlockOperations::new(store, Arc::new(holon_api::SystemClock));
+    let rows = SqlWriteAuthority::new(app.engine().db_handle().clone());
+    let copies: [&dyn WriteAuthorityReads; 2] = [&document, &rows];
+    let mut page = Page::new();
+    for copy in copies {
+        let lines = copy.subtree(root).await.expect("read the page");
+        page.push(lines.expect("the page"));
+    }
+    page
+}
+
+/// The fixed cases, then drawn cases of `kind`, all in one session.
+fn page_undo(fixed: Vec<person_undo_page::Case>, drawn: Option<Kind>) {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let app = runtime.block_on(async {
+        let app = TestEnvironment::new(runtime.clone()).expect("environment");
+        app.start_app(true).await.expect("start_app");
+        app
+    });
+    let number = std::cell::Cell::new(0);
+    let run = |case: &person_undo_page::Case| {
+        number.set(number.get() + 1);
+        let read = async |root: &EntityUri| page(&app, root).await;
+        runtime.block_on(undo_gives_the_page_back(
+            app.engine(),
+            "block:journals",
+            number.get(),
+            read,
+            case,
+        ))
+    };
+    let red: Vec<String> = fixed
+        .iter()
+        .filter_map(|case| Some(format!("{}: {}", case.name, run(case).err()?)))
+        .collect();
+    assert!(red.is_empty(), "{}", red.join("\n"));
+    if let Some(kind) = drawn {
+        let config = ProptestConfig {
+            cases: 16,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        proptest!(config, |(case in person_undo_page::cases(kind))| {
+            run(&case)?;
+        });
+    }
+}
+
+#[test]
+fn undo_gives_a_deleted_line_back_whole_with_loro() {
+    page_undo(person_undo_page::examples(Kind::Delete), Some(Kind::Delete));
+}
+
+#[test]
+fn undo_gives_joined_lines_back_whole_with_loro() {
+    page_undo(person_undo_page::examples(Kind::Join), Some(Kind::Join));
+}
+
+#[test]
+fn undo_gives_a_split_line_back_whole_with_loro() {
+    page_undo(person_undo_page::examples(Kind::Split), Some(Kind::Split));
+}
+
+#[test]
+fn a_line_of_another_kind_is_not_joined_with_loro() {
+    page_undo(person_undo_page::joins_that_write_nothing(), None);
 }
