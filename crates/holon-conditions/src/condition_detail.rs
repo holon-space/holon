@@ -218,6 +218,11 @@ impl ConditionKind {
                  lose it"
             )),
 
+            Self::KeptPageOfUnknownSharer { title } => ConditionDetail::prose(format!(
+                "{title:?} is no longer shared. Holon does not know who shared this page first. \
+                 Your copy stays here."
+            )),
+
             // The archive path is a BODY line: the user reproduces it
             // character for character, and the headline is capped.
             Self::PairingReimportedLocalContent {

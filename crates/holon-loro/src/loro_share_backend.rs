@@ -3176,8 +3176,19 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
                 .await?;
                 serde_json::json!({ "unshared": id })
             }
-            Some(MountRole::Owner) => {
+            // Only a share made before sides were recorded has no role. Its
+            // lines stay, as an owner's do: this device may hold the only copy.
+            role @ (Some(MountRole::Owner) | None) => {
+                let title = self.share_title(&info);
                 let kept = self.unshare_as_owner(id, mount_tid, info).await?;
+                if let (None, Some(page)) = (role, &kept) {
+                    self.degraded_bus.emit(Condition {
+                        subject: page.clone(),
+                        reason: ConditionKind::KeptPageOfUnknownSharer {
+                            title: title.unwrap_or_else(|| page.clone()),
+                        },
+                    });
+                }
                 let note = match kept {
                     Some(_) => {
                         "The page stays on this device. Edits that a guest made and that did not \
@@ -3186,11 +3197,6 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
                     None => "Nothing stays on this device, because the shared lines were deleted.",
                 };
                 serde_json::json!({ "unshared": id, "kept": kept, "note": note })
-            }
-            None => {
-                return Err(Box::new(UnshareRefusal::RoleNotRecorded {
-                    page: id.to_string(),
-                }));
             }
         };
         Ok(OperationResult::irreversible(vec![FieldDelta::history_only(
@@ -3399,6 +3405,18 @@ impl LoroShareBackend {
         Ok(kept)
     }
 
+    /// The text of the share's root line, while its document is loaded.
+    fn share_title(&self, info: &shared_tree::MountInfo) -> Option<String> {
+        let doc = self.manager.get_doc(&info.shared_tree_id)?;
+        let root = read_stable_id(
+            &doc.get_tree(crate::loro_backend::TREE_NAME),
+            info.shared_root,
+        )?;
+        crate::loro_backend::snapshot_blocks_from_doc(&doc)
+            .remove(block_uri_from_bare(&root).as_str())
+            .map(|s| s.block.content)
+    }
+
     /// Tear a share down on this device, in a resurrection-safe order. Two
     /// teardowns are disclosed: a recipient leaving a page share (the page
     /// vanishes here and nowhere else), and an owner's delete revoking a share
@@ -3422,20 +3440,7 @@ impl LoroShareBackend {
                 anyhow::anyhow!("mount {mount_tid:?} of {shared_tree_id} carries no stable id")
             })?,
         };
-        let title = || {
-            self.manager
-                .get_doc(&shared_tree_id)
-                .and_then(|doc| {
-                    let root = read_stable_id(
-                        &doc.get_tree(crate::loro_backend::TREE_NAME),
-                        info.shared_root,
-                    )?;
-                    crate::loro_backend::snapshot_blocks_from_doc(&doc)
-                        .remove(block_uri_from_bare(&root).as_str())
-                        .map(|s| s.block.content)
-                })
-                .unwrap_or_else(|| handle.clone())
-        };
+        let title = || self.share_title(&info).unwrap_or_else(|| handle.clone());
         let disclosure = match (info.role, info.placed_page(), cause) {
             (Some(MountRole::Recipient), Some(_), _) => {
                 Some(ConditionKind::LeftSharedPage { title: title() })
@@ -7964,7 +7969,7 @@ mod tests {
         PlainRoot { depth: usize },
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum SharedKind {
         Page,
         Block,

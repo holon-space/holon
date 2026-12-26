@@ -498,6 +498,12 @@ pub enum ConditionKind {
     ///
     /// All-clear: none — a one-shot notice about what the delete did.
     DeletedSharedPage { title: String },
+    /// This device stopped sharing a page, and its share does not say who
+    /// shared the page first. The page stays on this device. `subject` is the
+    /// page; `title` its title when the share ended.
+    ///
+    /// All-clear: none — a one-shot notice about what the end of the share did.
+    KeptPageOfUnknownSharer { title: String },
     /// `orphans` block(s) this device wrote before it was paired are NOT in the
     /// store it now shows: their parent is in neither the owner's store nor the
     /// archive, so the re-import has nowhere to put them. The app boots without
@@ -996,6 +1002,7 @@ impl ConditionKind {
     pub const PAIRING_REIMPORTED_LOCAL_CONTENT: &'static str = "pairing-reimported-local-content";
     pub const LEFT_SHARED_PAGE: &'static str = "left-shared-page";
     pub const DELETED_SHARED_PAGE: &'static str = "deleted-shared-page";
+    pub const KEPT_PAGE_OF_UNKNOWN_SHARER: &'static str = "kept-page-of-unknown-sharer";
     pub const PAIRING_REIMPORT_DEFERRED: &'static str = "pairing-reimport-deferred";
     pub const JOIN_NOT_FINISHED: &'static str = "join-not-finished";
     pub const REHYDRATION_FAILED: &'static str = "rehydration-failed";
@@ -1142,6 +1149,7 @@ impl ConditionKind {
             Self::PairingReimportedLocalContent { .. } => Self::PAIRING_REIMPORTED_LOCAL_CONTENT,
             Self::LeftSharedPage { .. } => Self::LEFT_SHARED_PAGE,
             Self::DeletedSharedPage { .. } => Self::DELETED_SHARED_PAGE,
+            Self::KeptPageOfUnknownSharer { .. } => Self::KEPT_PAGE_OF_UNKNOWN_SHARER,
             Self::PairingReimportDeferred { .. } => Self::PAIRING_REIMPORT_DEFERRED,
             Self::JoinNotFinished { .. } => Self::JOIN_NOT_FINISHED,
             Self::EditRefusedReadOnlyFormat { .. } => Self::EDIT_REFUSED_READ_ONLY_FORMAT,

@@ -622,6 +622,12 @@ pub fn record_mount(
     Ok(())
 }
 
+/// A mount's meta as a mount written before roles were recorded has it.
+#[cfg(test)]
+pub(crate) fn erase_role(meta: &loro::LoroMap) -> Result<()> {
+    Ok(meta.delete(MOUNT_ROLE)?)
+}
+
 /// Record the kind on a mount written before kinds were recorded. The role
 /// stays unrecorded: nothing on this device says which side it was.
 pub fn record_share_kind(tree: &LoroTree, mount: TreeID, kind: &ShareKind) -> Result<()> {

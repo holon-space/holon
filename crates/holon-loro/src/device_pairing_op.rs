@@ -986,7 +986,7 @@ impl DevicePairing {
 
     /// Refuse pairing while this device holds a share: the owner's store has no
     /// mount for it. The start that joins the stores asks again.
-    async fn refuse_holding_mounts(&self) -> anyhow::Result<()> {
+    pub(crate) async fn refuse_holding_mounts(&self) -> anyhow::Result<()> {
         let shares = mounted_share_ids(&*self.store.get_doc(DocScope::Global).await?)?;
         if !shares.is_empty() {
             return Err(PairingRefused::ReceiverHoldsMounts { shares }.into());
@@ -1390,7 +1390,7 @@ pub(crate) fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
 
 #[cfg(test)]
 #[path = "../tests/unreached_pairing_parts.rs"]
-mod unreached_pairing_parts;
+pub(crate) mod unreached_pairing_parts;
 
 #[cfg(test)]
 mod tests {

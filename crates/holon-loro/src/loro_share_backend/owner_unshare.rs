@@ -10,12 +10,6 @@ use crate::loro_document::LoroDocument;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UnshareRefusal {
     #[error(
-        "cannot stop sharing {page}: this device did not record whether it is the owner of the \
-         share or a guest. The page stays as it is. Copy its lines to a new page, then delete \
-         {page}."
-    )]
-    RoleNotRecorded { page: String },
-    #[error(
         "cannot stop sharing {page}: its document is not loaded, so its lines cannot be kept. \
          The page stays as it is. Start Holon again, then try again."
     )]

@@ -753,6 +753,15 @@ const DELETED_SHARED_PAGE: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const KEPT_PAGE_OF_UNKNOWN_SHARER: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Info,
+    "You stopped sharing a page",
+    icons::INFO,
+    ConditionPlacement::Toast,
+    AllClear::UntilRestart,
+    &[],
+);
+
 const PAIRING_REIMPORTED_LOCAL_CONTENT: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Info,
     "Content kept from this device",
@@ -1326,6 +1335,7 @@ impl ConditionKind {
             Self::PairingReimportedLocalContent { .. } => PAIRING_REIMPORTED_LOCAL_CONTENT,
             Self::LeftSharedPage { .. } => LEFT_SHARED_PAGE,
             Self::DeletedSharedPage { .. } => DELETED_SHARED_PAGE,
+            Self::KeptPageOfUnknownSharer { .. } => KEPT_PAGE_OF_UNKNOWN_SHARER,
             Self::PairingReimportDeferred { .. } => PAIRING_REIMPORT_DEFERRED,
             Self::JoinNotFinished { .. } => JOIN_NOT_FINISHED,
             Self::BearerTicketEnrollment { .. } => BEARER_TICKET_ENROLLMENT,
