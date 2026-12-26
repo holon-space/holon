@@ -35,6 +35,10 @@ below the floor or at a seed refresh
 (``--incremental``).
 
 Refuses with exit 3 while any process holds a file open under a profile dir.
+An ``--apply`` pass writes the in-use dirs to ``.gc-pending`` before it looks for
+open files and removes the file at its end, so the file stays after a refusal.
+``--retry`` runs such a pass from that file, without a replay (the tree may be
+another one by then), and does nothing when there is none.
 """
 
 import argparse
@@ -55,6 +59,7 @@ PROFILES = ("debug", "release")
 HASH_SUFFIX = re.compile(r"-[0-9a-f]{8,}$")
 MARK = ".gc-mark"
 PREV_MARK = ".gc-mark.prev"
+PENDING = ".gc-pending"
 
 EXIT_BUSY = 3
 
@@ -412,11 +417,25 @@ def free_gib(path):
     return shutil.disk_usage(path).free / 1024 ** 3
 
 
-def run(target_dir, keep, incremental, floor_gib, apply_):
+def run(target_dir, keep, incremental, floor_gib, apply_, retry):
     if not os.path.isdir(target_dir):
         raise SystemExit("no such target dir: %s" % target_dir)
+    pending = os.path.join(target_dir, PENDING)
+    if retry and not os.path.exists(pending):
+        return 0
     if incremental or floor_gib is not None:
         sweep_cutoff(target_dir)
+
+    record = os.environ.get("HOLON_CARGO_RECORD")
+    if retry:
+        with open(pending) as f:
+            used = json.load(f)
+        used = None if used is None else set(used)
+    else:
+        used = in_use(target_dir, record) if record else None
+        if apply_:
+            with open(pending, "w") as f:
+                json.dump(None if used is None else sorted(used), f)
 
     busy = holders(target_dir)
     if busy:
@@ -428,8 +447,6 @@ def run(target_dir, keep, incremental, floor_gib, apply_):
     verb = "rm" if apply_ else "--"
     totals = {}
 
-    record = os.environ.get("HOLON_CARGO_RECORD")
-    used = in_use(target_dir, record) if record else None
     if used is None:
         print("build hash dirs: skipped, HOLON_CARGO_RECORD is unset, so the dirs the last build uses are unknown")
     units = collect_units(target_dir) if used is not None else []
@@ -489,6 +506,8 @@ def run(target_dir, keep, incremental, floor_gib, apply_):
         )
     if not apply_:
         print("dry run -- pass --apply to delete")
+    else:
+        os.remove(pending)
     return 0
 
 
@@ -502,6 +521,7 @@ def main():
                     help="below GIB free after the build hash pass: sweep debug/incremental, then unused hash dirs")
     ap.add_argument("--mark", action="store_true", help="rotate the markers and exit")
     ap.add_argument("--apply", action="store_true", help="delete (default: dry run)")
+    ap.add_argument("--retry", action="store_true", help="with --apply: only repeat a pass that did not end")
     args = ap.parse_args()
 
     if args.mark:
@@ -509,7 +529,9 @@ def main():
         return 0
     if args.incremental and args.floor is not None:
         ap.error("--incremental and --floor exclude each other")
-    return run(args.target_dir, args.keep, args.incremental, args.floor, args.apply)
+    if args.retry and not args.apply:
+        ap.error("--retry needs --apply")
+    return run(args.target_dir, args.keep, args.incremental, args.floor, args.apply, args.retry)
 
 
 if __name__ == "__main__":
