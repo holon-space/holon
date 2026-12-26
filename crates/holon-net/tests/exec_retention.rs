@@ -136,6 +136,7 @@ const P: usize = 1;
 const M: usize = 2;
 const R: usize = 3;
 const Q: usize = 4;
+const ITEM: usize = 5;
 
 #[derive(Clone, Copy, Debug)]
 enum Res {
@@ -265,7 +266,7 @@ const HANDED_AFTER_NO_QUIESCENCE: &str =
     "an outcome settled by a call without quiescence, handed out by the next";
 const WAIT_CORRECTED: &str =
     "a wait on a parked take, ended by a call without quiescence, gone after the next";
-const DRAWN_OUT_OF_ROUNDS: &str = "a drawn case with a call that ran out of rounds";
+const OUT_OF_ROUNDS: &str = "a call that ran out of rounds";
 
 const REQUIRED: &[&str] = &[
     LATE_AFTER_SETTLE,
@@ -292,7 +293,19 @@ const REQUIRED: &[&str] = &[
     COMPLETE_CLOSED,
     HANDED_AFTER_NO_QUIESCENCE,
     WAIT_CORRECTED,
-    DRAWN_OUT_OF_ROUNDS,
+    OUT_OF_ROUNDS,
+];
+
+/// The situations that every part of [`PART_CASES`] drawn cases reaches.
+const IN_EACH_PART: &[&str] = &[CRASHED];
+
+/// The situations that the long run reaches with every seed.
+const IN_THE_LONG_RUN: &[&str] = &[
+    CRASHED,
+    FAILED_TRIES,
+    FIRE_DUPLICATE,
+    COMPLETE_CLOSED,
+    OUT_OF_ROUNDS,
 ];
 
 fn terminal(s: &Option<Settled>) -> bool {
@@ -312,7 +325,6 @@ struct Run<'a> {
     answers: Vec<OccurrenceId>,
     /// The outcomes the tally has seen.
     seen: BTreeSet<OccurrenceId>,
-    ran_out: bool,
 }
 
 impl<'a> Run<'a> {
@@ -324,7 +336,6 @@ impl<'a> Run<'a> {
             resolved: BTreeMap::new(),
             answers: Vec::new(),
             seen: BTreeSet::new(),
-            ran_out: false,
         }
     }
 
@@ -505,7 +516,7 @@ impl<'a> Run<'a> {
             spins,
             "Loop spins"
         );
-        self.ran_out = true;
+        self.tally.bump(OUT_OF_ROUNDS);
         let waiting = self.d.exec().outcome(&occurrence).is_err();
         let wait_ended = !self.d.wait_condition_faults().is_empty();
         self.gate(false).expect("the net quiesces");
@@ -704,15 +715,12 @@ fn minted_number(o: &OccurrenceId) -> Option<u64> {
     }
 }
 
-/// Returns whether a call ran out of rounds.
-fn run(ops: &[Op], tally: &Tally) -> bool {
+fn run(ops: &[Op], tally: &Tally) {
     let mut run = Run::new(tally);
     for op in ops {
         run.apply(*op);
     }
-    let ran_out = run.ran_out;
     run.finish();
-    ran_out
 }
 
 /// `Push` is abandoned and parked; its attempt is request 0.
@@ -756,27 +764,105 @@ fn examples() -> Vec<Vec<Op>> {
             Op::Resolve(0, How::Verify),
             done(0),
         ],
+        // History 0 is a dropped take, 1 a kept one.
+        vec![
+            Op::Write(K),
+            done(0),
+            Op::Write(K),
+            Op::Old(Old::Settled(Id::History(0))),
+            Op::Old(Old::Settled(Id::History(1))),
+            Op::Old(Old::Settled(Id::FutureMinted)),
+            Op::Old(Old::Settled(Id::NeverFired)),
+            Op::Old(Old::Settled(Id::NeverWorked)),
+            Op::Old(Old::Undo(Id::History(0))),
+            Op::Old(Old::Undo(Id::History(1))),
+            Op::Old(Old::Complete(0)),
+        ],
+        vec![Op::Write(M), Op::Send, Op::Old(Old::Fire(0))],
+        vec![
+            Op::Write(ITEM),
+            Op::Answer { stale: false },
+            done(0),
+            Op::Undo(0),
+        ],
+        vec![Op::FailJob(JOB_TRIES)],
     ]
 }
 
 #[test]
-fn retention() {
+fn retention_fixed() {
     let tally = Tally::default();
     for ops in examples() {
         println!("example {ops:?}");
         run(&ops, &tally);
     }
-    TestRunner::new(ProptestConfig {
-        cases: 256,
+    tally.assert_drawn(REQUIRED);
+}
+
+/// Runs `cases` drawn cases. Each `part` draws its own, also under a fixed
+/// `PROPTEST_RNG_SEED`.
+fn drawn(part: usize, cases: u32, ops: impl Strategy<Value = Vec<Op>>, always: &[&'static str]) {
+    let tally = Tally::default();
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases,
         failure_persistence: None,
         ..ProptestConfig::default()
-    })
-    .run(&prop::collection::vec(op(), 1..60), |ops| {
-        if run(&ops, &tally) {
-            tally.bump(DRAWN_OUT_OF_ROUNDS);
-        }
-        Ok(())
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
-    tally.assert_drawn(REQUIRED);
+    });
+    for _ in 0..part {
+        runner.new_rng();
+    }
+    runner
+        .run(&ops, |ops| {
+            run(&ops, &tally);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    tally.assert_drawn_of(always, REQUIRED);
+}
+
+const PART_CASES: u32 = 16;
+
+macro_rules! parts {
+    ($($test:ident => $part:literal,)*) => {
+        $(
+            #[test]
+            fn $test() {
+                drawn($part, PART_CASES, prop::collection::vec(op(), 1..60), IN_EACH_PART);
+            }
+        )*
+    };
+}
+
+parts! {
+    retention_drawn_01 => 1,
+    retention_drawn_02 => 2,
+    retention_drawn_03 => 3,
+    retention_drawn_04 => 4,
+    retention_drawn_05 => 5,
+    retention_drawn_06 => 6,
+    retention_drawn_07 => 7,
+    retention_drawn_08 => 8,
+    retention_drawn_09 => 9,
+    retention_drawn_10 => 10,
+    retention_drawn_11 => 11,
+    retention_drawn_12 => 12,
+    retention_drawn_13 => 13,
+    retention_drawn_14 => 14,
+    retention_drawn_15 => 15,
+    retention_drawn_16 => 16,
+}
+
+/// Growth that is too slow for a short case: each case closes more than 200
+/// firings of jobs after a drawn history of hundreds of ops. A drawn job or
+/// spin on top would make the run several times as long.
+#[test]
+fn retention_long() {
+    let ops = prop::collection::vec(op(), 200..300).prop_map(|mut ops| {
+        ops.retain(|op| !matches!(op, Op::FailJob(_) | Op::Spin(_)));
+        ops.extend([Op::FailJob(JOB_TRIES); 3]);
+        // The last job stays open for the spin.
+        ops.extend([Op::FailJob(50), Op::Spin(0)]);
+        ops
+    });
+    drawn(0, 2, ops, IN_THE_LONG_RUN);
 }
