@@ -10647,7 +10647,7 @@ mod tests {
     fn add_line(backend: &LoroShareBackend, id: &SharedTreeId, line: &str) {
         let doc = backend.manager.get_doc(id).expect("the share is loaded");
         let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
-        let node = tree.create(None::<TreeID>).unwrap();
+        let node = tree.create(tree.roots()[0]).unwrap();
         crate::stable_id_index::write_stable_id(&doc, node, line).unwrap();
         doc.commit();
     }
@@ -10920,11 +10920,8 @@ mod tests {
                 }
                 _ => None,
             };
-            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
             for i in 0..commits {
-                let node = tree.create(None::<TreeID>).unwrap();
-                crate::stable_id_index::write_stable_id(&doc, node, &format!("n-{i}")).unwrap();
-                doc.commit();
+                add_line(&backend, &id, &format!("n-{i}"));
             }
             let release = match held {
                 Some((entered, release)) => {
@@ -11220,6 +11217,9 @@ mod tests {
             drop(release);
             backend.release_held_admission();
             if still_shared {
+                // A sync round waits CONNECT_TIMEOUT for each silent peer
+                // before it dials the guest.
+                backend.known_peers.write().await.remove(id.as_str());
                 if let Err(e) = goes_on(&backend, &id, &ticket).await {
                     failures.push(format!("after the failed Unshare: {e}"));
                 }
