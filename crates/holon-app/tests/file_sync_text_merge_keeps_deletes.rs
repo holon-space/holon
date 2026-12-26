@@ -1496,7 +1496,7 @@ struct NewerText {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Met {
     AsTheModelSays,
-    /// Known gap #1935: the row holds a hash of the file, its base is gone,
+    /// Known gap: the row holds a hash of the file, its base is gone,
     /// and Holon and the file both changed. The model has no answer.
     KnownGap1935 {
         keeps_holons_text: bool,
@@ -1555,7 +1555,7 @@ async fn edits_after_the_first_read_of_a_file_outlive_a_start() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known gap #1935: an unsaved edit is lost when the merge base is gone"]
+#[ignore = "known gap: an unsaved edit is lost when the merge base is gone"]
 async fn an_edit_beside_a_changed_file_without_a_base_is_kept() {
     let met = newer_text_meets_its_file(NewerText {
         part: Part::Block,

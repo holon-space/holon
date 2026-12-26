@@ -219,7 +219,7 @@ async fn a_stop_during_the_write_back() {
 /// one of the two edits as undone, and so would the open Intent alone, which is
 /// all that is left when the stored base is lost.
 ///
-/// Known gap #1935: an edit in Holon is lost when the row holds a hash of the
+/// Known gap: an edit in Holon is lost when the row holds a hash of the
 /// file and the base is gone. These cases are counted, by that state alone.
 ///
 /// Not drawn: each pair of stops runs.
@@ -288,7 +288,7 @@ async fn two_writes_stop_and_the_file_changes() {
             STOPS * STOPS
         );
         println!(
-            "[case] known gap #1935: {} edits of Holon lost, at the stops {gap_1935:?}",
+            "[case] known gap: {} edits of Holon lost, at the stops {gap_1935:?}",
             gap_1935.len()
         );
         assert!(stopped > 0, "no two writes stopped");

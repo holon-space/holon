@@ -5444,7 +5444,7 @@ impl FileSyncController {
             self.released = released;
             for adopter in adopters {
                 let adopter_path = adopter.as_path_buf().clone();
-                match Box::pin(self.ingest_file(&adopter_path)).await {
+                match self.ingest_file(&adopter_path).await {
                     Ok(IngestOutcome::Ingested) => {
                         self.settle_ingest(&adopter, &IngestOutcome::Ingested)
                             .await?
@@ -7276,6 +7276,11 @@ impl FileSyncController {
     /// ops.
     #[tracing::instrument(skip(self), name = "org.ingest_file", fields(path = %path.display()))]
     async fn ingest_file(&mut self, path: &Path) -> Result<IngestOutcome> {
+        // Boxed: inline, the state of the body overflows a 2 MiB test thread.
+        Box::pin(self.ingest_file_body(path)).await
+    }
+
+    async fn ingest_file_body(&mut self, path: &Path) -> Result<IngestOutcome> {
         // Model.md invariant 11: skip (only) a byte-syncer conflict artifact
         // that appears at runtime — ingesting it would create a duplicate-ID
         // document. Disclosed, never silent; normal files are unaffected.
@@ -8188,7 +8193,8 @@ impl FileSyncController {
                     path.display(),
                     holder.as_path_buf().display(),
                 );
-                let outcome = Box::pin(self.ingest_file(holder.as_path_buf()))
+                let outcome = self
+                    .ingest_file(holder.as_path_buf())
                     .await
                     .with_context(|| {
                         format!(
@@ -11703,13 +11709,12 @@ impl FileSyncController {
                         .owner_deleted = true;
                     for file in files {
                         let path = file.as_path_buf().clone();
-                        let outcome =
-                            Box::pin(self.ingest_file(&path)).await.with_context(|| {
-                                format!(
-                                    "ingest {} to bring back block {id}, deleted in Holon",
-                                    path.display()
-                                )
-                            })?;
+                        let outcome = self.ingest_file(&path).await.with_context(|| {
+                            format!(
+                                "ingest {} to bring back block {id}, deleted in Holon",
+                                path.display()
+                            )
+                        })?;
                         self.settle_ingest(&file, &outcome).await?;
                         if !matches!(outcome, IngestOutcome::Ingested) {
                             tracing::warn!(

@@ -1562,7 +1562,10 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     // The write-back tries each refused file again after a fixed time. With
     // many such files one round of tries takes longer than that, and the
     // session cannot stop.
-    let pages = if boot == Boot::Restarts { 6 } else { 64 };
+    let pages = match boot {
+        Boot::Restarts | Boot::KilledWithoutBase => 6,
+        _ => 64,
+    };
     let all = others.chunks(pages).chain(crossed.chunks(pages));
     for examples in all.skip(part).step_by(parts) {
         rt.block_on(vault.run(examples, boot))
