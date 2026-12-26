@@ -2146,8 +2146,7 @@ fn apply_popup_action(
         } => {
             let text = input.read(cx).value().to_string();
             let cursor = input.read(cx).cursor();
-            let cursor_pos = input.read(cx).cursor_position();
-            let line_start = cursor - cursor_pos.character as usize;
+            let (line_start, _) = line_bounds(&text, cursor);
             let abs_start = line_start + prefix_start;
             let command = text[abs_start..cursor].to_string();
 

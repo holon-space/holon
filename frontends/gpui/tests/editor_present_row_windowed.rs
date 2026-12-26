@@ -1395,32 +1395,41 @@ impl Probe<'_> {
     /// The entry of the open menu stands in place of the letters that were
     /// typed for it, and no other letter goes.
     fn pick_from_menu(&self, id: &str, case: &Case, present: &Row) -> Result<(), TestCaseError> {
-        const TYPED: &str = " [[qq";
+        const TYPED: &str = " ü [[qq";
         let with = |row: &Row, end: &str| Row {
             rest: format!("{}{end}", row.rest),
             ..row.clone()
         };
-        let menu = |when: &str| {
+        let menu = |when: &str, entry: &str| {
             self.win.frame_until(
-                || format!("no menu {when}: {case:?}"),
-                |els| els.iter().any(|e| e.widget_type == "popup_item_selected"),
+                || format!("no selected entry {entry:?} {when}: {case:?}"),
+                |els| {
+                    els.iter()
+                        .any(|e| e.widget_type == "popup_item_selected" && e.el_id.contains(entry))
+                },
             )
         };
         self.win.edit(id, WIDTH);
         self.check_shown(id, &case.start.shown(), "at the click")?;
         self.key("end");
         self.type_text(TYPED);
-        menu("after the letters that open it");
+        menu("after the letters that open the menu", "");
         self.settle_all();
         self.write(id, &with(present, TYPED), Some(&with(&case.start, TYPED)));
         self.settle_all();
-        menu("after the change from outside");
+        menu("after the change from outside", "");
+        // The line itself holds the letters too, so the menu offers it. The
+        // last entry makes a new page.
+        for _ in 0..3 {
+            self.key("down");
+        }
+        menu("at the end of the menu", "create_new");
         self.key("enter");
         self.settle_all();
         let after = surface(&self.stored_row(id));
-        let entry = with(present, " [[qq]]").shown();
+        let entry = with(present, " ü [[qq]]").shown();
         prop_assert_eq!(&after, &entry, "after Enter in the open menu");
-        let own = with(&case.start, " [[qq]]").shown();
+        let own = with(&case.start, " ü [[qq]]").shown();
         if self.loro && self.shown(id).as_deref() == Some(&own) {
             self.count_old_row();
         } else {

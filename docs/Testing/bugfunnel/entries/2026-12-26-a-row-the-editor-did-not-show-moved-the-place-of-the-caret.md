@@ -22,11 +22,13 @@ landed.
   click the first line again. The editor showed the text from before the Enter,
   and a caret that Enter or a join had set was counted on that text. The window
   test for the first two faults found this one.
-- Without Loro: the slash menu or the menu of pages is open, another device sets
-  a keyword or a mark in front of the command, you press Enter on an entry. The
-  command went away together with letters of your text. Main does not show the
-  change while the line is open, so it does not have this fault. A list of all
-  places that read a caret place found it.
+- Without Loro: the menu of pages is open, another device changes the keyword of
+  the line, you press Enter on an entry. When a keyword came, letters of your
+  text went with the command. When it went, the program ended with a panic.
+  Main does not show the change while the line is open, so it does not have this
+  fault. A list of all places that read a caret place found it.
+- You type `ü [[` and take an entry of the menu of pages: one bracket stayed in
+  the line. Main has this fault. The same list found it.
 - In the window on main neither of the first two shows: the kept editor still read the
   keyword of its first row
   (`2026-12-26-a-kept-editor-joins-new-text-with-old-marks-and-keyword`). The
@@ -48,6 +50,7 @@ landed.
   place was set before that paint, on the old text.
 - An open menu kept the place at which its command started when it opened, and a
   change of the text gave it only the new search word.
+- The start of the line was the caret in bytes less its column in letters.
 
 ## Missing piece
 - COVERAGE: no test changed the keyword from outside in a line in which the
