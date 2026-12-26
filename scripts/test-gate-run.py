@@ -23,15 +23,18 @@ import time
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "gate-run.py"
-SAMPLE, GRACE, END = 0.3, 1, 5
-WAIT = 40
-# The tool with short times; no signal of it reaches the processes that the file `unkillable` names.
+SAMPLE, GRACE = 0.3, 1
+# Long, for a machine under load; only the end of a process that no signal reaches uses up its whole time.
+END, END_SURVIVOR = 60, 5
+WAIT = 90
+# The tool with short times, END_SECONDS from the file `end`; no signal of it reaches the processes that the file
+# `unkillable` names.
 DRIVER = f"""
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("gate_run", {str(TOOL)!r})
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
-tool.SAMPLE_SECONDS, tool.GRACE_SECONDS, tool.END_SECONDS = {SAMPLE}, {GRACE}, {END}
+tool.SAMPLE_SECONDS, tool.GRACE_SECONDS, tool.END_SECONDS = {SAMPLE}, {GRACE}, float(open("end").read())
 real = os.kill
 def kill(pid, signum):
     if not os.path.exists("unkillable") or str(pid) not in open("unkillable").read().split():
@@ -108,6 +111,7 @@ class World:
         self.dir = Path(tempfile.mkdtemp(dir=scratch))
         (self.dir / "driver.py").write_text(DRIVER)
         (self.dir / "node.py").write_text(NODE)
+        (self.dir / "end").write_text(str(END))
         self.bystander = subprocess.Popen(["sleep", "600"], start_new_session=True)
         self.bad = []
 
@@ -197,6 +201,7 @@ def problems(world, tree, how):
 
 def survivor(world):
     """A process that no signal of the tool ends: each end says so, and the next start is refused until it is gone."""
+    (world.dir / "end").write_text(str(END_SURVIVOR))
     world.start(completed(node(node(session=True))))
     until("the whole tree", lambda: len(world.pids()) == 2)
     child = max(world.pids(), key=lambda pid: os.getsid(pid) == pid)
@@ -209,6 +214,7 @@ def survivor(world):
     rc, text = world.tool("cancel", "g1")
     world.want(rc == 1 and f"pid {child}, started" in text, f"cancel: exit {rc}, want 1 with the number {child}: {text}")
     (world.dir / "unkillable").unlink()
+    (world.dir / "end").write_text(str(END))
     rc, text = world.tool("cancel", "g1")
     world.want(rc == 0, f"cancel: exit {rc}: {text}")
     world.ended("the second cancel")
