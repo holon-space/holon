@@ -94,6 +94,18 @@ GATE_RECORD = [BUILDS_NOTHING[0], BUILDS_NOTHING[1], BUILDS_HERE[4], BUILDS_HERE
                BUILDS_ELSEWHERE[0], BUILDS_ELSEWHERE[1], BUILDS_HERE[2], BUILDS_NOTHING[4]]
 
 
+# The pid of the running `held_open` child. The fake lsof asks only for its files: a look at every process of the
+# machine takes seconds, and check_refuses_while_open makes the real one.
+HOLDER = tempfile.NamedTemporaryFile("w", prefix="target-gc-holder-pid-")
+
+
+def note_holder(line):
+    HOLDER.seek(0)
+    HOLDER.truncate()
+    HOLDER.write(line)
+    HOLDER.flush()
+
+
 def recorded_build(target, in_use, rng=None, uplifted=(), calls=RECORDED):
     """The env of a gc run after a recorded build whose replay reports the units in `in_use`: as a compiled
     artifact, as a build-script run (its out dir), as a bin cargo copied up to the profile dir (at most one per
@@ -102,6 +114,8 @@ def recorded_build(target, in_use, rng=None, uplifted=(), calls=RECORDED):
     tools.mkdir()
     (tools / "cargo").write_text(FAKE_CARGO)
     (tools / "cargo").chmod(0o755)
+    (tools / "lsof").write_text(f'#!/bin/sh\nread -r pid <"{HOLDER.name}" || exit 0\nexec "{shutil.which("lsof")}" "$@" -p "$pid"\n')
+    (tools / "lsof").chmod(0o755)
     record = target / "calls.jsonl"
     env = {"HOLON_BUILD_SHA": "0123abcd", "HOLON_BUILD_TIME": None}
     record.write_text("".join(json.dumps({"argv": argv, "env": env}) + "\n" for argv in calls))
@@ -122,7 +136,9 @@ def recorded_build(target, in_use, rng=None, uplifted=(), calls=RECORDED):
     messages += [{"reason": "compiler-artifact", "fresh": True, "filenames": [str(p)]} for p in uplifted]
     messages.append({"reason": "build-finished", "success": True})
     (target / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in messages))
-    return {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "HOLON_CARGO_RECORD": str(record),
+    # A shim runs the next program after the last shim folder, so a shim folder behind the fake tools hides them.
+    path = [d for d in os.environ["PATH"].split(os.pathsep) if Path(d).name != "shims"]
+    return {**os.environ, "PATH": os.pathsep.join([str(tools), *path]), "HOLON_CARGO_RECORD": str(record),
             "FAKE_CARGO_TARGET": str(target), "FAKE_CARGO_OWN_WORKSPACES": json.dumps(OWN_WORKSPACES),
             "FAKE_CARGO_LOG": str(target / "cargo.log"), "FAKE_CARGO_MESSAGES": str(target / "messages.jsonl")}
 
@@ -232,7 +248,7 @@ def check_nothing_outside():
 
 @contextlib.contextmanager
 def held_open(path, program="sh"):
-    """A child process whose command name is `program` holds `path` open for the time of the block."""
+    """A child process started as `program` holds `path` open for the time of the block."""
     with tempfile.TemporaryDirectory(prefix="target-gc-holder-") as tools:
         exe = Path(tools) / program
         exe.symlink_to("/bin/bash")
@@ -240,8 +256,10 @@ def held_open(path, program="sh"):
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             assert holder.stdout.readline().strip() == "ready"
+            note_holder(f"{holder.pid}\n")
             yield holder
         finally:
+            note_holder("")
             holder.communicate()
 
 
@@ -253,7 +271,9 @@ def check_refuses_while_open():
             with held_open(held, program) as holder:
                 r = gc(target, "--incremental", "--apply", "--keep", "1")
                 assert r.returncode == 3, f"expected the busy exit 3, got {r.returncode}: {r.stdout}{r.stderr}"
-                assert f"{program}({holder.pid})" in r.stderr, f"the refusal does not name the holder:\n{r.stderr}"
+                # macOS names a program behind a link by the link's target.
+                name = subprocess.run(["ps", "-o", "ucomm=", "-p", str(holder.pid)], capture_output=True, text=True, check=True).stdout.strip()
+                assert f"{name}({holder.pid})" in r.stderr, f"the refusal does not name the holder {name}:\n{r.stderr}"
                 assert p["stale"].exists() and held.exists(), "deleted while a process held a file open"
             r = gc(target, "--incremental", "--apply", "--keep", "1")
             assert r.returncode == 0, f"after {program} ended: exit {r.returncode}: {r.stdout}{r.stderr}"
