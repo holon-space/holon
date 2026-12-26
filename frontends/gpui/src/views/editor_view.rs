@@ -914,19 +914,55 @@ impl EditorView {
     }
 }
 
-/// Where the caret at byte `prior` of `old` stands in `new`: behind the nearest
-/// letter to its left that is still there, as the store places a typed letter;
-/// with none, before the next letter to its right. When no letter of `old` is
-/// left there is nothing to follow, and the byte offset is clamped.
+/// Where the caret at byte `prior` of `old` stands in `new`: at the same letter
+/// of its word when the word is still there, else behind the nearest letter to
+/// its left that is still there, else before the next one to its right. Words
+/// go first because single letters repeat: the last `a` of `beta` is not the
+/// one of an added `gamma`. When no letter of `old` is left there is nothing to
+/// follow, and the byte offset is clamped.
 fn caret_after_converge(prior: usize, old: &str, new: &str) -> usize {
-    let at = old[..preserved_caret(prior, old)].chars().count();
-    let places = holon_loro::typed_splice::places(old, new);
-    let behind_left = places[..at].iter().flatten().next_back().map(|i| i + 1);
-    let before_right = places[at..].iter().flatten().next().copied();
+    use holon_loro::typed_splice::places;
+    let at = preserved_caret(prior, old);
+    let (from, to) = (words(old), words(new));
+    let mut seen = std::collections::HashMap::new();
+    let mut coded = |words: &[(usize, &str)]| -> String {
+        let mut code = |word: &str| {
+            let next = 0x1_0000 + seen.len() as u32;
+            let code = *seen.entry(word.to_string()).or_insert(next);
+            char::from_u32(code).expect("a text has fewer words than there are codes")
+        };
+        words.iter().map(|(_, word)| code(word)).collect()
+    };
+    let word_places = places(&coded(&from), &coded(&to));
+    let caret_word = |(start, word): &(usize, &str)| *start < at && at <= start + word.len();
+    let kept = from
+        .iter()
+        .zip(&word_places)
+        .find(|(word, _)| caret_word(word));
+    if let Some(((start, _), Some(place))) = kept {
+        return to[*place].0 + (at - start);
+    }
+    let letters = places(old, new);
+    let chars = old[..at].chars().count();
+    let behind_left = letters[..chars].iter().flatten().next_back().map(|i| i + 1);
+    let before_right = letters[chars..].iter().flatten().next().copied();
     match behind_left.or(before_right) {
         Some(chars) => new.chars().take(chars).map(char::len_utf8).sum(),
         None => preserved_caret(prior, new),
     }
+}
+
+/// The words of `text`, each with the byte where it starts.
+fn words(text: &str) -> Vec<(usize, &str)> {
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    for (start, c) in text.char_indices().filter(|(_, c)| c.is_alphanumeric()) {
+        let end = start + c.len_utf8();
+        match words.last_mut() {
+            Some((first, word)) if *first + word.len() == start => *word = &text[*first..end],
+            _ => words.push((start, &text[start..end])),
+        }
+    }
+    words
 }
 
 /// How many CHARACTERS `new` prepends to `old`, `0` when it does not simply
@@ -2580,6 +2616,54 @@ mod source_projection_caret {
             }
         }
 
+        /// Words come in at several places at once, also the caret's word a second
+        /// time, and words go: the caret stays at the same letter of its word. The
+        /// texts cannot tell which of two equal words is the old one.
+        #[test]
+        fn a_caret_stays_in_its_word(
+            stays in proptest::collection::vec(proptest::prelude::any::<bool>(), 4),
+            comes in proptest::collection::vec(proptest::prelude::any::<bool>(), 5),
+            word in 0usize..4,
+            twice in proptest::option::of(0usize..5),
+            letter in 1usize..=5,
+        ) {
+            let (old, added) = (["alpha", "beta", "delta", "zeta"], ["TODO", "gamma", "eta", "*", "data"]);
+            let mut new = Vec::new();
+            for i in 0..5 {
+                new.extend(comes[i].then_some(added[i]));
+                new.extend((twice == Some(i)).then_some(old[word]));
+                new.extend(old.get(i).filter(|_| i == word || stays[i]));
+            }
+            let (old_text, new_text) = (old.join(" "), new.join(" "));
+            let letter = letter.min(old[word].len());
+            let start: usize = old[..word].iter().map(|w| w.len() + 1).sum();
+            let caret = caret_after_converge(start + letter, &old_text, &new_text);
+            let at_the_letter = super::words(&new_text)
+                .iter()
+                .any(|(start, w)| *w == old[word] && start + letter == caret);
+            proptest::prop_assert!(at_the_letter, "{} -> {} at {}", old_text, new_text, caret);
+        }
+
+        /// The caret's word itself changes, and nothing else: the caret stays in
+        /// the changed word or at its ends.
+        #[test]
+        fn a_caret_stays_in_a_word_that_changed(
+            word in 0usize..4,
+            changed in "[a-e]{1,6}",
+            letter in 1usize..=5,
+        ) {
+            let old = ["alpha", "beta", "delta", "zeta"];
+            let mut new: Vec<&str> = old.to_vec();
+            new[word] = &changed;
+            let start: usize = old[..word].iter().map(|w| w.len() + 1).sum();
+            let prior = start + letter.min(old[word].len());
+            let caret = caret_after_converge(prior, &old.join(" "), &new.join(" "));
+            proptest::prop_assert!(
+                (start..=start + changed.len()).contains(&caret),
+                "{:?} -> {:?} at {}", old, new, caret
+            );
+        }
+
         /// With repeated letters, and text that comes in anywhere, also at the
         /// caret: the letter to its left is the same one.
         #[test]
@@ -2604,6 +2688,7 @@ mod source_projection_caret {
         // `|` is the caret. Each text is one an outside change can bring.
         for (old, new) in [
             ("alpha be|ta", "*alpha* be|ta"),
+            ("alpha beta|", "TODO *alpha* beta| gamma"),
             ("LATER [[Journals]] word|", "Journals word| gamma"),
             ("TODO |alpha beta", "|alpha beta"),
             ("TODO al|pha", "DONE [[al|pha]] beta"),

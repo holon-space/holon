@@ -364,6 +364,14 @@ fn fixed_cases() -> Vec<Case> {
                 BetweenKeys,
                 Key(At::End),
             ),
+            // Text, marks and keyword arrive between two keys.
+            case(
+                row("alpha", "beta", Mark::None, ""),
+                Never,
+                All,
+                BetweenKeys,
+                Key(At::End),
+            ),
             // Text arrives between two keys; the word at the caret is replaced
             // or deleted; the row is deleted or moved while the editor is open.
             case(
@@ -436,6 +444,14 @@ fn fixed_cases() -> Vec<Case> {
                 Never,
                 All,
                 BeforeClick,
+                Key(At::End),
+            ),
+            // Text comes in before and behind the caret.
+            case(
+                row("alpha", "beta", Mark::None, ""),
+                Never,
+                All,
+                Open,
                 Key(At::End),
             ),
             // A mark comes in before the word the caret stands in.
@@ -862,15 +878,31 @@ impl Probe<'_> {
             }
         }
         let after = surface(&self.stored_row(id));
-        // Without Loro a key's write can overwrite a text that came between
-        // the key and its write: a known loss, allowed only as this exact text.
+        // Without Loro a key's write can overwrite what came between the key
+        // and its write: a known loss. The outside writes text, marks and
+        // keyword one after the other, so each of them is lost or stays; the
+        // keys stay.
         if !self.loro && case.moment == Moment::BetweenKeys && present != case.start {
             let Action::Key(at) = case.action else {
                 unreachable!("normalized: keys between keys")
             };
-            let lost = anchors(&w_start, &case.start, at, end_word(&case.start))
-                .into_iter()
-                .any(|p| insert(&w_start, p, typed) == after);
+            let versions = [&case.start, &present];
+            let lost = versions
+                .iter()
+                .flat_map(|text| versions.map(|mark| (text, mark)))
+                .flat_map(|(text, mark)| versions.map(|keyword| (text, mark, keyword)))
+                .map(|(text, mark, keyword)| Row {
+                    mark: mark.mark,
+                    keyword: keyword.keyword,
+                    ..(*text).clone()
+                })
+                .filter(|row| *row != present)
+                .any(|row| {
+                    let shown = row.shown();
+                    anchors(&shown, &row, at, end_word(&case.start))
+                        .into_iter()
+                        .any(|p| insert(&shown, p, typed) == after)
+                });
             if lost {
                 eprintln!(
                     "[lost] without Loro the key's write overwrote the change from outside: {case:?}"

@@ -32,7 +32,6 @@ use gpui::HeadlessAppContext;
 use holon_api::EntityUri;
 use holon_api::Value;
 use holon_api::perspective::PHONE_WIDTH_BREAKPOINT_PX;
-use holon_frontend::geometry::GeometryProvider;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_integration_tests::pbt::window_slice::builders::window_wide;
 use holon_integration_tests::pbt::window_slice::seed::JOURNALS_ID;
