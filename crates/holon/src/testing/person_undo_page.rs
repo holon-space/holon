@@ -3,8 +3,9 @@
 //! and the redo gives the page after the step. Generator, fixed cases and run;
 //! each block store runs them with its own engine and its own read of a page.
 //!
-//! The page as it was read before a step is the model: nothing here says what a
-//! step does, only that undo and redo lead to pages that were there.
+//! The page as it was read before a step is the model of the undo, the page
+//! after it that of the redo. Of the steps themselves only a join and a split
+//! are judged, see [`wrote_the_texts`].
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ use holon_api::OpOrigin;
 use holon_api::Tags;
 use holon_api::UndoOutcome;
 use holon_api::Value;
+use holon_api::split_content_marks;
 use holon_core::JoinRefused;
 use holon_core::storage::types::StorageEntity;
 use proptest::prelude::*;
@@ -542,6 +544,106 @@ fn same(expected: &Page, actual: &Page, when: String) -> Result<(), TestCaseErro
     )))
 }
 
+/// The line that shows directly above line `at` of `page`.
+fn line_above(page: &[Block], at: usize) -> usize {
+    let last_in = |parent: &EntityUri, lines: &[Block]| {
+        let line = lines.iter().rposition(|line| line.parent_id == *parent);
+        line.filter(|line| *line != 0)
+    };
+    let parent = &page[at].parent_id;
+    let Some(mut above) = last_in(parent, &page[..at]) else {
+        let above = page.iter().position(|line| line.id == *parent);
+        return above.expect("the line that holds the line");
+    };
+    while let Some(inner) = last_in(&page[above].id, page).filter(|_| !page[above].collapsed) {
+        above = inner;
+    }
+    above
+}
+
+/// `line` with one half of a split text. A half that begins with a task keyword
+/// becomes a task: `written`, the line in the store, then names the state.
+fn half(line: Block, text: &str, marks: Vec<MarkSpan>, written: &Block) -> Block {
+    let state = |line: &Block| {
+        let state = line.properties.get("task_state")?;
+        state.as_string_owned()
+    };
+    if let (None, Some(keyword)) = (state(&line), state(written)) {
+        let text = text.strip_prefix(&keyword).unwrap_or(text).trim_start();
+        return Block {
+            content: text.into(),
+            marks: written.marks.clone(),
+            properties: written.properties.clone(),
+            ..line
+        };
+    }
+    Block {
+        content: text.into(),
+        marks: (!marks.is_empty()).then_some(marks),
+        ..line
+    }
+}
+
+/// A join leaves both texts, in their order, in the line above. A split shares
+/// the text between the line and a new one beside it; only blanks at the cut
+/// go. Every other line and field stays. Any other step passes.
+fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(), TestCaseError> {
+    let mut expected = before.clone();
+    for (page, after) in expected.iter_mut().zip(after) {
+        match *step {
+            PageStep::Join(line) => {
+                let above = line_above(page, line + 1);
+                let joined = page[line + 1].content.clone();
+                page[above].content += &joined;
+                page.remove(line + 1);
+            }
+            PageStep::Split { line, at } => {
+                let made = after.iter().find(|a| page.iter().all(|b| b.id != a.id));
+                let Some(made) = made else {
+                    return Err(TestCaseError::fail(format!("{step:?} made no line")));
+                };
+                let old = page[line + 1].clone();
+                let kept = after.iter().find(|line| line.id == old.id);
+                let Some(kept) = kept else {
+                    return Err(TestCaseError::fail(format!("{step:?} removed its line")));
+                };
+                let text = old.content.clone();
+                let mut letters = text.char_indices().map(|(byte, _)| byte);
+                let cut = letters.nth(at).unwrap_or(text.len());
+                let (left, right) = text.split_at(cut);
+                let (left, right) = (left.trim_end(), right.trim_start());
+                let marks = old.marks.as_deref().unwrap_or_default();
+                let marks = split_content_marks(&text, marks, cut);
+                let (left_marks, right_marks) = (marks.left.marks, marks.right.marks);
+                let new = Block {
+                    id: made.id.clone(),
+                    parent_id: old.parent_id.clone(),
+                    created_at: made.created_at,
+                    ..plain("")
+                };
+                let halves = match cut {
+                    0 => [
+                        half(new, left, left_marks, made),
+                        half(old, right, right_marks, kept),
+                    ],
+                    _ => [
+                        half(old, left, left_marks, kept),
+                        half(new, right, right_marks, made),
+                    ],
+                };
+                page.splice(line + 1..=line + 1, halves);
+            }
+            _ => {}
+        }
+    }
+    match step {
+        PageStep::Join(_) | PageStep::Split { .. } => {
+            same(&expected, after, format!("{step:?} wrote another page"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Takes `steps` as [`Expect::WalksBack`] says. Gives the steps that wrote and
 /// adds the page after each to `pages`.
 async fn walk(
@@ -620,6 +722,7 @@ async fn walk(
             counts.add(format!("{name}: writes nothing"));
             continue;
         }
+        wrote_the_texts(&step, page, &after)?;
         typed_in = typed;
         taken.push(step);
         pages.push(after);
@@ -653,7 +756,9 @@ pub async fn undo_gives_the_page_back(
             let page = pages.last().expect("a page");
             let taken = take(engine, page, step, OpOrigin::User).await;
             taken.unwrap_or_else(|e| panic!("{step:?}: {e:#}"));
-            pages.push(read(&root).await);
+            let after = read(&root).await;
+            wrote_the_texts(step, page, &after)?;
+            pages.push(after);
         }
         case.steps.clone()
     };
