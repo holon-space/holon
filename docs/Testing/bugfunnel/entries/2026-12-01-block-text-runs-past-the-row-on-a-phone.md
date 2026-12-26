@@ -34,7 +34,9 @@ FIXED. The `rendered_text` and `editable_text` root boxes get `min_w(0)` and
 keep `w_full`, so a row shrinks them by the chrome beside them. The widget
 owns it, so all four block row variants get it.
 
-Locked by `long_block_text_wraps_inside_the_row` and
+Locked by `long_top_level_block_text_wraps_inside_the_row`,
+`long_nested_block_text_wraps_inside_the_row`,
+`long_journal_block_text_wraps_inside_the_row` and
 `block_text_in_a_column_keeps_its_width`
 (`frontends/gpui/tests/phone_width_outline_windowed.rs`), which now read the
 laid-out box (`clip.layout`). Red: the card contents at 360 px ended at
