@@ -217,6 +217,16 @@ impl Device {
         self.peers()?["port"].as_u64()
     }
 
+    /// The document that the store of this stopped device holds on the disk.
+    #[cfg(feature = "crash-injection")]
+    async fn stored(&self) -> String {
+        let (doc, _) = LoroDocumentStore::new(self.crdt_dir())
+            .read_persisted(holon_loro::DocScope::Global)
+            .await
+            .expect("read the store on the disk");
+        format!("{:?}", doc.get_deep_value())
+    }
+
     async fn shows(&self, text: &str) {
         until(&format!("`{text}` in a page file"), || {
             self.pages().contains(text)
@@ -355,4 +365,126 @@ async fn a_pair_without_a_device_list_is_disclosed_and_the_session_runs() {
     j.write("still-works", "an own edit").await;
     joiner.shows("an own edit").await;
     j.stop().await;
+}
+
+#[cfg(feature = "crash-injection")]
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    Changed,
+    New,
+}
+
+#[cfg(feature = "crash-injection")]
+#[derive(Clone, Copy, Debug)]
+enum Author {
+    Holon,
+    OutsideEditor,
+}
+
+#[cfg(feature = "crash-injection")]
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create the copy");
+    for entry in std::fs::read_dir(from).expect("read the folder to copy") {
+        let entry = entry.expect("a folder entry");
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy a file");
+        }
+    }
+}
+
+#[cfg(feature = "crash-injection")]
+fn put_back(copy: &Path, dir: &Path) {
+    std::fs::remove_dir_all(dir).expect("remove the newer folder");
+    copy_dir(copy, dir);
+}
+
+/// The owner dies with an edit in its page file that its store never saved,
+/// after a round gave the edit to the joiner. An edit of the outside editor
+/// also has no row in the database, since the store is saved before the rows.
+#[cfg(feature = "crash-injection")]
+async fn dies_with_an_unsaved_edit(author: Author, edit: Edit) -> [String; 2] {
+    let text = match edit {
+        Edit::Changed => "an old line, changed",
+        Edit::New => "a new line",
+    };
+    let (owner, joiner, owner_key) = paired().await;
+    let (o, j) = boot_pair(&owner, &joiner, owner_key).await;
+    o.write("old", "an old line").await;
+    owner.shows("an old line").await;
+    joiner.shows("an old line").await;
+    o.stop().await;
+
+    let aside = tempfile::tempdir().expect("create the copy's dir");
+    let (store, rows) = (aside.path().join("loro"), aside.path().join("state"));
+    copy_dir(&owner.crdt_dir(), &store);
+    copy_dir(owner.state.path(), &rows);
+
+    let page = owner.vault.path().join("page.org");
+    let o = owner.boot().await;
+    let mut as_saved = std::fs::read_to_string(&page).expect("read the page");
+    match (author, edit) {
+        (Author::Holon, Edit::Changed) => o.rewrite("old", text).await,
+        (Author::Holon, Edit::New) => o.write("new", text).await,
+        (Author::OutsideEditor, _) => {
+            as_saved = match edit {
+                Edit::Changed => as_saved.replace("an old line", text),
+                Edit::New => format!("{as_saved}** {text}\n"),
+            };
+            std::fs::write(&page, &as_saved).expect("the editor saves the page");
+        }
+    }
+    owner.shows(text).await;
+    joiner.shows(text).await;
+    holon_app::kill_session(&o.injector)
+        .await
+        .expect("the kill stops every task");
+    drop(o);
+
+    // The store is saved before the page file, so a kill alone cannot leave
+    // Holon's own edit in the page file only.
+    assert!(owner.stored().await.contains(text));
+    put_back(&store, &owner.crdt_dir());
+    if let Author::OutsideEditor = author {
+        put_back(&rows, owner.state.path());
+        std::fs::write(&page, &as_saved).expect("the page as the editor saved it");
+    }
+    let saved = owner.stored().await;
+    assert!(saved.contains("an old line") && !saved.contains(text));
+    assert!(owner.pages().contains(text));
+
+    let o = owner.boot().await;
+    o.write("owner-after", "typed by the owner after the restart")
+        .await;
+    joiner.shows("typed by the owner after the restart").await;
+    j.write("joiner-after", "typed by the joiner after the restart")
+        .await;
+    owner.shows("typed by the joiner after the restart").await;
+    j.stop().await;
+    o.stop().await;
+    [owner.pages(), joiner.pages()]
+}
+
+/// The edit of the outside editor shows twice, because the restarted owner
+/// reads its page file before the joiner gives the edit back. That is allowed;
+/// a lost edit and two different pages are not.
+#[cfg(feature = "crash-injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_only_the_page_file_kept_survives_the_kill() {
+    for author in [Author::Holon, Author::OutsideEditor] {
+        for edit in [Edit::Changed, Edit::New] {
+            let [owner, joiner] = dies_with_an_unsaved_edit(author, edit).await;
+            let text = match edit {
+                Edit::Changed => "** an old line, changed",
+                Edit::New => "** a new line",
+            };
+            assert!(
+                owner.contains(text),
+                "{author:?} {edit:?} is lost:\n{owner}"
+            );
+            assert_eq!(owner, joiner, "{author:?} {edit:?}");
+        }
+    }
 }
