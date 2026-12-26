@@ -1494,6 +1494,8 @@ mod adapter {
                 let (_alive, frozen_until) = std::sync::mpsc::channel::<()>();
                 let their_alpn = alpn.clone();
                 std::thread::spawn(move || {
+                    // ALLOW(block_on): a thread of its own, which the peer
+                    // freezes.
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()

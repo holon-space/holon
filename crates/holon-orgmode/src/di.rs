@@ -1843,16 +1843,24 @@ async fn finish_backlog(
     }
 }
 
-/// Ingest one pre-existing vault file. A refusal is disclosed by its format's
-/// condition; any other error joins `failures`.
+/// Ingest one pre-existing vault file; `false` when nothing of it was read. A
+/// refusal is disclosed by its format's condition; any other error joins
+/// `failures`.
 async fn ingest_at_boot(
     controller: &mut FileSyncController,
     file_path: PathBuf,
     failures: &mut Vec<(PathBuf, anyhow::Error)>,
-) {
+) -> bool {
+    use holon_filesystem::IngestOutcome;
     let t_file = std::time::Instant::now();
     let result = controller.on_file_changed(&file_path).await;
+    // A file that waits comes again before the scan ends.
+    let read = matches!(
+        result,
+        Ok(IngestOutcome::Ingested | IngestOutcome::WaitsForScan)
+    );
     record_boot_ingest(file_path, t_file, result, failures);
+    read
 }
 
 fn record_boot_ingest(
@@ -2118,11 +2126,12 @@ async fn run_file_sync_controller(
         if holon_filesystem::crash_injection::fires("initial_scan_ingest") {
             panic!("[crash-injection] the file-sync controller dies during the initial scan");
         }
+        let mut all_read = true;
         for (file_path, _content) in preloaded {
-            ingest_at_boot(&mut controller, file_path, &mut failures).await;
+            all_read &= ingest_at_boot(&mut controller, file_path, &mut failures).await;
         }
         for file_path in controller.take_waiting_files() {
-            ingest_at_boot(&mut controller, file_path, &mut failures).await;
+            all_read &= ingest_at_boot(&mut controller, file_path, &mut failures).await;
         }
         // ONE end-of-scan convergence wait (30s loud ceiling). A stall becomes
         // a scan failure routed through the existing `signal_error` path below.
@@ -2187,7 +2196,7 @@ async fn run_file_sync_controller(
         // copy-on-write seed doc (e.g. `block:__default__`) materializes its
         // vault file (copy-on-write); every boot re-seed write stayed virtual.
         controller.finish_boot_seeding();
-        if failures.is_empty() {
+        if all_read && failures.is_empty() {
             controller.files_read_since_the_join();
         }
         tracing::info!(

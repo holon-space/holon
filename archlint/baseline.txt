@@ -166,7 +166,6 @@ physical_time	crates/holon-loro-wiring/src/loro_ui_watcher.rs	() = tokio::time::
 physical_time	crates/holon-loro-wiring/src/loro_ui_watcher.rs	tokio::time::sleep(LORO_WATCH_POLL).await;
 physical_time	crates/holon-loro/src/device_pairing_op.rs	let expires_at = ExpiryTime(chrono::Utc::now().timestamp() + INVITE_TTL_SECS);
 physical_time	crates/holon-loro/src/device_pairing_op.rs	let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
-physical_time	crates/holon-loro/src/device_pairing_op.rs	tokio::time::timeout(
 physical_time	crates/holon-loro/src/event_ring.rs	match tokio::time::timeout(std::time::Duration::from_secs(5), sender.send(payload))
 physical_time	crates/holon-loro/src/iroh_advertiser.rs	let now = chrono::Utc::now().timestamp();
 physical_time	crates/holon-loro/src/iroh_advertiser.rs	tokio::time::sleep(std::time::Duration::from_millis(300)).await;

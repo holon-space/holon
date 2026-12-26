@@ -54,7 +54,7 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Archived,
         Self::Built,
         Self::Committed,
@@ -63,6 +63,7 @@ impl Step {
         Self::Placed(3),
         Self::Placed(4),
         Self::Placed(5),
+        Self::Placed(6),
     ];
 }
 
@@ -86,14 +87,16 @@ pub enum AtStart {
 }
 
 /// The files that make up one store: the document, its log, what other devices
-/// hold of it, the owner it belongs to, and how far the index followed it.
-fn store_files(dir: &Path) -> [PathBuf; 5] {
+/// hold of it, the owner it belongs to, how far the index followed it, and
+/// whether page files are older than it.
+fn store_files(dir: &Path) -> [PathBuf; 6] {
     let snapshot = pairing_swap::global_snapshot(dir);
     [
         update_log::log_path(&snapshot),
         peer_versions::ledger_path(dir),
         pairing_swap::record_path(dir),
         dir.join(SIDECAR_FILENAME),
+        dir.join(FILES_UNREAD),
         snapshot,
     ]
 }
@@ -198,8 +201,6 @@ async fn join(
     let reimport = serde_json::from_slice(&bytes)
         .with_context(|| format!("{} is not a report of a re-import", path.display()))?;
 
-    write_durable_blocking(&store_dir.join(FILES_UNREAD), b"")
-        .context("noting that the page files are older than the joined store")?;
     for (n, (from, to)) in store_files(&joined)
         .iter()
         .zip(store_files(store_dir))
@@ -264,11 +265,6 @@ fn put_own_back(store_dir: &Path, marker: &PairingMarker) -> anyhow::Result<()> 
     {
         copy_or_remove(from, &to)?;
     }
-    // The archive has none, so this removes it: the files are of this store.
-    copy_or_remove(
-        &marker.archive.join(FILES_UNREAD),
-        &store_dir.join(FILES_UNREAD),
-    )?;
     // Under its first name again, which the next start builds anew.
     let joining = marker.staging.join(JOINING);
     std::fs::rename(&joined, &joining)
@@ -365,6 +361,8 @@ async fn build(
             },
         )?;
     }
+    write_durable_blocking(&joining.join(FILES_UNREAD), b"")
+        .context("noting that the page files are older than the joined store")?;
     write_durable_blocking(&joining.join(REIMPORT), &serde_json::to_vec(&reimport)?)
         .context("writing the report of the re-import")
 }

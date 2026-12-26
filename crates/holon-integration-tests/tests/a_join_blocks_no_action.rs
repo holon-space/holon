@@ -25,7 +25,6 @@ use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_loro::LoroDocument;
 use holon_loro::LoroDocumentStore;
 use holon_loro::WriteOrigin;
-use holon_loro::device_pairing_op::DevicePairing;
 use holon_loro::device_pairing_op::PairingInvite;
 use holon_loro::join_at_start::Step;
 use holon_loro::join_at_start::finish_ready_join;
@@ -238,14 +237,12 @@ async fn held_link(owner: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
 struct Joiner {
     session: Arc<FrontendSession>,
     store: LoroDocumentStore,
-    pairing: Arc<DevicePairing>,
     frontend: Arc<HeadlessFrontendComponent>,
 }
 
 /// Two devices with an invite over a held link: `open` lets the copy go on.
 struct Rig {
     joiner: Joiner,
-    owner: Joiner,
     invite: String,
     open: watch::Sender<bool>,
     _devices: (ComposedSut, ComposedSut),
@@ -256,7 +253,6 @@ impl Joiner {
         Self {
             session: frontend.session(),
             store: frontend.loro_doc_store().expect("a Loro store"),
-            pairing: frontend.device_pairing().expect("the device ops"),
             frontend: frontend.clone(),
         }
     }
@@ -574,7 +570,6 @@ async fn rig() -> Rig {
     let (invite, open) = held_invite(&owner).await;
     Rig {
         joiner,
-        owner,
         invite,
         open,
         _devices: devices,

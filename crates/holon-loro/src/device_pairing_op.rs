@@ -1840,6 +1840,8 @@ mod tests {
         let offer: serde_json::Value = serde_json::from_str(&offer).unwrap();
         let invite = PairingInvite::decode(offer["invite"].as_str().unwrap()).unwrap();
         let hold = crate::iroh_advertiser::holds::arm_import(
+            // ALLOW(loro_doc_escape): only names the document whose import
+            // waits.
             &owner_store.get_doc(DocScope::Global).await.unwrap().doc(),
         );
         let released = tokio::spawn(async move {
