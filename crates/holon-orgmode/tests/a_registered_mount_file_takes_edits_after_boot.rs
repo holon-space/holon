@@ -7213,6 +7213,87 @@ fn keep_a_copy_leaves_the_blocks_of_a_page_without_a_row() {
     );
 }
 
+/// What reaches the file first after the end of the share.
+#[derive(Clone, Copy, Debug)]
+enum AfterTheEnd {
+    /// The write-back of the page, which has lost its mark.
+    Render,
+    Watcher,
+    Restart,
+    /// The user saves the file once more, with a new headline.
+    Save,
+}
+
+/// The file is held for a block of another page when the share ends. The
+/// file keeps its unread text, the block stays in its page, and a notice
+/// stands: the hold, or "two files" once the file is read as an ordinary one.
+///
+/// Every case of the input space runs, so there is nothing to draw.
+#[test]
+fn the_unread_text_of_a_held_file_outlives_the_end_of_the_share() {
+    let cases = [
+        AfterTheEnd::Render,
+        AfterTheEnd::Watcher,
+        AfterTheEnd::Restart,
+        AfterTheEnd::Save,
+    ];
+    each_case(cases, |then| async move {
+        let mut run = held_mount(MountKind::PageShare).await?;
+        let store = blocks(&run.v);
+        let mut calls = run.v.disclosures.calls().len();
+        run.mount.registered.store(false, Ordering::SeqCst);
+        match then {
+            AfterTheEnd::Render => {}
+            AfterTheEnd::Watcher => run.watch().await?,
+            AfterTheEnd::Restart => {
+                run.reopen(true).await?;
+                calls = run.opened_at;
+                boot_scan(&mut run.controller, &run.v).await?;
+            }
+            AfterTheEnd::Save => {
+                let text = read_page(&run.v.path)?;
+                run.user.write(&format!("{text}* saved again\n"))?;
+                run.watch().await?;
+            }
+        }
+        let doc = EntityUri::block(DOC_ID);
+        let block = run.v.store.lock().unwrap()[&doc].clone();
+        run.controller
+            .on_block_changed(&doc, &BlockDelta::Upsert { block, prev: None })
+            .await
+            .map_err(|e| format!("the write-back: {e:#}"))?;
+
+        let file = read_page(&run.v.path)?;
+        if !file.contains(&the_paste(0)) {
+            return Err(format!("the unread text left the file:\n{file}"));
+        }
+        let home = run.v.store.lock().unwrap()[&foreign_id(0)]
+            .parent_id
+            .clone();
+        if home != EntityUri::block(OTHER_PAGE) {
+            return Err(format!("the foreign block left its page for {home}"));
+        }
+        let mut now = blocks(&run.v);
+        if matches!(then, AfterTheEnd::Save) {
+            let saved = now.pop().map(|(_, text)| text);
+            if saved.as_deref() != Some("saved again") {
+                return Err(format!("the save is not in the page: {saved:?}"));
+            }
+        }
+        if now != store {
+            return Err(format!("the page changed:\n{store:?}\n{now:?}"));
+        }
+        let two_files = format!("two files {}", foreign_id(0));
+        let notices = &run.v.disclosures.calls()[calls..];
+        if !run.controller.is_held(&run.v.path)
+            && !notices.iter().any(|c| c.starts_with(&two_files))
+        {
+            return Err(format!("no notice names the unread text: {notices:?}"));
+        }
+        Ok(())
+    });
+}
+
 /// The user takes the paste out while Holon is closed, and the page has a new
 /// title. The move of its file fails at the start and is made by the next
 /// drive.
