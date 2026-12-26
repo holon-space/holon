@@ -18,6 +18,28 @@ pub enum UnshareRefusal {
          The page stays as it is. Start Holon again, then try again."
     )]
     NotLoaded { page: String },
+    #[error(
+        "cannot stop sharing {page} (share {share}): {step}: {failures}. It is still shared and \
+         stays as it is; try again."
+    )]
+    StillShared {
+        page: String,
+        share: SharedTreeId,
+        step: &'static str,
+        failures: String,
+    },
+}
+
+/// The share ended and its lines are at home, but its last saves failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{page} is no longer shared (share {share}) and its lines stay on this device, but the end of \
+     the share's saves failed: {failures}"
+)]
+pub struct SavesEndFailed {
+    pub page: String,
+    pub share: SharedTreeId,
+    pub failures: String,
 }
 
 impl LoroShareBackend {

@@ -92,7 +92,7 @@ use crate::write_origin::WriteOrigin;
 
 mod owner_unshare;
 
-pub use owner_unshare::UnshareRefusal;
+pub use owner_unshare::{SavesEndFailed, UnshareRefusal};
 
 /// The history row of a share placed on this device at `handle`.
 fn share_placed(handle: &str, shared_tree_id: &str) -> FieldDelta {
@@ -3310,11 +3310,13 @@ impl LoroShareBackend {
                 page: handle.to_string(),
             })
         })?;
-        let failed = |what: &str, failures: Vec<String>| {
-            err(format!(
-                "unshare {handle} (share {id}): {what}: {}. The page stays as it is; try again.",
-                failures.join("; ")
-            ))
+        let still_shared = |step: &'static str, failures: Vec<String>| {
+            Box::new(UnshareRefusal::StillShared {
+                page: handle.to_string(),
+                share: id.clone(),
+                step,
+                failures: failures.join("; "),
+            })
         };
         let collab = self.global_doc().await?;
         let container = match info.placed_page() {
@@ -3324,7 +3326,7 @@ impl LoroShareBackend {
 
         let failures = self.end_network(id).await;
         if !failures.is_empty() {
-            return Err(failed("end its network work", failures));
+            return Err(still_shared("end its network work", failures));
         }
         let mut failures = self.end_projection(id).await;
         let kept = if failures.is_empty() {
@@ -3338,7 +3340,7 @@ impl LoroShareBackend {
             if let Err(e) = self.resume_projection(id, &shared).await {
                 failures.push(format!("project the share again: {e}"));
             }
-            return Err(failed("take its lines back", failures));
+            return Err(still_shared("take its lines back", failures));
         };
         let subject = kept.as_deref().unwrap_or(handle);
         let saved = self.save_main_document(subject).await;
@@ -3350,11 +3352,11 @@ impl LoroShareBackend {
         let failures = self.end_saves(id).await;
         self.forget_share(id).await?;
         if !failures.is_empty() {
-            return Err(err(format!(
-                "unshare {subject} (share {id}): it is no longer shared and its lines stay on this device, but the end of \
-                 the share's saves failed: {}",
-                failures.join("; ")
-            )));
+            return Err(Box::new(SavesEndFailed {
+                page: subject.to_string(),
+                share: id.clone(),
+                failures: failures.join("; "),
+            }));
         }
         Ok(kept)
     }
