@@ -562,6 +562,8 @@ fn store_change_is_painted_within_the_latency_limit() {
             at(95),
             at(100)
         );
-        assert!(at(95) < Duration::from_millis(200), "p95 {:?}", at(95));
+        holon_api::duration_budget::DurationBudget::small("paint p95", Duration::from_millis(200))
+            .check(at(95))
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 }
