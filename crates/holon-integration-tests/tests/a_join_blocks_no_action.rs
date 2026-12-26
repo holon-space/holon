@@ -14,6 +14,7 @@ use holon_integration_tests::pbt::composed::builder::ComposedSut;
 use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_loro::LoroDocumentStore;
+use holon_loro::device_pairing_op::DevicePairing;
 use holon_loro::device_pairing_op::PairingInvite;
 use holon_loro::loro_document_store::DocScope;
 use holon_loro::pairing_swap;
@@ -22,6 +23,7 @@ use holon_pbt_core::ComponentSet;
 use proptest::prelude::*;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 /// An end, not a speed: the copy is held for as long as an action runs, so an
 /// action that waits for the copy never ends.
@@ -123,6 +125,15 @@ async fn held_link(owner: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
 struct Joiner {
     session: Arc<FrontendSession>,
     store: LoroDocumentStore,
+    pairing: Arc<DevicePairing>,
+}
+
+/// Two devices with an invite over a held link: `open` lets the copy go on.
+struct Rig {
+    joiner: Joiner,
+    invite: String,
+    open: watch::Sender<bool>,
+    _devices: (ComposedSut, ComposedSut),
 }
 
 impl Joiner {
@@ -194,6 +205,26 @@ impl Joiner {
         })
     }
 
+    /// Admitted at this call, before every later action.
+    fn join(&self, invite: &str) -> JoinHandle<anyhow::Result<()>> {
+        let join = self.session.execute_operation(
+            &EntityName::new("device"),
+            "pair_with_owner",
+            HashMap::from([("invite".to_string(), text(invite))]),
+        );
+        tokio::spawn(async move { join.await.map(|_| ()) })
+    }
+
+    async fn settle(&self) {
+        for _ in 0..600 {
+            if self.paired() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the join did not end within 60 s of its copy going on");
+    }
+
     fn paired(&self) -> bool {
         let dir = self.store.storage_dir();
         let record = pairing_swap::read_record(dir).expect("the pairing record");
@@ -224,15 +255,13 @@ async fn boot() -> ComposedSut {
     compose_sut_windowed_base_seeded(&set, &IdResolver::default(), &[], &[]).await
 }
 
-async fn check(case: &Case) {
+async fn rig() -> Rig {
     let (owner, bundle) = (boot().await, boot().await);
+    let frontend = bundle.frontend.as_ref().expect("a frontend");
     let joiner = Joiner {
         session: bundle.session.clone().expect("a session"),
-        store: bundle
-            .frontend
-            .as_ref()
-            .and_then(|f| f.loro_doc_store())
-            .expect("a Loro store"),
+        store: frontend.loro_doc_store().expect("a Loro store"),
+        pairing: frontend.device_pairing().expect("the device ops"),
     };
     for id in [PAGE, "join-edit", "join-toggle", "join-undo", "join-delete"] {
         let mut params = vec![
@@ -282,29 +311,25 @@ async fn check(case: &Case) {
         .encode()
         .expect("encodes");
 
-    // Admitted at this call, before every action below.
-    let join = joiner.session.execute_operation(
-        &EntityName::new("device"),
-        "pair_with_owner",
-        HashMap::from([("invite".to_string(), text(invite))]),
-    );
-    let join = tokio::spawn(join);
-    let settle = async || {
-        for _ in 0..600 {
-            if joiner.paired() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("the join did not end within 60 s of its copy going on: {case:?}");
-    };
+    Rig {
+        joiner,
+        invite,
+        open,
+        _devices: (owner, bundle),
+    }
+}
+
+async fn check(case: &Case) {
+    let rig = rig().await;
+    let (joiner, open) = (&rig.joiner, &rig.open);
+    let join = joiner.join(&rig.invite);
 
     for (n, action) in case.actions.iter().enumerate() {
         if n == case.exchange_at {
             assert!(!joiner.paired(), "the copy was not held: {case:?}");
             open.send_replace(true);
             if case.settled {
-                settle().await;
+                joiner.settle().await;
             }
         }
         tokio::time::timeout(LIMIT, joiner.act(*action))
@@ -326,7 +351,7 @@ async fn check(case: &Case) {
         "the copy was not held: {case:?}"
     );
     open.send_replace(true);
-    settle().await;
+    joiner.settle().await;
     join.await
         .expect("the join's task")
         .unwrap_or_else(|e| panic!("the join failed: {e:#}: {case:?}"));
@@ -372,4 +397,41 @@ fn an_action_beside_a_join_ends_and_is_kept() {
         Ok(())
     })
     .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Fixed, because it holds the one place where the old store is saved and not
+/// yet emptied.
+#[test]
+fn an_edit_between_the_backup_and_the_wipe_is_kept() {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    runtime.block_on(async {
+        let rig = rig().await;
+        let (reached, go_on) = rig.joiner.pairing.hold_next_swap();
+        rig.open.send_replace(true);
+        let join = rig.joiner.join(&rig.invite);
+        tokio::time::timeout(Duration::from_secs(60), reached)
+            .await
+            .expect("the exchange begins within 60 s")
+            .expect("the backup is made");
+
+        let edit = Action::Edit;
+        let write = rig.joiner.act(edit);
+        tokio::pin!(write);
+        // It ends here only when nothing makes it wait for the exchange.
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut write).await;
+        go_on.send(()).expect("the exchange waits");
+        match early {
+            Ok(done) => done,
+            Err(_) => write.await,
+        }
+        .expect("the edit");
+        rig.joiner.settle().await;
+        join.await.expect("the join's task").expect("the join");
+
+        assert_eq!(
+            rig.joiner.seen(edit.target()).await,
+            expected(edit.target(), &[edit]),
+            "the edit between the backup and the wipe"
+        );
+    });
 }

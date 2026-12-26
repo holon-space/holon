@@ -531,7 +531,16 @@ pub struct DevicePairing {
     /// root, which therefore holds no read-only-format document either.
     write_tier: Option<std::sync::Arc<dyn holon_core::WriteTierAuthority>>,
     bus: std::sync::Arc<ConditionBus>,
+    #[cfg(feature = "test-helpers")]
+    swap_hold: std::sync::Mutex<Option<SwapHold>>,
 }
+
+/// Tells a test that the backup is made, and waits for the test to go on.
+#[cfg(feature = "test-helpers")]
+type SwapHold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 impl DevicePairing {
     pub fn new(
@@ -550,7 +559,24 @@ impl DevicePairing {
             projection,
             write_tier,
             bus,
+            #[cfg(feature = "test-helpers")]
+            swap_hold: Default::default(),
         }
+    }
+
+    /// Stops the next exchange between its backup and its wipe: the receiver
+    /// hears that it is there, the sender lets it go on.
+    #[cfg(feature = "test-helpers")]
+    pub fn hold_next_swap(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (at_wipe, reached) = tokio::sync::oneshot::channel();
+        let (go_on, released) = tokio::sync::oneshot::channel();
+        *self.swap_hold.lock().unwrap() = Some((at_wipe, released));
+        (reached, go_on)
     }
 
     /// Drive the SQL projection to the tree's current state.
@@ -1353,6 +1379,15 @@ impl DevicePairingOperations<()> for DevicePairing {
             })
             .await
             .context("archiving this device's global document for the owner's")?;
+
+        #[cfg(feature = "test-helpers")]
+        {
+            let hold = self.swap_hold.lock().unwrap().take();
+            if let Some((at_wipe, released)) = hold {
+                at_wipe.send(()).expect("the test waits for the backup");
+                released.await.expect("the test lets the exchange go on");
+            }
+        }
 
         self.adopt_staged_document(&staged).await?;
         self.store.peer_versions()?.merge_from(&versions)?;
