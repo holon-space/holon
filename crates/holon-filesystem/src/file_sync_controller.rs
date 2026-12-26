@@ -1999,8 +1999,6 @@ impl FileSyncController {
         self
     }
 
-    /// The pages Holon ships, as file name and text. Their text in the store is
-    /// not the user's.
     pub fn with_files_unread_since_a_join(mut self, unread: Option<PathBuf>) -> Self {
         self.files_unread_since_a_join = unread;
         self
@@ -2020,6 +2018,8 @@ impl FileSyncController {
         }
     }
 
+    /// The pages Holon ships, as file name and text. Their text in the store is
+    /// not the user's.
     pub fn with_seed_assets(mut self, assets: &[(String, String)]) -> Self {
         self.seed_assets = assets
             .iter()

@@ -16,6 +16,7 @@ use holon_api::SystemClock;
 use holon_loro::DocScope;
 use holon_loro::LoroDocumentStore;
 use holon_loro::join_at_start::AtStart;
+use holon_loro::join_at_start::FILES_UNREAD;
 use holon_loro::join_at_start::Step;
 use holon_loro::join_at_start::finish_ready_join;
 use holon_loro::loro_backend::LoroBackend;
@@ -58,6 +59,8 @@ struct Case {
     owner_is_cut: bool,
     /// The own store has a document without a block.
     own_is_empty: bool,
+    /// The file sync has not read each page file since an earlier join.
+    files_unread: bool,
     index: Index,
     /// The person types before each of these starts, as long as the store is
     /// still this device's own.
@@ -71,15 +74,19 @@ fn case() -> impl Strategy<Value = Case> {
     (
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
         index,
         proptest::collection::vec(fault, 0..5),
     )
-        .prop_map(|(owner_is_cut, own_is_empty, index, starts)| Case {
-            owner_is_cut,
-            own_is_empty,
-            index,
-            starts,
-        })
+        .prop_map(
+            |(owner_is_cut, own_is_empty, files_unread, index, starts)| Case {
+                owner_is_cut,
+                own_is_empty,
+                files_unread,
+                index,
+                starts,
+            },
+        )
 }
 
 type Blocks = BTreeMap<String, String>;
@@ -138,6 +145,7 @@ fn files(dir: &Path) -> Vec<Option<Vec<u8>>> {
         peer_versions::ledger_path(dir),
         dir.join(pairing_swap::RECORD_NAME),
         dir.join(SIDECAR_FILENAME),
+        dir.join(FILES_UNREAD),
     ]
     .iter()
     .map(|file| std::fs::read(file).ok())
@@ -236,6 +244,9 @@ async fn check(case: Case) {
     ready(dir, case.owner_is_cut).await;
     let older = files(&archive(dir, OLDER));
     write_watermark(dir, case.index);
+    if case.files_unread {
+        std::fs::write(dir.join(FILES_UNREAD), b"").expect("the note of an earlier join");
+    }
     let owners = PeerVersions::open(&dir.join(format!("staging-{STAMP}")))
         .expect("the ledger of the copy")
         .known();
@@ -285,6 +296,12 @@ async fn check(case: Case) {
         all(&ids),
         "the archive of this join: {case:?}"
     );
+    assert_eq!(
+        archive(dir, STAMP).join(FILES_UNREAD).exists(),
+        case.files_unread,
+        "the note in the archive: {case:?}"
+    );
+    assert!(dir.join(FILES_UNREAD).exists(), "no note: {case:?}");
     assert!(files(&archive(dir, OLDER)) == older, "{case:?}");
     ids.extend(typed_in("owner"));
     assert_eq!(blocks(dir), all(&ids), "the joined store: {case:?}");
@@ -329,16 +346,20 @@ fn a_start_that_stops_or_fails_at_a_step_loses_nothing() {
             .chain(Step::ALL.map(Fault::Error))
     };
     for second in faults() {
-        run(Case {
-            owner_is_cut: false,
-            own_is_empty: false,
-            index: Index::Behind,
-            starts: vec![second],
-        });
+        for files_unread in [false, true] {
+            run(Case {
+                owner_is_cut: false,
+                own_is_empty: false,
+                files_unread,
+                index: Index::Behind,
+                starts: vec![second],
+            });
+        }
         for first in Step::ALL.map(Fault::Stop) {
             run(Case {
                 owner_is_cut: true,
                 own_is_empty: true,
+                files_unread: true,
                 index: Index::Ahead,
                 starts: vec![first, second],
             });
