@@ -4,7 +4,8 @@
     scripts/gate-run.py start <gate-id> <command...>
         Runs the command with GATE_RUN_DIR=<checkout>/target/gate-logs/runs/<gate-id>-<UTC>-<random>, a new folder.
         Exit: the command's; 75 when a process of an earlier gate run of this checkout lives (nothing runs then);
-        128+N after signal N; 70 when a process of this run still lives 60 s after the end began.
+        128+N after signal N; 71 when the runner itself failed (full disk, no `ps`, no reader of the output), after it has
+        ended the processes; 70 when a process of this run still lives, or may live, 60 s after the end began.
     scripts/gate-run.py cancel <gate-id>
         Ends every run of that gate in this checkout. Exit 0 when no process of them lives, 1 with their names after 60 s.
 
@@ -32,7 +33,7 @@ RECORD = "processes.json"
 SAMPLE_SECONDS = 2
 GRACE_SECONDS = 10
 END_SECONDS = 60
-REFUSED, LEFT = 75, 70
+REFUSED, LEFT, FAILED = 75, 70, 71
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -47,6 +48,26 @@ def processes():
             at = datetime.datetime.strptime(" ".join(start), "%a %b %d %H:%M:%S %Y").replace(tzinfo=datetime.timezone.utc)
             table[int(pid)] = (int(ppid), int(at.timestamp()))
     return table
+
+
+def say(text):
+    """To stderr. Without a reader the text is lost, and the caller goes on ending processes; the exit code tells the rest."""
+    try:
+        print(f"gate-run: {text}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def asked_until(deadline, reading):
+    """reading(), asked again while `ps` gives no list; raises its error after the deadline."""
+    while True:
+        try:
+            return reading()
+        except (subprocess.CalledProcessError, OSError) as e:
+            if time.monotonic() >= deadline:
+                raise
+            say(f"ps gave no list, asking again: {e}")
+            time.sleep(0.5)
 
 
 def session_of(pid):
@@ -84,26 +105,27 @@ class Tree:
         return dict(self.known)
 
     def end(self, seconds):
-        """TERM to each process, KILL after GRACE_SECONDS. Returns what still lives after `seconds`."""
+        """TERM to each process, KILL after GRACE_SECONDS. Returns what still lives after `seconds`; raises when `ps` gives
+        no list then. Without a list only the processes in the session of this runner are known to be still the same."""
         began, asked = time.monotonic(), set()
         while True:
             passed = time.monotonic() - began
             try:
                 living = self.living()
-            except (subprocess.CalledProcessError, OSError) as e:
+                if not living or passed >= seconds:
+                    return living
+            except Exception as e:
                 if passed >= seconds:
                     raise
-                print(f"gate-run: ps gave no list, asking again: {e}", file=sys.stderr, flush=True)
+                say(f"ps gave no list, asking again: {e}")
+                living = {pid: start for pid, start in self.known.items() if session_of(pid) == os.getpid()}
                 time.sleep(0.5)
-                continue
-            if not living or passed >= seconds:
-                return living
             for pid, start in living.items():
                 if passed >= GRACE_SECONDS or (pid, start) not in asked:
                     asked.add((pid, start))
                     try:
                         os.kill(pid, signal.SIGKILL if passed >= GRACE_SECONDS else signal.SIGTERM)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):  # one that stays is in the next reading
                         pass
             time.sleep(0.1)
 
@@ -112,7 +134,10 @@ def described(living):
     """One line per process: its number, its start time and its command."""
     lines = []
     for pid, start in sorted(living.items()):
-        args = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        try:
+            args = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        except OSError as e:
+            args = f"(no command: {e})"
         at = datetime.datetime.fromtimestamp(start, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         lines.append(f"  pid {pid}, started {at}: {args[:200] or '(ended just now)'}")
     return "\n".join(lines)
@@ -145,18 +170,12 @@ def with_runner(tree):
     return living
 
 
-def run(gate, command, folder, lock, front):
-    """The runner: `front` is a pipe that ends with the front process."""
-    stopped = []
-    for signum in SIGNALS:
-        signal.signal(signum, lambda got, _: stopped.append(got))
-    me = os.getpid()
-    tree = Tree((me, processes()[me][1]), {})
-    write_record(folder, gate, tree)
-    fcntl.flock(lock, fcntl.LOCK_UN)
+def watch(gate, command, folder, tree, front, stopped):
+    """Starts the command and waits for its end, a signal or the end of the front. Returns the exit code of `start`."""
     # Every other open file goes on to the command: with-build-slot.sh knows the processes of a job by one of them.
     child = subprocess.Popen(command, env={**os.environ, "GATE_RUN_DIR": str(folder)}, close_fds=False)
-    tree.known[child.pid] = processes().get(child.pid, (me, int(time.time())))[1]
+    tree.known[child.pid] = int(time.time())
+    tree.known[child.pid] = processes().get(child.pid, (None, tree.known[child.pid]))[1]
     write_record(folder, gate, tree)
     sampled = time.monotonic()
     while child.poll() is None and not stopped:
@@ -167,21 +186,44 @@ def run(gate, command, folder, lock, front):
                 tree.living()
                 write_record(folder, gate, tree)
             except subprocess.CalledProcessError as e:
-                print(f"gate-run: ps gave no list, asking again: {e}", file=sys.stderr, flush=True)
+                say(f"ps gave no list, asking again: {e}")
             sampled = time.monotonic()
-    ended_itself = child.returncode is not None
-    left = tree.living() if ended_itself else {}
+    if child.returncode is None:
+        return 128 + stopped[0]
+    left = tree.living()
     if left:
         print(f"gate-run: {gate} ended and left {len(left)} process(es), ending them:\n{described(left)}", flush=True)
-    living = tree.end(END_SECONDS)
-    if living:
-        write_record(folder, gate, tree)
-        print(f"gate-run: {gate}: {len(living)} process(es) live {END_SECONDS} s after the end began:\n{described(living)}", flush=True)
-        return LEFT
-    (folder / RECORD).unlink(missing_ok=True)
-    if not ended_itself:
-        return 128 + stopped[0]
     return child.returncode if child.returncode >= 0 else 128 - child.returncode
+
+
+def run(gate, command, folder, lock, front):
+    """The runner: `front` is a pipe that ends with the front process."""
+    stopped = []
+    for signum in SIGNALS:
+        signal.signal(signum, lambda got, _: stopped.append(got))
+    me = os.getpid()
+    tree = Tree((me, processes()[me][1]), {})
+    write_record(folder, gate, tree)
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    try:
+        code = watch(gate, command, folder, tree, front, stopped)
+    except BaseException:
+        code = FAILED
+        say(f"{gate}: the runner failed, it ends the processes of the gate:\n{traceback.format_exc()}")
+    try:
+        living = tree.end(END_SECONDS)
+    except Exception:
+        say(f"{gate}: no list of processes {END_SECONDS} s after the end began, some may live:\n{traceback.format_exc()}")
+        return LEFT
+    if not living:
+        (folder / RECORD).unlink(missing_ok=True)
+        return code
+    say(f"{gate}: {len(living)} process(es) live {END_SECONDS} s after the end began:\n{described(living)}")
+    try:
+        write_record(folder, gate, tree)
+    except OSError as e:
+        say(f"{gate}: the record keeps the processes of an earlier reading: {e}")
+    return LEFT
 
 
 def start(gate, command):
@@ -203,13 +245,12 @@ def start(gate, command):
     if pid == 0:
         os.close(keep)
         os.setsid()
-        code = LEFT
+        code = FAILED
         try:
             code = run(gate, command, folder, lock, front)
         except BaseException:  # os._exit would drop the traceback
             traceback.print_exc()
         finally:
-            sys.stdout.flush()
             os._exit(code)
     os.close(front)
     lock.close()
@@ -228,15 +269,18 @@ def cancel(gate):
     runs = earlier_runs(gate)
     left = {}
     for _, tree in runs:
-        if tree.runner[0] in with_runner(tree):
-            os.kill(tree.runner[0], signal.SIGTERM)
+        if tree.runner[0] in asked_until(deadline, lambda: with_runner(tree)):
+            try:
+                os.kill(tree.runner[0], signal.SIGTERM)
+            except ProcessLookupError:
+                pass
     for folder, tree in runs:
-        living = with_runner(tree)
+        living = asked_until(deadline, lambda: with_runner(tree))
         while living and time.monotonic() < deadline:
             if tree.runner[0] not in living:
                 tree.end(max(0, deadline - time.monotonic()))
             time.sleep(0.2)
-            living = with_runner(tree)
+            living = asked_until(deadline, lambda: with_runner(tree))
         left.update(living)
         if not living:
             (folder / RECORD).unlink(missing_ok=True)
