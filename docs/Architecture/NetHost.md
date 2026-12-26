@@ -10,7 +10,10 @@ executor behind the tokio shell of `crates/holon-net-shell`, starts the shell
 effects the executor asks for, and runs the probes on their intervals.
 
 Each net waits for its next due time: the earliest timer of the net or the next
-run of a probe. A call or an ended run wakes it earlier. At rest it makes no step.
+run of a probe. A call or an ended run wakes it earlier, also a call that fails. A
+call that ran out of rounds leaves firings, so the net is due at once: the next step
+goes on with them, or it runs out too and netd stops the net with the error. At rest
+it makes no step.
 `docs/Testing/ModelChecking/DueWake.tla` models the wait.
 
 ```

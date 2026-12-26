@@ -841,7 +841,14 @@ impl Driver {
     fn note_rounds<T, E: Debug>(&mut self, answer: &Result<T, E>) {
         match answer {
             Ok(_) => self.ran_out = false,
-            Err(e) if format!("{e:?}").starts_with("NoQuiescence") => self.ran_out = true,
+            Err(e) if format!("{e:?}").starts_with("NoQuiescence") => {
+                self.ran_out = true;
+                assert_eq!(
+                    self.exec.next_due(),
+                    Some(self.now),
+                    "next_due after a call that ran out of rounds"
+                );
+            }
             Err(_) => {}
         }
     }
@@ -897,7 +904,7 @@ impl Driver {
         Ok(())
     }
 
-    /// Steps at a time drawn around `next_due` (#1462), and checks it with a
+    /// Steps at a time drawn around `next_due`, and checks it with a
     /// copy of the model stepped at the same time: before `next_due` nothing
     /// changes, at it something does. Returns the kinds of the model's timers
     /// due at the time stepped; `None` when the draw has no time to step at.

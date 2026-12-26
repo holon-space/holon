@@ -1806,7 +1806,7 @@ proptest! {
     }
 
     /// A zero timer does not load: it would be due again at once after each
-    /// step (#1462).
+    /// step.
     #[test]
     fn a_zero_timer_does_not_load(kind in 0usize..3) {
         let r = no_panic("load", || Executor::new(timed_net(kind, Duration::ZERO)).map(|_| ()))?;
