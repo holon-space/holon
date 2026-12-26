@@ -107,7 +107,7 @@ SHARE_WORKER_OUTLIVES_STOP = ("known defect: a stopped session's share worker wr
                               "again, so a quarantined snapshot loads at the next boot (bugfunnel "
                               "2026-12-09-share-worker-outlives-session-stop)")
 SHARE_END_PROPERTIES = ("DiskKeeps", "EditsKept", "OneHome", "PageFound", "FileStays", "NoLineTwice", "RowsStay",
-                        "NoCircle")
+                        "NoCircle", "NoHeldFileAtHome")
 WORK_RUNTIME = {
     "WorkRuntime_l0": {
         "AtMostPoolJobs": ("INVARIANT", False, "property"),
@@ -501,6 +501,9 @@ WORK_RUNTIME = {
         "NeverCrashPoint": ("INVARIANT", True, "witness of DiskKeeps: both files hold the page"),
         "NeverBothEdits": ("INVARIANT", True, "witness of EditsKept and Ends"),
         "NeverEndWaitsForAsker": ("INVARIANT", True, "witness of NoCircle and PageFound"),
+        "NeverEndsAfterExit": ("INVARIANT", True, "witness of NoHeldFileAtHome and Ends: an end after an exit"),
+        "NeverLateHold": ("INVARIANT", True, "witness: a hold begins after the last question (known gap)"),
+        "NeverOldShareEnds": ("INVARIANT", True, "witness of Ends: a share without a recorded role"),
     } for design in ("nocrash", "keeps")},
     "ShareEndKeeps_netlate": {"EditsKept": ("INVARIANT", True, "teeth: the network ends after the copy")},
     "ShareEndKeeps_oldopen": {"EditsKept": ("INVARIANT", True, "teeth: the old document takes writes")},
@@ -513,6 +516,12 @@ WORK_RUNTIME = {
     "ShareEndKeeps_sharefirst": {
         "NoCircle": ("INVARIANT", True, "teeth: the end takes the share before the main document"),
         "Ends": ("PROPERTY", True, "teeth: the end takes the share before the main document")},
+    "ShareEndKeeps_holdnever": {
+        "NoHeldFileAtHome": ("INVARIANT", True, "teeth: the end never asks whether the file is held")},
+    "ShareEndKeeps_holdstart": {
+        "NoHeldFileAtHome": ("INVARIANT", True, "teeth: the end asks about the hold only at its start")},
+    "ShareEndKeeps_oldrefused": {
+        "Ends": ("PROPERTY", True, "teeth: a share without a recorded role is refused")},
 }
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,
 # why). The design and world of each config are its constants (Keystroke.tla).
