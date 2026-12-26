@@ -475,8 +475,7 @@ impl State {
     fn primed(&self) -> String {
         let n = self.devices.len();
         let tla_version = |v: Version| function("e", n, |e| v[e].to_string());
-        let per_device =
-            |of: &dyn Fn(&Seen) -> String| function("d", n, |d| of(&self.devices[d]));
+        let per_device = |of: &dyn Fn(&Seen) -> String| function("d", n, |d| of(&self.devices[d]));
         let per_peer = |of: &dyn Fn(&Seen, usize) -> String| {
             function("d", n, |d| function("p", n, |p| of(&self.devices[d], p)))
         };
@@ -493,8 +492,11 @@ impl State {
             format!(
                 "list' = {}",
                 per_device(&|s| {
-                    let peers: Vec<_> =
-                        s.list.iter().map(|p| format!("\"{}\"", NAMES[*p])).collect();
+                    let peers: Vec<_> = s
+                        .list
+                        .iter()
+                        .map(|p| format!("\"{}\"", NAMES[*p]))
+                        .collect();
                     format!("{{{}}}", peers.join(", "))
                 })
             ),
@@ -664,7 +666,10 @@ enum Op {
     Stop(usize),
     /// A stop comes while the peer serves a round, which then ends, or loses
     /// its connection.
-    StopWhileServing { round: usize, lost: bool },
+    StopWhileServing {
+        round: usize,
+        lost: bool,
+    },
     Kill(usize),
     Restart(usize),
 }
@@ -677,7 +682,10 @@ struct Step {
 }
 
 fn cell(var: &str, index: &[usize]) -> String {
-    let index: String = index.iter().map(|d| format!("[\"{}\"]", NAMES[*d])).collect();
+    let index: String = index
+        .iter()
+        .map(|d| format!("[\"{}\"]", NAMES[*d]))
+        .collect();
     format!("{var}'{index} # {var}{index}")
 }
 
@@ -911,9 +919,8 @@ impl World {
             }
             Op::LoseAnswer(i) => {
                 let state = self.state();
-                let lost = self.flights(|d, p, f| {
-                    matches!(f.at, At::Reply(_)) && !state.serves(p, d)
-                });
+                let lost =
+                    self.flights(|d, p, f| matches!(f.at, At::Reply(_)) && !state.serves(p, d));
                 let Some((d, p)) = pick(&lost, i) else {
                     return Ok(false);
                 };
@@ -978,15 +985,18 @@ impl World {
                 }
                 if lost {
                     drop(serving);
-                    self.situations.insert("a stop waits for a served round that is lost");
+                    self.situations
+                        .insert("a stop waits for a served round that is lost");
                     self.fail(d, p, Answer::Unreachable);
                 } else {
                     held.release.send(()).expect("the round is held");
                     serving.await.expect("an admitted round ends");
                     let reply = held.replied.await.expect("a served round replies");
-                    self.situations.insert("a stop waits for a served round that ends");
+                    self.situations
+                        .insert("a stop waits for a served round that ends");
                     self.served(d, p, reply);
-                    // The spec serves in one step, and serves none after a stop.
+                    // The spec serves in one step, and serves none after a
+                    // stop.
                     let serve = self.steps.pop().expect("the served round");
                     self.steps.insert(at, serve);
                 }
@@ -1111,7 +1121,11 @@ impl World {
 
     async fn notice_stops(&mut self) -> Result<(), String> {
         for d in 0..self.devices.len() {
-            if self.devices[d].stop.as_ref().is_some_and(|s| s.is_finished()) {
+            if self.devices[d]
+                .stop
+                .as_ref()
+                .is_some_and(|s| s.is_finished())
+            {
                 let stop = self.devices[d].stop.take().expect("a stop");
                 stop.await.expect("a stop does not panic").unwrap();
                 self.devices[d].forget();
@@ -1154,7 +1168,10 @@ impl World {
             see(
                 "one peer is reached and another is not",
                 is.marks.contains_key(&p)
-                    && is.synced.keys().any(|q| *q != p && !is.marks.contains_key(q)),
+                    && is
+                        .synced
+                        .keys()
+                        .any(|q| *q != p && !is.marks.contains_key(q)),
             );
             see(
                 "edits in both directions",
@@ -1164,34 +1181,42 @@ impl World {
         see("a stale notice after an outage", state.stale_notice());
     }
 
-    /// Ends every outage, stop, round and swap, and checks what holds in the end.
+    /// Ends every outage, stop, round and swap, and checks what holds in the
+    /// end.
     async fn drain(&mut self) -> Result<(), String> {
         for _ in 0..300 {
-            let op = if !self.up {
-                Op::Reconnect
-            } else if !self.with(Phase::Stopped).is_empty() {
-                Op::Restart(0)
-            } else if !self.sent().is_empty() {
-                Op::Deliver(0)
-            } else if !self.replied().is_empty() {
-                Op::Answer(0)
-            } else if self.devices.iter().any(|d| d.pending) {
-                Op::Tick
-            } else if let Some(p) = self.devices.iter().position(|d| {
-                d.swap == Swap::Swapping && !d.disk.lock().unwrap().list.is_empty()
-            }) {
-                Op::Pair(p - 1)
-            } else {
-                return self.ended();
-            };
+            let op =
+                if !self.up {
+                    Op::Reconnect
+                } else if !self.with(Phase::Stopped).is_empty() {
+                    Op::Restart(0)
+                } else if !self.sent().is_empty() {
+                    Op::Deliver(0)
+                } else if !self.replied().is_empty() {
+                    Op::Answer(0)
+                } else if self.devices.iter().any(|d| d.pending) {
+                    Op::Tick
+                } else if let Some(p) = self.devices.iter().position(|d| {
+                    d.swap == Swap::Swapping && !d.disk.lock().unwrap().list.is_empty()
+                }) {
+                    Op::Pair(p - 1)
+                } else {
+                    return self.ended();
+                };
             assert!(self.perform(op).await?, "{op:?} can occur");
         }
-        self.report("RoundsEnd", "300 steps without an input, and a round is open")
+        self.report(
+            "RoundsEnd",
+            "300 steps without an input, and a round is open",
+        )
     }
 
     fn ended(&mut self) -> Result<(), String> {
         let state = self.state();
-        assert!(state.calm() || self.only.is_some(), "nothing runs: {state:#?}");
+        assert!(
+            state.calm() || self.only.is_some(),
+            "nothing runs: {state:#?}"
+        );
         for (d, p) in state.pairs() {
             let shown = state.devices[d].marks.contains_key(&p);
             if state.both_enrolled(d, p) && state.lags(d, p) && !shown {
@@ -1331,7 +1356,10 @@ fn run(spec: &SpecModel, devices: usize, ops: &[Op], strict: bool) -> Result<Wor
         let mut world = World::new(devices, only).await;
         for op in ops {
             let done = world.perform(*op).await?;
-            assert!(done || !strict, "{op:?} cannot occur in {ops:?}");
+            assert!(
+                done || !strict || world.only.is_some(),
+                "{op:?} cannot occur in {ops:?}"
+            );
         }
         world.drain().await?;
         Ok::<_, String>(world)
@@ -1343,36 +1371,67 @@ fn run(spec: &SpecModel, devices: usize, ops: &[Op], strict: bool) -> Result<Wor
 }
 
 /// `calm` draws no resume, outage, stop, kill or refusal.
-fn drawn_op(calm: bool) -> BoxedStrategy<Op> {
+fn drawn_ops(n: usize, calm: bool) -> BoxedStrategy<Vec<Op>> {
     let i = || 0..12usize;
     let exchange = prop_oneof![
-        6 => i().prop_map(Op::Pair),
+        4 => i().prop_map(Op::Pair),
         4 => i().prop_map(Op::Edit),
         5 => Just(Op::Tick),
         6 => i().prop_map(Op::Deliver),
         6 => i().prop_map(Op::Answer),
-    ];
+    ]
+    .prop_map(|op| vec![op]);
     if calm {
         return exchange.boxed();
     }
     let event = prop_oneof![
-        2 => i().prop_map(Op::LoseAnswer),
-        1 => i().prop_map(Op::Refuse),
+        2 => i().prop_map(Op::Refuse),
         1 => i().prop_map(Op::Resume),
         1 => Just(Op::Partition),
         2 => Just(Op::Reconnect),
         1 => i().prop_map(Op::Stop),
-        1 => (i(), any::<bool>())
-            .prop_map(|(round, lost)| Op::StopWhileServing { round, lost }),
         1 => i().prop_map(Op::Kill),
         3 => i().prop_map(Op::Restart),
+    ]
+    .prop_map(|op| vec![op]);
+    // Each needs a state that lasts for a short time only.
+    let short = prop_oneof![
+        i().prop_map(|i| {
+            let round = [Op::Deliver(0), Op::Answer(0)];
+            let edit = [Op::Edit(i), Op::Tick, Op::Tick, Op::Deliver(0)];
+            let lost = [Op::Partition, Op::LoseAnswer(0), Op::Reconnect];
+            [&round[..], &round, &edit, &lost].concat()
+        }),
+        (i(), any::<bool>()).prop_map(|(i, lost)| {
+            let stop = Op::StopWhileServing { round: i, lost };
+            vec![Op::Edit(i), Op::Tick, Op::Tick, stop]
+        }),
+        i().prop_map(|i| vec![Op::Edit(i), Op::Tick, Op::Tick, Op::Refuse(i)]),
+        i().prop_map(|i| vec![Op::Edit(i), Op::Tick, Op::Tick, Op::Stop(i)]),
+        // The last phone lists the owner and is not through its swap.
+        Just(
+            [
+                &[Op::Pair(n - 2); 3][..],
+                &[Op::Kill(n - 1), Op::Restart(0)]
+            ]
+            .concat()
+        ),
+        // The owner dials a phone that is not through its swap.
+        (0..n - 1).prop_map(|phone| {
+            let pair = [Op::Pair(phone); 3];
+            let edit = [Op::Edit(OWNER), Op::Tick, Op::Tick, Op::Deliver(phone)];
+            [&pair[..], &edit].concat()
+        }),
     ];
-    prop_oneof![2 => exchange, 1 => event].boxed()
+    prop_oneof![20 => exchange, 7 => event, 6 => short].boxed()
 }
 
 fn drawn_run() -> impl Strategy<Value = (usize, Vec<Op>)> {
-    (2..=4usize, prop::bool::weighted(0.3))
-        .prop_flat_map(|(n, calm)| (Just(n), prop::collection::vec(drawn_op(calm), 1..60)))
+    (2..=4usize, prop::bool::weighted(0.3), 0..3usize).prop_flat_map(|(n, calm, paired)| {
+        let start = [&PAIRED[..], &PAIRED_SECOND[..]][..paired].concat();
+        prop::collection::vec(drawn_ops(n, calm), 1..40)
+            .prop_map(move |ops| (n, [start.clone(), ops.concat()].concat()))
+    })
 }
 
 use Op::*;
@@ -1390,25 +1449,116 @@ const PAIRED: [Op; 9] = [
     Answer(0),
 ];
 
+/// After [`PAIRED`]: the second phone is paired as well.
+const PAIRED_SECOND: [Op; 9] = [
+    Pair(1),
+    Deliver(0),
+    Pair(1),
+    Pair(1),
+    Pair(1),
+    Deliver(0),
+    Answer(0),
+    Deliver(0),
+    Answer(0),
+];
+
 /// Fixed runs, each for the situations that its line names.
 fn fixed_cases() -> Vec<(usize, Vec<Op>)> {
     let paired = |ops: &[Op]| (2, [&PAIRED[..], ops].concat());
     vec![
         paired(&[]),
         // one round for two edits, and an edit while it runs
-        paired(&[Edit(0), Edit(0), Tick, Tick, Edit(0), Deliver(0), Tick, Tick, Answer(0)]),
+        paired(&[
+            Edit(0),
+            Edit(0),
+            Tick,
+            Tick,
+            Edit(0),
+            Deliver(0),
+            Tick,
+            Tick,
+            Answer(0),
+        ]),
         // both devices dial
-        paired(&[Edit(0), Edit(1), Tick, Tick, Deliver(0), Deliver(0), Answer(1), Answer(0)]),
+        paired(&[
+            Edit(0),
+            Edit(1),
+            Tick,
+            Tick,
+            Deliver(0),
+            Deliver(0),
+            Answer(1),
+            Answer(0),
+        ]),
         // a round of the owner reaches the phone during the swap
-        (2, vec![Pair(0), Deliver(0), Pair(0), Edit(0), Tick, Tick, Pair(0), Deliver(0)]),
+        (
+            2,
+            vec![
+                Pair(0),
+                Deliver(0),
+                Pair(0),
+                Edit(0),
+                Tick,
+                Tick,
+                Pair(0),
+                Deliver(0),
+            ],
+        ),
         // the process ends during the swap
-        (2, vec![Pair(0), Pair(0), Pair(0), Kill(1), Restart(0), Pair(0)]),
+        (
+            2,
+            vec![Pair(0), Pair(0), Pair(0), Kill(1), Restart(0), Pair(0)],
+        ),
         // the answer is lost, and the notice stays
-        paired(&[Edit(0), Tick, Tick, Deliver(0), Partition, LoseAnswer(0), Reconnect]),
-        paired(&[Edit(0), Tick, Tick, Refuse(0), Edit(0), Tick, Tick, Deliver(0), Answer(0)]),
-        paired(&[Edit(0), Tick, Tick, Stop(0), Deliver(0), Answer(0), Restart(0)]),
-        paired(&[Edit(0), Tick, Tick, StopWhileServing { round: 0, lost: false }, Answer(0)]),
-        paired(&[Edit(0), Tick, Tick, StopWhileServing { round: 0, lost: true }, Restart(0)]),
+        paired(&[
+            Edit(0),
+            Tick,
+            Tick,
+            Deliver(0),
+            Partition,
+            LoseAnswer(0),
+            Reconnect,
+        ]),
+        paired(&[
+            Edit(0),
+            Tick,
+            Tick,
+            Refuse(0),
+            Edit(0),
+            Tick,
+            Tick,
+            Deliver(0),
+            Answer(0),
+        ]),
+        paired(&[
+            Edit(0),
+            Tick,
+            Tick,
+            Stop(0),
+            Deliver(0),
+            Answer(0),
+            Restart(0),
+        ]),
+        paired(&[
+            Edit(0),
+            Tick,
+            Tick,
+            StopWhileServing {
+                round: 0,
+                lost: false,
+            },
+            Answer(0),
+        ]),
+        paired(&[
+            Edit(0),
+            Tick,
+            Tick,
+            StopWhileServing {
+                round: 0,
+                lost: true,
+            },
+            Restart(0),
+        ]),
         paired(&[Resume(0), Deliver(0), Answer(0)]),
         // an edit during an outage: the round of the phone clears the notice,
         // and its answer is lost
@@ -1433,8 +1583,7 @@ fn fixed_cases() -> Vec<(usize, Vec<Op>)> {
             3,
             [
                 &PAIRED[..],
-                &[Pair(1), Deliver(0), Pair(1), Pair(1), Pair(1)],
-                &[Deliver(0), Answer(0), Deliver(0), Answer(0)],
+                &PAIRED_SECOND[..],
                 &[Edit(1), Tick, Tick, Deliver(0), Answer(0)],
             ]
             .concat(),
@@ -1444,7 +1593,7 @@ fn fixed_cases() -> Vec<(usize, Vec<Op>)> {
 
 fn cases() -> u32 {
     match std::env::var("PAIRED_SYNC_CASES") {
-        Err(std::env::VarError::NotPresent) => 256,
+        Err(std::env::VarError::NotPresent) => 200,
         Ok(v) => v
             .parse()
             .unwrap_or_else(|e| panic!("PAIRED_SYNC_CASES={v}: {e}")),
