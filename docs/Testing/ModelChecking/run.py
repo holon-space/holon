@@ -515,6 +515,7 @@ WORK_RUNTIME = {
         "NeverRoundOk": ("PROPERTY", True, "witness of RoundsEnd"),
         "NeverRoundUnreachable": ("PROPERTY", True, "witness of UnreachableTracksRound and LagShown"),
         "NeverRoundRefused": ("PROPERTY", True, "witness: the action RoundRefused occurs"),
+        "NeverPauseEnds": ("PROPERTY", True, "witness of ConvergesOrShown after a broken round"),
         "NeverCut": ("PROPERTY", True, "witness: the action Cut occurs"),
         "NeverSave": ("PROPERTY", True, "witness: the action Save occurs"),
         "NeverLosesImport": ("PROPERTY", True, "witness of LedgerTrue and CutWithinDevices"),
@@ -568,6 +569,9 @@ WORK_RUNTIME = {
     },
     "PairedSync_noresume": {
         "InputAnswered": ("PROPERTY", True, "planted bug: Round does not read Resume"),
+    },
+    "PairedSync_norepeat": {
+        "ConvergesOrShown": ("PROPERTY", True, "planted bug: a broken round waits for the next input"),
     },
     "PairedSync_clearearly": {
         "UnreachableTracksRound": ("INVARIANT", True, "planted bug: the start of a round clears the failure mark"),

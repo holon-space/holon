@@ -18,6 +18,7 @@
 (*   "quietfail"  - an unreachable peer is recorded as synced              *)
 (*   "nostart"    - a fresh process counts its peers as synced             *)
 (*   "noresume"   - Round does not read Resume                             *)
+(*   "norepeat"   - a broken round waits for the next input                *)
 (*   "clearearly" - the start of a round clears the failure mark           *)
 (*   "owndial"    - a served round leaves the failure mark of its dialer   *)
 (*   "servedsync" - a served round also counts as the own round of the     *)
@@ -34,7 +35,7 @@ CONSTANTS Design, Devices, Owner,
 
 ASSUME /\ Design \in {"good", "echo", "swapround", "swapserve", "stopleak",
                       "noledger", "reachedonly", "lateenroll", "latelist", "quietfail",
-                      "nostart", "noresume", "clearearly", "owndial",
+                      "nostart", "noresume", "norepeat", "clearearly", "owndial",
                       "servedsync", "pingpong", "unsaved"}
        /\ Owner \in Devices
        /\ MaxEdits \in Nat
@@ -56,7 +57,8 @@ VARIABLES
     resume,     \* resume[d]: the register Resume
     synced,     \* synced[d][p]: the register Synced, [on, seq, resume]
     flight,     \* flight[d][p]: the round d dials to p
-    mark,       \* mark[d][p]: the failure mark of (Round, p) at d
+    mark,       \* mark[d][p]: the failure mark of (Round, p) at d; `again` when
+                \* the pause after a broken round has ended
     last,       \* last[d][p]: history variable, d's last round with p, dialled or
                 \* served, found p unreachable
     lost,       \* lost[d]: history variable, a kill took an import of d, and no
@@ -78,7 +80,7 @@ Join(v, w) == [e \in Devices |-> Max(v[e], w[e])]
 NoSync == [on |-> Design = "nostart", seq |-> 0, resume |-> 0]
 NoFlight == [at |-> "idle", seq |-> 0, resume |-> 0, doc |-> Zero,
              says |-> Zero]
-NoMark == [kind |-> "none", seq |-> 0, resume |-> 0]
+NoMark == [kind |-> "none", seq |-> 0, resume |-> 0, again |-> FALSE]
 NoRow == [on |-> FALSE, v |-> Zero]
 
 PerPeer(x) == [d \in Devices |-> [p \in Devices |-> x]]
@@ -204,6 +206,7 @@ Bind(d, p) ==
        \/ synced[d][p].seq < seq[d]
        \/ (Design # "noresume" /\ synced[d][p].resume < resume[d])
     /\ ~(/\ mark[d][p].kind # "none"
+         /\ ~mark[d][p].again
          /\ mark[d][p].seq = seq[d]
          /\ (Design = "noresume" \/ mark[d][p].resume = resume[d]))
 
@@ -285,7 +288,7 @@ Fails(d, p, kind) ==
               /\ mark' = [mark EXCEPT ![d][p] = NoMark]
          ELSE /\ mark' = [mark EXCEPT ![d][p] =
                             [kind |-> kind, seq |-> flight[d][p].seq,
-                             resume |-> flight[d][p].resume]]
+                             resume |-> flight[d][p].resume, again |-> FALSE]]
               /\ UNCHANGED synced
 
 \* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:round
@@ -304,6 +307,17 @@ RoundRefused(d, p) ==
     /\ Use("events", MaxEvents)
     /\ Fails(d, p, "refused")
     /\ UNCHANGED <<disk, have, lost, phase, pending, seq, resume, up>>
+
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:pause
+\* The time after a broken round is over. A round that ran in between ends its
+\* own pause.
+PauseEnds(d, p) ==
+    /\ Design # "norepeat"
+    /\ phase[d] = "running" /\ swap[d] = "done"
+    /\ flight[d][p].at = "idle"
+    /\ mark[d][p].kind = "unreachable" /\ ~mark[d][p].again
+    /\ mark' = [mark EXCEPT ![d][p].again = TRUE]
+    /\ UNCHANGED <<disk, have, lost, phase, pending, seq, resume, synced, flight, last, up, budget>>
 
 -----------------------------------------------------------------------------
 (* History *)
@@ -399,6 +413,7 @@ Next ==
     \/ \E d, p \in Devices :
          \/ Enroll(d, p) \/ RoundStart(d, p) \/ Serve(d, p) \/ RoundOk(d, p)
          \/ RoundUnreachable(d, p) \/ RoundRefused(d, p)
+         \/ PauseEnds(d, p)
     \/ Partition \/ Reconnect
 
 RoundStep(d, p) ==
@@ -412,6 +427,7 @@ Spec ==
          /\ WF_vars(Stopped(d)) /\ WF_vars(Restart(d))
     /\ \A d, p \in Devices :
          /\ WF_vars(RoundStart(d, p)) /\ WF_vars(RoundStep(d, p))
+         /\ WF_vars(PauseEnds(d, p))
 
 -----------------------------------------------------------------------------
 (* Properties *)
@@ -432,8 +448,12 @@ ImportStartsNoRound ==
            => (Bind(q[1], q[2])' => \/ Bind(q[1], q[2])
                                     \/ mark[q[1]][q[2]].kind # "none")]_vars
 
-\* Rounds do not cause each other for ever.
-RoundsEnd == <>[](\A d \in Devices : InFlight(d) = {})
+\* Rounds do not cause each other for ever. Only a peer that serves no round
+\* is dialled again and again.
+RoundsEnd ==
+    \A q \in Pairs :
+        \/ <>[](flight[q[1]][q[2]].at = "idle")
+        \/ <>[]~Serves(q[2], q[1])
 
 \* The document p has after a kill at this moment.
 Holds(p) == IF swap[p] = "swapping" THEN staged[p] ELSE saved[p]
@@ -469,12 +489,15 @@ LagShown ==
        /\ Lags(d, p) /\ ~lost[p])
         => Shown(d, p)
 
-\* In the end each device has the edits of the other, or its user sees why not.
-\* The device that lost an import shows that its own round failed.
+Refused(d, p) == mark[d][p].kind = "refused"
+
+\* In the end each device has the edits of the other, or its user sees that a
+\* store refused them. An outage ends, so an unreachable peer is no excuse.
+\* The device that lost an import shows that its own round was refused.
 ConvergesOrShown ==
     \A q \in Pairs :
-      <>[](BothEnrolled(q[1], q[2]) => \/ ~Lags(q[1], q[2]) \/ Shown(q[1], q[2])
-                                          \/ (lost[q[2]] /\ Shown(q[2], q[1])))
+      <>[](BothEnrolled(q[1], q[2]) => \/ ~Lags(q[1], q[2]) \/ Refused(q[1], q[2])
+                                          \/ (lost[q[2]] /\ Refused(q[2], q[1])))
 
 \* Each input ends in a round for it, good or failed.
 Answered(d, p) ==
@@ -500,6 +523,7 @@ NeverServe == [][~Two(Serve)]_vars
 NeverRoundOk == [][~Two(RoundOk)]_vars
 NeverRoundUnreachable == [][~Two(RoundUnreachable)]_vars
 NeverRoundRefused == [][~Two(RoundRefused)]_vars
+NeverPauseEnds == [][~Two(PauseEnds)]_vars
 NeverSave == [][~One(Save)]_vars
 NeverCut == [][~One(Cut)]_vars
 NeverStop == [][~One(Stop)]_vars

@@ -2,12 +2,15 @@
 //!
 //! ```text
 //! Enrolled[p], LocalCommit, Resume, Synced[p] --Round (auto, effectful)--> Synced[p]
+//! Broken[p] --Pause (auto, effectful)--> Paused[p], which Round reads
 //! ```
 //!
 //! `Round` is due for a peer while `Synced[p]` is absent or older than the
-//! registers `LocalCommit` and `Resume`. A failed round marks its input, so
-//! only a new input or a served round starts the next one. Nothing starts a
-//! round while `Swapping` or `Stopping` is marked, and no round is served then.
+//! registers `LocalCommit` and `Resume`. A failed round marks its input: a new
+//! input or a served round starts the next one at once, and after a broken
+//! round so does the end of `Pause`, which grows with each broken round in a
+//! row. A refused round waits for an input. Nothing starts a round while
+//! `Swapping` or `Stopping` is marked, and no round is served then.
 //!
 //! `peer-unreachable` is derived from the failure mark of `Round`.
 
@@ -32,10 +35,13 @@ use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
+use holon_net::exec::ExecError;
+use holon_net::exec::Executor;
 use holon_net::exec::NetDef;
 use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Payload;
+use holon_net::exec::Place;
 use holon_net::exec::Reader;
 use holon_net::exec::Receiver;
 use holon_net::exec::Subject;
@@ -53,8 +59,13 @@ pub const RESUME: &str = "Resume";
 pub const SWAPPING: &str = "Swapping";
 pub const STOPPING: &str = "Stopping";
 pub const SYNCED: &str = "Synced";
+/// The broken rounds with a peer: all of the session, and those in a row.
+pub const BROKEN: &str = "Broken";
+/// The last broken round whose pause has ended.
+pub const PAUSED: &str = "Paused";
 
 pub const ROUND: &str = "Round";
+pub const PAUSE: &str = "Pause";
 pub const SERVE: &str = "Serve";
 pub const PEER_SERVED: &str = "PeerServed";
 
@@ -64,12 +75,28 @@ pub const GLOBAL: &str = "global";
 const SEQ: &str = "seq";
 const GENERATION: &str = "generation";
 const AT: &str = "at";
+const COUNT: &str = "count";
+const IN_A_ROW: &str = "in_a_row";
 
 /// The container that paired devices share.
 const ROOT_CONTAINER: &str = "root";
 
 /// How long local commits collect before they start a round.
 pub const LOCAL_COMMIT_DEBOUNCE: Duration = Duration::from_millis(500);
+
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+
+/// Also the longest time that a device which woke up waits for its next try.
+pub const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// The wait before the next try after `in_a_row` broken rounds.
+fn pause_after(in_a_row: i64) -> Duration {
+    assert!(in_a_row > 0, "a pause follows a broken round");
+    let doublings = u32::try_from(in_a_row - 1).expect("the rounds of one session fit u32");
+    FIRST_PAUSE
+        .saturating_mul(2u32.saturating_pow(doublings))
+        .min(LONGEST_PAUSE)
+}
 
 fn number(r: &mut Reader<'_>, place: &str, subject: &str, field: &str) -> i64 {
     match r.field(place, subject, field) {
@@ -98,6 +125,8 @@ pub fn net() -> NetDef {
         .place(SWAPPING, Class::Process)
         .place(STOPPING, Class::Process)
         .register(SYNCED, Class::Process)
+        .register(BROKEN, Class::Process)
+        .register(PAUSED, Class::Process)
         .transition(
             TransitionDef::new(
                 ROUND,
@@ -106,6 +135,8 @@ pub fn net() -> NetDef {
                     let open = open(r);
                     let seq = number(r, LOCAL_COMMIT, GLOBAL, SEQ);
                     let generation = number(r, RESUME, GLOBAL, GENERATION);
+                    // Read only: the end of a pause makes the input a new one.
+                    r.field(PAUSED, peer, COUNT);
                     let due = !r.present(SYNCED, peer)
                         || number(r, SYNCED, peer, SEQ) < seq
                         || number(r, SYNCED, peer, GENERATION) < generation;
@@ -120,7 +151,31 @@ pub fn net() -> NetDef {
             )
             .reads(ENROLLED)
             .fact(SYNCED)
-            // One attempt per input: no timer starts a round.
+            // One attempt per input; `Pause` makes the next input.
+            .retry(Duration::ZERO, 1),
+        )
+        .transition(
+            TransitionDef::new(
+                PAUSE,
+                Trigger::Auto,
+                Arc::new(|r: &mut Reader<'_>, peer: &Subject| {
+                    let open = open(r);
+                    let count = number(r, BROKEN, peer, COUNT);
+                    let in_a_row = number(r, BROKEN, peer, IN_A_ROW);
+                    let paused = r.present(PAUSED, peer) && number(r, PAUSED, peer, COUNT) == count;
+                    (open && in_a_row > 0 && !paused).then(|| {
+                        Content::from([
+                            (COUNT.to_string(), Value::Integer(count)),
+                            (IN_A_ROW.to_string(), Value::Integer(in_a_row)),
+                        ])
+                    })
+                }),
+                Body::Effectful(Receiver::Keyed),
+            )
+            .reads(BROKEN)
+            // No fact: a round that ended during the pause withholds it.
+            .inhibits(Place::running(ROUND).as_str())
+            .produces(PAUSED)
             .retry(Duration::ZERO, 1),
         )
         .transition(TransitionDef::new(
@@ -277,7 +332,6 @@ async fn round<E: PairedSyncEngine>(
     clock: Arc<dyn Clock>,
     request: EffectRequest,
 ) {
-    assert_eq!(&*request.transition, ROUND, "serve() runs its own effect");
     let peer: EndpointId = request
         .subject
         .as_str()
@@ -296,11 +350,74 @@ async fn round<E: PairedSyncEngine>(
             EffectResult::Failed(Cause::definite(format!("peer {peer}: {e:#}")))
         }
     };
-    complete(&shell, &request, result);
+    let broken = matches!(&result, EffectResult::Failed(cause) if cause.retryable);
+    shell
+        .apply(|exec, now| {
+            // Before the end of the round, which can start a pause.
+            let mut requests = match broken_rounds(exec, &request.subject) {
+                (_, 0) if !broken => Vec::new(),
+                (count, in_a_row) => {
+                    let row = if broken {
+                        (count + 1, in_a_row + 1)
+                    } else {
+                        (count, 0)
+                    };
+                    let row = Content::from([
+                        (COUNT.to_string(), Value::Integer(row.0)),
+                        (IN_A_ROW.to_string(), Value::Integer(row.1)),
+                    ]);
+                    exec.write(BROKEN, request.subject.as_str(), row, now)?
+                        .requests
+                }
+            };
+            requests.extend(exec.complete(request.attempt, result, now)?.requests);
+            Ok::<_, ExecError>(requests)
+        })
+        .unwrap_or_else(|e| panic!("the paired-sync net stopped: {e}"));
 }
 
-/// Runs the rounds. Ends once `Stopping` is marked and no round, dialled or
-/// served, is in flight; aborting it aborts its rounds.
+/// The row `Broken` of `peer`: the count, and those in a row.
+fn broken_rounds(exec: &Executor, peer: &Subject) -> (i64, i64) {
+    let Some(broken) = exec.tokens().token(BROKEN, peer) else {
+        return (0, 0);
+    };
+    match &broken.payload {
+        Payload::Record(row) => match (row.get(COUNT), row.get(IN_A_ROW)) {
+            (Some(Value::Integer(count)), Some(Value::Integer(in_a_row))) => (*count, *in_a_row),
+            _ => panic!("Broken of {peer} holds {row:?}"),
+        },
+        other => panic!("Broken of {peer} holds {other:?}"),
+    }
+}
+
+/// The effect `Pause`.
+async fn pause(shell: Shell, request: EffectRequest) {
+    let Some(Value::Integer(in_a_row)) = request.input.get(IN_A_ROW) else {
+        panic!("a pause of {:?}", request.input);
+    };
+    tokio::time::sleep(pause_after(*in_a_row)).await;
+    let count = request.input[COUNT].clone();
+    let paused = Content::from([(COUNT.to_string(), count)]);
+    let ended = Output::new(PAUSED, &request.subject, paused);
+    shell
+        .apply(|exec, now| {
+            // A round that a newer input started runs now. When it breaks too,
+            // it has a pause of its own.
+            let running = Place::running(ROUND);
+            let round = exec.tokens().token(running.as_str(), &request.subject);
+            let outputs = if round.is_none() {
+                vec![ended]
+            } else {
+                Vec::new()
+            };
+            exec.complete(request.attempt, EffectResult::Done(outputs), now)
+                .map(|q| q.requests)
+        })
+        .unwrap_or_else(|e| panic!("the paired-sync net stopped: {e}"));
+}
+
+/// Runs the rounds and the pauses. Ends once `Stopping` is marked and no
+/// round, dialled or served, is in flight; its end aborts what still runs.
 async fn drive<E: PairedSyncEngine>(shell: Shell, engine: Arc<E>, clock: Arc<dyn Clock>) {
     let mut rounds = JoinSet::new();
     loop {
@@ -308,10 +425,15 @@ async fn drive<E: PairedSyncEngine>(shell: Shell, engine: Arc<E>, clock: Arc<dyn
             .step()
             .unwrap_or_else(|e| panic!("the paired-sync net stopped: {e}"));
         for request in requests {
-            rounds.spawn(round(shell.clone(), engine.clone(), clock.clone(), request));
+            match &*request.transition {
+                ROUND => rounds.spawn(round(shell.clone(), engine.clone(), clock.clone(), request)),
+                PAUSE => rounds.spawn(pause(shell.clone(), request)),
+                other => panic!("serve() runs its own effect, not drive(): {other}"),
+            };
         }
         let stopped = shell.read(|exec| {
-            exec.tokens().token(STOPPING, GLOBAL).is_some() && exec.in_flight().next().is_none()
+            exec.tokens().token(STOPPING, GLOBAL).is_some()
+                && exec.in_flight().all(|(_, t, _, _)| t == PAUSE)
         });
         if stopped {
             return;

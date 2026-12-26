@@ -320,6 +320,10 @@ struct Seen {
     synced: BTreeMap<usize, Input>,
     flights: BTreeMap<usize, SeenFlight>,
     marks: BTreeMap<usize, (&'static str, Input)>,
+    /// The peers whose last round broke, and whose pause since has ended.
+    again: BTreeSet<usize>,
+    /// The broken round that the last pause followed.
+    paused: BTreeMap<usize, i64>,
     /// The rounds that failed so, by the outcomes that the run gave.
     unreached: BTreeSet<usize>,
     /// The `peer-unreachable` conditions on the bus.
@@ -367,6 +371,8 @@ impl Seen {
                 })
                 .collect(),
             marks: BTreeMap::new(),
+            again: BTreeSet::new(),
+            paused: BTreeMap::new(),
             unreached: dev.unreached.clone(),
             shown: dev
                 .bus
@@ -413,6 +419,14 @@ impl Seen {
                 let p = peer(s.as_str());
                 seen.marks.insert(p, (kind, dev.failed[&p]));
             }
+            for s in exec.tokens().subjects(net::PAUSED) {
+                let (p, count) = (peer(s.as_str()), row(net::PAUSED, s.as_str(), "count"));
+                seen.paused.insert(p, count);
+                let unreachable = seen.marks.get(&p).is_some_and(|m| m.0 == "unreachable");
+                if unreachable && count == row(net::BROKEN, s.as_str(), "count") {
+                    seen.again.insert(p);
+                }
+            }
             let enrolled: BTreeSet<usize> = exec
                 .tokens()
                 .subjects(net::ENROLLED)
@@ -440,7 +454,8 @@ impl Seen {
             .synced
             .get(&p)
             .is_none_or(|(s, r)| *s < seq || *r < resume);
-        let marked = self.marks.get(&p).is_some_and(|(_, i)| *i == self.input);
+        let marked =
+            !self.again.contains(&p) && self.marks.get(&p).is_some_and(|(_, i)| *i == self.input);
         self.list.contains(&p) && newer && !marked
     }
 
@@ -543,7 +558,11 @@ impl State {
                 per_peer(&|s, p| {
                     let (kind, (seq, resume)) =
                         s.marks.get(&p).copied().unwrap_or(("none", (0, 0)));
-                    format!("[kind |-> \"{kind}\", seq |-> {seq}, resume |-> {resume}]")
+                    let again = boolean(s.again.contains(&p));
+                    format!(
+                        "[kind |-> \"{kind}\", seq |-> {seq}, resume |-> {resume}, \
+                         again |-> {again}]"
+                    )
                 })
             ),
             format!(
@@ -571,6 +590,16 @@ impl State {
     fn serves(&self, p: usize, d: usize) -> bool {
         let s = &self.devices[p];
         self.up && s.phase == Phase::Running && s.swap == Swap::Done && s.list.contains(&d)
+    }
+
+    /// `d` waits only for the end of a pause to reach `p`.
+    fn pauses(&self, d: usize, p: usize) -> bool {
+        let s = &self.devices[d];
+        s.phase == Phase::Running
+            && s.swap == Swap::Done
+            && s.marks.get(&p).is_some_and(|m| m.0 == "unreachable")
+            && !s.again.contains(&p)
+            && self.serves(p, d)
     }
 
     /// Nothing runs, and nothing is about to.
@@ -658,6 +687,8 @@ enum Op {
     Edit(usize),
     /// 250 ms pass.
     Tick,
+    /// The longest pause passes, for example while a phone sleeps.
+    Wait,
     /// A dialled round arrives at the peer, or finds nobody.
     Deliver(usize),
     /// The answer of a served round arrives.
@@ -883,6 +914,7 @@ impl World {
                 self.step("Edit", cell("have", &[d % n, d % n]));
             }
             Op::Tick => tokio::time::advance(TICK).await,
+            Op::Wait => tokio::time::advance(net::LONGEST_PAUSE).await,
             Op::Deliver(i) => {
                 let Some((d, p)) = pick(&self.sent(), i) else {
                     return Ok(false);
@@ -1046,6 +1078,7 @@ impl World {
         let imported = self.steps[recorded..]
             .iter()
             .any(|s| matches!(s.action, "Serve" | "RoundOk" | "SwapEnd"));
+        self.notice_pauses(&before);
         self.notice_commits(&before)?;
         self.notice_rounds();
         self.notice_stops().await?;
@@ -1074,6 +1107,38 @@ impl World {
             self.steps.last_mut().expect("a step").state = Some(state);
         }
         Ok(true)
+    }
+
+    /// A pause that ended starts its round at once, with the input of before.
+    fn notice_pauses(&mut self, before: &State) {
+        for d in 0..self.devices.len() {
+            let (was, is) = (&before.devices[d], Seen::of(&self.devices[d]));
+            for (p, _) in is
+                .paused
+                .iter()
+                .filter(|(p, n)| was.paused.get(p) != Some(n))
+            {
+                self.step("PauseEnds", cell("mark", &[d, *p]));
+                let mut calls = self.devices[d].calls.lock().unwrap();
+                let i = calls.iter().position(|c| c.to == *p);
+                let call = calls.remove(i.expect("the end of a pause starts a round"));
+                drop(calls);
+                self.dialled(d, was.input, call);
+            }
+        }
+    }
+
+    fn dialled(&mut self, d: usize, input: Input, call: Call) {
+        let to = call.to;
+        let flight = Flight {
+            input,
+            version: call.sent.version,
+            answer: call.answer,
+            at: At::Sent(call.sent),
+        };
+        let open = self.devices[d].flights.insert(to, flight);
+        assert!(open.is_none(), "one round at a time with a peer");
+        self.step("RoundStart", cell("flight", &[d, to]));
     }
 
     fn notice_commits(&mut self, before: &State) -> Result<(), String> {
@@ -1108,15 +1173,7 @@ impl World {
             }
             let input = Seen::of(&self.devices[d]).input;
             for call in calls {
-                let flight = Flight {
-                    input,
-                    version: call.sent.version,
-                    answer: call.answer,
-                    at: At::Sent(call.sent),
-                };
-                let open = self.devices[d].flights.insert(call.to, flight);
-                assert!(open.is_none(), "one round at a time with a peer");
-                self.step("RoundStart", cell("flight", &[d, call.to]));
+                self.dialled(d, input, call);
             }
         }
     }
@@ -1202,6 +1259,9 @@ impl World {
                     d.swap == Swap::Swapping && !d.disk.lock().unwrap().list.is_empty()
                 }) {
                     Op::Pair(p - 1)
+                } else if self.state().pairs().any(|(d, p)| self.state().pauses(d, p)) {
+                    self.situations.insert("a round repeats after a pause");
+                    Op::Wait
                 } else {
                     return self.ended();
                 };
@@ -1220,8 +1280,12 @@ impl World {
             "nothing runs: {state:#?}"
         );
         for (d, p) in state.pairs() {
-            let shown = state.devices[d].marks.contains_key(&p);
-            if state.both_enrolled(d, p) && state.lags(d, p) && !shown {
+            // An unreachable peer is no excuse here: every outage has ended.
+            let refused = state.devices[d]
+                .marks
+                .get(&p)
+                .is_some_and(|m| m.0 == "refused");
+            if state.both_enrolled(d, p) && state.lags(d, p) && !refused {
                 let text = format!("{} lacks edits of {}", NAMES[p], NAMES[d]);
                 self.report("ConvergesOrShown", &format!("{text}\n{state:#?}"))?;
             }
@@ -1243,7 +1307,7 @@ struct HeldRound {
 
 const THIRD: &str = "a third device lags until the next input";
 
-const SITUATIONS: [&str; 30] = [
+const SITUATIONS: [&str; 32] = [
     "Enroll",
     "SwapBegin",
     "SwapEnd",
@@ -1255,6 +1319,7 @@ const SITUATIONS: [&str; 30] = [
     "RoundOk",
     "RoundUnreachable",
     "RoundRefused",
+    "PauseEnds",
     "Stop",
     "Stopped",
     "Kill",
@@ -1272,6 +1337,7 @@ const SITUATIONS: [&str; 30] = [
     "both devices dial each other",
     "a served round repeats a failed one",
     "a new input meets a mark",
+    "a round repeats after a pause",
     "a lag is shown",
     "edits in both directions",
 ];
@@ -1383,6 +1449,7 @@ fn drawn_ops(n: usize, calm: bool) -> BoxedStrategy<Vec<Op>> {
         4 => i().prop_map(Op::Pair),
         4 => i().prop_map(Op::Edit),
         5 => Just(Op::Tick),
+        1 => Just(Op::Wait),
         6 => i().prop_map(Op::Deliver),
         6 => i().prop_map(Op::Answer),
     ]
@@ -1515,7 +1582,7 @@ fn fixed_cases() -> Vec<(usize, Vec<Op>)> {
             2,
             vec![Pair(0), Pair(0), Pair(0), Kill(1), Restart(0), Pair(0)],
         ),
-        // the answer is lost, and the notice stays
+        // the answer is lost, and the notice stays until the next round
         paired(&[
             Edit(0),
             Tick,
@@ -1566,6 +1633,21 @@ fn fixed_cases() -> Vec<(usize, Vec<Op>)> {
             Restart(0),
         ]),
         paired(&[Resume(0), Deliver(0), Answer(0)]),
+        // the phone sleeps in the middle of its round and wakes up, twice in
+        // one night: no edit and no other input
+        paired(&[
+            Edit(0),
+            Edit(1),
+            Tick,
+            Tick,
+            Deliver(1),
+            Partition,
+            LoseAnswer(0),
+            Wait,
+            Deliver(0),
+            Reconnect,
+            Wait,
+        ]),
         // an edit during an outage: the round of the phone clears the notice,
         // and its answer is lost
         paired(&[
