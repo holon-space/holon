@@ -51,6 +51,10 @@ mod adapter {
     use iroh::EndpointAddr;
     use loro::ExportMode;
     use loro::LoroDoc;
+    use tokio::io::AsyncRead;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWrite;
+    use tokio::io::AsyncWriteExt;
     #[cfg(any(test, feature = "test-helpers"))]
     use tokio::time::sleep;
     use tokio::time::timeout;
@@ -183,7 +187,7 @@ mod adapter {
         }
     }
 
-    async fn write_framed(stream: &mut iroh::endpoint::SendStream, data: &[u8]) -> Result<()> {
+    async fn write_framed(stream: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
         if data.len() > MAX_MSG_SIZE {
             anyhow::bail!(
                 "refusing to send oversize frame: {} bytes (max {MAX_MSG_SIZE})",
@@ -196,7 +200,7 @@ mod adapter {
         Ok(())
     }
 
-    async fn read_framed(stream: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>> {
+    async fn read_framed(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
         let mut len_buf = [0u8; 4];
         stream
             .read_exact(&mut len_buf)
@@ -214,18 +218,16 @@ mod adapter {
         Ok(data)
     }
 
-    /// Drain the receive stream until the peer's EOF. `Ok(None)` from
-    /// `RecvStream::read` proves the peer called `send.finish()` and
-    /// every byte they wrote has landed in our receive buffer — no
-    /// further bytes will ever arrive.
+    /// Drain the receive stream until the peer's EOF, which proves the peer
+    /// finished its stream and every byte it wrote has landed here.
     ///
     /// Errors out if the peer sends unexpected trailing bytes (indicates
     /// a protocol bug on the other side).
-    async fn drain_until_eof(stream: &mut iroh::endpoint::RecvStream) -> Result<()> {
+    async fn drain_until_eof(stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
         let mut buf = [0u8; 64];
         match stream.read(&mut buf).await {
-            Ok(None) => Ok(()),
-            Ok(Some(n)) => {
+            Ok(0) => Ok(()),
+            Ok(n) => {
                 anyhow::bail!("unexpected {n} trailing byte(s) after protocol completed")
             }
             Err(e) => Err(anyhow::anyhow!("drain read failed: {e}")),
@@ -406,19 +408,37 @@ mod adapter {
             .open_bi()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to open bi stream: {e}"))?;
-        debug!("[init] bi open, sending hello...");
+        exchange_as_initiator(&mut send, &mut recv, doc, admitted, versions).await?;
+        // Close the connection explicitly with a graceful code so the
+        // acceptor's `conn.closed().await` returns promptly with
+        // `ApplicationClosed` instead of having to observe a dropped
+        // connection as an error. This is the handshake that makes
+        // the acceptor side of the protocol sleep-free.
+        conn.close(0u32.into(), b"sync complete");
+        debug!("[init] done");
 
-        write_framed(&mut send, &encode_hello(versions, doc)?).await?;
+        Ok(conn)
+    }
+
+    /// The initiator's messages on one open stream pair.
+    async fn exchange_as_initiator(
+        send: &mut (impl AsyncWrite + Unpin),
+        recv: &mut (impl AsyncRead + Unpin),
+        doc: &Arc<LoroDoc>,
+        admitted: &AdmittedPeer,
+        versions: Option<&PeerVersions>,
+    ) -> Result<()> {
+        write_framed(send, &encode_hello(versions, doc)?).await?;
         debug!("[init] hello sent, reading peer delta...");
 
-        let peer_delta = read_framed(&mut recv)
+        let peer_delta = read_framed(recv)
             .await
             .context("[init] Failed to read peer delta")?;
         debug!(
             "[init] got delta ({} bytes), reading peer hello...",
             peer_delta.len()
         );
-        let peer_hello_frame = read_framed(&mut recv)
+        let peer_hello_frame = read_framed(recv)
             .await
             .context("[init] Failed to read peer hello")?;
         let peer_hello = decode_hello(&peer_hello_frame, admitted.peer())?;
@@ -437,28 +457,14 @@ mod adapter {
         let peer_vv = peer_hello.version()?;
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "init")?;
         debug!("[init] sending our delta ({} bytes)...", our_delta.len());
-        write_framed(&mut send, &our_delta).await?;
-        send.finish()?;
+        write_framed(send, &our_delta).await?;
+        send.shutdown().await?;
         debug!("[init] send finished, draining recv until peer EOF...");
-        // Pull the acceptor's stream to EOF. In the protocol above,
-        // the acceptor only calls `send.finish()` AFTER it has imported
-        // our delta, so observing `Ok(None)` here proves the acceptor
-        // has consumed everything we wrote. Reading past the final
-        // framed message also delivers the acceptor's FIN to QUIC,
-        // which ACKs `send_accept.stopped()` on the acceptor side
-        // (releasing the acceptor from its own drain loop).
-        drain_until_eof(&mut recv)
+        // The acceptor finishes its stream only AFTER it has imported our
+        // delta, so its EOF proves it consumed everything we wrote.
+        drain_until_eof(recv)
             .await
-            .context("[init] drain recv stream")?;
-        // Close the connection explicitly with a graceful code so the
-        // acceptor's `conn.closed().await` returns promptly with
-        // `ApplicationClosed` instead of having to observe a dropped
-        // connection as an error. This is the handshake that makes
-        // the acceptor side of the protocol sleep-free.
-        conn.close(0u32.into(), b"sync complete");
-        debug!("[init] done");
-
-        Ok(conn)
+            .context("[init] drain recv stream")
     }
 
     /// Acceptor side: handle ONE incoming sync connection for a LoroDoc, with
@@ -541,19 +547,41 @@ mod adapter {
         };
         debug!("[accept] bi stream open");
 
+        if let Err(e) = exchange_as_acceptor(&mut send, &mut recv, doc, admitted, versions).await {
+            if e.downcast_ref::<SyncProtocolMismatch>().is_some() {
+                conn.close(PROTOCOL_MISMATCH_CODE.into(), b"sync protocol mismatch");
+            }
+            return Err(e);
+        }
+        // Wait for the initiator to explicitly close the connection
+        // (see `sync_doc_initiate`). `conn.closed()` resolves the
+        // moment the peer's close packet lands — with no timing guess.
+        // We drop conn immediately after, so there's no lingering
+        // reference to trip up the accept loop. A peer that never closes
+        // is misbehaving, so a timeout here is an error, not a clean exit.
+        let close_reason = match timeout(ACCEPT_IO_TIMEOUT, conn.closed()).await {
+            Ok(reason) => reason,
+            Err(_) => anyhow::bail!(
+                "[accept] peer never closed connection (timed out after {ACCEPT_IO_TIMEOUT:?})"
+            ),
+        };
+        debug!("[accept] connection closed: {close_reason}");
+        Ok(())
+    }
+
+    /// The acceptor's messages on one open stream pair.
+    async fn exchange_as_acceptor(
+        send: &mut (impl AsyncWrite + Unpin),
+        recv: &mut (impl AsyncRead + Unpin),
+        doc: &Arc<LoroDoc>,
+        admitted: &AdmittedPeer,
+        versions: Option<&PeerVersions>,
+    ) -> Result<()> {
         debug!("[accept] reading peer hello...");
-        let peer_hello_frame = with_accept_timeout("read peer hello", read_framed(&mut recv))
+        let peer_hello_frame = with_accept_timeout("read peer hello", read_framed(recv))
             .await
             .context("[accept] Failed to read peer hello")?;
-        let peer_hello = match decode_hello(&peer_hello_frame, admitted.peer()) {
-            Ok(hello) => hello,
-            Err(e) => {
-                if e.downcast_ref::<SyncProtocolMismatch>().is_some() {
-                    conn.close(PROTOCOL_MISMATCH_CODE.into(), b"sync protocol mismatch");
-                }
-                return Err(e);
-            }
-        };
+        let peer_hello = decode_hello(&peer_hello_frame, admitted.peer())?;
         let peer_vv = peer_hello.version()?;
 
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "accept")?;
@@ -562,12 +590,12 @@ mod adapter {
         // Bound the writes too: a peer that stops reading stalls `write_all`
         // once QUIC flow control fills the send buffer (a write-side
         // slowloris).
-        with_accept_timeout("send delta", write_framed(&mut send, &our_delta)).await?;
-        with_accept_timeout("send hello", write_framed(&mut send, &our_hello)).await?;
+        with_accept_timeout("send delta", write_framed(send, &our_delta)).await?;
+        with_accept_timeout("send hello", write_framed(send, &our_hello)).await?;
 
         // Receive peer's delta
         debug!("[accept] reading peer delta...");
-        let peer_delta = with_accept_timeout("read peer delta", read_framed(&mut recv))
+        let peer_delta = with_accept_timeout("read peer delta", read_framed(recv))
             .await
             .context("[accept] Failed to read peer delta")?;
         debug!("[accept] got peer delta ({} bytes)", peer_delta.len());
@@ -582,28 +610,13 @@ mod adapter {
             versions.record(&peer_hello)?;
         }
 
-        send.finish()?;
+        send.shutdown().await?;
         debug!("[accept] send finished, draining recv until peer EOF...");
-        // Pull the initiator's stream to EOF. The initiator only calls
-        // `send.finish()` AFTER writing its delta, so `Ok(None)` here
-        // proves our earlier `read_framed(peer_delta)` got everything.
-        // It also delivers the initiator's FIN to our QUIC state.
-        with_accept_timeout("drain recv stream", drain_until_eof(&mut recv))
+        // The initiator finishes its stream only AFTER writing its delta, so
+        // its EOF proves nothing follows the delta we read.
+        with_accept_timeout("drain recv stream", drain_until_eof(recv))
             .await
             .context("[accept] drain recv stream")?;
-        // Wait for the initiator to explicitly close the connection
-        // (see `sync_doc_initiate`). `conn.closed()` resolves the
-        // moment the peer's close packet lands — with no timing guess.
-        // We drop conn immediately after, so there's no lingering
-        // reference to trip up the accept loop. A peer that never closes
-        // is misbehaving, so a timeout here is an error, not a clean exit.
-        let close_reason = match timeout(ACCEPT_IO_TIMEOUT, conn.closed()).await {
-            Ok(reason) => reason,
-            Err(_) => anyhow::bail!(
-                "[accept] peer never closed connection (timed out after {ACCEPT_IO_TIMEOUT:?})"
-            ),
-        };
-        debug!("[accept] connection closed: {close_reason}");
 
         info!(
             "Sync accepted: sent {} bytes, received {} bytes",
@@ -784,6 +797,9 @@ mod adapter {
             self.exit.read().unwrap().as_ref().and_then(|w| w.upgrade())
         }
     }
+
+    #[cfg(test)]
+    mod exchange_pbt;
 
     #[cfg(test)]
     mod tests {

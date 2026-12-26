@@ -2205,6 +2205,57 @@ fn production_pairing_replicates_over(transport: TransportChoice) {
     });
 }
 
+/// A store whose update is longer than 10 MiB pairs like a small one: the
+/// receiver ends with each of the owner's texts. One fixed case, because each
+/// one boots two whole instances; the sizes are drawn on the exchange itself,
+/// in `holon-loro`'s `exchange_pbt`.
+#[test]
+fn production_pairing_replicates_a_store_longer_than_ten_mebibytes_over_iroh() {
+    const BLOCK: usize = 32 * 1024;
+    const BLOCKS: usize = 14 * 1024 * 1024 / BLOCK;
+
+    let rt = rt();
+    let ref_state = wide_e2e_ref();
+    rt.block_on(async {
+        let resolver = IdResolver::default();
+        let (_caps, handle, _) = holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&resolver, &ref_state, TransportChoice::Iroh).await;
+        let page = day_block(&handle, true).await;
+        // Letters that do not compress, from a linear congruential generator.
+        let mut state = 1u64;
+        let notes: Vec<_> = (0..BLOCKS)
+            .map(|n| {
+                let text = (0..BLOCK)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        char::from(b'a' + (state >> 32) as u8 % 26)
+                    })
+                    .collect();
+                (page.clone(), format!("block:long-{n}"), text)
+            })
+            .collect();
+        seed_notes(handle.owner(), notes.clone()).await;
+
+        let (_, accepted) = run_production_pairing(&handle).await;
+        accepted.unwrap_or_else(|e| panic!("pairing with a long store failed: {e}"));
+
+        let receiver = handle.loro_tree_state(false, &BTreeSet::new()).await;
+        let missing: Vec<&String> = notes
+            .iter()
+            .filter(|(_, id, text)| {
+                receiver.get(id).map(|b| b.block.content.as_str()) != Some(text.as_str())
+            })
+            .map(|(_, id, _)| id)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{} of {BLOCKS} long blocks are not on the receiver: {missing:?}",
+            missing.len()
+        );
+    });
+}
+
 /// **D93.a.** The pairing disclosure hands the user both halves: how many of
 /// this device's blocks kept a conflict copy, and a query that finds them. A
 /// count with no way to reach the blocks is a number nobody can act on.
@@ -2407,8 +2458,17 @@ async fn receiver_day_block(
         holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
     >,
 ) -> holon_api::EntityUri {
+    day_block(handle, false).await
+}
+
+async fn day_block(
+    handle: &std::sync::Arc<
+        holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+    >,
+    owner: bool,
+) -> holon_api::EntityUri {
     const JOURNALS: &str = "block:journals";
-    let tree = handle.loro_tree_state(false, &BTreeSet::new()).await;
+    let tree = handle.loro_tree_state(owner, &BTreeSet::new()).await;
     let days: Vec<&String> = tree
         .iter()
         .filter(|(id, snap)| {
@@ -2419,7 +2479,7 @@ async fn receiver_day_block(
     assert_eq!(
         days.len(),
         1,
-        "the receiver must hold exactly the one day block its auto-create rule mints; got {days:?}"
+        "the instance must hold exactly the one day block its auto-create rule mints; got {days:?}"
     );
     holon_api::EntityUri::parse(days[0])
         .unwrap_or_else(|e| panic!("the day block id {:?} is not a URI: {e}", days[0]))
@@ -2629,39 +2689,60 @@ async fn seed_the_receivers_pre_pair_notes(
     >,
     ordinary_parent: &holon_api::EntityUri,
 ) {
-    let store = handle
-        .receiver()
+    let recipe_step =
+        holon_api::EntityUri::parse(RECEIVER_RECIPE_STEP).expect("a literal recipe-step uri");
+    seed_notes(
+        handle.receiver(),
+        vec![
+            (
+                recipe_step,
+                SOLO_RECIPE_NOTE.to_string(),
+                "use duck eggs next time".to_string(),
+            ),
+            (
+                ordinary_parent.clone(),
+                SOLO_ORDINARY_NOTE.to_string(),
+                "bought milk".to_string(),
+            ),
+        ],
+    )
+    .await;
+}
+
+/// Create text blocks, each `(parent, id, text)`, in the Loro tree of one
+/// instance directly.
+async fn seed_notes(
+    side: &holon_integration_tests::pbt::composed::wide_e2e::WideHandle,
+    notes: Vec<(holon_api::EntityUri, String, String)>,
+) {
+    let store = side
         .frontend()
-        .expect("the receiver boots the full_headless frontend")
+        .expect("both instances boot the full_headless frontend")
         .loro_doc_store()
-        .expect("the receiver boots with Loro as the block authority");
+        .expect("both instances boot with Loro as the block authority");
     let doc = store
         .get_doc(holon_loro::DocScope::Global)
         .await
-        .expect("the receiver's global document");
-    let note = |parent: holon_api::EntityUri, id: &str, text: &str| {
-        holon_loro::loro_backend::NewBlockWithProperties {
-            parent_id: parent,
-            id: holon_api::EntityUri::parse(id).expect("a literal note uri"),
-            content: holon_api::BlockContent::text(text),
-            properties: std::collections::HashMap::new(),
-            edges: holon_api::BlockEdges::default(),
-        }
-    };
+        .expect("the global document");
+    let blocks = notes
+        .into_iter()
+        .map(
+            |(parent_id, id, text)| holon_loro::loro_backend::NewBlockWithProperties {
+                parent_id,
+                id: holon_api::EntityUri::parse(&id).expect("a note uri"),
+                content: holon_api::BlockContent::text(text),
+                properties: std::collections::HashMap::new(),
+                edges: holon_api::BlockEdges::default(),
+            },
+        )
+        .collect();
     holon_loro::loro_backend::LoroBackend::from_document(
         doc,
         std::sync::Arc::new(holon_api::SystemClock),
     )
-    .create_blocks_with_properties(vec![
-        note(
-            holon_api::EntityUri::parse(RECEIVER_RECIPE_STEP).expect("a literal recipe-step uri"),
-            SOLO_RECIPE_NOTE,
-            "use duck eggs next time",
-        ),
-        note(ordinary_parent.clone(), SOLO_ORDINARY_NOTE, "bought milk"),
-    ])
+    .create_blocks_with_properties(blocks)
     .await
-    .expect("seeding the receiver's pre-pair notes");
+    .expect("seeding the notes");
 }
 
 /// The block `id` as the receiver holds it after the pair, with the parent the
