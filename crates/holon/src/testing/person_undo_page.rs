@@ -641,6 +641,12 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                 KeepsForeign(write(2, "content", "the agent's text".into())),
             ),
             case(
+                "another writer gives the new line a property",
+                page(),
+                vec![PageStep::Split { line: 1, at: 4 }],
+                KeepsForeign(write(2, "Probe", 7_i64.into())),
+            ),
+            case(
                 "another writer puts a line into the new line",
                 page(),
                 vec![PageStep::Split { line: 1, at: 4 }],
