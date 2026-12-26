@@ -846,6 +846,7 @@ fn register_subtree_share(injector: &Injector) {
         Shared::new(Arc::new(DeviceJoinProvider::start(
             (*pairing).clone(),
             engine,
+            resolver.optional_resolve::<dyn holon_filesystem::FileSyncHold>(),
         )))
     }));
     injector.provide::<Arc<dyn holon_api::DeviceJoins>>(Provider::root_async(

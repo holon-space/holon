@@ -23,6 +23,7 @@ use holon_api::Value;
 use holon_core::OperationProvider;
 use holon_core::OperationResult;
 use holon_core::Result;
+use holon_filesystem::FileSyncHold;
 use holon_loro::device_pairing_op::__operations_device_join_operations;
 use holon_loro::device_pairing_op::DEVICE_ENTITY;
 use holon_loro::device_pairing_op::DeviceJoinOperations;
@@ -81,19 +82,26 @@ impl JoinSteps for PairingSteps {
 /// Serves the `device` operations of [`DevicePairing`] and those of the join.
 pub struct DeviceJoinProvider {
     pairing: Arc<DevicePairing>,
+    /// `None` in a session that syncs no files.
+    files: Option<Arc<dyn FileSyncHold>>,
     net: JoinNet<PairingSteps>,
     /// The end of each join; its number is its place here.
     ends: Mutex<Vec<Shared<BoxFuture<'static, JoinEnd>>>>,
 }
 
 impl DeviceJoinProvider {
-    pub fn start(pairing: Arc<DevicePairing>, engine: LateRef<BackendEngine>) -> Self {
+    pub fn start(
+        pairing: Arc<DevicePairing>,
+        engine: LateRef<BackendEngine>,
+        files: Option<Arc<dyn FileSyncHold>>,
+    ) -> Self {
         Self {
             net: JoinNet::start(PairingSteps {
                 pairing: pairing.clone(),
                 engine,
             }),
             pairing,
+            files,
             ends: Default::default(),
         }
     }
@@ -162,6 +170,11 @@ impl OperationProvider for DeviceJoinProvider {
                     .into(),
             ),
             _ => {
+                // An ingest takes no claim, so the plan does not hold it back.
+                let _held = match &self.files {
+                    Some(files) if op_name == "pair_exchange" => Some(files.hold().await),
+                    _ => None,
+                };
                 self.pairing
                     .execute_operation(entity_name, op_name, params)
                     .await
