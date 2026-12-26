@@ -1097,3 +1097,114 @@ fn a_second_device_joins_an_owner_that_was_only_started() {
     let more = edit_both_ways(&first, &owner, &mut whole, "three");
     assert_none(more.into_iter());
 }
+
+/// One order of steps, nothing to draw: the start that joins finds page files
+/// that no merge base and no index vouches for. The store's text stays, the
+/// file's text is kept beside it with a notice, and the file of a new page is
+/// read. The second start finds what a stop between the copy and the page
+/// leaves, and makes no second copy.
+#[test]
+fn a_join_without_merge_bases_keeps_the_text_of_the_store() {
+    let (_owner, joiner, whole) = copied();
+    let (blocks, files) = &whole.joined;
+    let fs = Arc::clone(joiner.side.frontend.org_fs());
+    let root = joiner.side.frontend.org_root().clone();
+    let old: Vec<(PathBuf, String)> = [
+        (BOTH_PAGE, "* both-note", "* text of the file"),
+        (PAGE, "* join-edit", "* TODO join-edit"),
+    ]
+    .map(|(page, from, to)| {
+        let (path, org) = joiner.run(joiner.side.page_file(page, from));
+        (path, org.replace(from, to))
+    })
+    .into();
+    let new = (root.join("New.org"), "* only in the file\n".to_string());
+    let without_bases = |dir: PathBuf, written: Vec<(PathBuf, String)>| {
+        let (fs, bases) = (Arc::clone(&fs), root.join(".holon").join("bases"));
+        async move {
+            let mut there = fs.write_targets();
+            there.retain(|path| path.parent() == Some(&bases) && fs.exists(path));
+            there.sort();
+            there.dedup();
+            assert!(!there.is_empty(), "no merge base to lose");
+            for base in there {
+                fs.remove_file(&base).expect("removing a merge base");
+            }
+            for (path, org) in written {
+                fs.write(&path, org.as_bytes()).await.expect("the write");
+            }
+            std::fs::remove_file(dir.join(holon_loro::loro_sync_controller::SIDECAR_FILENAME))
+                .expect("removing the watermark");
+        }
+    };
+    let check = |joiner: &Device, start: &str| {
+        joiner.run(async {
+            let side = &joiner.side;
+            let wrong = still_wrong(|| async {
+                let now = side.blocks().await;
+                let mut wrong: Vec<String> = blocks
+                    .iter()
+                    .filter(|(id, wants)| now.get(*id) != Some(*wants))
+                    .map(|(id, wants)| format!("{id} is {:?}, not {wants:?}", now.get(id)))
+                    .collect();
+                if !now.values().any(|(text, ..)| text == "only in the file") {
+                    wrong.push("the file of the new page is not read".to_string());
+                }
+                let on_disk = side.files().await;
+                for (path, lines) in files {
+                    if on_disk.get(path) != Some(lines) {
+                        wrong.push(format!("{} is {:?}", path.display(), on_disk.get(path)));
+                    }
+                }
+                wrong
+            })
+            .await;
+            assert!(wrong.is_empty(), "{start}: {wrong:#?}");
+            let copies: Vec<(PathBuf, String)> = side
+                .frontend
+                .disk_org_contents()
+                .await
+                .into_iter()
+                .filter(|(path, _)| holon_core::conflict_copy::is_conflict_copy(path))
+                .collect();
+            assert_eq!(copies.len(), old.len(), "{start}: {copies:#?}");
+            let told = side.frontend.degraded_bus().expect("the bus").current();
+            for (path, org) in &old {
+                assert!(
+                    copies.iter().any(|(copy, text)| text == org
+                        && holon_core::conflict_copy::is_copy_of(copy, path)),
+                    "{start}: no copy of {}: {copies:#?}",
+                    path.display()
+                );
+                assert!(
+                    told.iter().any(|told| matches!(
+                        &told.reason,
+                        ConditionKind::FileEditOverruled { file, .. }
+                            if *file == path.display().to_string()
+                    )),
+                    "{start}: no notice for {}: {told:#?}",
+                    path.display()
+                );
+            }
+        });
+    };
+
+    let mut written = old.clone();
+    written.push(new);
+    let joiner = joiner.restart(|dir| without_bases(dir, written));
+    assert!(joiner.side.paired(), "not joined");
+    check(&joiner, "the start that joins");
+
+    let unread = joiner
+        .side
+        .store
+        .storage_dir()
+        .join(holon_loro::join_at_start::FILES_UNREAD);
+    assert!(!unread.exists(), "every file is read, and the note stays");
+    let written = old.clone();
+    let joiner = joiner.restart(|dir| async move {
+        std::fs::write(&unread, b"").expect("the note of the join");
+        without_bases(dir, written).await;
+    });
+    check(&joiner, "the start after the stop");
+}

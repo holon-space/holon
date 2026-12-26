@@ -956,7 +956,11 @@ pub enum MountKind {
 /// document. Absent seam (SqlOnly / no Loro) => there are no shares to wait
 /// for.
 #[derive(Clone, Debug)]
-pub struct SharesRehydrated;
+pub struct SharesRehydrated {
+    /// Present when a join replaced the store and the page files are not all
+    /// read since. The file sync removes this file when they are.
+    pub files_unread: Option<PathBuf>,
+}
 
 // ── Block-matching strategy seam (ID-less external-rewrite reconcile) ──
 //

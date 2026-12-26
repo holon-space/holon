@@ -1318,6 +1318,8 @@ pub struct FileSyncController {
     persisted_undone: Vec<crate::undone_deletions_file::UndoneDeletionRecord>,
     /// The pages Holon ships, as file name and text.
     seed_assets: Vec<(PathBuf, String)>,
+    /// See [`SharesRehydrated`](crate::SharesRehydrated).
+    files_unread_since_a_join: Option<PathBuf>,
     /// The conflict copies this controller saved, by the file they copy.
     conflict_copies: HashMap<CanonicalPath, Vec<PathBuf>>,
 
@@ -1506,6 +1508,7 @@ impl FileSyncController {
             ending_undone: HashMap::new(),
             persisted_undone: Vec::new(),
             seed_assets: Vec::new(),
+            files_unread_since_a_join: None,
             conflict_copies: HashMap::new(),
             scan_id_index: None,
             page_claims: HashMap::new(),
@@ -1998,6 +2001,25 @@ impl FileSyncController {
 
     /// The pages Holon ships, as file name and text. Their text in the store is
     /// not the user's.
+    pub fn with_files_unread_since_a_join(mut self, unread: Option<PathBuf>) -> Self {
+        self.files_unread_since_a_join = unread;
+        self
+    }
+
+    /// Every page file is read, so the ones without a base are the user's
+    /// again.
+    pub fn files_read_since_the_join(&mut self) {
+        let Some(unread) = self.files_unread_since_a_join.take() else {
+            return;
+        };
+        if let Err(kept) = std::fs::remove_file(&unread) {
+            tracing::warn!(
+                "{} stays, so the next start reads the page files as older than the store: {kept}",
+                unread.display()
+            );
+        }
+    }
+
     pub fn with_seed_assets(mut self, assets: &[(String, String)]) -> Self {
         self.seed_assets = assets
             .iter()
@@ -6264,6 +6286,62 @@ impl FileSyncController {
         Ok(())
     }
 
+    /// Save `path` as a conflict copy, and disclose it, when it holds a text
+    /// that `page` does not have in the store: the store's page replaces it.
+    async fn keep_file_older_than_store(
+        &mut self,
+        path: &Path,
+        page: &Block,
+        in_file: &[Block],
+        disk_content: &str,
+    ) -> Result<()> {
+        let stored = self
+            .block_reader
+            .get_blocks(&page.id)
+            .await
+            .with_context(|| format!("read page {} of {}", page.id, path.display()))?;
+        let held = stored
+            .iter()
+            .filter(|block| block.id != page.id)
+            .map(|block| {
+                self.text_without_id(path, &page.id, &self.in_file_terms(path, &page.id, block)?)
+            })
+            .collect::<Result<HashSet<String>>>()?;
+        let mut unheld = in_file
+            .iter()
+            .filter(|block| block.id != page.id)
+            .map(|block| self.text_without_id(path, &page.id, block))
+            .collect::<Result<Vec<String>>>()?;
+        unheld.retain(|text| !held.contains(text));
+        if unheld.is_empty() {
+            return Ok(());
+        }
+        let texts: Vec<&String> = unheld.iter().collect();
+        let mut saved = self.conflict_copy_holding(path, page, &texts).await?;
+        let copy = self
+            .save_conflict_copy(path, disk_content, &mut saved)
+            .await?;
+        tracing::warn!(
+            page = %page.id,
+            file = %path.display(),
+            conflict_copy = %copy.display(),
+            "[FileSyncController] a join replaced the store and this file has no merge base; the \
+             store's page stands and the copy holds the file"
+        );
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure.file_edit_overruled(
+                &page.id,
+                path,
+                &unheld.concat(),
+                HolonChange::Edited {
+                    fields: vec!["content".to_string()],
+                },
+                &copy,
+            );
+        }
+        Ok(())
+    }
+
     /// A conflict copy beside `path` that holds each of `texts`. A start that
     /// stopped before the store changed has left one.
     async fn conflict_copy_holding(
@@ -7809,7 +7887,18 @@ impl FileSyncController {
             } else {
                 last.as_str()
             };
-            let seed: HashMap<EntityUri, Block> = if base_text.is_empty() {
+            let older_than_store = self.files_unread_since_a_join.is_some()
+                && !doc_was_created
+                && !self.is_read_only_path(path);
+            let seed: HashMap<EntityUri, Block> = if base_text.is_empty() && older_than_store {
+                self.keep_file_older_than_store(path, &document, &new_parse.blocks, &disk_content)
+                    .await?;
+                new_parse
+                    .blocks
+                    .iter()
+                    .map(|b| (b.id.clone(), b.clone()))
+                    .collect()
+            } else if base_text.is_empty() {
                 if last.is_empty() {
                     // ALLOW(fallback): disclosed. The store is the base only
                     // for a file Holon never wrote (a vault seeded by

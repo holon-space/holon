@@ -39,6 +39,10 @@ const JOINING: &str = "joining";
 const JOINED: &str = "joined";
 const REIMPORT: &str = "reimport.json";
 
+/// Its presence in the store folder says that a join replaced the store and
+/// that the file sync has not read each page file since.
+pub const FILES_UNREAD: &str = "join-files-unread";
+
 /// What a start has done so far, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -194,6 +198,8 @@ async fn join(
     let reimport = serde_json::from_slice(&bytes)
         .with_context(|| format!("{} is not a report of a re-import", path.display()))?;
 
+    write_durable_blocking(&store_dir.join(FILES_UNREAD), b"")
+        .context("noting that the page files are older than the joined store")?;
     for (n, (from, to)) in store_files(&joined)
         .iter()
         .zip(store_files(store_dir))
@@ -258,6 +264,11 @@ fn put_own_back(store_dir: &Path, marker: &PairingMarker) -> anyhow::Result<()> 
     {
         copy_or_remove(from, &to)?;
     }
+    // The archive has none, so this removes it: the files are of this store.
+    copy_or_remove(
+        &marker.archive.join(FILES_UNREAD),
+        &store_dir.join(FILES_UNREAD),
+    )?;
     // Under its first name again, which the next start builds anew.
     let joining = marker.staging.join(JOINING);
     std::fs::rename(&joined, &joining)

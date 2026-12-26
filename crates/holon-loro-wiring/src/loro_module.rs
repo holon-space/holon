@@ -462,7 +462,23 @@ impl Module for LoroModule {
                         }
                     }
                 }
-                Shared::new(holon_filesystem::SharesRehydrated)
+                #[cfg(all(
+                    feature = "iroh-sync",
+                    not(all(target_arch = "wasm32", target_os = "unknown"))
+                ))]
+                let files_unread = Some(
+                    resolver
+                        .resolve::<LoroConfig>()
+                        .storage_dir
+                        .join(holon_loro::join_at_start::FILES_UNREAD),
+                )
+                .filter(|unread| unread.exists());
+                #[cfg(not(all(
+                    feature = "iroh-sync",
+                    not(all(target_arch = "wasm32", target_os = "unknown"))
+                )))]
+                let files_unread = None;
+                Shared::new(holon_filesystem::SharesRehydrated { files_unread })
             },
         ));
 

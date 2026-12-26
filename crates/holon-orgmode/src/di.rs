@@ -1006,9 +1006,10 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
             async move {
                 // Before the org scan and the write-back spawn: both read the
                 // children of share mounts.
-                resolver
+                let files_unread = resolver
                     .optional_resolve_async::<holon_filesystem::SharesRehydrated>()
-                    .await;
+                    .await
+                    .and_then(|shares| shares.files_unread.clone());
                 let block_reader = resolver.resolve_async::<dyn BlockReader>().await;
                 let doc_manager = resolver.resolve_async::<dyn DocumentManager>().await;
                 let ordering = resolver.resolve_async::<dyn BlockOrdering>().await;
@@ -1125,7 +1126,8 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                     fs.clone(),
                     clock,
                 )
-                .with_seed_assets(&config.seed_assets);
+                .with_seed_assets(&config.seed_assets)
+                .with_files_unread_since_a_join(files_unread);
                 if let Some(downstream) = downstream {
                     controller = controller.with_downstream_projection(downstream);
                 }
@@ -2185,6 +2187,9 @@ async fn run_file_sync_controller(
         // copy-on-write seed doc (e.g. `block:__default__`) materializes its
         // vault file (copy-on-write); every boot re-seed write stayed virtual.
         controller.finish_boot_seeding();
+        if failures.is_empty() {
+            controller.files_read_since_the_join();
+        }
         tracing::info!(
             target: "holon_latency",
             stage = "boot_ingest_total",
