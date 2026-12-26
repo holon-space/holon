@@ -20,6 +20,7 @@ use super::*;
 use crate::loro_document::LoroDocument;
 
 mod at_each_step;
+mod beside_the_owners_end;
 
 type CaseResult = std::result::Result<(), String>;
 
