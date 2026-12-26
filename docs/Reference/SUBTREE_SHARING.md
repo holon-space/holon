@@ -192,6 +192,10 @@ u32)` also truncates silently ≥ 4 GiB.
 **Fix:** return a loud `Err` on oversize (both read and write sides); raise or
 negotiate the cap; and add the acceptor timeout below (B5-adjacent).
 
+**Resolution:** fixed. An update travels in parts, and a length over the limit
+is a typed error on both sides (see
+[Sync](../Architecture/Sync.md), "One exchange, its parts and its limits").
+
 ### B5 — no authorization on the accept path; no acceptor timeouts
 
 The incremental acceptor (`sync_doc_handle_connection`) checks **no** peer

@@ -232,7 +232,20 @@ See [ADR 0001: Hybrid Sync Architecture](../adr/0001-hybrid-sync-architecture.md
 
 Iroh P2P is optional at compile time (cargo feature `iroh-sync`). On WASM, Iroh is unavailable and documents operate in local-only mode.
 
-**History trim rule.** Each sync handshake (`holon-sync/2`) carries the sender's version vector and its map `device -> last known version vector` (`crates/holon-loro/src/peer_versions.rs`); the receiver merges it, per device the larger vector, after it imported the sender's delta, and persists it beside the store. The global document's compacting snapshot trims only below the meet of that map and its own version, so no paired device can send an update that depends on trimmed history. A device with no recorded peer does not trim. A peer the store would still refuse (one that joined after a trim without adopting the history, or one that speaks an older protocol) raises a `PeerUpdateRefused` or `SyncProtocolMismatch` condition on the refusing device.
+**History trim rule.** Each sync handshake (`holon-sync/3`) carries the sender's version vector and its map `device -> last known version vector` (`crates/holon-loro/src/peer_versions.rs`); the receiver merges it, per device the larger vector, after it imported the sender's delta, and persists it beside the store. The global document's compacting snapshot trims only below the meet of that map and its own version, so no paired device can send an update that depends on trimmed history. A device with no recorded peer does not trim. A peer the store would still refuse (one that joined after a trim without adopting the history, or one that speaks an older protocol) raises a `PeerUpdateRefused` or `SyncProtocolMismatch` condition on the refusing device.
+
+**One exchange, its parts and its limits.** Shares and the pairing use the same exchange (`holon-sync/3`, `crates/holon-loro/src/iroh_sync_adapter.rs`). Each side sends one hello and one update. An update is its total length and then its parts; the reader takes memory for the part that comes next, never for the length that the peer names. It imports an update only when all parts are there, so a cut leaves each document as it was or with the complete update; the next round starts again from the versions. No limit counts for a whole copy, because a large store on a slow link needs minutes:
+
+| Limit | Value | What it bounds | When it ends the exchange |
+|---|---|---|---|
+| `CONNECT_TIMEOUT` | 30 s | the dial until the connection stands | the dial fails; a share tries again later |
+| `PART_TIMEOUT` | 30 s | one part of an update, one hello, the opening and the close of the stream | `PeerSilent` |
+| `ANSWER_TIMEOUT` | 5 min | the time in which the peer imports one update and exports the next, when no byte can arrive | `PeerSilent` |
+| idle limit of the connection | 30 s without any packet (`iroh`) | a link or a device that is gone | the connection is lost |
+| `MAX_HELLO` | 1 MiB | one hello | an error |
+| `MAX_UPDATE` | 1 GiB | one update, checked by the sender and by the reader before it takes memory | `UpdateTooLarge`; the peer learns the length from the close of the connection |
+
+`PeerSilent` and `UpdateTooLarge` raise a `SyncStopped` condition with the reason, and a share is not dialed again at once for an update that is too large. A peer that speaks another protocol version gets nothing, and this device raises `SyncProtocolMismatch`, whichever side dialed.
 
 **Paired-device sync.** Two devices of one owner keep the whole global document equal after the pair: one worker per device runs one bidirectional round with every paired device after a local commit (debounced), at start and at resume; imports never start a round; an unreachable peer raises a sticky condition. The worker reads the ONE device list that #1671 owns. Model, scenarios and the impl cards: [ADR 0033 §8](../adr/0033-own-device-pairing-whole-store-replication.md) (rulings SEC1670 = a, SHARES1670 = a, ORGFILES1670 = a, DEVLIST1691, S2PAIR1665 = a). Proposed, not built: today the pair copies the store once and no round runs after it.
 
