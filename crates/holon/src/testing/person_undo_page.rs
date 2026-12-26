@@ -1783,10 +1783,9 @@ pub fn key_cases() -> impl Strategy<Value = Case> {
 }
 
 /// Leaves out the marks with which Enter goes wrong before a split starts:
-/// - A link: a click in a short line opens the link menu, which takes Enter
-///   (#2550).
+/// - A link: a click in a short line opens the link menu, which takes Enter.
 /// - Bold on a part of a word: the editor shows `*a*b`, reads it back as no
-///   bold, and Enter cuts two signs too late (#2552).
+///   bold, and Enter cuts two signs too late.
 fn with_marks_the_editor_reads(line: &mut Block) {
     let letters: Vec<char> = line.content.chars().collect();
     let blank = |at: usize| letters.get(at).is_none_or(|letter| *letter == ' ');
