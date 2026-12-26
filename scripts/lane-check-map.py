@@ -52,7 +52,9 @@ SCOPES = {
                      "known-red-gate-load", "twin-own-red-names", "planted-fault-verdict", "bugfunnel-pbt",
                      "wait-profile-pbt", "just-calls-once", "side-by-side", "android", "arch-gaps-items",
                      "arch-gaps-errors", "check-gate-attestations", "copy-tree", "merged-test-list", "just-record-nested",
-                     "target-gc", "known-reds-gating-seed"), SCRIPTS),
+                     "known-reds-gating-seed"), SCRIPTS),
+    # It runs the armv7 test script on a copy of the crate.
+    "target-gc": ("frontends/blit/linuxfb/**", *SCRIPTS),
 }
 
 

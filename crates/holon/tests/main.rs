@@ -114,4 +114,6 @@ mod undo_marks_consistency_repro;
 #[cfg(feature = "test-helpers")]
 mod undo_move_block_e2e;
 #[cfg(feature = "test-helpers")]
+mod undo_takes_back_own_step;
+#[cfg(feature = "test-helpers")]
 mod watch_context_membership_leak;

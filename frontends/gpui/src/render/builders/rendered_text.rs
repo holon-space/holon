@@ -13,6 +13,7 @@ use holon_frontend::link_segments::nav_focus;
 use holon_frontend::link_segments::wants_styled_render;
 
 use super::prelude::*;
+use super::style::BLOCK_TEXT_LINE_HEIGHT;
 use crate::render::builders::text::build_highlights;
 
 /// Read-only sibling of `editable_text`. Renders the block's content as
@@ -89,7 +90,7 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
         // at the clicked offset (identity styled→buffer map). This closes the
         // long-standing "click in the middle of a block, caret lands elsewhere"
         // dogfood bug for plain blocks.
-        plain_caret_click(&el_id, &content, block_uri, services)
+        plain_caret_click(&el_id, &content, block_uri, services, ctx)
     };
 
     // The menu belongs to the editor, which this row does not paint yet.
@@ -154,6 +155,7 @@ fn plain_caret_click(
     content: &str,
     block: EntityUri,
     services: std::sync::Arc<dyn holon_frontend::reactive::BuilderServices>,
+    ctx: &GpuiRenderContext,
 ) -> AnyElement {
     let styled = StyledText::new(SharedString::from(content.to_string()));
     // Clone the layout handle (shared `Rc`) BEFORE the element is consumed, so
@@ -164,9 +166,9 @@ fn plain_caret_click(
         .w_full()
         .min_w(px(0.0))
         .px(px(12.0))
-        .py(px(8.0))
+        .py(px(ctx.style().block_text_py))
         .text_sm()
-        .line_height(gpui::Rems(1.25))
+        .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .cursor_pointer()
         .child(styled)
         .on_mouse_down(
@@ -234,9 +236,9 @@ fn styled_run_render(
         .w_full()
         .min_w(px(0.0))
         .px(px(12.0))
-        .py(px(8.0))
+        .py(px(ctx.style().block_text_py))
         .text_sm()
-        .line_height(gpui::Rems(1.25))
+        .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .cursor_pointer()
         .child(styled)
         .on_mouse_down(
@@ -275,26 +277,26 @@ fn styled_run_render(
 /// when focus changes.
 ///
 /// `Input::render` (gpui-component) — even with `appearance(false)` —
-/// always applies `input_px(self.size)`, `input_py(self.size)`,
-/// `input_text_size(self.size)`, and `line_height(Rems(1.25))`. For the
-/// default `Size::Medium` that is `px(12)` horizontal, `px(8)` vertical,
-/// `text_sm`, and `line_height` 1.25rem. We mirror those exactly here so
+/// always applies `input_px(self.size)`, `input_text_size(self.size)`, and
+/// `line_height(Rems(1.25))`. For the default `Size::Medium` that is `px(12)`
+/// horizontal, `text_sm`, and `line_height` 1.25rem; the editor sets
+/// `block_text_py` as its vertical padding. We mirror those exactly here so
 /// the swap from `rendered_text` → `editable_text` doesn't shift x/y or
 /// resize the glyphs.
-fn static_inner(content: &str, _: &GpuiRenderContext) -> Div {
+fn static_inner(content: &str, ctx: &GpuiRenderContext) -> Div {
     let mut el = div()
         .w_full()
         .min_w(px(0.0))
         .px(px(12.0))
-        .py(px(8.0))
+        .py(px(ctx.style().block_text_py))
         .text_sm()
-        .line_height(gpui::Rems(1.25))
+        .line_height(BLOCK_TEXT_LINE_HEIGHT)
         .child(content.to_string());
     if content.is_empty() {
         // An empty block paints no glyph, so nothing gives the row a line box:
         // reserve one explicitly, or the click target collapses to the padding
         // and the outline jumps when the row gains focus.
-        el = el.min_h(gpui::Rems(1.25));
+        el = el.min_h(BLOCK_TEXT_LINE_HEIGHT);
     }
     el
 }

@@ -55,7 +55,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
             v.layout()
                 .as_ref()
                 .filter(|l| l.name() == "columns")
-                .map(|l| l.gap)
+                .map(|l| l.gap_at(None))
         })
         .unwrap_or(4.0);
 

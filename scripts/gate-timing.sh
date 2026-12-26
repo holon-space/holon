@@ -78,7 +78,7 @@ rc=0
 gate_step 16 timing-gate just timing-gate || rc=$?
 if [ "$rc" = 0 ] && [ "$shape_rc" = 0 ]; then
   report 16 timing-gate 0
-  /usr/bin/python3 "$(dirname "$0")/target-gc.py" target --apply --floor "$(just --justfile "$(dirname "$0")/../justfile" --evaluate GATE_DISK_FLOOR_GIB)" || echo "TARGET-GC NOT RUN (exit $?), see above"
+  /usr/bin/python3 "$(dirname "$0")/target-gc.py" target --apply --floor "$(just --justfile "$(dirname "$0")/../justfile" --evaluate GATE_DISK_FLOOR_GIB)" || echo "TARGET-GC NOT RUN (exit $?), $(df -g . | awk 'NR==2{print $4}') GiB free, see above"
   exit 0
 fi
 # A red run keeps its build dirs for the rerun.

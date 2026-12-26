@@ -1684,7 +1684,7 @@ cargo-free-checks *skip:
     check script gate-keystone-tour target/gate-logs/gate-arch-gate-keystone-tour.log '[gate-keystone-tour] PASS: 0 failing case(s), *' python3 scripts/test-gate-keystone-tour.py
     # The gate judges its own record of the just calls at its end; 0 draws no second run of the slow scripts here.
     check script just-record-nested target/gate-logs/gate-arch-just-record-nested.log 'nested just record: ok' ./scripts/test-just-record-nested.py 0
-    check script target-gc target/gate-logs/gate-arch-target-gc.log 'PASS' python3 scripts/test-target-gc.py
+    check scoped target-gc target/gate-logs/gate-arch-target-gc.log 'PASS' python3 scripts/test-target-gc.py
     check tree fmt-check target/gate-logs/gate-fmt-check.log 'fmt-check: PASS' fmt_check
     run_checks "red scripts"
 

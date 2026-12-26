@@ -716,7 +716,7 @@ fn render_columns<C: Gfx>(ui: Ui<'_, C>, node: &ReactiveViewModel, ctx: &mut Ren
         .as_ref()
         .and_then(|v| {
             let layout = v.layout()?;
-            (layout.name() == "columns").then_some(layout.gap)
+            (layout.name() == "columns").then(|| layout.gap_at(None))
         })
         .map(gap_px_to_cells)
         .unwrap_or(0);

@@ -1,0 +1,125 @@
+//! The person's undo over the Loro block store: `holon::testing::person_undo`.
+//!
+//! The block is read from the Loro document, so no step but a click waits for
+//! the SQL row, which follows the document later.
+
+use std::sync::Arc;
+
+use holon::storage::BLOCK_WRITE_TABLE;
+use holon::testing::person_undo::*;
+use holon_api::ApiError;
+use holon_api::EntityName;
+use holon_api::OpOrigin;
+use holon_api::UndoOutcome;
+use holon_api::Value;
+use holon_api::repository::CoreOperations;
+use holon_integration_tests::test_environment::TestEnvironment;
+use holon_loro::DocScope;
+use holon_loro::loro_backend::LoroBackend;
+use proptest::prelude::*;
+
+async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
+    let store = app.loro_doc_store().expect("a Loro session");
+    let doc = store
+        .read()
+        .await
+        .get_doc(DocScope::Global)
+        .await
+        .expect("global doc");
+    let block = LoroBackend::from_document(doc, Arc::new(holon_api::SystemClock))
+        .get_block(id)
+        .await;
+    match block {
+        Ok(block) => Some(Doc::new(
+            block.parent_id.to_string(),
+            block.content.clone(),
+            &block.properties,
+        )),
+        Err(ApiError::BlockNotFound { .. }) => None,
+        Err(e) => panic!("read {id}: {e:#}"),
+    }
+}
+
+fn run(steps: &[Step]) -> Result<(), TestCaseError> {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    runtime.clone().block_on(async {
+        let app = TestEnvironment::new(runtime.clone()).expect("environment");
+        app.start_app(true).await.expect("start_app");
+        create_blocks(app.engine(), "block:journals").await;
+        let read = async || stored(&app, BLOCK).await.expect("the block");
+        undo_takes_back_own_steps(app.engine(), read, steps).await
+    })
+}
+
+#[test]
+fn one_undo_takes_back_the_last_step_of_the_person_with_loro() {
+    let red: Vec<String> = examples()
+        .iter()
+        .filter_map(|(name, steps)| Some(format!("{name}: {}", run(steps).err()?)))
+        .collect();
+    assert!(red.is_empty(), "{}", red.join("\n"));
+    let config = ProptestConfig {
+        cases: 8,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(steps in steps())| {
+        run(&steps)?;
+    });
+}
+
+/// The row lags behind the document for a few milliseconds, so the drawn cases
+/// meet the lag only at times. Here each field that the check reads meets it:
+/// the row is put back by hand. Fixed cases, because these fields are a closed
+/// list. No case here: delete, split, join, marks and tags.
+#[test]
+fn an_undo_does_not_depend_on_the_row_that_lags() {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    runtime.clone().block_on(async {
+        let app = TestEnvironment::new(runtime.clone()).expect("environment");
+        app.start_app(true).await.expect("start_app");
+        create_blocks(app.engine(), "block:journals").await;
+        let old_row = format!(
+            "UPDATE {BLOCK_WRITE_TABLE} SET parent_id = 'block:journals', content = 'old', \
+             properties = '{{}}' WHERE id = '{BLOCK}'"
+        );
+        let no_row = format!("DELETE FROM {BLOCK_WRITE_TABLE} WHERE id = 'block:new'");
+        let new = [("parent_id", "block:p2"), ("content", "word")];
+        let field = |name, value| [("field", name), ("value", value)];
+        let writes = [
+            ("block:new", "create", &new[..], &no_row),
+            (BLOCK, "move_block", &new[..1], &old_row),
+            (BLOCK, "set_field", &field("content", "typed"), &old_row),
+            (BLOCK, "set_field", &field("task_state", "DONE"), &old_row),
+            (BLOCK, "set_field", &field("Probe", "value"), &old_row),
+        ];
+        let mut red = Vec::new();
+        for (id, op, params, lag) in writes {
+            let before = stored(&app, id).await;
+            let case = format!("{op} {params:?}");
+            let params = [&[("id", id)], params].concat();
+            let params = params
+                .into_iter()
+                .map(|(key, value)| (key.into(), Value::String(value.into())));
+            app.engine()
+                .execute_operation(
+                    &EntityName::new("block"),
+                    op,
+                    params.collect(),
+                    OpOrigin::User,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_ne!(stored(&app, id).await, before, "{case}");
+            app.settle().await;
+            let rows = app.engine().db_handle().execute(lag, Vec::new()).await;
+            assert_eq!(rows.expect("write the old row"), 1, "{case}");
+            let outcome = app.engine().undo().await.expect("undo");
+            if outcome != UndoOutcome::Applied || stored(&app, id).await != before {
+                red.push(format!("{case}: {outcome:?}"));
+            }
+            app.settle().await;
+        }
+        assert!(red.is_empty(), "{}", red.join("\n"));
+    });
+}

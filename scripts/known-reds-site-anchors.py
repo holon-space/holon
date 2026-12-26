@@ -76,6 +76,8 @@ def check_row(repo, key, moved):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         for path, text in evidence_logs(repo, key):
+            if not PANIC_HEAD.search(text):
+                continue
             loc = attributed_location(classifier, work, key, text)
             if loc is None or f"panicked at {loc}:" not in text:
                 continue

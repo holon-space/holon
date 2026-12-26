@@ -67,7 +67,10 @@ holon_macros::widget_builder! {
             Err(e) => return ViewModel::error("state_toggle", e.to_string()),
         };
 
-        let mt = ba.args.get_f64("mt").unwrap_or(0.0);
+        let first_line = match ba.args.param_bool("first_line") {
+            Ok(first_line) => first_line.unwrap_or(false),
+            Err(e) => return ViewModel::error("state_toggle", e),
+        };
 
         let mut __props = std::collections::HashMap::new();
         __props.insert(
@@ -82,7 +85,7 @@ holon_macros::widget_builder! {
         __props.insert("current".to_string(), current);
         __props.insert("label".to_string(), Value::String(label));
         __props.insert("states".to_string(), Value::String(states));
-        __props.insert("mt".to_string(), Value::Float(mt));
+        __props.insert("first_line".to_string(), Value::Boolean(first_line));
 
         // Wire the leaf to the shared per-row signal cell. `data_mutable()`
         // returns a `ReadOnlyMutable` clone of the cell owned by

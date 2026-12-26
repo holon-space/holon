@@ -1,0 +1,159 @@
+//! The person's undo over the SQL block store: `holon::testing::person_undo`.
+
+use std::collections::HashMap;
+
+use holon::api::backend_engine::BackendEngine;
+use holon::storage::BLOCK_WRITE_TABLE;
+use holon::testing::person_undo::*;
+use holon_api::EntityName;
+use holon_api::OpOrigin;
+use holon_api::UndoOutcome;
+use holon_api::Value;
+use proptest::prelude::*;
+use tokio::runtime::Runtime;
+
+use crate::undo_move_block_e2e::block_engine;
+use crate::undo_move_block_e2e::cases;
+use crate::undo_move_block_e2e::create_block;
+use crate::undo_move_block_e2e::runtime;
+
+/// The cases of a test share one runtime: an engine keeps the open files of its
+/// runtime for the life of the process, also after this stop.
+async fn close(engine: &BackendEngine) {
+    let stopped = engine.db_handle().shutdown().await;
+    stopped.expect("stop the database");
+}
+
+fn run(runtime: &Runtime, steps: &[Step]) -> Result<(), TestCaseError> {
+    runtime.block_on(async {
+        let engine = block_engine().await;
+        create_blocks(&engine, "sentinel:no_parent").await;
+        let result = undo_takes_back_own_steps(
+            &engine,
+            async || projected(&engine).await.expect("the row"),
+            steps,
+        )
+        .await;
+        close(&engine).await;
+        result
+    })
+}
+
+#[test]
+fn one_undo_takes_back_the_last_step_of_the_person() {
+    let runtime = runtime();
+    let red: Vec<String> = examples()
+        .iter()
+        .filter_map(|(name, steps)| Some(format!("{name}: {}", run(&runtime, steps).err()?)))
+        .collect();
+    assert!(red.is_empty(), "{}", red.join("\n"));
+    proptest!(cases(64), |(steps in steps())| {
+        run(&runtime, &steps)?;
+    });
+}
+
+async fn block_op(engine: &BackendEngine, op: &str, params: &[(&str, &str)], origin: OpOrigin) {
+    let params = params
+        .iter()
+        .map(|(key, value)| ((*key).into(), Value::String((*value).into())))
+        .collect();
+    engine
+        .execute_operation(&EntityName::new("block"), op, params, origin)
+        .await
+        .unwrap_or_else(|e| panic!("{op}: {e:#}"));
+}
+
+/// Each block with its parent and the copies it absorbed.
+async fn places(engine: &BackendEngine) -> Vec<[Option<String>; 3]> {
+    let sql = format!(
+        "SELECT id, parent_id, json_extract(properties, '$.merged_from') AS absorbed \
+         FROM {BLOCK_WRITE_TABLE} ORDER BY id"
+    );
+    let rows = engine.db_handle().query(&sql, HashMap::new()).await;
+    rows.expect("read the blocks")
+        .iter()
+        .map(|row| {
+            ["id", "parent_id", "absorbed"].map(|key| row.get(key).and_then(Value::as_string_owned))
+        })
+        .collect()
+}
+
+/// A merge writes `merged_from` of the copy that stays once for each copy it
+/// removes, so one step of the person writes that field `copies` times.
+fn merge_of_copies(
+    runtime: &Runtime,
+    copies: usize,
+    agent_writes: bool,
+) -> Result<(), TestCaseError> {
+    runtime.block_on(async {
+        let engine = block_engine().await;
+        let result = merge_and_undo(&engine, copies, agent_writes).await;
+        close(&engine).await;
+        result
+    })
+}
+
+async fn merge_and_undo(
+    engine: &BackendEngine,
+    copies: usize,
+    agent_writes: bool,
+) -> Result<(), TestCaseError> {
+    for (id, content) in [("block:k", "list"), ("block:d", "list")] {
+        create_block(engine, id, "sentinel:no_parent", content).await;
+    }
+    create_block(engine, "block:c0", "block:k", "water").await;
+    for n in 1..=copies {
+        create_block(engine, &format!("block:c{n}"), "block:d", "water").await;
+    }
+    let apart = places(engine).await;
+    let sides = [("canonical", "block:k"), ("duplicate", "block:d")];
+    block_op(engine, "merge_blocks", &sides, OpOrigin::User).await;
+    let merged = places(engine).await;
+    prop_assert_ne!(&merged, &apart);
+
+    if agent_writes {
+        let agent = OpOrigin::Agent {
+            session_id: "s".into(),
+            tool_call_id: "t".into(),
+        };
+        let write = [
+            ("id", "block:c0"),
+            ("field", "merged_from"),
+            ("value", "block:other 1"),
+        ];
+        block_op(engine, "set_field", &write, agent).await;
+        let written = places(engine).await;
+        let outcome = engine.undo().await.expect("undo");
+        prop_assert!(
+            matches!(outcome, UndoOutcome::StaleDropped { .. }),
+            "undo after the agent's write: {outcome:?}"
+        );
+        prop_assert_eq!(places(engine).await, written);
+        return Ok(());
+    }
+    for _ in 0..2 {
+        prop_assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::Applied);
+        prop_assert_eq!(places(engine).await, apart.clone());
+        prop_assert_eq!(engine.redo().await.expect("redo"), UndoOutcome::Applied);
+        prop_assert_eq!(places(engine).await, merged.clone());
+    }
+    Ok(())
+}
+
+#[test]
+fn undo_takes_back_a_step_that_writes_one_field_several_times() {
+    let runtime = runtime();
+    let red: Vec<String> = [(1, false), (2, false), (2, true)]
+        .into_iter()
+        .filter_map(|(copies, agent)| {
+            Some(format!(
+                "{copies} removed copies, agent writes {agent}: {}",
+                merge_of_copies(&runtime, copies, agent).err()?
+            ))
+        })
+        .collect();
+    assert!(red.is_empty(), "{}", red.join("\n"));
+    proptest!(cases(16), |(copies in 1..5_usize, agent in any::<bool>())| {
+        merge_of_copies(&runtime, copies, agent)?;
+    });
+}
