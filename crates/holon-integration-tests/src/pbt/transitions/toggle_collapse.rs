@@ -89,6 +89,7 @@ impl TransitionRef<ReferenceState> for ToggleCollapse {
                 )
             })
             .collapsed;
+        state.push_undo_snapshot();
         state.set_expanded(&uri, now_collapsed);
     }
 }
