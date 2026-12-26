@@ -780,8 +780,8 @@ impl DevicePairing {
                 &ticket.capability,
                 ticket.shared_tree_id.as_str(),
                 // Whole-store pairing adopts the OWNER's document, so the
-                // owner authors into the staging doc we just built for it
-                // (D72.a: an own device is a full writer).
+                // owner authors into the staging doc we just built for it:
+                // an own device is a full writer.
                 Capabilities::read_write(),
                 Some(&versions),
             )

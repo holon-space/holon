@@ -1994,8 +1994,8 @@ impl LoroShareBackend {
     ///
     /// `read_write` is what THIS device grants the peer it dialed, and it is
     /// symmetric with what our own gated share confers on the peers it admits:
-    /// a subtree share is a shared workspace, not a publication (D72.a — full
-    /// writer after enforcement).
+    /// a subtree share is a shared workspace, not a publication: each peer is
+    /// a full writer.
     async fn dial_share(
         &self,
         identity: &ShareIdentity,
