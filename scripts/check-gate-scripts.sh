@@ -1047,6 +1047,7 @@ expect "a job without red steps is refused by name" grep -q '^RERUN REFUSED: no 
 #          red (failed ids, for a test step) | bare (red without ids) | skipped | only (green on a narrowed id list) |
 #          sel (green in a selected run, not full: its row carries the selection's reason, not its filter set)
 #   tip    same | other (another commit) | at (`@`) | change (a change id) | none (no tip key)
+# A red row has exit 101, no verdict of the classifier: test-gate-integrate-reuse.py has the reds by the time limit.
 # The oracle: a step is reused iff GATE_FULL is off and its last full, not skipped row on the same commit
 # is green with its job log; it runs on exactly the failed ids iff that row is a red test step's with ids.
 # A track after the first takes a build seat of its own iff one of its steps runs.
@@ -1074,7 +1075,7 @@ if mode == "seed":
             if state == "skipped":
                 row |= {"skipped": True, "reason": "not selected"}
             else:
-                row |= {"wall_s": 60.0, "exit": 1 if state in ("red", "bare") else 0, "cont": True,
+                row |= {"wall_s": 60.0, "exit": 101 if state in ("red", "bare") else 0, "cont": True,
                         **({"reason": "changed crates"} if state == "sel" else {"full": True})}
             if state == "red" and name in IDS:
                 row["failed"] = [IDS[name]]

@@ -35,6 +35,12 @@
 # (known reds only exit 0 too) does not run again; its log names that job and
 # its job log (`reused <job> <log>`) and its row is skipped with `reused_from`.
 # A red test step with failed ids runs on exactly those ids.
+# When the time limit alone stopped the tests in the newest red run of
+# extra-nextest or loro-suite (gate-red-by-time.py; known reds do not count),
+# its repeat runs with NEXTEST_TEST_THREADS=5, after every track and under the
+# quiet hold. The log and a skipped row (`five tests at once`) say so. A log
+# that cannot say why the step was red refuses the repeat. `rerun` keeps the
+# same rule, without the hold, when it runs in a flow job.
 # A row of the same gate on an ancestor counts as well when only register files
 # (reuse() names them) differ. A step that reads one of these runs again, or a
 # test step only its failed ids and the test modules that read it; the log and
@@ -106,14 +112,35 @@ selected() {
   [ "${GATE_SELECT:-}" = 1 ] && [ "${GATE_FULL:-}" != 1 ] || return 0
   awk -v s="$1" '$1 == s || $1 == "*" { f = 1 } END { exit !f }' "$GATE_SELECTED"
 }
+# The steps of track $1, without those in GATE_ALONE: these run in the track `alone`, after every other track.
+track_steps() {
+  local entry
+  if [ "$1" = alone ]; then echo "${GATE_ALONE:-}"; return; fi
+  for entry in ${TRACKS[$1]}; do
+    [[ " ${GATE_ALONE:-} " == *" $entry "* ]] || echo "$entry"
+  done
+}
 # A track whose every step is reused runs nothing: it needs no slot and no quiet hold.
 track_selected() {
   local entry
-  for entry in ${TRACKS[$1]}; do
+  for entry in $(track_steps "$1"); do
     selected "${entry#*:}" || continue
     [ "${GATE_REUSE:-}" = 1 ] && [[ "$(reuse "${entry%%:*}" "${entry#*:}" peek)" == "reused "* ]] || return 0
   done
   return 1
+}
+# Says in the log and in a skipped row that step $1 ($2) repeats its run of job $3 (on tip $4, when it is another) with five tests at once.
+five_at_once() {
+  echo "repeat with five tests at once: the time limit alone stopped the tests of $2 in $3"
+  python3 - "$ROWS" "$GATE" "$GATE_CARDS" "$@" <<'PY'
+import datetime, json, os, sys
+rows, gate, cards, n, name, red_job, old = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+row = {"gate": gate, "cards": cards, "step": int(n), "name": name, "start": now, "end": now, "skipped": True,
+       "reason": "five tests at once", "reused_from": red_job, "job": os.environ.get("GATE_JOB_ID") or os.environ.get("FLOW_JOB_ID", ""),
+       "tip": os.environ["GATE_TIP"], **({"from_tip": old} if old else {})}
+open(rows, "a").write(json.dumps(row) + "\n")
+PY
 }
 # A step sees neither the record file of gate-step.sh's runner nor its temp folder.
 # Its row names the gate's job, also in a track that holds a slot under a job id of its own.
@@ -145,6 +172,10 @@ gate_step() {
       echo "reuse: $name runs only the failed tests of $from${old:+ on tip $old}${modules:+ and the modules that read a changed register file: ${modules//$'\n'/, }}"
       [ "$name" != windowed-gate ] || set -- env WINDOWED_GATE_UNITS="$GATE_ONLY_IDS" "$@" ;;
   esac
+  if [[ $log == five:* ]]; then
+    five_at_once "$n" "$name" "${log#five:}" "$old" || return
+    local -x NEXTEST_TEST_THREADS=5
+  fi
   FLOW_JOB_ID=${GATE_JOB_ID:-${FLOW_JOB_ID:-}} step "$n" "$name" env -u GATE_RUN_DIR -u GATE_RECORD -u GATE_SELECTED -u GATE_CHANGED HOLON_JUST_RECORD_ARMED=1 TMPDIR="$GATE_STEP_TMP" "$@" || rc=$?
   mkdir -p "$ATTEST_STORE/${GATE_JOB_ID:-$GATE}"
   rm -rf "$ATTEST_STORE/${GATE_JOB_ID:-$GATE}/$name"
@@ -155,15 +186,18 @@ gate_step() {
 # How step $1 ($2) runs, from its last row that ran in full and was not skipped, on this tip or
 # on an ancestor of the same gate from which only register files differ. The first line is
 # `reused <job> <log> [<old tip>]`, `gone <job> <log>`, `narrow <job> - [<old tip>]` or `run`; after `narrow` come
-# the reader modules to run, one `<binary id> <module>::` per line. With $3 = peek it writes no skipped row.
+# the reader modules to run, one `<binary id> <module>::` per line. `five:<job>` in place of `-`, or
+# `run <job> five:<job> [<old tip>]`, asks for five tests at once: that job is the newest red run. With $3 = peek it writes no skipped row.
 # Only a full commit id equals GATE_TIP, so rows of `@` or a change id never count.
 reuse() {
-  python3 - "$ROWS" "$GATE_TIP" "$1" "$2" "${GATE_JOB_LOG%/*}" "$GATE" "$GATE_CARDS" "$GATE_JOB_ID" "${3:-}" "$ATTEST_STORE" <<'PY'
+  python3 - "$ROWS" "$GATE_TIP" "$1" "$2" "${GATE_JOB_LOG%/*}" "$GATE" "$GATE_CARDS" "$GATE_JOB_ID" "${3:-}" "$ATTEST_STORE" "$(dirname "$0")" <<'PY'
 import datetime, json, os, re, subprocess, sys
-rows_path, tip, n, name, jobs, gate, cards, job, peek, store = sys.argv[1:]
+rows_path, tip, n, name, jobs, gate, cards, job, peek, store, scripts = sys.argv[1:]
 
 LIST, EVIDENCE, MAP = "docs/Testing/KeystoneKnownReds.md", "docs/Testing/known-red-evidence/", "docs/Architecture/FeatureMap.md"
 COMMIT = "commit id"
+# The steps with a time limit per test, and their exit when the classifier found a red outside the list.
+JUDGED_RED = {"extra-nextest": 12, "loro-suite": 1}
 REGISTER = {LIST, EVIDENCE, MAP}
 # What each step reads of the register files and of the commit id. A step that is missing here runs on each new tip.
 READS = {
@@ -229,16 +263,19 @@ def judged_without_known_reds(log):
 
 
 rows = [json.loads(l) for l in open(rows_path) if l.strip()] if os.path.exists(rows_path) else []
-last, differ, known = {}, set(), {tip: set()}
+last, differ, known, runs = {}, set(), {tip: set()}, []
 for r in reversed(rows):
-    if r["name"] != name or not r.get("full") or r.get("skipped") or "only" in r:
+    if r["name"] != name or not (r.get("full") or "only" in r) or r.get("skipped"):
         continue
     at = r.get("tip")
     if at != tip and r.get("gate") != gate:
         continue
     if at not in known:
         known[at] = register_diff(at)
-    if known[at] is not None:
+    if known[at] is None:
+        continue
+    runs.append(r)
+    if "only" not in r:
         last, differ = r, known[at]
         break
 if not last.get("job") or "exit" not in last:
@@ -269,27 +306,46 @@ def skipped_row(reason):
     open(rows_path, "a").write(json.dumps(row) + "\n")
 
 
+def five():
+    """`five:<job>` when the newest red run of the step is red by the time limit alone, else `-`."""
+    red = [r for r in runs if r.get("exit")]
+    if not red or red[0]["exit"] != JUDGED_RED.get(name):
+        return "-"
+    judge = subprocess.run([f"{scripts}/gate-red-by-time.py", f"{jobs}/{red[0]['job']}.log", name], stdout=subprocess.PIPE, text=True)
+    if judge.returncode:
+        sys.exit(judge.returncode)
+    if judge.stdout != "by-time\n":
+        return "-"
+    before = {i for r in red[1:] for i in r.get("failed", [])} - set(red[0].get("failed", []))
+    if before and not peek:
+        print(f"red before, green since (read each text before the landing): {', '.join(sorted(before))}", file=sys.stderr)
+    return f"five:{red[0]['job']}"
+
+
 if green and not modules:
     skipped_row("reused")
     print("reused", last["job"], log, old)
 elif green or last.get("failed") and os.path.isdir(kept) and name in ("keystone-smoke", "hand-authored", "extra-nextest", "keystone-tour", "windowed-gate"):
-    if old:
+    threads = five()
+    if old and threads == "-":
         # The row of the run itself comes from gate-step.sh, which has no field for the old tip.
         skipped_row("narrowed")
-    print("\n".join([f"narrow {last['job']} - {old}", *modules]))
+    print("\n".join([f"narrow {last['job']} {threads} {old}", *modules]))
+elif name == "loro-suite" and (threads := five()) != "-":
+    print(f"run {last['job']} {threads} {old}")
 else:
     print("run")
 PY
 }
 track() {
   local entry n name rc
-  if [ "$1" != 0 ] && track_selected "$1"; then
+  if [ "$1" != 0 ] && [ "$1" != alone ] && track_selected "$1"; then
     : "${GATE_SEAT_ASKED_AT:?track $1 runs in a build seat of its own: its launcher must set GATE_SEAT_ASKED_AT}"
     echo "track $1: build seat after $(($(date +%s) - GATE_SEAT_ASKED_AT)) s"
   fi
   [ -n "${GATE_STEP_TMP:-}" ] || { GATE_STEP_TMP=$(mktemp -d); TRACK_TMP=$GATE_STEP_TMP; trap 'rm -rf "$TRACK_TMP"' EXIT; }
-  [ "$1" != "$QUIET_TRACK" ] || ! track_selected "$1" || quiet_hold
-  for entry in ${TRACKS[$1]}; do
+  [[ "$1" != "$QUIET_TRACK" && "$1" != alone ]] || ! track_selected "$1" || quiet_hold
+  for entry in $(track_steps "$1"); do
     n=${entry%%:*} name=${entry#*:}
     step_command "$name"
     rc=0; gate_step "$n" "$name" "${STEP_CMD[@]}" >"$(step_file "$n" log)" 2>&1 || rc=$?
@@ -341,7 +397,7 @@ rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 red = sorted((r["step"], r["name"]) for r in rows if r.get("job") == sys.argv[2] and not r.get("skipped") and r["exit"] != 0)
 print(" ".join(f"{n}:{name}" for n, name in red))' "$ROWS" "$red_job")"
   [ "${#red[@]}" -gt 0 ] || { echo "RERUN REFUSED: no red step of the gate job $red_job in $ROWS"; exit 2; }
-  declare -A ids
+  declare -A ids threads
   for entry in "${red[@]}"; do
     name=${entry#*:}
     case $name in keystone-smoke | hand-authored | extra-nextest | keystone-tour | windowed-gate) ;;
@@ -349,6 +405,10 @@ print(" ".join(f"{n}:{name}" for n, name in red))' "$ROWS" "$red_job")"
     esac
     ids[$name]=$(python3 ~/.claude/skills/orchestrator/scripts/gate-rerun.py "$ROWS" "$red_job" "$name") && [ -n "${ids[$name]}" ] \
       || { echo "RERUN REFUSED: red step $name of $red_job recorded no failed test ids"; exit 2; }
+    threads[$name]=other
+    if [ "$name" = extra-nextest ] && [ -n "${FLOW_JOB_LOG:-}" ]; then
+      threads[$name]=$("$(dirname "$0")/gate-red-by-time.py" "${FLOW_JOB_LOG%/*}/$red_job.log" "$name") || { echo "RERUN REFUSED: see above"; exit 2; }
+    fi
   done
   log=target/gate-logs/rerun-$(date -u +%Y%m%dT%H%M%SZ).log
   {
@@ -362,6 +422,7 @@ print(" ".join(f"{n}:{name}" for n, name in red))' "$ROWS" "$red_job")"
       n=${entry%%:*} name=${entry#*:} rc=0
       if [ "$name" = windowed-gate ]; then set -- env WINDOWED_GATE_UNITS="${ids[$name]}" just windowed-gate
       else set -- bash "$(dirname "$0")/gate-integrate-steps.sh" "$name"; fi
+      [ "${threads[$name]}" != by-time ] || { five_at_once "$n" "$name" "$red_job" ""; set -- env NEXTEST_TEST_THREADS=5 "$@"; }
       GATE_ONLY_IDS=${ids[$name]} step "$n" "$name" env -u GATE_RUN_DIR "$@" || rc=$?
       [ "$first" != 0 ] || first=$rc
     done
@@ -407,6 +468,15 @@ GATE_REUSE= gate_step 1 fmt cargo fmt --all -- --check
 GATE_REUSE= gate_step 20 deny just deny
 GATE_REUSE= gate_step 23 machete just machete
 GATE_REUSE= gate_step 2 gate-compile just gate-compile
+GATE_ALONE=""
+for entry in "${STEPS[@]}"; do
+  [ "${GATE_REUSE:-}" = 1 ] || break
+  # A refusal is reported by the step itself, in its track.
+  verdict=$(reuse "${entry%%:*}" "${entry#*:}" peek 2>/dev/null) || continue
+  [[ ${verdict%%$'\n'*} != *" five:"* ]] || GATE_ALONE+="${GATE_ALONE:+ }$entry"
+done
+export GATE_ALONE
+[ -z "$GATE_ALONE" ] || echo "after every track, one at a time: $GATE_ALONE"
 pids=()
 "$0" --track 0 & pids+=($!)
 for t in $(seq 1 $((${#TRACKS[@]} - 1))); do
@@ -420,6 +490,7 @@ for t in "${!pids[@]}"; do
   rc=0; wait "${pids[$t]}" || rc=$?
   [ "$rc" = 0 ] || { echo "RED TRACK $t: exit $rc"; fail=${fail:-$rc}; }
 done
+[ -z "$GATE_ALONE" ] || { rc=0; "$0" --track alone || rc=$?; [ "$rc" = 0 ] || { echo "RED TRACK alone: exit $rc"; fail=${fail:-$rc}; }; }
 
 for entry in "${STEPS[@]}"; do
   n=${entry%%:*} name=${entry#*:}

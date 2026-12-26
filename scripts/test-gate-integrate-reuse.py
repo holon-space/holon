@@ -12,6 +12,9 @@ newest full row on the tip, or on an ancestor in the same gate that differs in r
 it reads none of what differs. The known-reds classifier must see the list of the new tip, and the log and row of
 each step taken from another tip name that tip.
 
+The cases named `repeat` hold histories of red runs of extra-nextest and loro-suite: a repeat runs with five tests at
+once, after every other step, exactly when the time limit alone stopped the tests of the newest red run.
+
 A search of the Rust sources checks that the table of reader modules is complete.
 
 Run: `python3 scripts/test-gate-integrate-reuse.py` (CASES=<n>, SEED=<s>, JOBS=<parallel runs>, ONLY=<text in the
@@ -27,6 +30,8 @@ import shutil
 import subprocess
 import tomllib
 from pathlib import Path
+
+import known_reds_logs as logs
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -73,7 +78,8 @@ RECORDS = {"keystone-smoke": ["claimed/StructuralKeyBurst", "claimed/DeliverBloc
            "projector-lag-lock": ["attested/StructuralKeyBurst"], "windowed-gate": ["attested/DeliverBlockContent"]}
 
 STUB = f"""#!/usr/bin/env python3
-import json, os, re, sys
+import json, os, re, sys, time
+START = time.time()
 RECORDS = {RECORDS}
 """ + r"""tool, argv = os.path.basename(sys.argv[0]), sys.argv[1:]
 if "--evaluate" in argv:
@@ -103,6 +109,7 @@ for record in RECORDS.get(call, []):
     path = os.path.join(os.environ["GATE_ATTEST_DIR"], record)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").write(os.path.basename(path) + "\n")
+open(os.path.expanduser("~/times"), "a").write(json.dumps([call, os.environ.get("NEXTEST_TEST_THREADS"), START, time.time()]) + "\n")
 open(os.environ["CALLS"], "a").write(json.dumps([call, ids], separators=(",", ":")).replace(" ", "\\u0020") + "\n")
 """
 CLASSIFIER = """#!/bin/sh
@@ -163,12 +170,27 @@ def expected(step, rows, contents):
     return k, at, sorted(ids)
 
 
+REDS = {"stopped": ("TIMEOUT", []), "text": ("FAIL", [(logs.INJECTED_SITE, "left != right")]),
+        "stopped after a panic": ("TIMEOUT", [(logs.INJECTED_SITE, "one more value")])}
+
+
+def nextest_part(reds, end="whole"):
+    """The lines a step with the per-test limit prints for `reds` (test id -> key of REDS) beside a green test."""
+    text = logs.render_captured(*[(tuple(i.split(" ")), *REDS[kind]) for i, kind in reds.items()], (("holon::main", "z::green"), "PASS", []))
+    lines = [*text.splitlines(), "=== extra.log ===", f"[known-reds] FAIL: {len(reds)} novel panic(s), 0 known-red panic(s), 0 collateral (ignored)."]
+    if end == "cut before the summary":
+        return lines[:next(i for i, l in enumerate(lines) if re.match(r" +Summary \[", l))] + lines[-2:]
+    return lines[:-2] if end == "cut before the verdict" else lines
+
+
 def job_log(step, state):
     ts = "2026-12-24T05:01:34Z "
     known = {"hand-authored": "hand-authored: pass-with-note (known reds only)",
              "extra-nextest": "extra nextest: pass-with-note (known reds only)"}
     body = [f"windowed-gate: wall=475.5s serial-sum=858.0s PASS=129 KNOWN-RED={4 if state in (KNOWN, RED_BESIDE_KNOWN) else 0} FLAKY=0 RED=0 HUNG=0"
             if step == "windowed-gate" else known.get(step, "ok") if state == KNOWN else "ok"]
+    if step == "extra-nextest" and state in WITH_IDS:
+        body = nextest_part(dict.fromkeys(FAILED[step], "text"))
     part = [] if state == NO_PART else [f"== landing [1]: {step} ==", *body]
     return "".join(ts + line + "\n" for line in
                    ["== landing [2]: gate-compile ==", known["hand-authored"], *part, "== landing [99]: other ==",
@@ -346,6 +368,153 @@ def check_gate(home, repo, line, case):
     return [f"{name}: {b} ({out})" for b in bad]
 
 
+LORO = [f"{INTEGRATION} loro_suite::a::b", f"{INTEGRATION} loro_suite::c::d"]
+POOL = {"extra-nextest": ["holon::main a::b", "holon-loro c::d", "holon-net::main e::f"], "loro-suite": LORO}
+ENDS = ["cut before the summary", "cut before the verdict", "gone"]
+
+
+def run_of(reds, end="whole"):
+    return {"reds": reds, "end": end}
+
+
+def repeat_cases():
+    a, b, _ = POOL["extra-nextest"]
+    stopped, text = run_of({a: "stopped"}), run_of({a: "text"})
+    both = run_of({a: "stopped", b: "text"})
+    x = "extra-nextest"
+    return [{"name": f"repeat: {name}", "runs": runs, "gate": gate} for name, gate, runs in (
+        ("both steps stopped", True, {x: [stopped], "loro-suite": [run_of({LORO[0]: "stopped"})]}),
+        ("a text", False, {x: [text], "loro-suite": [run_of({LORO[0]: "text"})]}),
+        ("one stopped and one with a text", True, {x: [both], "loro-suite": [run_of({LORO[0]: "stopped", LORO[1]: "text"})]}),
+        ("a text first, stopped in the newest run", True, {x: [both, stopped]}),
+        ("stopped first, a text in the newest run", False, {x: [stopped, text]}),
+        ("stopped, then green in part", False, {x: [stopped, run_of({})]}),
+        ("the log ends before the summary", True, {x: [run_of({a: "stopped"}, ENDS[0])]}),
+        ("the log ends before the verdict", False, {"loro-suite": [run_of({LORO[0]: "stopped"}, ENDS[1])]}),
+        ("the log is gone", False, {x: [run_of({a: "stopped"}, ENDS[2])]}))]
+
+
+def drawn_repeat(rng, n):
+    runs = {}
+    for step, pool in POOL.items():
+        history = []
+        for k in range(rng.randint(0, 3)):
+            ids = rng.sample(pool, rng.randint(0 if k else 1, len(pool)))
+            history.append(run_of({i: rng.choice(["stopped", "stopped", *REDS]) for i in ids}, rng.choice(["whole"] * 9 + ENDS)))
+        if history:
+            runs[step] = history
+    return {"name": f"repeat: drawn {n}", "runs": runs, "gate": False}
+
+
+def wanted(step, history):
+    """(the job number of the newest red run, `five`, `as before` or `refused`), or None when the step is kept."""
+    # loro-suite never runs in part, so a green run after a red one keeps it.
+    if step == "loro-suite" and not history[-1]["reds"]:
+        return None
+    k = max(k for k, r in enumerate(history) if r["reds"])
+    if history[k]["end"] != "whole":
+        return k, "refused"
+    return k, "five" if set(history[k]["reds"].values()) == {"stopped"} else "as before"
+
+
+def check_repeat(home, repo, line, case):
+    name, histories = case["name"], case["runs"]
+    tip = line[0][-1]
+    # These two follow extra-nextest and loro-suite in their tracks and run in full, so a repeat that stays in its track starts before them.
+    rows = {step: [] if step in histories or step in ("windowed-gate", "analyze-arch") else [row(TIP)] for step in READS}
+    log = lay_out(home, line, rows)
+    with log.open("a") as f:
+        for step, history in histories.items():
+            for k, r in enumerate(history):
+                job = f"old-{step}-{k}"
+                (home / ".cache/holon-build/gate-attest" / job / step).mkdir(parents=True)
+                line_ = {"gate": "gate-new", "cards": "1", "step": 1, "name": step, "start": "2026-12-24T00:00:00Z", "end": "2026-12-24T00:00:01Z",
+                         "job": job, "tip": tip, "full": True, "exit": (12 if step == "extra-nextest" else 1) if r["reds"] else 0}
+                if r["reds"] and step == "extra-nextest":
+                    line_["failed"] = list(r["reds"])
+                if k and step == "extra-nextest":
+                    line_["only"] = list(history[0]["reds"])
+                f.write(json.dumps(line_) + "\n")
+                if r["end"] != "gone":
+                    part = nextest_part(r["reds"], r["end"])
+                    (home / "jobs" / f"{job}.log").write_text("".join(
+                        f"2026-12-24T05:01:34Z {l}\n" for l in [f"== landing [1]: {step} ==", *part, "== landing [99]: other =="]))
+    seeded = len(log.read_text().splitlines())
+    want = {step: wanted(step, history) for step, history in histories.items()}
+    refused = [step for step, w in want.items() if w and w[1] == "refused"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FLOW_", "GATE_", "HOLON_BUILD_"))}
+    r = subprocess.run(["bash", str(harness.INTEGRATE), "--decide", "gate-new", tip, str(home / "jobs")], cwd=repo,
+                       env={**env, "HOME": str(home)}, capture_output=True, text=True)
+    bad = []
+    if refused:
+        if r.returncode == 0 or not re.search(rf"cannot tell why ({'|'.join(refused)}) was red: .*GATE_FULL=1", r.stderr):
+            bad.append(f"--decide: want a refusal of {refused}, got exit {r.returncode}: {r.stdout}{r.stderr}")
+    else:
+        verdicts = dict(re.findall(r"(?m)^([\w-]+): (.*?) *$", r.stdout))
+        for step, w in want.items():
+            red = f"old-{step}-{w[0]}" if w else ""
+            text = f"narrow old-{step}-0 {'five:' + red if w[1] == 'five' else '-'}" if step == "extra-nextest" \
+                else "reused" if not w else f"run {red} five:{red}" if w[1] == "five" else "run"
+            got = verdicts.get(step, r.stderr)
+            if got != text and not (text == "reused" and got.startswith("reused ")):
+                bad.append(f"{step}: want {text!r}, got {got!r}")
+    if case["gate"] or WHOLE:
+        bad += check_repeat_gate(home, repo, tip, histories, want, log, seeded)
+    return [f"{name}: {histories}: {b}" for b in bad]
+
+
+def check_repeat_gate(home, repo, tip, histories, want, log, seeded):
+    stubs = home / "stubs"
+    stubs.mkdir()
+    for tool in ("just", "cargo"):
+        (stubs / tool).write_text(STUB)
+        (stubs / tool).chmod(0o755)
+    (home / "gone-module").write_text("")
+    shutil.copytree(repo, home / "repo", symlinks=True)
+    case = {"claims": True, "attesters": []}
+    rc, _, out = run_gate(home, home / "repo", stubs, tip, "new", case, full=False)
+    text = re.sub(r"(?m)^\d{4}-\d\d-\d\dT[\d:]+Z ", "", out.read_text())
+    times = [json.loads(l) for l in (home / "times").read_text().splitlines()]
+    new = [json.loads(l) for l in log.read_text().splitlines()[seeded:]]
+    bad = []
+    if (rc != 0) != any(w and w[1] == "refused" for w in want.values()):
+        bad.append(f"the gate exits {rc}")
+    five = {step for step, w in want.items() if w and w[1] == "five"}
+    ends = [end for call, _, _, end in times if call not in five]
+    for step, w in want.items():
+        ran = [t for t in times if t[0] == step]
+        if len(ran) != (1 if w and w[1] != "refused" else 0):
+            bad.append(f"{step}: {w}, but it ran {len(ran)} times")
+            continue
+        if w and w[1] == "refused" and f"cannot tell why {step} was red" not in text:
+            bad.append(f"{step}: the log does not name the refusal")
+        notes = [r for r in new if r["name"] == step and r.get("reason") == "five tests at once"]
+        said = re.findall(rf"(?m)^repeat with five tests at once: .* {step} in (\S+)$", text)
+        job = [f"old-{step}-{w[0]}"] if step in five else []
+        if said != job or [r["reused_from"] for r in notes] != job or any(not r["skipped"] for r in notes):
+            bad.append(f"{step}: {w}: the log names {said} and the rows are {notes}, want {job}")
+        if ran and (ran[0][1] == "5") != (step in five):
+            bad.append(f"{step}: {w}: it ran with NEXTEST_TEST_THREADS={ran[0][1]}")
+        if step in five:
+            beside = [t[0] for t in times if t is not ran[0] and t[2] < ran[0][3] and ran[0][2] < t[3]]
+            if beside or ran[0][2] < max(ends):
+                bad.append(f"{step}: it ran beside or before another step: {times}")
+            before = {i for r in histories[step][:w[0]] for i in r["reds"]} - histories[step][w[0]]["reds"].keys()
+            named = re.findall(r"(?m)^red before, green since .*?: (.*)$", text)
+            if step == "extra-nextest" and named != ([", ".join(sorted(before))] if before else []):
+                bad.append(f"{step}: the log names {named} as red before and green since, want {before}")
+    if "extra-nextest" in want:
+        k, how = want["extra-nextest"]
+        (home / "repo/target/gate-logs/gate-new-cargo-calls.jsonl").write_text("{}\n")
+        rc, _, out = run_gate(home, home / "repo", stubs, tip, "again", case, full=False, args=["rerun", "gate-new", tip, f"old-extra-nextest-{k}"])
+        again = [json.loads(l) for l in (home / "times").read_text().splitlines()][len(times):]
+        threads = [t[1] == "5" for t in again if t[0] == "extra-nextest"]
+        rows = [r for r in map(json.loads, log.read_text().splitlines()) if r.get("job") == "again" and r.get("reason") == "five tests at once"]
+        if (rc != 0, threads, len(rows)) != ((True, [], 0) if how == "refused" else (False, [how == "five"], int(how == "five"))):
+            bad.append(f"rerun, {how}: exit {rc}, five tests at once {threads}, rows {rows}: {out}")
+    return [f"{b} ({home})" for b in bad]
+
+
 def row(at, state=GREEN, gate="same"):
     return {"at": at, "state": state, "gate": gate}
 
@@ -491,21 +660,23 @@ def main():
     print(f"SEED={seed_}")
     rng = random.Random(seed_)
     cases = fixed_cases() + [drawn_case(rng, n) for n in range(int(os.environ.get("CASES", 4)))]
-    cases = [c for c in cases if os.environ.get("ONLY", "") in c["name"]]
-    assert cases, "ONLY names no case"
+    repeats = repeat_cases() + [drawn_repeat(rng, n) for n in range(int(os.environ.get("CASES", 4)) * 3)]
+    cases, repeats = ([c for c in cs if os.environ.get("ONLY", "") in c["name"]] for cs in (cases, repeats))
+    assert cases + repeats, "ONLY names no case"
     whole = [n for n, c in enumerate(cases) if c.get("gate") or WHOLE]
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 4))) as pool:
         # Cases with the same commits share one repo; a whole gate gets a copy.
-        lines = {id(c["commits"]): c["commits"] for c in cases}
+        lines = {id(c["commits"]): c["commits"] for c in cases} | ({id(LINE): LINE} if repeats else {})
         repos = {key: SCRATCH / f"repo{n}" for n, key in enumerate(lines)}
         built = dict(zip(lines, pool.map(build, repos.values(), lines.values())))
         runs = [pool.submit(what, SCRATCH / f"{what.__name__}{n}", repos[id(cases[n]["commits"])], built[id(cases[n]["commits"])], cases[n])
                 for what, numbers in ((check_gate, whole), (check_decision, range(len(cases)))) for n in numbers]
+        runs += [pool.submit(check_repeat, SCRATCH / f"repeat{n}", repos[id(LINE)], built[id(LINE)], c) for n, c in enumerate(repeats)]
         if id(LINE) in repos:
             runs.append(pool.submit(check_red_rows_without_log, SCRATCH / "no_log", repos[id(LINE)], built[id(LINE)]))
         bad = [b for r in runs for b in r.result()]
     print("\n".join(bad))
-    print(f"[gate-integrate-reuse] {'FAIL' if bad else 'PASS'}: {len(cases)} cases, {len(whole)} of them through the whole gate, {len(bad)} wrong, seed {seed_}")
+    print(f"[gate-integrate-reuse] {'FAIL' if bad else 'PASS'}: {len(cases)} cases and {len(repeats)} repeats, {len(whole) + sum(c["gate"] or WHOLE for c in repeats)} of them through the whole gate, {len(bad)} wrong, seed {seed_}")
     if bad:
         raise SystemExit(1)
     print("test-gate-integrate-reuse: ok")

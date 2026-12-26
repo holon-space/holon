@@ -60,7 +60,7 @@ def make_repo(repo):
     return sh(repo, "jj", "log", "-r", "@-", "--no-graph", "-T", "commit_id").strip()
 
 
-def run_gate(home, repo, stubs, tip, job, case, full, select=False):
+def run_gate(home, repo, stubs, tip, job, case, full, select=False, args=None):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("FLOW_", "GATE_", "HOLON_BUILD_", "HOLON_PBT_", "HOLON_GATE_", "HOLON_CARGO_", "HOLON_JUST_"))}
     shims = (HERE / "shims").resolve()
@@ -83,7 +83,7 @@ def run_gate(home, repo, stubs, tip, job, case, full, select=False):
     if select:
         (home / "selected").write_text("windowed-gate drawn\n")
         env.update(GATE_SELECT="1", GATE_SELECTED=str(home / "selected"))
-    argv = [str(ORCH / "with-build-slot.sh"), "bash", str(INTEGRATE), f"gate-{job}", "1", tip]
+    argv = [str(ORCH / "with-build-slot.sh"), "bash", str(INTEGRATE), *(args or [f"gate-{job}", "1", tip])]
     out = home / f"out-{job}.log"
     with out.open("w") as f:
         rc = subprocess.run(argv, cwd=repo, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=600).returncode

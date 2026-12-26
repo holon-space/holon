@@ -420,6 +420,20 @@ ids (a red it cannot name as tests, or a step that is no test step) refuses
 the rerun before any test runs. A proptest reruns on fresh cases. The rerun
 job's rows are what `flow batch integrate green --rerun <job>` checks.
 
+A step that is red only by the time limit repeats with five tests at once
+(`NEXTEST_TEST_THREADS=5`), in the next gate job of the tip and in `rerun`. This
+holds for `extra-nextest` and `loro-suite`, the steps with a limit per test. The
+newest red run of the step decides: each red test outside the known-reds list was
+stopped, and none printed a panic (`scripts/keystone-known-reds.sh --by-time`).
+A red with a text never changes how a step repeats. In a gate job the step runs
+after every track, alone and under the quiet hold. The log has the line
+`repeat with five tests at once: ...`, and gate-steps.jsonl a skipped row with the
+reason `five tests at once`. The line `red before, green since` names the tests
+that an earlier run of the step had red: read their texts before the landing. A
+job log that is gone or ends early refuses the repeat; `GATE_FULL=1` then runs
+every step again. A `rerun` outside a flow job has no such log and keeps the
+number of tests at once.
+
 ## Measure mode is never silent
 
 Every `DurationBudget::small` check and every error-level sample of a latency
