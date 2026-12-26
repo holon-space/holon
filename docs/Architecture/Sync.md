@@ -239,6 +239,7 @@ Iroh P2P is optional at compile time (cargo feature `iroh-sync`). On WASM, Iroh 
 | Limit | Value | What it bounds | When it ends the exchange |
 |---|---|---|---|
 | `CONNECT_TIMEOUT` | 30 s | the dial until the connection stands | the dial fails; a share tries again later |
+| `accept_limit` (`loro_share_backend.rs`) | 30 s | the dial and the whole first exchange of an accept, which runs inside the operation | the accept fails with a message and leaves nothing |
 | `PART_TIMEOUT` | 30 s | one part of an update, one hello, the opening and the close of the stream | `PeerSilent` |
 | `ANSWER_TIMEOUT` | 5 min | the time in which the peer imports one update and exports the next, when no byte can arrive | `PeerSilent` |
 | idle limit of the connection | 30 s without any packet (`iroh`) | a link or a device that is gone | the connection is lost |

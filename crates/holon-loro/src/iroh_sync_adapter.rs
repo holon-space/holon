@@ -97,7 +97,7 @@ mod adapter {
     const ANSWER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
     /// How long a dial waits for its connection. The exchange on it has limits
-    /// of its own, so no limit goes around the two together.
+    /// of its own. Only an accept of a share puts one limit around both.
     pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
     const HELLO_MAGIC: &[u8] = b"holon-sync/3\n";
