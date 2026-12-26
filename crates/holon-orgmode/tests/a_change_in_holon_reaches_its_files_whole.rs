@@ -9483,6 +9483,8 @@ fn the_watch_loop_answers_which_page_has_a_held_file() {
         for (page, file) in &files {
             let hold = holds.hold_of(page).await.unwrap();
             assert_eq!(hold.is_some(), *file == refused, "{page}: {hold:?}");
+            let names_the_cause = |hold: &String| hold.contains("WIDGET_ONLY");
+            assert!(hold.iter().all(names_the_cause), "{page}: {hold:?}");
         }
         vault.save_on_disk(&refused, str::to_string, None).await;
         vault.settle().await;

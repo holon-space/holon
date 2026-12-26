@@ -164,8 +164,8 @@ SaveMain ==
     /\ Disk(gm, sd)
     /\ UNCHANGED <<gm, sm, reg, closed, net, pc, by, w, g, ask, harm, crashes, holdvars>>
 
-\* Models: crates/holon-filesystem/src/file_sync_controller.rs:is_held (the file
-\* of a shared page gets a text that Holon cannot merge).
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:hold_of (the file
+\* of a shared page gets a text that Holon cannot merge or cannot read).
 HoldBegins ==
     /\ held = "no" /\ gm.mount
     /\ held' = IF pc = "asked" THEN "late" ELSE "early"
@@ -181,8 +181,8 @@ HoldExits ==
 IsHeld == held \in {"early", "late"}
 
 \* Models: crates/holon-loro/src/loro_share_backend.rs:unshare (the role), and
-\* crates/holon-loro/src/loro_share_backend.rs:unshare_as_owner (the first
-\* question about the hold).
+\* crates/holon-loro/src/loro_share_backend/owner_unshare.rs:refuse_held_file (the
+\* first question about the hold).
 Begin ==
     /\ pc = "shared" /\ gm.mount /\ pc' = "begun"
     /\ role = "owner" \/ OldAsOwner

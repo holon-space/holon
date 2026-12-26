@@ -395,12 +395,16 @@ subtree hangs here.
   deleted has no line to keep; one with several roots keeps the lines of each.
   - A recipient's `unshare` leaves the share, as its delete of `P` does.
   - A mount without a recorded role ends like the owner's: the lines stay, and
-    a notice says that Holon does not know who shared the page first.
+    a `kept-page-of-unknown-sharer` notice says that Holon does not know who
+    shared the page first.
   - The end is refused while the file of the page is held, because the exits of
     a hold work only on a shared page. The error names the page, the hold and
     its exits, and nothing changes. After an exit the end works. The question
     comes before the first step and again right before the lines are taken; a
     hold that begins after that is not seen.
+  - The end is refused in the same way while Holon cannot read the page's file,
+    for example because of a syntax error: the error gives the reason, and the
+    end works after the file is corrected.
 - **Every delete that removes a mount goes through the share's exit**: a delete
   of the mount by its own id, of any block above it, or of the page it places,
   for either share kind and on either side. A recipient leaves the share, as

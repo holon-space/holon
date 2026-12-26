@@ -65,8 +65,13 @@ places asked so:
 - `docs/Testing/ModelChecking/ShareEndKeeps.tla` models the order of the steps
   and the two questions; `ShareEndKeeps_twoquestions.cfg` is red with the guard
   taken out.
-- Open: the end is refused while the page's file is held, and a share without a
-  recorded role ends like the owner's. The spec has both rules.
+- The end is refused while the page's file is held (`refuse_held_file`), because
+  the exits of a hold do not work on an ordinary page. A share without a
+  recorded role ends like the owner's, with a `kept-page-of-unknown-sharer`
+  notice. The spec has both rules; `ShareEndKeeps_holdstart.cfg` and
+  `ShareEndKeeps_oldrefused.cfg` are red without them.
+- Open: a hold that begins after the second question is not seen (#2518). The
+  spec reaches it with `NeverLateHold`.
 - Open: the keystone transition for an owner's `unshare`.
 - Open: the incremental path of `project_pass` (`registered_share_rows`) asks in
   the same order, for a page shared and unshared within one pass.
