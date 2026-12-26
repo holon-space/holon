@@ -3,7 +3,9 @@
 
     side-by-side.py <recipe> <red words> <seconds> <rows> (<name> <log> <last line> <count> <word>...)...
 
-Each check writes its own log. The logs are printed in list order, each with `PASS <name>` or `FAIL <name> (exit N)` after
+Each run makes a new folder target/gate-logs/runs/<recipe>-<UTC>-<random> and reads the logs of its checks only there, so
+a check that outlives an earlier run cannot change a verdict. <log> is a link to the log of the newest run.
+The logs are printed in list order, each with `PASS <name>` or `FAIL <name> (exit N)` after
 it; a check without words is a skipped one, whose log holds its skip line. One line at the end gives the seconds of each
 check, the longest first. A check is red when its exit is not 0, when it
 passes the time limit (exit 124), or when the last line of its output is not <last line>,
@@ -17,10 +19,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 GRACE_SECONDS = 5
 TAIL_BYTES = 1 << 16
+RUNS = "target/gate-logs/runs"
 stopped_by = []
 
 
@@ -71,23 +75,47 @@ def send(pids, signum):
             pass
 
 
+def signal_group(check, signum):
+    try:
+        os.killpg(check.process.pid, signum)
+    except (ProcessLookupError, PermissionError):  # macOS answers PermissionError for a group of ended processes
+        pass
+
+
 def end(running):
-    """Ends the checks and all processes below them: TERM, then KILL for those that stay."""
-    targets = processes_below(check.process.pid for check in running)
-    send(targets, signal.SIGTERM)
+    """Ends the checks and all processes below them: TERM, then KILL for those that stay. Without a list of `ps` only the
+    processes that share the group of a check, or stand in an earlier list, are known."""
+    targets, error = {check.process.pid for check in running}, None
     deadline = time.monotonic() + GRACE_SECONDS
-    while targets and time.monotonic() < deadline:
-        time.sleep(0.05)
-        for check in running:
-            check.process.poll()
+    try:
         targets = processes_below(targets)
+        send(targets, signal.SIGTERM)
+        while targets and time.monotonic() < deadline:
+            time.sleep(0.05)
+            for check in running:
+                check.process.poll()
+            targets = processes_below(targets)
+    except (subprocess.CalledProcessError, OSError) as e:
+        error = e
+        for check in running:
+            signal_group(check, signal.SIGTERM)
+        while any(check.process.poll() is None for check in running) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        for check in running:
+            signal_group(check, signal.SIGKILL)
     send(targets, signal.SIGKILL)
     for check in running:
         check.process.wait()
+    if error:  # last, because a print without a reader raises
+        print(f"side-by-side: ps gave no list, a process outside the groups of the checks may live: {error}", flush=True)
 
 
-def start(check, seconds):
-    with open(check.log, "wb") as log:
+def start(check, folder, seconds):
+    link, check.log = check.log, os.path.join(folder, f"{check.name}.log")
+    with open(check.log, "xb") as log:
+        new = f"{link}.{os.path.basename(folder)}"
+        os.link(check.log, new)
+        os.replace(new, link)
         check.process = subprocess.Popen(["bash", "-uo", "pipefail", "-c", '"$@"', "bash", *check.words],
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     check.started = time.monotonic()
@@ -124,10 +152,7 @@ def settle(check, recipe, seconds, over_time):
 
 def end_group(check):
     """Ends what an ended check left in its group, so nothing writes to its log any more."""
-    try:
-        os.killpg(check.process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):  # macOS answers PermissionError for a group of ended processes
-        pass
+    signal_group(check, signal.SIGKILL)
 
 
 def show(check):
@@ -138,7 +163,7 @@ def show(check):
     sys.stdout.buffer.flush()
 
 
-def run(recipe, checks, rows, at_once, seconds):
+def run(recipe, checks, rows, at_once, seconds, folder):
     """Runs and shows every check."""
     waiting, running, shown = [check for check in checks if check.words], [], 0
     try:
@@ -159,7 +184,7 @@ def run(recipe, checks, rows, at_once, seconds):
             for check in list(waiting):
                 busy = {other.name for other in running}
                 if len(running) < at_once and not any(check.name in row and busy & row for row in rows):
-                    start(check, seconds)
+                    start(check, folder, seconds)
                     waiting.remove(check)
                     running.append(check)
             while shown < len(checks) and checks[shown].verdict:
@@ -180,7 +205,9 @@ def main():
         sys.exit(f"{recipe}: a row names no check: {' '.join(unknown)}")
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda got, _: stopped_by.append(got))
-    run(recipe, checks, rows, checks_at_once(), int(seconds))
+    os.makedirs(RUNS, exist_ok=True)
+    folder = tempfile.mkdtemp(prefix=time.strftime(f"{recipe}-%Y%m%dT%H%M%SZ-", time.gmtime()), dir=RUNS)
+    run(recipe, checks, rows, checks_at_once(), int(seconds), folder)
     ran = sorted((check for check in checks if check.words), key=lambda check: -check.seconds)
     print(f"{recipe}: seconds per check: {', '.join(f'{check.name} {check.seconds}' for check in ran)}")
     red = [check.name for check in checks if check.verdict.startswith("FAIL")]

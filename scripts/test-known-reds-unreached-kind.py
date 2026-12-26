@@ -3,8 +3,9 @@
 the run: the floor check refuses a generator that lost a draw kind.
 
 Run: `python3 scripts/test-known-reds-unreached-kind.py` (SEED=<s>, CASES=<n> random cases, default 20).
-The fixed kind name runs first, through every check of the classifier driver. Then CASES random kind names, each
-with its own draw seed, run only the floor check: the driver's other checks do not read the kind.
+No run repeats the driver's checks that do not read the kind (KIND_FREE and the fixed examples): the driver runs them.
+The fixed kind name runs first and classifies its draws. Then CASES random kind names, each with its own draw seed,
+run only the floor check.
 A case passes only when every failure the driver counts is a floor line.
 """
 import contextlib
@@ -18,7 +19,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-KIND_FREE = ["stale_only_failures", "broken_table_failures", "stale_location_failures", "path_spelling_location_failures", "twin_failures"]
+KIND_FREE = ["cut_off_examples", "one_primary_examples", "stale_only_failures", "broken_table_failures", "stale_location_failures", "path_spelling_location_failures", "twin_failures"]
 sys.path.insert(0, str(HERE))
 
 
@@ -27,10 +28,12 @@ def run_without(kind, seed, floor_only):
     prop = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(prop)
     prop.ATTEMPTS = 40
+    stubs = [(prop, n, lambda *a: []) for n in KIND_FREE] + [(prop.logs, "examples", lambda: [])]
     if floor_only:
-        for owner, name, stub in [(prop, n, lambda *a: []) for n in KIND_FREE] + [(prop, "check_draw", lambda *a: ([], "")), (prop.logs, "examples", lambda: [])]:
-            assert hasattr(owner, name), f"{owner.__name__} has no {name}"
-            setattr(owner, name, stub)
+        stubs.append((prop, "check_draw", lambda *a: ([], "")))
+    for owner, name, stub in stubs:
+        assert hasattr(owner, name), f"{owner.__name__} has no {name}"
+        setattr(owner, name, stub)
     reach = prop.kinds
     def kinds(runs, clean, mixed):
         k = reach(runs, clean, mixed)

@@ -37,7 +37,8 @@
 # Usage:
 #   scripts/keystone-known-reds-fixture.sh            # check against expected
 #   scripts/keystone-known-reds-fixture.sh --bless    # regenerate expected
-set -euo pipefail
+# No file is written twice (-C): a case reads its logs while the next one is prepared.
+set -euo pipefail -C
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 regressions="$repo_root/crates/holon-integration-tests/hand-authored-regressions"
@@ -65,27 +66,70 @@ red_runs_current=(
 )
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+trap 'wait; rm -rf "$work"' EXIT
 : >"$work/empty.log"
 
 bless=0
 [ "${1-}" = "--bless" ] && bless=1
 
+# At most 4 cases run at once, and no more than there are free cores: the gate runs beside this check.
+facts=$(python3 -c 'import os, sys; print(max(1, min(4, int(os.cpu_count() - os.getloadavg()[0]))), sys.executable)')
+width=${facts%% *}
+export KNOWN_REDS_PYTHON3=${facts#* } KNOWN_REDS_KEPT="$work/kept"
+mkdir "$KNOWN_REDS_KEPT"
+echo "[fixture] $width case(s) at a time"
+replay="$repo_root/scripts/known-reds-replay.bash"
+
 # Runs the classifier on logs `$4...` into file `$2`, leaving its exit code in
 # `code`. Its own error (exit 2, unless `$3` wants it) or a signal (above 128)
 # is no verdict, so it stops the fixture instead of reading as a changed one.
-# `classify_path` replaces PATH for the classifier alone; `classifier` runs the
+# The first parse of a registry is real and later ones replay it
+# (scripts/known-reds-replay.bash).
+# `stub_path` replaces PATH and the replay for the classifier alone; `classifier` runs the
 # classifier of another tree.
 classify() {
-    local label="$1" out="$2" want_code="$3"
+    local label="$1" out="$2" want_code="$3" startup="$replay"
+    [ -z "${stub_path-}" ] || startup=""
     shift 3
     code=0
-    PATH="${classify_path:-$PATH}" "${classifier:-$repo_root/scripts/keystone-known-reds.sh}" "$@" >"$out" 2>&1 || code=$?
+    BASH_ENV="$startup" PATH="${stub_path:-$PATH}" "${classifier:-$repo_root/scripts/keystone-known-reds.sh}" "$@" >"$out" 2>&1 || code=$?
     if { [ "$code" -eq 2 ] && [ "$want_code" -ne 2 ]; } || [ "$code" -gt 128 ]; then
         echo "[fixture] ERROR $label: classifier exit $code" >&2
         tail -20 "$out" | sed 's/^/          | /' >&2
         exit 2
     fi
+}
+
+outcome_fail=0
+case_labels=()
+case_pids=()
+printed=0
+# Runs `$2...` as the case `$1` beside the others; `case_out` is its own file for the classifier's output. A case ends
+# with its ok line, or with its FAIL line and exit 1.
+start_case() {
+    local label="$1" case_out="$work/case-${#case_pids[@]}.txt"
+    shift
+    [ $((${#case_pids[@]} - printed)) -lt "$width" ] || print_case
+    "$@" >"$work/case-${#case_pids[@]}.said" 2>&1 &
+    case_pids+=("$!")
+    case_labels+=("$label")
+}
+# Waits for the oldest case that is not printed. One without a result line is no verdict and stops the fixture.
+print_case() {
+    local label="${case_labels[printed]}" said code=0
+    wait "${case_pids[printed]}" || code=$?
+    said=$(<"$work/case-$printed.said")
+    printf '%s\n' "$said"
+    printed=$((printed + 1))
+    if [ "$code" -eq 1 ] && [[ $said == *"[fixture] FAIL $label:"* ]]; then
+        outcome_fail=1
+    elif [ "$code" -ne 0 ] || [[ $said != *"[fixture] ok $label"* ]]; then
+        echo "[fixture] ERROR $label: the case ended without a result (exit $code)" >&2
+        exit 2
+    fi
+}
+print_cases() {
+    while [ "$printed" -lt "${#case_pids[@]}" ]; do print_case; done
 }
 
 registry="$repo_root/docs/Testing/KeystoneKnownReds.md"
@@ -181,14 +225,15 @@ fi
 # The green cases are the same nights' passing runs, not synthetic text: a green
 # keystone log is thousands of lines of invariant chatter, and it was exactly
 # that chatter the classifier had to stop reading as a failure.
-outcome_fail=0
 # A case whose expected verdict names a row the registry no longer has can never
 # pass; stop on it so the stale case is named instead of reported as drift.
 row_name='[a-z0-9]+(-[a-z0-9]+)+'
+row_wording="(known-red:|known-red \\\\\[|names |matches |known_red |cross-family match: )($row_name)"
+row_list=$'\n'$(cat "$registry_rows")$'\n'
 require_rows() {
     local label="$1" rows="$2" row
     for row in $rows; do
-        if ! grep -qx -- "$row" "$registry_rows"; then
+        if [[ $row_list != *$'\n'"$row"$'\n'* ]]; then
             echo "[fixture] fixture case $label names a removed row $row" >&2
             exit 2
         fi
@@ -196,27 +241,37 @@ require_rows() {
 }
 # Every wording in which a want text names a row.
 require_row() {
-    require_rows "$1" "$(grep -oE "(known-red:|known-red \\\\\[|names |matches |known_red |cross-family match: )$row_name" <<<"$2" |
-        sed -E 's/.*[ :[]//')"
+    local rest="$2" rows=""
+    while [[ $rest =~ $row_wording ]]; do
+        rows+=" ${BASH_REMATCH[2]}"
+        rest="${rest#*"${BASH_REMATCH[0]}"}"
+    done
+    require_rows "$1" "$rows"
 }
 expect_outcome() {
-    local label="$1" want_code="$2" want_line="$3" log
+    start_case "outcome/$1" check_outcome "$@"
+}
+check_outcome() {
+    local label="$1" want_code="$2" want_line="$3" log declared
     shift 3
     require_row "$label" "$want_line"
     # The fixture's own replay logs declare a row per case.
     for log in "$@"; do
         case "$log" in
-        "$work"/*) require_rows "$label" "$(grep -ohE "known red: $row_name," "$log" | sed -E 's/known red: (.*),/\1/')" ;;
+        "$work"/*)
+            declared=$(grep -ohE "known red: $row_name," "$log") || :
+            declared="${declared//known red: /}"
+            require_rows "$label" "${declared//,/}"
+            ;;
         esac
     done
-    local out="$work/outcome.txt"
+    local out="$case_out"
     classify "outcome/$label" "$out" "$want_code" "$@"
     if [ "$code" -ne "$want_code" ] || ! grep -q -- "$want_line" "$out"; then
         echo "[fixture] FAIL outcome/$label: want exit $want_code and a line matching"
         echo "          '$want_line'; got exit $code:"
         tail -20 "$out" | sed 's/^/          | /'
-        outcome_fail=1
-        return
+        return 1
     fi
     echo "[fixture] ok outcome/$label (exit $code)"
 }
@@ -301,14 +356,15 @@ done
 # The same assertion with the content gone, or reverted to other text, is another failure: novel.
 for case in 'none:None' 'other-text:Some("Journals reverted-elsewhere")'; do
     still=${case#*:}
-    cat >"$work/undo-did-not-revert-other.log" <<EOT
+    log="$work/undo-did-not-revert-${case%%:*}.log"
+    cat >"$log" <<EOT
 thread 'editing_suite::undo_prod_session_wiring::prod_session_wires_undo_and_mcp_shares_the_same_stack' (1713881406) panicked at crates/holon-integration-tests/tests/editing_suite/undo_prod_session_wiring.rs:186:9:
 undo did not revert 'block:journals' to its original content 'Journals' (still: $still)
 test editing_suite::undo_prod_session_wiring::prod_session_wires_undo_and_mcp_shares_the_same_stack ... FAILED
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 641 filtered out; finished in 6.36s
 EOT
     expect_outcome "undo-did-not-revert/still-${case%%:*}" 1 '^PRIMARY: \[novel\] .* @ crates/holon-integration-tests/tests/editing_suite/undo_prod_session_wiring\.rs:186:9: ' \
-        "$work/undo-did-not-revert-other.log"
+        "$log"
 done
 # An unrelated failure of the same test stays novel.
 cat >"$work/undo-prod-session-other-assert.log" <<'EOT'
@@ -329,14 +385,16 @@ EOF
 expect_outcome should-panic-only 0 '^\[known-reds\] PASS: 1 green run' "$work/should-panic-only.log"
 # The output starts with the input log's BASE:/TREE: lines, wherever the log has them.
 { echo "[flow] job c1"; echo "BASE: e213097550e6"; echo "TREE: 627b5fff5da2"; cat "$work/should-panic-only.log"; } >"$work/headed.log"
-classify outcome/headed-log-keeps-header "$work/headed.txt" 0 "$work/headed.log"
-if [ "$code" -eq 0 ] && [ "$(head -2 "$work/headed.txt")" = $'BASE: e213097550e6\nTREE: 627b5fff5da2' ]; then
+check_headed() {
+    classify outcome/headed-log-keeps-header "$case_out" 0 "$work/headed.log"
+    if [ "$code" -ne 0 ] || [ "$(head -2 "$case_out")" != $'BASE: e213097550e6\nTREE: 627b5fff5da2' ]; then
+        echo "[fixture] FAIL outcome/headed-log-keeps-header: the output does not start with the log's BASE:/TREE: lines:"
+        { echo "exit $code"; head -5 "$case_out"; } | sed 's/^/          | /'
+        return 1
+    fi
     echo "[fixture] ok outcome/headed-log-keeps-header"
-else
-    echo "[fixture] FAIL outcome/headed-log-keeps-header: the output does not start with the log's BASE:/TREE: lines:"
-    { echo "exit $code"; head -5 "$work/headed.txt"; } | sed 's/^/          | /'
-    outcome_fail=1
-fi
+}
+start_case outcome/headed-log-keeps-header check_headed
 # A second panic on the thread of a passing should_panic test is not the
 # expected one, whichever of the two it is.
 cat >"$work/should-panic-name-collision.log" <<'EOF'
@@ -1030,6 +1088,9 @@ expect_outcome timeout-row 0 '^PRIMARY: \[known-red:turso-block-query-source-rou
 # row is pinned by synthesised panics built on a real panic header.
 panic_header="thread 'general_e2e_composed_pbt::general_e2e_composed_pbt' (1) panicked at crates/holon-integration-tests/src/pbt/composed/harness.rs:1390:13:"
 expect_sut_order() {
+    start_case "sut-order/$1" check_sut_order "$@"
+}
+check_sut_order() {
     local label="$1" want="$2" sut="$3" log="$work/sut-order-$1.log"
     require_row "$label" "$want"
     {
@@ -1037,13 +1098,12 @@ expect_sut_order() {
         printf '%s\n' "reconciled composed sequence diverged from the oracle: [(\"inv-blocks-match-ref/org\", \"[inv-blocks-match-ref/org] sibling order diverges under parent block:journals.\\n  ref order: [\\\"block:c1\\\", \\\"block:bulk-1-0\\\"]\\n  sut order: [$sut]\")]"
         printf '%s\n' "error: recipe \`keystone-full\` failed with exit code 101"
     } >"$log"
-    local out="$work/outcome.txt"
+    local out="$case_out"
     classify "$label" "$out" 1 "$log"
     if ! grep -q -- "^PRIMARY: \[$want\]" "$out"; then
         echo "[fixture] FAIL sut-order/$label: want PRIMARY [$want]; got:"
         tail -5 "$out" | sed 's/^/          | /'
-        outcome_fail=1
-        return
+        return 1
     fi
     echo "[fixture] ok sut-order/$label ($want)"
 }
@@ -1054,6 +1114,9 @@ expect_sut_order day-page-first novel '\"block:2026-10-01\", \"block:bulk-1-0\"'
 # `undo-create-sibling-order` anchors both whole orders under structural-page;
 # a changed tail or a block in another position is novel.
 expect_structural_sut_order() {
+    start_case "structural-sut-order/$1" check_structural_sut_order "$@"
+}
+check_structural_sut_order() {
     local label="$1" want="$2" sut="$3" log="$work/structural-sut-order-$1.log"
     require_row "$label" "$want"
     local a='\"block:96fd87f0-c7b5-441a-97ce-6b33bbcb418c\"' b='\"block:62b5b4d5-279b-4334-b97e-1bc97f421d84\"'
@@ -1063,13 +1126,12 @@ expect_structural_sut_order() {
         printf '%s\n' "reconciled composed sequence diverged from the oracle: [(\"inv-blocks-match-ref/org\", \"[inv-blocks-match-ref/org] sibling order diverges under parent block:structural-page.\\n  ref order: [\\\"block:parent\\\", $a, $b, \\\"block:c1\\\", \\\"block:c2\\\"]\\n  sut order: [$sut]\")]"
         printf '%s\n' "error: recipe \`keystone-full\` failed with exit code 101"
     } >"$log"
-    local out="$work/outcome.txt"
+    local out="$case_out"
     classify "$label" "$out" 1 "$log"
     if ! grep -q -- "^PRIMARY: \[$want\]" "$out"; then
         echo "[fixture] FAIL structural-sut-order/$label: want PRIMARY [$want]; got:"
         tail -5 "$out" | sed 's/^/          | /'
-        outcome_fail=1
-        return
+        return 1
     fi
     echo "[fixture] ok structural-sut-order/$label ($want)"
 }
@@ -1188,13 +1250,15 @@ expect_outcome replay/declared-green-stays-pass-with-note 0 '^\[known-reds\] PAS
 replay_log a crash-restore-window-not-disclosed "$on_window_row" b '' PASSED >"$work/replay-undeclared-green.log"
 expect_outcome replay/undeclared-green 0 '^\[known-reds\] PASS-WITH-NOTE: 1 known-red panic(s), 0 novel' \
     "$work/replay-undeclared-green.log"
-classify outcome/replay/undeclared-green-prints-no-note "$work/outcome.txt" 0 "$work/replay-undeclared-green.log"
-if grep -q 'NOTE: known_red' "$work/outcome.txt"; then
-    echo "[fixture] FAIL outcome/replay/undeclared-green-prints-no-note: a case without known_red printed a NOTE line"
-    outcome_fail=1
-else
+check_no_note() {
+    classify outcome/replay/undeclared-green-prints-no-note "$case_out" 0 "$work/replay-undeclared-green.log"
+    if grep -q 'NOTE: known_red' "$case_out"; then
+        echo "[fixture] FAIL outcome/replay/undeclared-green-prints-no-note: a case without known_red printed a NOTE line"
+        return 1
+    fi
     echo "[fixture] ok outcome/replay/undeclared-green-prints-no-note"
-fi
+}
+start_case outcome/replay/undeclared-green-prints-no-note check_no_note
 
 # A row's verdict is known only in the case that names the row, at any line of
 # the row's site file; any other panic of that case is novel.
@@ -1366,25 +1430,26 @@ while IFS=$'\t' read -r -u 3 name want_code want_line; do
 done 3<"$work/examples.tsv"
 # Every external command the classifier runs is a stub that fails at call k.
 # Whichever call that is, the classifier must stop with exit 2 and an ERROR line
-# instead of printing a verdict built on a partial result. The stubs count under
-# a lock because pipeline stages run at once.
+# instead of printing a verdict built on a partial result. A stub is call k when it
+# creates file k: pipeline stages run at once, and only one of them creates a file.
 stubs="$work/stubs"
 mkdir -p "$stubs"
-export STUB_DIR="$stubs"
+printf '#!/bin/bash\n. "%s"\npython3 "$@"\n' "$replay" >"$work/replayed-python3"
+chmod +x "$work/replayed-python3"
 for cmd in awk dirname grep mktemp python3 rm sed sort tail uniq; do
-    printf '#!/bin/bash\nuntil /bin/mkdir "$STUB_DIR/lock" 2>/dev/null; do :; done\nn=$(($(/bin/cat "$STUB_DIR/count") + 1))\necho "$n" >"$STUB_DIR/count"\n/bin/rmdir "$STUB_DIR/lock"\n[ "$n" -ne "$STUB_FAIL_AT" ] || { echo "%s: simulated failure" >&2; exit 2; }\nexec %s "$@"\n' \
-        "$cmd" "$(command -v "$cmd")" >"$stubs/$cmd"
+    printf '#!/bin/bash\nset -C\nn=1\nuntil { : >"$STUB_CALLS/$n"; } 2>/dev/null; do n=$((n + 1)); done\n[ "$n" -ne "$STUB_FAIL_AT" ] || { echo "%s: simulated failure" >&2; exit 2; }\nexec %s "$@"\n' \
+        "$cmd" "$([ "$cmd" = python3 ] && echo "$work/replayed-python3" || command -v "$cmd")" >"$stubs/$cmd"
     chmod +x "$stubs/$cmd"
 done
 # A failed, a green and an indeterminate log reach every call site.
 stub_logs=("$work/injected-plus-real.log" "$work/injected-only.log" "$work/no-outcome.log")
-echo 0 >"$stubs/count"
-STUB_FAIL_AT=0 classify_path="$stubs:$PATH" classify stub/count "$work/stub-count.txt" 1 "${stub_logs[@]}"
-stub_calls=$(cat "$stubs/count")
+mkdir "$work/stub-calls-0"
+STUB_CALLS="$work/stub-calls-0" STUB_FAIL_AT=0 stub_path="$stubs:$PATH" classify stub/count "$work/stub-count.txt" 1 "${stub_logs[@]}"
+stub_calls=$(find "$work/stub-calls-0" -type f | wc -l | tr -d ' ')
 [ "$stub_calls" -gt 0 ] || { echo "[fixture] ERROR stub/count: the classifier ran no stubbed command" >&2; exit 2; }
 for ((k = 1; k <= stub_calls; k++)); do
-    echo 0 >"$stubs/count"
-    STUB_FAIL_AT=$k classify_path="$stubs:$PATH" expect_outcome "stub/fails-call-$k-of-$stub_calls" 2 \
+    mkdir "$work/stub-calls-$k"
+    STUB_CALLS="$work/stub-calls-$k" STUB_FAIL_AT=$k stub_path="$stubs:$PATH" expect_outcome "stub/fails-call-$k-of-$stub_calls" 2 \
         '^\[known-reds\] ERROR: .* failed (exit [0-9]*); the log is not classified\.$' "${stub_logs[@]}"
 done
 
@@ -1394,16 +1459,24 @@ broken="$work/broken-registry"
 mkdir -p "$broken/docs/Testing"
 ln -s "$repo_root/scripts" "$broken/scripts"
 ln -s "$repo_root/docs/Testing/known-red-evidence" "$broken/docs/Testing/known-red-evidence"
-sed -E '/^\| `read-model-never-seeded-sql-rows` \| known-red \|/s/\| — \|$/| `not-an-inv` |/' "$registry" >"$broken/docs/Testing/KeystoneKnownReds.md"
-if cmp -s "$registry" "$broken/docs/Testing/KeystoneKnownReds.md"; then
+broken_registry="$broken/docs/Testing/KeystoneKnownReds.md"
+cp -p "$registry" "$broken_registry"
+classifier="$broken/scripts/keystone-known-reds.sh" expect_outcome broken-registry/before-the-change 0 '^\[known-reds\] PASS: 1 green run' "${green_logs[0]}"
+print_cases
+# The change keeps path and time: only its content tells that the parse kept for the case above is not its own.
+sed -E '/^\| `read-model-never-seeded-sql-rows` \| known-red \|/s/\| — \|$/| `not-an-inv` |/' "$registry" >|"$broken_registry"
+touch -r "$registry" "$broken_registry"
+if cmp -s "$registry" "$broken_registry"; then
     echo "[fixture] ERROR broken-registry: no known-red read-model-never-seeded-sql-rows row with Companions — to break" >&2
     exit 2
 fi
 classifier="$broken/scripts/keystone-known-reds.sh" expect_outcome broken-registry/companions-cell 2 \
     '\[read-model-never-seeded-sql-rows\] Companions cell .`not-an-inv`. is not' "${green_logs[0]}"
 
+print_cases
+
 # Every site anchor rejects its row's own evidence panic moved to another site.
-python3 "$repo_root/scripts/known-reds-site-anchors.py" >"$work/site-anchors.txt" ||
+BASH_ENV="$replay" python3 "$repo_root/scripts/known-reds-site-anchors.py" >"$work/site-anchors.txt" ||
     { cat "$work/site-anchors.txt"; echo "[fixture] FAIL site-anchors" >&2; outcome_fail=1; }
 tail -1 "$work/site-anchors.txt"
 
@@ -1413,6 +1486,10 @@ if [ "$outcome_fail" -ne 0 ]; then
     echo "          as a failure is the 2026-08-25 false-NOVEL defect returning; a"
     echo "          failed or unreadable log read as a pass is worse."
     exit 1
+fi
+if [ "$printed" -ne "${#case_pids[@]}" ]; then
+    echo "[fixture] ERROR: ${#case_pids[@]} cases started, $printed judged" >&2
+    exit 2
 fi
 echo "[fixture] PASS — outcome classification unchanged."
 exit 0

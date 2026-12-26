@@ -63,12 +63,14 @@ profile_variants:
 const GOOD_RENDER: &str = r#"text(col("name"))"#;
 const UNSPLITTABLE_CONDITION: &str = "flagged || archived && is_focused";
 const UNPARSEABLE_RENDER: &str = r#"text(col("name")"#;
+const PIXEL_OFFSET_RENDER: &str = r#"row(icon("circle", #{mt: 12}), text(col("name")))"#;
 
 fn register_types(registry: &TypeRegistry) {
     for type_def in [
         type_yaml("widget", "name != ()", GOOD_RENDER),
         type_yaml("gadget", UNSPLITTABLE_CONDITION, GOOD_RENDER),
         type_yaml("gizmo", "name != ()", UNPARSEABLE_RENDER),
+        type_yaml("gimbal", "name != ()", PIXEL_OFFSET_RENDER),
     ] {
         registry.register(type_def).expect("register the test type");
     }
@@ -151,12 +153,13 @@ fn a_malformed_type_profile_is_refused_and_disclosed_and_boot_continues() {
                 .collect();
             assert_eq!(
                 refusals.keys().cloned().collect::<HashSet<_>>(),
-                HashSet::from(["gadget".to_string(), "gizmo".to_string()]),
-                "exactly the two malformed type profiles must be disclosed: {refusals:#?}"
+                HashSet::from(["gadget", "gizmo", "gimbal"].map(String::from)),
+                "exactly the three malformed type profiles must be disclosed: {refusals:#?}"
             );
             for (entity, part, text) in [
                 ("gadget", VariantPart::Condition, UNSPLITTABLE_CONDITION),
                 ("gizmo", VariantPart::Render, UNPARSEABLE_RENDER),
+                ("gimbal", VariantPart::Render, PIXEL_OFFSET_RENDER),
             ] {
                 let refusal = &refusals[entity];
                 assert_eq!(
@@ -184,7 +187,13 @@ fn a_malformed_type_profile_is_refused_and_disclosed_and_boot_continues() {
                 refusals["gadget"]
             );
 
-            for refused in ["gadget:g1", "gizmo:g1"] {
+            assert!(
+                refusals["gimbal"].reason.contains("first_line: true"),
+                "the reason must say what to write instead of `mt`: {}",
+                refusals["gimbal"]
+            );
+
+            for refused in ["gadget:g1", "gizmo:g1", "gimbal:g1"] {
                 assert!(
                     is_profileless(&resolve(&booted.engine, refused)),
                     "a refused type profile must not be applied to {refused}"

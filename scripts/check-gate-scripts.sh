@@ -216,7 +216,7 @@ for l in open(sys.argv[1]):
     r = json.loads(l)
     if r["gate"] == sys.argv[2]: print(r["step"], r["name"], r.get("exit", "skipped"))' "$home/.cache/holon-build/gate-steps.jsonl" "$1" | sort -n
 }
-steps="1 20 23 2 13 17 7 14 5 6 8 9 18 19 15 11 3 4 12 10 22 24"
+steps="1 20 23 2 13 17 7 14 5 6 8 18 19 15 11 3 4 12 10 22 24 9"
 sorted_steps=$(tr ' ' '\n' <<<"$steps" | sort -n | tr '\n' ' ')
 # Without the caller's HOLON_PBT_TIMING, only the gate scripts can set it.
 # The real wrapper asks rustup for rustc; under the scratch HOME rustup would install a toolchain.
@@ -232,7 +232,8 @@ loaded_red='^(cargo nextest run --profile load-tolerant|just windowed-gate) '
 held_by() { grep -qE "$loaded_red" "$probe" && ! grep -E "$loaded_red" "$probe" | grep -qv " | quiet=$1\$"; }
 held_by_none_other() { ! grep -vE "$loaded_red" "$probe" | grep -qv ' | quiet=$'; }
 # What the gate exports for a track of gate g4, whose pid is this shell's.
-g4=(GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_ATTEST_ROOT="$integ/target/gate-logs/g4-attest")
+g4=(GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_RUN_DIR="$integ/target/gate-logs/runs/g4" GATE_ATTEST_ROOT="$integ/target/gate-logs/runs/g4/attest")
+mkdir -p "$integ/target/gate-logs/runs/g4"
 # Runs every track alone, in order.
 tracks_alone() {
   local t
@@ -290,14 +291,14 @@ part_integrate_red() {
 section "the integrate run with a red org_suite test"
 rc=0; in_stubs STUB_RED_NEXTEST=1 "$integrate" g3 "1 2" "$tip" >"$scratch/integrate-org.out" 2>&1 || rc=$?
 expect "exits 1 under its runner (got $rc)" [ "$rc" = 1 ]
-expect "names the step red with the classifier's exit 12" grep -qx 'RED STEP \[19\] extra-nextest: exit 12, log target/gate-logs/g3-step-19.log' "$scratch/integrate-org.out"
+expect "names the step red with the classifier's exit 12" grep -qx 'RED STEP \[19\] extra-nextest: exit 12, log .*/target/gate-logs/runs/g3-[^/]*/step-19\.log' "$scratch/integrate-org.out"
 expect "names the novel red" grep -qx 'EXTRA NEXTEST NOVEL RED' "$scratch/integrate-org.out"
 expect "names no candidate tip" [ -z "$(grep '^candidate tip' "$scratch/integrate-org.out")" ]
 
 section "the integrate run with one red step after gate-compile"
 rc=0; in_stubs STUB_RED=gate-arch "$integrate" g2 "1 2" "$tip" >"$scratch/integrate-red.out" 2>&1 || rc=$?
 expect "exits 1 (got $rc)" [ "$rc" = 1 ]
-expect "names the red step" grep -qx 'RED STEP \[7\] gate-arch: exit 1, log target/gate-logs/g2-step-7.log' "$scratch/integrate-red.out"
+expect "names the red step" grep -qx 'RED STEP \[7\] gate-arch: exit 1, log .*/target/gate-logs/runs/g2-[^/]*/step-7\.log' "$scratch/integrate-red.out"
 expect "names no other step red" [ "$(grep -c '^RED ' "$scratch/integrate-red.out")" = 1 ]
 expect "runs every other step to a green row" [ "$(rows_of g2 | grep -v ' 0$')" = "7 gate-arch 1" ]
 expect "writes one gate-steps row per step" [ "$(rows_of g2 | cut -d' ' -f1 | tr '\n' ' ')" = "$sorted_steps" ]
@@ -306,7 +307,7 @@ expect "names no candidate tip" [ -z "$(grep '^candidate tip' "$scratch/integrat
 section "the integrate run with a red cargo-free check"
 rc=0; in_stubs STUB_RED=cargo-free-checks "$integrate" g7 "1 2" "$tip" >"$scratch/integrate-cargo-free.out" 2>&1 || rc=$?
 expect "exits 1 (got $rc)" [ "$rc" = 1 ]
-expect "names the feature-map step red" grep -qx 'RED STEP \[9\] featuremap: exit 1, log target/gate-logs/g7-step-9.log' "$scratch/integrate-cargo-free.out"
+expect "names the feature-map step red" grep -qx 'RED STEP \[9\] featuremap: exit 1, log .*/target/gate-logs/runs/g7-[^/]*/step-9\.log' "$scratch/integrate-cargo-free.out"
 
 section "the integrate run in which one just call runs twice"
 rc=0; in_stubs STUB_RECALL=cargo-free-checks "$integrate" g10 "1 2" "$tip" >"$scratch/integrate-just-twice.out" 2>&1 || rc=$?

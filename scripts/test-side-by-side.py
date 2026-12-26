@@ -9,15 +9,18 @@ limit 1 and with a limit from 2 to 4. For each run:
 - one line gives the seconds of every check;
 - a check is red when its exit is not 0, when a signal ends it, when it passes its time limit, or when it exits 0 and its
   last line is not its verdict line;
+- so also when checks of an earlier run in the same folder live on and write their last line as the new ones end;
 - each log, and its place in the recipe's output, holds that check's whole output and no other's;
 - at most `limit` checks run at the same time, and never two of one row.
 EXAMPLES holds one case per behaviour, two checks that need each other to run, two red checks, and the check lines that
 bash can lose.
-A recipe that gets INT, TERM or HUP ends red, and no process of its checks is left.
+A recipe that gets INT, TERM or HUP ends red, and no process of its checks is left; so also when `ps` fails then, or when
+the output has no reader.
 """
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -54,10 +57,16 @@ SILENT = {"no output"}
 # How a check line can stand in a recipe so that bash does not see its red or does not run it.
 LOST = ["( {} ) || true", "if false; then {}; fi"]
 
+OLD_LAST_LINES = ["@ all good", "@ broke"]
+# (what the new check does, the last line of the old one)
+OLD_RUNS = [("green", "@ broke"), ("verdict line missing", "@ all good"), ("exit 1", "@ all good")]
+
 # Each stop lasts until the checks that ignore signals are killed, so the pairs are not crossed.
 STOPS = [("cargo-free-checks", "INT to the group", 1), ("cargo-free-checks", "TERM to just", 3),
          ("gate-arch", "TERM to just", 1), ("gate-arch", "INT to the group", 3),
          ("cargo-free-checks", "HUP to the helper", 2)]
+# (how many calls of `ps` in the recipe work before each one fails, whether the output has a reader)
+PS_FAILS = [(0, True), (1, True), (0, False)]
 
 
 def stand_in(name, behaviour, pause):
@@ -98,20 +107,67 @@ def check_line(name):
 
 
 class Run:
-    def __init__(self, scratch, recipe, checks, limit, form="{}", seconds=CHECK_SECONDS, extra=()):
+    def __init__(self, scratch, recipe, checks, limit, form="{}", seconds=CHECK_SECONDS, extra=(), old=None,
+                 ps_works=None, reader=True):
+        """`old`: check -> last line that this check of an earlier, killed run writes when the new check has written all.
+        `ps_works`, `reader`: as in PS_FAILS; None: every `ps` works."""
         self.dir = Path(tempfile.mkdtemp(dir=scratch))
-        for name, behaviour, pause in checks:
-            path = self.dir / name
-            path.write_text(stand_in(name, behaviour, pause))
-            path.chmod(0o755)
         (self.dir / "scripts").symlink_to(REPO / "scripts")
+        self.old = old or {}
+        if self.old:
+            self.start_old_run(recipe)
+        for name, behaviour, pause in checks:
+            if name in self.old:
+                self.put(f"{name}-new", stand_in(name, behaviour, pause))
+                self.put(name, f"#!/bin/bash\n./{name}-new; rc=$?\ntouch ended-{name}\n"
+                               f"until [ -e old-wrote-{name} ]; do sleep 0.01; done\nexit $rc\n")
+            else:
+                self.put(name, stand_in(name, behaviour, pause))
         (self.dir / "justfile").write_text(
             recipe_text(recipe, [*extra, form.format(check_line(checks[0][0]))] + [check_line(c[0]) for c in checks[1:]], seconds))
         env = {**os.environ, "HOLON_CHECKS_AT_ONCE": str(limit)}
+        if ps_works is not None:
+            (self.dir / "bin").mkdir()
+            self.put("bin/ps", f"#!/bin/sh\necho call >>'{self.dir}/ps-calls'\n"
+                               f"[ $(wc -l <'{self.dir}/ps-calls') -le {ps_works} ] || exit 1\nexec {shutil.which('ps')} \"$@\"\n")
+            env["PATH"] = f"{self.dir / 'bin'}:{env['PATH']}"
         self.out = self.dir / "out"
-        with open(self.out, "wb") as out:
+        if not reader:
+            read, write = os.pipe()
+            os.close(read)
+        with open(self.out, "wb") if reader else os.fdopen(write, "wb") as out:
             self.proc = subprocess.Popen(["just", recipe], cwd=self.dir, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                          stderr=subprocess.STDOUT, start_new_session=True)
+
+    def put(self, name, text):
+        """A new file each time: bash reads a running script from its file."""
+        path = self.dir / name
+        path.unlink(missing_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def start_old_run(self, recipe):
+        """Runs the recipe until each check has begun, then kills all of it but the checks."""
+        for name, last in self.old.items():
+            self.put(name, f"#!/bin/bash\necho $$ >>old-pids\nyes '{name} of the old run' | head -n 200\ntouch old-began-{name}\n"
+                           f"until [ -e ended-{name} ]; do sleep 0.01; done\necho '{last}'\ntouch old-wrote-{name}\n"
+                           f"while :; do echo '{last}'; sleep 0.01; done\n")
+        (self.dir / "justfile").write_text(recipe_text(recipe, [check_line(name) for name in self.old], 600))
+        old = subprocess.Popen(["just", recipe], cwd=self.dir, env={**os.environ, "HOLON_CHECKS_AT_ONCE": str(len(self.old))},
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + RUN_SECONDS
+        while not all((self.dir / f"old-began-{name}").exists() for name in self.old):
+            assert time.monotonic() < deadline and old.poll() is None, "the checks of the old run did not begin"
+            time.sleep(0.02)
+        os.killpg(old.pid, signal.SIGKILL)
+        old.wait()
+
+    def end_old_run(self):
+        """How many checks of the old run lived until now."""
+        lived = [int(pid) for pid in self.text("old-pids").split() if alive(pid)]
+        for pid in lived:
+            os.kill(pid, signal.SIGKILL)
+        return len(lived)
 
     def text(self, rel):
         path = self.dir / rel
@@ -155,13 +211,16 @@ def most_at_once(events, names):
     return most
 
 
-def problems(scratch, recipe, checks, limit, row=()):
-    """`row` names checks that must not run at the same time."""
-    run = Run(scratch, recipe, checks, limit, extra=["row " + " ".join(row)] if row else [])
+def problems(scratch, recipe, checks, limit, row=(), old=None):
+    """`row` names checks that must not run at the same time; `old` as in Run."""
+    run = Run(scratch, recipe, checks, limit, extra=["row " + " ".join(row)] if row else [], old=old)
     rc = run.wait(RUN_SECONDS)
+    old_lived = run.end_old_run()
     left = run.left()
     run.sweep()
     bad = []
+    if old_lived != len(run.old):
+        bad.append(f"{old_lived} checks of the old run lived until the end of the new one, want {len(run.old)}")
     if rc is None:
         return [f"the recipe did not end in {RUN_SECONDS} s; its last line: {run.text('out').splitlines()[-1:]}"]
     if left:
@@ -208,8 +267,8 @@ def lost_problems(scratch, recipe, form):
     return []
 
 
-def stop_problems(scratch, recipe, how, limit):
-    run = Run(scratch, recipe, [(name, "ignores signals", 0) for name in NAMES[:4]], limit, seconds=600)
+def stop_problems(scratch, recipe, how, limit, ps_works=None, reader=True):
+    run = Run(scratch, recipe, [(name, "ignores signals", 0) for name in NAMES[:4]], limit, seconds=600, ps_works=ps_works, reader=reader)
     started = time.monotonic()
     while run.text("events").count("end ") < limit and time.monotonic() - started < 20:
         time.sleep(0.05)
@@ -232,6 +291,10 @@ def stop_problems(scratch, recipe, how, limit):
         bad.append(f"exit {rc} after the stop")
     if left:
         bad.append(f"{len(left)} process(es) of the checks are left")
+    if ps_works is not None and not run.text("ps-calls"):
+        bad.append("the recipe called no `ps`")
+    if ps_works is not None and reader and not re.search(r"'ps'.* returned non-zero", run.text("out")):
+        bad.append(f"the error of `ps` is not printed: {run.text('out').splitlines()}")
     return bad
 
 
@@ -271,8 +334,10 @@ def draw(rng):
     kinds = [b for b in BEHAVIOURS if b != "hangs"]
     count = rng.randrange(1, 7)
     checks = [(name, rng.choice(kinds), round(rng.random() / 5, 2)) for name in rng.sample(NAMES, count)]
-    row = rng.sample([name for name, _, _ in checks], rng.randrange(count + 1))
-    return rng.choice(RECIPES), checks, rng.randrange(2, 5), row
+    names = [name for name, _, _ in checks]
+    row = rng.sample(names, rng.randrange(count + 1))
+    old = {name: rng.choice(OLD_LAST_LINES).replace("@", name) for name in names if rng.random() < 0.3}
+    return rng.choice(RECIPES), checks, rng.randrange(2, 5), row, old
 
 
 def main():
@@ -296,16 +361,23 @@ def main():
                    problems(scratch, recipe, [(name, "green", 0.3) for name in NAMES[:3]], 3, NAMES[:2]))
             report(f"{recipe}, two red checks around a green one, limit 3",
                    problems(scratch, recipe, [("ash", "exit 1", 0), ("birch", "green", 0), ("cedar", "exit 77", 0)], 3))
+            for behaviour, last in OLD_RUNS:
+                report(f"{recipe}, `{behaviour}` while the same check of an old run ends with `{last}`",
+                       problems(scratch, recipe, [("ash", behaviour, 0), ("birch", "green", 0)], 2, old={"ash": last.replace("@", "ash")}))
             for form in LOST:
                 report(f"{recipe}, `{form.format('check ...')}`", lost_problems(scratch, recipe, form))
         for recipe, how, limit in STOPS:
             report(f"{recipe}, {how}, limit {limit}", stop_problems(scratch, recipe, how, limit))
+        for ps_works, reader in PS_FAILS:
+            report(f"gate-arch, TERM to just, `ps` fails after {ps_works} calls, {'a' if reader else 'no'} reader of the output",
+                   stop_problems(scratch, "gate-arch", "TERM to just", 3, ps_works, reader))
         for seconds in [LONGEST_MODEL_CHECK, 1] + [draw_model_check_seconds(rng) for _ in range(4)]:
             report(f"model checks that take {seconds} s", long_check_problems(scratch, seconds))
         for _ in range(int(os.environ.get("CASES", "12"))):
-            recipe, checks, limit, row = draw(rng)
+            recipe, checks, limit, row, old = draw(rng)
             for at_once in (1, limit):
-                report(f"{recipe}, {checks}, row {row}, limit {at_once}", problems(scratch, recipe, checks, at_once, row))
+                report(f"{recipe}, {checks}, row {row}, old run {old}, limit {at_once}",
+                       problems(scratch, recipe, checks, at_once, row, old))
     print(f"test-side-by-side: {len(failures)} failure(s) (SEED={seed})")
     return 1 if failures else 0
 

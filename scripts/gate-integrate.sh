@@ -53,9 +53,9 @@ set -euo pipefail
 # Balanced by step time; the first track runs in the
 # gate's own slot. A step is <n>:<name>, its number in gate-steps.jsonl.
 TRACKS=(
-  "13:hand-authored 17:timing-gate-build 7:gate-arch 14:projector-lag-lock 5:check-dioxus-web-wasm 6:check-worker-wasm 8:arch-validate 9:featuremap 18:guests-verify"
+  "13:hand-authored 17:timing-gate-build 7:gate-arch 14:projector-lag-lock 5:check-dioxus-web-wasm 6:check-worker-wasm 8:arch-validate 18:guests-verify"
   "19:extra-nextest 15:windowed-gate"
-  "11:keystone-smoke 3:check-release-shape 4:check-frontend-wasm 12:loro-suite 10:analyze-arch 22:keystone-tour 24:test-blit-linuxfb-armv7"
+  "11:keystone-smoke 3:check-release-shape 4:check-frontend-wasm 12:loro-suite 10:analyze-arch 22:keystone-tour 24:test-blit-linuxfb-armv7 9:featuremap"
 )
 QUIET_TRACK=1
 read -ra STEPS <<<"${TRACKS[*]}"
@@ -71,12 +71,19 @@ step_command() {
   STEP_CMD=("$@")
 }
 if [ "${1:-}" = --steps ]; then step_names; exit; fi
+if [ -z "${GATE_RUN_DIR:-}" ]; then
+  case ${1:-} in
+    --track | --decide) ;;
+    rerun) [ "$#" -ne 4 ] || exec python3 "$(dirname "$0")/gate-run.py" start "$2" bash "$0" "$@" ;;
+    *) [ "$#" -ne 3 ] || exec python3 "$(dirname "$0")/gate-run.py" start "$1" bash "$0" "$@" ;;
+  esac
+fi
 if [ -z "${GATE_RECORD:-}" ] && [ "${1:-}" != --track ] && [ "${1:-}" != --decide ] && [ "${1:-}" != rerun ]; then
   if [ -n "${GATE_FULL:-}${GATE_SELECT:-}" ]; then export GATE_REUSE=; else export GATE_REUSE=1; fi
   [ "${GATE_SELECT:-}" = 1 ] || export GATE_FULL=1
   exec bash ~/.claude/skills/orchestrator/scripts/gate-step.sh run "$0" "$@"
 fi
-step_file() { echo "target/gate-logs/$GATE-step-$1.$2"; }
+step_file() { echo "$GATE_RUN_DIR/step-$1.$2"; }
 SLOT=~/.claude/skills/orchestrator/scripts/with-build-slot.sh
 # The hold names the gate's own pid, and every track names it as its holder
 # (HOLON_BUILD_QUIET_HOLDER), so no track of this gate is lowered.
@@ -138,7 +145,7 @@ gate_step() {
       echo "reuse: $name runs only the failed tests of $from${old:+ on tip $old}${modules:+ and the modules that read a changed register file: ${modules//$'\n'/, }}"
       [ "$name" != windowed-gate ] || set -- env WINDOWED_GATE_UNITS="$GATE_ONLY_IDS" "$@" ;;
   esac
-  FLOW_JOB_ID=${GATE_JOB_ID:-${FLOW_JOB_ID:-}} step "$n" "$name" env -u GATE_RECORD -u GATE_SELECTED -u GATE_CHANGED HOLON_JUST_RECORD_ARMED=1 TMPDIR="$GATE_STEP_TMP" "$@" || rc=$?
+  FLOW_JOB_ID=${GATE_JOB_ID:-${FLOW_JOB_ID:-}} step "$n" "$name" env -u GATE_RUN_DIR -u GATE_RECORD -u GATE_SELECTED -u GATE_CHANGED HOLON_JUST_RECORD_ARMED=1 TMPDIR="$GATE_STEP_TMP" "$@" || rc=$?
   mkdir -p "$ATTEST_STORE/${GATE_JOB_ID:-$GATE}"
   rm -rf "$ATTEST_STORE/${GATE_JOB_ID:-$GATE}/$name"
   cp -R "$GATE_ATTEST_DIR" "$ATTEST_STORE/${GATE_JOB_ID:-$GATE}/$name"
@@ -355,7 +362,7 @@ print(" ".join(f"{n}:{name}" for n, name in red))' "$ROWS" "$red_job")"
       n=${entry%%:*} name=${entry#*:} rc=0
       if [ "$name" = windowed-gate ]; then set -- env WINDOWED_GATE_UNITS="${ids[$name]}" just windowed-gate
       else set -- bash "$(dirname "$0")/gate-integrate-steps.sh" "$name"; fi
-      GATE_ONLY_IDS=${ids[$name]} step "$n" "$name" "$@" || rc=$?
+      GATE_ONLY_IDS=${ids[$name]} step "$n" "$name" env -u GATE_RUN_DIR "$@" || rc=$?
       [ "$first" != 0 ] || first=$rc
     done
     exit "$first"
@@ -373,8 +380,12 @@ tip=$3
 gate_env
 DISK_FLOOR_GIB=$(just --justfile "$(dirname "$0")/../justfile" --evaluate GATE_DISK_FLOOR_GIB)
 [ "$(df -g . | awk 'NR==2{print $4}')" -ge "$DISK_FLOOR_GIB" ] || { echo "DISK BELOW $DISK_FLOOR_GIB GiB"; exit 8; }
-: >"$HOLON_CARGO_RECORD"
-: >"$HOLON_JUST_RECORD"
+# A new file under the old name: gate-timing.sh and a rerun read it there, and an earlier run cannot write into it.
+: >"$GATE_RUN_DIR/cargo-calls.jsonl"
+: >"$GATE_RUN_DIR/just-calls.jsonl"
+ln -f "$GATE_RUN_DIR/cargo-calls.jsonl" "$HOLON_CARGO_RECORD"
+ln -f "$GATE_RUN_DIR/just-calls.jsonl" "$HOLON_JUST_RECORD"
+export HOLON_CARGO_RECORD=$GATE_RUN_DIR/cargo-calls.jsonl HOLON_JUST_RECORD=$GATE_RUN_DIR/just-calls.jsonl
 echo "gate-integrate.sh: $GATE (pid $$), tip $tip, cards: $GATE_CARDS"
 shape_env_header
 if [ "${GATE_REUSE:-}" = 1 ]; then echo "step reuse: on, from the rows of tip $tip in $ROWS and of its ancestors in $GATE that differ in register files only"
@@ -382,15 +393,13 @@ else echo "step reuse: off (GATE_FULL=1, GATE_SELECT=1 or no flow job log)"; fi
 
 python3 "$(dirname "$0")/target-gc.py" target --mark
 GATE_STEP_TMP=$(mktemp -d); export GATE_STEP_TMP
-GATE_ATTEST_ROOT=$PWD/target/gate-logs/$GATE-attest; export GATE_ATTEST_ROOT
-rm -rf "$GATE_ATTEST_ROOT"
+export GATE_ATTEST_ROOT=$GATE_RUN_DIR/attest
 trap 'rm -rf "$GATE_STEP_TMP"' EXIT
 # These always run: gate-compile writes the cargo record that gate-timing.sh checks.
 GATE_REUSE= gate_step 1 fmt cargo fmt --all -- --check
 GATE_REUSE= gate_step 20 deny just deny
 GATE_REUSE= gate_step 23 machete just machete
 GATE_REUSE= gate_step 2 gate-compile just gate-compile
-rm -f target/gate-logs/"$GATE"-step-*
 pids=()
 "$0" --track 0 & pids+=($!)
 for t in $(seq 1 $((${#TRACKS[@]} - 1))); do

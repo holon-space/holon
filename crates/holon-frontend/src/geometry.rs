@@ -532,6 +532,12 @@ pub fn block_bullet_id_for(target_id: &str) -> String {
     format!("block_bullet::{}", bare_target(target_id))
 }
 
+/// Canonical element-id for a task row's state toggle circle: its own box, so
+/// an alignment check can compare its middle with the row's first text line.
+pub fn block_task_toggle_id_for(target_id: &str) -> String {
+    format!("block_task_toggle::{}", bare_target(target_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

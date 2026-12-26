@@ -232,6 +232,7 @@ gate-keystone-tour	crates/holon-integration-tests/hand-authored-regressions/late
 gate-keystone-tour	crates/holon-integration-tests/hand-authored-regressions/latency-scale.jsonl
 gate-keystone-tour	docs/Testing/KeystoneKnownReds.md
 gate-keystone-tour	scripts/check-known-red-evidence.py
+gate-keystone-tour	scripts/check-target-leftovers.sh
 gate-keystone-tour	scripts/flow-checks/known_reds_table.py
 gate-keystone-tour	scripts/gate-failed-ids.py
 gate-keystone-tour	scripts/gate-integrate-steps.sh
@@ -254,3 +255,10 @@ target-gc	scripts/target-gc.py
 target-gc	scripts/test-target-gc.py
 known-reds-gating-seed	scripts/known-reds-property-checks.py
 known-reds-gating-seed	scripts/test-known-reds-property-checks.py
+gate-run	scripts/gate-run.py
+gate-run	scripts/test-gate-run.py
+gate-run-trouble	scripts/gate-run.py
+gate-run-trouble	scripts/test-gate-run-trouble.py
+gate-run-trouble	scripts/test-gate-run.py
+two-recipe-runs	scripts/side-by-side.py
+two-recipe-runs	scripts/test-two-recipe-runs.py

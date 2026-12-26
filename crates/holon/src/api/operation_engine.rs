@@ -576,6 +576,8 @@ fn stamp_params(
 /// Build the history events for one completed op — one per field delta, with
 /// provenance ids derived from `origin` via [`ProvenanceStamp`] so the stream
 /// and the block stamp never disagree. Pure and clock-free (unit-testable).
+/// A change of a block property gives no event, and neither does a write that
+/// leaves the value as it was.
 fn history_events_for(
     entity_name: &str,
     op_name: &str,
@@ -584,8 +586,15 @@ fn history_events_for(
     now_millis: i64,
 ) -> Vec<HistoryEvent> {
     let stamp = ProvenanceStamp::from_origin(origin, now_millis);
+    let columns = holon_api::schema::BLOCK.columns();
+    let is_property = |delta: &holon_core::FieldDelta| {
+        entity_name == holon_api::schema::block::RELATION
+            && delta.fingerprint == holon_core::DeltaFingerprint::Readable
+            && !columns.contains(&delta.field.as_str())
+    };
     changes
         .iter()
+        .filter(|delta| !is_property(delta) && delta.old_value != delta.new_value)
         .map(|delta| HistoryEvent {
             entity_name: entity_name.to_string(),
             block_id: delta.entity_id.clone(),
@@ -1427,8 +1436,8 @@ impl DispatchingOperationEngine {
     /// Whether a set of replayed field deltas PROVES the operation changed
     /// nothing: at least one delta was reported AND every reported delta is
     /// vacuous (`old_value == new_value`). An empty delta set is NOT provably
-    /// vacuous — property/edge writes report no column deltas yet are real
-    /// changes — so it conservatively reads as "changed" (single-writer safe).
+    /// vacuous — a write of an edge field can report none yet is a real change
+    /// — so it conservatively reads as "changed" (single-writer safe).
     /// Column set_field always reports a delta, so an identical-content write
     /// (the poison entry this classifier exists to catch) is provably vacuous.
     fn changes_are_vacuous(changes: &[FieldDelta]) -> bool {
@@ -3274,8 +3283,6 @@ impl DispatchingOperationEngine {
         };
         // A task-state change is a change even when the content constituent is
         // a no-op (`TODO ` on an empty block re-writes the same empty content).
-        // The provider reports property writes without a field delta, so the
-        // delta-only vacuity test would judge that gesture unundoable.
         let keyword_changed = prior_keyword != keyword;
         Ok(SourceWrite {
             content_params: constituent("content", &content),
@@ -5095,8 +5102,8 @@ impl OperationEngine for DispatchingOperationEngine {
             return Ok(UndoOutcome::StaleDropped { reason });
         }
 
-        // An op that reports no delta (a property write) can have changed
-        // something, whatever the other ops of its step report.
+        // An op that reports no delta (a write of an edge field) can have
+        // changed something, whatever the other ops of its step report.
         let mut vacuous = true;
         // Partial-failure discipline (Inc1): a composite entry replays N
         // inverses in order. On the FIRST failure, stop and fail loud naming
@@ -6614,21 +6621,26 @@ mod provenance_stamp_tests {
     #[test]
     fn history_events_carry_origin_and_deltas() {
         let changes = vec![
-            delta("A", "status", Value::String("postponed".into())),
-            delta("A", "count", Value::Integer(7)),
+            delta("A", "content", Value::String("postponed".into())),
+            delta("A", "task_state", Value::String("DONE".into())),
+            delta("A", "updated_at", Value::Integer(7)),
         ];
         let origin = OpOrigin::Rule {
             transition_id: "rule:postpone".into(),
         };
         let events = history_events_for("block", "set_field", &origin, &changes, 999);
 
-        assert_eq!(events.len(), 2, "one event per field delta");
+        assert_eq!(
+            events.len(),
+            2,
+            "one event per column delta, none for a property"
+        );
         assert_eq!(events[0].entity_name, "block");
         assert_eq!(events[0].block_id, "A");
         assert_eq!(events[0].op_name, "set_field");
         assert_eq!(events[0].origin, "rule");
         assert_eq!(events[0].transition_id.as_deref(), Some("rule:postpone"));
-        assert_eq!(events[0].field.as_deref(), Some("status"));
+        assert_eq!(events[0].field.as_deref(), Some("content"));
         assert_eq!(events[0].old_value.as_deref(), Some("null"));
         assert_eq!(events[0].new_value.as_deref(), Some("postponed"));
         assert_eq!(events[0].at_millis, 999);

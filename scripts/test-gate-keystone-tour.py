@@ -10,12 +10,19 @@ Run: `python3 scripts/test-gate-keystone-tour.py` (CASES=<n> draws n logs, defau
 - either way the classifier's output is in target/gate-logs/<gate>-tour-classify.txt.
 Fixed cases run first: a red tour that printed no panic, and one novel panic among known ones. A green tour, whatever
 log it printed, ends 0 with no classification.
+
+Two calls of one step, for each step of the script: the older call has printed half of its log when the newer one starts,
+and ends while the newer one still runs. Each ends with the exit, the output and the failed ids of the same call alone,
+and the names in target/gate-logs hold the log of the newer call. OVERLAPS=<n> draws n more pairs, default 12.
 """
+import difflib
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import known_reds_logs as logs
@@ -24,6 +31,17 @@ REPO = Path(__file__).resolve().parent.parent
 GATE = "g"
 NOTE = "keystone-tour: pass-with-note (known reds only)"
 STUB = '#!/bin/sh\nfor a; do [ "$a" != --evaluate ] || { echo stub; exit 0; }; done\ncat "$STUB_LOG"\nexit "$STUB_EXIT"\n'
+# Prints half of its log, says so, and prints the rest when it may go on.
+HALVES = """#!/bin/sh
+for a; do [ "$a" != --evaluate ] || { echo stub; exit 0; }; done
+half=$(($(wc -l <"$CALL_DIR/log") / 2))
+head -n "$half" "$CALL_DIR/log"
+: >"$CALL_DIR/half"
+until [ -e "$CALL_DIR/go" ] || [ ! -d "$CALL_DIR" ]; do sleep 0.05; done
+tail -n "+$((half + 1))" "$CALL_DIR/log"
+exit "$STUB_EXIT"
+"""
+LOG_OF_STEP = {"keystone-smoke": "smoke", "hand-authored": "hand", "extra-nextest": "extra", "keystone-tour": "tour"}
 RERUN_ID = "holon-integration-tests::integration keystone_tour::a::case_b"
 
 
@@ -75,6 +93,60 @@ def failures(root, name, text, known_only, rerun):
     return [] if (r.returncode, ids) == want and NOTE not in r.stdout else [f"want exit {want[0]}, ids {want[1]!r}, no note: {out}"]
 
 
+class Call:
+    """One call of a step whose stubbed command prints `text` and ends red."""
+
+    def __init__(self, root, step, name, text):
+        self.dir = root / name
+        self.dir.mkdir()
+        (self.dir / "log").write_text(text)
+        env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "CALL_DIR": str(self.dir), "STUB_EXIT": "101",
+               "GATE": GATE, "PBT_FEATURES": "stub", "GATE_IDS_FILE": str(self.dir / "ids"),
+               "HOLON_CARGO_RECORD": str(self.dir / "cargo-calls.jsonl")}
+        for name in ("GATE_ONLY_IDS", "GATE_STEP_ARGS"):
+            env.pop(name, None)
+        if step == "extra-nextest":  # it takes the ids from a junit file, which the stub does not write
+            del env["GATE_IDS_FILE"]
+        with open(self.dir / "out", "w") as out, open(self.dir / "err", "w") as err:
+            self.process = subprocess.Popen(["bash", "scripts/gate-integrate-steps.sh", step], cwd=root, env=env, stdout=out, stderr=err)
+        deadline = time.monotonic() + 60
+        while not (self.dir / "half").exists():
+            assert self.process.poll() is None and time.monotonic() < deadline, f"{step} did not start its command: {self.said()}"
+            time.sleep(0.01)
+
+    def said(self):
+        """Output and errors, without the folder of the tree, of the log and of the classifier's scratch files."""
+        folders = rf"{re.escape(str(self.dir.parent.resolve()))}/|{re.escape(str(self.dir.parent))}/|target/gate-logs/(?:runs/[^/\s]+/)?|/[^\s=]*/tmp\.\w+/"
+        return [re.sub(folders, "", (self.dir / name).read_text()) for name in ("out", "err")]
+
+    def end(self):
+        (self.dir / "go").touch()
+        code = self.process.wait(timeout=120)
+        ids = self.dir / "ids"
+        return "\n".join([f"exit {code}", *self.said(), ids.read_text() if ids.exists() else ""])
+
+
+def overlap_failures(fresh, step, older_text, newer_text):
+    def halves_tree():
+        root = fresh()
+        for tool in ("just", "cargo"):
+            (root / "bin" / tool).write_text(HALVES)
+            (root / "bin" / tool).chmod(0o755)
+        return root
+
+    alone = [Call(halves_tree(), step, "alone", text).end() for text in (older_text, newer_text)]
+    root = halves_tree()
+    older = Call(root, step, "older", older_text)
+    newer = Call(root, step, "newer", newer_text)
+    ends = [older.end(), newer.end()]
+    bad = [f"{step}: the {name} of two calls differs from the same call alone:\n"
+           + "\n".join(difflib.unified_diff(want.split("\n"), got.split("\n"), "alone", name, n=0, lineterm=""))
+           for name, want, got in zip(("older", "newer"), alone, ends) if want != got]
+    if (root / f"target/gate-logs/{GATE}-{LOG_OF_STEP[step]}.log").read_text() != newer_text:
+        bad.append(f"{step}: target/gate-logs does not hold the log of the newer call")
+    return bad
+
+
 def main():
     seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
     cases = int(os.environ.get("CASES", 40))
@@ -105,6 +177,13 @@ def main():
             r, ids = step(green_root, text, 0, False)
             if r.returncode != 0 or ids or (green_root / f"target/gate-logs/{GATE}-tour-classify.txt").exists():
                 bad.append(f"green tour printing {name}: exit {r.returncode}, ids {ids!r}\n{r.stdout}{r.stderr}")
+        reds = {name: text for name, text, _ in fixed}
+        for name in LOG_OF_STEP:
+            bad += overlap_failures(fresh, name, reds["one novel among known"], reds["known only"])
+            bad += overlap_failures(fresh, name, reds["known only"], reds["one novel among known"])
+        for _ in range(int(os.environ.get("OVERLAPS", 12))):
+            texts = [logs.render(logs.draw(rng), random.Random(rng.randrange(1 << 30)), interleave=False).text for _ in range(2)]
+            bad += overlap_failures(fresh, rng.choice(list(LOG_OF_STEP)), *texts)
     print("\n".join(bad))
     print(f"[gate-keystone-tour] {'FAIL' if bad else 'PASS'}: {len(bad)} failing case(s), seed {seed}")
     sys.exit(1 if bad else 0)

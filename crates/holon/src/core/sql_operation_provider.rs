@@ -3659,6 +3659,8 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 } else {
                     value.reject_quantity_cell(field)?;
                     value
+                        .with_canonical_json()
+                        .map_err(|e| format!("set_field('{field}'): no JSON document: {e}"))?
                 };
                 // Deferred: a removal has no SQL literal at all, and the
                 // `json_remove` branch below never asks for one.
@@ -3886,15 +3888,15 @@ impl OriginTaggedWrites for SqlOperationProvider {
                     );
                 }
 
-                // Inverse = set_field back to the pre-write value. Only COLUMN
-                // fields carry a staleness fingerprint: the reader reads
-                // columns only, so a `properties`-backed field (e.g.
-                // `task_state`) gets an empty precondition (single-writer safe)
-                // but still a real inverse. A `Value::REMOVED` old-value on a
+                // Inverse = set_field back to the pre-write value. Of the
+                // `properties`-backed fields the undo's state reader reads only
+                // a block's. A `Value::REMOVED` old-value on a
                 // property drives the inverse `json_remove`, restoring "absent"
                 // faithfully; a `Value::Null` old-value restores the stored
                 // null.
-                let changes = if self.write_schema.is_column(field) {
+                let changes = if self.write_schema.is_column(field)
+                    || self.entity_name == holon_api::schema::block::RELATION
+                {
                     vec![FieldDelta::new(
                         id.to_string(),
                         field.to_string(),

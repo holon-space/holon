@@ -13,6 +13,7 @@ pub mod clock_guard;
 pub mod database_stuck_guard;
 pub mod e2e_test_helpers;
 pub mod generic_provider_state;
+pub mod person_undo;
 
 pub use e2e_test_helpers::ChangeType;
 pub use e2e_test_helpers::E2ETestContext;

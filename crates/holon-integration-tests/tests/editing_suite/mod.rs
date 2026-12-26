@@ -13,3 +13,4 @@ mod split_block_content_pbt;
 mod split_undo_redo_reconcile;
 mod undo_cycle_task_state_coverage;
 mod undo_prod_session_wiring;
+mod undo_takes_back_own_step;
