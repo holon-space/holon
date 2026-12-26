@@ -1889,6 +1889,8 @@ fn the_reverse_leg_reaches_the_owner_under_the_owners_own_audience() {
 // ---------------------------------------------------------------------------
 
 use holon_integration_tests::pbt::composed::harness::ComposedSlice;
+use holon_integration_tests::pbt::known_reds::KnownReds;
+use holon_integration_tests::pbt::known_reds::draw_sample;
 use holon_integration_tests::pbt::reference_state::ReferenceState;
 use holon_integration_tests::pbt::sharing_state::RECEIVER_PRINCIPAL;
 use holon_integration_tests::pbt::transitions::E2ETransition;
@@ -1896,6 +1898,7 @@ use holon_integration_tests::pbt::transitions::ReceiverCreateBlock;
 use holon_integration_tests::pbt::transitions::ShareContainer;
 use holon_integration_tests::pbt::transitions::SyncNow;
 use holon_integration_tests::pbt::transitions::share_container::ROOT_SELECTOR;
+use holon_pbt_core::TransitionFactory;
 use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::composition::RunReport;
 use holon_pbt_core::invariant::InvariantResult;
@@ -3648,6 +3651,132 @@ fn share_end_chain(file: impl Fn(EntityUri) -> FileAtShareEnd) {
     assert_engaged_and_ok(&report, "inv-overlay-placement-local");
     assert_engaged_and_ok(&report, "inv-share-mount-carries-page-identity");
     <Sut as StateMachineTest>::check_invariants(&sut, &ref_state);
+}
+
+/// **Drawn: whatever both devices did before, the end of a share leaves the
+/// owner its page.** The composed property seldom draws an end, so these start
+/// with the share: a drawn page, drawn steps, the end with the file in the
+/// named state, drawn steps. One test for each state, because each case boots
+/// two sessions.
+#[test]
+fn a_drawn_share_ends_with_its_file_in_step() {
+    drawn_share_end(SHARE_END_STATES[0]);
+}
+
+#[test]
+fn a_drawn_share_ends_with_an_edit_the_watcher_saw() {
+    drawn_share_end(SHARE_END_STATES[1]);
+}
+
+#[test]
+fn a_drawn_share_ends_with_an_edit_no_watcher_saw() {
+    drawn_share_end(SHARE_END_STATES[2]);
+}
+
+fn drawn_share_end(file_state: &'static str) {
+    let cases = holon_integration_tests::pbt::composed::case_budget::composed_cases(
+        "drawn_share_end",
+        "PROPTEST_CASES",
+        2,
+        2,
+    );
+    let config = ProptestConfig {
+        cases,
+        max_shrink_iters: 20,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let known_reds = KnownReds::load().expect("the known-reds registry compiles");
+    let ends = std::cell::Cell::new(0);
+    let steps = std::cell::RefCell::new(BTreeMap::<&'static str, usize>::new());
+    let sample = draw_sample(
+        config.clone(),
+        &share_to_end(file_state),
+        &known_reds,
+        |(initial, transitions)| {
+            let names: Vec<_> = transitions.iter().map(|t| t.variant_name()).collect();
+            eprintln!("[draw] file {file_state}: {names:?}");
+            Sut::test_sequential(config.clone(), initial, transitions, None);
+            ends.set(ends.get() + 1);
+            for name in names {
+                *steps.borrow_mut().entry(name).or_default() += 1;
+            }
+        },
+    );
+    eprintln!(
+        "[reach] UnsharePage with its file {file_state}: {} completed end(s); steps of the \
+         completed cases: {:?}",
+        ends.get(),
+        steps.borrow()
+    );
+    eprint!("{}", sample.tally.disclose(cases));
+    if let Err(e) = sample.result {
+        panic!("{e}");
+    }
+    if let Err(breach) = sample.tally.check_floor(cases) {
+        panic!("{breach}");
+    }
+}
+
+/// A share of a drawn page, an outside line in it, up to three steps, the end
+/// of the share with its file in `file_state`, up to three steps.
+fn share_to_end(
+    file_state: &'static str,
+) -> impl Strategy<Value = (ReferenceState, Vec<E2ETransition>)> {
+    let initial = wide_e2e_ref();
+    let start = initial.clone();
+    prop::sample::select(initial.shareable_pages())
+        .prop_flat_map(move |page| {
+            let first = vec![
+                E2ETransition::SharePage(SharePage { page: page.clone() }),
+                outside_line_added(&page),
+            ];
+            let state = first.iter().fold(start.clone(), Machine::apply);
+            (0..4usize).prop_flat_map(move |n| drawn_steps(state.clone(), first.clone(), n))
+        })
+        .prop_flat_map(move |(state, steps)| {
+            <UnsharePage as TransitionFactory<ReferenceState>>::weighted_generator(&state)
+                .expect("the page is shared until the drawn end")
+                .1
+                .prop_filter("another state of the file", move |end| {
+                    share_end_state(&end.file) == file_state
+                })
+                .prop_map(move |end| {
+                    let end = E2ETransition::UnsharePage(end);
+                    let mut steps = steps.clone();
+                    let state = Machine::apply(state.clone(), &end);
+                    steps.push(end);
+                    (state, steps)
+                })
+        })
+        .prop_flat_map(|(state, steps)| {
+            (0..4usize).prop_flat_map(move |n| drawn_steps(state.clone(), steps.clone(), n))
+        })
+        .prop_map(move |(_, steps)| (initial.clone(), steps))
+}
+
+/// `n` more steps of the slice's own alphabet after `steps`, which led to
+/// `state`; the end of a share is not one of them.
+fn drawn_steps(
+    state: ReferenceState,
+    steps: Vec<E2ETransition>,
+    n: usize,
+) -> BoxedStrategy<(ReferenceState, Vec<E2ETransition>)> {
+    if n == 0 {
+        return Just((state, steps)).boxed();
+    }
+    let before = state.clone();
+    Machine::transitions(&state)
+        .prop_filter("a step the state permits, not an end", move |t| {
+            !matches!(t, E2ETransition::UnsharePage(_)) && Machine::preconditions(&before, t)
+        })
+        .prop_flat_map(move |t| {
+            let mut steps = steps.clone();
+            let next = Machine::apply(state.clone(), &t);
+            steps.push(t);
+            drawn_steps(next, steps, n - 1)
+        })
+        .boxed()
 }
 
 /// **Deleting the block a received page hangs under leaves the page's share.**
