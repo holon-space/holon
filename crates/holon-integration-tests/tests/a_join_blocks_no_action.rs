@@ -115,6 +115,9 @@ type Seen = Option<(String, Option<String>)>;
 /// Each block with its content, its task state and its parent.
 type Blocks = BTreeMap<String, (String, Option<String>, String)>;
 
+/// The full text of each org file, by its path in the vault.
+type Texts = BTreeMap<PathBuf, String>;
+
 /// The lines of each org file, by its path in the vault.
 type Files = BTreeMap<PathBuf, BTreeSet<String>>;
 
@@ -204,19 +207,42 @@ fn text(v: impl Into<String>) -> Value {
     Value::String(v.into())
 }
 
+/// The bytes to the joining device: how many may go, and how many went.
+struct Link {
+    may: watch::Sender<usize>,
+    went: watch::Sender<usize>,
+}
+
+impl Link {
+    fn open(&self) {
+        self.may.send_replace(usize::MAX);
+    }
+
+    /// Lets `bytes` go and holds the rest.
+    async fn carry(&self, bytes: usize) {
+        self.may.send_replace(bytes);
+        let mut went = self.went.subscribe();
+        let there = went.wait_for(|went| *went >= bytes);
+        let there = tokio::time::timeout(LIMIT, there).await;
+        there.expect("the copy sends so much").expect("the link");
+    }
+}
+
 /// Carries the packets between the two devices, from the moment it is opened.
-async fn held_link(owner: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+async fn held_link(owner: SocketAddr) -> (SocketAddr, Link) {
     let near = UdpSocket::bind("127.0.0.1:0").await.expect("near socket");
     let far = UdpSocket::bind("127.0.0.1:0").await.expect("far socket");
     let addr = near.local_addr().expect("near address");
-    let (open, mut opened) = watch::channel(false);
+    let (may, mut allowed) = watch::channel(0);
+    let went = watch::Sender::new(0);
+    let link = Link {
+        may,
+        went: went.clone(),
+    };
     tokio::spawn(async move {
-        if opened.wait_for(|open| *open).await.is_err() {
-            return;
-        }
         let (mut out, mut back) = (vec![0; 65_536], vec![0; 65_536]);
         let mut joiner = None;
-        loop {
+        while allowed.wait_for(|may| *may > *went.borrow()).await.is_ok() {
             // A send that fails is a lost packet, which QUIC sends again.
             tokio::select! {
                 Ok((n, from)) = near.recv_from(&mut out) => {
@@ -226,12 +252,13 @@ async fn held_link(owner: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
                 Ok((n, _)) = far.recv_from(&mut back) => {
                     if let Some(to) = joiner {
                         let _ = near.send_to(&back[..n], to).await;
+                        went.send_modify(|went| *went += n);
                     }
                 }
             }
         }
     });
-    (addr, open)
+    (addr, link)
 }
 
 struct Joiner {
@@ -240,11 +267,11 @@ struct Joiner {
     frontend: Arc<HeadlessFrontendComponent>,
 }
 
-/// Two devices with an invite over a held link: `open` lets the copy go on.
+/// Two devices with an invite over a held link.
 struct Rig {
     joiner: Joiner,
     invite: String,
-    open: watch::Sender<bool>,
+    link: Link,
     _devices: (ComposedSut, ComposedSut),
 }
 
@@ -258,18 +285,34 @@ impl Joiner {
     }
 
     async fn create(&self, id: &str, page: Option<&str>) {
-        let mut params = vec![
+        match page {
+            Some(page) => self.create_line(id, id, page, None).await,
+            None => self.create_page(id, None).await,
+        }
+    }
+
+    async fn create_page(&self, id: &str, above: Option<&str>) {
+        let above = above.map_or(EntityUri::no_parent().to_string(), uri);
+        let tags = Value::Array(vec![text(holon_api::PAGE_TAG)]);
+        let params = [("parent_id", text(above)), ("tags", tags)];
+        self.create_with(id, id, &params).await;
+    }
+
+    async fn create_line(&self, id: &str, content: &str, page: &str, after: Option<&str>) {
+        let mut params = vec![("parent_id", text(uri(page)))];
+        if let Some(after) = after {
+            params.push((holon_api::POSITION_AFTER_BLOCK_ID_PARAM, text(uri(after))));
+        }
+        self.create_with(id, content, &params).await;
+    }
+
+    async fn create_with(&self, id: &str, content: &str, place: &[(&str, Value)]) {
+        let params = [
             ("id", text(uri(id))),
-            ("content", text(id)),
+            ("content", text(content)),
             ("content_type", holon_api::ContentType::Text.into()),
         ];
-        match page {
-            Some(page) => params.push(("parent_id", text(uri(page)))),
-            None => {
-                params.push(("parent_id", text(EntityUri::no_parent().as_str())));
-                params.push(("tags", Value::Array(vec![text(holon_api::PAGE_TAG)])));
-            }
-        }
+        let params = [&params, place].concat();
         self.run("block", "create", &params).await.expect("create");
     }
 
@@ -380,15 +423,23 @@ impl Joiner {
         Some((content, state))
     }
 
-    async fn files(&self) -> Files {
+    async fn texts(&self) -> Texts {
         let root = self.frontend.org_root();
         let files = self.frontend.disk_org_contents().await;
         files
             .into_iter()
             .map(|(path, org)| {
                 let path = path.strip_prefix(root).expect("a file of the vault");
-                (path.into(), org.lines().map(str::to_string).collect())
+                (path.into(), org)
             })
+            .collect()
+    }
+
+    async fn files(&self) -> Files {
+        let texts = self.texts().await;
+        texts
+            .into_iter()
+            .map(|(path, org)| (path, org.lines().map(str::to_string).collect()))
             .collect()
     }
 
@@ -470,12 +521,28 @@ impl Joiner {
             .is_some()
     }
 
+    /// The folders that hold a copy of another device's store.
+    fn copies(&self) -> Vec<PathBuf> {
+        copies_in(self.store.storage_dir())
+    }
+
     fn paired(&self) -> bool {
         let dir = self.store.storage_dir();
         let record = pairing_swap::read_record(dir).expect("the pairing record");
         let marker = pairing_swap::read_marker(dir).expect("the pairing marker");
         record.is_some() && marker.is_none()
     }
+}
+
+fn copies_in(store_dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(store_dir).expect("the store's folder");
+    let paths = entries.map(|entry| entry.expect("an entry").path());
+    let is_copy = |path: &PathBuf| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let name = name.expect("a readable name");
+        name.starts_with(pairing_swap::STAGING_PREFIX)
+    };
+    paths.filter(is_copy).collect()
 }
 
 /// What a block holds after `actions`; every block starts as `(id, no state)`.
@@ -530,7 +597,7 @@ async fn fill_both_page(device: &Joiner, own_note: &str) {
 }
 
 /// An invite of `owner` over a held link.
-async fn held_invite(owner: &Joiner) -> (String, watch::Sender<bool>) {
+async fn held_invite(owner: &Joiner) -> (String, Link) {
     let offer = owner
         .session
         .execute_operation(
@@ -551,14 +618,14 @@ async fn held_invite(owner: &Joiner) -> (String, watch::Sender<bool>) {
         .find(|a| a.is_ipv4())
         .expect("the owner listens on IPv4")
         .port();
-    let (link, open) = held_link(([127, 0, 0, 1], port).into()).await;
+    let (addr, link) = held_link(([127, 0, 0, 1], port).into()).await;
     let mut wire = serde_json::to_value(invite).expect("the invite as JSON");
-    wire["containers"][0]["addr"]["addrs"] = serde_json::json!([{ "Ip": link.to_string() }]);
+    wire["containers"][0]["addr"]["addrs"] = serde_json::json!([{ "Ip": addr.to_string() }]);
     let invite = serde_json::from_value::<PairingInvite>(wire)
         .expect("the invite over the held link")
         .encode()
         .expect("encodes");
-    (invite, open)
+    (invite, link)
 }
 
 async fn rig() -> Rig {
@@ -567,11 +634,11 @@ async fn rig() -> Rig {
     let joiner = Joiner::of(devices.1.frontend.as_ref().expect("a frontend"));
     fill_joiner(&joiner).await;
     fill_owner(&owner).await;
-    let (invite, open) = held_invite(&owner).await;
+    let (invite, link) = held_invite(&owner).await;
     Rig {
         joiner,
         invite,
-        open,
+        link,
         _devices: devices,
     }
 }
@@ -620,13 +687,13 @@ impl Whole {
 
 async fn check(case: &Case) {
     let rig = rig().await;
-    let (joiner, open) = (&rig.joiner, &rig.open);
+    let (joiner, link) = (&rig.joiner, &rig.link);
     let join = joiner.join(&rig.invite);
 
     for (n, action) in case.actions.iter().enumerate() {
         if n == case.exchange_at {
             assert!(!joiner.ready(), "the copy was not held: {case:?}");
-            open.send_replace(true);
+            link.open();
             if case.settled {
                 joiner.settle().await;
             }
@@ -649,7 +716,7 @@ async fn check(case: &Case) {
         case.exchange_at < case.actions.len() || !joiner.ready(),
         "the copy was not held: {case:?}"
     );
-    open.send_replace(true);
+    link.open();
     joiner.settle().await;
     join.await
         .expect("the join's task")
@@ -801,8 +868,8 @@ impl Device {
 
     /// Copies the store of `owner`, up to the answer of the join.
     fn join(&self, owner: &Device) {
-        let (invite, open) = owner.run(held_invite(&owner.side));
-        open.send_replace(true);
+        let (invite, link) = owner.run(held_invite(&owner.side));
+        link.open();
         let join = self.run(async {
             let join = self.side.join(&invite);
             tokio::time::timeout(Duration::from_secs(60), join).await
@@ -946,12 +1013,18 @@ fn text_typed_between_the_copy_and_the_start_is_kept() {
     assert_none(joiner.differs_from(&whole).into_iter());
 }
 
-/// Two devices, and what they hold once the copy of the join is complete.
-fn copied() -> (Device, Device, Whole) {
+/// Two devices with text of their own, and what they hold.
+fn filled() -> (Device, Device, Whole) {
     let (owner, joiner) = (Device::new(), Device::new());
     owner.run(fill_owner(&owner.side));
     joiner.run(fill_joiner(&joiner.side));
     let whole = joiner.run(Whole::of(&joiner.side, &owner.side));
+    (owner, joiner, whole)
+}
+
+/// Two devices, and what they hold once the copy of the join is complete.
+fn copied() -> (Device, Device, Whole) {
+    let (owner, joiner, whole) = filled();
     joiner.join(&owner);
     (owner, joiner, whole)
 }
@@ -1027,8 +1100,8 @@ fn a_ready_copy_can_be_taken_back() {
     let (owner, joiner, whole) = copied();
     let withdrawn = owner.run(owner.side.run("device", "pair_cancel", &[]));
     withdrawn.expect("the first offer is withdrawn");
-    let (invite, open) = owner.run(held_invite(&owner.side));
-    open.send_replace(true);
+    let (invite, link) = owner.run(held_invite(&owner.side));
+    link.open();
     joiner.run(async {
         let write = [("capability", text("write"))];
         let offer = joiner.side.run("device", "pair_offer", &write).await;
@@ -1043,14 +1116,8 @@ fn a_ready_copy_can_be_taken_back() {
         cancel.expect("the cancel");
     });
 
-    let joiner = joiner.restart(|dir| async move {
-        let mut left = std::fs::read_dir(&dir).expect("the store's folder");
-        let is_copy = |name: std::ffi::OsString| {
-            let name = name.into_string().expect("a readable name");
-            name.starts_with(pairing_swap::STAGING_PREFIX)
-        };
-        assert!(!left.any(|entry| is_copy(entry.expect("an entry").file_name())));
-    });
+    let joiner =
+        joiner.restart(|dir| async move { assert_eq!(copies_in(&dir), [] as [PathBuf; 0]) });
     assert!(!joiner.side.paired(), "joined after the cancel");
     let (blocks, files) = &whole.own;
     assert_none(
@@ -1358,4 +1425,276 @@ fn a_page_file_that_is_no_text_holds_up_no_other_page() {
 #[test]
 fn a_page_file_that_the_format_refuses_holds_up_no_other_page() {
     a_page_file_that_cannot_be_read(Unreadable::TwoIds);
+}
+
+/// As [`filled`], and the owner has a line that no compression makes short, so
+/// most packets of a copy carry the document.
+fn filled_with_a_long_line() -> (Device, Device, Whole) {
+    let (owner, joiner, mut whole) = filled();
+    let parts = (1..5_000_u64).map(|n| n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let long: String = parts.map(|part| format!("{part:016x}")).collect();
+    let write = owner.run(owner.side.write(OWNER_NOTE, &long));
+    write.expect("the long line");
+    whole.change(OWNER_NOTE, &long);
+    (owner, joiner, whole)
+}
+
+/// Two devices whose join has half of the owner's document and gets no more.
+fn half_copied(owner: &Device, joiner: &Device) -> (Link, JoinHandle<anyhow::Result<()>>) {
+    let all = loro::ExportMode::all_updates();
+    let document = owner.document().with_read(|d| Ok(d.export(all)?.len()));
+    let half = document.expect("the owner's document") / 2;
+    let (invite, link) = owner.run(held_invite(&owner.side));
+    let join = joiner.run(async {
+        let join = joiner.side.join(&invite);
+        link.carry(half).await;
+        join
+    });
+    assert_eq!(joiner.side.copies().len(), 1, "no copy runs");
+    assert!(!joiner.side.ready() && !join.is_finished(), "not held");
+    (link, join)
+}
+
+/// The device is as it was before the join.
+fn assert_not_joined(joiner: &Device, whole: &Whole) {
+    assert_eq!(joiner.side.copies(), [] as [PathBuf; 0]);
+    assert!(!joiner.side.ready() && !joiner.side.paired(), "joined");
+    let (blocks, files) = &whole.own;
+    let wrong = joiner.run(joiner.side.differs_from(blocks, files));
+    assert_none(wrong.into_iter());
+}
+
+/// The same two devices, after a join that did not end well.
+fn joins_after_all(owner: &Device, joiner: Device, whole: &Whole) {
+    joiner.join(owner);
+    let joiner = joiner.restart(|_| async {});
+    assert!(joiner.side.paired(), "the next join is not joined");
+    assert_eq!(joiner.side.copies(), [] as [PathBuf; 0]);
+    assert_none(joiner.differs_from(whole).into_iter());
+}
+
+fn withdraw_offer(owner: &Device) {
+    let withdrawn = owner.run(owner.side.run("device", "pair_cancel", &[]));
+    withdrawn.expect("the offer is withdrawn");
+}
+
+/// One order of steps, nothing to draw: Holon stops in the middle of a copy.
+#[test]
+fn a_stop_in_the_middle_of_a_copy_leaves_the_device_as_it_was() {
+    let (owner, joiner, whole) = filled_with_a_long_line();
+    let _held = half_copied(&owner, &joiner);
+    let joiner = joiner.restart(|dir| async move {
+        assert_eq!(copies_in(&dir).len(), 1, "the stop left no copy");
+    });
+    assert_not_joined(&joiner, &whole);
+    withdraw_offer(&owner);
+    joins_after_all(&owner, joiner, &whole);
+}
+
+/// One order of steps, nothing to draw: the person cancels two joins of one
+/// session, each in the middle of its copy.
+#[test]
+fn a_cancel_in_the_middle_of_a_copy_leaves_the_device_as_it_was() {
+    let (owner, joiner, whole) = filled_with_a_long_line();
+    for _ in 0..2 {
+        let (_link, join) = half_copied(&owner, &joiner);
+        let end = joiner.run(async {
+            let cancel = joiner.side.run("device", "pair_cancel_join", &[]).await;
+            cancel.expect("the cancel");
+            tokio::time::timeout(LIMIT, join).await
+        });
+        let end = end.expect("the join ends").expect("the join's task");
+        assert_eq!(end.expect_err("joined").to_string(), "Cancelled");
+        assert_not_joined(&joiner, &whole);
+        withdraw_offer(&owner);
+    }
+    let joiner = joiner.restart(|_| async {});
+    assert_not_joined(&joiner, &whole);
+    joins_after_all(&owner, joiner, &whole);
+}
+
+/// What the person did to a line before the pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Kept,
+    Rewritten,
+    Deleted,
+}
+
+/// The pages of a device: the one that the other device has too, a page of its
+/// own, and a page under each.
+const PAGES: usize = 4;
+
+/// The page of place `n`, and the page above it.
+fn page(n: usize, device: &str) -> (String, Option<String>) {
+    match n {
+        0 => (BOTH_PAGE.to_string(), None),
+        1 => (format!("{device}-page"), None),
+        _ => {
+            let above = page(n - 2, device).0;
+            (format!("{device}-under-{above}"), Some(above))
+        }
+    }
+}
+
+/// What the person wrote on each page of a device. Each line but the first was
+/// put behind the first, so the page shows them in another order.
+type Pages = [Vec<Line>; PAGES];
+
+fn line_id(page: &str, device: &str, n: usize) -> String {
+    format!("{page}-line-{device}-{n}")
+}
+
+/// The page files after the join: on a page of both devices the lines of the
+/// owner come first.
+fn page_texts(devices: &[(&str, &Pages)]) -> Texts {
+    let mut texts = Texts::new();
+    for (device, pages) in devices {
+        for (n, lines) in pages.iter().enumerate() {
+            let (id, above) = page(n, device);
+            let path = Path::new(&above.unwrap_or_default()).join(format!("{id}.org"));
+            let org = texts.entry(path).or_insert(format!("#+ID: {id}\n"));
+            let shown = (0..lines.len()).take(1).chain((1..lines.len()).rev());
+            for n in shown {
+                let content = match lines[n] {
+                    Line::Kept => "a line",
+                    Line::Rewritten => "rewritten",
+                    Line::Deleted => continue,
+                };
+                let id = line_id(&id, device, n);
+                *org += &format!("* {content}\n:PROPERTIES:\n:ID: {id}\n:END:\n");
+            }
+        }
+    }
+    texts
+}
+
+impl Device {
+    fn texts(&self) -> Texts {
+        self.run(self.side.texts())
+    }
+
+    fn write_pages(&self, device: &str, pages: &Pages) {
+        let side = &self.side;
+        self.run(async {
+            for (n, lines) in pages.iter().enumerate() {
+                let (page, above) = page(n, device);
+                side.create_page(&page, above.as_deref()).await;
+                let first = line_id(&page, device, 0);
+                for n in 0..lines.len() {
+                    let id = line_id(&page, device, n);
+                    let after = (n > 0).then_some(first.as_str());
+                    side.create_line(&id, "a line", &page, after).await;
+                }
+                for (n, line) in lines.iter().enumerate() {
+                    let id = line_id(&page, device, n);
+                    match line {
+                        Line::Kept => {}
+                        Line::Rewritten => side.write(&id, "rewritten").await.expect("the edit"),
+                        Line::Deleted => {
+                            let id = [("id", text(uri(&id)))];
+                            side.run("block", "delete", &id).await.expect("the delete");
+                        }
+                    }
+                }
+                // Without a join too, a page written at once can lack its file.
+                side.write_back_settled().await;
+            }
+        });
+    }
+
+    /// Every page file is as `whole` says, to the byte, and stays so.
+    fn assert_texts(&self, whole: &Texts, when: &str) {
+        let end = std::time::Instant::now() + LIMIT;
+        while self.texts() != *whole && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.run(self.side.write_back_settled());
+        let now = self.texts();
+        let none = String::new();
+        let paths: BTreeSet<_> = now.keys().chain(whole.keys()).collect();
+        assert_none(paths.into_iter().filter_map(|path| {
+            let (has, wants) = (now.get(path), whole.get(path));
+            (has != wants).then(|| {
+                format!(
+                    "{when}: {} (there {}, expected {}) is\n{}, not\n{}",
+                    path.display(),
+                    has.is_some(),
+                    wants.is_some(),
+                    has.unwrap_or(&none),
+                    wants.unwrap_or(&none),
+                )
+            })
+        }));
+    }
+}
+
+/// Both devices write their pages, the one joins the other, and both start
+/// again.
+fn joined_page_files(owners: &Pages, joiners: &Pages) {
+    let (owner, joiner) = (Device::new(), Device::new());
+    // The pages that Holon writes itself.
+    owner.run(owner.side.write_back_settled());
+    let first = owner.texts();
+    joiner.assert_texts(&first, "a new device");
+    let with_first = |devices: &[(&str, &Pages)]| {
+        let mut texts = page_texts(devices);
+        texts.extend(first.clone());
+        texts
+    };
+    for (device, name, pages) in [(&owner, "owner", owners), (&joiner, "joiner", joiners)] {
+        device.write_pages(name, pages);
+        device.assert_texts(&with_first(&[(name, pages)]), &format!("{name} alone"));
+    }
+
+    let whole = with_first(&[("owner", owners), ("joiner", joiners)]);
+    joiner.join(&owner);
+    let joiner = joiner.restart(|_| async {});
+    assert!(joiner.side.paired(), "not joined");
+    joiner.assert_texts(&whole, "the joiner after the join");
+
+    for (to, from) in [(&owner, &joiner), (&joiner, &owner)] {
+        to.receive(from).expect("a round of the sync");
+    }
+    owner.assert_texts(&whole, "the owner after the sync");
+    joiner.assert_texts(&whole, "the joiner after the sync");
+
+    let again = |device: Device| device.restart(|_| async {});
+    again(owner).assert_texts(&whole, "the owner after its next start");
+    again(joiner).assert_texts(&whole, "the joiner after its next start");
+}
+
+#[test]
+fn a_join_keeps_every_line_of_every_page_file_fixed_case() {
+    use Line::*;
+    let pages = [
+        vec![Kept, Rewritten, Deleted, Kept],
+        vec![Kept, Kept, Deleted],
+        vec![Deleted, Kept, Rewritten],
+        vec![Rewritten, Kept],
+    ];
+    joined_page_files(&pages, &pages);
+}
+
+#[test]
+fn a_join_keeps_every_line_of_every_page_file() {
+    let line = proptest::sample::select(vec![Line::Kept, Line::Rewritten, Line::Deleted]);
+    // Without a join, a page whose lines are all deleted can keep them in its
+    // file, so no page is drawn that way.
+    let lines = proptest::collection::vec(line, 0..=4).prop_filter("a line stays", |lines| {
+        lines.is_empty() || lines.iter().any(|line| *line != Line::Deleted)
+    });
+    let pages = proptest::array::uniform4(lines);
+    proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 8,
+        // Each red file costs `LIMIT`.
+        max_shrink_iters: 0,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&(pages.clone(), pages), |(owners, joiners)| {
+        joined_page_files(&owners, &joiners);
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
 }
