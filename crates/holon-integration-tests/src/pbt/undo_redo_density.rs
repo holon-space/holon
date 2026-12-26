@@ -1,16 +1,9 @@
 //! Importance sampling for the undo→redo round trip.
 //!
-//! `inv-undo-redo-reference-heal` can only take a reading on a tick where a
-//! `Redo` re-minted a block. Under the default keystone weights that shape is
-//! effectively unreachable: `SplitBlock` alone carries weight 100 while
-//! `UndoLastMutation` 2 (100 right after a mutation) and `Redo` 2, and *any*
-//! mutation clears the redo stack. Measured on 2026-07-26: **zero** round trips
-//! across ~77 generated sequences (~1500 ticks) — the invariant was selected
-//! the whole time and measured nothing, which the engagement ledger cannot
-//! distinguish from real coverage.
-//!
-//! So a sweep that wants a rate has to bias the sampler toward the rare shape.
-//! This module is that knob, and nothing else:
+//! The per-tick reconcile (`composed/harness.rs`) checks that a redo gives a
+//! line back under its old id. Under the default weights that shape is rare:
+//! any mutation clears the redo stack. This module is the knob that biases the
+//! sampler toward it, and nothing else:
 //! `HOLON_PBT_UNDO_REDO_DENSITY=high` multiplies the generator weights of the
 //! three transitions the round trip needs — `UndoLastMutation`, `Redo`, and
 //! `PinBlock` (the only reference site reachable in the keystone that SURVIVES
@@ -23,10 +16,8 @@
 //! that pushed an undo snapshot (`undo_last_mutation.rs` `weighted_generator`),
 //! whatever this knob says.
 //!
-//! A rate measured under `high` is a CONDITIONAL rate — "given a round trip
-//! occurs, how often is a reference left dangling" — and must be reported as
-//! such. The unbiased sweeps measure the other half: how often the shape occurs
-//! at all.
+//! A rate measured under `high` is a CONDITIONAL rate and must be reported as
+//! such.
 
 /// Env var selecting the sampling bias. Unset = the production keystone
 /// distribution.

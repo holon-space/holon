@@ -48,7 +48,7 @@ impl<R: RefLifecycle + RefBlockTreeMut> TransitionFactory<R> for Redo {
     fn weighted_generator(state: &R) -> Validated<(u32, BoxedStrategy<Self>), Reason> {
         // Weight 2 by default (unchanged). `HOLON_PBT_UNDO_REDO_DENSITY=high`
         // biases it up so a measurement sweep can actually reach the undo->redo
-        // round trip `inv-undo-redo-reference-heal` reads — see
+        // round trip the per-tick reconcile checks — see
         // `crate::pbt::undo_redo_density`.
         Redo.preconditions(state)
             .map(|()| (crate::pbt::undo_redo_density::weight(2), Just(Redo).boxed()))

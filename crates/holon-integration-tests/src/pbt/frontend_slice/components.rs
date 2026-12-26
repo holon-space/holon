@@ -4565,9 +4565,9 @@ impl SutFocus for HeadlessFrontendComponent {
             // Fail loud: the SELECT already filters `block_id IS NOT NULL`, so a
             // missing cell here is a schema/decode defect, not data. Dropping
             // such a row (the previous `filter_map`) silently shrank the
-            // reference-integrity oracles that read this surface
-            // (`inv-focus-roots`, `inv-undo-redo-reference-heal`) — a swallowed
-            // error that makes them pass by seeing less.
+            // reference-integrity oracle that reads this surface
+            // (`inv-focus-roots`) — a swallowed error that makes it pass by
+            // seeing less.
             let region = Self::cell(r, "region").unwrap_or_else(|| {
                 panic!("navigation_history row has no `region` cell: {r:?}")
             });

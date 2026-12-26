@@ -496,7 +496,6 @@ impl ComposedSlice for FrontendNavigation {
         caps: &CapMap,
         _: &IdResolver,
         _: &crate::pbt::composed::harness::BurnedPairs,
-        _: &BTreeSet<EntityUri>,
         _: usize,
         _: &BTreeSet<EntityUri>,
         ref_state: &ReferenceState,

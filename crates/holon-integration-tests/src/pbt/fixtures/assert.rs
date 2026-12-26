@@ -402,9 +402,8 @@ async fn slash_menu_offers_caps(
 
 /// Parentage oracle. Reads the SAME write-side store snapshot the composed
 /// catalog's parentage invariants read (`SutBackend::block_raw_snapshot`, the
-/// source `inv-no-parent-cycles` and `inv-undo-redo-reference-heal` compare
-/// `parent_id` from), so a fixture assertion and an invariant can never
-/// disagree about what the store says.
+/// source `inv-no-parent-cycles` compares `parent_id` from), so a fixture
+/// assertion and an invariant can never disagree about what the store says.
 async fn parent_is_caps(
     caps: &CapMap,
     resolver: &IdResolver,

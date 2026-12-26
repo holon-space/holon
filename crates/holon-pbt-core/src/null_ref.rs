@@ -40,7 +40,6 @@ use crate::capabilities::RefSharedView;
 use crate::capabilities::RefTaskState;
 use crate::capabilities::RefToggle;
 use crate::capabilities::RefTypedEntities;
-use crate::capabilities::RefUndoRedoBurned;
 use crate::capabilities::RefViewSelection;
 use crate::capabilities::RefWatch;
 use crate::capabilities::WatchRow;
@@ -52,7 +51,7 @@ pub struct NullRef;
 /// The trait names `NullRef` answers for — the ref caps the classifier
 /// can host. Asserted by the classifier test so a newly registered ref
 /// capability cannot silently escape classification.
-pub const NULL_REF_CAPS: [&str; 27] = [
+pub const NULL_REF_CAPS: [&str; 26] = [
     "RefAdvice",
     "RefAudience",
     "RefBackend",
@@ -77,7 +76,6 @@ pub const NULL_REF_CAPS: [&str; 27] = [
     "RefTaskState",
     "RefToggle",
     "RefTypedEntities",
-    "RefUndoRedoBurned",
     "RefViewSelection",
     "RefWatch",
 ];
@@ -506,13 +504,6 @@ impl RefToggle for NullRef {
 }
 
 #[allow(unused_variables)]
-impl RefUndoRedoBurned for NullRef {
-    fn burned_block_ids(&self) -> BTreeSet<EntityUri> {
-        panic!("class-2: invariant read RefUndoRedoBurned::burned_block_ids")
-    }
-}
-
-#[allow(unused_variables)]
 impl RefViewSelection for NullRef {
     fn current_view(&self) -> String {
         panic!("class-2: invariant read RefViewSelection::current_view")
@@ -581,7 +572,6 @@ pub fn null_ref_caps() -> CapMap {
     caps.insert(nr.clone() as Arc<dyn RefTaskState>);
     caps.insert(nr.clone() as Arc<dyn RefToggle>);
     caps.insert(nr.clone() as Arc<dyn RefTypedEntities>);
-    caps.insert(nr.clone() as Arc<dyn RefUndoRedoBurned>);
     caps.insert(nr.clone() as Arc<dyn RefViewSelection>);
     caps.insert(nr as Arc<dyn RefWatch>);
     caps
@@ -614,7 +604,6 @@ pub fn null_ref_cap_ids() -> Vec<CapId> {
         CapId::of::<dyn RefTaskState>(),
         CapId::of::<dyn RefToggle>(),
         CapId::of::<dyn RefTypedEntities>(),
-        CapId::of::<dyn RefUndoRedoBurned>(),
         CapId::of::<dyn RefViewSelection>(),
         CapId::of::<dyn RefWatch>(),
     ]

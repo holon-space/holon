@@ -601,7 +601,6 @@ fn the_slice_invariants_are_selected_and_run() {
             &caps,
             &resolver,
             &Default::default(),
-            &Default::default(),
             0,
             &scaffold,
             &ref_state,

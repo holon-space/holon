@@ -115,7 +115,6 @@ pub mod twin_key_fields_agree;
 pub mod twin_key_one_sql_row;
 pub mod two_instance_convergence;
 pub mod two_writer_peer_writes_land;
-pub mod undo_redo_reference_heal;
 pub mod value_fn_provider_arg_variance_13;
 pub mod value_fn_provider_identity;
 pub mod viewmodel_decompiled_rows_match_query;

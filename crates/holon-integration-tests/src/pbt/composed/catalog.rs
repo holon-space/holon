@@ -327,15 +327,6 @@ fn central_invariants() -> Vec<Box<dyn CapInvariant>> {
         // edge fields profile conditions read. Needs `SutLoroUiRows`, which
         // every Loro draw supplies.
         invariants::loro_ui_rows_match_ref::wire(),
-        // Undo→redo referential round trip (observability, 2026-07-26): prod's
-        // redo re-executes the forward op and mints a FRESH id, so a block that
-        // comes back after an undo comes back with a NEW identity. Every
-        // reference written against the old identity must have been re-pointed,
-        // or it dangles forever. Gated on `RefUndoRedoBurned`, whose set the
-        // harness fills ONLY once the round trip completed — so a reference
-        // dangling after a bare undo (correct: the block is genuinely gone) is
-        // structurally never reported.
-        invariants::undo_redo_reference_heal::wire(),
         // Per-transition SQL/wall/RSS budget (`otel-testing`-gated, like its
         // body): needs the composed `ComposedBudget` cap (a span-metrics
         // provider that captured the transition + frozen oracle). Only the

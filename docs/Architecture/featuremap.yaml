@@ -158,14 +158,12 @@ areas:
       - feature: Undo
         what: Engine undo restores the pre-mutation block tree
         transitions: [UndoLastMutation]
-        invariants: [inv-undo-redo-reference-heal]
         ruled_by: "[0031](../adr/0031-native-transition-catalog-and-macro-reification.md)"
         mode_axes: Storage
         entry: "`crates/holon-core/src/undo.rs`, `crates/holon/src/core/operation_log.rs`"
       - feature: Redo
         what: Redo re-executes the forward op and gives the block back under its old id
         transitions: [Redo]
-        invariants: [inv-undo-redo-reference-heal]
         ruled_by: "[0031](../adr/0031-native-transition-catalog-and-macro-reification.md)"
         mode_axes: Storage
         entry: "`crates/holon/src/core/operation_log.rs`"

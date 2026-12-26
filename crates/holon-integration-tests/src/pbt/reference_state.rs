@@ -564,13 +564,6 @@ pub struct ReferenceState {
     /// `block_history` keeps rows for these after the block is gone.
     pub history_removed: BTreeSet<EntityUri>,
 
-    /// Undo→redo burned-id oracle (NOT model state proper): the real block ids
-    /// the harness reconcile retired because a `Redo` re-minted their block
-    /// under a fresh uuid. Populated by `run_report` alongside the C2 fields;
-    /// empty on a bare state and on every run without a completed round trip.
-    /// Read by `inv-undo-redo-reference-heal` through `RefUndoRedoBurned`.
-    pub undo_redo_burned_ids: BTreeSet<EntityUri>,
-
     /// Page paths (`/`-joined, root->leaf) a `RenamePage` has VACATED -- the
     /// temporal fuel for `CreatePageAtFreedPath`.
     ///
@@ -1497,7 +1490,6 @@ impl ReferenceState {
             history_ever_created: BTreeSet::new(),
             history_min_op_groups: 0,
             history_removed: BTreeSet::new(),
-            undo_redo_burned_ids: BTreeSet::new(),
             renamed_away_page_paths: Vec::new(),
             typed_entities: {
                 // Seed the types the app registers at boot (the registry's

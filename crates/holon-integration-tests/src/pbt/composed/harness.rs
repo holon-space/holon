@@ -550,7 +550,6 @@ pub trait ComposedSlice: 'static {
         caps: &CapMap,
         resolver: &IdResolver,
         burned: &BurnedPairs,
-        redo_burned: &BTreeSet<EntityUri>,
         unheld_history: usize,
         scaffold_ids: &BTreeSet<EntityUri>,
         ref_state: &ReferenceState,
@@ -561,7 +560,6 @@ pub trait ComposedSlice: 'static {
             caps,
             resolver,
             burned,
-            redo_burned,
             unheld_history,
             scaffold_ids,
             ref_state,
@@ -579,7 +577,6 @@ async fn catalog_report(
     caps: &CapMap,
     resolver: &IdResolver,
     burned: &BurnedPairs,
-    redo_burned: &BTreeSet<EntityUri>,
     unheld_history: usize,
     scaffold_ids: &BTreeSet<EntityUri>,
     ref_state: &ReferenceState,
@@ -601,11 +598,6 @@ async fn catalog_report(
             .cloned()
             .collect();
         inner.history_min_op_groups = ui_create_count(&map, burned) - unheld_history;
-        // Undo→redo round-trip oracle: the real ids a `Redo` re-minted away
-        // from — the REDO-GATED set, not the cumulative existence-divergence
-        // one. `inv-undo-redo-reference-heal` asserts no SUT reference site
-        // still points at one.
-        inner.undo_redo_burned_ids = redo_burned.clone();
     }
     // Freeze the budget window for `inv-sql-budget` (if a span-metrics provider
     // is wired): everything up to this check is the transition's cost; the
@@ -808,8 +800,7 @@ pub type SettleHook = Box<dyn Fn() + Send>;
 pub type UiPump = std::rc::Rc<dyn Fn()>;
 
 /// Synthetic→real pairs the reconcile map once held and the SUT has since
-/// destroyed (`UndoLastMutation` deletes the real block; a later `Redo`
-/// re-creates it under a FRESH uuid — prod burns block ids). The live resolver
+/// destroyed while the oracle still holds the synthetic. The live resolver
 /// must re-point the synthetic at the new uuid, but the burned uuid still owns
 /// its `block_history` rows, so it stays here as the append-only half of the
 /// C2 provenance oracle (`history_ever_created` / `history_min_op_groups`).
@@ -894,16 +885,6 @@ pub struct ComposedSut<S: ComposedSlice> {
     handle: S::Handle,
     resolver: IdResolver,
     burned: BurnedPairs,
-    /// The REDO-GATED subset of [`Self::burned`]: real ids retired by the
-    /// reconcile on a tick whose transition was a `Redo`. `burned` itself uses
-    /// an EXISTENCE-DIVERGENCE predicate (SUT lost the real id while the oracle
-    /// holds the synthetic), which a redo satisfies but is not exclusive to —
-    /// `pop_undo_to_redo` → `rematerialize_file_ingested_docs` can re-add a
-    /// doc-root page on a BARE undo and satisfy it too. Gating on the
-    /// transition makes "a completed undo→redo round trip" the literal
-    /// population rule for `inv-undo-redo-reference-heal`, instead of something
-    /// inferred from a set difference.
-    redo_burned: BTreeSet<EntityUri>,
     scaffold_ids: BTreeSet<EntityUri>,
     /// Ids in the SUT store authored by a writer the reference model does not
     /// model — see [`ComposedSlice::foreign_ids`]. Accumulated (never
@@ -1026,7 +1007,6 @@ impl<S: ComposedSlice> ComposedSut<S> {
             handle,
             resolver,
             burned: BurnedPairs::new(),
-            redo_burned: BTreeSet::new(),
             scaffold_ids,
             foreign_ids: BTreeSet::new(),
             failed_create_synthetics: BTreeSet::new(),
@@ -1269,20 +1249,14 @@ impl<S: ComposedSlice> ComposedSut<S> {
         // E2ESut keys its split-only mapping off — widening it there would make
         // E2ESut mis-treat doc-uris as splits).
         let mut map = sut.resolver.lock().expect("resolver lock");
-        // Resolver staleness across undo→redo. `UndoLastMutation` DELETES the
-        // real block a synthetic maps to; `Redo` then re-creates it under a
-        // FRESH uuid (prod burns block ids across undo — see
-        // `ReferenceState::pop_undo_to_redo`) while the oracle's redo snapshot
-        // restores the SAME synthetic label. Retire exactly the pairs that are
-        // BOTH live on the oracle side (the synthetic is a block the oracle
-        // currently holds) and dead on the SUT side (its uuid is gone) — those
-        // must re-pair below. A pair whose synthetic the oracle no longer holds
-        // is NOT retired: a deleted block's mapping is still needed to
-        // resolve oracle references that outlive it (e.g.
-        // `navigation_history`). The retired pair moves to `burned`, which
-        // still feeds the C2 provenance oracle — the dead uuid owns real
-        // `block_history` rows. Observed counterexample: [SplitBlock(c1,0),
-        // UndoLastMutation, Redo] — `tests/split_undo_redo_reconcile.rs`.
+        // Retire exactly the pairs that are BOTH live on the oracle side (the
+        // synthetic is a block the oracle currently holds) and dead on the SUT
+        // side (its uuid is gone) — those must re-pair below. A pair whose
+        // synthetic the oracle no longer holds is NOT retired: a deleted
+        // block's mapping is still needed to resolve oracle references that
+        // outlive it (e.g. `navigation_history`). The retired pair moves to
+        // `burned`, which still feeds the C2 provenance oracle — the dead uuid
+        // owns real `block_history` rows.
         let retired: Vec<(EntityUri, EntityUri)> = map
             .iter()
             .filter(|(syn, real)| {
@@ -1293,13 +1267,12 @@ impl<S: ComposedSlice> ComposedSut<S> {
         for (syn, _) in &retired {
             map.remove(syn);
         }
-        // `action` is the transition's Debug head (`Redo(Redo)` -> "Redo"), the
-        // discriminator the redo gate needs without constraining
-        // `S::Transition`.
-        if is_redo {
-            sut.redo_burned
-                .extend(retired.iter().map(|(_, real)| real.clone()));
-        }
+        // Links, pins and the page file name the line by its id.
+        assert!(
+            !is_redo || retired.is_empty(),
+            "a redo gives the same line back, under the id it had before the undo; gone from \
+             block_raw while the oracle holds them: {retired:?}"
+        );
         sut.burned.extend(retired.clone());
         // Born-equal doc pages: `WriteOrgFile` pins the oracle's
         // `block:ref-doc-N` into the file via `#+ID:`, so the SUT ingests the
@@ -1457,7 +1430,6 @@ impl<S: ComposedSlice> ComposedSut<S> {
             handle,
             resolver,
             burned,
-            redo_burned,
             scaffold_ids,
             foreign_ids,
             failed_create_synthetics,
@@ -1547,7 +1519,6 @@ impl<S: ComposedSlice> ComposedSut<S> {
             handle,
             resolver,
             burned,
-            redo_burned,
             scaffold_ids,
             foreign_ids,
             failed_create_synthetics,
@@ -1610,7 +1581,6 @@ impl<S: ComposedSlice> ComposedSut<S> {
             handle,
             resolver,
             burned: BurnedPairs::new(),
-            redo_burned: BTreeSet::new(),
             scaffold_ids,
             foreign_ids: BTreeSet::new(),
             failed_create_synthetics: BTreeSet::new(),
@@ -1698,7 +1668,6 @@ impl<S: ComposedSlice> ComposedSut<S> {
             &self.caps,
             &self.resolver,
             &self.burned,
-            &self.redo_burned,
             self.unheld_history.by_current_database,
             &unmodeled,
             ref_state,
@@ -1978,7 +1947,6 @@ impl ComposedSut<super::wide_e2e::WideE2E> {
                 &sut.caps,
                 &sut.resolver,
                 &sut.burned,
-                &sut.redo_burned,
                 sut.unheld_history.by_current_database,
                 unmodeled,
                 ref_state,
@@ -2015,7 +1983,6 @@ impl ComposedSut<super::wide_e2e::WideE2E> {
             &self.caps,
             &self.resolver,
             &self.burned,
-            &self.redo_burned,
             self.unheld_history.by_current_database,
             &self.unmodeled_ids(),
             ref_state,
@@ -2123,7 +2090,6 @@ impl<S: ComposedSlice> StateMachineTest for ComposedSut<S> {
                 &sut.caps,
                 &sut.resolver,
                 &sut.burned,
-                &sut.redo_burned,
                 sut.unheld_history.by_current_database,
                 unmodeled,
                 ref_state,

@@ -36,7 +36,7 @@ The one-page answer to *"which features could this change impact?"*. Rows are us
 | **Ruled by** | An ADR under [`docs/adr/`](../adr/), or an invariant number from [Model.md](Model.md). |
 | **Mode axes** | Which of [Model.md](Model.md)'s four orthogonal axes the feature's behaviour varies on: **Storage** (Loro store on/off), **File adapter** (org/none), **Merge fidelity** (op-CRDT / base-3-way / LWW), **Transport** (iroh P2P on/off). `—` means the feature behaves the same everywhere. *Headless vs windowed* is a test-slice axis, not a product mode; it is called out in prose where it matters. |
 
-The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 131 transitions; the repo declares 108 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
+The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 131 transitions; the repo declares 107 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
 
 ---
 
@@ -51,8 +51,8 @@ The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-inte
 | Indent / outdent | Chords reparenting a block among its siblings | `Indent`, `Outdent`; `inv-no-parent-cycles`, `inv-no-orphan-blocks` | [0005](../adr/0005-children-as-ordered-list.md) — `sort_key` is an adapter detail | Storage | `crates/holon-core/src/traits.rs` |
 | Reorder (chord + drag) | Alt+Up/Down and pointer drag move a block among siblings | `MoveUp`, `MoveDown`, `DragDropBlock`; `inv-birth-contract-satisfied` | Model.md inv 2, 3 — the consolidator mints every fractional index; intent carries `after_sibling`, never an order key | Storage (Loro-fi vs `gen_key_between`) | `crates/holon-loro/src/loro_block_operations.rs` |
 | Structural ops as commit points | Pending editor text flushes through the merge path before a structural op runs | `Indent`, `Outdent`, `SplitBlock`; all preceded by the flush | Model.md inv 8 | Merge fidelity | [UI.md](UI.md) |
-| Undo | Engine undo restores the pre-mutation block tree | `UndoLastMutation`; `inv-undo-redo-reference-heal` | [0031](../adr/0031-native-transition-catalog-and-macro-reification.md) | Storage | `crates/holon-core/src/undo.rs`, `crates/holon/src/core/operation_log.rs` |
-| Redo | Redo re-executes the forward op and gives the block back under its old id | `Redo`; `inv-undo-redo-reference-heal` | [0031](../adr/0031-native-transition-catalog-and-macro-reification.md) | Storage | `crates/holon/src/core/operation_log.rs` |
+| Undo | Engine undo restores the pre-mutation block tree | `UndoLastMutation` | [0031](../adr/0031-native-transition-catalog-and-macro-reification.md) | Storage | `crates/holon-core/src/undo.rs`, `crates/holon/src/core/operation_log.rs` |
+| Redo | Redo re-executes the forward op and gives the block back under its old id | `Redo` | [0031](../adr/0031-native-transition-catalog-and-macro-reification.md) | Storage | `crates/holon/src/core/operation_log.rs` |
 | Slash commands | Slash-menu keystroke sequence resolving to a command | `TriggerSlashCommand`; `inv-viewmodel-editable-text-triggers` | [0024](../adr/0024-unified-action-execution.md) | — | `crates/holon-frontend/src/popup_menu.rs` |
 | Templates | A canned inline template instantiates into real blocks | `InstantiateTemplate` | [0024](../adr/0024-unified-action-execution.md) | — | `crates/holon-frontend/src/popup_menu.rs` |
 
