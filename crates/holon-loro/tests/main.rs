@@ -7,6 +7,7 @@ mod compacted_peer_receives_concurrent_edits;
 mod delete_takes_every_node_pbt;
 #[cfg(unix)]
 mod device_key_account_pbt;
+mod device_list_pbt;
 mod ending_a_share_is_warned_of;
 mod field_write_cost;
 mod incremental_reader_agrees_pbt;

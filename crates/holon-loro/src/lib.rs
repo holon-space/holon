@@ -64,6 +64,11 @@ pub mod foreign_root;
     feature = "iroh-sync",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub mod fleet_roster;
 #[cfg(test)]
 mod import_atomicity_probe;
 #[cfg(all(
