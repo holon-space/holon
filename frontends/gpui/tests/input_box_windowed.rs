@@ -10,12 +10,15 @@
 //! `builders::render` pipeline: click the box to focus it, type, press Enter,
 //! and observe what reached `BuilderServices::dispatch_intent_awaitable`.
 //!
+//! The app's root is not mounted: no test here is about a key that it takes.
+//!
 //! The properties under test:
 //!   1. submit fires the wired op with the draft text bound to `modified_param`
 //!   2. a successful dispatch leaves the box empty
 //!   3. a failed dispatch gives the text back — the user never loses typed text
 //!   4. what is typed while a send is on its way stays what it is, whatever the
-//!      answer (`typed_text_outlives_every_answer`)
+//!      answer, and "Put back" adds the message to it
+//!      (`typed_text_outlives_every_answer`)
 //!
 //! Run: cargo test -p holon-gpui --features pbt --test
 //! main input_box_windowed:: -- --test-threads=1
@@ -1113,6 +1116,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => Just(Step::Type("ok".to_string())),
         2 => Just(Step::Compose),
         1 => (1..=200usize).prop_map(Step::Lines),
+        1 => (1..=7usize).prop_map(Step::Lines),
         1 => (200..=3000usize).prop_map(Step::LongLine),
         1 => (2..=8usize).prop_map(Step::Paragraphs),
         2 => Just(Step::Delete),
@@ -1148,19 +1152,72 @@ fn elsewhere() -> impl Strategy<Value = Vec<Step>> {
     prop_oneof![up, away, composing].prop_map(|then| [vec![Step::Type("ok".into())], then].concat())
 }
 
-/// Single steps, and whole sends with one step before the answer.
+/// A refused message goes back to what the person typed during the send and
+/// after the answer, or to the empty box when they sent that too. Then the
+/// person goes on typing.
+fn put_back() -> impl Strategy<Value = Vec<Step>> {
+    let typed = || {
+        prop_oneof![
+            3 => prop::collection::vec(extended_char(), 1..=3)
+                .prop_map(|chars| Step::Type(chars.into_iter().collect())),
+            1 => (1..=20usize).prop_map(Step::Lines),
+        ]
+    };
+    let maybe = move || prop::option::weighted(0.7, typed());
+    (
+        typed(),
+        maybe(),
+        prop_oneof![4 => maybe(), 1 => Just(Some(Step::Enter))],
+        0..4usize,
+        maybe(),
+        prop::option::of(Just(Step::Enter)),
+    )
+        .prop_map(|(before, during, after, button, later, enter)| {
+            [before, Step::Enter]
+                .into_iter()
+                .chain(during)
+                .chain([Step::Answer(Answer::Refused)])
+                .chain(after)
+                .chain([Step::PutBack(button)])
+                .chain(later)
+                .chain(enter)
+                .collect()
+        })
+}
+
+/// The situations that the other parts seldom reach, from a box without a past.
+fn opening() -> impl Strategy<Value = Vec<Step>> {
+    let sent = |then: Vec<Step>| [vec![Step::Type("ok".into()), Step::Enter], then].concat();
+    let lines = prop_oneof![1 => Just(6), 2 => 7..=200usize];
+    let read = (lines, answer()).prop_map(|(n, answer)| {
+        vec![
+            Step::Lines(n),
+            Step::Enter,
+            Step::Read,
+            Step::Answer(answer),
+        ]
+    });
+    let away = (prop::option::of(answer()), answer())
+        .prop_map(move |(without, after)| sent(vec![Step::Away(without), Step::Answer(after)]));
+    let blurred = Just(sent(vec![Step::Blurred(Answer::Refused)]));
+    prop_oneof![5 => put_back(), 5 => read, 4 => away, 1 => blurred]
+}
+
+/// An opening, then single steps, and whole sends with one step before the
+/// answer.
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let send = (step(), answer())
         .prop_map(|(during, answer)| vec![Step::Enter, during, Step::Answer(answer)]);
-    prop::collection::vec(
+    let parts = prop::collection::vec(
         prop_oneof![
             8 => step().prop_map(|s| vec![s]),
             4 => send,
+            2 => put_back(),
             1 => elsewhere()
         ],
         6..24,
-    )
-    .prop_map(|parts| parts.concat())
+    );
+    (opening(), parts).prop_map(|(opening, parts)| [opening, parts.concat()].concat())
 }
 
 /// The fixed sequences, run before the drawn ones.
@@ -1292,6 +1349,23 @@ fn static_examples() -> Vec<(&'static str, Vec<Step>)> {
             "a message of one long line comes back",
             vec![LongLine(1500), Enter, Answer(Refused), text("B")],
         ),
+        (
+            "put back adds the message to what was typed during and after the send",
+            vec![
+                Lines(3),
+                Enter,
+                text("b"),
+                Answer(Refused),
+                Lines(2),
+                PutBack(0),
+                text("d"),
+                Enter,
+            ],
+        ),
+        (
+            "six lines on their way are whole, a seventh scrolls",
+            vec![Lines(6), Enter, Answer(Proven), Lines(7), Enter],
+        ),
     ]
 }
 
@@ -1319,14 +1393,18 @@ struct Model {
     ids: usize,
     /// Every letter that was typed and that no act of the person took away.
     letters: Vec<char>,
+    /// The box holds letters typed since the last send while it was on its way.
     typed_during_send: bool,
+    /// The box holds letters typed since the answer to the last send.
+    typed_after_answer: bool,
+    put_back_to_text: bool,
     view_built_during_send: bool,
 }
 
 /// How often the drawn cases reach each situation of interest.
 type Counts = BTreeMap<&'static str, usize>;
 
-const SITUATIONS: [&str; 27] = [
+const SITUATIONS: [&str; 32] = [
     "letters during a send, then proven",
     "letters during a send, then unproven",
     "letters during a send, then refused",
@@ -1340,6 +1418,10 @@ const SITUATIONS: [&str; 27] = [
     "send while an unconfirmed text is in the strip",
     "put back with an empty box",
     "put back with a full box",
+    "put back to text typed during the send",
+    "put back to text typed after the answer",
+    "put back to text typed during the send and after the answer",
+    "letters after a put back to text",
     "retry of a refused text",
     "send of an edited refused text",
     "send with the button",
@@ -1350,6 +1432,7 @@ const SITUATIONS: [&str; 27] = [
     "a strip in a window under 600 px",
     "a long strip is read to its end",
     "more strips than fit",
+    "six lines in a strip, whole",
     "caret in a text longer than the box",
     "answer while the caret is scrolled away",
     "a text comes back while the focus is elsewhere",
@@ -1365,11 +1448,17 @@ impl Model {
         }
     }
 
-    fn type_text(&mut self, text: &str) {
+    fn type_text(&mut self, text: &str, counts: &mut Counts) {
         self.end_composition();
+        if self.put_back_to_text {
+            *counts
+                .entry("letters after a put back to text")
+                .or_default() += 1;
+        }
         self.boxed.push_str(text);
         self.letters.extend(text.chars().filter(|c| *c != '\n'));
         self.typed_during_send |= self.on_its_way.is_some();
+        self.typed_after_answer |= self.on_its_way.is_none();
     }
 
     fn compose(&mut self) {
@@ -1427,6 +1516,8 @@ impl Model {
         self.sent.push(message.clone());
         self.on_its_way = Some(message);
         self.typed_during_send = false;
+        self.typed_after_answer = false;
+        self.put_back_to_text = false;
         self.view_built_during_send = false;
     }
 
@@ -1464,9 +1555,9 @@ impl Model {
         }
     }
 
-    /// The index among the refused entries and the entry itself, or `None`
-    /// when nothing is refused.
-    fn put_back(&mut self, n: usize, counts: &mut Counts) -> Option<usize> {
+    /// The index among the refused entries and the text of that message, or
+    /// `None` when nothing is refused. `box_after_put_back` follows.
+    fn put_back(&mut self, n: usize, counts: &mut Counts) -> Option<(usize, String)> {
         let mut count = |what| *counts.entry(what).or_default() += 1;
         let refused: Vec<usize> = (0..self.kept.len())
             .filter(|i| self.kept[*i].1 == Answer::Refused)
@@ -1476,15 +1567,44 @@ impl Model {
         if std::mem::take(&mut self.composing) {
             count("put back during a composition");
         }
+        let text = message.text.clone();
         if self.boxed.is_empty() {
             count("put back with an empty box");
-            self.boxed = message.text.clone();
             self.returned = Some(message);
         } else {
             count("put back with a full box");
-            self.boxed = format!("{}\n{}", message.text, self.boxed);
+            self.put_back_to_text = true;
+            if self.typed_during_send {
+                count("put back to text typed during the send");
+            }
+            if self.typed_after_answer {
+                count("put back to text typed after the answer");
+            }
+            if self.typed_during_send && self.typed_after_answer {
+                count("put back to text typed during the send and after the answer");
+            }
         }
-        Some(button)
+        Some((button, text))
+    }
+
+    /// `shown` still ends with all that the person typed, where they go on
+    /// typing, and holds the whole `message` on lines of its own above that.
+    fn box_after_put_back(&mut self, message: &str, shown: String) -> Result<(), String> {
+        let above = shown
+            .strip_suffix(self.boxed.as_str())
+            .ok_or_else(|| format!("{:?} was typed, the box shows {shown:?}", self.boxed))?;
+        let above = if self.boxed.is_empty() {
+            above
+        } else {
+            above
+                .strip_suffix('\n')
+                .ok_or_else(|| format!("no line break above the typed text in {shown:?}"))?
+        };
+        if above != message {
+            return Err(format!("put back of {message:?} shows {shown:?}"));
+        }
+        self.boxed = shown;
+        Ok(())
     }
 
     fn dismiss(&mut self, n: usize) -> Option<usize> {
@@ -1682,8 +1802,8 @@ fn shown_text(vcx: &mut VisualTestContext) -> String {
     focused_input(vcx).read_with(vcx, |state, _| state.value().to_string())
 }
 
-fn paste(vcx: &mut VisualTestContext, model: &mut Model, text: String) {
-    model.type_text(&text);
+fn paste(vcx: &mut VisualTestContext, model: &mut Model, counts: &mut Counts, text: String) {
+    model.type_text(&text, counts);
     vcx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     vcx.dispatch_action(gpui_component::input::Paste);
 }
@@ -1712,7 +1832,7 @@ fn apply(
     };
     match step {
         Step::Type(text) => {
-            model.type_text(text);
+            model.type_text(text, counts);
             for c in text.chars() {
                 let key = if c == ' ' {
                     "space".to_string()
@@ -1730,14 +1850,14 @@ fn apply(
         }
         Step::Lines(n) => {
             let lines: Vec<String> = letters().take(*n).map(String::from).collect();
-            paste(vcx, model, lines.join("\n"));
+            paste(vcx, model, counts, lines.join("\n"));
         }
         Step::Paragraphs(n) => {
             let letters: Vec<char> = letters().take(n * 300).collect();
             let lines: Vec<String> = letters.chunks(300).map(String::from_iter).collect();
-            paste(vcx, model, lines.join("\n"));
+            paste(vcx, model, counts, lines.join("\n"));
         }
-        Step::LongLine(n) => paste(vcx, model, letters().take(*n).collect()),
+        Step::LongLine(n) => paste(vcx, model, counts, letters().take(*n).collect()),
         // An input method takes the backspace of a composition for itself.
         Step::Delete if model.composing => {}
         Step::Delete => {
@@ -1838,8 +1958,10 @@ fn apply(
             focus_end(vcx, rig);
         }
         Step::PutBack(n) => {
-            if let Some(button) = model.put_back(*n, counts) {
+            if let Some((button, message)) = model.put_back(*n, counts) {
                 click_button(vcx, rig, "send_put_back", button)?;
+                settle(vcx, rig);
+                model.box_after_put_back(&message, shown_text(vcx))?;
             }
         }
         Step::Dismiss(n) => {
@@ -1903,7 +2025,7 @@ fn hidden_buttons(rig: &Rig) -> Option<String> {
         })
 }
 
-/// The height of one line of the small text in a strip, rounded up.
+/// The height of one drawn line of the small text in a strip, rounded up.
 const LINE: f32 = 20.0;
 
 /// What is wrong with the places of the box and its strips.
@@ -1978,8 +2100,14 @@ fn misplaced(
             wrong.push(format!("the strip shows {} of its text", text.height));
         }
         let fits = strip.height - text.height + text.clip.layout.height <= window / 3.0;
-        if text.clip.layout.height <= 6.0 * (LINE - 1.0) && fits && !whole(text) {
-            wrong.push(format!("a short message is cut off: {:?}", text.clip));
+        let lines = (text.clip.layout.height / LINE).round() as usize;
+        if lines <= 6 && fits {
+            if lines == 6 {
+                count("six lines in a strip, whole");
+            }
+            if !whole(text) {
+                wrong.push(format!("{lines} lines are cut off: {:?}", text.clip));
+            }
         }
     }
     wrong
@@ -2102,13 +2230,13 @@ fn run_case(
     }
 }
 
-const DRAWN_CASES: u32 = 256;
+const DRAWN_CASES: u32 = 96;
 
 /// PRIMARY (typing during a send). Whatever a person types, sends, puts back
 /// and dismisses, and whenever each answer comes: no letter is lost, each
 /// message goes out once with the text that was in the box at Enter, and the
 /// box is touched only by the person or by a text that comes back into an empty
-/// box. However long the
+/// box. "Put back" adds the message to the text of the person. However long the
 /// texts are, the box and its caret stay in the window.
 #[gpui::test]
 fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
@@ -2119,7 +2247,17 @@ fn typed_text_outlives_every_answer(cx: &mut TestAppContext) {
         }
     }
     assert!(failed.is_empty(), "fixed cases:\n{}", failed.join("\n"));
+    drawn_cases(cx);
+}
 
+/// The same property on as many cases again, in a test of its own because the
+/// time limit counts for each test.
+#[gpui::test]
+fn typed_text_outlives_every_answer_more_cases(cx: &mut TestAppContext) {
+    drawn_cases(cx);
+}
+
+fn drawn_cases(cx: &mut TestAppContext) {
     let cx = RefCell::new(cx);
     let counts = RefCell::new(Counts::new());
     TestRunner::new(Config {
