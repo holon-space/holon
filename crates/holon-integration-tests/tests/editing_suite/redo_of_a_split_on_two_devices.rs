@@ -29,6 +29,7 @@ use holon_loro::STABLE_ID;
 use holon_loro::TREE_NAME;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
+use proptest::test_runner::TestRunner;
 
 const A: usize = 0;
 const B: usize = 1;
@@ -339,36 +340,77 @@ fn cases() -> impl Strategy<Value = Case> {
         })
 }
 
-fn redo_on_two_devices(loro: bool) {
+/// Runs `body` with two devices that sync.
+fn on_two_devices(
+    loro: bool,
+    body: impl FnOnce(&dyn Fn(&Case) -> Result<&'static str, TestCaseError>),
+) {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let devices = runtime.block_on(Devices::start(runtime.clone(), loro));
-    let mut red = Vec::new();
-    for (name, case) in examples() {
-        match runtime.block_on(devices.run(&case)) {
-            Ok(met) => println!("CASE loro={loro} {name}: {met}"),
-            Err(e) => red.push(format!("{name}: {e:#}")),
+    body(&|case| runtime.block_on(devices.run(case)));
+}
+
+fn fixed_cases(loro: bool) {
+    on_two_devices(loro, |run| {
+        let mut red = Vec::new();
+        for (name, case) in examples() {
+            match run(&case) {
+                Ok(met) => println!("CASE loro={loro} {name}: {met}"),
+                Err(e) => red.push(format!("{name}: {e:#}")),
+            }
         }
-    }
-    let met = std::cell::RefCell::new(HashMap::new());
-    let config = ProptestConfig {
-        cases: 64,
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    };
-    proptest!(config, |(case in cases())| {
-        let word = runtime.block_on(devices.run(&case))?;
-        *met.borrow_mut().entry(word).or_insert(0) += 1;
+        assert!(red.is_empty(), "{} red:\n{}", red.len(), red.join("\n"));
     });
-    println!("DRAWN loro={loro} {:?}", met.borrow());
-    assert!(red.is_empty(), "{} red:\n{}", red.len(), red.join("\n"));
+}
+
+/// The part number `part` of the drawn cases. With a fixed seed too, each part
+/// draws cases of its own.
+fn drawn_cases(loro: bool, part: usize) {
+    on_two_devices(loro, |run| {
+        let met = std::cell::RefCell::new(HashMap::new());
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 32,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        for _ in 0..part {
+            runner.new_rng();
+        }
+        let result = runner.run(&cases(), |case| {
+            *met.borrow_mut().entry(run(&case)?).or_insert(0) += 1;
+            Ok(())
+        });
+        println!("DRAWN loro={loro} part {part} {:?}", met.borrow());
+        result.unwrap_or_else(|e| panic!("{e}"));
+    });
 }
 
 #[test]
-fn a_split_redone_on_two_devices_gives_the_line_once_loro() {
-    redo_on_two_devices(true);
+fn a_split_redone_on_two_devices_gives_the_line_once_fixed_loro() {
+    fixed_cases(true);
 }
 
 #[test]
-fn a_split_redone_on_two_devices_gives_the_line_once_sqlonly() {
-    redo_on_two_devices(false);
+fn a_split_redone_on_two_devices_gives_the_line_once_drawn_0_loro() {
+    drawn_cases(true, 0);
+}
+
+#[test]
+fn a_split_redone_on_two_devices_gives_the_line_once_drawn_1_loro() {
+    drawn_cases(true, 1);
+}
+
+#[test]
+fn a_split_redone_on_two_devices_gives_the_line_once_fixed_sqlonly() {
+    fixed_cases(false);
+}
+
+#[test]
+fn a_split_redone_on_two_devices_gives_the_line_once_drawn_0_sqlonly() {
+    drawn_cases(false, 0);
+}
+
+#[test]
+fn a_split_redone_on_two_devices_gives_the_line_once_drawn_1_sqlonly() {
+    drawn_cases(false, 1);
 }
