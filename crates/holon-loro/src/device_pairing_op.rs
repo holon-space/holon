@@ -57,6 +57,7 @@ use crate::container_registry::ContainerRegistry;
 use crate::iroh_advertiser::ALPN_PREFIX;
 use crate::iroh_advertiser::SharedRoster;
 use crate::iroh_sync_adapter::create_endpoint;
+use crate::iroh_sync_adapter::disclose_sync_refusal;
 use crate::iroh_sync_adapter::make_alpn;
 use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
 use crate::loro_document_store::DocScope;
@@ -83,8 +84,6 @@ const INVITE_MAX_PEERS: usize = 1;
 /// containers; anything near this is a crafted invite, and every ticket becomes
 /// an ALPN on the receiver's endpoint before a single one is validated.
 const MAX_INVITE_CONTAINERS: usize = 64;
-/// A dial that has not completed by here is a failure, not a slow network.
-const DIAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The page the bundled layout hangs under, seeded on every device at boot.
 /// D77.b (a device-local layout document) takes the layout out of the
@@ -744,29 +743,23 @@ impl DevicePairing {
             // ALLOW(loro_doc_escape): the iroh sync adapter owns the document
             // for the length of the dial and imports on its own thread.
             let doc = staged.doc();
-            tokio::time::timeout(
-                DIAL_BUDGET,
-                sync_doc_initiate_enrolled(
-                    &endpoint,
-                    &doc,
-                    ticket.alpn.as_bytes(),
-                    ticket.addr.clone(),
-                    &ticket.capability,
-                    ticket.shared_tree_id.as_str(),
-                    // Whole-store pairing adopts the OWNER's document, so the
-                    // owner authors into the staging doc we just built for it
-                    // (D72.a: an own device is a full writer).
-                    Capabilities::read_write(),
-                    Some(&versions),
-                ),
+            sync_doc_initiate_enrolled(
+                &endpoint,
+                &doc,
+                ticket.alpn.as_bytes(),
+                ticket.addr.clone(),
+                &ticket.capability,
+                ticket.shared_tree_id.as_str(),
+                // Whole-store pairing adopts the OWNER's document, so the
+                // owner authors into the staging doc we just built for it
+                // (D72.a: an own device is a full writer).
+                Capabilities::read_write(),
+                Some(&versions),
             )
             .await
-            .with_context(|| {
-                format!(
-                    "dialing container `{}` did not finish within {DIAL_BUDGET:?}",
-                    ticket.shared_tree_id
-                )
-            })?
+            .inspect_err(|e| {
+                disclose_sync_refusal(&self.bus, DEVICE_ENTITY, e);
+            })
             .with_context(|| format!("pairing dial of container `{}`", ticket.shared_tree_id))?;
         }
 
@@ -1893,6 +1886,138 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    fn device(
+        dir: &tempfile::TempDir,
+        peer: u64,
+    ) -> (
+        DevicePairing,
+        LoroDocumentStore,
+        std::sync::Arc<ConditionBus>,
+    ) {
+        let bus = std::sync::Arc::new(ConditionBus::new());
+        let store = LoroDocumentStore::new(dir.path().to_path_buf()).with_peer_id(Some(peer));
+        let pairing = DevicePairing::new(
+            store.clone(),
+            IdentitySlot::with_identity(ShareIdentity::new(
+                iroh::SecretKey::generate(),
+                bus.clone(),
+            )),
+            std::sync::Arc::new(UnreachedParts),
+            std::sync::Arc::new(UnreachedParts),
+            None,
+            bus.clone(),
+        );
+        (pairing, store, bus)
+    }
+
+    /// A long copy is no error of the pairing. One fixed case in real time:
+    /// the connection's own timers run too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pairing_copy_may_last_longer_than_the_connect_limit() {
+        let (owner_dir, joiner_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (owner, owner_store, _) = device(&owner_dir, 1);
+        let offer = owner.pair_offer("write".into()).await.unwrap();
+        let offer = offer.response.unwrap().as_string().unwrap().to_string();
+        let offer: serde_json::Value = serde_json::from_str(&offer).unwrap();
+        let invite = PairingInvite::decode(offer["invite"].as_str().unwrap()).unwrap();
+        let hold = crate::iroh_advertiser::holds::arm_import(
+            &owner_store.get_doc(DocScope::Global).await.unwrap().doc(),
+        );
+        let released = tokio::spawn(async move {
+            hold.reached().await;
+            tokio::time::sleep(crate::iroh_sync_adapter::CONNECT_TIMEOUT).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            hold.release();
+        });
+        let (joiner, ..) = device(&joiner_dir, 2);
+        let staged = joiner.stage_owner_documents(&invite, "slow").await;
+        assert!(released.is_finished(), "the pairing did not wait");
+        staged.expect("a slow owner is no error of the pairing");
+    }
+
+    /// The pairing screen shows the error of `pair_with_owner`: it names the
+    /// reason, and the device holds what it held. Fixed cases: the two reasons,
+    /// and a person who ends the wait by quitting, which drops the operation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pairing_that_stops_says_why_and_changes_nothing() {
+        use holon_conditions::condition_bus::SyncStop;
+
+        use crate::iroh_sync_adapter::MAX_UPDATE;
+
+        async fn case(bytes: u64, quits: bool) {
+            let id = crate::container_registry::ROOT_CONTAINER_ID;
+            let capability = CapabilitySecret::generate();
+            let peer = crate::iroh_sync_adapter::NamingPeer {
+                bytes,
+                id: id.to_string(),
+                capability: capability.clone(),
+            };
+            let (addr, dials) = peer.serve().await.unwrap();
+            let invite = PairingInvite {
+                v: INVITE_VERSION,
+                capability: PairCapability::Write,
+                containers: vec![Ticket::new(
+                    id.to_string().try_into().unwrap(),
+                    addr,
+                    String::from_utf8(make_alpn(ALPN_PREFIX, id)).unwrap(),
+                    capability,
+                    ExpiryTime(chrono::Utc::now().timestamp() + 3600),
+                )],
+            }
+            .encode()
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (joiner, store, bus) = device(&dir, 2);
+            let doc = store.get_doc(DocScope::Global).await.unwrap();
+            let before = doc.with_read(|d| Ok(d.oplog_vv())).unwrap();
+            let pair = joiner.pair_with_owner(holon_api::Secret::new(invite));
+            if quits {
+                let left = tokio::time::timeout(std::time::Duration::from_secs(5), pair).await;
+                assert!(left.is_err(), "the pairing did not wait");
+                assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+            } else {
+                let error = error_chain(pair.await.expect_err("nothing was sent").as_ref());
+                let (reason, words) = if bytes > MAX_UPDATE {
+                    let limit = MAX_UPDATE;
+                    (
+                        SyncStop::UpdateTooLarge { bytes, limit },
+                        vec!["too large".into(), bytes.to_string(), limit.to_string()],
+                    )
+                } else {
+                    let waited = std::time::Duration::from_secs(30);
+                    let words = vec!["the other device did not answer in time".into()];
+                    (SyncStop::NoAnswer { waited }, words)
+                };
+                for word in words {
+                    assert!(error.contains(&word), "no {word:?} in: {error}");
+                }
+                assert!(
+                    bus.current().iter().any(|c| c.subject == DEVICE_ENTITY
+                        && matches!(&c.reason, ConditionKind::SyncStopped { reason: r, .. }
+                            if *r == reason)),
+                    "{:?}",
+                    bus.current()
+                );
+            }
+            assert!(
+                crate::pairing_swap::read_marker(dir.path())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                crate::pairing_swap::read_record(dir.path())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(doc.with_read(|d| Ok(d.oplog_vv())).unwrap(), before);
+        }
+        tokio::join!(
+            case(4 * MAX_UPDATE, false),
+            case(1024, false),
+            case(1024, true)
+        );
     }
 
     async fn refused_invite_text(wire: String) -> String {

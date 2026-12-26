@@ -29,6 +29,7 @@ pub use condition_bus::IngestRefusals;
 pub use condition_bus::KeptCopy;
 pub use condition_bus::QuarantinedTable;
 pub use condition_bus::RefusedFile;
+pub use condition_bus::SyncStop;
 pub use condition_profile::AllClear;
 pub use condition_profile::ClearingEvent;
 pub use condition_profile::ConditionPlacement;

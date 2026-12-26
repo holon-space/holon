@@ -54,6 +54,7 @@ mod adapter {
     use holon_conditions::condition_bus::Condition;
     use holon_conditions::condition_bus::ConditionBus;
     use holon_conditions::condition_bus::ConditionKind;
+    use holon_conditions::condition_bus::SyncStop;
     use iroh::Endpoint;
     use iroh::EndpointAddr;
     use loro::ExportMode;
@@ -95,6 +96,10 @@ mod adapter {
     /// next. No byte can arrive in that time.
     const ANSWER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+    /// How long a dial waits for its connection. The exchange on it has limits
+    /// of its own, so no limit goes around the two together.
+    pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
     const HELLO_MAGIC: &[u8] = b"holon-sync/3\n";
 
     /// The QUIC close code of an acceptor that refused a peer's protocol.
@@ -114,7 +119,8 @@ mod adapter {
     /// An update to or from `peer` is longer than one sync carries.
     #[derive(Debug, thiserror::Error)]
     #[error(
-        "an update of {bytes} bytes is too large to sync with peer {peer:?} (at most {MAX_UPDATE})"
+        "the update is too large to sync: {bytes} bytes, and at most {MAX_UPDATE} can be sent (peer \
+         {peer:?})"
     )]
     pub struct UpdateTooLarge {
         pub peer: PeerFingerprint,
@@ -123,7 +129,7 @@ mod adapter {
 
     /// `peer` sent or took nothing for the whole of a time limit.
     #[derive(Debug, thiserror::Error)]
-    #[error("timed out: peer {peer:?} was silent for {waited:?}")]
+    #[error("the other device did not answer in time ({waited:?}, peer {peer:?})")]
     pub struct PeerSilent {
         pub peer: PeerFingerprint,
         pub waited: Duration,
@@ -199,7 +205,8 @@ mod adapter {
     }
 
     /// Raise on `bus` the condition a failed sync stands for, when it is a
-    /// refused peer update or a protocol mismatch. Returns whether it was one.
+    /// refused peer update, a protocol mismatch, an update that is too large
+    /// or a silent peer. Returns whether it was one.
     pub fn disclose_sync_refusal(bus: &ConditionBus, subject: &str, err: &anyhow::Error) -> bool {
         let reason = if let Some(refused) = err.downcast_ref::<PeerUpdateRefused>() {
             ConditionKind::PeerUpdateRefused {
@@ -209,6 +216,21 @@ mod adapter {
         } else if let Some(mismatch) = err.downcast_ref::<SyncProtocolMismatch>() {
             ConditionKind::SyncProtocolMismatch {
                 peer: format!("{:?}", mismatch.peer),
+            }
+        } else if let Some(refused) = err.downcast_ref::<UpdateTooLarge>() {
+            ConditionKind::SyncStopped {
+                peer: format!("{:?}", refused.peer),
+                reason: SyncStop::UpdateTooLarge {
+                    bytes: refused.bytes,
+                    limit: MAX_UPDATE,
+                },
+            }
+        } else if let Some(silent) = err.downcast_ref::<PeerSilent>() {
+            ConditionKind::SyncStopped {
+                peer: format!("{:?}", silent.peer),
+                reason: SyncStop::NoAnswer {
+                    waited: silent.waited,
+                },
             }
         } else {
             return false;
@@ -480,9 +502,9 @@ mod adapter {
         versions: Option<&PeerVersions>,
     ) -> Result<iroh::endpoint::Connection> {
         debug!("[init] connecting (enrolled)...");
-        let conn = endpoint
-            .connect(peer_addr, alpn)
+        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(peer_addr, alpn))
             .await
+            .with_context(|| format!("no connection to the peer within {CONNECT_TIMEOUT:?}"))?
             .context("Failed to connect to peer")?;
         sync_on_connection_enrolled(conn, doc, capability, shared_tree_id, grant, versions).await
     }
@@ -916,6 +938,68 @@ mod adapter {
 
     #[cfg(test)]
     mod exchange_pbt;
+
+    /// A peer that names an update of `bytes` and then sends nothing of it.
+    #[cfg(test)]
+    pub(crate) struct NamingPeer {
+        pub(crate) bytes: u64,
+        pub(crate) id: String,
+        pub(crate) capability: crate::share_enrollment::CapabilitySecret,
+    }
+
+    #[cfg(test)]
+    impl NamingPeer {
+        fn hello() -> Result<Vec<u8>> {
+            encode_hello(None, &LoroDoc::new())
+        }
+
+        /// Serve every dialer. Returns the address and the count of dials.
+        pub(crate) async fn serve(
+            self,
+        ) -> Result<(EndpointAddr, Arc<std::sync::atomic::AtomicUsize>)> {
+            use crate::share_enrollment::ExpiryTime;
+            use crate::share_enrollment::ShareRoster;
+
+            let endpoint = create_endpoint(vec![make_alpn(
+                crate::iroh_advertiser::ALPN_PREFIX,
+                &self.id,
+            )])
+            .await?;
+            let addr = endpoint.addr();
+            let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = dials.clone();
+            let now = chrono::Utc::now().timestamp();
+            let mut roster = ShareRoster::new(self.id, self.capability, ExpiryTime(now + 3600), 4);
+            tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let conn = incoming.await?;
+                    crate::share_enrollment::acceptor_enroll(&conn, &mut roster, now).await?;
+                    let (mut send, mut recv) = conn.accept_bi().await?;
+                    read_hello(&mut recv).await?;
+                    send.write_u64(self.bytes).await?;
+                    conn.closed().await;
+                }
+                anyhow::Ok(())
+            });
+            Ok((addr, dials))
+        }
+
+        /// Dial `addr` and stay until the other side ends the connection.
+        pub(crate) async fn dial(self, addr: EndpointAddr) -> Result<()> {
+            let alpn = make_alpn(crate::iroh_advertiser::ALPN_PREFIX, &self.id);
+            let endpoint = create_endpoint(vec![alpn.clone()]).await?;
+            let conn = endpoint.connect(addr, &alpn).await?;
+            crate::share_enrollment::initiator_enroll(&conn, &self.capability, &self.id).await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_hello(&mut send, &Self::hello()?).await?;
+            read_update(&mut recv, &mut Vec::new(), peer_fingerprint(&conn)).await?;
+            read_hello(&mut recv).await?;
+            send.write_u64(self.bytes).await?;
+            conn.closed().await;
+            Ok(())
+        }
+    }
 
     #[cfg(test)]
     mod tests {
@@ -1361,6 +1445,115 @@ mod adapter {
             Ok(())
         }
 
+        /// A dial to an address where nobody answers ends by the limit of the
+        /// connect. One fixed case: the address is the only input.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_dial_that_reaches_nobody_ends_by_the_connect_limit() -> Result<()> {
+            let mute = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            let nobody = EndpointAddr::from_parts(
+                iroh::SecretKey::generate().public(),
+                [iroh::TransportAddr::Ip(mute.local_addr()?)],
+            );
+            let alpn = make_alpn("loro-sync", "nobody");
+            let endpoint = create_endpoint(vec![alpn.clone()]).await?;
+            let capability = crate::share_enrollment::CapabilitySecret::generate();
+            let started = std::time::Instant::now();
+            let err = sync_doc_initiate_enrolled(
+                &endpoint,
+                &fresh_peer(1),
+                &alpn,
+                nobody,
+                &capability,
+                "nobody",
+                Capabilities::read_write(),
+                None,
+            )
+            .await
+            .expect_err("nobody answered");
+            let after = started.elapsed();
+            eprintln!("[mute address] the dial ended after {after:?}: {err:#}");
+            assert!(
+                after < CONNECT_TIMEOUT + Duration::from_secs(5),
+                "{after:?}"
+            );
+            Ok(())
+        }
+
+        /// A peer whose process stops answers nothing and closes nothing. The
+        /// connection's own idle limit ends the wait, long before the
+        /// `ANSWER_TIMEOUT` of a peer that is alive. Fixed cases: either side
+        /// can be the one that is left.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_dead_link_ends_by_the_idle_limit_of_the_connection() -> Result<()> {
+            async fn left_alone(dials: bool) -> Result<(anyhow::Error, Duration)> {
+                let alpn = make_alpn("loro-sync", &format!("dead-link-{dials}"));
+                let ours = create_endpoint(vec![alpn.clone()]).await?;
+                let our_addr = ours.addr();
+                let (tell_addr, their_addr) = tokio::sync::oneshot::channel();
+                let (tell_dead, dead) = tokio::sync::oneshot::channel();
+                let (_alive, frozen_until) = std::sync::mpsc::channel::<()>();
+                let their_alpn = alpn.clone();
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async move {
+                            let theirs = create_endpoint(vec![their_alpn.clone()]).await.unwrap();
+                            tell_addr.send(theirs.addr()).unwrap();
+                            let conn = if dials {
+                                theirs.accept().await.unwrap().await.unwrap()
+                            } else {
+                                theirs.connect(our_addr, &their_alpn).await.unwrap()
+                            };
+                            let _streams = if dials {
+                                let (send, mut recv) = conn.accept_bi().await.unwrap();
+                                read_hello(&mut recv).await.unwrap();
+                                (send, recv)
+                            } else {
+                                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                                let hello = encode_hello(None, &LoroDoc::new()).unwrap();
+                                write_hello(&mut send, &hello).await.unwrap();
+                                let peer = peer_fingerprint(&conn);
+                                read_update(&mut recv, &mut Vec::new(), peer).await.unwrap();
+                                read_hello(&mut recv).await.unwrap();
+                                (send, recv)
+                            };
+                            tell_dead.send(std::time::Instant::now()).unwrap();
+                            // Blocks the only thread of this peer.
+                            let _ = frozen_until.recv();
+                        });
+                });
+                let their_addr = their_addr.await?;
+                let doc = fresh_peer(1);
+                let rw = Capabilities::read_write();
+                let exchange = async {
+                    if dials {
+                        sync_doc_initiate(&ours, &doc, &alpn, their_addr, "dead", rw)
+                            .await
+                            .map(drop)
+                    } else {
+                        sync_doc_accept(&ours, &doc, "dead", rw).await
+                    }
+                };
+                let err = timeout(Duration::from_secs(90), exchange)
+                    .await
+                    .context("the dead link did not end")?
+                    .expect_err("the peer is dead");
+                Ok((err, dead.await?.elapsed()))
+            }
+            let (dialer, acceptor) = tokio::join!(left_alone(true), left_alone(false));
+            for (side, ended) in [("dialer", dialer), ("acceptor", acceptor)] {
+                let (err, after) = ended.with_context(|| side)?;
+                eprintln!("[dead link] the {side} ended after {after:?}: {err:#}");
+                assert!(
+                    err.downcast_ref::<PeerSilent>().is_none() && after < Duration::from_secs(60),
+                    "the {side} ended after {after:?}: {err:#}"
+                );
+            }
+            Ok(())
+        }
+
         /// A peer that sends a length header exceeding `MAX_HELLO` must
         /// produce a loud `Err` (not a panic, not a giant allocation).
         #[tokio::test]
@@ -1461,6 +1654,8 @@ mod adapter {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use adapter::CONNECT_TIMEOUT;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::DirectSync;
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
@@ -1472,6 +1667,8 @@ pub use adapter::IrohSync;
 // and only in a build where `test` or `test-helpers` is on.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::MAX_UPDATE;
+#[cfg(test)]
+pub(crate) use adapter::NamingPeer;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::PROTOCOL_MISMATCH_CODE;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

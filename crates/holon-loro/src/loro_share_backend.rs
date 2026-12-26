@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use holon_api::EntityName;
 use holon_api::EntityUri;
@@ -58,7 +59,9 @@ use crate::iroh_advertiser::IrohAdvertiser;
 use crate::iroh_advertiser::OnPeerConnected;
 use crate::iroh_advertiser::ShareAdmission;
 use crate::iroh_advertiser::SharedRoster;
+use crate::iroh_sync_adapter::CONNECT_TIMEOUT;
 use crate::iroh_sync_adapter::SharedTreeSyncManager;
+use crate::iroh_sync_adapter::UpdateTooLarge;
 use crate::iroh_sync_adapter::disclose_sync_refusal;
 use crate::iroh_sync_adapter::sync_on_connection_enrolled;
 use crate::loro_document_store::DocScope;
@@ -168,7 +171,6 @@ async fn adopt_imported_blocks(
 pub const TREE_ENTITY: &str = "tree";
 use crate::settled_read::LiveNode;
 use crate::settled_read::classify;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default enrollment window for a share ticket's capability: after this many
 /// seconds no *new* peer may enroll (already-enrolled peers keep syncing). 30
 /// days is a placeholder pending the lease-policy ruling (ADR 0028 D4/H8).
@@ -507,13 +509,22 @@ impl Drop for AcceptClaim {
     }
 }
 
+/// How one peer's part of a sync ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PeerSync {
+    Done,
+    /// The next attempt would end in the same way.
+    TooLarge,
+    Failed,
+}
+
 /// Which per-share writers a settle waits for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettleScope {
     /// Save and projection workers. Excludes the sync worker, whose
-    /// `sync_with_peers` dials every known peer under `CONNECT_TIMEOUT`
-    /// each — waiting on it prices the settle in peer reachability
-    /// rather than in pending local work.
+    /// `sync_with_peers` exchanges with every known peer — waiting on it
+    /// prices the settle in peer reachability rather than in pending
+    /// local work.
     LocalWrites,
     /// Also the sync worker. Costs a network round trip, and is what a
     /// caller needs when nothing may rewrite the snapshot afterwards:
@@ -580,6 +591,45 @@ fn spawn_sync_worker(
         });
 
     SyncWorker { handle }
+}
+
+/// Sync a rehydrated share until one of its peers was reached, in at most
+/// three attempts with a backoff.
+async fn kick_sync(backend: std::sync::Weak<LoroShareBackend>, id: SharedTreeId) {
+    let mut delay = Duration::from_secs(1);
+    for attempt in 1u32..=3 {
+        let Some(strong) = backend.upgrade() else {
+            return;
+        };
+        match strong.sync_each_peer(&id).await {
+            Ok(peers) if peers.iter().any(|p| *p != PeerSync::Failed) => {
+                tracing::debug!(
+                    shared_tree_id = %id,
+                    peers = ?peers,
+                    attempt = attempt,
+                    "[share] rehydrate kick-sync complete"
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => warn!(
+                shared_tree_id = %id,
+                error = %e,
+                attempt = attempt,
+                "[share] rehydrate kick-sync failed"
+            ),
+        }
+        drop(strong);
+        if attempt < 3 {
+            tokio::time::sleep(delay).await;
+            delay *= 2;
+        }
+    }
+    warn!(
+        shared_tree_id = %id,
+        "[share] rehydrate kick-sync reached no peer after 3 attempts — \
+         cross-peer sync resumes when a peer dials us or a local edit retries"
+    );
 }
 
 /// Cancels kick-syncs and waits for their end; returns the panics.
@@ -1880,6 +1930,11 @@ impl LoroShareBackend {
     /// accept-loop callback records a *dialable* addr for us. After
     /// `close_all` it returns an error and dials nobody.
     pub async fn sync_with_peers(&self, shared_tree_id: &SharedTreeId) -> Result<usize> {
+        let peers = self.sync_each_peer(shared_tree_id).await?;
+        Ok(peers.iter().filter(|p| **p == PeerSync::Done).count())
+    }
+
+    async fn sync_each_peer(&self, shared_tree_id: &SharedTreeId) -> Result<Vec<PeerSync>> {
         let identity = self.identity()?;
         let doc = self
             .manager
@@ -1915,50 +1970,75 @@ impl LoroShareBackend {
             .load_capability(shared_tree_id)
             .await
             .map_err(|e| err(format!("cannot sync share {shared_tree_id}: {e:#}")))?;
-        let preferred_port = self.device_port();
-        let mut synced = 0usize;
-        for addr in peers {
-            tracing::debug!(
-                shared_tree_id = %shared_tree_id,
-                dial_addr = ?addr,
-                "[share] dialing peer"
-            );
-            let (doc, capability, id) = (doc.clone(), capability.clone(), shared_tree_id.clone());
-            // `read_write` is what THIS device grants the peer it dialed, and
-            // it is symmetric with what our own gated share confers on the
-            // peers it admits: a subtree share is a shared workspace, not a
-            // publication (D72.a — full writer after enforcement).
-            let dial = identity.advertiser().dial(
-                shared_tree_id,
-                addr,
-                preferred_port,
-                move |conn| async move {
-                    sync_on_connection_enrolled(
-                        conn,
-                        &doc,
-                        &capability,
-                        &id,
-                        Capabilities::read_write(),
-                        None,
-                    )
-                    .await
-                    .map(drop)
-                },
-            );
-            match timeout(CONNECT_TIMEOUT, dial).await {
-                Ok(Ok(())) => synced += 1,
-                Ok(Err(e)) if e.downcast_ref::<EndpointStopped>().is_some() => {
-                    return Err(err(format!("cannot sync share {shared_tree_id}: {e:#}")));
-                }
-                Ok(Err(e)) => {
-                    if !disclose_sync_refusal(&self.degraded_bus, shared_tree_id, &e) {
-                        warn!("[share] sync with peer failed: {e:#}");
-                    }
-                }
-                Err(_) => warn!("[share] sync with peer timed out"),
+        let dials = peers.into_iter().map(|addr| async {
+            let dial = self.dial_share(&identity, shared_tree_id, addr, &doc, &capability);
+            let Err(e) = dial.await else {
+                return Ok(PeerSync::Done);
+            };
+            if e.downcast_ref::<EndpointStopped>().is_some() {
+                return Err(err(format!("cannot sync share {shared_tree_id}: {e:#}")));
+            }
+            if !disclose_sync_refusal(&self.degraded_bus, shared_tree_id, &e) {
+                warn!("[share] sync with peer failed: {e:#}");
+            }
+            Ok(match e.downcast_ref::<UpdateTooLarge>() {
+                Some(_) => PeerSync::TooLarge,
+                None => PeerSync::Failed,
+            })
+        });
+        // All at the same time: one exchange can take minutes.
+        futures::future::join_all(dials).await.into_iter().collect()
+    }
+
+    /// Dial `addr` from the device endpoint and run one exchange of the share.
+    ///
+    /// `read_write` is what THIS device grants the peer it dialed, and it is
+    /// symmetric with what our own gated share confers on the peers it admits:
+    /// a subtree share is a shared workspace, not a publication (D72.a — full
+    /// writer after enforcement).
+    async fn dial_share(
+        &self,
+        identity: &ShareIdentity,
+        shared_tree_id: &SharedTreeId,
+        addr: EndpointAddr,
+        doc: &Arc<LoroDoc>,
+        capability: &CapabilitySecret,
+    ) -> anyhow::Result<iroh::endpoint::Connection> {
+        tracing::debug!(
+            shared_tree_id = %shared_tree_id,
+            dial_addr = ?addr,
+            "[share] dialing peer"
+        );
+        let (connected, is_connected) = tokio::sync::oneshot::channel();
+        let (doc, capability, id) = (doc.clone(), capability.clone(), shared_tree_id.clone());
+        let mut dial = std::pin::pin!(identity.advertiser().dial(
+            shared_tree_id,
+            addr,
+            self.device_port(),
+            move |conn| async move {
+                // Nobody waits for this once the caller has stopped the dial.
+                let _ = connected.send(());
+                sync_on_connection_enrolled(
+                    conn,
+                    &doc,
+                    &capability,
+                    &id,
+                    Capabilities::read_write(),
+                    None,
+                )
+                .await
+            },
+        ));
+        tokio::select! {
+            done = &mut dial => return done,
+            waited = timeout(CONNECT_TIMEOUT, is_connected) => {
+                // A dial that ended before its connection says why itself.
+                let _ = waited.with_context(|| {
+                    format!("no connection to the peer within {CONNECT_TIMEOUT:?}")
+                })?;
             }
         }
-        Ok(synced)
+        dial.await
     }
 
     /// Test-only access to the global Loro document. Kept behind a
@@ -2770,30 +2850,15 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
         // The ticket author owns the subtree we just accepted, so it authors
         // into our copy. We prove the ticket's capability to it before any
         // bytes move; a forged ticket gets no further than this dial.
-        let (doc, capability, id) = (
-            shared_arc.clone(),
-            t.capability.clone(),
-            shared_tree_id.clone(),
-        );
-        let initiate = identity.advertiser().dial(
-            &shared_tree_id,
-            t.addr.clone(),
-            self.device_port(),
-            move |conn| async move {
-                sync_on_connection_enrolled(
-                    conn,
-                    &doc,
-                    &capability,
-                    &id,
-                    Capabilities::read_write(),
-                    None,
-                )
-                .await
-            },
-        );
-        let conn = timeout(CONNECT_TIMEOUT, initiate)
+        let conn = self
+            .dial_share(
+                &identity,
+                &shared_tree_id,
+                t.addr.clone(),
+                &shared_arc,
+                &t.capability,
+            )
             .await
-            .map_err(|_| err("initial sync timed out"))?
             .map_err(|e| {
                 disclose_sync_refusal(&self.degraded_bus, &shared_tree_id, &e);
                 err(format!("initial sync failed: {e:#}"))
@@ -3754,42 +3819,7 @@ impl LoroShareBackend {
                     .is_some_and(|p| !p.is_empty())
             };
             if had_peers {
-                let kick = tokio::spawn(async move {
-                    let mut delay = Duration::from_secs(1);
-                    for attempt in 1u32..=3 {
-                        let Some(strong) = backend_for_kick.upgrade() else {
-                            return;
-                        };
-                        match strong.sync_with_peers(&kick_id).await {
-                            Ok(n) if n > 0 => {
-                                tracing::debug!(
-                                    shared_tree_id = %kick_id,
-                                    peers_synced = %n,
-                                    attempt = attempt,
-                                    "[share] rehydrate kick-sync complete"
-                                );
-                                return;
-                            }
-                            Ok(_) => {}
-                            Err(e) => warn!(
-                                shared_tree_id = %kick_id,
-                                error = %e,
-                                attempt = attempt,
-                                "[share] rehydrate kick-sync failed"
-                            ),
-                        }
-                        drop(strong);
-                        if attempt < 3 {
-                            tokio::time::sleep(delay).await;
-                            delay *= 2;
-                        }
-                    }
-                    warn!(
-                        shared_tree_id = %kick_id,
-                        "[share] rehydrate kick-sync reached no peer after 3 attempts — \
-                         cross-peer sync resumes when a peer dials us or a local edit retries"
-                    );
-                });
+                let kick = tokio::spawn(kick_sync(backend_for_kick, kick_id));
                 self.kicks
                     .lock()
                     .unwrap()
@@ -11490,6 +11520,242 @@ mod tests {
                 "no life of kind {kind} ran: {ran:?}"
             );
         }
+    }
+
+    async fn stop_sync_worker(backend: &LoroShareBackend, id: &SharedTreeId) {
+        let worker = backend.sync_workers.write().await.remove(id);
+        worker
+            .expect("the share has a sync worker")
+            .handle
+            .cancel()
+            .await
+            .unwrap();
+    }
+
+    fn set_note(backend: &LoroShareBackend, id: &SharedTreeId, note: &str) {
+        let doc = backend.manager.get_doc(id).unwrap();
+        doc.get_map("notes").insert(note, true).unwrap();
+        doc.commit();
+    }
+
+    fn has_note(backend: &LoroShareBackend, id: &SharedTreeId, note: &str) -> bool {
+        let doc = backend.manager.get_doc(id).unwrap();
+        doc.get_map("notes").get(note).is_some()
+    }
+
+    /// The connect has a limit; the exchange after it may last longer. Fixed
+    /// cases: the two dials of a share. Each waits in real time, because the
+    /// connection's own timers run too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_exchange_may_last_longer_than_the_connect_limit() {
+        let slow = |backend: Arc<LoroShareBackend>, id: SharedTreeId| {
+            let hold =
+                crate::iroh_advertiser::holds::arm_import(&backend.manager.get_doc(&id).unwrap());
+            tokio::spawn(async move {
+                hold.reached().await;
+                tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_secs(2)).await;
+                hold.release();
+            })
+        };
+        let accept = async {
+            let (owner, _dir) = make_backend();
+            seed_block(&owner, "shared", None, "base").await;
+            let (ticket, id) = share_and_ticket(&owner, "block:shared").await;
+            let released = slow(owner.clone(), id);
+            let (joiner, _joiner_dir) = make_backend();
+            seed_block(&joiner, "root-b", None, "root-b").await;
+            let accepted = joiner
+                .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
+                .await;
+            assert!(released.is_finished(), "the accept did not wait");
+            accepted.expect("a slow owner is no error of the accept");
+        };
+        let sync = async {
+            let (owner, _dir) = make_backend();
+            seed_block(&owner, "shared", None, "base").await;
+            let (ticket, id) = share_and_ticket(&owner, "block:shared").await;
+            let (joiner, _joiner_dir) = make_backend();
+            seed_block(&joiner, "root-b", None, "root-b").await;
+            joiner
+                .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
+                .await
+                .unwrap();
+            stop_sync_worker(&joiner, &id).await;
+            set_note(&joiner, &id, "late");
+            let released = slow(owner.clone(), id.clone());
+            let synced = joiner.sync_with_peers(&id).await.unwrap();
+            assert!(released.is_finished(), "the sync did not wait");
+            assert_eq!(synced, 1, "a slow peer is no failed peer");
+            assert!(has_note(&owner, &id, "late"));
+        };
+        tokio::join!(accept, sync);
+    }
+
+    /// A peer in a long exchange does not hold the edits for the next peer.
+    /// Fixed cases: which of the two peers is the slow one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_peer_does_not_hold_the_next_one() {
+        for slow in [0, 1] {
+            let (owner, _dir) = make_backend();
+            seed_block(&owner, "shared", None, "base").await;
+            let mut peers = Vec::new();
+            let mut share = None;
+            for name in ["root-b", "root-c"] {
+                let (ticket, id) = match &share {
+                    None => share.insert(share_and_ticket(&owner, "block:shared").await),
+                    Some(share) => share,
+                }
+                .clone();
+                let (peer, dir) = make_backend();
+                seed_block(&peer, name, None, name).await;
+                peer.accept_shared_subtree(
+                    &format!("block:{name}"),
+                    holon_api::Secret::new(ticket),
+                )
+                .await
+                .unwrap();
+                stop_sync_worker(&peer, &id).await;
+                peers.push((peer, dir));
+            }
+            let id = share.unwrap().1;
+            stop_sync_worker(&owner, &id).await;
+            let hold = crate::iroh_advertiser::holds::arm_import(
+                &peers[slow].0.manager.get_doc(&id).unwrap(),
+            );
+            set_note(&owner, &id, "edit");
+            let sync = tokio::spawn({
+                let (owner, id) = (owner.clone(), id.clone());
+                async move { owner.sync_with_peers(&id).await }
+            });
+            hold.reached().await;
+            let started = std::time::Instant::now();
+            let next = &peers[1 - slow].0;
+            let came = tokio::time::timeout(Duration::from_secs(10), async {
+                while !has_note(next, &id, "edit") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            eprintln!(
+                "[slow peer {slow}] the next peer has the edit after {:?}",
+                started.elapsed()
+            );
+            hold.release();
+            assert_eq!(sync.await.unwrap().unwrap(), 2);
+            assert!(came.is_ok(), "peer {slow} held the edit for the next one");
+        }
+    }
+
+    /// The person reads why a sync stopped, on every way into an exchange.
+    /// Fixed cases: two reasons, three ways, all at the same time, because a
+    /// silent peer costs the real `PART_TIMEOUT`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_share_sync_that_stops_says_why() {
+        use holon_conditions::condition_bus::SyncStop;
+
+        use crate::iroh_sync_adapter::MAX_UPDATE;
+        use crate::iroh_sync_adapter::NamingPeer;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Way {
+            Accept,
+            Sync,
+            Dialed,
+        }
+        async fn case(way: Way, bytes: u64) {
+            let (backend, _dir) = make_backend();
+            seed_block(&backend, "shared", None, "base").await;
+            let (id, dials) = match way {
+                Way::Accept => {
+                    let id = SharedTreeId::try_from(Uuid::new_v4().to_string()).unwrap();
+                    let capability = CapabilitySecret::generate();
+                    let peer = NamingPeer {
+                        bytes,
+                        id: id.to_string(),
+                        capability: capability.clone(),
+                    };
+                    let (addr, dials) = peer.serve().await.unwrap();
+                    let alpn = make_alpn(ALPN_PREFIX, &id);
+                    let ticket = Ticket::new(
+                        id.clone(),
+                        addr,
+                        String::from_utf8(alpn).unwrap(),
+                        capability,
+                        ExpiryTime(chrono::Utc::now().timestamp() + 3600),
+                    )
+                    .encode()
+                    .unwrap();
+                    let refused = backend
+                        .accept_shared_subtree("block:shared", holon_api::Secret::new(ticket))
+                        .await;
+                    assert!(refused.is_err(), "{way:?} {bytes}: accepted a part");
+                    (id, dials)
+                }
+                Way::Sync | Way::Dialed => {
+                    let (ticket, id) = share_and_ticket(&backend, "block:shared").await;
+                    let ticket = Ticket::decode(&ticket).unwrap();
+                    stop_sync_worker(&backend, &id).await;
+                    let peer = NamingPeer {
+                        bytes,
+                        id: id.to_string(),
+                        capability: ticket.capability,
+                    };
+                    if let Way::Dialed = way {
+                        peer.dial(ticket.addr).await.unwrap();
+                        (id, Arc::default())
+                    } else {
+                        let (addr, dials) = peer.serve().await.unwrap();
+                        backend.remember_peer(&id, addr).await;
+                        if bytes > MAX_UPDATE {
+                            kick_sync(Arc::downgrade(&backend), id.clone()).await;
+                        } else {
+                            assert_eq!(backend.sync_with_peers(&id).await.unwrap(), 0);
+                        }
+                        (id, dials)
+                    }
+                }
+            };
+            let expected = if bytes > MAX_UPDATE {
+                SyncStop::UpdateTooLarge {
+                    bytes,
+                    limit: MAX_UPDATE,
+                }
+            } else {
+                SyncStop::NoAnswer {
+                    waited: Duration::from_secs(30),
+                }
+            };
+            let raised = || {
+                backend
+                    .degraded_bus
+                    .current()
+                    .into_iter()
+                    .find_map(|c| match c.reason {
+                        ConditionKind::SyncStopped { reason, .. } => Some((c.subject, reason)),
+                        _ => None,
+                    })
+            };
+            let told = tokio::time::timeout(Duration::from_secs(10), async {
+                while raised().is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(told.is_ok(), "{way:?} {bytes}: nobody was told");
+            assert_eq!(
+                raised(),
+                Some((id.to_string(), expected)),
+                "{way:?} {bytes}"
+            );
+            if let (Way::Sync, true) = (way, bytes > MAX_UPDATE) {
+                let dials = dials.load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(dials, 1, "a too large update is tried again");
+            }
+        }
+        let cases = [Way::Accept, Way::Sync, Way::Dialed]
+            .into_iter()
+            .flat_map(|way| [case(way, 4 * MAX_UPDATE), case(way, 1024)]);
+        futures::future::join_all(cases).await;
     }
 
     /// Red-first proof of the contract's second sequence; the state-machine

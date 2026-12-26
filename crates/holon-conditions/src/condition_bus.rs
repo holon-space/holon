@@ -57,6 +57,13 @@ pub enum DatabaseHold {
     Released,
 }
 
+/// Why a sync stopped before its end. See [`ConditionKind::SyncStopped`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncStop {
+    UpdateTooLarge { bytes: u64, limit: u64 },
+    NoAnswer { waited: std::time::Duration },
+}
+
 /// Why a share is in a degraded state.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConditionKind {
@@ -522,6 +529,11 @@ pub enum ConditionKind {
     /// All-clear: never automatic — it ends when both devices run the same
     /// Holon version.
     SyncProtocolMismatch { peer: String },
+    /// A sync with `peer`, given as its node key, stopped before its end.
+    ///
+    /// All-clear: never automatic — nothing tells this device that a later
+    /// sync carried what this one did not.
+    SyncStopped { peer: String, reason: SyncStop },
     /// This device minted its owner identity key on its first share, and the
     /// one-time recovery code that key produced could not be shown to anyone —
     /// no surface exists yet that can display it (ADR 0028 D1 defers the mint
@@ -1008,6 +1020,7 @@ impl ConditionKind {
     pub const BEARER_TICKET_ENROLLMENT: &'static str = "bearer-ticket-enrollment";
     pub const PEER_UPDATE_REFUSED: &'static str = "peer-update-refused";
     pub const SYNC_PROTOCOL_MISMATCH: &'static str = "sync-protocol-mismatch";
+    pub const SYNC_STOPPED: &'static str = "sync-stopped";
     pub const OWNER_RECOVERY_CODE_NOT_SHOWN: &'static str = "owner-recovery-code-not-shown";
     pub const SHARE_WAITING_ON_KEYCHAIN: &'static str = "share-waiting-on-keychain";
     pub const NESTED_SHARE_LOADED: &'static str = "nested-share-loaded";
@@ -1123,6 +1136,7 @@ impl ConditionKind {
             Self::BearerTicketEnrollment { .. } => Self::BEARER_TICKET_ENROLLMENT,
             Self::PeerUpdateRefused { .. } => Self::PEER_UPDATE_REFUSED,
             Self::SyncProtocolMismatch { .. } => Self::SYNC_PROTOCOL_MISMATCH,
+            Self::SyncStopped { .. } => Self::SYNC_STOPPED,
             Self::OwnerRecoveryCodeNotShown => Self::OWNER_RECOVERY_CODE_NOT_SHOWN,
             Self::ShareWaitingOnKeychain => Self::SHARE_WAITING_ON_KEYCHAIN,
             Self::NestedShareLoaded { .. } => Self::NESTED_SHARE_LOADED,

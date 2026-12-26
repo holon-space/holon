@@ -18,6 +18,9 @@ use crate::condition_bus::ConditionKind;
 use crate::condition_bus::HeldFor;
 use crate::condition_bus::HolonChange;
 use crate::condition_bus::KeptCopy;
+use crate::condition_bus::SyncStop;
+
+const MIB: u64 = 1024 * 1024;
 
 /// One condition instance's message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -479,6 +482,23 @@ impl ConditionKind {
                 "peer {peer} runs another sync protocol, so nothing was synced. Update Holon on \
                  both devices to the same version"
             )),
+
+            Self::SyncStopped { peer, reason } => {
+                let why = match reason {
+                    SyncStop::UpdateTooLarge { bytes, limit } => format!(
+                        "the update is too large to sync: {} MiB, and at most {} MiB can be sent",
+                        bytes.div_ceil(MIB),
+                        limit / MIB
+                    ),
+                    SyncStop::NoAnswer { waited } => format!(
+                        "the other device did not answer in time ({} s)",
+                        waited.as_secs()
+                    ),
+                };
+                ConditionDetail::prose(format!(
+                    "{why}. Each device keeps its own content. The other device is peer {peer}"
+                ))
+            }
 
             // Says what is and is not at risk, because "no recovery code"
             // reads as "my data is one keychain away from gone" and that is
