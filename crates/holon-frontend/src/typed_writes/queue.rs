@@ -17,16 +17,19 @@ use futures::future::BoxFuture;
 use futures::future::Either;
 use futures::future::Shared;
 use holon_api::BEFORE_TEXT_PARAM;
+use holon_api::Clock;
+use holon_api::ClockExt;
 use holon_api::EntityName;
 use holon_api::MayBeWritten;
+use holon_api::Mono;
 use holon_api::OpOrigin;
 use holon_api::OpOutcome;
 use holon_api::OperationEngine;
 use holon_api::SOURCE_TEXT_FIELD;
 use holon_api::SourceKeystroke;
+use holon_api::SystemClock;
 use holon_api::Value;
 use tokio::sync::oneshot;
-use tokio::time::Instant;
 use tracing::Instrument;
 use tracing::Span;
 
@@ -174,14 +177,15 @@ struct State {
     /// Text for a broken store that the file did not take.
     not_kept: Vec<UnsavedText>,
     /// The newest accepted text of each block, for [`KEEP_ACCEPTED`].
-    accepted: Vec<(Instant, UnsavedText)>,
+    accepted: Vec<(Mono, UnsavedText)>,
     /// A task asks whether the store broke.
     watched: bool,
 }
 
 impl State {
     fn forget_old_accepted(&mut self) {
-        self.accepted.retain(|(at, _)| at.elapsed() < KEEP_ACCEPTED);
+        let now = SystemClock.now();
+        self.accepted.retain(|(at, _)| now - *at < KEEP_ACCEPTED);
     }
 
     fn take_accepted(&mut self) -> Vec<UnsavedText> {
@@ -385,7 +389,8 @@ impl WriteQueue {
         );
         // Without an answer the text goes to the file: twice is better than
         // not at all.
-        let broken = tokio::time::timeout(BREAK_CHECK_AT_CLOSE, (self.store_broken)())
+        let broken = SystemClock
+            .timeout(BREAK_CHECK_AT_CLOSE, (self.store_broken)())
             .await
             .unwrap_or(true);
         let mut state = self.lock();
@@ -539,7 +544,7 @@ impl WriteQueue {
     /// broke: no further key may come that would tell it.
     fn keep_accepted(&self, state: &mut State, text: UnsavedText) {
         state.accepted.retain(|(_, kept)| kept.block != text.block);
-        state.accepted.push((Instant::now(), text));
+        state.accepted.push((SystemClock.now(), text));
         let Some(notices) = self.notices.get() else {
             return;
         };
@@ -549,7 +554,7 @@ impl WriteQueue {
         let me = self.me.clone();
         notices.runtime.spawn(async move {
             loop {
-                tokio::time::sleep(BREAK_CHECK).await;
+                SystemClock.sleep(BREAK_CHECK).await;
                 let Some(queue) = me.upgrade() else { return };
                 let broken = (queue.store_broken)().await;
                 let mut state = queue.lock();

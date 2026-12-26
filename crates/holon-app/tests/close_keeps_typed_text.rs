@@ -156,6 +156,15 @@ fn fixed_sessions() -> Vec<[Session; 2]> {
         breaks_before_quit: false,
     };
     let unsaved = |session: Session, breaks_before_quit| Session {
+        // Each key has its answer before the next one, and before the break.
+        keys: session
+            .keys
+            .iter()
+            .map(|key| Key {
+                then_wait_ms: 100,
+                ..*key
+            })
+            .collect(),
         saves_after_ms: 60_000,
         breaks_before_quit,
         ..session
