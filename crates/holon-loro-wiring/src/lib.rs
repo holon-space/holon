@@ -34,6 +34,16 @@ pub mod memory_backend;
     feature = "iroh-sync",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
+pub mod paired_sync_engine;
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub mod paired_sync_net;
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub mod share_credential_net;
 pub mod share_rehydration_hold;
 pub mod typed_entity_sink;

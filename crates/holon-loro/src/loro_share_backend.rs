@@ -52,6 +52,8 @@ use crate::debounced_commit_worker::DebouncedCommitWorkerHandle;
 use crate::debounced_commit_worker::any_commit;
 use crate::debounced_commit_worker::local_only;
 use crate::debounced_commit_worker::{self};
+use crate::fleet_roster::DeviceKey;
+use crate::fleet_roster::paired_devices;
 use crate::iroh_advertiser::ALPN_PREFIX;
 use crate::iroh_advertiser::EndpointStopped;
 use crate::iroh_advertiser::IrohAdvertiser;
@@ -64,6 +66,8 @@ use crate::iroh_sync_adapter::sync_on_connection_enrolled;
 use crate::loro_document_store::DocScope;
 use crate::loro_document_store::LoroDocumentStore;
 use crate::owner_identity::OwnerIdentityKey;
+use crate::pairing_or_sharing::Act;
+use crate::pairing_or_sharing::ActClaim;
 use crate::peer_import::PeerReadAccess;
 use crate::roster_sidecar::RosterSidecar;
 use crate::roster_sidecar::RosterSidecarBody;
@@ -692,7 +696,7 @@ impl ShareRoot {
     fn placement(&self, global: &LoroDoc) -> anyhow::Result<RootPlacement> {
         let tree = global.get_tree(crate::loro_backend::TREE_NAME);
         let parent = crate::loro_backend::node_parent_uri(&tree, self.mount)?;
-        let sort_key = crate::loro_backend::node_sort_key(&tree, self.mount).ok_or_else(|| {
+        let sort_key = crate::loro_backend::node_sort_key(global, self.mount).ok_or_else(|| {
             anyhow::anyhow!(
                 "mount node {:?} has no fractional index, so the row it places has no position",
                 self.mount
@@ -1340,11 +1344,8 @@ impl LoroShareBackend {
             .with_read(|doc| {
                 let node = find_tree_id_by_stable_id(doc, &mount)
                     .ok_or_else(|| anyhow::anyhow!("no mount node in the global doc"))?;
-                crate::loro_backend::node_sort_key(
-                    &doc.get_tree(crate::loro_backend::TREE_NAME),
-                    node,
-                )
-                .ok_or_else(|| anyhow::anyhow!("the mount node has no fractional index"))
+                crate::loro_backend::node_sort_key(doc, node)
+                    .ok_or_else(|| anyhow::anyhow!("the mount node has no fractional index"))
             })
             .map_err(|e| err(format!("read the position of mount {mount}: {e:#}")))?;
         let mut row = holon_api::Block::new_text(mount, EntityUri::parse(parent_block_uri)?, "");
@@ -2228,6 +2229,17 @@ fn first_local_collision(global: &LoroDoc, ops: &[(String, StorageEntity)]) -> O
 /// identity, just not yet a readable one.
 /// The refusal of a second accept of a share this device already holds.
 impl LoroShareBackend {
+    /// Claims the time of a share or an accept, on a device that is not paired.
+    async fn begin_on_unpaired_device(&self, act: Act) -> Result<ActClaim> {
+        let store = self.store.read().await;
+        let claim = store.running_acts.begin(act)?;
+        let devices = paired_devices(store.storage_dir())?;
+        if !devices.is_empty() {
+            return Err(ShareRefused::DevicePaired { devices }.into());
+        }
+        Ok(claim)
+    }
+
     fn claim_accept(&self, shared_tree_id: &str) -> Result<AcceptClaim> {
         let mut accepting = self.accepting.lock().expect("accept claims lock");
         if !accepting.insert(shared_tree_id.to_string()) {
@@ -2395,6 +2407,17 @@ fn set_stable_id(doc: &LoroDoc, tid: TreeID, stable_id: &str) -> anyhow::Result<
     crate::stable_id_index::write_stable_id(doc, tid, bare)
 }
 
+/// Why this device cannot share or accept a share.
+#[derive(Debug, thiserror::Error)]
+pub enum ShareRefused {
+    #[error(
+        "this device is paired with {}, and shares do not reach a paired device yet, so it cannot \
+         share a block or accept a share",
+        devices.iter().map(|d| d.0.fmt_short().to_string()).collect::<Vec<_>>().join(", ")
+    )]
+    DevicePaired { devices: Vec<DeviceKey> },
+}
+
 /// A random peer id: two mints never author under the same id, so no
 /// `(peer_id, counter)` pair repeats across devices, restarts or crashes.
 fn fresh_peer_id() -> u64 {
@@ -2410,6 +2433,7 @@ fn is_already_advertising(e: &anyhow::Error) -> bool {
 #[async_trait]
 impl SubtreeShareOperations<()> for LoroShareBackend {
     async fn share_subtree(&self, id: &str, retention: Retention) -> Result<OperationResult> {
+        let _act = self.begin_on_unpaired_device(Act::Share).await?;
         let identity = self.identity()?;
         let id_uri =
             EntityUri::parse(id).map_err(|e| err(format!("invalid block URI {id:?}: {e:#}")))?;
@@ -2685,6 +2709,7 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
         parent_id: &str,
         ticket: holon_api::Secret<String>,
     ) -> Result<OperationResult> {
+        let _act = self.begin_on_unpaired_device(Act::Accept).await?;
         let parent_uri = EntityUri::parse(parent_id)
             .map_err(|e| err(format!("invalid parent URI {parent_id:?}: {e:#}")))?;
         if !parent_uri.is_block() {

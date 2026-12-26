@@ -64,6 +64,11 @@ pub mod foreign_root;
     feature = "iroh-sync",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub mod fleet_roster;
 #[cfg(test)]
 mod import_atomicity_probe;
 #[cfg(all(
@@ -97,10 +102,17 @@ pub mod mergeable_child;
 mod mount_index_pbt;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod multi_peer;
+#[cfg(all(
+    test,
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod offline_edit_trim_pbt;
 /// Owner-identity key (ADR 0028 D1/OQ4). Ungated: the owner key signs durable
 /// authority objects (rosters, the crossing log) even without the iroh
 /// transport, so `holon-sharing` can back its `SigningAuthority` with it.
 pub mod owner_identity;
+pub mod pairing_or_sharing;
 /// The on-disk half of whole-store pairing: staging, archive, and the swap.
 pub mod pairing_swap;
 /// The admission gate every remote peer's update passes to reach a replicated
@@ -119,6 +131,7 @@ mod revert_to_rollback_probe;
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 pub mod roster_sidecar;
+mod row_nodes;
 /// The settled-read policy every structural reader of the Loro block tree
 /// routes through (half-born withholding + its reachability closure).
 mod settled_read;

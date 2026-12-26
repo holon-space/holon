@@ -855,12 +855,14 @@ async fn deleted_for_good(
 }
 
 /// P1e, a delete raced by a drain into a deleted carrier: the owner deletes
-/// its carrier of the key, then the entry (with a child) under the receiver's
-/// carrier; the receiver, not yet seeing either, drains the entry into the
-/// owner's carrier with a higher lamport. The user's delete is owed, so the
-/// owner's drain must leave the entry to its re-assert instead of bringing it
-/// back, and the receiver must read the same after the next rounds. Without
-/// `drain`, the same deletes run with no drain and no re-assert.
+/// the entry (with a child) under the receiver's carrier, then the key with
+/// both carriers; the receiver, not yet seeing either, drains the entry into
+/// the owner's carrier with a higher lamport. The receiver then makes the key
+/// again, so a rescue has a live carrier to bring the entry to. The user's
+/// delete is owed, so the owner's drain must leave the entry to its re-assert
+/// instead of bringing it back, and the receiver must read the same after the
+/// next rounds. Without `drain`, the same deletes run with no drain and no
+/// re-assert, and the delete of the entry crosses before the key goes.
 /// Returns the violations and the owner's re-asserts.
 fn run_delete_raced_by_a_drain_into_a_deleted_carrier(drain: bool) -> (Vec<String>, usize) {
     let mut ref_state = wide_e2e_ref();
@@ -873,6 +875,7 @@ fn run_delete_raced_by_a_drain_into_a_deleted_carrier(drain: bool) -> (Vec<Strin
         unreachable!("both_mint yields fixed-id creates")
     };
     let (key, page) = (first.key.clone(), EntityUri::clone(&first.key_parent));
+    let key_title = first.key_title.clone();
     let (entry, other) = (EntityUri::block("raced-e"), EntityUri::block("raced-o"));
     let child = EntityUri::block("raced-e-child");
     for t in mint {
@@ -885,10 +888,26 @@ fn run_delete_raced_by_a_drain_into_a_deleted_carrier(drain: bool) -> (Vec<Strin
     for t in closing_rounds() {
         sut = apply(sut, &mut ref_state, t);
     }
+    let mut out = sut.runtime().block_on(async {
+        let handle = sut.handle();
+        handle.delete_subtree_on(true, &entry).await;
+        handle.settle_both().await;
+        deleted_for_good(handle, true, &entry, &child).await
+    });
+    if !drain {
+        sut.runtime()
+            .block_on(outrank(sut.handle(), false, 1, &other, &page, &key));
+        for t in closing_rounds() {
+            sut = apply(sut, &mut ref_state, t);
+        }
+        out.extend(
+            sut.runtime()
+                .block_on(deleted_for_good(sut.handle(), false, &entry, &child)),
+        );
+    }
     sut.runtime().block_on(async {
         let handle = sut.handle();
         handle.delete_subtree_on(true, &key).await;
-        handle.delete_subtree_on(true, &entry).await;
         outrank(handle, false, 1, &other, &page, &key).await;
         if drain {
             assert!(
@@ -901,7 +920,23 @@ fn run_delete_raced_by_a_drain_into_a_deleted_carrier(drain: bool) -> (Vec<Strin
     for t in closing_rounds() {
         sut = apply(sut, &mut ref_state, t);
     }
-    let (reasserts, mut out) = sut.runtime().block_on(async {
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        for owner in [true, false] {
+            let nodes = handle.carrier_children(owner, &key).await;
+            assert!(
+                nodes.is_empty(),
+                "{}: the deleted {key} still has the nodes {nodes:?}",
+                side_name(owner)
+            );
+        }
+        handle.peer_create_block(&page, &key_title, &key).await;
+        handle.settle_both().await;
+    });
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    let reasserts = sut.runtime().block_on(async {
         let handle = sut.handle();
         let mut issued = 0;
         if drain {
@@ -909,7 +944,8 @@ fn run_delete_raced_by_a_drain_into_a_deleted_carrier(drain: bool) -> (Vec<Strin
             handle.drain_twins(true).await;
         }
         handle.settle_both().await;
-        (issued, deleted_for_good(handle, true, &entry, &child).await)
+        out.extend(deleted_for_good(handle, true, &entry, &child).await);
+        issued
     });
     for t in closing_rounds() {
         sut = apply(sut, &mut ref_state, t);
@@ -1213,7 +1249,7 @@ fn a_delete_raced_by_a_drain_into_a_deleted_carrier_stays_deleted() {
 }
 
 /// The deletes of the P1e static example without a drain: the entry and its
-/// child stay deleted on both sides.
+/// child stay deleted on both sides, before and after the key goes.
 #[test]
 fn a_delete_inside_a_deleted_carrier_without_a_drain_stays_deleted() {
     let (violations, _) = run_delete_raced_by_a_drain_into_a_deleted_carrier(false);

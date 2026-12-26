@@ -470,7 +470,7 @@ impl ConditionKind {
             Self::PeerUpdateRefused { peer, error } => ConditionDetail::with_body(
                 format!(
                     "this device refused edits from peer {peer}: they build on history this \
-                     device no longer holds. The edits stay on the peer"
+                     device does not hold. The edits stay on the peer"
                 ),
                 vec![error.clone()],
             ),
@@ -479,6 +479,40 @@ impl ConditionKind {
                 "peer {peer} runs another sync protocol, so nothing was synced. Update Holon on \
                  both devices to the same version"
             )),
+
+            Self::PeerUnreachable {
+                container,
+                last_success_ms,
+            } => {
+                let last = match last_success_ms {
+                    Some(ms) => {
+                        let at = chrono::DateTime::from_timestamp_millis(*ms)
+                            .expect("the clock gives a time in chrono's range");
+                        format!("last synced {}", at.format("%Y-%m-%d %H:%M UTC"))
+                    }
+                    None => "not synced since Holon started".to_string(),
+                };
+                ConditionDetail::prose(format!(
+                    "paired device {subject} was not reached, so changes in {container} wait on \
+                     both devices ({last}). Holon tries again at the next edit or when the app \
+                     comes to the front"
+                ))
+            }
+
+            Self::PairedSyncNotStarted {
+                cause,
+                store_broken,
+            } => {
+                let edits = if *store_broken {
+                    "Until then edits are not saved; when you type, a notice says where that text \
+                     is"
+                } else {
+                    "Your edits are kept on this device"
+                };
+                ConditionDetail::prose(format!(
+                    "Holon does not sync {subject} with your paired devices: {cause}. {edits}"
+                ))
+            }
 
             // Says what is and is not at risk, because "no recovery code"
             // reads as "my data is one keychain away from gone" and that is

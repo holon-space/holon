@@ -8,7 +8,8 @@
 (*                                                                         *)
 (* Design selects how an import enters the device:                         *)
 (*   "today" - the import applies the batch and nothing reacts to it; a    *)
-(*             delete removes the canonical carrier only                   *)
+(*             delete removes the canonical carrier only (the code removes *)
+(*             every carrier)                                              *)
 (*   "fixed" - RemoteMerge(batch) applies the batch, stamps the frontier   *)
 (*             and enables CarrierMerge for each block id its delta        *)
 (*             touches; CarrierMerge is a separate step that folds the     *)
@@ -138,9 +139,8 @@ LocalCreate(d, x) ==
     /\ clock' = [clock EXCEPT ![d] = @ + 1]
     /\ UNCHANGED <<outbox, pending, firings, lastMerge, deletes>>
 
-\* Models: crates/holon-loro/src/loro_backend.rs:delete_block (today it
-\* deletes the carrier crates/holon-loro/src/stable_id_index.rs:lookup
-\* resolves, the smallest).
+\* Models: crates/holon-loro/src/loro_backend.rs:delete_block (it
+\* deletes every live carrier of the id, as all designs but "today").
 LocalDelete(d, x) ==
     /\ Live(d, x)
     /\ LET gone == IF Design = "today" THEN {Smallest(Carriers(d, x))} ELSE Carriers(d, x)

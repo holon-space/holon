@@ -61,6 +61,8 @@ use crate::iroh_sync_adapter::make_alpn;
 use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
 use crate::loro_document_store::DocScope;
 use crate::loro_document_store::LoroDocumentStore;
+use crate::pairing_or_sharing::Act;
+use crate::pairing_or_sharing::ActClaim;
 use crate::share_enrollment::CapabilitySecret;
 use crate::share_enrollment::ExpiryTime;
 use crate::share_enrollment::ShareRoster;
@@ -152,13 +154,13 @@ impl PairCapability {
 /// can act on it without reading a log.
 #[derive(Debug, thiserror::Error)]
 pub enum PairingRefused {
-    /// The receiver holds per-subtree shares. Their shared documents are
-    /// outside the owner's replication set, so pairing would adopt the owner's
-    /// store and silently drop them. Each share is named by the id the user
-    /// knows it by: a shared page by the page, a shared block by its container.
+    /// The device holds per-subtree shares. Their shared documents are outside
+    /// the replication set: a receiver would silently drop them, and an owner
+    /// would hand over a store without their content. Each share is named by
+    /// the id the user knows it by: a shared page by the page, a shared block
+    /// by its container.
     #[error(
-        "this device holds {} share(s) and cannot be paired while it holds them. {} The shares: {}",
-        shares.len(),
+        "{} These pages are shared: {}. Ask an agent to stop sharing them, then pair again.",
         holon_conditions::condition_detail::UNSHARING_DELETES,
         shares.join(", ")
     )]
@@ -176,7 +178,7 @@ pub enum PairingRefused {
     )]
     ReimportHasNoParent { orphans: Vec<String> },
 
-    /// The pair left an id naming more than one live node — the CRDT-merge
+    /// The re-import gave an id a second live node — the CRDT-merge
     /// outcome the archive-and-re-import exists to prevent. Reported as a
     /// failure of the pair, because a store in that state serves two different
     /// blocks under one id to every reader downstream.
@@ -517,6 +519,7 @@ where
 struct LiveOffer {
     containers: Vec<String>,
     rosters: Vec<SharedRoster>,
+    claim: ActClaim,
 }
 
 /// The pairing operations' production home.
@@ -963,29 +966,17 @@ impl DevicePairing {
         Ok(())
     }
 
-    /// Fail loud when an id names more than one live node.
-    ///
-    /// The pair's postcondition, checked where a merge could have produced the
-    /// state rather than left for a reader downstream to trip over: an id with
-    /// two live nodes serves two different blocks to everything that resolves
-    /// by id.
-    async fn assert_one_node_per_id(&self) -> anyhow::Result<()> {
+    /// The ids that name more than one live node, with the number of nodes.
+    async fn doubled_ids(&self) -> anyhow::Result<std::collections::BTreeMap<String, usize>> {
         let doc = self.store.get_doc(DocScope::Global).await?;
-        let duplicates: Vec<String> = doc.with_read(|d| {
+        doc.with_read(|d| {
             let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
             for id in crate::loro_backend::build_tid_index(d).into_values() {
                 *counts.entry(id).or_default() += 1;
             }
-            Ok(counts
-                .into_iter()
-                .filter(|(_, n)| *n > 1)
-                .map(|(id, n)| format!("{id} ×{n}"))
-                .collect())
-        })?;
-        if duplicates.is_empty() {
-            return Ok(());
-        }
-        Err(PairingRefused::PairLeftDuplicateNodes { duplicates }.into())
+            counts.retain(|_, n| *n > 1);
+            Ok(counts)
+        })
     }
 
     /// Every reason this device cannot adopt this invite, decided before the
@@ -1022,8 +1013,8 @@ impl DevicePairing {
         Ok(())
     }
 
-    /// Refuse pairing while this device holds a share: the wipe of its tree
-    /// would remove the share's mount without the share's exit.
+    /// Refuse pairing while this device holds a share. The caller holds its
+    /// claim, so no share starts after the answer.
     async fn refuse_holding_mounts(&self) -> anyhow::Result<()> {
         let shares = self.mounted_share_ids().await?;
         if !shares.is_empty() {
@@ -1039,6 +1030,10 @@ impl DevicePairing {
     /// running this again: a block the live store already holds is not
     /// re-created, and a conflict copy's id is derived from the id it diverged
     /// from.
+    ///
+    /// Fails when it gave an id a second live node. An id that had several
+    /// before is not its doing: two paired devices that each made the page of
+    /// one day leave two, and a boot must get past them.
     async fn reimport_from_archive(&self, archive: &std::path::Path) -> anyhow::Result<Reimport> {
         let path = crate::pairing_swap::global_snapshot(archive);
         let archived = crate::LoroDocument::load_from_file(&path, "holon_tree_archive".to_string())
@@ -1049,9 +1044,19 @@ impl DevicePairing {
                 )
             })?;
         let own = Self::own_content(&archived)?;
+        let before = self.doubled_ids().await?;
         let reimported = self.reimport(&own).await?;
         self.flush_projection("re-import").await?;
-        self.assert_one_node_per_id().await?;
+        let duplicates: Vec<String> = self
+            .doubled_ids()
+            .await?
+            .into_iter()
+            .filter(|(id, n)| before.get(id).is_none_or(|had| n > had))
+            .map(|(id, n)| format!("{id} ×{n}"))
+            .collect();
+        if !duplicates.is_empty() {
+            return Err(PairingRefused::PairLeftDuplicateNodes { duplicates }.into());
+        }
         Ok(reimported)
     }
 
@@ -1192,6 +1197,8 @@ impl DevicePairingOperations<()> for DevicePairing {
             }
             .into());
         }
+        let claim = self.store.running_acts.begin(Act::Offer)?;
+        self.refuse_holding_mounts().await?;
         let expires_at = ExpiryTime(chrono::Utc::now().timestamp() + INVITE_TTL_SECS);
 
         // One roster per container: a `ShareRoster` binds ONE `shared_tree_id`
@@ -1202,6 +1209,7 @@ impl DevicePairingOperations<()> for DevicePairing {
         let mut minted = LiveOffer {
             containers: Vec::with_capacity(set.len()),
             rosters: Vec::with_capacity(set.len()),
+            claim,
         };
         for container in &set {
             let secret = CapabilitySecret::generate();
@@ -1237,6 +1245,7 @@ impl DevicePairingOperations<()> for DevicePairing {
                         container.id
                     );
                     if !stranded.is_empty() {
+                        minted.claim.keep_until_exit();
                         msg.push_str(&format!(
                             "; and these containers stayed advertised under a capability no \
                              invite names: {}",
@@ -1283,6 +1292,7 @@ impl DevicePairingOperations<()> for DevicePairing {
         let count = offer.containers.len();
         let stranded = self.stop_advertising(&identity, &offer.containers).await;
         if !stranded.is_empty() {
+            offer.claim.keep_until_exit();
             return Err(anyhow::anyhow!(
                 "the offer's rosters are gone but these containers are still advertised, so this \
                  process keeps serving them until it exits: {}",
@@ -1332,12 +1342,13 @@ impl DevicePairingOperations<()> for DevicePairing {
         // can quote the input.
         let invite =
             PairingInvite::decode(invite.expose()).map_err(|e| anyhow::anyhow!("invite: {e}"))?;
+        let _claim = self.store.running_acts.begin(Act::Join)?;
         self.refuse_unpairable(&invite).await?;
 
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
         let (staging, staged, versions) = self.stage_owner_documents(&invite, &stamp).await?;
         self.refuse_trimmed_owner(&invite, &staged).await?;
-        // A share accepted while the dial ran would be wiped below.
+        // The dial took time, and a mount in the tree would be wiped below.
         self.refuse_holding_mounts().await?;
 
         // From here the live store changes. The marker names both directories,

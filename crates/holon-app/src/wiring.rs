@@ -970,6 +970,17 @@ impl FrontendInjectorExt for Injector {
                     ),
                 )
                     as Arc<dyn holon_core::storage::BlockQuerySource>;
+                let document_store = match resolver.try_resolve::<holon_loro::LoroDocumentStore>() {
+                    Ok(store) => Some(store),
+                    Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => None,
+                    Err(e) => panic!(
+                        "boot [component=loro stage=session-resolve]: LoroDocumentStore: {e}"
+                    ),
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let shares = document_store.as_ref().map(|_| {
+                    resolver.resolve::<Arc<holon_loro::iroh_sync_adapter::SharedTreeSyncManager>>()
+                });
                 let session = FrontendSession::from_parts(SessionParts {
                     query_engine,
                     block_query,
@@ -984,6 +995,19 @@ impl FrontendInjectorExt for Injector {
                     holon_config: (*holon_config).clone(),
                     config_dir: config_dir_val.0.clone(),
                     locked_keys: locked_keys.0.clone(),
+                    store_broken: Arc::new(move || {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if shares.as_ref().is_some_and(|shares| shares.is_broken()) {
+                            return Box::pin(std::future::ready(true));
+                        }
+                        let store = document_store.clone();
+                        Box::pin(async move {
+                            match store {
+                                Some(store) => store.is_broken().await,
+                                None => false,
+                            }
+                        })
+                    }),
                     // Closes the ledger and logs every step that never ran.
                     // Required by SessionParts, so it cannot be dropped.
                     boot_report: disclosure.finish(),

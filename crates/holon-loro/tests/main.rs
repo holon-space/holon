@@ -4,8 +4,10 @@ mod a_listener_joins_during_an_event;
 mod batch_rollback_guard;
 mod block_source_boundaries;
 mod compacted_peer_receives_concurrent_edits;
+mod delete_takes_every_node_pbt;
 #[cfg(unix)]
 mod device_key_account_pbt;
+mod device_list_pbt;
 mod ending_a_share_is_warned_of;
 mod field_write_cost;
 mod incremental_reader_agrees_pbt;
@@ -13,6 +15,7 @@ mod layout_create_idempotence;
 mod layout_migration;
 mod pairing_boot_degraded;
 mod pairing_refuses_trimmed_owner;
+mod peer_ledger_pbt;
 mod persisted_read_is_consistent;
 mod projected_blocks_commits_nothing;
 mod shape_gate_cost;

@@ -149,6 +149,7 @@ pub enum ClearingEvent {
     GoHome,
     MountFileSwap,
     PostWriteCommand,
+    PairedRound,
 }
 
 /// The named moment that clears a condition.
@@ -785,13 +786,31 @@ const PEER_UPDATE_REFUSED: ConditionProfile = ConditionProfile::new(
     "A peer's edits were refused",
     icons::WARN,
     ConditionPlacement::Toast,
-    AllClear::UntilRestart,
+    AllClear::NextSuccessOf(ClearingEvent::PairedRound),
     &[],
 );
 
 const SYNC_PROTOCOL_MISMATCH: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "A peer runs another sync protocol",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::NextSuccessOf(ClearingEvent::PairedRound),
+    &[],
+);
+
+const PEER_UNREACHABLE: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Paired device not reached",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::NextSuccessOf(ClearingEvent::PairedRound),
+    &[],
+);
+
+const PAIRED_SYNC_NOT_STARTED: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Paired devices do not sync",
     icons::WARN,
     ConditionPlacement::Toast,
     AllClear::UntilRestart,
@@ -1312,6 +1331,8 @@ impl ConditionKind {
             Self::BearerTicketEnrollment { .. } => BEARER_TICKET_ENROLLMENT,
             Self::PeerUpdateRefused { .. } => PEER_UPDATE_REFUSED,
             Self::SyncProtocolMismatch { .. } => SYNC_PROTOCOL_MISMATCH,
+            Self::PeerUnreachable { .. } => PEER_UNREACHABLE,
+            Self::PairedSyncNotStarted { .. } => PAIRED_SYNC_NOT_STARTED,
             Self::OwnerRecoveryCodeNotShown => OWNER_RECOVERY_CODE_NOT_SHOWN,
             Self::ShareWaitingOnKeychain => SHARE_WAITING_ON_KEYCHAIN,
             Self::NestedShareLoaded { .. } => NESTED_SHARE_LOADED,

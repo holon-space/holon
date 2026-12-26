@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use holon_frontend::typed_writes::UnsavedText;
+use super::UnsavedText;
 
 /// Add `texts` to `file`, one JSON object per line. What is in the file stays:
 /// the person may not have seen the text of an earlier quit.

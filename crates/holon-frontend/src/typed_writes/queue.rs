@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -16,13 +17,17 @@ use futures::future::BoxFuture;
 use futures::future::Either;
 use futures::future::Shared;
 use holon_api::BEFORE_TEXT_PARAM;
+use holon_api::Clock;
+use holon_api::ClockExt;
 use holon_api::EntityName;
 use holon_api::MayBeWritten;
+use holon_api::Mono;
 use holon_api::OpOrigin;
 use holon_api::OpOutcome;
 use holon_api::OperationEngine;
 use holon_api::SOURCE_TEXT_FIELD;
 use holon_api::SourceKeystroke;
+use holon_api::SystemClock;
 use holon_api::Value;
 use tokio::sync::oneshot;
 use tracing::Instrument;
@@ -34,9 +39,22 @@ use super::Touches;
 use super::Typed;
 use super::TypedWrites;
 use super::UnsavedText;
+use super::unsaved_text;
 
 /// After this time without an answer the person is told.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long an accepted text is kept for the case that the store breaks. The
+/// store saves after its answer; a text that it has not saved after this time
+/// is not covered.
+pub const KEEP_ACCEPTED: Duration = Duration::from_secs(5 * 60);
+
+/// How often the store is asked whether it is broken while accepted text is
+/// kept.
+const BREAK_CHECK: Duration = Duration::from_millis(200);
+
+/// How long the quit waits for that answer.
+const BREAK_CHECK_AT_CLOSE: Duration = Duration::from_millis(500);
 
 /// A typed key that waits for its text to be in the store.
 struct Key {
@@ -49,6 +67,10 @@ type Op = Box<dyn FnOnce(Result<(), UnsavedText>) + Send>;
 type Flight = Shared<BoxFuture<'static, ()>>;
 type OnNotice = Box<dyn Fn(&TypedNotice) + Send + Sync>;
 
+/// Whether the store is broken until the next start. Asked after each error
+/// and panic of the store at typed text, and while accepted text is kept.
+pub type StoreBroken = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
+
 /// What the person must know about text that they typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedNotice {
@@ -57,6 +79,19 @@ pub enum TypedNotice {
     MayBeLost(UnsavedText),
     /// The store has not answered; the text still waits for it.
     Unanswered(UnsavedText),
+    /// The store is broken. `error`: why the text is not in `file` either.
+    Broken {
+        text: UnsavedText,
+        file: PathBuf,
+        error: Option<String>,
+    },
+    /// The store broke after it had accepted `texts`, and may not have saved
+    /// them. `error`: why they are not in `file` either.
+    BrokenAfterAccept {
+        texts: Vec<UnsavedText>,
+        file: PathBuf,
+        error: Option<String>,
+    },
 }
 
 impl std::fmt::Display for TypedNotice {
@@ -78,8 +113,56 @@ impl std::fmt::Display for TypedNotice {
                 "This text is not saved yet, the store does not answer: {}",
                 text.value
             ),
+            Self::Broken {
+                text,
+                file,
+                error: None,
+            } => write!(
+                f,
+                "Holon cannot save text any more, restart it. This text is in the file {}: {}",
+                file.display(),
+                text.value
+            ),
+            Self::Broken {
+                text,
+                file,
+                error: Some(error),
+            } => write!(
+                f,
+                "Holon cannot save text any more, and it cannot write the file {}: {error}. Copy \
+                 this text, then restart Holon: {}",
+                file.display(),
+                text.value
+            ),
+            Self::BrokenAfterAccept {
+                texts,
+                file,
+                error: None,
+            } => write!(
+                f,
+                "Holon cannot save text any more, restart it. The text of the last minutes may \
+                 not be saved; it is in the file {}: {}",
+                file.display(),
+                values(texts)
+            ),
+            Self::BrokenAfterAccept {
+                texts,
+                file,
+                error: Some(error),
+            } => write!(
+                f,
+                "Holon cannot save text any more, and it cannot write the file {}: {error}. The \
+                 text of the last minutes may not be saved. Copy this text, then restart Holon: {}",
+                file.display(),
+                values(texts)
+            ),
         }
     }
+}
+
+fn values(texts: &[UnsavedText]) -> String {
+    let values: Vec<&str> = texts.iter().map(|text| text.value.as_str()).collect();
+    values.join("\n")
 }
 
 /// The parameters of a typed write besides its texts.
@@ -91,6 +174,32 @@ struct State {
     flights: HashMap<String, Flight>,
     /// `Some` once the session closes: text lost from then on.
     lost_at_close: Option<Vec<UnsavedText>>,
+    /// Text for a broken store that the file did not take.
+    not_kept: Vec<UnsavedText>,
+    /// The newest accepted text of each block, for [`KEEP_ACCEPTED`].
+    accepted: Vec<(Mono, UnsavedText)>,
+    /// A task asks whether the store broke.
+    watched: bool,
+}
+
+impl State {
+    fn forget_old_accepted(&mut self) {
+        let now = SystemClock.now();
+        self.accepted.retain(|(at, _)| now - *at < KEEP_ACCEPTED);
+    }
+
+    fn take_accepted(&mut self) -> Vec<UnsavedText> {
+        self.forget_old_accepted();
+        let accepted = std::mem::take(&mut self.accepted);
+        accepted.into_iter().map(|(_, text)| text).collect()
+    }
+}
+
+/// The answer of the store to the write of `text`.
+struct Landed {
+    text: UnsavedText,
+    answer: Result<OpOutcome>,
+    broken: bool,
 }
 
 struct Notices {
@@ -103,15 +212,24 @@ struct Notices {
 pub(crate) struct WriteQueue {
     me: Weak<Self>,
     engine: Arc<dyn OperationEngine>,
+    store_broken: StoreBroken,
+    /// Where text goes that a broken store cannot take.
+    unsaved_text_file: PathBuf,
     state: Mutex<State>,
     notices: OnceLock<Notices>,
 }
 
 impl WriteQueue {
-    pub(crate) fn new(engine: Arc<dyn OperationEngine>) -> Arc<Self> {
+    pub(crate) fn new(
+        engine: Arc<dyn OperationEngine>,
+        store_broken: StoreBroken,
+        unsaved_text_file: PathBuf,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             engine,
+            store_broken,
+            unsaved_text_file,
             state: Mutex::default(),
             notices: OnceLock::new(),
         })
@@ -260,13 +378,28 @@ impl WriteQueue {
             }
         };
         let in_time = tokio::time::timeout(budget, settled).await.is_ok();
-        let mut state = self.lock();
-        let mut unsaved = state.lost_at_close.take().expect("set above");
-        let rest = state.writes.unconfirmed();
+        let (lost, rest) = {
+            let mut state = self.lock();
+            let lost = state.lost_at_close.take().expect("set above");
+            (lost, state.writes.unconfirmed())
+        };
         assert!(
             !in_time || rest.is_empty(),
             "text waits for nothing: {rest:?}"
         );
+        // Without an answer the text goes to the file: twice is better than
+        // not at all.
+        let broken = SystemClock
+            .timeout(BREAK_CHECK_AT_CLOSE, (self.store_broken)())
+            .await
+            .unwrap_or(true);
+        let mut state = self.lock();
+        let mut unsaved = Vec::new();
+        if broken {
+            unsaved = state.take_accepted();
+        }
+        unsaved.append(&mut state.not_kept);
+        unsaved.extend(lost);
         unsaved.extend(rest);
         unsaved
     }
@@ -319,17 +452,24 @@ impl WriteQueue {
     /// writes.
     fn apply(
         &self,
-        landed: Option<(&str, Result<OpOutcome>)>,
+        landed: Option<Landed>,
         event: impl FnOnce(&mut TypedWrites<Key, Params, Op>) -> Steps<Key, Params, Op>,
     ) {
         let mut lost = Vec::new();
         let mut notices = Vec::new();
         {
             let mut state = self.lock();
-            let mut answer = landed.map(|(block, answer)| {
-                state.flights.remove(block);
-                answer
+            let broken = landed.as_ref().is_some_and(|landed| landed.broken);
+            let mut answer = landed.map(|landed| {
+                state.flights.remove(&landed.text.block);
+                if landed.answer.is_ok() {
+                    self.keep_accepted(&mut state, landed.text);
+                }
+                landed.answer
             });
+            if broken {
+                notices.extend(self.accepted_to_file(&mut state));
+            }
             for step in event(&mut state.writes) {
                 match step {
                     Step::Send(typed) => {
@@ -358,6 +498,13 @@ impl WriteQueue {
                         lost.push(text.clone());
                         notices.push(TypedNotice::Lost(text));
                     }
+                    // Under the lock, so the texts of one block stand in the
+                    // file in the order in which they were typed.
+                    Step::Doubt(text) if broken => {
+                        let error = self.to_file(&mut state, vec![text.clone()]);
+                        let file = self.unsaved_text_file.clone();
+                        notices.push(TypedNotice::Broken { text, file, error });
+                    }
                     Step::Doubt(text) => {
                         lost.push(text.clone());
                         notices.push(TypedNotice::MayBeLost(text));
@@ -373,8 +520,59 @@ impl WriteQueue {
         }
     }
 
+    /// Add `texts` to the file, behind those that it did not take before.
+    /// Returns why it cannot be written.
+    fn to_file(&self, state: &mut State, texts: Vec<UnsavedText>) -> Option<String> {
+        state.not_kept.extend(texts);
+        let written = unsaved_text::keep(&self.unsaved_text_file, &state.not_kept);
+        if written.is_ok() {
+            state.not_kept.clear();
+        }
+        written.err().map(|e| e.to_string())
+    }
+
+    fn accepted_to_file(&self, state: &mut State) -> Option<TypedNotice> {
+        let texts = state.take_accepted();
+        (!texts.is_empty()).then(|| TypedNotice::BrokenAfterAccept {
+            error: self.to_file(state, texts.clone()),
+            texts,
+            file: self.unsaved_text_file.clone(),
+        })
+    }
+
+    /// Keep `text` until it is old, and ask during that time whether the store
+    /// broke: no further key may come that would tell it.
+    fn keep_accepted(&self, state: &mut State, text: UnsavedText) {
+        state.accepted.retain(|(_, kept)| kept.block != text.block);
+        state.accepted.push((SystemClock.now(), text));
+        let Some(notices) = self.notices.get() else {
+            return;
+        };
+        if std::mem::replace(&mut state.watched, true) {
+            return;
+        }
+        let me = self.me.clone();
+        notices.runtime.spawn(async move {
+            loop {
+                SystemClock.sleep(BREAK_CHECK).await;
+                let Some(queue) = me.upgrade() else { return };
+                let broken = (queue.store_broken)().await;
+                let mut state = queue.lock();
+                let notice = broken.then(|| queue.accepted_to_file(&mut state)).flatten();
+                state.forget_old_accepted();
+                let done = state.accepted.is_empty();
+                state.watched = !done;
+                drop(state);
+                notice.into_iter().for_each(|notice| queue.notify(notice));
+                if done {
+                    return;
+                }
+            }
+        });
+    }
+
     fn launch(&self, typed: Typed<(), Params>, span: Span) -> Flight {
-        let block = typed.block.clone();
+        let text = typed.unsaved();
         let write = span.in_scope(|| self.write(typed));
         let run = AssertUnwindSafe(write.instrument(span)).catch_unwind();
         let limit = self.notices.get().map(|notices| {
@@ -389,7 +587,7 @@ impl WriteQueue {
                     Either::Left((answer, _)) => answer,
                     Either::Right(((), run)) => {
                         if let Some(queue) = me.upgrade() {
-                            queue.overdue(&block);
+                            queue.overdue(&text.block);
                         }
                         run.await
                     }
@@ -399,12 +597,20 @@ impl WriteQueue {
                 Err(anyhow::anyhow!("the store panicked at typed text").context(MayBeWritten))
             });
             if let Some(queue) = me.upgrade() {
+                let broken = answer.is_err() && (queue.store_broken)().await;
                 let event = match &answer {
                     Ok(_) => TypedWrites::accepted,
+                    Err(_) if broken => TypedWrites::uncertain,
                     Err(e) if e.downcast_ref::<MayBeWritten>().is_some() => TypedWrites::uncertain,
                     Err(_) => TypedWrites::refused,
                 };
-                queue.apply(Some((&block, answer)), |writes| event(writes, &block));
+                let block = text.block.clone();
+                let landed = Landed {
+                    text,
+                    answer,
+                    broken,
+                };
+                queue.apply(Some(landed), |writes| event(writes, &block));
             }
         }
         .boxed()

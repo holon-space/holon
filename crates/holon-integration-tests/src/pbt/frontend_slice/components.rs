@@ -214,6 +214,71 @@ impl HeadlessStore {
     pub(crate) fn config_dir(&self) -> PathBuf {
         self.temp.path().to_path_buf()
     }
+
+    /// See [`RebootGap::OtherStore`].
+    async fn replace_with(&self, saved: &Path) {
+        use holon_filesystem::FileSystem;
+        for (from, to) in [("home", self.temp.path()), ("vault", &self.org_root)] {
+            assert!(
+                saved.join(from).is_dir(),
+                "[other store] no {from} in {saved:?}"
+            );
+            assert!(to.is_dir(), "[other store] no {to:?}");
+        }
+        for entry in std::fs::read_dir(self.temp.path()).expect("[other store] read the home") {
+            let path = entry.expect("[other store] an entry").path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
+            .unwrap_or_else(|e| panic!("[other store] remove {}: {e}", path.display()));
+        }
+        copy_tree(&saved.join("home"), self.temp.path());
+        let fs = self.org_fs.as_ref();
+        let held = FileSystem::scan_directory(fs, &self.org_root)
+            .await
+            .expect("[other store] scan the vault");
+        for path in held.files {
+            fs.remove_file(&path)
+                .unwrap_or_else(|e| panic!("[other store] remove {}: {e}", path.display()));
+        }
+        let vault = saved.join("vault");
+        for from in walk_files(&vault) {
+            let path = self
+                .org_root
+                .join(from.strip_prefix(&vault).expect("below it"));
+            fs.mkdir_all(path.parent().expect("a vault file has a folder"));
+            let bytes = std::fs::read(&from).expect("[other store] read a vault file");
+            FileSystem::write(fs, &path, &bytes)
+                .await
+                .unwrap_or_else(|e| panic!("[other store] write {}: {e}", path.display()));
+        }
+    }
+}
+
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .flat_map(|entry| {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                walk_files(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    for file in walk_files(from) {
+        let out = to.join(file.strip_prefix(from).expect("a file below its folder"));
+        std::fs::create_dir_all(out.parent().expect("a file has a folder"))
+            .unwrap_or_else(|e| panic!("create the folder of {}: {e}", out.display()));
+        std::fs::copy(&file, &out)
+            .unwrap_or_else(|e| panic!("copy {} to {}: {e}", file.display(), out.display()));
+    }
 }
 
 /// The vault dir of a missing-vault boot, under the temp dir, named as the
@@ -392,6 +457,9 @@ pub enum RebootGap {
     /// The database records another scalar-function set, as one an older
     /// binary built does.
     FunctionSetChanged,
+    /// The store of another run replaces this one's: `home` below the path is
+    /// its config, database and Loro files, `vault` its org files.
+    OtherStore(PathBuf),
     /// The app dies while `doc`'s file churns: the store holds every edit,
     /// the file what the last landed write left, and the churn ends with the
     /// process. What the next boot meets is the whole point — when `owed`, a
@@ -1609,6 +1677,13 @@ impl HeadlessFrontendComponent {
         });
     }
 
+    /// Reboot over the store that another run left; see
+    /// [`RebootGap::OtherStore`].
+    pub async fn reboot_over(&self, saved: &Path) {
+        self.reboot_through(RebootGap::OtherStore(saved.to_path_buf()))
+            .await;
+    }
+
     /// [`Self::reboot`], running `between` while no session holds the vault.
     pub(crate) async fn reboot_through(&self, between: RebootGap) {
         let before = self.store_block_ids().await;
@@ -1630,6 +1705,7 @@ impl HeadlessFrontendComponent {
             | RebootGap::EpochFlipRejected
             | RebootGap::BacklogHeld
             | RebootGap::FunctionSetChanged
+            | RebootGap::OtherStore(_)
             | RebootGap::DatabaseHeld
             | RebootGap::DatabaseReleased
             | RebootGap::Crashed { .. } => None,
@@ -1733,6 +1809,7 @@ impl HeadlessFrontendComponent {
             .await
             .unwrap_or_else(|e| panic!("[reboot] {e:#}"));
         let backlog_held = matches!(between, RebootGap::BacklogHeld);
+        let other_store = matches!(between, RebootGap::OtherStore(_));
         match between {
             RebootGap::Nothing | RebootGap::DatabaseReleased => {}
             RebootGap::DatabaseHeld => {
@@ -1746,6 +1823,7 @@ impl HeadlessFrontendComponent {
             }
             RebootGap::BacklogHeld => self.store.org_fs.hold_reads_with_extension("cook"),
             RebootGap::FunctionSetChanged => record_foreign_function_set(&self.store.db_path()),
+            RebootGap::OtherStore(ref saved) => self.store.replace_with(saved).await,
             RebootGap::EpochFlipRejected => {
                 crate::test_environment::run_epoch_flip_rejection_check(
                     self.store.temp.path(),
@@ -1851,7 +1929,9 @@ impl HeadlessFrontendComponent {
         // file that is behind its store, so what the block set becomes is the
         // CATALOG's question (`inv-blocks-match-ref` against the model), not a
         // harness assert that would mask the answer.
-        if crashed {
+        //
+        // Another run's store holds another block set; its test judges it.
+        if crashed || other_store {
             return;
         }
         let removed: std::collections::BTreeSet<String> = match &headline_cut {
@@ -2179,6 +2259,14 @@ impl HeadlessFrontendComponent {
             .try_resolve::<Arc<holon_loro::device_pairing_op::DevicePairing>>()
             .ok() // ALLOW(ok): optional DI service — absent when Loro is disabled
             .map(|pairing| (*pairing).clone())
+    }
+
+    /// The network identity of this session, which its paired devices list.
+    pub fn device_key(&self) -> holon_loro::fleet_roster::DeviceKey {
+        let slot = self
+            .injector()
+            .resolve::<Arc<holon_loro::share_identity::IdentitySlot>>();
+        holon_loro::fleet_roster::DeviceKey(slot.require().expect("the device key").public())
     }
 
     pub(crate) fn loro_sync_handle(&self) -> Option<Arc<holon_loro::LoroSyncControllerHandle>> {

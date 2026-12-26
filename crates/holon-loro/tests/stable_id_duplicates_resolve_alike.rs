@@ -135,8 +135,8 @@ fn layout_case(small_first: bool) {
     rt.block_on(backend.delete_block(&format!("block:{ID}")))
         .unwrap();
     assert!(
-        deleted(&layout, small) && deleted(&layout, kid) && !deleted(&layout, large),
-        "a delete of `{ID}` removes the smallest carrier and its child"
+        deleted(&layout, small) && deleted(&layout, kid) && deleted(&layout, large),
+        "a delete of `{ID}` removes both carriers and the child"
     );
 }
 

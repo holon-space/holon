@@ -101,6 +101,8 @@ pub struct LoroDocumentStore {
     /// only below it. Loaded on first use.
     #[cfg(not(target_arch = "wasm32"))]
     peer_versions: Arc<std::sync::OnceLock<Arc<crate::peer_versions::PeerVersions>>>,
+    /// Here because the pairing ops and the share ops both hold this store.
+    pub(crate) running_acts: Arc<crate::pairing_or_sharing::RunningActs>,
 }
 
 /// What one doc's snapshot plus update log hold on disk.
@@ -137,6 +139,7 @@ impl LoroDocumentStore {
             text_undo: Arc::new(std::sync::OnceLock::new()),
             #[cfg(not(target_arch = "wasm32"))]
             peer_versions: Arc::new(std::sync::OnceLock::new()),
+            running_acts: Arc::default(),
         }
     }
 
@@ -232,6 +235,18 @@ impl LoroDocumentStore {
             DocScope::Global => &self.global_doc,
             DocScope::Layout => &self.layout_doc,
         }
+    }
+
+    /// Whether a panic broke a loaded document for good
+    /// ([`LoroDocument::is_broken`]).
+    pub async fn is_broken(&self) -> bool {
+        for scope in [DocScope::Global, DocScope::Layout] {
+            let doc = self.doc_slot(scope).read().await;
+            if doc.as_ref().is_some_and(|doc| doc.is_broken()) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Get one of the two LoroDocuments, loading from disk or creating fresh.
@@ -498,6 +513,9 @@ impl LoroDocumentStore {
                 on_disk.frontiers = delta.frontiers;
                 on_disk.vv = delta.vv;
                 on_disk.log_bytes += record;
+                if scope == DocScope::Global {
+                    self.peer_versions()?.saved(&on_disk.vv);
+                }
                 return Ok(());
             }
         }
@@ -528,6 +546,9 @@ impl LoroDocumentStore {
         holon_filesystem::fs_port::write_durable_blocking(&path, &full.bytes)
             .with_context(|| format!("save {} to {}", scope.doc_id(), path.display()))?;
         update_log::reset(&log)?;
+        if scope == DocScope::Global {
+            self.peer_versions()?.saved(&full.vv);
+        }
         saved.insert(
             scope.doc_id(),
             Persisted {

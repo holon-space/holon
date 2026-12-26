@@ -14,6 +14,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use holon_loro::LoroDocument;
 use holon_loro::WriteOrigin;
+use holon_loro::fleet_roster::DeviceKey;
 use holon_loro::loro_document::SaveExport;
 use holon_loro::peer_versions::Hello;
 use holon_loro::peer_versions::PeerVersions;
@@ -69,6 +70,9 @@ enum Op {
 #[derive(Clone, Debug)]
 struct Case {
     devices: usize,
+    /// The owner never heard the last device after it gave out the history:
+    /// it knows only that it enrolled the device.
+    late: bool,
     ops: Vec<Op>,
 }
 
@@ -88,6 +92,10 @@ struct Device {
     versions: PeerVersions,
     /// The file of the last trimming save and the version it holds.
     saved: Option<(Vec<u8>, VersionVector)>,
+}
+
+fn late_key() -> DeviceKey {
+    DeviceKey(iroh::SecretKey::from_bytes(&[7; 32]).public())
 }
 
 fn load(bytes: &[u8], peer: u64) -> Result<LoroDocument> {
@@ -192,6 +200,7 @@ struct Run {
     /// Holds every edit from the moment it is made, and is never trimmed.
     archive: LoroDocument,
     next_peer: u64,
+    late: Option<usize>,
     /// Every version a device had after an op.
     past: Vec<VersionVector>,
 }
@@ -199,7 +208,7 @@ struct Run {
 impl Run {
     /// Device 0 writes, every other device adopts its history, and each pair
     /// is recorded as pairing records it.
-    fn open(devices: usize) -> Result<Self> {
+    fn open(devices: usize, late: bool) -> Result<Self> {
         let owner = Device {
             doc: LoroDocument::new_with_peer_id("doc".into(), Some(1))?,
             versions: PeerVersions::in_memory(100),
@@ -209,6 +218,7 @@ impl Run {
             devices: vec![owner],
             archive: LoroDocument::new_with_peer_id("archive".into(), Some(99))?,
             next_peer: 2,
+            late: late.then_some(devices - 1),
             past: Vec::new(),
         };
         run.write(0, |text| text.insert(0, "base"))?;
@@ -220,11 +230,15 @@ impl Run {
                 saved: None,
             };
             run.next_peer += 1;
-            run.devices[0].versions.record(&Hello {
-                device: Some(joiner.versions.device()),
-                vv: VersionVector::new().encode(),
-                known: Vec::new(),
-            })?;
+            if run.late == Some(d) {
+                run.devices[0].versions.enroll(late_key())?;
+            } else {
+                run.devices[0].versions.record(&Hello {
+                    device: Some(joiner.versions.device()),
+                    vv: VersionVector::new().encode(),
+                    known: Vec::new(),
+                })?;
+            }
             joiner.versions.record(&run.devices[0].hello()?)?;
             run.past.push(joiner.vv()?);
             run.devices.push(joiner);
@@ -248,6 +262,8 @@ impl Run {
     }
 
     fn exchange(&mut self, from: usize, to: usize, cut: bool) -> Result<()> {
+        let reaches_late =
+            !cut && (from == 0 || to == 0) && self.late.is_some_and(|l| l == from + to);
         let (from, to) = (&self.devices[from], &self.devices[to]);
         let (from_hello, to_hello) = (from.hello()?, to.hello()?);
         let (from_vv, to_vv) = (from.vv()?, to.vv()?);
@@ -258,10 +274,26 @@ impl Run {
             import(from, &to.updates_since(&from_vv)?, &to_vv).context("the acceptor")?;
             from.versions.record(&to_hello)?;
         }
+        if reaches_late {
+            self.devices[0].versions.reached(late_key())?;
+        }
         Ok(())
     }
 
+    /// A device that the owner did not tell of the late one does not trim: the
+    /// hello names no device without a row, so its ledger cannot hold it back.
     fn trim(&mut self, device: usize, seen: &mut Seen) -> Result<()> {
+        if let Some(late) = self.late {
+            let knows = |d: usize| {
+                let known = self.devices[d].versions.known();
+                known.contains_key(&self.devices[late].versions.device())
+            };
+            if device == 0 && !knows(0) {
+                seen.count("a device not reached yet");
+            } else if device != late && !knows(device) {
+                return Ok(());
+            }
+        }
         let (bytes, start) =
             self.devices[device].trim_save(&self.devices[device].floor()?, seen)?;
         for (other, peer) in self.devices.iter().enumerate() {
@@ -349,7 +381,7 @@ impl Run {
 }
 
 fn check(case: &Case, seen: &mut Seen) -> Result<()> {
-    let mut run = Run::open(case.devices)?;
+    let mut run = Run::open(case.devices, case.late)?;
     for (n, op) in case.ops.iter().enumerate() {
         run.step(*op, seen)
             .with_context(|| format!("op {n}, {op:?}"))?;
@@ -376,8 +408,8 @@ fn op(devices: usize) -> impl Strategy<Value = Op> {
 }
 
 fn case_strategy() -> impl Strategy<Value = Case> {
-    (2..=4usize).prop_flat_map(|devices| {
-        prop::collection::vec(op(devices), 0..24).prop_map(move |ops| Case { devices, ops })
+    (2..=4usize, any::<bool>()).prop_flat_map(|(devices, late)| {
+        prop::collection::vec(op(devices), 0..24).prop_map(move |ops| Case { devices, late, ops })
     })
 }
 
@@ -400,8 +432,27 @@ fn static_examples() -> Vec<(&'static str, Case)> {
     // The owner's write, three joiners, three edits, two pulls.
     const DEVICE_3_AFTER_BOTH_PULLS: usize = 8;
     let restart = |device| Op::TrimRestart { device };
-    let case = |devices, ops| Case { devices, ops };
+    let case = |devices, ops| Case {
+        devices,
+        late: false,
+        ops,
+    };
     vec![
+        (
+            "the owner trims before it ever heard the last device",
+            Case {
+                devices: 3,
+                late: true,
+                ops: vec![
+                    edit(0),
+                    sync(0, 1),
+                    edit(0),
+                    sync(0, 1),
+                    edit(2),
+                    restart(0),
+                ],
+            },
+        ),
         (
             // Loro panics on the peer's edit when the cut is this one op.
             "one op after the last sync, then a trim, and the peer wrote apart",
@@ -578,6 +629,7 @@ fn every_edit_is_taken_after_any_trim() {
         "one op ahead of the floor",
         "new cut",
         "no new cut",
+        "a device not reached yet",
     ] {
         assert!(seen.contains_key(what), "no trim met: {what}");
     }
@@ -606,7 +658,7 @@ fn a_long_session_in_sync_gets_a_shorter_history() {
     runner
         .run(&prop::collection::vec(writer, 32..96), |rounds| {
             let session = || -> Result<()> {
-                let mut run = Run::open(2)?;
+                let mut run = Run::open(2, false)?;
                 let mut seen = Seen::default();
                 let mut ends = Vec::new();
                 for (n, writer) in rounds.iter().enumerate() {

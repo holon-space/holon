@@ -213,13 +213,20 @@ impl LoroDocument {
 
     pub fn apply_update(&self, update: &[u8]) -> Result<()> {
         self.apply_update_with_origin(WriteOrigin::Reconcile, update)
+            .map(drop)
     }
 
-    pub fn apply_update_with_origin(&self, origin: WriteOrigin, update: &[u8]) -> Result<()> {
+    /// `pending` in the returned status names the changes that did not come in
+    /// yet, because this document lacks what they build on.
+    pub fn apply_update_with_origin(
+        &self,
+        origin: WriteOrigin,
+        update: &[u8],
+    ) -> Result<loro::ImportStatus> {
         self.lock.write(&self.doc_id, || {
-            self.doc.import_with(update, &origin.as_origin())?;
+            let status = self.doc.import_with(update, &origin.as_origin())?;
             debug!("Applied update of {} bytes", update.len());
-            Ok(())
+            Ok(status)
         })
     }
 
@@ -366,6 +373,17 @@ impl LoroDocument {
         }
 
         Ok(result)
+    }
+
+    /// Whether a panic broke the doc for good: until the next start it takes no
+    /// write and answers no read.
+    pub fn is_broken(&self) -> bool {
+        self.lock.is_broken()
+    }
+
+    /// Returns once [`Self::is_broken`].
+    pub async fn until_broken(&self) {
+        self.lock.until_broken().await
     }
 
     /// The raw inner doc, OUTSIDE the doc-boundary lock.

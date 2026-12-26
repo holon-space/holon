@@ -8,8 +8,13 @@
 //! ([`PeerVersions::floor`]) and the own version is history every device
 //! already has: an
 //! update any of them sends later depends only on ops above it.
+//!
+//! A device gets the history when it is enrolled, but its row only with the
+//! hello of its first round. Until then its network key stands in the ledger
+//! as not reached, and nothing may be trimmed.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -20,7 +25,10 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
-const FILE_NAME: &str = "peer-versions.json";
+#[cfg(feature = "iroh-sync")]
+use crate::fleet_roster::DeviceKey;
+
+pub const FILE_NAME: &str = "peer-versions.json";
 
 /// The version map one handshake side sends. `device` is `None` for a
 /// document no ledger tracks (a share document); its receiver records nothing.
@@ -45,10 +53,23 @@ impl Hello {
     }
 }
 
+/// A `DeviceKey`. A build without the transport keeps the rows of its ledger
+/// too, so that it does not trim either.
+type KeyBytes = [u8; 32];
+
 #[derive(Serialize, Deserialize)]
 struct Ledger {
     device: u64,
     known: BTreeMap<u64, Vec<u8>>,
+    /// A ledger written before devices were enrolled by key has no such field.
+    #[serde(default)]
+    unreached: BTreeSet<KeyBytes>,
+}
+
+#[derive(Clone, Default)]
+struct Rows {
+    known: BTreeMap<u64, VersionVector>,
+    unreached: BTreeSet<KeyBytes>,
 }
 
 /// The persisted map `device -> last known version vector` of one replicated
@@ -56,7 +77,10 @@ struct Ledger {
 pub struct PeerVersions {
     path: Option<PathBuf>,
     device: u64,
-    known: Mutex<BTreeMap<u64, VersionVector>>,
+    rows: Mutex<Rows>,
+    /// What this device's disk holds of the document; `None` where no store
+    /// writes it.
+    on_disk: Option<Mutex<VersionVector>>,
 }
 
 impl PeerVersions {
@@ -69,6 +93,7 @@ impl PeerVersions {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ledger {
                 device: rand::random(),
                 known: BTreeMap::new(),
+                unreached: BTreeSet::new(),
             },
             Err(e) => {
                 return Err(e)
@@ -87,9 +112,13 @@ impl PeerVersions {
         let this = Self {
             path: Some(path),
             device: ledger.device,
-            known: Mutex::new(known),
+            rows: Mutex::new(Rows {
+                known,
+                unreached: ledger.unreached,
+            }),
+            on_disk: Some(Mutex::default()),
         };
-        this.save(&this.known.lock())?;
+        this.save(&this.rows.lock())?;
         Ok(this)
     }
 
@@ -99,7 +128,8 @@ impl PeerVersions {
         Self {
             path: None,
             device,
-            known: Mutex::new(BTreeMap::new()),
+            rows: Mutex::default(),
+            on_disk: None,
         }
     }
 
@@ -108,16 +138,29 @@ impl PeerVersions {
     }
 
     pub fn known(&self) -> BTreeMap<u64, VersionVector> {
-        self.known.lock().clone()
+        self.rows.lock().known.clone()
     }
 
+    /// The document is on this device's disk up to `vv`.
+    pub fn saved(&self, vv: &VersionVector) {
+        let on_disk = self.on_disk.as_ref().expect("a store keeps this ledger");
+        on_disk.lock().merge(vv);
+    }
+
+    /// The peers trim below what this names, and this device can come back
+    /// with only its disk.
     pub fn hello(&self, own: &VersionVector) -> Hello {
+        let held = match &self.on_disk {
+            Some(on_disk) => own.intersection(&on_disk.lock()),
+            None => own.clone(),
+        };
         Hello {
             device: Some(self.device),
-            vv: own.encode(),
+            vv: held.encode(),
             known: self
-                .known
+                .rows
                 .lock()
+                .known
                 .iter()
                 .map(|(device, vv)| (*device, vv.encode()))
                 .collect(),
@@ -143,33 +186,66 @@ impl PeerVersions {
         self.merge(other.known())
     }
 
+    /// Holds back every trim until `device` is [`Self::reached`]. Call it
+    /// before the device gets the history.
+    #[cfg(feature = "iroh-sync")]
+    pub fn enroll(&self, device: DeviceKey) -> Result<()> {
+        self.update(|rows| {
+            rows.unreached.insert(*device.0.as_bytes());
+        })
+    }
+
+    /// Call it only after a round with `device` ended well: that round
+    /// recorded the row of the device.
+    #[cfg(feature = "iroh-sync")]
+    pub fn reached(&self, device: DeviceKey) -> Result<()> {
+        self.update(|rows| {
+            rows.unreached.remove(device.0.as_bytes());
+        })
+    }
+
     /// The version below which every tracked device holds the history (the
-    /// meet of the map), or `None` when no device is tracked: then nothing
-    /// may be trimmed, since a device that pairs later is not in the map.
+    /// meet of the map), empty while an enrolled device was not reached, or
+    /// `None` when no device is tracked: then nothing may be trimmed, since a
+    /// device that pairs later is not in the map.
     pub fn floor(&self) -> Option<VersionVector> {
-        let known = self.known.lock();
-        let mut entries = known.values();
+        let rows = self.rows.lock();
+        if !rows.unreached.is_empty() {
+            return Some(VersionVector::new());
+        }
+        let mut entries = rows.known.values();
         let first = entries.next()?.clone();
         Some(entries.fold(first, |floor, vv| floor.intersection(vv)))
     }
 
     fn merge(&self, entries: impl IntoIterator<Item = (u64, VersionVector)>) -> Result<()> {
-        let mut known = self.known.lock();
-        for (device, vv) in entries {
-            if device != self.device {
-                known.entry(device).or_default().merge(&vv);
+        self.update(|rows| {
+            for (device, vv) in entries {
+                if device != self.device {
+                    rows.known.entry(device).or_default().merge(&vv);
+                }
             }
-        }
-        self.save(&known)
+        })
     }
 
-    fn save(&self, known: &BTreeMap<u64, VersionVector>) -> Result<()> {
+    /// A change that could not be written is not in effect either.
+    fn update(&self, change: impl FnOnce(&mut Rows)) -> Result<()> {
+        let mut rows = self.rows.lock();
+        let mut changed = rows.clone();
+        change(&mut changed);
+        self.save(&changed)?;
+        *rows = changed;
+        Ok(())
+    }
+
+    fn save(&self, rows: &Rows) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         let ledger = Ledger {
             device: self.device,
-            known: known.iter().map(|(d, vv)| (*d, vv.encode())).collect(),
+            known: rows.known.iter().map(|(d, vv)| (*d, vv.encode())).collect(),
+            unreached: rows.unreached.clone(),
         };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)

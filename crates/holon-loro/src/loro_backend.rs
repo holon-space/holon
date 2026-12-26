@@ -1590,7 +1590,7 @@ fn decode_version(version: &Version) -> Result<loro::Frontiers, ApiError> {
 /// the node between enumeration and the per-node reads — from a genuine
 /// ordering-invariant violation on a live node. `Err` from `is_node_deleted`
 /// means the tree no longer knows the node at all: the same torn shape.
-fn node_deleted_now(tree: &loro::LoroTree, node: loro::TreeID) -> bool {
+pub(crate) fn node_deleted_now(tree: &loro::LoroTree, node: loro::TreeID) -> bool {
     tree.is_node_deleted(&node).unwrap_or(true)
 }
 
@@ -1731,11 +1731,11 @@ pub fn snapshot_blocks_from_doc_noting(
         }
     }
     let mut blocks: HashMap<String, SnapshotBlock> = HashMap::with_capacity(carriers.len());
-    for (sid, nodes) in carriers {
+    for (sid, nodes) in &carriers {
         if nodes.len() > 1 && std::env::var("HOLON_LORO_DUP_DEBUG").is_ok() {
             tracing::warn!("[LORO_DUP] duplicate stable id {sid} in tree at {nodes:?}");
         }
-        let Some(node) = row_carrier(&tree, nodes) else {
+        let Some(node) = row_carrier(&tree, nodes.iter().copied()) else {
             continue;
         };
         let parent_tid = get_node_parent(&tree, node);
@@ -1757,9 +1757,18 @@ pub fn snapshot_blocks_from_doc_noting(
         let key_opt = sibling_keys
             .entry(parent_tid)
             .or_insert_with(|| {
+                // From this walk and not from the doc's index: a fork, which
+                // this reader also serves, has none.
                 let siblings = match parent_tid {
-                    Some(p) => tree.children(p).unwrap_or_default(),
                     None => tree.roots(),
+                    Some(parent) => {
+                        let nodes = match classify(&tree, parent) {
+                            LiveNode::Settled(sid) => carriers.get(&sid).cloned(),
+                            LiveNode::HalfBorn | LiveNode::MetaUnreadable => None,
+                        };
+                        let nodes = nodes.unwrap_or_else(|| vec![parent]);
+                        crate::row_nodes::children_of_all(&tree, nodes)
+                    }
                 };
                 let keys = effective_sibling_sort_keys(&tree, &siblings);
                 siblings.into_iter().zip(keys).collect()
@@ -1803,12 +1812,10 @@ pub fn snapshot_blocks_from_doc_noting(
 /// The SQL sort key of one live node: its fractional index, tie-disambiguated
 /// within its sibling group exactly as the snapshot projection does. `None`
 /// when the node carries no fractional index.
-pub(crate) fn node_sort_key(tree: &loro::LoroTree, node: loro::TreeID) -> Option<String> {
-    let siblings = match get_node_parent(tree, node) {
-        Some(p) => tree.children(p).unwrap_or_default(),
-        None => tree.roots(),
-    };
-    let keys = effective_sibling_sort_keys(tree, &siblings);
+pub(crate) fn node_sort_key(doc: &loro::LoroDoc, node: loro::TreeID) -> Option<String> {
+    let tree = doc.get_tree(TREE_NAME);
+    let siblings = crate::row_nodes::sibling_nodes(doc, get_node_parent(&tree, node));
+    let keys = effective_sibling_sort_keys(&tree, &siblings);
     siblings
         .iter()
         .position(|t| *t == node)
@@ -1826,47 +1833,44 @@ pub(crate) fn node_parent_uri(
     }
 }
 
-/// Effective SQL sort keys for one sibling group, in Loro's true child order
-/// (`tree.children`/`tree.roots`). Normally each key IS the node's fractional
-/// index — but concurrent peer creates at the same position mint the SAME fi
-/// (jitter is 0), and Loro breaks that tie internally by op id, an order the
-/// plain fi string loses. Projecting the tied string would collapse SQL to its
-/// `ORDER BY sort_key, id` tiebreak — id-string order, random from the user's
-/// PoV and divergent from the Loro authority. Tied runs therefore get a
-/// `.<position>` suffix in child order; `.` (0x2E) sorts below every fi hex
-/// char, so a suffixed key keeps its place relative to every distinctly-keyed
-/// sibling (ties share the exact fi string as a common prefix).
+/// Effective SQL sort keys for one sibling group, strictly ascending in the
+/// order of `siblings` (`crate::row_nodes::sibling_nodes`). A key IS the node's
+/// fractional index where that index is above all before it. It is not for
+/// concurrent peer creates at the same position (they mint the SAME fi, and
+/// Loro breaks the tie by op id), nor where the children of a second node of
+/// the parent begin. Such a run gets the highest index before it with a
+/// `.<position>` suffix; `.` (0x2E) sorts below every fi hex char, so a
+/// suffixed key stays below each higher index.
 fn effective_sibling_sort_keys(
     tree: &loro::LoroTree,
     siblings: &[loro::TreeID],
 ) -> Vec<Option<String>> {
-    // `None` marks a sibling with no fractional index — a live-node ordering
-    // invariant violation (ADR 0005). It is propagated (never defaulted to
-    // "A0") so the caller can withhold that node and fail loud.
-    let fis: Vec<Option<String>> = siblings
-        .iter()
-        .map(|&tid| tree.fractional_index(tid))
-        .collect();
-    fis.iter()
-        .enumerate()
-        .map(|(i, fi)| {
-            let fi = fi.as_ref()?;
-            let tied = fis
-                .iter()
-                .filter(|f| f.as_deref() == Some(fi.as_str()))
-                .count()
-                > 1;
-            if tied {
-                let run_pos = fis[..i]
-                    .iter()
-                    .filter(|f| f.as_deref() == Some(fi.as_str()))
-                    .count();
-                Some(format!("{fi}.{run_pos:06x}"))
-            } else {
-                Some(fi.clone())
-            }
-        })
-        .collect()
+    let mut keys: Vec<Option<String>> = Vec::with_capacity(siblings.len());
+    // The highest index so far, and the places of the nodes that it covers.
+    let mut highest = String::new();
+    let mut run: Vec<usize> = Vec::new();
+    for (i, &node) in siblings.iter().enumerate() {
+        // `None` marks a sibling with no fractional index — a live-node
+        // ordering invariant violation (ADR 0005). It is propagated (never
+        // defaulted to "A0") so the caller can withhold that node and fail
+        // loud.
+        let Some(fi) = tree.fractional_index(node) else {
+            keys.push(None);
+            continue;
+        };
+        if fi > highest {
+            highest = fi;
+            run = vec![i];
+            keys.push(Some(highest.clone()));
+            continue;
+        }
+        if let [first] = run[..] {
+            keys[first] = Some(format!("{highest}.{:06x}", 0));
+        }
+        keys.push(Some(format!("{highest}.{:06x}", run.len())));
+        run.push(i);
+    }
+    keys
 }
 
 /// Reverse-map a changed container (from `doc.diff`) to the tree node that owns
@@ -1883,12 +1887,11 @@ fn owning_tree_node(doc: &loro::LoroDoc, cid: &loro::ContainerID) -> Option<loro
     })
 }
 
-/// Children `TreeID`s of a `TreeParentId` scope in Loro child order (the same
-/// order `snapshot_blocks_from_doc_settled` reads for sibling sort keys).
-fn children_of_scope(tree: &loro::LoroTree, scope: loro::TreeParentId) -> Vec<loro::TreeID> {
+/// The whole sibling group of a `TreeParentId` scope.
+fn siblings_of_scope(doc: &loro::LoroDoc, scope: loro::TreeParentId) -> Vec<loro::TreeID> {
     match scope {
-        loro::TreeParentId::Node(pid) => tree.children(pid).unwrap_or_default(),
-        loro::TreeParentId::Root => tree.roots(),
+        loro::TreeParentId::Node(pid) => crate::row_nodes::sibling_nodes(doc, Some(pid)),
+        loro::TreeParentId::Root => crate::row_nodes::sibling_nodes(doc, None),
         loro::TreeParentId::Deleted | loro::TreeParentId::Unexist => Vec::new(),
     }
 }
@@ -1901,6 +1904,7 @@ fn children_of_scope(tree: &loro::LoroTree, scope: loro::TreeParentId) -> Vec<lo
 /// (`snapshot_blocks_from_doc_settled`), so the caller can mark the pass
 /// unsettled and retry.
 fn read_one_node_snapshot(
+    doc: &loro::LoroDoc,
     tree: &loro::LoroTree,
     node: loro::TreeID,
     group_keys: &mut HashMap<loro::TreeParentId, HashMap<loro::TreeID, Option<String>>>,
@@ -1918,7 +1922,7 @@ fn read_one_node_snapshot(
         None => loro::TreeParentId::Root,
     };
     let keys = group_keys.entry(scope).or_insert_with(|| {
-        let siblings = children_of_scope(tree, scope);
+        let siblings = siblings_of_scope(doc, scope);
         let ks = effective_sibling_sort_keys(tree, &siblings);
         siblings.into_iter().zip(ks).collect()
     });
@@ -2137,7 +2141,7 @@ pub fn incremental_block_changes_noting(
     // A structural change in a scope can shift the sibling tie-break key of
     // EVERY current member (peer-sibling-order) — re-read the whole group.
     for scope in &dirty_scopes {
-        queue.extend(children_of_scope(&tree, *scope));
+        queue.extend(siblings_of_scope(doc, *scope));
     }
 
     // A subtree that died and came back since the last read has the same live
@@ -2166,9 +2170,15 @@ pub fn incremental_block_changes_noting(
         } else {
             (tid_index.remove(&node), None)
         };
-        // Its children name it as their parent.
+        // Its children name it as their parent, and the children of the other
+        // nodes of either id are ordered with them.
         if was != is {
             queue.extend(tree.children(node).into_iter().flatten());
+            for id in was.iter().chain(&is) {
+                for carrier in crate::stable_id_index::live_carriers(doc, bare_id(id)) {
+                    queue.extend(tree.children(carrier).into_iter().flatten());
+                }
+            }
         }
         affected.extend(was.into_iter().chain(is));
     }
@@ -2182,7 +2192,7 @@ pub fn incremental_block_changes_noting(
             changed.insert(id, None);
             continue;
         };
-        match read_one_node_snapshot(&tree, node, &mut group_keys, unreadable) {
+        match read_one_node_snapshot(doc, &tree, node, &mut group_keys, unreadable) {
             Some((id, snap)) => {
                 changed.insert(id, Some(snap));
             }
@@ -2259,7 +2269,7 @@ fn is_node_alive(tree: &loro::LoroTree, node: loro::TreeID) -> anyhow::Result<bo
 /// The node whose fields are the row of the id that the live nodes `carriers`
 /// carry: the smallest, as the stable-id index resolves it. A mount is a
 /// placement record, not a block: the share projection owns its row.
-fn row_carrier(
+pub(crate) fn row_carrier(
     tree: &loro::LoroTree,
     carriers: impl IntoIterator<Item = loro::TreeID>,
 ) -> Option<loro::TreeID> {
@@ -2372,13 +2382,14 @@ fn read_alive_into(
 /// child is withheld rather than erred; unreadable meta on a live child is
 /// corruption and fails loud.
 fn children_of_node(
-    tree: &loro::LoroTree,
+    doc: &loro::LoroDoc,
     parent: loro::TreeID,
     parent_id: &str,
 ) -> Result<Vec<String>, ApiError> {
+    let tree = doc.get_tree(TREE_NAME);
     let mut result = Vec::new();
-    for tid in tree.children(parent).unwrap_or_default() {
-        match classify(tree, tid) {
+    for tid in crate::row_nodes::child_rows(doc, Some(parent)) {
+        match classify(&tree, tid) {
             LiveNode::Settled(sid) => result.push(EntityUri::block(&sid).to_string()),
             LiveNode::HalfBorn => warn_half_born("list_children", tid, parent_id),
             LiveNode::MetaUnreadable => {
@@ -2887,7 +2898,8 @@ impl LoroBackend {
         parent: loro::TreeID,
         parent_id: &str,
     ) -> Result<Vec<String>, ApiError> {
-        children_of_node(&doc.get_tree(TREE_NAME), parent, parent_id)
+        let doc = LoroDocument::from_existing(doc.clone(), parent_id.to_string());
+        children_of_node(&doc.doc(), parent, parent_id)
     }
 
     /// Every live block in the layout doc, at the depths `traversal` admits.
@@ -2934,8 +2946,7 @@ impl LoroBackend {
     ) -> Result<Vec<String>, ApiError> {
         self.layout_doc()
             .with_read(|doc| {
-                children_of_node(&doc.get_tree(TREE_NAME), parent, parent_id)
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))
+                children_of_node(doc, parent, parent_id).map_err(|e| anyhow::anyhow!("{e:?}"))
             })
             .map_err(|e| ApiError::InternalError {
                 message: format!("list_children({parent_id}) in the layout doc: {e:#}"),
@@ -3198,30 +3209,17 @@ impl LoroBackend {
         target: &WriteTarget,
         id: &str,
     ) -> Result<(), ApiError> {
-        let (mounts, doc) = match target {
+        let doc = match target {
             WriteTarget::Global(_) => return Ok(()),
-            WriteTarget::Layout(node) => (
-                self.layout_doc()
-                    .with_read(|doc| {
-                        Ok(crate::shared_tree::mounts_in_subtree(
-                            &doc.get_tree(TREE_NAME),
-                            *node,
-                        ))
-                    })
-                    .map_err(|e| ApiError::InternalError {
-                        message: format!("read the layout doc under {id}: {e:#}"),
-                    })?,
-                "the layout doc".to_string(),
-            ),
-            WriteTarget::Shared {
-                shared_tree_id,
-                doc,
-                tree_id,
-            } => (
-                crate::shared_tree::mounts_in_subtree(&doc.get_tree(TREE_NAME), *tree_id),
-                format!("shared tree {shared_tree_id}"),
-            ),
+            WriteTarget::Layout(_) => "the layout doc".to_string(),
+            WriteTarget::Shared { shared_tree_id, .. } => format!("shared tree {shared_tree_id}"),
         };
+        let (held_in, node) = self.target_doc(target);
+        let mounts = held_in
+            .with_read(|doc| Ok(crate::row_nodes::mounts_deleted_with(doc, node)))
+            .map_err(|e| ApiError::InternalError {
+                message: format!("read {doc} under {id}: {e:#}"),
+            })?;
         match mounts.first() {
             None => Ok(()),
             Some((_, info)) => Err(ApiError::InternalError {
@@ -3261,7 +3259,7 @@ impl LoroBackend {
             .with_read(|doc| {
                 let tree = doc.get_tree(TREE_NAME);
                 let mut shares = Vec::new();
-                for (node, info) in crate::shared_tree::mounts_in_subtree(&tree, *root) {
+                for (node, info) in crate::row_nodes::mounts_deleted_with(doc, *root) {
                     let handle = match info.kind()? {
                         crate::shared_tree::ShareKind::Page { root: page } => {
                             EntityUri::block(page)
@@ -5071,7 +5069,7 @@ impl LoroBackend {
                 if tree.fractional_index(tree_id).is_none() {
                     return Ok(None);
                 }
-                Ok(node_sort_key(&tree, tree_id))
+                Ok(node_sort_key(doc, tree_id))
             })
             .map_err(|e| ApiError::InternalError {
                 message: format!("block_sort_key({id}): {e}"),
@@ -5593,10 +5591,8 @@ impl LoroBackend {
                 // param (accepts both id formats)
                 let parent_uri = EntityUri::from_raw(parent_id);
                 // `Ok(None)` ⇒ no_parent/sentinel ⇒ the tree roots.
-                let children_tids = match resolve_parent_tree_id(doc, &parent_uri)? {
-                    None => tree.roots(),
-                    Some(tree_id) => tree.children(tree_id).unwrap_or_default(),
-                };
+                let parent = resolve_parent_tree_id(doc, &parent_uri)?;
+                let children_tids = crate::row_nodes::child_rows(doc, parent);
 
                 let mut result = Vec::new();
                 for tid in &children_tids {
@@ -5841,9 +5837,10 @@ impl CoreOperations for LoroBackend {
         Ok(())
     }
 
-    /// Delete a block from the Loro tree. Idempotent: already-deleted and
-    /// never-seeded blocks are a no-op success (no `Change::Deleted` emitted —
-    /// the concurrent deleter or prior operation already handled it).
+    /// Delete a block from the Loro tree, on every node of its id. Idempotent:
+    /// already-deleted and never-seeded blocks are a no-op success (no
+    /// `Change::Deleted` emitted — the concurrent deleter or prior operation
+    /// already handled it).
     async fn delete_block(&self, id: &str) -> Result<(), ApiError> {
         // Route to the doc that actually holds the live node (global or a
         // shared subtree). `BlockNotFound` means already-gone (never seeded or
@@ -5861,25 +5858,9 @@ impl CoreOperations for LoroBackend {
         let mut did_delete = false;
         write_doc
             .with_write(WriteOrigin::BlockOps, |doc| {
-                let tree = doc.get_tree(TREE_NAME);
-                // A block's mergeable children are ROOT containers, which
-                // `tree.delete` leaves alive holding the block's content. Name
-                // them while the subtree still exists, purge them once it is
-                // gone.
-                let roots = crate::deleted_container_purge::subtree_roots(&tree, tree_id)?;
-                match tree.delete(tree_id) {
-                    Ok(()) => {
-                        crate::deleted_container_purge::purge_roots(doc, &roots)?;
-                        doc.commit();
-                        did_delete = true;
-                        Ok(())
-                    }
-                    Err(loro::LoroError::TreeError(
-                        loro::LoroTreeError::TreeNodeNotExist(_)
-                        | loro::LoroTreeError::TreeNodeDeletedOrNotExist(_),
-                    )) => Ok(()),
-                    Err(e) => Err(e.into()),
-                }
+                did_delete = crate::row_nodes::delete_rows(doc, &[tree_id])?;
+                doc.commit();
+                Ok(())
             })
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to delete block: {}", e),
@@ -6142,18 +6123,7 @@ impl CoreOperations for LoroBackend {
 
         self.collab_doc
             .with_write(WriteOrigin::BlockOps, move |doc| {
-                let tree = doc.get_tree(TREE_NAME);
-                // Name every doomed subtree's root containers before ANY
-                // delete: one id in the batch may be an ancestor of another,
-                // and a deleted node no longer names its roots.
-                let mut roots = Vec::new();
-                for tid in &resolved {
-                    roots.extend(crate::deleted_container_purge::subtree_roots(&tree, *tid)?);
-                }
-                for tid in &resolved {
-                    tree.delete(*tid)?;
-                }
-                crate::deleted_container_purge::purge_roots(doc, &roots)?;
+                crate::row_nodes::delete_rows(doc, &resolved)?;
                 doc.commit();
                 Ok(())
             })

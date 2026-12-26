@@ -1612,7 +1612,22 @@ fn the_reverse_leg_reaches_the_owner_under_the_owners_own_audience() {
         two.share_container("holon_tree", "receiver").await;
         two.sync_now(true).await;
 
-        let before = recv.owner_block_ids().await;
+        // A round on the iroh wire exchanges both ways, so only a block that is
+        // younger than the first round can cross in the reverse one.
+        let late = holon_api::EntityUri::parse("block:reverse-leg-late").expect("a URI");
+        let top = holon_api::EntityUri::no_parent().to_string();
+        handle
+            .receiver()
+            .frontend()
+            .expect("the receiver boots the full_headless frontend")
+            .create_page_block(late.as_str(), &top, "Written after the first round")
+            .await;
+        holon_integration_tests::pbt::composed::wide_e2e::converge_handle(
+            handle.receiver(),
+            PAIR_SETTLE,
+        )
+        .await;
+        assert!(!recv.owner_block_ids().await.contains(&late));
         let witness = two.sync_now(false).await;
         holon_integration_tests::pbt::composed::wide_e2e::converge_handle(
             handle.owner(),
@@ -1637,11 +1652,8 @@ fn the_reverse_leg_reaches_the_owner_under_the_owners_own_audience() {
         );
         let after = recv.owner_block_ids().await;
         assert!(
-            after.len() > before.len(),
-            "the owner's store did not grow across the reverse round ({} -> {}) — the \
-             receiver-authored state never landed",
-            before.len(),
-            after.len()
+            after.contains(&late),
+            "the receiver's `{late}` is not in the owner's store after the reverse round"
         );
     });
 }
@@ -2084,12 +2096,19 @@ async fn mint_pairing_invite(
     >,
     capability: &str,
 ) -> Result<String, String> {
+    mint_pairing_invite_of(handle.owner(), capability).await
+}
+
+async fn mint_pairing_invite_of(
+    owner: &holon_integration_tests::pbt::composed::wide_e2e::WideHandle,
+    capability: &str,
+) -> Result<String, String> {
     let mut params = holon_api::StorageEntity::new();
     params.insert(
         "capability".into(),
         holon_api::Value::String(capability.into()),
     );
-    match dispatch_pairing_op(handle.owner(), "owner", PAIR_OFFER_OP, params).await {
+    match dispatch_pairing_op(owner, "owner", PAIR_OFFER_OP, params).await {
         Ok(outcome) => match outcome.response {
             Some(v) => invite_from_response(&v),
             None => Err(format!("`{PAIR_OFFER_OP}` returned no response payload")),
@@ -2407,8 +2426,17 @@ async fn receiver_day_block(
         holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
     >,
 ) -> holon_api::EntityUri {
+    day_block(handle, false).await
+}
+
+async fn day_block(
+    handle: &std::sync::Arc<
+        holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle,
+    >,
+    owner: bool,
+) -> holon_api::EntityUri {
     const JOURNALS: &str = "block:journals";
-    let tree = handle.loro_tree_state(false, &BTreeSet::new()).await;
+    let tree = handle.loro_tree_state(owner, &BTreeSet::new()).await;
     let days: Vec<&String> = tree
         .iter()
         .filter(|(id, snap)| {
@@ -2419,7 +2447,7 @@ async fn receiver_day_block(
     assert_eq!(
         days.len(),
         1,
-        "the receiver must hold exactly the one day block its auto-create rule mints; got {days:?}"
+        "the device must hold exactly the one day block its auto-create rule mints; got {days:?}"
     );
     holon_api::EntityUri::parse(days[0])
         .unwrap_or_else(|e| panic!("the day block id {:?} is not a URI: {e}", days[0]))
@@ -2514,6 +2542,474 @@ async fn dispatch_tree_op(
         .execute_operation(&entity, op, params, holon_api::OpOrigin::User)
         .await
 }
+// ─── Shares do not replicate to a paired device yet, so a device that shares
+// ─── refuses to pair and a paired device refuses to share.
+
+type Pair = std::sync::Arc<holon_integration_tests::pbt::composed::two_instance::TwoInstanceHandle>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareAct {
+    /// This device shares a block of its own.
+    Share,
+    /// This device accepts a share of a third device.
+    Accept,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    Share,
+    Pair,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    /// The device that offers the pairing.
+    Offering,
+    /// The device that joins with the invite.
+    Joining,
+}
+
+impl Side {
+    fn is_owner(self) -> bool {
+        self == Side::Offering
+    }
+
+    fn name(self) -> &'static str {
+        if self.is_owner() { "owner" } else { "receiver" }
+    }
+
+    fn of(self, handle: &Pair) -> &holon_integration_tests::pbt::composed::wide_e2e::WideHandle {
+        if self.is_owner() {
+            handle.owner()
+        } else {
+            handle.receiver()
+        }
+    }
+
+    fn key(self, handle: &Pair) -> holon_loro::fleet_roster::DeviceKey {
+        self.of(handle).frontend().expect("a session").device_key()
+    }
+}
+
+async fn boot_a_pair_with_an_empty_receiver(
+    ref_state: &holon_integration_tests::pbt::reference_state::ReferenceState,
+) -> Pair {
+    let (_caps, handle, _) = holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&IdResolver::default(), ref_state, TransportChoice::Relay).await;
+    handle
+}
+
+/// A block of the owner's tree that the receiver does not hold.
+async fn an_owner_only_block(handle: &Pair) -> String {
+    let owner_tree = handle.loro_tree_state(true, &BTreeSet::new()).await;
+    let receiver_tree = handle.loro_tree_state(false, &BTreeSet::new()).await;
+    owner_tree
+        .keys()
+        .find(|id| {
+            id.as_str() != holon_api::DEFAULT_DOC_BLOCK_ID && !receiver_tree.contains_key(*id)
+        })
+        .expect("the owner holds a block the receiver does not")
+        .clone()
+}
+
+/// The JSON response of one `tree` op. The op's response can hold a ticket, so
+/// no failure of a caller prints it.
+async fn tree_op_json(
+    handle: &Pair,
+    side: Side,
+    op: &str,
+    params: &[(&str, &str)],
+) -> Result<serde_json::Value, String> {
+    let params = params
+        .iter()
+        .map(|(k, v)| ((*k).into(), holon_api::Value::String((*v).into())))
+        .collect();
+    let outcome = dispatch_tree_op(side.of(handle), side.name(), op, params)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let text = outcome.response.expect("the op has a response");
+    Ok(serde_json::from_str(text.as_string().expect("a text")).expect("the response is JSON"))
+}
+
+async fn share_block(handle: &Pair, side: Side, id: &str) -> Result<serde_json::Value, String> {
+    let params = [("id", id), ("retention", "none")];
+    tree_op_json(handle, side, "share_subtree", &params).await
+}
+
+async fn accept_ticket(
+    handle: &Pair,
+    side: Side,
+    ticket: &str,
+) -> Result<serde_json::Value, String> {
+    let parent = day_block(handle, side.is_owner()).await.to_string();
+    let params = [("parent_id", parent.as_str()), ("ticket", ticket)];
+    tree_op_json(handle, side, "accept_shared_subtree", &params).await
+}
+
+/// A third device that shares one block neither device of a pair holds. The
+/// ticket works as long as the session does.
+async fn a_third_device_shares(
+    ref_state: &holon_integration_tests::pbt::reference_state::ReferenceState,
+) -> (Pair, String) {
+    let (_caps, third, _) =
+        boot_two_instances_on(&IdResolver::default(), ref_state, TransportChoice::Relay).await;
+    let shared = share_block(&third, Side::Joining, "block:receiver-root")
+        .await
+        .expect("the third device shares");
+    let ticket = shared["ticket"].as_str().expect("a ticket").to_string();
+    (third, ticket)
+}
+
+async fn device_op(handle: &Pair, side: Side, op: &str) -> Result<(), String> {
+    let mut params = holon_api::StorageEntity::new();
+    if op == PAIR_OFFER_OP {
+        params.insert(
+            "capability".into(),
+            holon_api::Value::String("write".into()),
+        );
+    }
+    dispatch_pairing_op(side.of(handle), side.name(), op, params)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// What a refused act must leave as it was: both documents.
+async fn both_documents(handle: &Pair) -> [String; 2] {
+    [handle.oplog_vvs(true).await, handle.oplog_vvs(false).await]
+}
+
+/// Pairs the two devices and withdraws the offer. Each device lists the other
+/// here, because the pairing ops do not write the lists.
+async fn pair_and_list(handle: &Pair) {
+    run_production_pairing(handle).await.1.expect("the pair");
+    device_op(handle, Side::Offering, "pair_cancel")
+        .await
+        .expect("withdraw the offer");
+    for (side, other) in [
+        (Side::Offering, Side::Joining),
+        (Side::Joining, Side::Offering),
+    ] {
+        list_device(&handle.store_dir(side.is_owner()), other.key(handle));
+    }
+}
+
+/// `DeviceList::open` refuses a joined device whose list lacks its owner, so
+/// the list of another folder is copied in.
+fn list_device(store: &std::path::Path, device: holon_loro::fleet_roster::DeviceKey) {
+    use holon_loro::fleet_roster::DeviceList;
+    use holon_loro::fleet_roster::FILE_NAME;
+    let elsewhere = tempfile::tempdir().expect("a folder");
+    DeviceList::open(elsewhere.path())
+        .expect("an empty list")
+        .enroll(device, 0)
+        .expect("list the device");
+    std::fs::copy(elsewhere.path().join(FILE_NAME), store.join(FILE_NAME)).expect("copy the list");
+}
+
+async fn share_and_pair_exclude_each_other(
+    ref_state: &holon_integration_tests::pbt::reference_state::ReferenceState,
+    act: ShareAct,
+    first: First,
+    side: Side,
+) {
+    let handle = boot_a_pair_with_an_empty_receiver(ref_state).await;
+    let block = match side {
+        Side::Offering => an_owner_only_block(&handle).await,
+        Side::Joining => {
+            write_solo_content(&handle).await;
+            SOLO_NOTE.to_string()
+        }
+    };
+    let third = match act {
+        ShareAct::Share => None,
+        ShareAct::Accept => Some(a_third_device_shares(ref_state).await),
+    };
+    let act = || async {
+        match &third {
+            None => share_block(&handle, side, &block)
+                .await
+                .map(|r| r["mount_block_id"].as_str().expect("a mount").to_string()),
+            Some((_third, ticket)) => accept_ticket(&handle, side, ticket)
+                .await
+                .map(|r| r["handle"].as_str().expect("a handle").to_string()),
+        }
+    };
+    let (refusal, named) = match first {
+        First::Share => {
+            let mount = act().await.expect("an unpaired device shares and accepts");
+            let before = both_documents(&handle).await;
+            let refused = match side {
+                Side::Offering => mint_pairing_invite(&handle, "write").await.map(|_| ()),
+                Side::Joining => run_production_pairing(&handle).await.1,
+            };
+            let refusal = refused.expect_err("a device that holds a share paired");
+            assert_eq!(before, both_documents(&handle).await, "{refusal}");
+            assert_store_untouched(&handle, &refusal);
+            if side == Side::Offering {
+                device_op(&handle, side, "pair_cancel")
+                    .await
+                    .expect_err("a refused offer is live");
+            }
+            // A shared page keeps its id, a shared block is named by its mount.
+            (refusal, [mount, block.clone()])
+        }
+        First::Pair => {
+            pair_and_list(&handle).await;
+            let before = both_documents(&handle).await;
+            let refusal = act().await.expect_err("a paired device shared or accepted");
+            assert_eq!(before, both_documents(&handle).await, "{refusal}");
+            let other = match side {
+                Side::Offering => Side::Joining,
+                Side::Joining => Side::Offering,
+            };
+            let key = other.key(&handle).0.fmt_short().to_string();
+            (refusal, [key.clone(), key])
+        }
+    };
+    assert!(
+        named.iter().any(|name| refusal.contains(name.as_str())),
+        "the refusal names none of {named:?}: {refusal}"
+    );
+}
+
+macro_rules! share_or_pair {
+    ($($name:ident: $act:ident, $first:ident, $side:ident;)*) => {$(
+        #[test]
+        fn $name() {
+            let ref_state = wide_e2e_ref();
+            rt().block_on(share_and_pair_exclude_each_other(
+                &ref_state,
+                ShareAct::$act,
+                First::$first,
+                Side::$side,
+            ));
+        }
+    )*};
+}
+
+share_or_pair! {
+    a_device_that_shares_cannot_offer_a_pairing: Share, Share, Offering;
+    a_device_that_accepted_a_share_cannot_offer_a_pairing: Accept, Share, Offering;
+    a_device_that_shares_cannot_join: Share, Share, Joining;
+    a_device_that_accepted_a_share_cannot_join: Accept, Share, Joining;
+    the_offering_device_cannot_share_once_paired: Share, Pair, Offering;
+    the_offering_device_cannot_accept_once_paired: Accept, Pair, Offering;
+    the_joining_device_cannot_share_once_paired: Share, Pair, Joining;
+    the_joining_device_cannot_accept_once_paired: Accept, Pair, Joining;
+}
+
+/// An address that takes a dial and never answers it, so the op that dials
+/// stays in flight for as long as the test needs.
+struct SilentPeer {
+    socket: tokio::net::UdpSocket,
+    addr: iroh::EndpointAddr,
+}
+
+impl SilentPeer {
+    async fn new() -> Self {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let at = iroh::TransportAddr::Ip(socket.local_addr().expect("its address"));
+        let addr =
+            iroh::EndpointAddr::from_parts(iroh::SecretKey::from_bytes(&[7; 32]).public(), [at]);
+        Self { socket, addr }
+    }
+
+    async fn is_dialled(&self) {
+        self.socket.recv(&mut [0; 2048]).await.expect("a packet");
+    }
+
+    fn share_ticket(&self) -> String {
+        self.ticket("silent-share").encode().expect("a ticket")
+    }
+
+    fn invite(&self) -> String {
+        holon_loro::device_pairing_op::PairingInvite {
+            v: holon_loro::device_pairing_op::INVITE_VERSION,
+            capability: holon_loro::device_pairing_op::PairCapability::Write,
+            containers: vec![self.ticket(holon_loro::container_registry::ROOT_CONTAINER_ID)],
+        }
+        .encode()
+        .expect("an invite")
+    }
+
+    fn ticket(&self, share: &str) -> holon_loro::ticket::Ticket {
+        holon_loro::ticket::Ticket::new(
+            holon_loro::shared_tree::SharedTreeId::try_from(share.to_string()).expect("an id"),
+            self.addr.clone(),
+            format!("{}/{share}", holon_loro::iroh_advertiser::ALPN_PREFIX),
+            holon_loro::share_enrollment::CapabilitySecret::generate(),
+            holon_loro::share_enrollment::ExpiryTime(chrono::Utc::now().timestamp() + 600),
+        )
+    }
+}
+
+async fn join_with(handle: &Pair, side: Side, invite: &str) -> Result<(), String> {
+    let params = [(
+        "invite".into(),
+        holon_api::Value::String(invite.to_string()),
+    )]
+    .into_iter()
+    .collect();
+    dispatch_pairing_op(side.of(handle), side.name(), PAIR_ACCEPT_OP, params)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// `attempt` must be refused at once and leave both documents as they were.
+async fn is_refused(
+    handle: &Pair,
+    what: &str,
+    because: &str,
+    attempt: impl std::future::Future<Output = Result<(), String>>,
+) {
+    let before = both_documents(handle).await;
+    let refusal = tokio::time::timeout(std::time::Duration::from_secs(10), attempt)
+        .await
+        .unwrap_or_else(|_| panic!("{what} went on to dial"))
+        .err()
+        .unwrap_or_else(|| panic!("{what} was done"));
+    assert!(
+        refusal.contains(because),
+        "{what} was refused for another reason than {because:?}: {refusal}"
+    );
+    assert_eq!(before, both_documents(handle).await, "{what}: {refusal}");
+}
+
+#[test]
+fn a_device_that_cannot_tell_its_pairings_or_has_an_unfinished_one_refuses_to_share() {
+    use holon_loro::pairing_swap;
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let handle = boot_a_pair_with_an_empty_receiver(&ref_state).await;
+        let block = an_owner_only_block(&handle).await;
+        let silent = SilentPeer::new().await.share_ticket();
+        let side = Side::Offering;
+        let store = handle.store_dir(side.is_owner());
+        let list = store.join(holon_loro::fleet_roster::FILE_NAME);
+        let marker = store.join(pairing_swap::MARKER_NAME);
+        let owner = Side::Joining.key(&handle).0;
+        let unfinished = serde_json::to_string(&pairing_swap::PairingMarker {
+            archive: store.join("archive"),
+            staging: store.join("staging"),
+            owner: owner.to_string(),
+            started_at: "20260101T000000.000Z".into(),
+        })
+        .expect("a marker");
+        let short = owner.fmt_short().to_string();
+        for (file, content, because) in [
+            (&list, "{", holon_loro::fleet_roster::FILE_NAME),
+            (&marker, "{", pairing_swap::MARKER_NAME),
+            (&marker, unfinished.as_str(), short.as_str()),
+        ] {
+            std::fs::write(file, content).expect("write the file");
+            is_refused(&handle, "a share", because, async {
+                share_block(&handle, side, &block).await.map(|_| ())
+            })
+            .await;
+            is_refused(&handle, "an accept", because, async {
+                accept_ticket(&handle, side, &silent).await.map(|_| ())
+            })
+            .await;
+            std::fs::remove_file(file).expect("remove the file");
+        }
+        share_block(&handle, side, &block)
+            .await
+            .expect("an unpaired device shares");
+    });
+}
+
+#[test]
+fn an_open_offer_refuses_a_share_and_an_accept_until_it_is_withdrawn() {
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let handle = boot_a_pair_with_an_empty_receiver(&ref_state).await;
+        let block = an_owner_only_block(&handle).await;
+        let silent = SilentPeer::new().await.share_ticket();
+        let side = Side::Offering;
+        device_op(&handle, side, PAIR_OFFER_OP)
+            .await
+            .expect("offer");
+        let because = "is offering a pairing";
+        is_refused(&handle, "a share", because, async {
+            share_block(&handle, side, &block).await.map(|_| ())
+        })
+        .await;
+        is_refused(&handle, "an accept", because, async {
+            accept_ticket(&handle, side, &silent).await.map(|_| ())
+        })
+        .await;
+        device_op(&handle, side, "pair_cancel")
+            .await
+            .expect("withdraw the offer");
+        share_block(&handle, side, &block)
+            .await
+            .expect("a device without an offer shares");
+    });
+}
+
+#[test]
+fn a_running_join_refuses_a_share_and_an_accept() {
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let handle = boot_a_pair_with_an_empty_receiver(&ref_state).await;
+        let block = an_owner_only_block(&handle).await;
+        let owner = SilentPeer::new().await;
+        let invite = owner.invite();
+        let silent = SilentPeer::new().await.share_ticket();
+        let side = Side::Offering;
+        tokio::select! {
+            biased;
+            ended = join_with(&handle, side, &invite) => panic!("the join ended: {ended:?}"),
+            () = async {
+                owner.is_dialled().await;
+                let because = "is joining another device";
+                is_refused(&handle, "a share", because, async {
+                    share_block(&handle, side, &block).await.map(|_| ())
+                })
+                .await;
+                is_refused(&handle, "an accept", because, async {
+                    accept_ticket(&handle, side, &silent).await.map(|_| ())
+                })
+                .await;
+            } => {}
+        }
+        share_block(&handle, side, &block)
+            .await
+            .expect("a device whose join ended shares");
+    });
+}
+
+#[test]
+fn a_running_accept_refuses_an_offer_and_a_join() {
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let handle = boot_a_pair_with_an_empty_receiver(&ref_state).await;
+        let author = SilentPeer::new().await;
+        let ticket = author.share_ticket();
+        let invite = SilentPeer::new().await.invite();
+        let side = Side::Offering;
+        tokio::select! {
+            biased;
+            ended = accept_ticket(&handle, side, &ticket) => {
+                panic!("the accept ended: {:?}", ended.map(|_| ()))
+            }
+            () = async {
+                author.is_dialled().await;
+                let because = "is accepting a share";
+                is_refused(&handle, "an offer", because, device_op(&handle, side, PAIR_OFFER_OP))
+                    .await;
+                is_refused(&handle, "a join", because, join_with(&handle, side, &invite)).await;
+            } => {}
+        }
+        device_op(&handle, side, PAIR_OFFER_OP)
+            .await
+            .expect("a device whose accept ended offers");
+    });
+}
+
 // ─── D78.d: pairing a phone that was already used STANDALONE ────────────────
 
 /// Ids the receiver authors while standalone. Fixed, so a red names the same
@@ -3991,4 +4487,6 @@ proptest! {
     }
 }
 
+mod after_pairing;
+mod restarted_owner;
 mod vault_replication;
