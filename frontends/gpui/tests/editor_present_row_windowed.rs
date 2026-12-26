@@ -1637,16 +1637,6 @@ fn run_cases_with(
     .shutdown();
 }
 
-#[test]
-fn the_editor_shows_the_present_row_with_loro() {
-    run_mode("Holon-Editor-Present-Row-Loro", true);
-}
-
-#[test]
-fn the_editor_shows_the_present_row_without_loro() {
-    run_mode("Holon-Editor-Present-Row-Sql", false);
-}
-
 /// Each step that acts at a place in the text, in a row whose keyword, marks or
 /// text came from outside.
 fn arb_place_case() -> impl Strategy<Value = Case> {
@@ -1837,6 +1827,16 @@ fn a_step_acts_at_the_letter_the_caret_stands_at_without_loro() {
         arb_place_case(),
         PLACE_SITUATIONS,
     );
+}
+
+#[test]
+fn the_editor_shows_the_present_row_with_loro() {
+    run_mode("Holon-Editor-Present-Row-Loro", true);
+}
+
+#[test]
+fn the_editor_shows_the_present_row_without_loro() {
+    run_mode("Holon-Editor-Present-Row-Sql", false);
 }
 
 const PLACES: [At; 4] = [At::Start, At::InFirst, At::InRest, At::End];
