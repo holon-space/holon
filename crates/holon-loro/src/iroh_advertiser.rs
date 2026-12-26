@@ -1422,6 +1422,21 @@ pub(crate) mod holds {
         AwaitDrop,
         /// Blocks the thread under the device lock, before a dial task spawns.
         DialRegistered,
+        /// The end of an owner's share, before this step.
+        OwnerUnshare(UnshareStep),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub(crate) enum UnshareStep {
+        EndNetwork,
+        EndProjection,
+        TakeLines,
+        /// Blocks the thread under the write guards of both documents.
+        CommitLines,
+        SaveMain,
+        ProjectMain,
+        EndSaves,
+        ForgetShare,
     }
 
     pub(crate) struct HoldPoint {
@@ -1488,18 +1503,33 @@ pub(crate) mod holds {
         }
     }
 
+    /// The armed docs of one hold. The `Weak` keeps the address of a dropped
+    /// doc from a new doc.
+    type DocHolds = Mutex<Vec<(Weak<LoroDoc>, Arc<HoldPoint>)>>;
+
     /// Imports into an armed doc stop before the import, once.
-    /// The `Weak` keeps the address of a dropped doc from a new doc.
-    static IMPORT: Mutex<Vec<(Weak<LoroDoc>, Arc<HoldPoint>)>> = Mutex::new(Vec::new());
+    static IMPORT: DocHolds = Mutex::new(Vec::new());
+
+    /// Lookups of a block that an armed main document does not hold stop
+    /// before they ask the shares, once.
+    static SHARE_LOOKUP: DocHolds = Mutex::new(Vec::new());
 
     fn is_doc(armed: &Weak<LoroDoc>, doc: &Arc<LoroDoc>) -> bool {
         std::ptr::eq(armed.as_ptr(), Arc::as_ptr(doc))
     }
 
     pub(crate) fn arm_import(doc: &Arc<LoroDoc>) -> Arc<HoldPoint> {
+        arm_in(&IMPORT, doc)
+    }
+
+    pub(crate) fn arm_share_lookup(main: &Arc<LoroDoc>) -> Arc<HoldPoint> {
+        arm_in(&SHARE_LOOKUP, main)
+    }
+
+    fn arm_in(holds: &DocHolds, doc: &Arc<LoroDoc>) -> Arc<HoldPoint> {
         let point = HoldPoint::new();
         let armed_twice = {
-            let mut armed = IMPORT.lock().unwrap();
+            let mut armed = holds.lock().unwrap();
             armed
                 .retain(|(d, p)| d.strong_count() > 0 && !(is_doc(d, doc) && *p.released.borrow()));
             let armed_twice = armed.iter().any(|(d, _)| is_doc(d, doc));
@@ -1508,21 +1538,28 @@ pub(crate) mod holds {
         };
         assert!(
             !armed_twice,
-            "the import hold of this doc is armed a second time before its release"
+            "a hold of this doc is armed a second time before its release"
         );
         point
     }
 
+    fn take_from(holds: &DocHolds, doc: &Arc<LoroDoc>) -> Option<Arc<HoldPoint>> {
+        let mut armed = holds.lock().unwrap();
+        armed
+            .iter()
+            .position(|(d, _)| is_doc(d, doc))
+            .map(|i| armed.remove(i).1)
+    }
+
     pub(crate) async fn at_import(doc: &Arc<LoroDoc>) {
-        let point = {
-            let mut armed = IMPORT.lock().unwrap();
-            armed
-                .iter()
-                .position(|(d, _)| is_doc(d, doc))
-                .map(|i| armed.remove(i).1)
-        };
-        if let Some(point) = point {
+        if let Some(point) = take_from(&IMPORT, doc) {
             point.pass().await;
+        }
+    }
+
+    pub(crate) fn at_share_lookup(main: &Arc<LoroDoc>) {
+        if let Some(point) = take_from(&SHARE_LOOKUP, main) {
+            futures::executor::block_on(point.pass());
         }
     }
 }

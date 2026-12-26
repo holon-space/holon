@@ -19,6 +19,8 @@ use proptest::prelude::*;
 use super::*;
 use crate::loro_document::LoroDocument;
 
+mod at_each_step;
+
 type CaseResult = std::result::Result<(), String>;
 
 // ---- What a case draws ----
@@ -593,7 +595,7 @@ pub(super) struct OwnedShare {
     /// The id of the mount's own node.
     mount: String,
     added: usize,
-    _dirs: Vec<TempDir>,
+    dirs: Vec<TempDir>,
 }
 
 const ROOT_LINE: &str = "recipes";
@@ -723,7 +725,7 @@ impl OwnedShare {
             handle,
             mount: mount.trim_start_matches("block:").to_string(),
             added: 0,
-            _dirs: dirs,
+            dirs,
         })
     }
 
@@ -1038,9 +1040,13 @@ impl Tally {
 }
 
 /// The page as the main document must hold it after the end: the lines the
-/// share holds now, without the share's mark, where the mount stands now.
-fn forest_after_the_end(share: &OwnedShare, main: Vec<RawLine>) -> (Option<RawLine>, Vec<RawLine>) {
-    let mut held = raw_forest(&share.shared_doc(&share.owner)).into_iter();
+/// share `held`, without the share's mark, where the mount stands in `main`.
+fn forest_after_the_end(
+    share: &OwnedShare,
+    held: Vec<RawLine>,
+    main: Vec<RawLine>,
+) -> (Option<RawLine>, Vec<RawLine>) {
+    let mut held = held.into_iter();
     let page = held.next().map(|mut page| {
         page.children.extend(held);
         page.without_share_mark().with_ids_once(&mut HashSet::new())
@@ -1167,9 +1173,10 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
             .map_err(|e| format!("before the end: {e}"))?;
     }
     let main = raw_forest(&share.owner.global_doc().await.unwrap());
-    let (page, _) = forest_after_the_end(&share, main.clone());
+    let held = raw_forest(&share.shared_doc(&share.owner));
+    let (page, _) = forest_after_the_end(&share, held.clone(), main.clone());
     let page = page.expect("no edit of this property deletes the root");
-    tally.count_page(&life.page, &raw_forest(&share.shared_doc(&share.owner)));
+    tally.count_page(&life.page, &held);
     tally.count_late_rows(&page, &main, &share.sql.rows.lock().unwrap());
     end_keeps_the_page(share, &life.page.kind).await
 }
@@ -1179,18 +1186,16 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
 async fn end_keeps_the_page(share: OwnedShare, kind: &SharedKind) -> CaseResult {
     let main_doc = share.owner.global_doc().await.map_err(|e| e.to_string())?;
     let main = raw_forest(&main_doc);
-    let (page, want) = forest_after_the_end(&share, main.clone());
+    let held = raw_forest(&share.shared_doc(&share.owner));
+    let (page, want) = forest_after_the_end(&share, held.clone(), main);
     if let Some(guest) = &share.guest {
         let theirs = raw_forest(&share.shared_doc(guest));
-        if let Some(difference) =
-            first_difference(&raw_forest(&share.shared_doc(&share.owner)), &theirs)
-        {
+        if let Some(difference) = first_difference(&held, &theirs) {
             return Err(format!(
                 "the rig did not bring both devices in step: {difference}"
             ));
         }
     }
-    let known: HashSet<String> = lines_of(&want).iter().map(|l| l.id.clone()).collect();
     let notices_before = share.owner.degraded_bus().current();
 
     share
@@ -1199,12 +1204,43 @@ async fn end_keeps_the_page(share: OwnedShare, kind: &SharedKind) -> CaseResult 
         .await
         .map_err(|e| format!("unshare: {e:#}"))?;
 
-    let got = raw_forest(&main_doc);
-    let kept: HashSet<&str> = lines_of(&got).iter().map(|l| l.id.as_str()).collect();
-    if kept.len() != lines_of(&got).len() {
+    page_is_home(
+        &share,
+        kind,
+        page.as_ref(),
+        &want,
+        &raw_forest(&main_doc),
+        &format!("{notices_before:?}"),
+    )
+    .await?;
+    if page.is_some() {
+        share
+            .owner
+            .share_subtree(&format!("block:{ROOT_LINE}"), Retention::None)
+            .await
+            .map_err(|e| format!("share the page again: {e:#}"))?;
+    }
+    share.close().await;
+    Ok(())
+}
+
+/// The main document `got` is the forest `want` with the lines of `page`, the
+/// rows say the same, and the owner reads no new notice.
+async fn page_is_home(
+    share: &OwnedShare,
+    kind: &SharedKind,
+    page: Option<&RawLine>,
+    want: &[RawLine],
+    got: &[RawLine],
+    notices_before: &str,
+) -> CaseResult {
+    let known: HashSet<String> = lines_of(want).iter().map(|l| l.id.clone()).collect();
+    let kept: HashSet<&str> = lines_of(got).iter().map(|l| l.id.as_str()).collect();
+    if kept.len() != lines_of(got).len() {
         return Err("two lines of the main document have the same id".into());
     }
-    let lost: Vec<&str> = lines_of(page.as_slice())
+    let lost: Vec<&str> = page
+        .map_or_else(Vec::new, |page| lines_of(std::slice::from_ref(page)))
         .iter()
         .map(|l| l.id.as_str())
         .filter(|id| *id != NEW_ID && !kept.contains(id))
@@ -1212,8 +1248,8 @@ async fn end_keeps_the_page(share: OwnedShare, kind: &SharedKind) -> CaseResult 
     if !lost.is_empty() {
         return Err(format!("lines {lost:?} are in no document"));
     }
-    let named = with_new_ids_named(got.clone(), &known);
-    if let Some(difference) = first_difference(&want, &named) {
+    let named = with_new_ids_named(got.to_vec(), &known);
+    if let Some(difference) = first_difference(want, &named) {
         return Err(difference);
     }
 
@@ -1225,7 +1261,7 @@ async fn end_keeps_the_page(share: OwnedShare, kind: &SharedKind) -> CaseResult 
     if let Some(difference) = unlike_the_document(&held, &read) {
         return Err(difference);
     }
-    if let Some(misdrawn) = misdrawn(&got, &rows) {
+    if let Some(misdrawn) = misdrawn(got, &rows) {
         return Err(misdrawn);
     }
     if matches!(kind, SharedKind::Block) && share.sql.get(&share.handle).is_some() {
@@ -1233,27 +1269,25 @@ async fn end_keeps_the_page(share: OwnedShare, kind: &SharedKind) -> CaseResult 
     }
 
     let notices = share.owner.degraded_bus().current();
-    if format!("{notices:?}") != format!("{notices_before:?}") {
+    if format!("{notices:?}") != notices_before {
         return Err(format!("the owner lost nothing and reads {notices:?}"));
     }
-    let mounts = main_doc
-        .with_read(|doc| {
-            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
-            Ok(shared_tree::find_mount_node(&tree, &share.id).is_some())
-        })
-        .unwrap();
-    if mounts {
+    if is_mounted(&share.owner, &share.id).await {
         return Err("the main document still mounts the share".into());
     }
-    if page.is_some() {
-        share
-            .owner
-            .share_subtree(&format!("block:{ROOT_LINE}"), Retention::None)
-            .await
-            .map_err(|e| format!("share the page again: {e:#}"))?;
-    }
-    share.close().await;
     Ok(())
+}
+
+async fn is_mounted(backend: &LoroShareBackend, id: &SharedTreeId) -> bool {
+    backend
+        .global_doc()
+        .await
+        .unwrap()
+        .with_read(|doc| {
+            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+            Ok(shared_tree::find_mount_node(&tree, id).is_some())
+        })
+        .unwrap()
 }
 
 fn plain_line(content: BlockContent) -> DrawnLine {

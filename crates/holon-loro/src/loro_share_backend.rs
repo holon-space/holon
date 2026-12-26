@@ -59,6 +59,8 @@ use crate::iroh_advertiser::IrohAdvertiser;
 use crate::iroh_advertiser::OnPeerConnected;
 use crate::iroh_advertiser::ShareAdmission;
 use crate::iroh_advertiser::SharedRoster;
+#[cfg(test)]
+use crate::iroh_advertiser::holds::UnshareStep;
 use crate::iroh_sync_adapter::CONNECT_TIMEOUT;
 use crate::iroh_sync_adapter::SharedTreeSyncManager;
 use crate::iroh_sync_adapter::UpdateTooLarge;
@@ -3325,12 +3327,18 @@ impl LoroShareBackend {
             None => Some(handle),
         };
 
+        #[cfg(test)]
+        self.hold_before(UnshareStep::EndNetwork).await;
         let failures = self.end_network(id).await;
         if !failures.is_empty() {
             self.resume_network(id, &shared).await;
             return Err(still_shared("end its network work", failures));
         }
+        #[cfg(test)]
+        self.hold_before(UnshareStep::EndProjection).await;
         let mut failures = self.end_projection(id).await;
+        #[cfg(test)]
+        self.hold_before(UnshareStep::TakeLines).await;
         let kept = if failures.is_empty() {
             self.take_lines_home(&collab, mount, &info, &shared)
                 .map_err(|e| failures.push(format!("{e:#}")))
@@ -3346,13 +3354,21 @@ impl LoroShareBackend {
             return Err(still_shared("take its lines back", failures));
         };
         let subject = kept.as_deref().unwrap_or(handle);
+        #[cfg(test)]
+        self.hold_before(UnshareStep::SaveMain).await;
         let saved = self.save_main_document(subject).await;
+        #[cfg(test)]
+        self.hold_before(UnshareStep::ProjectMain).await;
         self.project_main_document().await?;
         if let Some(container) = container {
             self.delete_row(container).await?;
         }
         saved?;
+        #[cfg(test)]
+        self.hold_before(UnshareStep::EndSaves).await;
         let failures = self.end_saves(id).await;
+        #[cfg(test)]
+        self.hold_before(UnshareStep::ForgetShare).await;
         self.forget_share(id).await?;
         if !failures.is_empty() {
             return Err(Box::new(SavesEndFailed {

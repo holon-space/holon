@@ -2,6 +2,8 @@
 //! stands alone; `unshare` holds their order.
 
 use super::*;
+#[cfg(test)]
+use crate::iroh_advertiser::holds::Hold;
 use crate::loro_document::LoroDocument;
 
 /// Why `unshare` leaves a share as it is.
@@ -43,6 +45,14 @@ pub struct SavesEndFailed {
 }
 
 impl LoroShareBackend {
+    #[cfg(test)]
+    pub(super) async fn hold_before(&self, step: UnshareStep) {
+        if let Some(identity) = self.identity.ready() {
+            let holds = identity.advertiser().holds();
+            holds.at(Hold::OwnerUnshare(step)).await;
+        }
+    }
+
     /// End all network work of the share and wait for it: afterwards no guest
     /// writes to its document. Answers what failed; everything has ended then
     /// too.
@@ -143,6 +153,11 @@ impl LoroShareBackend {
                     .ok_or_else(|| anyhow::anyhow!("mount {mount:?} is not under {parent:?}"))?;
                 let root = crate::subtree_copy::copy_subtrees(source, &roots, txn, parent, index)?;
                 delete_mount(txn.doc(), mount)?;
+                #[cfg(test)]
+                if let Some(identity) = self.identity.ready() {
+                    let holds = identity.advertiser().holds();
+                    holds.at_blocking(Hold::OwnerUnshare(UnshareStep::CommitLines));
+                }
                 txn.commit();
                 self.manager.remove(shared_tree_id);
                 root.map(|root| {

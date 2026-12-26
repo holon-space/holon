@@ -3013,6 +3013,9 @@ impl LoroBackend {
         let Some(store) = self.shared_trees.as_ref() else {
             return Ok(None);
         };
+        // ALLOW(loro_doc_escape): the hold reads the address of the document.
+        #[cfg(test)]
+        crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc.doc());
         // ALLOW(entity_uri_from_raw): backend string-id resolve surface
         // (accepts both id formats)
         let uri = EntityUri::from_raw(id);
