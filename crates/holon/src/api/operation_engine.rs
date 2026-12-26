@@ -4402,6 +4402,9 @@ impl DispatchingOperationEngine {
         Ok(UndoOutcome::Applied)
     }
 
+    /// Take the top step of `leg` off its list for `reason`. The step is gone
+    /// from memory also when the list cannot be saved, so the notice always
+    /// names it and carries the error of the save.
     async fn drop_step(&self, leg: HistoryLeg, reason: String) -> Result<UndoOutcome> {
         {
             let mut stack = self.undo_stack.write().await;
@@ -4410,8 +4413,14 @@ impl DispatchingOperationEngine {
                 HistoryLeg::Redo => stack.drop_redo(),
             };
         }
-        self.persist().await?;
         tracing::error!("{leg:?}: dropped the top step ({reason})");
+        let reason = match self.persist().await {
+            Ok(()) => reason,
+            Err(e) => {
+                tracing::error!("{leg:?}: the list without the dropped step is not saved: {e:#}");
+                format!("{reason}; the list of steps cannot be saved: {e:#}")
+            }
+        };
         Ok(UndoOutcome::StaleDropped { reason })
     }
 
@@ -5816,8 +5825,27 @@ mod instantiate_template_tests {
             .collect()
     }
 
-    /// The parts of a step, and the part that fails.
-    type DrawnStep = (usize, Option<(usize, Failure)>);
+    /// The parts of a step, the part that fails, and whether the list can be
+    /// saved after its press.
+    type DrawnStep = (usize, Option<(usize, Failure)>, bool);
+
+    /// Keeps the last list that it did not refuse.
+    struct KeepingStore {
+        refusing: RefusingStore,
+        kept: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl holon_core::UndoStore for KeepingStore {
+        async fn load(&self) -> Result<Option<String>> {
+            Ok(self.kept.lock().expect("the kept list").clone())
+        }
+        async fn save(&self, json: &str, seq: i64) -> Result<()> {
+            self.refusing.save(json, seq).await?;
+            *self.kept.lock().expect("the kept list") = Some(json.to_string());
+            Ok(())
+        }
+    }
 
     fn drawn_steps() -> impl proptest::strategy::Strategy<Value = Vec<DrawnStep>> {
         use proptest::prelude::*;
@@ -5827,6 +5855,7 @@ mod instantiate_template_tests {
             (
                 Just(parts),
                 proptest::option::of((0..parts, failure.clone())),
+                any::<bool>(),
             )
         });
         proptest::collection::vec(step, 1..=4)
@@ -5834,14 +5863,25 @@ mod instantiate_template_tests {
 
     /// Presses undo (or redo) through `steps` and once more. Each step fails
     /// as drawn, leaves its list with a notice of both halves, and the press
-    /// after it takes the next step.
+    /// after it takes the next step. A restart then counts the steps of the
+    /// last saved list, and no press replays one of them.
     async fn press_through(leg: HistoryLeg, steps: &[DrawnStep]) {
         let engine = block_engine().await;
-        let history = DispatchingOperationEngine::new(
-            engine.get_dispatcher(),
-            Arc::new(holon_api::SystemClock),
-        )
-        .with_state_reader(Arc::new(FailingReader));
+        let store = Arc::new(KeepingStore {
+            refusing: RefusingStore(false.into()),
+            kept: Default::default(),
+        });
+        let start = || async {
+            DispatchingOperationEngine::new_persistent(
+                engine.get_dispatcher(),
+                Arc::new(FailingReader),
+                store.clone(),
+                Arc::new(holon_api::SystemClock),
+            )
+            .await
+            .expect("start the engine")
+        };
+        let history = start().await;
         let id = |k: usize, i: usize| format!("block:s{k}-{i}");
         let create = |id: String| {
             let params = [
@@ -5854,7 +5894,7 @@ mod instantiate_template_tests {
             ];
             Operation::from_params(EntityName::new("block"), "create", "create", params)
         };
-        for (k, &(parts, failure)) in steps.iter().enumerate() {
+        for (k, &(parts, failure, _)) in steps.iter().enumerate() {
             for i in 0..parts {
                 let params = create(id(k, i)).params;
                 let params: StorageEntity =
@@ -5913,14 +5953,28 @@ mod instantiate_template_tests {
             }
             order.reverse();
         }
+        // The steps that undo and redo have in memory, and in the saved list.
+        let mut in_undo = match leg {
+            HistoryLeg::Undo => steps.len(),
+            HistoryLeg::Redo => 0,
+        };
+        let mut saved = 0;
         for k in order {
-            let (parts, failure) = steps[k];
+            let (parts, failure, refuses) = steps[k];
+            store.refusing.0.store(refuses, Ordering::SeqCst);
             let before = stored_texts(&engine).await;
             let outcome = match leg {
                 HistoryLeg::Undo => history.undo().await,
                 HistoryLeg::Redo => history.redo().await,
+            };
+            match (leg, failure) {
+                (HistoryLeg::Undo, _) => in_undo -= 1,
+                (HistoryLeg::Redo, None) => in_undo += 1,
+                (HistoryLeg::Redo, Some(_)) => {}
             }
-            .unwrap_or_else(|e| panic!("step {k} of {steps:?} gives an error: {e:#}"));
+            if !refuses {
+                saved = in_undo;
+            }
             let done = match failure {
                 None => parts,
                 Some((at, Failure::AtPart)) => at,
@@ -5935,8 +5989,14 @@ mod instantiate_template_tests {
                 assert_eq!(replayed, i < done, "part {i} of step {k} of {steps:?}");
             }
             match (failure, outcome) {
-                (None, UndoOutcome::Applied) => {}
-                (Some(_), UndoOutcome::StaleDropped { reason }) => {
+                (None, Ok(UndoOutcome::Applied)) if !refuses => {}
+                (None, Err(e)) if refuses => {
+                    assert!(
+                        e.to_string().contains(REFUSAL),
+                        "step {k} of {steps:?}: {e:#}"
+                    );
+                }
+                (Some(_), Ok(UndoOutcome::StaleDropped { reason })) => {
                     let past = leg.past();
                     let mut names = match leg {
                         HistoryLeg::Undo => vec!["\"Delete\""; parts],
@@ -5967,6 +6027,11 @@ mod instantiate_template_tests {
                         reason.starts_with(&notice),
                         "step {k} of {steps:?}: {reason}\nwanted: {notice}"
                     );
+                    assert_eq!(
+                        reason.contains(REFUSAL),
+                        refuses,
+                        "the save after step {k} of {steps:?}: {reason}"
+                    );
                 }
                 (_, other) => panic!("step {k} of {steps:?} gives {other:?}"),
             }
@@ -5976,18 +6041,41 @@ mod instantiate_template_tests {
             HistoryLeg::Redo => history.redo().await,
         };
         assert_eq!(last.expect("one more press"), UndoOutcome::Empty);
+
+        store.refusing.0.store(false, Ordering::SeqCst);
+        let before = stored_texts(&engine).await;
+        let restarted = start().await;
+        assert_eq!(
+            restarted.discarded_at_boot(),
+            saved,
+            "restart after {steps:?}"
+        );
+        assert_eq!(restarted.undo().await.expect("undo"), UndoOutcome::Empty);
+        assert_eq!(restarted.redo().await.expect("redo"), UndoOutcome::Empty);
+        assert_eq!(
+            stored_texts(&engine).await,
+            before,
+            "restart after {steps:?}"
+        );
     }
 
+    const REFUSAL: &str = "undo_log save: database or disk is full";
+
     /// The fixed steps hold each failure at the first, a middle and the last
-    /// part, above a step that runs.
+    /// part, above a step that runs, with a list that can be saved and one that
+    /// cannot.
     #[test]
     fn a_failing_step_leaves_its_list_and_the_next_press_takes_the_next_step() {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         for leg in [HistoryLeg::Undo, HistoryLeg::Redo] {
             for failure in [Failure::Refused, Failure::AtPart, Failure::Unreadable] {
                 for at in 0..3 {
-                    let failing = (3, Some((at, failure)));
-                    runtime.block_on(press_through(leg, &[(1, None), failing, (1, None)]));
+                    for refuses in [false, true] {
+                        let failing = (3, Some((at, failure)), refuses);
+                        let runs = (1, None, false);
+                        runtime.block_on(press_through(leg, &[runs, failing, runs]));
+                        runtime.block_on(press_through(leg, &[failing, runs]));
+                    }
                 }
             }
         }
@@ -5999,6 +6087,154 @@ mod instantiate_template_tests {
         proptest::proptest!(config, |(steps in drawn_steps(), redo: bool)| {
             let leg = if redo { HistoryLeg::Redo } else { HistoryLeg::Undo };
             runtime.block_on(press_through(leg, &steps));
+        });
+    }
+
+    struct RefusingStore(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl holon_core::UndoStore for RefusingStore {
+        async fn load(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn save(&self, _: &str, _: i64) -> Result<()> {
+            anyhow::ensure!(
+                !self.0.load(std::sync::atomic::Ordering::SeqCst),
+                "undo_log save: database or disk is full"
+            );
+            Ok(())
+        }
+    }
+
+    struct NoReader;
+
+    #[async_trait]
+    impl UndoStateReader for NoReader {
+        async fn field_value(&self, _: &EntityUri, _: &str) -> Result<Option<Value>> {
+            Ok(None)
+        }
+    }
+
+    /// v2528: a step of `parts` parts fails at part `at` while the list cannot
+    /// be saved. Either the step is still there, or the person hears both
+    /// halves.
+    async fn v2528_failing_step(
+        redo: bool,
+        parts: usize,
+        at: usize,
+        save_fails: bool,
+    ) -> Option<String> {
+        let engine = block_engine().await;
+        let store = Arc::new(RefusingStore(false.into()));
+        let history = DispatchingOperationEngine::new_persistent(
+            engine.get_dispatcher(),
+            Arc::new(NoReader),
+            store.clone(),
+            Arc::new(holon_api::SystemClock),
+        )
+        .await
+        .expect("engine");
+        let id = |i: usize| format!("block:v{i}");
+        let create = |i: usize| {
+            let params = [
+                ("id".to_string(), Value::String(id(i))),
+                ("content".to_string(), Value::String(id(i))),
+                (
+                    "parent_id".to_string(),
+                    EntityUri::no_parent().to_string().into(),
+                ),
+            ];
+            Operation::from_params(EntityName::new("block"), "create", "create", params)
+        };
+        for i in 0..parts {
+            let params: StorageEntity = create(i)
+                .params
+                .into_iter()
+                .map(|(k, v)| (Arc::from(k), v))
+                .collect();
+            engine
+                .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::Sync)
+                .await
+                .expect("create");
+        }
+        let mut ops: Vec<Operation> = (0..parts).map(create).collect();
+        let mut inverse: Vec<Operation> = (0..parts)
+            .map(|i| id_op("block", "delete", &id(i)))
+            .collect();
+        let bad = Operation::new("block", "rewrite_link_resolution", "", HashMap::new());
+        if redo {
+            ops[at] = bad
+        } else {
+            inverse[at] = bad
+        }
+        let entry = UndoEntry::of_ops(
+            ops,
+            inverse,
+            OpOrigin::User,
+            0,
+            Precondition::default(),
+            Precondition::default(),
+        );
+        history.push_undo_entry_for_test(entry).await;
+        if redo {
+            assert_eq!(history.undo().await.expect("undo"), UndoOutcome::Applied);
+        }
+        store
+            .0
+            .store(save_fails, std::sync::atomic::Ordering::SeqCst);
+        let outcome = if redo {
+            history.redo().await
+        } else {
+            history.undo().await
+        };
+        let still_there = if redo {
+            history.can_redo().await
+        } else {
+            history.can_undo().await
+        };
+        let said = match &outcome {
+            Ok(UndoOutcome::StaleDropped { reason }) => reason.clone(),
+            Ok(other) => format!("{other:?}"),
+            Err(e) => format!("{e:#}"),
+        };
+        let gone = (0..parts).map(id).collect::<Vec<_>>();
+        let there = ids_present(
+            &engine,
+            &gone.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        let named = said.contains("failed;") || said.contains("Rewrite Link");
+        (!still_there && !named).then(|| {
+            format!("redo {redo}, part {at} of {parts}, save fails {save_fails}: step gone, {there} of {parts} blocks there, the person reads: {said}")
+        })
+    }
+
+    #[test]
+    fn v2528_a_step_that_leaves_its_list_is_named_also_when_the_list_cannot_be_saved() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut red = Vec::new();
+        for redo in [false, true] {
+            for save_fails in [false, true] {
+                for at in 0..3 {
+                    red.extend(runtime.block_on(v2528_failing_step(redo, 3, at, save_fails)));
+                }
+            }
+        }
+        assert!(
+            red.is_empty(),
+            "v2528 {} of 12 red:\n{}",
+            red.len(),
+            red.join("\n")
+        );
+        use proptest::prelude::*;
+        let config = proptest::test_runner::Config {
+            cases: 24,
+            failure_persistence: None,
+            ..Default::default()
+        };
+        proptest::proptest!(config, |((parts, at) in (1usize..=4).prop_flat_map(|p| (Just(p), 0..p)), redo: bool, save_fails: bool)| {
+            let red = runtime.block_on(v2528_failing_step(redo, parts, at, save_fails));
+            proptest::prop_assert!(red.is_none(), "{red:?}");
         });
     }
 

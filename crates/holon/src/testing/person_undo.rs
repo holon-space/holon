@@ -27,6 +27,7 @@ use crate::storage::BLOCK_WRITE_TABLE;
 pub const BLOCK: &str = "block:b";
 const PARENTS: [&str; 2] = ["block:p1", "block:p2"];
 const TEXTS: [&str; 3] = ["milk run", "phone the bank", "water"];
+const KINDS: [Option<&str>; 3] = [None, Some("person"), Some("recipe")];
 const KEYWORDS: [&str; 4] = ["TODO", "DOING", "DONE", "CLOSED"];
 
 #[derive(Clone, Debug)]
@@ -45,6 +46,10 @@ pub enum Step {
     Move(&'static str),
     /// The person folds the line, or unfolds it, possibly as it already is.
     Fold(bool),
+    /// The person makes the line a widget without text, or a line again.
+    Widget(bool),
+    /// The person gives the line a type, or takes the type away.
+    Kind(Option<&'static str>),
     /// An agent's edit writes a parent, a title, a state, the property, the
     /// fold, or several of them.
     AgentEdit {
@@ -118,6 +123,8 @@ fn step() -> impl Strategy<Value = Step> {
         4 => note().prop_map(Step::Note),
         3 => parent().prop_map(Step::Move),
         4 => any::<bool>().prop_map(Step::Fold),
+        2 => any::<bool>().prop_map(Step::Widget),
+        2 => proptest::sample::select(&KINDS[..]).prop_map(Step::Kind),
         3 => (
             proptest::option::of(parent()),
             proptest::option::of(text()),
@@ -144,6 +151,8 @@ enum Field {
     State,
     Note,
     Collapsed,
+    WidgetOnly,
+    BlockType,
 }
 
 impl Field {
@@ -154,6 +163,8 @@ impl Field {
             Field::State => "task_state",
             Field::Note => "Probe",
             Field::Collapsed => "collapsed",
+            Field::WidgetOnly => "widget_only",
+            Field::BlockType => "block_type",
         }
     }
 }
@@ -166,6 +177,8 @@ pub struct Doc {
     state: Value,
     note: Value,
     collapsed: Value,
+    widget_only: Value,
+    block_type: Value,
 }
 
 impl Doc {
@@ -173,6 +186,8 @@ impl Doc {
         parent: String,
         content: String,
         collapsed: bool,
+        widget_only: bool,
+        block_type: Option<String>,
         properties: &HashMap<String, Value>,
     ) -> Self {
         let property = |field: Field| {
@@ -185,6 +200,8 @@ impl Doc {
             state: property(Field::State),
             note: property(Field::Note),
             collapsed: Value::Boolean(collapsed),
+            widget_only: Value::Boolean(widget_only),
+            block_type: block_type.map_or(Value::Null, Value::String),
         }
     }
 
@@ -195,6 +212,8 @@ impl Doc {
             Field::State => &mut self.state,
             Field::Note => &mut self.note,
             Field::Collapsed => &mut self.collapsed,
+            Field::WidgetOnly => &mut self.widget_only,
+            Field::BlockType => &mut self.block_type,
         }
     }
 }
@@ -220,9 +239,10 @@ impl Model {
     /// Writes the field and gives the value before it.
     fn write(&mut self, field: Field, after: Value) -> Value {
         let before = std::mem::replace(self.doc.at(field), after.clone());
-        if before != after && matches!(field, Field::Parent | Field::Content | Field::Collapsed) {
+        if before != after && !matches!(field, Field::State | Field::Note) {
             let text = |value: &Value| match value {
                 Value::Boolean(flag) => flag.to_string(),
+                Value::Null => "null".into(),
                 value => value.as_string_owned().expect("a column of text"),
             };
             self.history
@@ -354,7 +374,7 @@ async fn set(engine: &BackendEngine, field: Field, value: Value, origin: OpOrigi
 /// The block as its SQL row holds it, `None` before the row exists.
 pub async fn projected(engine: &BackendEngine) -> Option<Doc> {
     let sql = format!(
-        "SELECT parent_id, content, collapsed, properties, property_kinds FROM {BLOCK_WRITE_TABLE} \
+        "SELECT parent_id, content, collapsed, widget_only, block_type, properties, property_kinds FROM {BLOCK_WRITE_TABLE} \
          WHERE id = '{BLOCK}'"
     );
     let rows = engine
@@ -364,16 +384,19 @@ pub async fn projected(engine: &BackendEngine) -> Option<Doc> {
         .expect("read the block");
     let row = rows.first()?;
     let text = |column: &str| row.get(column).and_then(Value::as_string_owned);
+    let flag = |column: &str| match row.get(column) {
+        Some(Value::Integer(flag @ (0 | 1))) => *flag == 1,
+        other => panic!("{column} is no flag: {other:?}"),
+    };
     let Some(Value::Object(properties)) = row.get("properties") else {
         panic!("the row's properties are no object: {row:?}");
     };
     Some(Doc::new(
         text("parent_id").expect("a parent"),
         text("content").expect("text"),
-        match row.get("collapsed") {
-            Some(Value::Integer(flag @ (0 | 1))) => *flag == 1,
-            other => panic!("collapsed is no flag: {other:?}"),
-        },
+        flag("collapsed"),
+        flag("widget_only"),
+        text("block_type"),
         properties,
     ))
 }
@@ -448,6 +471,17 @@ pub async fn undo_takes_back_own_steps(
             Step::Fold(fold) => {
                 set(engine, Field::Collapsed, (*fold).into(), OpOrigin::User).await;
                 model.person_writes(Field::Collapsed, (*fold).into(), None);
+                None
+            }
+            Step::Widget(only) => {
+                set(engine, Field::WidgetOnly, (*only).into(), OpOrigin::User).await;
+                model.person_writes(Field::WidgetOnly, (*only).into(), None);
+                None
+            }
+            Step::Kind(kind) => {
+                let kind = kind.map_or(Value::Null, Value::from);
+                set(engine, Field::BlockType, kind.clone(), OpOrigin::User).await;
+                model.person_writes(Field::BlockType, kind, None);
                 None
             }
             Step::AgentEdit {
@@ -556,18 +590,19 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
             .chain(std::iter::repeat_n(Step::Redo, 4))
             .chain(std::iter::repeat_n(Step::Undo, 4))
     };
-    examples.push((
-        "fold, unfold and fold again after a letter, there and back".into(),
-        [
-            Step::Type('a'),
-            Step::Fold(true),
-            Step::Fold(false),
-            Step::Fold(true),
-        ]
-        .into_iter()
-        .chain(there_and_back())
-        .collect(),
-    ));
+    for [on, off] in [
+        [Step::Fold(true), Step::Fold(false)],
+        [Step::Widget(true), Step::Widget(false)],
+        [Step::Kind(KINDS[1]), Step::Kind(None)],
+    ] {
+        examples.push((
+            format!("{on:?}, {off:?} and again after a letter, there and back"),
+            [Step::Type('a'), on.clone(), off, on]
+                .into_iter()
+                .chain(there_and_back())
+                .collect(),
+        ));
+    }
     let agent_fold = |fold| Step::AgentEdit {
         parent: None,
         title: None,

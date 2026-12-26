@@ -35,6 +35,8 @@ async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
             block.parent_id.to_string(),
             block.content.clone(),
             block.collapsed,
+            block.widget_only,
+            block.block_type.map(|kind| kind.to_string()),
             &block.properties,
         )),
         Err(ApiError::BlockNotFound { .. }) => None,
