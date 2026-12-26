@@ -69,9 +69,9 @@ fn one_undo_takes_back_the_last_step_of_the_person_with_loro() {
 }
 
 /// The row lags behind the document for a few milliseconds, so the drawn cases
-/// meet the lag only at times. Here each write that a person can undo meets it:
-/// the row is put back by hand. Fixed cases, because the writes are a closed
-/// list.
+/// meet the lag only at times. Here each field that the check reads meets it:
+/// the row is put back by hand. Fixed cases, because these fields are a closed
+/// list. No case here: delete, split, join, marks and tags.
 #[test]
 fn an_undo_does_not_depend_on_the_row_that_lags() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
