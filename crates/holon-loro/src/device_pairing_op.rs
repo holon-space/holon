@@ -160,8 +160,7 @@ pub enum PairingRefused {
     /// the id the user knows it by: a shared page by the page, a shared block
     /// by its container.
     #[error(
-        "this device holds {} share(s) and cannot be paired while it holds them. {} The shares: {}",
-        shares.len(),
+        "{} These pages are shared: {}. Ask an agent to stop sharing them, then pair again.",
         holon_conditions::condition_detail::UNSHARING_DELETES,
         shares.join(", ")
     )]
