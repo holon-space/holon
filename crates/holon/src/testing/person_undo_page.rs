@@ -214,7 +214,7 @@ async fn set(engine: &BackendEngine, id: &EntityUri, field: &str, value: Value, 
 }
 
 /// Writes the lines below a new block `root` and gives the page.
-async fn write_page(
+pub async fn write_page(
     engine: &BackendEngine,
     above: &str,
     root: &EntityUri,

@@ -13,14 +13,22 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+use holon::testing::person_undo_page;
+use holon::testing::person_undo_page::Kind;
 use holon_api::EntityName;
+use holon_api::EntityUri;
 use holon_api::Value;
 use holon_frontend::dispatch_journal::DispatchOutcome;
+use holon_frontend::editor_view_model::EditorKey;
+use holon_frontend::editor_view_model::StructuralCaret;
+use holon_frontend::editor_view_model::structural_block_action;
 use holon_frontend::operations::OperationIntent;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
 use holon_frontend::reactive::dispatch_intent_chain;
 use holon_integration_tests::TestEnvironment;
+
+use crate::editing_suite::undo_takes_back_own_step::page;
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
@@ -136,5 +144,62 @@ fn a_failed_chain_intent_reaches_the_op_failure_surface() {
             errors_before + 1,
             "the error tracker did not count the failed chain intent"
         );
+    });
+}
+
+/// Not a drawn test: the message depends on the kind of the refusing line
+/// only, and the fixed cases have each kind above and below a line of text.
+#[test]
+fn a_refused_backspace_tells_the_person_why() {
+    let rt = runtime();
+    rt.clone().block_on(async move {
+        let (env, engine) = running_engine(rt.clone()).await;
+        let messages: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink_messages = messages.clone();
+        engine
+            .ui_state()
+            .set_op_failure_sink(Arc::new(move |m| sink_messages.lock().unwrap().push(m)));
+        let journal = engine.ui_state().dispatch_journal();
+        let services: Arc<dyn BuilderServices> = engine.clone();
+        let read = async |root: &EntityUri| page(&env, root).await;
+
+        for (number, case) in person_undo_page::examples(Kind::RefusedJoin)
+            .iter()
+            .enumerate()
+        {
+            let root = EntityUri::block(&format!("notice{number}"));
+            let lines = &case.lines;
+            let before =
+                person_undo_page::write_page(env.engine(), "block:journals", &root, lines, &read)
+                    .await;
+            let errors_before = engine.session().error_tracker().errors();
+            let backspace = structural_block_action(
+                EditorKey::Backspace,
+                before[0][2].id.as_str(),
+                StructuralCaret::on_plain_text(0),
+            )
+            .expect("Backspace at the start of a line is a join");
+            dispatch_intent_chain(&services, vec![backspace]);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while journal.open_chains() > 0 {
+                assert!(Instant::now() < deadline, "the join never finished");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let shown = std::mem::take(&mut *messages.lock().unwrap());
+            let (kind, _) = case.name.rsplit_once(' ').expect("a kind and a place");
+            assert!(
+                matches!(&shown[..], [message] if message.ends_with(&format!(" is {kind}"))),
+                "{}: the person reads {shown:?}",
+                case.name
+            );
+            assert_eq!(
+                engine.session().error_tracker().errors(),
+                errors_before,
+                "{}: a refusal is no error of the app",
+                case.name
+            );
+        }
     });
 }

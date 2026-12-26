@@ -203,7 +203,7 @@ fn an_undo_does_not_depend_on_the_row_that_lags() {
 }
 
 /// The page in the document, then in the rows that follow it.
-async fn page(app: &TestEnvironment, root: &EntityUri) -> Page {
+pub(crate) async fn page(app: &TestEnvironment, root: &EntityUri) -> Page {
     app.settle().await;
     let store = app.loro_doc_store().expect("a Loro session").clone();
     let document = LoroBlockOperations::new(store, Arc::new(holon_api::SystemClock));
