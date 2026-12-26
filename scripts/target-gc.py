@@ -429,13 +429,17 @@ def run(target_dir, keep, incremental, floor_gib, apply_, retry):
     record = os.environ.get("HOLON_CARGO_RECORD")
     if retry:
         with open(pending) as f:
-            used = json.load(f)
+            try:
+                used = json.load(f)
+            except json.JSONDecodeError as e:
+                raise SystemExit("%s is cut or empty (%s): nothing to repeat, the next full pass writes it new" % (pending, e))
         used = None if used is None else set(used)
     else:
         used = in_use(target_dir, record) if record else None
         if apply_:
-            with open(pending, "w") as f:
+            with open(pending + ".new", "w") as f:
                 json.dump(None if used is None else sorted(used), f)
+            os.replace(pending + ".new", pending)
 
     busy = holders(target_dir)
     if busy:
