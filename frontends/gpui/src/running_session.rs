@@ -32,7 +32,11 @@ pub struct RunningSession {
     pub degraded_bus: Arc<holon_conditions::ConditionBus>,
     pub share_backend: Arc<holon_loro::loro_share_backend::LoroShareBackend>,
     pub rt_handle: tokio::runtime::Handle,
+    /// Asks the thread that owns the DI application to save and end it.
+    end: Mutex<Option<oneshot::Sender<Saved>>>,
 }
+
+type Saved = std::sync::mpsc::Sender<anyhow::Result<()>>;
 
 static SESSION: SessionSlot<RunningSession> = SessionSlot::new();
 
@@ -43,6 +47,41 @@ pub fn join_or_boot(
     boot: impl FnOnce() -> Result<RunningSession, BootError> + Send + 'static,
 ) -> impl Future<Output = Result<Arc<RunningSession>, BootError>> {
     SESSION.join_or_boot(boot)
+}
+
+/// Saves the session of this process and ends the process. The calling window
+/// stands still until then, so nothing is typed into a session that ends.
+pub fn save_and_end_process() -> ! {
+    let running = match &*SESSION.state.lock().expect("session slot poisoned") {
+        Slot::Running(running) => running.clone(),
+        Slot::Empty | Slot::Booting(_) => unreachable!("a window asks, and it has a session"),
+    };
+    let end = running.end.lock().expect("session end poisoned").take();
+    let (saved, answer) = std::sync::mpsc::channel();
+    end.expect("the first ask ends the process")
+        .send(saved)
+        .expect("the session's thread lives as long as the process");
+    let status = match answer.recv() {
+        Ok(Ok(())) => 0,
+        failed => {
+            let report = match failed {
+                Ok(Err(e)) => format!("Holon did not save everything when it closed: {e:#}"),
+                _ => "Holon stopped with a panic while it saved and closed".to_string(),
+            };
+            log_error(&report);
+            if let Err(e) = holon_frontend::panic_record::record_exit(report) {
+                log_error(&format!("the next start cannot show this: {e}"));
+            }
+            1
+        }
+    };
+    _exit(status)
+}
+
+unsafe extern "C" {
+    /// Ends the process without the static destructors, which crash beside the
+    /// threads of a phone's GPU driver.
+    safe fn _exit(status: std::ffi::c_int) -> !;
 }
 
 /// Runs `init` for the first window of the process only: the panic hook, the
@@ -343,12 +382,20 @@ pub fn boot_session(
         )
     })?;
 
+    let (end, ended) = oneshot::channel::<Saved>();
     // The MCP server task and background factories hold services of `app`.
     std::thread::Builder::new()
         .name("holon-session-runtime".into())
-        .spawn(move || {
-            let _app = app;
-            rt.block_on(std::future::pending::<()>());
+        .spawn(move || match rt.block_on(ended) {
+            Ok(saved) => {
+                let injector = app.injector();
+                let result = rt.block_on(quit(app, injector));
+                saved.send(result).expect("the window waits for the save");
+            }
+            Err(oneshot::Canceled) => {
+                let _app = app;
+                rt.block_on(std::future::pending::<()>());
+            }
         })
         .map_err(|e| {
             BootError::new(
@@ -365,7 +412,23 @@ pub fn boot_session(
         degraded_bus,
         share_backend,
         rt_handle,
+        end: Mutex::new(Some(end)),
     })
+}
+
+/// Ends the session of a process that ends.
+pub async fn quit(
+    app: fluxdi::Application,
+    injector: fluxdi::Shared<fluxdi::Injector>,
+) -> anyhow::Result<()> {
+    // `SaveWorker` debounces shared-doc saves by 150 ms.
+    if let Ok(backend) =
+        injector.try_resolve::<std::sync::Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
+    {
+        backend.flush_all().await;
+    }
+    drop(injector);
+    holon_app::quit_session(app).await
 }
 
 /// Open a Holon window on `running`. The window is rebindable, so the

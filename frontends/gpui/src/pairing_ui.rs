@@ -3,7 +3,8 @@
 //!
 //! The owner side offers an invite, copies it, and cancels it. The joining
 //! side pastes or types the invite and confirms the adopt, which archives and
-//! re-imports this device's content and cannot be undone. The invite is a
+//! re-imports this device's content at the next start of Holon; until then
+//! the join can be cancelled. The invite is a
 //! secret: it is painted only here after the user's own Offer, and it never
 //! enters a toast, a log line or a condition.
 
@@ -42,13 +43,30 @@ pub const PAIRING_CONFIRM_ADOPT: &str = "pairing-confirm-adopt";
 pub const PAIRING_DISMISS: &str = "pairing-dismiss";
 pub const PAIRING_STATUS: &str = "pairing-status";
 pub const PAIRING_COPYING: &str = "pairing-copying";
+pub const PAIRING_READY: &str = "pairing-ready";
+pub const PAIRING_RESTART: &str = "pairing-restart";
+pub const PAIRING_CANCEL_JOIN: &str = "pairing-cancel-join";
+
+const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 const NO_INVITE: &str =
     "The field holds no invite: paste or type the invite the other device shows.";
-const CONFIRM_TEXT: &str = "Join this device to the other device's store? This device's own \
-                            content is archived and re-imported into that store. This cannot be \
+const CONFIRM_TEXT: &str = "Join this device to the other device's store? At the next start of \
+                            Holon, this device's own content is archived and re-imported into \
+                            that store. You can cancel until then; after that start it cannot be \
                             undone.";
-const COPIED: &str = "The copy is here. Holon finishes it at the next start.";
+const READY: &str = if PHONE {
+    "The copy is here. Holon finishes it at the next start. The button saves your text and closes \
+     Holon; then open Holon again."
+} else {
+    "The copy is here. Holon finishes it at the next start."
+};
+const RESTART_LABEL: &str = if PHONE {
+    "Close Holon now"
+} else {
+    "Restart Holon now"
+};
+const JOIN_CANCELLED: &str = "The join is cancelled. This device keeps its own store.";
 const COPYING: &str = "The copy from the other device goes on. A large store takes some minutes.";
 const WITHDRAWN: &str = "The offer is withdrawn; its invite no longer pairs anyone.";
 
@@ -62,6 +80,8 @@ enum Control {
     Join,
     ConfirmAdopt,
     Dismiss,
+    Restart,
+    CancelJoin,
 }
 
 pub struct PairingUiState {
@@ -76,6 +96,8 @@ pub struct PairingUiState {
     status: Option<String>,
     /// The joins that have not ended yet.
     joins: usize,
+    /// A complete copy waits for the next start, as the disk said last.
+    ready: bool,
     focus: HashMap<&'static str, FocusHandle>,
     /// The section's focus trap: Tab cycles through its controls once Settings
     /// focused it on open.
@@ -112,6 +134,8 @@ impl PairingUiState {
             PAIRING_JOIN,
             PAIRING_CONFIRM_ADOPT,
             PAIRING_DISMISS,
+            PAIRING_RESTART,
+            PAIRING_CANCEL_JOIN,
         ]
         .into_iter()
         .map(|id| (id, cx.focus_handle().tab_stop(true)))
@@ -125,9 +149,19 @@ impl PairingUiState {
             asked: None,
             status: None,
             joins: 0,
+            ready: false,
             focus,
             section_focus: cx.focus_handle(),
             _field_changes: field_changes,
+        }
+    }
+
+    /// An agent can cancel the join too, and a window can open after the copy
+    /// came, so whoever opens Settings calls this.
+    pub fn look_for_ready_copy(&mut self) {
+        match self.session.join_copy_is_ready() {
+            Ok(ready) => self.ready = ready,
+            Err(e) => self.status = Some(format!("{e:#}")),
         }
     }
 
@@ -140,6 +174,12 @@ impl PairingUiState {
         out.extend([Control::Field, Control::Paste, Control::Join]);
         if self.asked.is_some() {
             out.extend([Control::ConfirmAdopt, Control::Dismiss]);
+        }
+        if self.ready {
+            out.push(Control::Restart);
+        }
+        if self.ready || self.joins > 0 {
+            out.push(Control::CancelJoin);
         }
         out
     }
@@ -215,18 +255,16 @@ impl PairingUiState {
                 let join = self.session.join_device(invite);
                 self.await_device_op("pair_with_owner", join, cx, |this, result, cx| {
                     this.joins -= 1;
-                    let joined = result.and_then(|end| match end {
-                        JoinEnd::Ready => Ok(()),
-                        JoinEnd::Failed(why) => Err(why),
-                        JoinEnd::Cancelled => Err("The join was cancelled.".into()),
-                        JoinEnd::Stopped => Err("Holon stopped before the join ended.".into()),
-                    });
-                    match joined {
-                        Ok(()) => {
-                            this.status = Some(COPIED.into());
-                            toast(LocalToastKind::Info, COPIED.into(), cx);
+                    this.look_for_ready_copy();
+                    match result {
+                        Ok(JoinEnd::Ready) => toast(LocalToastKind::Info, READY.into(), cx),
+                        Ok(JoinEnd::Cancelled) => {
+                            toast(LocalToastKind::Info, JOIN_CANCELLED.into(), cx)
                         }
-                        Err(e) => this.fail(e, cx),
+                        Ok(JoinEnd::Stopped) => {
+                            this.fail("Holon stopped before the join ended.".into(), cx)
+                        }
+                        Ok(JoinEnd::Failed(why)) | Err(why) => this.fail(why, cx),
                     }
                 });
             }
@@ -234,12 +272,31 @@ impl PairingUiState {
                 self.asked = None;
                 self.status = None;
             }
+            // Holon can live on after both; then the copy still waits.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Control::Restart => cx.restart(),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            Control::Restart => crate::running_session::save_and_end_process(),
+            Control::CancelJoin => {
+                self.status = None;
+                self.dispatch_device_op(
+                    "pair_cancel_join",
+                    HashMap::new(),
+                    cx,
+                    |this, result, cx| {
+                        this.look_for_ready_copy();
+                        if let Err(e) = result {
+                            this.fail(e, cx);
+                        }
+                    },
+                );
+            }
         }
         // These controls vanish once they ran. Focus left on an unpainted
         // handle reaches no key binding, so Tab would stop working.
         if matches!(
             control,
-            Control::Cancel | Control::ConfirmAdopt | Control::Dismiss
+            Control::Cancel | Control::ConfirmAdopt | Control::Dismiss | Control::CancelJoin
         ) {
             window.focus(&self.section_focus, cx);
         }
@@ -323,6 +380,8 @@ fn id_of(control: Control) -> &'static str {
         Control::Join => PAIRING_JOIN,
         Control::ConfirmAdopt => PAIRING_CONFIRM_ADOPT,
         Control::Dismiss => PAIRING_DISMISS,
+        Control::Restart => PAIRING_RESTART,
+        Control::CancelJoin => PAIRING_CANCEL_JOIN,
     }
 }
 
@@ -499,20 +558,36 @@ pub fn render_devices_section(
         })
         .child(offer_side)
         .child(join_side);
+    let line = |id: &str, kind: &'static str, text: &'static str| {
+        TransparentTracker::new(
+            id.to_string(),
+            kind,
+            bounds.clone(),
+            div()
+                .text_size(px(12.0))
+                .whitespace_normal()
+                .child(text)
+                .into_any_element(),
+        )
+        .with_displayed_text(text)
+        .into_any_element()
+    };
     if s.joins > 0 {
+        section = section.child(line(PAIRING_COPYING, "pairing_copying", COPYING));
+    }
+    if s.ready {
+        section = section.child(line(PAIRING_READY, "pairing_ready", READY));
+    }
+    if s.ready || s.joins > 0 {
         section = section.child(
-            TransparentTracker::new(
-                PAIRING_COPYING.to_string(),
-                "pairing_copying",
-                bounds.clone(),
-                div()
-                    .text_size(px(12.0))
-                    .whitespace_normal()
-                    .child(COPYING)
-                    .into_any_element(),
-            )
-            .with_displayed_text(COPYING)
-            .into_any_element(),
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .when(s.ready, |d| {
+                    d.child(button(Control::Restart, RESTART_LABEL, window, cx))
+                })
+                .child(button(Control::CancelJoin, "Cancel the join", window, cx)),
         );
     }
     if let Some(status) = &s.status {

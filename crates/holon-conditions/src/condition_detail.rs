@@ -242,7 +242,10 @@ impl ConditionKind {
             ),
 
             Self::JoinNotFinished { error } => ConditionDetail::with_body(
-                "Your text is as it was. Holon tries again at its next start.".to_string(),
+                "Your text is as it was, and the copy of the other device is kept. Holon tries \
+                 again at its next start. To go on without the other device, cancel the join in \
+                 Settings, Devices. This stopped the join:"
+                    .to_string(),
                 vec![error.clone()],
             ),
 

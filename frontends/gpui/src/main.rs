@@ -12,6 +12,7 @@ use holon_frontend::cli;
 use holon_frontend::reactive::ReactiveEngine;
 use holon_gpui::di::GpuiModule;
 use holon_gpui::launch_holon_window_with_engine_and_share;
+use holon_gpui::running_session::quit;
 use holon_mcp::server::DebugServices;
 
 fn main() -> Result<()> {
@@ -212,7 +213,8 @@ fn main() -> Result<()> {
     {
         let quit_rt = runtime.handle().clone();
         let mut quit_state = Some((app, injector, log_guard));
-        let gpui_app = Application::with_platform(gpui_platform::current_platform(false));
+        let gpui_app = Application::with_platform(gpui_platform::current_platform(false))
+            .with_restart_arguments(std::env::args_os().skip(1).collect());
         gpui_app.run(move |cx| {
             // macOS ends the process right after the quit observers return, so
             // the session shutdown runs inside one, blocking the quit.
@@ -344,15 +346,4 @@ fn main() -> Result<()> {
     return quit_result;
     #[cfg(feature = "desktop")]
     Ok(())
-}
-
-async fn quit(app: fluxdi::Application, injector: fluxdi::Shared<fluxdi::Injector>) -> Result<()> {
-    // `SaveWorker` debounces shared-doc saves by 150 ms.
-    if let Ok(backend) =
-        injector.try_resolve::<std::sync::Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
-    {
-        backend.flush_all().await;
-    }
-    drop(injector);
-    holon_app::quit_session(app).await
 }
