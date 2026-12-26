@@ -763,61 +763,77 @@ impl HeadlessFrontendComponent {
         out
     }
 
-    /// Page-files the production `FileSyncController` MATERIALIZED reactively
-    /// after boot (a rule-minted journal date, `convert_block_to_page`, the B2
-    /// sweep) that are NOT among `already_tracked` paths — each paired with its
-    /// doc id (parsed from the file's `#+ID:` header). Prod observes these via
-    /// the alias registry the materialize registered; the SUT's org readers
-    /// must too, else a materialized page's blocks are invisible and both
-    /// `inv-blocks-match-ref/org` (parse-back) and `inv-every-page-...` /
-    /// `inv-org-render-fixed-point` (render) false-diverge (oracle has the
-    /// page, SUT-org misses it). The ONE disk-scan the two org readers +
-    /// the doc-path resolver share (no duplicated scan logic). Deduped
-    /// against `already_tracked`.
-    async fn materialized_doc_files_absent_from(
-        &self,
-        already_tracked: &std::collections::HashSet<PathBuf>,
-    ) -> Vec<(EntityUri, PathBuf)> {
-        let default_doc_bare = holon_api::default_doc_block_uri().id().to_string();
-        let mut out = Vec::new();
-        for (path, id) in self.disk_org_files().await {
-            if already_tracked.contains(&path) {
-                continue;
-            }
-            let Some(bare) = id else { continue };
-            // Skip the `__default__` layout file (`index.org`): the session's
-            // `build_default_layout_blocks` writes it to disk at boot, but the
-            // org readers DELIBERATELY exclude it from the comparison surface
-            // (like `soak-*` docs and unlike `org_paths` user docs) — the ref
-            // models the layout as blocks, not as an org file, so parsing it
-            // back would drag the whole 3-column layout subtree into `/org` and
-            // false-diverge.
-            if bare == default_doc_bare {
-                continue;
-            }
-            out.push((EntityUri::from_raw(&format!("block:{bare}")), path));
-        }
-        out
-    }
-
-    /// Resolve a document's on-disk `.org` path: the boot-tracked `documents`
-    /// list first, then — for a reactively-materialized page not in that list —
-    /// the shared materialized-file scan matching the doc's bare id.
-    pub(crate) async fn resolve_doc_file_path(&self, doc_uri: &EntityUri) -> Option<PathBuf> {
-        if let Some(p) = self
+    /// Each page and the file that holds it now, by the `#+ID:` in the file:
+    /// the tracked documents first, then the pages that write-back gave a file
+    /// after boot. A document without a file, or a page with two, panics.
+    ///
+    /// A tracked file whose `#+ID:` line is gone counts at its tracked path,
+    /// so that its damaged text is compared. `index.org` is left out: the
+    /// reference models the layout as blocks, not as an org file.
+    pub(crate) async fn page_files(&self) -> Vec<(EntityUri, PathBuf)> {
+        let default_doc = holon_api::default_doc_block_uri();
+        let disk = self.disk_org_files().await;
+        let mut homes: Vec<(EntityUri, Vec<PathBuf>)> = self
             .documents
             .lock()
             .expect("documents lock")
             .iter()
-            .find(|(u, _)| *u == *doc_uri)
-            .map(|(_, p)| p.clone())
-        {
-            return Some(p);
+            .map(|(id, _)| (id.clone(), Vec::new()))
+            .collect();
+        for (path, id) in &disk {
+            let Some(bare) = id else { continue };
+            let id = EntityUri::from_raw(&format!("block:{bare}"));
+            if id == default_doc {
+                continue;
+            }
+            match homes.iter_mut().find(|(home, _)| *home == id) {
+                Some((_, files)) => files.push(path.clone()),
+                None => homes.push((id, vec![path.clone()])),
+            }
         }
-        self.materialized_doc_files_absent_from(&std::collections::HashSet::new())
+        let mut wrong = Vec::new();
+        let mut found = Vec::new();
+        {
+            let mut documents = self.documents.lock().expect("documents lock");
+            for (id, files) in homes {
+                let tracked = documents.iter_mut().find(|(doc, _)| *doc == id);
+                match (files.as_slice(), tracked) {
+                    ([file], tracked) => {
+                        if let Some((_, path)) = tracked {
+                            path.clone_from(file);
+                        }
+                        found.push((id, file.clone()));
+                    }
+                    ([], Some((_, path))) if disk.contains(&(path.clone(), None)) => {
+                        found.push((id, path.clone()));
+                    }
+                    _ => wrong.push((id, files)),
+                }
+            }
+        }
+        if !wrong.is_empty() {
+            let blocks = self.all_blocks().await;
+            let wrong: Vec<String> = wrong
+                .iter()
+                .map(|(id, files)| {
+                    let title = blocks.iter().find(|b| b.id == *id).map(|b| b.title());
+                    format!(
+                        "page {id}, title {title:?}, is in {} files {files:?}",
+                        files.len()
+                    )
+                })
+                .collect();
+            panic!("a page must be in exactly one org file: {wrong:#?}; files on disk: {disk:#?}");
+        }
+        found
+    }
+
+    /// The org file that holds the page `doc_uri` now.
+    pub(crate) async fn resolve_doc_file_path(&self, doc_uri: &EntityUri) -> Option<PathBuf> {
+        self.page_files()
             .await
             .into_iter()
-            .find(|(u, _)| *u == *doc_uri)
+            .find(|(id, _)| id == doc_uri)
             .map(|(_, path)| path)
     }
 
@@ -3634,33 +3650,11 @@ impl SutOrgRead for HeadlessFrontendComponent {
         use holon_filesystem::FileSystem;
         use holon_orgmode::parser::parse_org_file;
 
-        // Boot org files PLUS any doc files created mid-run (`create_document`
-        // tracks them in `documents` but not the boot-fixed `org_paths`);
-        // without the union a `CreateDocument`+`BulkExternalAdd` doc's on-disk
-        // blocks are never read and `/org` false-diverges (oracle has them,
-        // SUT-org misses them).
-        let mut paths: Vec<PathBuf> = self.org_paths().to_vec();
-        for (_, p) in self.documents.lock().expect("documents lock").iter() {
-            if !paths.contains(p) {
-                paths.push(p.clone());
-            }
-        }
-        // Fork B: also parse page-files the writeback MATERIALIZED after boot
-        // (a rule-minted journal date + its later-added children live in
-        // `Journals/{date}.org`, which is neither in `org_paths` nor
-        // `documents`). Without this the date page's children are invisible to
-        // `/org` and `inv-blocks-match-ref/org` false-diverges (oracle has
-        // them, SUT-org misses them) — the same disk scan
-        // `snapshot_org_render_pairs` uses. (The parse gives each child
-        // `parent_id = file_id`, the date page id, matching the
-        // ref; the doc-root itself is not in `result.blocks`, so its own parent
-        // is moot — no subdir-parent resolution needed.)
-        let tracked: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
-        for (_, path) in self.materialized_doc_files_absent_from(&tracked).await {
-            paths.push(path);
-        }
         let mut all_blocks = Vec::new();
-        for path in paths.iter().filter(|path| !held.holds(path)) {
+        for (_, path) in &self.page_files().await {
+            if held.holds(path) {
+                continue;
+            }
             let raw = FileSystem::read_to_string(self.org_fs().as_ref(), path)
                 .await
                 .expect("SutOrgRead: read org file");
@@ -3722,17 +3716,10 @@ impl SutHomeProfile for HeadlessFrontendComponent {
         let reader = CacheBlockReader::new(block_cache);
 
         // Which blocks live under a document with a file, and where that file
-        // is. The doc set is the org readers' set: the boot-tracked documents
-        // PLUS the page-files write-back materialized after boot, which is
-        // where a rule-minted journal date lives.
-        let mut docs_snapshot = self.documents.lock().expect("documents lock").clone();
-        let tracked: std::collections::HashSet<PathBuf> =
-            docs_snapshot.iter().map(|(_, p)| p.clone()).collect();
-        docs_snapshot.extend(self.materialized_doc_files_absent_from(&tracked).await);
-
+        // is.
         let mut file_home: std::collections::HashMap<String, PathBuf> =
             std::collections::HashMap::new();
-        for (doc_id, path) in &docs_snapshot {
+        for (doc_id, path) in &self.page_files().await {
             file_home.insert(doc_id.to_string(), path.clone());
             for block in reader
                 .get_blocks(doc_id)
@@ -3817,10 +3804,7 @@ impl SutOrgRender for HeadlessFrontendComponent {
         let mut out = Vec::new();
         let mut emitted_paths: std::collections::HashSet<PathBuf> =
             std::collections::HashSet::new();
-        let docs_snapshot = self.documents.lock().expect("documents lock").clone();
-        for (doc_id, path) in &docs_snapshot {
-            // disk-INDEPENDENT doc id (cached at boot), so a corrupted disk is
-            // compared, not skipped.
+        for (doc_id, path) in &self.page_files().await {
             let Some(doc_block) = doc_blocks.get(doc_id.as_str()) else {
                 continue;
             };
@@ -3834,37 +3818,6 @@ impl SutOrgRender for HeadlessFrontendComponent {
             let disk = crate::pbt::copies_model::without_copy_sections(path, &disk, copies);
             let rendered =
                 OrgRenderer::render_document(doc_block, &descendants, path, &doc_block.id)
-                    .expect("org render")
-                    .text;
-            emitted_paths.insert(path.clone());
-            out.push((path.to_string_lossy().to_string(), disk, rendered));
-        }
-
-        // Fork B / LogSeq-parity: also render page-files the production
-        // `FileSyncController` MATERIALIZED reactively after boot (a
-        // rule-minted journal date + its later-added children,
-        // `convert_block_to_page`, the B2 sweep) — NOT in the boot-tracked
-        // `documents` list but on the shared `org_fs`. Else
-        // `inv-every-page-has-its-own-file` / `inv-org-render-fixed-
-        // point` false-RED a page that DOES own a file. Shared disk scan with
-        // `org_block_snapshot`.
-        for (doc_uri, path) in self
-            .materialized_doc_files_absent_from(&emitted_paths)
-            .await
-        {
-            let Some(doc_block) = doc_blocks.get(doc_uri.as_str()) else {
-                continue;
-            };
-            let descendants = reader
-                .get_blocks(&doc_uri)
-                .await
-                .expect("SutOrgRender: get_blocks (materialized page) failed");
-            let disk = FileSystem::read_to_string(self.org_fs().as_ref(), &path)
-                .await
-                .expect("SutOrgRender: read materialized org file");
-            let disk = crate::pbt::copies_model::without_copy_sections(&path, &disk, copies);
-            let rendered =
-                OrgRenderer::render_document(doc_block, &descendants, &path, &doc_block.id)
                     .expect("org render")
                     .text;
             emitted_paths.insert(path.clone());
@@ -5432,18 +5385,7 @@ impl SutSeamMutate for HeadlessFrontendComponent {
         self.stamp_sequence_from_sort_key(&mut current).await;
         resolved.apply_to(&mut current);
         let grouped = holon_api::blocks_by_document(&current);
-        let mut docs_snapshot = self.documents.lock().expect("documents lock").clone();
-        // Fork B: also rewrite page-files the writeback MATERIALIZED after boot
-        // (a rule-minted journal date page). Without this, an External mutation
-        // that adds a child UNDER the date page never writes it to
-        // `Journals/{date}.org` (the page is not in `documents`), so the child
-        // is never ingested — SUT-arm INGEST DATA LOSS (the child present in
-        // the ref but absent from block_raw/sql/matview/loro). Excludes the
-        // `__default__` layout file (see `materialized_doc_files_absent_from`).
-        let tracked: std::collections::HashSet<PathBuf> =
-            docs_snapshot.iter().map(|(_, p)| p.clone()).collect();
-        docs_snapshot.extend(self.materialized_doc_files_absent_from(&tracked).await);
-        for (doc_uri, file_path) in &docs_snapshot {
+        for (doc_uri, file_path) in &self.page_files().await {
             // A doc file on disk whose page is NOT in the snapshot is a stale
             // artifact (e.g. a `DeleteDocument`ed page whose file lingers).
             // Rewriting it from an empty group would erase whatever it still
@@ -6434,7 +6376,9 @@ impl SutAppLifecycle for HeadlessFrontendComponent {
         // makes the `FileSyncController` re-parse it. The `:ID:` drawers on
         // disk keep the re-parse id-stable, so `SimulateRestart::apply_to_ref`
         // is a no-op.
-        for path in self.org_paths() {
+        // The pages of the boot files come first in the list.
+        let boot_files = self.org_paths().len();
+        for (_, path) in self.page_files().await.iter().take(boot_files) {
             let content = FileSystem::read_to_string(self.org_fs().as_ref(), path)
                 .await
                 .unwrap_or_else(|e| panic!("[simulate_restart] read {path:?} failed: {e:#}"));

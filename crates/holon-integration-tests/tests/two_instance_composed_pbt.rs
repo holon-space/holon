@@ -656,6 +656,8 @@ fn post_boot_create_reaches_the_receiver_over(transport: TransportChoice) {
 // oracle here, over the SAME production caps the keystone transitions drive.
 
 use holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_receiver_caps;
+use holon_integration_tests::pbt::invariants::bodies::every_page_has_its_own_file::file_root_id;
+use holon_integration_tests::pbt::invariants::bodies::every_page_has_its_own_file::misnamed_page_file;
 use holon_pbt_core::capabilities::CapRegion;
 use holon_pbt_core::capabilities::SutBlockCreate;
 use holon_pbt_core::capabilities::SutBlockTreeWrite;
@@ -664,6 +666,7 @@ use holon_pbt_core::capabilities::SutEditorMirrorWrite;
 use holon_pbt_core::capabilities::SutFocusWrite;
 use holon_pbt_core::capabilities::SutMutate;
 use holon_pbt_core::capabilities::SutOrgRead;
+use holon_pbt_core::capabilities::SutOrgRender;
 use holon_pbt_core::composition::CapMap;
 use holon_pbt_core::types::CycleTarget;
 use proptest::prelude::*;
@@ -1080,6 +1083,23 @@ async fn judge_typed(
     );
 }
 
+/// The file of each page has the name of the page's title.
+async fn judge_page_file_names(side: &str, caps: &CapMap, state: &TreeState) {
+    let files = caps
+        .expect::<dyn SutOrgRender>()
+        .snapshot_org_render_pairs(&Default::default())
+        .await;
+    let misnamed: Vec<String> = files
+        .iter()
+        .filter_map(|(path, disk, _)| {
+            let page = file_root_id(disk)?;
+            let content = &state.get(&format!("block:{page}"))?.block.content;
+            misnamed_page_file(&page, content, path)
+        })
+        .collect();
+    assert!(misnamed.is_empty(), "{side}: {misnamed:#?}");
+}
+
 const PAIR_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn two_of(
@@ -1218,6 +1238,17 @@ async fn run_pair_script(
     }
 
     drive_to_sync_fixpoint(&two, &handle).await;
+    for (side, caps, on_owner) in [
+        ("owner", &owner_caps, true),
+        ("receiver", &receiver_caps, false),
+    ] {
+        judge_page_file_names(
+            side,
+            caps,
+            &handle.loro_tree_state(on_owner, &exclude).await,
+        )
+        .await;
+    }
 
     let vvs = format!(
         "owner vv: {}; receiver vv: {}",
@@ -1382,6 +1413,22 @@ proptest! {
         let (owner, receiver, writes, lag, vvs) = rt.block_on(run_pair_script(&ref_state, &script));
         assert_converged(&owner, &receiver, writes, &lag, &vvs, &format!("script {script:?}"));
     }
+}
+
+/// The owner types a letter into the title of a page, so Holon renames its
+/// file on both peers.
+#[test]
+fn a_letter_in_a_page_title_renames_the_file_on_both_peers() {
+    let script = [PairStep::Write {
+        on_owner: true,
+        pick: 3,
+        op: PairOp::Type("a".to_string()),
+    }];
+    let rt = rt();
+    let ref_state = wide_e2e_ref();
+    let (owner, receiver, writes, lag, vvs) = rt.block_on(run_pair_script(&ref_state, &script));
+    assert_eq!(receiver["block:archive"].block.title(), "Archivea");
+    assert_converged(&owner, &receiver, writes, &lag, &vvs, "a page title");
 }
 
 /// Both peers type at the end of one text for some rounds, the step that the

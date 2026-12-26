@@ -6,6 +6,9 @@
 //! than one (a DOUBLE-HOMED page — the same id `#+ID:`-rooting two files, a
 //! duplicate/split-identity hazard) is allowed.
 //!
+//! The file is named after the page: `<title>.org`, so a page whose title
+//! changed has a renamed file.
+//!
 //! The converse holds too: every file on disk roots a block the reference
 //! holds. A deleted page leaves no file behind, neither one that still carries
 //! its `#+ID:` nor an emptied one.
@@ -105,7 +108,12 @@ where
                     "page `{bare}` owns NO file (fileless — content lives only in the store; \
                      writeback must MATERIALIZE it into `…/{bare}.org`)"
                 )),
-                Some([_one]) => {}
+                Some([file]) => {
+                    let content = ref_
+                        .block_content(&page)
+                        .expect("the reference holds the content of its own page");
+                    violations.extend(misnamed_page_file(bare, content, file));
+                }
                 Some(many) => violations.push(format!(
                     "page `{bare}` is DOUBLE-HOMED across {} files {:?} (exactly one `#+ID: \
                      {bare}` file must root it)",
@@ -126,9 +134,21 @@ where
     }
 }
 
+/// What is wrong with the name of the file of a page that holds `content`:
+/// production names it `<title>.org`.
+pub fn misnamed_page_file(bare: &str, content: &str, file: &str) -> Option<String> {
+    let expected = format!("{}.org", holon_api::block::title_of(content));
+    let name = std::path::Path::new(file)
+        .file_name()
+        .expect("a page file has a name")
+        .to_string_lossy();
+    (name != expected)
+        .then(|| format!("page `{bare}` is in the file `{file}`, but its title names `{expected}`"))
+}
+
 /// The file's own doc-root id: the bare value of its `#+ID:` header line, if
 /// any.
-fn file_root_id(disk: &str) -> Option<String> {
+pub fn file_root_id(disk: &str) -> Option<String> {
     disk.lines()
         .find_map(|l| l.trim().strip_prefix("#+ID:").map(|s| s.trim().to_string()))
         .filter(|s| !s.is_empty())
@@ -136,6 +156,7 @@ fn file_root_id(disk: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::collections::BTreeSet;
 
     use holon_pbt_core::capabilities::CapRegion;
@@ -146,18 +167,22 @@ mod tests {
     /// invariant calls (`all_non_seed_block_ids`, `is_page_block`,
     /// `block_content`) are meaningful; the rest are inert.
     struct RefStub {
-        pages: BTreeSet<EntityUri>,
+        /// Id and title.
+        pages: BTreeMap<EntityUri, &'static str>,
     }
     impl RefStub {
-        fn with(pages: &[&str]) -> Self {
+        fn with(pages: &[(&str, &'static str)]) -> Self {
             Self {
-                pages: pages.iter().map(|p| EntityUri::block(p)).collect(),
+                pages: pages
+                    .iter()
+                    .map(|(p, t)| (EntityUri::block(p), *t))
+                    .collect(),
             }
         }
     }
     impl RefBlockTree for RefStub {
         fn block_content(&self, id: &EntityUri) -> Option<&str> {
-            self.pages.contains(id).then_some("")
+            self.pages.get(id).copied()
         }
         fn editor_surface_text(&self, _: &EntityUri) -> String {
             unreachable!("this stub holds no text blocks")
@@ -206,10 +231,10 @@ mod tests {
             false
         }
         fn is_page_block(&self, id: &EntityUri) -> bool {
-            self.pages.contains(id)
+            self.pages.contains_key(id)
         }
         fn all_non_seed_block_ids(&self) -> BTreeSet<EntityUri> {
-            self.pages.clone()
+            self.pages.keys().cloned().collect()
         }
     }
     impl RefCopies for RefStub {
@@ -247,7 +272,7 @@ mod tests {
         }
     }
 
-    async fn check(pages: &[&str], files: &[(&str, &str)]) -> InvariantResult {
+    async fn check(pages: &[(&str, &'static str)], files: &[(&str, &str)]) -> InvariantResult {
         InvEveryPageHasItsOwnFile
             .check(&RefStub::with(pages), &OrgRenderStub::from(files))
             .await
@@ -256,7 +281,7 @@ mod tests {
     #[tokio::test]
     async fn every_page_with_its_own_file_is_ok() {
         let r = check(
-            &["journal-2026-07-10"],
+            &[("journal-2026-07-10", "2026-07-10")],
             &[(
                 "Journals/2026-07-10.org",
                 "#+ID: journal-2026-07-10\nbody\n",
@@ -267,10 +292,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_page_file_that_keeps_the_old_title_fails() {
+        let r = check(
+            &[("archive", "Archivea"), ("keeper", "Keeper")],
+            &[
+                ("Archive.org", "#+ID: archive\n"),
+                ("Keeper.org", "#+ID: keeper\n"),
+            ],
+        )
+        .await;
+        match r {
+            InvariantResult::Fail(m) => assert!(
+                m.contains("Archive.org") && m.contains("Archivea.org") && !m.contains("Keeper"),
+                "message must name only the file with the old title: {m}"
+            ),
+            other => panic!("a file with the old title must FAIL, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn a_fileless_page_fails() {
         // The page exists in the ref but no file roots it (row 137 shape).
         let r = check(
-            &["journal-2026-07-10"],
+            &[("journal-2026-07-10", "2026-07-10")],
             &[(
                 "Journals.org",
                 "#+ID: journals\n* 2026-07-10\n:PROPERTIES:\n:ID: journal-2026-07-10\n:END:\n",
@@ -289,7 +333,7 @@ mod tests {
     #[tokio::test]
     async fn a_double_homed_page_fails() {
         let r = check(
-            &["dup"],
+            &[("dup", "dup")],
             &[("a/dup.org", "#+ID: dup\n"), ("b/dup.org", "#+ID: dup\n")],
         )
         .await;
@@ -308,7 +352,7 @@ mod tests {
     #[tokio::test]
     async fn a_file_rooting_a_block_the_ref_lacks_fails() {
         let r = check(
-            &["keeper"],
+            &[("keeper", "Keeper")],
             &[
                 ("Keeper.org", "#+ID: keeper\n"),
                 ("Origin.org", "#+ID: origin\n"),
@@ -327,7 +371,7 @@ mod tests {
     #[tokio::test]
     async fn an_emptied_file_fails() {
         let r = check(
-            &["keeper"],
+            &[("keeper", "Keeper")],
             &[("Keeper.org", "#+ID: keeper\n"), ("Origin.org", "")],
         )
         .await;
