@@ -22,6 +22,11 @@ landed.
   click the first line again. The editor showed the text from before the Enter,
   and a caret that Enter or a join had set was counted on that text. The window
   test for the first two faults found this one.
+- Without Loro: the slash menu or the menu of pages is open, another device sets
+  a keyword or a mark in front of the command, you press Enter on an entry. The
+  command went away together with letters of your text. Main does not show the
+  change while the line is open, so it does not have this fault. A list of all
+  places that read a caret place found it.
 - In the window on main neither of the first two shows: the kept editor still read the
   keyword of its first row
   (`2026-12-26-a-kept-editor-joins-new-text-with-old-marks-and-keyword`). The
@@ -41,6 +46,8 @@ landed.
   Enter the first line was not painted without the focus, so the editor still
   remembered itself as focused, and no paint saw the focus arrive. The caret
   place was set before that paint, on the old text.
+- An open menu kept the place at which its command started when it opened, and a
+  change of the text gave it only the new search word.
 
 ## Missing piece
 - COVERAGE: no test changed the keyword from outside in a line in which the
@@ -76,12 +83,15 @@ the real view model.
 - When the focus comes back to an editor, the focus binding clears the focus
   that the editor remembers. The next paint takes the present row, and only then
   sets the caret place (`EditorView::seed_caret`).
+- The editor reads the start of the command again at each change of the text
+  (`EditorViewModel::on_text_changed`).
 - Tests:
   - `a_place_in_the_shown_text_is_counted_on_the_shown_version` draws rows from
     outside, letters, keywords, echoes, compositions and undo on the view model
     that the keystone's headless editor uses too.
   - `a_step_acts_at_the_letter_the_caret_stands_at_with_loro` and
     `_without_loro` do the same steps in the window: Enter, delete, paste,
-    typing over a selection, a composition, undo, redo, a join.
+    typing over a selection, a composition, undo, redo, a join, an entry of an
+    open menu.
   - `an_editor_follows_each_version_of_its_row` draws a version that comes, or
     comes and goes, while a letter is composed.
