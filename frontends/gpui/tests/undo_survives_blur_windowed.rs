@@ -99,18 +99,22 @@ fn settle_frame(
 /// oracle the finding is about: the render and the projection both agreed with
 /// the undo, and it is the stored row that silently went backwards.
 fn stored_content(env: &TestEnvironment, id: &str) -> String {
+    match stored(env, id, "content") {
+        Some(Value::String(s)) => s,
+        other => panic!("block_raw has no string content for {id}: {other:?}"),
+    }
+}
+
+fn stored(env: &TestEnvironment, id: &str, column: &str) -> Option<Value> {
     let uri = EntityUri::block(id).to_string();
-    let sql = format!("SELECT content FROM block_raw WHERE id = '{uri}'");
+    let sql = format!("SELECT {column} FROM block_raw WHERE id = '{uri}'");
     let rows = futures::executor::block_on(async {
         env.engine()
             .execute_query(sql, HashMap::new(), None)
             .await
-            .expect("read block_raw.content")
+            .unwrap_or_else(|e| panic!("read block_raw.{column}: {e:#}"))
     });
-    match rows.first().and_then(|r| r.get("content")) {
-        Some(Value::String(s)) => s.clone(),
-        other => panic!("block_raw has no string content for {uri}: {other:?}"),
-    }
+    rows.first().and_then(|r| r.get(column)).cloned()
 }
 
 /// Every text the row currently PAINTS. Used to prove the undo was visible —
@@ -515,6 +519,101 @@ fn undo_and_redo_typing(rig: &Rig, pace: Pace, steps: &[&str]) {
     futures::executor::block_on(driver.send_raw_keystroke("x", &[])).expect("a key after the redo");
     settle_frame(app, bounds, env, SETTLE_DEADLINE);
     holds(&format!("{}x", steps[last]), "the key x");
+}
+
+/// Types a letter into a row with a child, folds the row by a click on its
+/// fold mark, and presses undo twice: the first press opens the row again, the
+/// second takes the letter back.
+fn undo_a_fold_and_the_letter_before_it(rig: &Rig) {
+    let Rig {
+        app,
+        env,
+        engine,
+        bounds,
+        driver,
+        edit_id,
+        ..
+    } = *rig;
+    // ALLOW(entity_uri_from_raw): the seed grafts this bare id; schemed here.
+    let edit_target = EntityUri::from_raw(edit_id);
+    let row = EntityUri::block(edit_id).to_string();
+    let child_id = format!("{edit_id}-child");
+    let child = EntityUri::block(&child_id).to_string();
+    let root_id = holon_api::root_layout_block_uri();
+    let root_tree = engine.snapshot_reactive(&root_id);
+
+    futures::executor::block_on(env.create_block(&child_id, &row, "gamma four"))
+        .expect("a child, so that the row has a fold mark");
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
+    futures::executor::block_on(driver.click_entity(&edit_target, "main"))
+        .expect("click the row's painted text");
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
+    futures::executor::block_on(driver.send_raw_keystroke("end", &[]))
+        .expect("caret to the end of the row");
+    futures::executor::block_on(driver.send_raw_keystroke("q", &[])).expect("type a letter");
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
+
+    let shows = |letter: &str, folded: bool, after: &str| {
+        assert_eq!(
+            stored_content(env, edit_id),
+            format!("{UNDO_EDIT_CONTENT}{letter}"),
+            "text after {after}"
+        );
+        assert_eq!(
+            stored(env, edit_id, "collapsed"),
+            Some(Value::Integer(folded.into())),
+            "stored fold after {after}"
+        );
+        assert_eq!(
+            painted_texts(bounds, &child).is_empty(),
+            folded,
+            "the child is hidden exactly while the row is folded, after {after}"
+        );
+    };
+    shows("q", false, "typing");
+
+    futures::executor::block_on(driver.click_expand_toggle(&edit_target))
+        .expect("click the fold mark");
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
+    shows("q", true, "the click on the fold mark");
+
+    let command = if cfg!(target_os = "macos") {
+        Key::Cmd
+    } else {
+        Key::Ctrl
+    };
+    for (letter, after) in [("q", "undo 1"), ("", "undo 2")] {
+        futures::executor::block_on(driver.send_key_chord(
+            &root_id,
+            &root_tree,
+            &edit_target,
+            &KeyChord::new(&[command.clone(), Key::Char('z')]),
+            Default::default(),
+        ))
+        .expect("the undo chord reaches the window");
+        settle_frame(app, bounds, env, SETTLE_DEADLINE);
+        shows(letter, false, after);
+    }
+}
+
+#[test]
+fn undo_after_a_fold_opens_the_row_and_then_takes_the_letter_back_sqlonly() {
+    with_two_painted_rows(
+        Editor::Sql,
+        "fold-sqlonly",
+        "Holon-TestPlatform-UndoFold-SqlOnly",
+        undo_a_fold_and_the_letter_before_it,
+    );
+}
+
+#[test]
+fn undo_after_a_fold_opens_the_row_and_then_takes_the_letter_back_loro_operations() {
+    with_two_painted_rows(
+        Editor::LoroOperations,
+        "fold-loro",
+        "Holon-TestPlatform-UndoFold-Loro",
+        undo_a_fold_and_the_letter_before_it,
+    );
 }
 
 /// THE ARM THE FINDING IS ABOUT: SqlOnly. A focused SqlOnly editor
