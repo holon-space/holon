@@ -42,7 +42,9 @@ line of a shared block in its file. The notice in the condition list says
 
 - The notice says where to edit and that the change is still in the file. The
   others say what stopped and warn before unsharing, with one shared sentence,
-  `UNSHARING_DELETES`.
+  `UNSHARING_DELETES_GUEST_COPY`. An owner's page stays when the share ends, so the
+  sentence says who keeps the page. A mount without a recorded side keeps its
+  lines too, so `mount_role` names the unshare and has no warning.
 - The desktop window cuts a notice after 320 characters. So the warning is a
   line of its own in `NestedShareLoaded` and `DuplicateMount`, and it stands
   before the reason or the list in the pairing refusal and in `mount_role`.
@@ -56,9 +58,9 @@ Words: unshare, stop sharing, leave, revoke, end the share, remove from the
 share, and delete, remove, drop, forget or discard a share, mount, peer or
 device. Read by hand: each message, operation description and frontend text.
 
-- Warn with `UNSHARING_DELETES`: `BearerTicketEnrollment`, `NestedShareLoaded`,
+- Warn with `UNSHARING_DELETES_GUEST_COPY`: `BearerTicketEnrollment`, `NestedShareLoaded`,
   `DuplicateMount`, `PairingRefused::ReceiverHoldsMounts`, `NestedShareRefusal::ContainsShare`,
-  the refusals in `mount_role`, `accept_shared_subtree` and `unshare`.
+  the refusals in `accept_shared_subtree` and `unshare`.
 - Say "delete" themselves, so the person knows what goes: `ShareExitRefused` and
   the refusal in `refuse_removing_shares`.
 - Tell what happened, no next step: `LeftSharedPage`, `DeletedSharedPage`,

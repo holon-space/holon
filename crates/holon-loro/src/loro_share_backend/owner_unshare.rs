@@ -16,9 +16,8 @@ pub enum UnshareRefusal {
     NotLoaded { page: String },
     #[error(
         "cannot stop sharing {page}: its file is held. {hold}. The page is still shared and \
-         nothing changed. End the hold first: use \"Discard my file edit\", \"Keep a copy of my \
-         file\" or, if the notice of the hold offers it, \"Publish it here\"; or correct the \
-         file. Then try again."
+         nothing changed. End the hold first: correct the file, or use a button of the notice \
+         about the file, if it has one. Then try again."
     )]
     FileHeld { page: String, hold: String },
     #[error(

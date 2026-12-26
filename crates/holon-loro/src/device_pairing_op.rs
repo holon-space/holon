@@ -158,7 +158,7 @@ pub enum PairingRefused {
     #[error(
         "this device holds {} share(s) and cannot be paired while it holds them. {} The shares: {}",
         shares.len(),
-        holon_conditions::condition_detail::UNSHARING_DELETES,
+        holon_conditions::condition_detail::UNSHARING_DELETES_GUEST_COPY,
         shares.join(", ")
     )]
     ReceiverHoldsMounts { shares: Vec<String> },
@@ -1798,7 +1798,7 @@ mod tests {
         let msg = refusal.to_string();
         assert!(msg.contains("tree-a") && msg.contains("tree-b"), "{msg}");
         assert!(
-            msg.contains("Unsharing deletes") && msg.contains("copy") && !msg.contains("unshare"),
+            msg.contains("deletes a guest's copy") && !msg.contains("unshare"),
             "{msg}"
         );
         // A toast cuts the end of a long refusal.

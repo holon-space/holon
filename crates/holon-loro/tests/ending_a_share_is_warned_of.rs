@@ -1,8 +1,8 @@
-//! Each message that tells a person to end a share warns that this deletes the
-//! shared page, whatever words the message has for ending it.
+//! Each message that tells a person to end a share warns that this deletes a
+//! guest's copy, whatever words the message has for ending it.
 
 use holon_conditions::ConditionKind;
-use holon_conditions::condition_detail::UNSHARING_DELETES;
+use holon_conditions::condition_detail::UNSHARING_DELETES_GUEST_COPY;
 use holon_loro::shared_tree::NestedShareRefusal;
 use proptest::prelude::*;
 
@@ -35,7 +35,10 @@ fn message_that_speaks_of_ending_a_share() -> impl Strategy<Value = String> {
 }
 
 fn warns(message: &str) -> Result<(), TestCaseError> {
-    prop_assert!(message.contains(UNSHARING_DELETES), "no warning: {message}");
+    prop_assert!(
+        message.contains(UNSHARING_DELETES_GUEST_COPY),
+        "no warning: {message}"
+    );
     Ok(())
 }
 

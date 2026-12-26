@@ -35,7 +35,6 @@ use holon_api::repository::NewBlock;
 use holon_api::repository::P2POperations;
 use holon_api::streaming::ChangeNotifications;
 use holon_api::streaming::ChangeSubscribers;
-use holon_conditions::condition_detail::UNSHARING_DELETES;
 use holon_core::consolidator::Seen;
 use holon_core::consolidator::Version;
 use tokio::sync::mpsc;
@@ -3199,8 +3198,9 @@ impl LoroBackend {
     ) -> Result<crate::shared_tree::MountRole, ApiError> {
         info.role.ok_or_else(|| ApiError::InvalidOperation {
             message: format!(
-                "{handle} is shared. {UNSHARING_DELETES} Holon does not remove it, because this \
-                 device has no record whether it owns the share or joined it."
+                "{handle} is shared. Unshare it first, which keeps it on this device. Holon does \
+                 not delete it now, because this device has no record whether it owns the share \
+                 or joined it."
             ),
         })
     }
@@ -7796,7 +7796,7 @@ mod mount_role_tests {
     use crate::shared_tree::MountInfo;
 
     #[test]
-    fn a_delete_refused_for_a_missing_role_warns_before_unsharing() {
+    fn a_delete_refused_for_a_missing_role_names_the_unshare_that_keeps_the_page() {
         let info = MountInfo {
             shared_tree_id: "tree-a".to_string().try_into().unwrap(),
             shared_root: loro::TreeID::new(1, 0),
@@ -7808,14 +7808,12 @@ mod mount_role_tests {
             .to_string();
         assert!(
             refused.contains("block:shared-page")
-                && refused.contains("Unsharing deletes")
-                && refused.contains("copy")
-                && !refused.contains("unshare"),
+                && refused.contains("Unshare it first, which keeps it on this device"),
             "{refused}"
         );
         // A toast cuts the end of a long refusal.
         assert!(
-            refused.find("copy") < refused.find("no record"),
+            refused.find("Unshare") < refused.find("no record"),
             "{refused}"
         );
     }

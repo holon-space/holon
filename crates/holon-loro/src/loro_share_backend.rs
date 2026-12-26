@@ -29,7 +29,7 @@ use holon_conditions::condition_bus::Condition;
 use holon_conditions::condition_bus::ConditionBus;
 use holon_conditions::condition_bus::ConditionKey;
 use holon_conditions::condition_bus::ConditionKind;
-use holon_conditions::condition_detail::UNSHARING_DELETES;
+use holon_conditions::condition_detail::UNSHARING_DELETES_GUEST_COPY;
 use holon_core::DownstreamProjection;
 use holon_core::FieldDelta;
 use holon_core::MaybeSendSync;
@@ -2945,7 +2945,7 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
                      tell whether it shares a page or a block, and does not place it. The share \
                      was made before share kinds were recorded; a share gets its record only when \
                      it is made, so updating either device does not add one. Only a new share \
-                     has one. {UNSHARING_DELETES}"
+                     has one. {UNSHARING_DELETES_GUEST_COPY}"
                 ))
             })?;
 
@@ -3147,7 +3147,7 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
                 if let Some(page) = info.placed_page() {
                     anyhow::bail!(
                         "block {id} is the internal placement record of the shared page {page}, \
-                         so nothing was unshared. {UNSHARING_DELETES}"
+                         so nothing was unshared. {UNSHARING_DELETES_GUEST_COPY}"
                     );
                 }
                 return Ok((tid, info));
@@ -8346,7 +8346,7 @@ mod tests {
 
     /// R4: a share made before share kinds were recorded carries no record in
     /// its doc. Accepting it is refused before anything is placed, and the
-    /// refusal says why and warns that unsharing deletes.
+    /// refusal says why and warns that unsharing deletes a guest's copy.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn accepting_a_share_without_a_kind_record_warns_before_unsharing() {
@@ -8366,7 +8366,7 @@ mod tests {
         let message = format!("{refused:#}");
         assert!(
             message.contains("carries no share record")
-                && message.contains("Unsharing deletes")
+                && message.contains("deletes a guest's copy")
                 && message.contains("copy")
                 && !message.contains("unshare"),
             "the refusal names the missing record and warns before unsharing: {message}"
@@ -8552,7 +8552,7 @@ mod tests {
         let message = format!("{refused:#}");
         assert!(
             message.contains("block:shared-page")
-                && message.contains("Unsharing deletes")
+                && message.contains("deletes a guest's copy")
                 && message.contains("copy")
                 && !message.contains("unshare "),
             "{message}"

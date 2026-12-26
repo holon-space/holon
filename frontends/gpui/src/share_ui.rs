@@ -3740,7 +3740,7 @@ mod tests {
         s.apply_degraded(notice);
         let shown = toast_lines(&s.toasts[0]).join("\n");
         assert!(
-            shown.contains(holon_conditions::condition_detail::UNSHARING_DELETES),
+            shown.contains(holon_conditions::condition_detail::UNSHARING_DELETES_GUEST_COPY),
             "the toast cuts the warning: {shown}"
         );
     }

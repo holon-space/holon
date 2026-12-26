@@ -641,7 +641,7 @@ pub enum NestedShareRefusal {
     #[error(
         "cannot share {id}: it contains {mount}, which is already shared, and a share cannot \
          contain another share. {}",
-        holon_conditions::condition_detail::UNSHARING_DELETES
+        holon_conditions::condition_detail::UNSHARING_DELETES_GUEST_COPY
     )]
     ContainsShare { id: String, mount: String },
     #[error(

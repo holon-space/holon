@@ -47,10 +47,10 @@ impl ConditionDetail {
     }
 }
 
-/// The warning of every message that must speak of ending a share: `unshare`
-/// removes the shared block with its text and has no undo.
-pub const UNSHARING_DELETES: &str = "Unsharing deletes the shared page or block on the device that \
-                                     does it, so make a copy of it first.";
+/// The warning of every message that must speak of ending a share: at a guest,
+/// `unshare` removes the shared block with its text and has no undo.
+pub const UNSHARING_DELETES_GUEST_COPY: &str = "Unsharing leaves a page or block with its owner, \
+                                                but deletes a guest's copy, so make a copy first.";
 
 impl ConditionKind {
     /// What this instance says, given the subject it was raised against.
@@ -508,7 +508,7 @@ impl ConditionKind {
             Self::BearerTicketEnrollment { peer } => ConditionDetail::prose(format!(
                 "peer {peer} joined by presenting the share ticket. Anyone the ticket was \
                  forwarded to could have joined instead. The share works as before. \
-                 {UNSHARING_DELETES}"
+                 {UNSHARING_DELETES_GUEST_COPY}"
             )),
 
             Self::PeerUpdateRefused { peer, error } => ConditionDetail::with_body(
@@ -563,7 +563,7 @@ impl ConditionKind {
                      support a share inside a share, so pages in it may not resolve. Only \
                      separate shares of its parts work."
                 ),
-                vec![UNSHARING_DELETES.to_string()],
+                vec![UNSHARING_DELETES_GUEST_COPY.to_string()],
             ),
 
             // The warning and the block ids are BODY lines: the cap would cut
@@ -578,7 +578,7 @@ impl ConditionKind {
                      them: deleting one as a block ends the share for all of them."
                 ),
                 [
-                    format!("{UNSHARING_DELETES} The mounts:"),
+                    format!("{UNSHARING_DELETES_GUEST_COPY} The mounts:"),
                     canonical.clone(),
                 ]
                 .into_iter()
