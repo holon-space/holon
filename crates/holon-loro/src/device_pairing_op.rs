@@ -1829,16 +1829,67 @@ mod tests {
         (pairing, store, bus)
     }
 
+    async fn offered(owner: &DevicePairing) -> String {
+        let offer = owner.pair_offer("write".into()).await.unwrap();
+        let offer = offer.response.unwrap().as_string().unwrap().to_string();
+        let offer: serde_json::Value = serde_json::from_str(&offer).unwrap();
+        offer["invite"].as_str().unwrap().to_string()
+    }
+
+    /// What a device may not hold when it pairs can come while the copy runs.
+    /// Then the copy does not get ready. Every case of a closed list runs: a
+    /// share, and another copy that waits for the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_does_not_get_ready_when_the_device_changed_beside_it() {
+        for shared in [true, false] {
+            let joiner_dir = tempfile::tempdir().unwrap();
+            let (joiner, joiner_store, _) = device(&joiner_dir, 2);
+            // An invite admits one copy, so each copy has its own owner.
+            let copy = async || {
+                let owner_dir = tempfile::tempdir().unwrap();
+                let (owner, ..) = device(&owner_dir, 1);
+                let invite = holon_api::Secret::new(offered(&owner).await);
+                joiner.copy_from_owner(invite).await.unwrap()
+            };
+            let late = copy().await;
+            if shared {
+                let doc = joiner_store.get_doc(DocScope::Global).await.unwrap();
+                doc.with_write(crate::WriteOrigin::ShareLifecycle, |txn| {
+                    let tree = txn.get_tree(crate::loro_backend::TREE_NAME);
+                    let share = crate::shared_tree::SharedTreeId::root();
+                    let root = loro::TreeID::new(1, 0);
+                    let mount = crate::shared_tree::create_mount_node(&tree, None, &share, root)?;
+                    crate::write_stable_id(txn, mount, "shared-page")
+                })
+                .unwrap();
+            } else {
+                joiner.make_ready(copy().await).await.unwrap();
+            }
+            let marker = || crate::pairing_swap::read_marker(joiner_dir.path()).unwrap();
+            let before = marker().map(|marker| marker.staging);
+            assert_eq!(before.is_some(), !shared);
+
+            let refused = joiner.make_ready(late).await.unwrap_err();
+            let why = refused.downcast_ref::<PairingRefused>();
+            assert!(
+                match why {
+                    Some(PairingRefused::ReceiverHoldsMounts { .. }) => shared,
+                    Some(PairingRefused::JoinUnfinished { .. }) => !shared,
+                    _ => false,
+                },
+                "shared {shared}: {refused:#}"
+            );
+            assert_eq!(marker().map(|marker| marker.staging), before);
+        }
+    }
+
     /// A long copy is no error of the pairing. One fixed case in real time:
     /// the connection's own timers run too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pairing_copy_may_last_longer_than_the_connect_limit() {
         let (owner_dir, joiner_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (owner, owner_store, _) = device(&owner_dir, 1);
-        let offer = owner.pair_offer("write".into()).await.unwrap();
-        let offer = offer.response.unwrap().as_string().unwrap().to_string();
-        let offer: serde_json::Value = serde_json::from_str(&offer).unwrap();
-        let invite = PairingInvite::decode(offer["invite"].as_str().unwrap()).unwrap();
+        let invite = PairingInvite::decode(&offered(&owner).await).unwrap();
         let hold = crate::iroh_advertiser::holds::arm_import(
             // ALLOW(loro_doc_escape): only names the document whose import
             // waits.

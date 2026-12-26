@@ -11614,52 +11614,173 @@ mod tests {
         doc.get_map("notes").get(note).is_some()
     }
 
-    /// The connect has a limit; the exchange after it may last longer. Fixed
-    /// cases: the two dials of a share. Each waits in real time, because the
-    /// connection's own timers run too.
+    /// The connect has a limit; the exchange of a sync after it may last
+    /// longer. One fixed case. It waits in real time, because the connection's
+    /// own timers run too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_exchange_may_last_longer_than_the_connect_limit() {
-        let slow = |backend: Arc<LoroShareBackend>, id: SharedTreeId| {
-            let hold =
-                crate::iroh_advertiser::holds::arm_import(&backend.manager.get_doc(&id).unwrap());
-            tokio::spawn(async move {
-                hold.reached().await;
-                tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_secs(2)).await;
+        let (owner, _dir) = make_backend();
+        seed_block(&owner, "shared", None, "base").await;
+        let (ticket, id) = share_and_ticket(&owner, "block:shared").await;
+        let (joiner, _joiner_dir) = make_backend();
+        seed_block(&joiner, "root-b", None, "root-b").await;
+        joiner
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
+            .await
+            .unwrap();
+        stop_sync_worker(&joiner, &id).await;
+        set_note(&joiner, &id, "late");
+        let hold = crate::iroh_advertiser::holds::arm_import(&owner.manager.get_doc(&id).unwrap());
+        let released = tokio::spawn(async move {
+            hold.reached().await;
+            tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_secs(2)).await;
+            hold.release();
+        });
+        let synced = joiner.sync_with_peers(&id).await.unwrap();
+        assert!(released.is_finished(), "the sync did not wait");
+        assert_eq!(synced, 1, "a slow peer is no failed peer");
+        assert!(has_note(&owner, &id, "late"));
+    }
+
+    /// The kinds of things that `backend` holds for the share `id`.
+    async fn held_for_share(
+        backend: &LoroShareBackend,
+        id: &SharedTreeId,
+    ) -> std::collections::BTreeSet<&'static str> {
+        let shares_dir = backend.snapshot_store.shares_dir();
+        let on_disk = shares_dir.exists()
+            && std::fs::read_dir(shares_dir).unwrap().any(|entry| {
+                let name = entry.unwrap().file_name();
+                name.to_str().unwrap().contains(id.as_str())
+            });
+        let mounted = backend
+            .test_global_doc()
+            .await
+            .with_read(|doc| find_mount_by_shared_tree_id(doc, id))
+            .unwrap()
+            .is_some();
+        [
+            ("file", on_disk),
+            (
+                "capability",
+                backend.credentials.load_capability(id).await.is_ok(),
+            ),
+            (
+                "peer",
+                backend.known_peers.read().await.contains_key(id.as_str()),
+            ),
+            (
+                "served",
+                backend.advertiser_for_test().is_active(id.as_str()).await,
+            ),
+            ("doc", backend.manager.get_doc(id).is_some()),
+            ("worker", backend.sync_workers.read().await.contains_key(id)),
+            ("mount", mounted),
+        ]
+        .into_iter()
+        .filter_map(|(kind, held)| held.then_some(kind))
+        .collect()
+    }
+
+    /// The first exchange of an accept has one limit for all of it. An accept
+    /// that reaches the limit says so and leaves nothing new on the device, and
+    /// the next accept of the same ticket works. A copy of the share that was
+    /// on the disk before stays.
+    ///
+    /// Every case of a closed list runs, so nothing is drawn: the three places
+    /// where an exchange can wait for the other device, each with and without
+    /// an older copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_accept_that_reaches_its_limit_leaves_nothing() {
+        use crate::iroh_sync_adapter::NamingPeer;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Wait {
+            Connect,
+            Parts,
+            Import,
+        }
+        async fn case(wait: Wait, older_copy: bool) {
+            let what = format!("{wait:?}, older copy: {older_copy}");
+            let (owner, _dir) = make_backend();
+            seed_block(&owner, "shared", None, "base").await;
+            let (ticket, id) = share_and_ticket(&owner, "block:shared").await;
+            let (joiner, _joiner_dir) = make_backend();
+            seed_block(&joiner, "root-b", None, "root-b").await;
+            if older_copy {
+                let copy = owner.manager.get_doc(&id).unwrap();
+                joiner.snapshot_store.save(&id, &copy).unwrap();
+            }
+
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut waiting = Ticket::decode(&ticket).unwrap();
+            let mut hold = None;
+            match wait {
+                Wait::Connect => {
+                    waiting.addr = EndpointAddr::new(iroh::SecretKey::generate().public())
+                        .with_ip_addr(silent.local_addr().unwrap());
+                }
+                Wait::Parts => {
+                    let peer = NamingPeer {
+                        bytes: 1024,
+                        id: id.to_string(),
+                        capability: waiting.capability.clone(),
+                    };
+                    waiting.addr = peer.serve().await.unwrap().0;
+                }
+                Wait::Import => {
+                    hold = Some(crate::iroh_advertiser::holds::arm_import(
+                        &owner.manager.get_doc(&id).unwrap(),
+                    ));
+                }
+            }
+            let version = async || {
+                let doc = joiner.test_global_doc().await;
+                doc.with_read(|doc| anyhow::Ok(doc.oplog_vv())).unwrap()
+            };
+            let before = version().await;
+            *joiner.accept_limit.lock().unwrap() = Some(Duration::from_secs(2));
+            let refused = tokio::time::timeout(
+                Duration::from_secs(20),
+                joiner.accept_shared_subtree(
+                    "block:root-b",
+                    holon_api::Secret::new(waiting.encode().unwrap()),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the limit did not end the accept"))
+            .expect_err("nobody answered");
+            assert!(
+                format!("{refused:#}").contains("did not end within 2s"),
+                "{what}: {refused:#}"
+            );
+            let kept = if older_copy {
+                vec!["capability", "file"]
+            } else {
+                vec![]
+            };
+            let held = held_for_share(&joiner, &id).await;
+            assert_eq!(held.into_iter().collect::<Vec<_>>(), kept, "{what}");
+            assert_eq!(version().await, before, "{what}: the own store changed");
+
+            *joiner.accept_limit.lock().unwrap() = None;
+            if let Some(hold) = hold {
                 hold.release();
-            })
-        };
-        let accept = async {
-            let (owner, _dir) = make_backend();
-            seed_block(&owner, "shared", None, "base").await;
-            let (ticket, id) = share_and_ticket(&owner, "block:shared").await;
-            let released = slow(owner.clone(), id);
-            let (joiner, _joiner_dir) = make_backend();
-            seed_block(&joiner, "root-b", None, "root-b").await;
-            let accepted = joiner
-                .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
-                .await;
-            assert!(released.is_finished(), "the accept did not wait");
-            accepted.expect("a slow owner is no error of the accept");
-        };
-        let sync = async {
-            let (owner, _dir) = make_backend();
-            seed_block(&owner, "shared", None, "base").await;
-            let (ticket, id) = share_and_ticket(&owner, "block:shared").await;
-            let (joiner, _joiner_dir) = make_backend();
-            seed_block(&joiner, "root-b", None, "root-b").await;
+            }
             joiner
                 .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
                 .await
-                .unwrap();
-            stop_sync_worker(&joiner, &id).await;
-            set_note(&joiner, &id, "late");
-            let released = slow(owner.clone(), id.clone());
-            let synced = joiner.sync_with_peers(&id).await.unwrap();
-            assert!(released.is_finished(), "the sync did not wait");
-            assert_eq!(synced, 1, "a slow peer is no failed peer");
-            assert!(has_note(&owner, &id, "late"));
-        };
-        tokio::join!(accept, sync);
+                .unwrap_or_else(|e| panic!("{what}: the next accept failed: {e:#}"));
+            assert_eq!(
+                held_for_share(&joiner, &id).await.len(),
+                7,
+                "{what}: an accept that worked holds every kind"
+            );
+        }
+        let cases = [Wait::Connect, Wait::Parts, Wait::Import]
+            .into_iter()
+            .flat_map(|wait| [case(wait, false), case(wait, true)]);
+        futures::future::join_all(cases).await;
     }
 
     /// A peer in a long exchange does not hold the edits for the next peer.
@@ -11719,7 +11840,8 @@ mod tests {
 
     /// The person reads why a sync stopped, on every way into an exchange.
     /// Fixed cases: two reasons, three ways, all at the same time, because a
-    /// silent peer costs the real `PART_TIMEOUT`.
+    /// silent peer costs the real `PART_TIMEOUT`. An accept from a silent peer
+    /// is not here: its own limit ends it first, and the operation says so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_share_sync_that_stops_says_why() {
         use holon_conditions::condition_bus::SyncStop;
@@ -11760,6 +11882,11 @@ mod tests {
                         .accept_shared_subtree("block:shared", holon_api::Secret::new(ticket))
                         .await;
                     assert!(refused.is_err(), "{way:?} {bytes}: accepted a part");
+                    assert_eq!(
+                        held_for_share(&backend, &id).await,
+                        Default::default(),
+                        "{way:?} {bytes}: a refused accept left something"
+                    );
                     (id, dials)
                 }
                 Way::Sync | Way::Dialed => {
@@ -11823,10 +11950,14 @@ mod tests {
                 assert_eq!(dials, 1, "a too large update is tried again");
             }
         }
-        let cases = [Way::Accept, Way::Sync, Way::Dialed]
-            .into_iter()
-            .flat_map(|way| [case(way, 4 * MAX_UPDATE), case(way, 1024)]);
-        futures::future::join_all(cases).await;
+        let cases = [
+            (Way::Accept, 4 * MAX_UPDATE),
+            (Way::Sync, 4 * MAX_UPDATE),
+            (Way::Sync, 1024),
+            (Way::Dialed, 4 * MAX_UPDATE),
+            (Way::Dialed, 1024),
+        ];
+        futures::future::join_all(cases.map(|(way, bytes)| case(way, bytes))).await;
     }
 
     /// Red-first proof of the contract's second sequence; the state-machine

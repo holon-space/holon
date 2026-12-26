@@ -56,8 +56,10 @@ enum Index {
 #[derive(Debug, Clone)]
 struct Case {
     owner_is_cut: bool,
-    /// The own store has a document without a block.
+    /// The person typed nothing before the copy.
     own_is_empty: bool,
+    /// The own store also has blocks whose parent the owner's store lacks.
+    own_has_orphans: bool,
     /// The file sync has not read each page file since an earlier join.
     files_unread: bool,
     index: Index,
@@ -74,13 +76,15 @@ fn case() -> impl Strategy<Value = Case> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
         index,
         proptest::collection::vec(fault, 0..5),
     )
         .prop_map(
-            |(owner_is_cut, own_is_empty, files_unread, index, starts)| Case {
+            |(owner_is_cut, own_is_empty, own_has_orphans, files_unread, index, starts)| Case {
                 owner_is_cut,
                 own_is_empty,
+                own_has_orphans,
                 files_unread,
                 index,
                 starts,
@@ -90,11 +94,11 @@ fn case() -> impl Strategy<Value = Case> {
 
 type Blocks = BTreeMap<String, String>;
 
-async fn add(store: &LoroDocumentStore, id: &str) {
+async fn add(store: &LoroDocumentStore, parent_id: EntityUri, id: &str) {
     let doc = store.get_doc(DocScope::Global).await.expect("the document");
     LoroBackend::from_document(doc, Arc::new(SystemClock))
         .create_blocks_with_properties(vec![NewBlockWithProperties {
-            parent_id: EntityUri::no_parent(),
+            parent_id,
             id: EntityUri::block(id),
             content: BlockContent::text(id),
             properties: HashMap::new(),
@@ -114,11 +118,24 @@ fn typed_in(session: &str) -> [String; 2] {
 async fn session(store_dir: &Path, id: &str) -> [String; 2] {
     let store = LoroDocumentStore::new(store_dir.to_path_buf());
     let typed = typed_in(id);
-    add(&store, &typed[0]).await;
-    add(&store, &typed[1]).await;
+    add(&store, EntityUri::no_parent(), &typed[0]).await;
+    add(&store, EntityUri::no_parent(), &typed[1]).await;
     let log = update_log::log_path(&pairing_swap::global_snapshot(store_dir));
     assert!(update_log::holds_records(&log).expect("the log"), "{id}");
     typed
+}
+
+/// A day page with a note. The join takes no `journals` block over, because a
+/// start seeds it, and this owner has none: all three stay in the archive.
+const ORPHANS: [&str; 3] = ["journals", "phone-day", "phone-note"];
+
+async fn orphans_session(store_dir: &Path) -> [String; 3] {
+    let store = LoroDocumentStore::new(store_dir.to_path_buf());
+    let [journals, day, note] = ORPHANS;
+    add(&store, EntityUri::no_parent(), journals).await;
+    add(&store, EntityUri::block(journals), day).await;
+    add(&store, EntityUri::block(day), note).await;
+    ORPHANS.map(String::from)
 }
 
 fn blocks(dir: &Path) -> Blocks {
@@ -240,6 +257,9 @@ async fn check(case: Case) {
     } else {
         ids.extend(session(dir, "first").await);
     }
+    if case.own_has_orphans {
+        ids.extend(orphans_session(dir).await);
+    }
     ready(dir, case.owner_is_cut).await;
     let older = files(&archive(dir, OLDER));
     write_watermark(dir, case.index);
@@ -252,6 +272,7 @@ async fn check(case: Case) {
 
     // A stop leaves the files to the next start: nobody opens them between.
     let mut stopped = false;
+    let mut joined = false;
     for (n, fault) in case.starts.iter().enumerate() {
         if !stopped {
             ids.extend(session(dir, &format!("typed-{n}")).await);
@@ -274,15 +295,13 @@ async fn check(case: Case) {
             // The stops before this start were past the step of the fault.
             Some(AtStart::Joined { .. }) => {
                 assert!(stopped, "{fault:?} did not come: {case:?}");
+                joined = true;
                 break;
             }
             Some(other) => panic!("{fault:?}: {other:?}: {case:?}"),
         }
     }
-    if pairing_swap::read_marker(dir)
-        .expect("the marker")
-        .is_some()
-    {
+    if !joined {
         let end = start(dir, None);
         assert!(
             matches!(end, Some(AtStart::Joined { .. })),
@@ -302,6 +321,7 @@ async fn check(case: Case) {
     );
     assert!(dir.join(FILES_UNREAD).exists(), "no note: {case:?}");
     assert!(files(&archive(dir, OLDER)) == older, "{case:?}");
+    ids.retain(|id| !ORPHANS.contains(&id.as_str()));
     ids.extend(typed_in("owner"));
     assert_eq!(blocks(dir), all(&ids), "the joined store: {case:?}");
     assert_eq!(PeerVersions::open(dir).unwrap().known(), owners, "{case:?}");
@@ -311,15 +331,34 @@ async fn check(case: Case) {
         "the next start reads each page file again exactly when the own store had lost an edit, \
          or nothing says that it had not: {case:?}"
     );
-    assert!(pairing_swap::read_record(dir).unwrap().is_some());
-    assert!(pairing_swap::read_marker(dir).unwrap().is_none());
+    let owed = || {
+        let record = pairing_swap::read_record(dir).unwrap();
+        let marker = pairing_swap::read_marker(dir).unwrap();
+        assert_ne!(record.is_some(), marker.is_some(), "{case:?}");
+        marker.is_some()
+    };
+    assert_eq!(
+        owed(),
+        case.own_has_orphans,
+        "the marker stays exactly as long as the archive has blocks that the store lacks: {case:?}"
+    );
     let left: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name.starts_with(pairing_swap::STAGING_PREFIX))
         .collect();
     assert!(left.is_empty(), "{left:?} is left: {case:?}");
-    assert!(matches!(start(dir, None), Some(AtStart::NoJoin)));
+    let next = start(dir, None);
+    if case.own_has_orphans {
+        assert!(matches!(next, Some(AtStart::ReimportOwed(_))), "{next:?}");
+    } else {
+        assert!(matches!(next, Some(AtStart::NoJoin)), "{next:?}");
+    }
+    assert_eq!(
+        owed(),
+        case.own_has_orphans,
+        "after one more start: {case:?}"
+    );
 
     // The joined store goes on: an edit is there after the next open.
     ids.extend(session(dir, "later").await);
@@ -345,10 +384,11 @@ fn a_start_that_stops_or_fails_at_a_step_loses_nothing() {
             .chain(Step::ALL.map(Fault::Error))
     };
     for second in faults() {
-        for files_unread in [false, true] {
+        for (files_unread, own_has_orphans) in [(false, false), (true, false), (false, true)] {
             run(Case {
                 owner_is_cut: false,
                 own_is_empty: false,
+                own_has_orphans,
                 files_unread,
                 index: Index::Behind,
                 starts: vec![second],
@@ -358,6 +398,7 @@ fn a_start_that_stops_or_fails_at_a_step_loses_nothing() {
             run(Case {
                 owner_is_cut: true,
                 own_is_empty: true,
+                own_has_orphans: false,
                 files_unread: true,
                 index: Index::Ahead,
                 starts: vec![first, second],
