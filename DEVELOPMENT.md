@@ -508,8 +508,9 @@ replays them as `--no-run` builds and keeps every unit cargo reports. For each
 deletes the rest; below `--floor <GiB>` free (the gates pass
 `$GATE_DISK_FLOOR_GIB`) the unused ones go too, oldest first. Dry run by default; `just target-gc` itself passes
 `--apply` since it runs as the last step of `landing-gate`. It refuses to run
-(exit 3) while any process, not only cargo, holds a file of the target directory
-open; the next gate start then repeats the clean-up (`--retry`).
+(exit 3) while any process, not only cargo, holds a file below `debug` or
+`release` of the target directory open; the first gate start of the next tip then
+repeats the clean-up (`--retry`).
 Run `python3 scripts/target-gc.py <dir>` directly for a dry-run report without
 deleting anything.
 
