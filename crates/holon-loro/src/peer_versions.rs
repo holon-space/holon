@@ -25,6 +25,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
+#[cfg(feature = "iroh-sync")]
 use crate::fleet_roster::DeviceKey;
 
 pub const FILE_NAME: &str = "peer-versions.json";
@@ -52,19 +53,23 @@ impl Hello {
     }
 }
 
+/// A `DeviceKey`. A build without the transport keeps the rows of its ledger
+/// too, so that it does not trim either.
+type KeyBytes = [u8; 32];
+
 #[derive(Serialize, Deserialize)]
 struct Ledger {
     device: u64,
     known: BTreeMap<u64, Vec<u8>>,
     /// A ledger written before devices were enrolled by key has no such field.
     #[serde(default)]
-    unreached: BTreeSet<DeviceKey>,
+    unreached: BTreeSet<KeyBytes>,
 }
 
 #[derive(Clone, Default)]
 struct Rows {
     known: BTreeMap<u64, VersionVector>,
-    unreached: BTreeSet<DeviceKey>,
+    unreached: BTreeSet<KeyBytes>,
 }
 
 /// The persisted map `device -> last known version vector` of one replicated
@@ -183,17 +188,19 @@ impl PeerVersions {
 
     /// Holds back every trim until `device` is [`Self::reached`]. Call it
     /// before the device gets the history.
+    #[cfg(feature = "iroh-sync")]
     pub fn enroll(&self, device: DeviceKey) -> Result<()> {
         self.update(|rows| {
-            rows.unreached.insert(device);
+            rows.unreached.insert(*device.0.as_bytes());
         })
     }
 
     /// Call it only after a round with `device` ended well: that round
     /// recorded the row of the device.
+    #[cfg(feature = "iroh-sync")]
     pub fn reached(&self, device: DeviceKey) -> Result<()> {
         self.update(|rows| {
-            rows.unreached.remove(&device);
+            rows.unreached.remove(device.0.as_bytes());
         })
     }
 
