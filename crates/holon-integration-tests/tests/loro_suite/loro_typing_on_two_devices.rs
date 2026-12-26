@@ -1563,8 +1563,7 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
 }
 
 #[test]
-fn undo_takes_back_only_the_persons_letters() {
-    const KINDS: [Kind; 3] = [Kind::Task, Kind::Plain, Kind::Source];
+fn undo_takes_back_only_the_persons_letters_fixed() {
     // The person replaces a letter of the other device.
     let left_letter = [
         Draw::Letter(1),
@@ -1656,16 +1655,44 @@ fn undo_takes_back_only_the_persons_letters() {
         &own_letter,
         &own_letter_replaced,
     ];
-    for kind in KINDS {
+    for kind in [Kind::Task, Kind::Plain, Kind::Source] {
         for draws in fixed {
             block_on(undo_among(kind, draws)).unwrap_or_else(|e| panic!("{kind:?} {draws:?}: {e}"));
         }
     }
-    let kinds = prop::sample::select(KINDS.to_vec());
-    proptest!(ProptestConfig::with_cases(192), |(
-        kind in kinds,
+}
+
+/// How often each [`Draw`] was drawn for one kind of block, over a fixed list.
+fn require_each_draw(kind: Kind, draws: &[Draw]) {
+    let names = [
+        "Letter",
+        "Erase",
+        "PeerLetter",
+        "PeerErase",
+        "PeerState",
+        "Sync",
+        "Shows",
+        "Undo",
+        "Redo",
+    ];
+    // Only a task has a state that the other device can set.
+    let of_kind = |name: &&str| kind == Kind::Task || *name != "PeerState";
+    for name in names.into_iter().filter(of_kind) {
+        let n = draws
+            .iter()
+            .filter(|draw| format!("{draw:?}").split('(').next() == Some(name))
+            .count();
+        println!("COUNT {kind:?} {name}: {n}");
+        assert!(n > 0, "{kind:?}: no {name} was drawn");
+    }
+}
+
+fn undo_takes_back_only_the_persons_letters(kind: Kind) {
+    let drawn = std::cell::RefCell::new(Vec::new());
+    proptest!(ProptestConfig::with_cases(64), |(
         draws in prop::collection::vec(a_draw(), 1..=20),
     )| {
+        drawn.borrow_mut().extend_from_slice(&draws);
         block_on(undo_among(kind, &draws)).map_err(TestCaseError::fail)?;
         // One writer alone: the whole text comes back, letter by letter.
         let alone: Vec<Draw> = draws
@@ -1674,6 +1701,22 @@ fn undo_takes_back_only_the_persons_letters() {
             .collect();
         block_on(undo_among(kind, &alone)).map_err(|e| TestCaseError::fail(format!("alone: {e}")))?;
     });
+    require_each_draw(kind, &drawn.into_inner());
+}
+
+#[test]
+fn undo_takes_back_only_the_persons_letters_in_a_task() {
+    undo_takes_back_only_the_persons_letters(Kind::Task);
+}
+
+#[test]
+fn undo_takes_back_only_the_persons_letters_in_a_plain_block() {
+    undo_takes_back_only_the_persons_letters(Kind::Plain);
+}
+
+#[test]
+fn undo_takes_back_only_the_persons_letters_in_a_source_block() {
+    undo_takes_back_only_the_persons_letters(Kind::Source);
 }
 
 /// The words of the marked text. A letter goes only between the two letters of

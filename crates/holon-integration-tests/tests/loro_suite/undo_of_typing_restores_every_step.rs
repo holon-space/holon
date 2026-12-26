@@ -80,29 +80,41 @@ fn piece() -> impl Strategy<Value = String> {
     ]
 }
 
-fn case() -> impl Strategy<Value = Case> {
+fn case(mode: Mode, writer: Option<OtherWrite>) -> BoxedStrategy<Case> {
+    let word = "[ \t]{0,2}[a-d]{1,3} ?";
+    // [`Rig::check`] leaves the other writer out of a blank text in Loro.
+    let base = if mode == Mode::Loro && writer.is_some() {
+        word.boxed()
+    } else {
+        prop_oneof![Just(String::new()), Just("  ".to_string()), word].boxed()
+    };
     (
         any::<bool>(),
-        prop_oneof![
-            Just(String::new()),
-            Just("  ".to_string()),
-            "[ \t]{0,2}[a-d]{1,3} ?"
-        ],
+        base,
         prop::collection::vec(piece(), 1..9),
-        prop::option::weighted(
-            0.4,
-            (
-                prop_oneof![Just(OtherWrite::Letters), Just(OtherWrite::RemovedSpaces)],
-                0..64usize,
-            ),
-        ),
+        0..64usize,
     )
-        .prop_map(|(source, base, pieces, other)| Case {
+        .prop_map(move |(source, base, pieces, at)| Case {
             source,
             base,
             pieces,
-            other,
+            other: writer.map(|write| (write, at)),
         })
+        .boxed()
+}
+
+/// The runner of the drawn part number `part`: with a fixed seed too, every
+/// part draws cases of its own.
+fn part_runner(part: usize) -> TestRunner {
+    let mut runner = TestRunner::new(Config {
+        cases: 24,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    for _ in 0..part {
+        runner.new_rng();
+    }
+    runner
 }
 
 fn fixed(source: bool, base: &str, pieces: &[&str]) -> Case {
@@ -191,24 +203,26 @@ impl Counts {
         counter.fetch_add(n, Ordering::Relaxed);
     }
 
-    fn print_and_require_each(&self, mode: Mode) {
+    fn print_and_require_each(&self, mode: Mode, writer: Option<OtherWrite>) {
         for (name, counter) in [
             ("pieces that end with a space", &self.ends_with_space),
             ("pieces that start with a space", &self.starts_with_space),
             ("source blocks", &self.source_blocks),
-            (
-                "writes of another writer that pass",
-                &self.other_write_passes,
-            ),
             ("steps", &self.steps),
         ] {
             let n = counter.load(Ordering::Relaxed);
-            println!("COUNT {mode:?} {name}: {n}");
-            assert!(n > 0, "{mode:?}: no {name} was drawn");
+            println!("COUNT {mode:?} {writer:?} {name}: {n}");
+            assert!(n > 0, "{mode:?} {writer:?}: no {name} was drawn");
         }
-        let stops = self.other_write_stops.load(Ordering::Relaxed);
-        println!("COUNT {mode:?} writes of another writer that stop: {stops}");
-        assert_eq!(stops > 0, mode == Mode::SqlOnly, "{mode:?}: {stops} stops");
+        let stops = mode == Mode::SqlOnly && writer == Some(OtherWrite::Letters);
+        for (name, counter, wanted) in [
+            ("stop", &self.other_write_stops, stops),
+            ("pass", &self.other_write_passes, writer.is_some() && !stops),
+        ] {
+            let n = counter.load(Ordering::Relaxed);
+            println!("COUNT {mode:?} {writer:?} writes of another writer that {name}: {n}");
+            assert_eq!(n > 0, wanted, "{mode:?} {writer:?}: {n} {name}");
+        }
     }
 }
 
@@ -516,7 +530,7 @@ impl Rig {
     }
 }
 
-fn every_step_comes_back(mode: Mode) {
+fn fixed_steps_come_back(mode: Mode) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let rig = rt.block_on(Rig::boot(mode));
     let counts = Counts::default();
@@ -533,25 +547,19 @@ fn every_step_comes_back(mode: Mode) {
         failed.len(),
         failed.join("\n")
     );
-    let mut runner = TestRunner::new(Config {
-        cases: 96,
-        failure_persistence: None,
-        ..Config::default()
+}
+
+fn drawn_steps_come_back(mode: Mode, writer: Option<OtherWrite>, part: usize) {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let rig = rt.block_on(Rig::boot(mode));
+    let counts = Counts::default();
+    let drawn = part_runner(part).run(&case(mode, writer), |case| {
+        rt.block_on(rig.check(&case, &counts))
     });
-    if let Err(e) = runner.run(&case(), |case| rt.block_on(rig.check(&case, &counts))) {
+    if let Err(e) = drawn {
         panic!("{mode:?}: {e}");
     }
-    counts.print_and_require_each(mode);
-}
-
-#[test]
-fn every_typed_step_comes_back_with_loro() {
-    every_step_comes_back(Mode::Loro);
-}
-
-#[test]
-fn every_typed_step_comes_back_without_loro() {
-    every_step_comes_back(Mode::SqlOnly);
+    counts.print_and_require_each(mode, writer);
 }
 
 /// One update of a block: a new kind, a new text, or both.
@@ -928,7 +936,7 @@ impl Rig {
     }
 }
 
-fn each_place_has_its_own_step(mode: Mode) {
+fn fixed_places_have_their_own_step(mode: Mode) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let rig = rt.block_on(Rig::boot(mode));
     let borders = AtomicUsize::new(0);
@@ -939,41 +947,77 @@ fn each_place_has_its_own_step(mode: Mode) {
             Err(e) => failed.push(format!("{name}\n    {e}")),
         }
     }
-    let case = (
-        any::<bool>(),
-        "[a-z]{1,4}[.]([a-z ]{0,5}[a-z])?",
-        prop::collection::vec(round(), 1..4),
-        prop::collection::vec(any::<bool>(), 0..14),
-    );
-    let drawn = TestRunner::new(Config {
-        cases: 96,
-        failure_persistence: None,
-        ..Config::default()
-    })
-    .run(&case, |(source, base, rounds, presses)| {
-        rt.block_on(rig.check_places(source, &base, &rounds, &presses, &borders))
-            .map(drop)
-    });
-    if let Err(e) = drawn {
-        failed.push(format!("drawn: {e}"));
-    }
     assert!(
         failed.is_empty(),
         "{mode:?}: {} reds:\n{}",
         failed.len(),
         failed.join("\n")
     );
+}
+
+fn drawn_places_have_their_own_step(mode: Mode, part: usize) {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let rig = rt.block_on(Rig::boot(mode));
+    let borders = AtomicUsize::new(0);
+    let case = (
+        any::<bool>(),
+        "[a-z]{1,4}[.]([a-z ]{0,5}[a-z])?",
+        prop::collection::vec(round(), 1..4),
+        prop::collection::vec(any::<bool>(), 0..14),
+    );
+    let drawn = part_runner(part).run(&case, |(source, base, rounds, presses)| {
+        rt.block_on(rig.check_places(source, &base, &rounds, &presses, &borders))
+            .map(drop)
+    });
+    if let Err(e) = drawn {
+        panic!("{mode:?}: {e}");
+    }
     let n = borders.load(Ordering::Relaxed);
     println!("COUNT {mode:?} writes that need a step of their own: {n}");
     assert!(n > 0, "{mode:?}: no write at another place was drawn");
 }
 
-#[test]
-fn undo_of_typing_keeps_the_letters_of_another_place_with_loro() {
-    each_place_has_its_own_step(Mode::Loro);
+/// One test per part, so that each stays far below the time limit of a test.
+macro_rules! parts {
+    ($mode:expr, $($test:ident => $run:ident($($arg:expr),*);)*) => {
+        $(
+            #[test]
+            fn $test() {
+                $run($mode, $($arg),*);
+            }
+        )*
+    };
+    ($mode:expr) => {
+        parts! { $mode,
+            every_typed_step_comes_back_fixed => fixed_steps_come_back();
+            every_typed_step_comes_back_alone_1 => drawn_steps_come_back(None, 0);
+            every_typed_step_comes_back_alone_2 => drawn_steps_come_back(None, 1);
+            every_typed_step_comes_back_beside_letters
+                => drawn_steps_come_back(Some(OtherWrite::Letters), 2);
+            every_typed_step_comes_back_beside_removed_spaces
+                => drawn_steps_come_back(Some(OtherWrite::RemovedSpaces), 3);
+            undo_of_typing_keeps_the_letters_of_another_place_fixed
+                => fixed_places_have_their_own_step();
+            undo_of_typing_keeps_the_letters_of_another_place_1
+                => drawn_places_have_their_own_step(0);
+            undo_of_typing_keeps_the_letters_of_another_place_2
+                => drawn_places_have_their_own_step(1);
+            undo_of_typing_keeps_the_letters_of_another_place_3
+                => drawn_places_have_their_own_step(2);
+            undo_of_typing_keeps_the_letters_of_another_place_4
+                => drawn_places_have_their_own_step(3);
+        }
+    };
 }
 
-#[test]
-fn undo_of_typing_keeps_the_letters_of_another_place_without_loro() {
-    each_place_has_its_own_step(Mode::SqlOnly);
+mod with_loro {
+    use super::*;
+
+    parts!(Mode::Loro);
+}
+
+mod without_loro {
+    use super::*;
+
+    parts!(Mode::SqlOnly);
 }
