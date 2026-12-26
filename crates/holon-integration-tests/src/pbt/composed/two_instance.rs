@@ -815,16 +815,22 @@ impl SutTwoInstance for TwoInstanceHandle {
         let real = self.resolve_owner_id(page);
         let mut params = holon_api::StorageEntity::new();
         params.insert("id".into(), holon_api::Value::String(real.to_string()));
+        let unshare = || dispatch_op(&self.owner, "owner", "tree", "unshare", params.clone());
+        let owner = self
+            .owner
+            .frontend()
+            .expect("the owner boots a frontend session");
+        if let holon_pbt_core::types::FileAtShareEnd::Held { foreign, keep_copy } = file {
+            owner
+                .refuse_end_while_file_is_held(page, foreign, *keep_copy, unshare())
+                .await;
+        }
         let end = async {
-            dispatch_op(&self.owner, "owner", "tree", "unshare", params)
+            unshare()
                 .await
                 .unwrap_or_else(|e| panic!("the owner could not end its share of {real}: {e:#}"));
         };
-        self.owner
-            .frontend()
-            .expect("the owner boots a frontend session")
-            .end_share_of_file(page, file, end)
-            .await;
+        owner.end_share_of_file(page, file, end).await;
         self.settle_shares().await;
     }
 

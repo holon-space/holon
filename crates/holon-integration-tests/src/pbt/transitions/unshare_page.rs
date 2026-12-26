@@ -4,7 +4,8 @@
 //! @pbt covers two-instance-page-share — `unshare` on the owner: the page, its
 //!   lines and its org file stay the owner's, the mark goes, and the receiver
 //!   keeps the copy it has. The file is in step at the end, or carries an
-//!   outside edit Holon has not read.
+//!   outside edit Holon has not read, or is held: then the end is refused until
+//!   the user leaves the hold.
 //!
 //! The model applies the outside edit before the end, as `ExternalLineEdit`
 //! does: whichever of the two production does first, the owner keeps the edit.
@@ -53,17 +54,18 @@ fn shared_pages(state: &ReferenceState) -> Vec<EntityUri> {
 }
 
 /// The end of the share of `page` in each state its file can have: in step,
-/// and with an unread edit of each line an outside editor can retitle.
+/// with an unread edit of each line an outside editor can retitle, and held for
+/// each such line of another document.
 fn ends_of(state: &ReferenceState, page: EntityUri) -> BoxedStrategy<UnsharePage> {
-    let in_step = Just(FileAtShareEnd::InStep).boxed();
-    let lines: Vec<(EntityUri, String)> = line_candidates(state)
+    let (own, foreign): (Vec<_>, Vec<_>) = line_candidates(state)
         .into_iter()
-        .filter(|(doc, _, _)| *doc == page)
-        .map(|(_, block, disk_text)| (block, disk_text))
-        .collect();
-    let file = if lines.is_empty() {
-        in_step
-    } else {
+        .partition(|(doc, _, _)| *doc == page);
+    let mut files = vec![(1, Just(FileAtShareEnd::InStep).boxed())];
+    if !own.is_empty() {
+        let lines: Vec<(EntityUri, String)> = own
+            .into_iter()
+            .map(|(_, block, disk_text)| (block, disk_text))
+            .collect();
         let edited = (prop::sample::select(lines), "[a-z]{3,8}", any::<bool>())
             .prop_map(
                 |((block, disk_text), word, watcher_sees)| FileAtShareEnd::Edited {
@@ -74,13 +76,20 @@ fn ends_of(state: &ReferenceState, page: EntityUri) -> BoxedStrategy<UnsharePage
                 },
             )
             .boxed();
-        prop_oneof![1 => in_step, 2 => edited].boxed()
-    };
-    file.prop_map(move |file| UnsharePage {
-        page: page.clone(),
-        file,
-    })
-    .boxed()
+        files.push((2, edited));
+    }
+    if !foreign.is_empty() {
+        let held = (prop::sample::select(foreign), any::<bool>())
+            .prop_map(|((_, foreign, _), keep_copy)| FileAtShareEnd::Held { foreign, keep_copy })
+            .boxed();
+        files.push((2, held));
+    }
+    prop::strategy::Union::new_weighted(files)
+        .prop_map(move |file| UnsharePage {
+            page: page.clone(),
+            file,
+        })
+        .boxed()
 }
 
 fn copy_of(state: &ReferenceState, page: &EntityUri) -> BTreeMap<EntityUri, BTreeSet<String>> {
@@ -124,6 +133,9 @@ impl TransitionRef<ReferenceState> for UnsharePage {
             FileAtShareEnd::Edited { block, .. } => line_candidates(state)
                 .iter()
                 .any(|(doc, line, _)| *doc == self.page && line == block),
+            FileAtShareEnd::Held { foreign, .. } => line_candidates(state)
+                .iter()
+                .any(|(doc, line, _)| *doc != self.page && line == foreign),
         };
         check(
             shared_pages(state).contains(&self.page) && file_ok,

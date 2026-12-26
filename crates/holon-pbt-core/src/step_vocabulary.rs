@@ -740,6 +740,10 @@ step_field_via_json!(
             text: "new".to_string(),
             watcher_sees: false,
         },
+        crate::types::FileAtShareEnd::Held {
+            foreign: holon_api::EntityUri::block("blk-b"),
+            keep_copy: true,
+        },
     ]
 );
 step_field_via_json!(

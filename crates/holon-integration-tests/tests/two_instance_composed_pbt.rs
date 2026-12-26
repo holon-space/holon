@@ -109,7 +109,7 @@ fn two_instance_composed_pbt() {
     }
 }
 
-const SHARE_END_STATES: [&str; 3] = ["in step", "edited, seen", "edited, unseen"];
+const SHARE_END_STATES: [&str; 4] = ["in step", "edited, seen", "edited, unseen", "held"];
 
 fn share_end_state(file: &FileAtShareEnd) -> &'static str {
     match file {
@@ -121,6 +121,7 @@ fn share_end_state(file: &FileAtShareEnd) -> &'static str {
             watcher_sees: false,
             ..
         } => SHARE_END_STATES[2],
+        FileAtShareEnd::Held { .. } => SHARE_END_STATES[3],
     }
 }
 
@@ -317,6 +318,15 @@ fn outside_line_added(page: &EntityUri) -> E2ETransition {
             },
         },
     )
+}
+
+/// A page the owner can share that is not `page`.
+fn page_beside(state: &ReferenceState, page: &EntityUri) -> EntityUri {
+    state
+        .shareable_pages()
+        .into_iter()
+        .find(|other| other != page)
+        .expect("the booted owner holds two user pages")
 }
 
 /// The line [`outside_line_added`] put into `page`, in the model.
@@ -3609,13 +3619,17 @@ fn recipient_delete_chain(subtree: bool) {
 
 /// **The end of a share leaves the page with its owner and a copy with the
 /// receiver.** One chain for each state of the page's file at the end: in step
-/// with the store, or with an outside edit Holon has not read, with and
-/// without a watcher event for that save.
+/// with the store, with an outside edit Holon has not read, with and without a
+/// watcher event for that save, or held, with each exit of the hold that makes
+/// no new block.
 #[test]
 fn an_ended_share_leaves_the_owner_its_page_and_the_receiver_its_copy() {
-    share_end_chain(|_| FileAtShareEnd::InStep);
+    share_end_chain(|_, _| FileAtShareEnd::InStep);
+    for keep_copy in [true, false] {
+        share_end_chain(|_, foreign| FileAtShareEnd::Held { foreign, keep_copy });
+    }
     for watcher_sees in [true, false] {
-        share_end_chain(|line| FileAtShareEnd::Edited {
+        share_end_chain(|line, _| FileAtShareEnd::Edited {
             block: line,
             disk_text: "outside".to_string(),
             text: "outside edited".to_string(),
@@ -3624,9 +3638,9 @@ fn an_ended_share_leaves_the_owner_its_page_and_the_receiver_its_copy() {
     }
 }
 
-/// Share a page, add the line `outside` to it, end the share with the file in
-/// the state `file` makes of that line.
-fn share_end_chain(file: impl Fn(EntityUri) -> FileAtShareEnd) {
+/// Share a page, add the line `outside` to it and to another page, end the
+/// share with the file in the state `file` makes of the two lines.
+fn share_end_chain(file: impl Fn(EntityUri, EntityUri) -> FileAtShareEnd) {
     let mut ref_state = wide_e2e_ref();
     let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
     let page = ref_state
@@ -3640,8 +3654,13 @@ fn share_end_chain(file: impl Fn(EntityUri) -> FileAtShareEnd) {
         &mut ref_state,
         E2ETransition::SharePage(SharePage { page: page.clone() }),
     );
+    let other = page_beside(&ref_state, &page);
     sut = page_share_step(sut, &mut ref_state, outside_line_added(&page));
-    let file = file(outside_line(&ref_state, &page));
+    sut = page_share_step(sut, &mut ref_state, outside_line_added(&other));
+    let file = file(
+        outside_line(&ref_state, &page),
+        outside_line(&ref_state, &other),
+    );
     sut = page_share_step(
         sut,
         &mut ref_state,
@@ -3671,6 +3690,11 @@ fn a_drawn_share_ends_with_an_edit_the_watcher_saw() {
 #[test]
 fn a_drawn_share_ends_with_an_edit_no_watcher_saw() {
     drawn_share_end(SHARE_END_STATES[2]);
+}
+
+#[test]
+fn a_drawn_share_ends_after_the_hold_of_its_file() {
+    drawn_share_end(SHARE_END_STATES[3]);
 }
 
 fn drawn_share_end(file_state: &'static str) {
@@ -3718,8 +3742,9 @@ fn drawn_share_end(file_state: &'static str) {
     }
 }
 
-/// A share of a drawn page, an outside line in it, up to three steps, the end
-/// of the share with its file in `file_state`, up to three steps.
+/// A share of a drawn page, an outside line in it (and in another page if the
+/// file is to be held for that line), up to three steps, the end of the share
+/// with its file in `file_state`, up to three steps.
 fn share_to_end(
     file_state: &'static str,
 ) -> impl Strategy<Value = (ReferenceState, Vec<E2ETransition>)> {
@@ -3727,10 +3752,13 @@ fn share_to_end(
     let start = initial.clone();
     prop::sample::select(initial.shareable_pages())
         .prop_flat_map(move |page| {
-            let first = vec![
+            let mut first = vec![
                 E2ETransition::SharePage(SharePage { page: page.clone() }),
                 outside_line_added(&page),
             ];
+            if file_state == SHARE_END_STATES[3] {
+                first.push(outside_line_added(&page_beside(&start, &page)));
+            }
             let state = first.iter().fold(start.clone(), Machine::apply);
             (0..4usize).prop_flat_map(move |n| drawn_steps(state.clone(), first.clone(), n))
         })

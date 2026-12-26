@@ -285,6 +285,14 @@ pub enum FileAtShareEnd {
         text: String,
         watcher_sees: bool,
     },
+    /// An external editor has pasted `foreign`, a block of another document,
+    /// into the file, so Holon holds the file. The end is refused until the
+    /// user leaves the hold: with a kept copy of the held text if `keep_copy`,
+    /// else by discarding it.
+    Held {
+        foreign: holon_api::EntityUri,
+        keep_copy: bool,
+    },
 }
 
 /// What [`ExternalFileEdit::Empty`] with `whitespace` leaves in the file.

@@ -306,7 +306,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `StartApp` — application startup + seeded sidebar watch
 - `StructuralKeyBurst` — a structural op decides on the block and parent that earlier admitted keys produced, not on a projection that has not caught up with them
 - `TouchFile` — a new stamp without new bytes changes nothing in the store
-- `UnsharePage` — `unshare` on the owner: the page, its lines and its org file stay the owner's, the mark goes, and the receiver keeps the copy it has. The file is in step at the end, or carries an outside edit Holon has not read.
+- `UnsharePage` — `unshare` on the owner: the page, its lines and its org file stay the owner's, the mark goes, and the receiver keeps the copy it has. The file is in step at the end, or carries an outside edit Holon has not read, or is held: then the end is refused until the user leaves the hold.
 - `WritePrivateFieldGenerically` — `parent_id` and `sort_key` are written only by `move_block` and its family, so no generic write can store a parent cycle or a sibling-order break
 
 ### Invariant ids

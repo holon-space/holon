@@ -4498,7 +4498,8 @@ pub trait SutTwoInstance {
 
     /// End the share of `page` on the OWNER through its production `unshare`
     /// op, with the page's file in the state `file`. The file and the page's
-    /// rows must stand at every look while the end runs.
+    /// rows must stand at every look while the end runs. While the file is
+    /// held the end must be refused and change nothing.
     async fn unshare_on_owner(&self, page: &EntityUri, file: &crate::types::FileAtShareEnd);
 
     /// `join_block` at position 0 on `id` on the RECEIVER through its

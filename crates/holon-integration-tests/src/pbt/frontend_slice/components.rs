@@ -5807,7 +5807,7 @@ impl HeadlessFrontendComponent {
 
     /// Dispatches `op` for `doc` as the user, asserts the write-back net
     /// accepted it, and awaits its outcome.
-    async fn resolve_emptied_file(
+    async fn fire_file_remedy(
         &self,
         doc: &EntityUri,
         op: holon_conditions::condition_profile::OpId,
@@ -5941,7 +5941,7 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
     }
 
     async fn accept_removal(&self, doc: &EntityUri) {
-        self.resolve_emptied_file(
+        self.fire_file_remedy(
             doc,
             holon_conditions::condition_profile::OpId::AcceptRemoval,
         )
@@ -5949,7 +5949,7 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
     }
 
     async fn rewrite_from_store(&self, doc: &EntityUri) {
-        self.resolve_emptied_file(
+        self.fire_file_remedy(
             doc,
             holon_conditions::condition_profile::OpId::RewriteFromStore,
         )
@@ -6060,6 +6060,121 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
 }
 
 impl HeadlessFrontendComponent {
+    /// Pastes `foreign`, a block of another document, into the file of the
+    /// shared `page`, so Holon holds the file. `end`, the end of the share,
+    /// must be refused and leave the file, the page's rows and the hold as they
+    /// are. Then the user leaves the hold, which puts the file back as it was
+    /// before the paste; with `keep_copy` a kept copy has the held text.
+    pub async fn refuse_end_while_file_is_held(
+        &self,
+        page: &EntityUri,
+        foreign: &EntityUri,
+        keep_copy: bool,
+        end: impl std::future::Future<Output = anyhow::Result<holon_api::OpOutcome>>,
+    ) {
+        use holon_conditions::ConditionKind;
+        use holon_conditions::condition_profile::OpId;
+        const SEAM: &str = "refuse_end_while_file_is_held";
+        let path = self.doc_file(page, SEAM).await;
+        let bus = self
+            .degraded_bus()
+            .unwrap_or_else(|| panic!("[{SEAM}] a session that shares pages has a condition bus"));
+        let subject = holon_core::CanonicalPath::new(&path).display().to_string();
+        let notices = || -> Vec<ConditionKind> {
+            bus.current()
+                .into_iter()
+                .filter(|c| c.subject == subject)
+                .map(|c| c.reason)
+                .collect()
+        };
+        let is_held = || {
+            notices()
+                .iter()
+                .any(|n| matches!(n, ConditionKind::ShareFileHeld { .. }))
+        };
+
+        let before = self.read_vault_file(&path, SEAM).await;
+        let rows = subtree_ids(&self.all_blocks().await, &self.resolve_id(page));
+        let mut held = before.clone();
+        if !held.is_empty() && !held.ends_with('\n') {
+            held.push('\n');
+        }
+        held.push_str(&format!(
+            "* pasted\n:PROPERTIES:\n:ID: {}\n:END:\n",
+            self.resolve_id(foreign).id()
+        ));
+        self.write_org_file_and_await_ingest(&path, &held, SEAM)
+            .await;
+        assert!(
+            is_held(),
+            "[{SEAM}] {path:?} declares {foreign} of another document and no notice says it is \
+             held: {:?}",
+            notices()
+        );
+
+        let refusal = match end.await {
+            Ok(outcome) => {
+                panic!("[{SEAM}] the share of {page} ended while {path:?} is held: {outcome:?}")
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            refusal.contains("its file is held"),
+            "[{SEAM}] the end of the share of {page} failed, but not for the hold: {refusal}"
+        );
+        assert_eq!(
+            self.read_vault_file(&path, SEAM).await,
+            held,
+            "[{SEAM}] the refused end changed {path:?}"
+        );
+        assert_eq!(
+            subtree_ids(&self.all_blocks().await, &self.resolve_id(page)),
+            rows,
+            "[{SEAM}] the refused end changed the rows of {page}"
+        );
+        assert!(
+            is_held(),
+            "[{SEAM}] the refused end took the notice of the hold of {path:?} away: {:?}",
+            notices()
+        );
+
+        let exit = if keep_copy {
+            OpId::KeepFileCopy
+        } else {
+            OpId::DiscardFileEdit
+        };
+        self.fire_file_remedy(&self.resolve_id(page), exit).await;
+        self.settle_projections(SEAM).await;
+        let after = notices();
+        assert!(
+            !is_held(),
+            "[{SEAM}] {path:?} is still held after {exit:?}: {after:?}"
+        );
+        assert_eq!(
+            self.read_vault_file(&path, SEAM).await,
+            before,
+            "[{SEAM}] {path:?} after {exit:?}, against its text before the paste"
+        );
+        if keep_copy {
+            let copies: Vec<String> = after
+                .into_iter()
+                .filter_map(|n| match n {
+                    ConditionKind::FileCopyKept { copies, .. } => Some(copies),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let mut texts = Vec::new();
+            for copy in &copies {
+                texts.push(self.read_vault_file(Path::new(copy), SEAM).await);
+            }
+            assert!(
+                texts.contains(&held),
+                "[{SEAM}] no kept copy of {path:?} has the held text; copies {copies:?}"
+            );
+        }
+    }
+
     /// Runs `end`, the end of the share of `page`, with the page's file in the
     /// state `file`, and looks at the page all the while: at each look the file
     /// exists and reads as before but for the lines of the mark, and every row
@@ -6081,7 +6196,7 @@ impl HeadlessFrontendComponent {
         );
         let rows = subtree_ids(&self.all_blocks().await, &self.resolve_id(page));
         let at_end = match file {
-            FileAtShareEnd::InStep => disk,
+            FileAtShareEnd::InStep | FileAtShareEnd::Held { .. } => disk,
             FileAtShareEnd::Edited {
                 block,
                 disk_text,
