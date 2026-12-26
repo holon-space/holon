@@ -2766,12 +2766,6 @@ impl LoroBackend {
         self.is_live_anywhere_sync(id)
     }
 
-    /// Does `id` name a live node in a share loaded on this device? Asks only
-    /// the shared docs, for a caller that already knows the global tree.
-    pub fn is_live_in_a_share(&self, id: &str) -> Result<bool, ApiError> {
-        Ok(self.shared_target_by_stable_id(id)?.is_some())
-    }
-
     /// Synchronous twin of [`Self::is_live_anywhere`].
     pub fn is_live_anywhere_sync(&self, id: &str) -> bool {
         !matches!(

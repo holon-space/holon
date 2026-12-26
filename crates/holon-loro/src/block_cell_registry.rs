@@ -710,15 +710,7 @@ impl EntityCellRegistry for BlockCellRegistry {
         let will_create: std::collections::HashSet<&str> =
             requests.iter().map(|r| r.id.id()).collect();
         for (idx, request) in requests.iter().enumerate() {
-            // The global lookup knows the global tree only; a block of a loaded
-            // share (a received page an org file names) is in the tree too.
-            if backend
-                .find_tree_id_by_stable_id_sync(request.id.id())
-                .is_some()
-                || backend
-                    .is_live_in_a_share(request.id.id())
-                    .map_err(|e| anyhow!("create_entities({}): {e}", request.id))?
-            {
+            if backend.is_live_anywhere_sync(request.id.id()) {
                 // Already in the tree: the idempotent reconcile path
                 // (placeholder completion, edge-field reconcile) is subtle and
                 // rare on a cold boot — run the single-block seam unchanged.
