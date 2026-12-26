@@ -176,7 +176,7 @@ pub enum PairingRefused {
     )]
     ReimportHasNoParent { orphans: Vec<String> },
 
-    /// The pair left an id naming more than one live node — the CRDT-merge
+    /// The re-import gave an id a second live node — the CRDT-merge
     /// outcome the archive-and-re-import exists to prevent. Reported as a
     /// failure of the pair, because a store in that state serves two different
     /// blocks under one id to every reader downstream.
@@ -963,29 +963,17 @@ impl DevicePairing {
         Ok(())
     }
 
-    /// Fail loud when an id names more than one live node.
-    ///
-    /// The pair's postcondition, checked where a merge could have produced the
-    /// state rather than left for a reader downstream to trip over: an id with
-    /// two live nodes serves two different blocks to everything that resolves
-    /// by id.
-    async fn assert_one_node_per_id(&self) -> anyhow::Result<()> {
+    /// The ids that name more than one live node, with the number of nodes.
+    async fn doubled_ids(&self) -> anyhow::Result<std::collections::BTreeMap<String, usize>> {
         let doc = self.store.get_doc(DocScope::Global).await?;
-        let duplicates: Vec<String> = doc.with_read(|d| {
+        doc.with_read(|d| {
             let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
             for id in crate::loro_backend::build_tid_index(d).into_values() {
                 *counts.entry(id).or_default() += 1;
             }
-            Ok(counts
-                .into_iter()
-                .filter(|(_, n)| *n > 1)
-                .map(|(id, n)| format!("{id} ×{n}"))
-                .collect())
-        })?;
-        if duplicates.is_empty() {
-            return Ok(());
-        }
-        Err(PairingRefused::PairLeftDuplicateNodes { duplicates }.into())
+            counts.retain(|_, n| *n > 1);
+            Ok(counts)
+        })
     }
 
     /// Every reason this device cannot adopt this invite, decided before the
@@ -1039,6 +1027,10 @@ impl DevicePairing {
     /// running this again: a block the live store already holds is not
     /// re-created, and a conflict copy's id is derived from the id it diverged
     /// from.
+    ///
+    /// Fails when it gave an id a second live node. An id that had several
+    /// before is not its doing: two paired devices that each made the page of
+    /// one day leave two, and a boot must get past them.
     async fn reimport_from_archive(&self, archive: &std::path::Path) -> anyhow::Result<Reimport> {
         let path = crate::pairing_swap::global_snapshot(archive);
         let archived = crate::LoroDocument::load_from_file(&path, "holon_tree_archive".to_string())
@@ -1049,9 +1041,19 @@ impl DevicePairing {
                 )
             })?;
         let own = Self::own_content(&archived)?;
+        let before = self.doubled_ids().await?;
         let reimported = self.reimport(&own).await?;
         self.flush_projection("re-import").await?;
-        self.assert_one_node_per_id().await?;
+        let duplicates: Vec<String> = self
+            .doubled_ids()
+            .await?
+            .into_iter()
+            .filter(|(id, n)| before.get(id).is_none_or(|had| n > had))
+            .map(|(id, n)| format!("{id} ×{n}"))
+            .collect();
+        if !duplicates.is_empty() {
+            return Err(PairingRefused::PairLeftDuplicateNodes { duplicates }.into());
+        }
         Ok(reimported)
     }
 

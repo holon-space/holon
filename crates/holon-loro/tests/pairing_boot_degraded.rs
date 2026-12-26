@@ -22,6 +22,7 @@ use holon_core::ProjectionPass;
 use holon_core::block_ordering::BlockCreateRequest;
 use holon_core::block_ordering::BlockOrdering;
 use holon_loro::DocScope;
+use holon_loro::LoroDocument;
 use holon_loro::LoroDocumentStore;
 use holon_loro::device_pairing_op::DevicePairing;
 use holon_loro::device_pairing_op::DevicePairingOperations;
@@ -71,10 +72,33 @@ async fn write_into(store: &LoroDocumentStore, blocks: Vec<NewBlockWithPropertie
     Ok(())
 }
 
+/// Merges the history of a device that made `id` by itself, so that `id` names
+/// one more live node.
+async fn merge_another_node(store: &LoroDocumentStore, id: &str) -> Result<()> {
+    let other = Arc::new(LoroDocument::new_with_peer_id(
+        "holon_tree".into(),
+        Some(rand::random()),
+    )?);
+    LoroBackend::from_document(other.clone(), Arc::new(holon_api::SystemClock))
+        .create_blocks_with_properties(vec![new_block(EntityUri::no_parent(), id, id)])
+        .await
+        .map_err(|e| anyhow::anyhow!("creating {id} on the other device: {e:?}"))?;
+    let update = other.with_read(|d| Ok(d.export(loro::ExportMode::all_updates())?))?;
+    store
+        .get_doc(DocScope::Global)
+        .await?
+        .apply_update(&update)?;
+    Ok(())
+}
+
 /// The re-import's write leg, into the same live document the pairing op reads,
 /// so the plan's idempotence and the one-node-per-id postcondition are judged
-/// against real tree state.
-struct LiveOrdering(LoroDocumentStore);
+/// against real tree state. With `doubles`, each block it creates gets a second
+/// node.
+struct LiveOrdering {
+    store: LoroDocumentStore,
+    doubles: bool,
+}
 
 #[async_trait]
 impl BlockOrdering for LiveOrdering {
@@ -94,7 +118,7 @@ impl BlockOrdering for LiveOrdering {
             .collect();
         let created = blocks.len();
         let doc = self
-            .0
+            .store
             .get_doc(DocScope::Global)
             .await
             .expect("the live global doc");
@@ -102,6 +126,13 @@ impl BlockOrdering for LiveOrdering {
             .create_blocks_with_properties(blocks)
             .await
             .expect("re-importing into the live global doc");
+        if self.doubles {
+            for request in requests {
+                merge_another_node(&self.store, request.id.id())
+                    .await
+                    .expect("doubling a re-imported block");
+            }
+        }
         Ok(vec![true; created])
     }
 
@@ -168,12 +199,15 @@ struct Fixture {
 /// run: the marker is on disk, the archive holds the phone's journals subtree,
 /// and the adopted store has no `block:journals` to hang it under.
 async fn interrupted_pair_with_no_home_for_the_archive() -> Result<Fixture> {
-    interrupted_pair(vec![]).await
+    interrupted_pair(vec![], false).await
 }
 
 /// The same device, with `also_archived` added to the archive on top of the
 /// unplaceable journals subtree.
-async fn interrupted_pair(also_archived: Vec<NewBlockWithProperties>) -> Result<Fixture> {
+async fn interrupted_pair(
+    also_archived: Vec<NewBlockWithProperties>,
+    doubles: bool,
+) -> Result<Fixture> {
     let dir = tempfile::tempdir()?;
     let store_dir = dir.path().to_path_buf();
 
@@ -213,7 +247,10 @@ async fn interrupted_pair(also_archived: Vec<NewBlockWithProperties>) -> Result<
     let pairing = DevicePairing::new(
         store.clone(),
         IdentitySlot::with_identity(ShareIdentity::new(iroh::SecretKey::generate(), bus.clone())),
-        Arc::new(LiveOrdering(store.clone())),
+        Arc::new(LiveOrdering {
+            store: store.clone(),
+            doubles,
+        }),
         Arc::new(CountingProjection(Mutex::new(0))),
         // No vault, so no read-only-format document to inherit a home from.
         // The seam itself is pinned by
@@ -251,10 +288,13 @@ async fn live_ids(store: &LoroDocumentStore) -> Result<Vec<String>> {
 /// actually missing.
 #[tokio::test]
 async fn a_mixed_archive_reimports_what_has_a_home_and_defers_only_the_orphans() -> Result<()> {
-    let f = interrupted_pair(vec![
-        new_block(EntityUri::no_parent(), "owner-root", "Owner root"),
-        new_block(EntityUri::block("owner-root"), PHONE_TODO, "call mum"),
-    ])
+    let f = interrupted_pair(
+        vec![
+            new_block(EntityUri::no_parent(), "owner-root", "Owner root"),
+            new_block(EntityUri::block("owner-root"), PHONE_TODO, "call mum"),
+        ],
+        false,
+    )
     .await?;
 
     let PairingCompletion::Deferred { orphans, .. } = f
@@ -311,10 +351,13 @@ async fn a_mixed_archive_reimports_what_has_a_home_and_defers_only_the_orphans()
 /// only the blocks whose parent id exists nowhere stay owed.
 #[tokio::test]
 async fn a_pre_pair_top_level_page_is_reimported_and_only_the_parentless_defer() -> Result<()> {
-    let f = interrupted_pair(vec![
-        new_block(EntityUri::no_parent(), PHONE_PAGE, "Phone page"),
-        new_block(EntityUri::block(PHONE_PAGE), PHONE_PAGE_NOTE, "bought milk"),
-    ])
+    let f = interrupted_pair(
+        vec![
+            new_block(EntityUri::no_parent(), PHONE_PAGE, "Phone page"),
+            new_block(EntityUri::block(PHONE_PAGE), PHONE_PAGE_NOTE, "bought milk"),
+        ],
+        false,
+    )
     .await?;
 
     let PairingCompletion::Deferred { orphans, .. } = f
@@ -501,6 +544,56 @@ async fn the_retry_action_refuses_by_name_until_the_parent_is_back() -> Result<(
     assert!(
         format!("{again:#}").contains("owes no pairing re-import"),
         "pressing retry twice must say there is nothing owed; got: {again:#}"
+    );
+    Ok(())
+}
+
+/// Two devices that each made the page of one day leave two live nodes for it.
+/// A device that still owes a re-import must start with such a page, now and at
+/// each later start.
+#[tokio::test]
+async fn a_page_with_two_nodes_does_not_stop_a_boot_that_owes_a_reimport() -> Result<()> {
+    let f = interrupted_pair_with_no_home_for_the_archive().await?;
+    for _ in 0..2 {
+        merge_another_node(&f.store, "2026-09-07").await?;
+    }
+    let days = live_ids(&f.store).await?;
+    assert_eq!(
+        days.iter().filter(|id| *id == "block:2026-09-07").count(),
+        2,
+        "the page has two nodes: {days:?}"
+    );
+
+    for boot in 1..=2 {
+        let outcome = f
+            .pairing
+            .complete_interrupted_pairing(&f.marker)
+            .await
+            .unwrap_or_else(|e| panic!("boot {boot} stopped at a page with two nodes: {e:#}"));
+        assert!(
+            matches!(outcome, PairingCompletion::Deferred { .. }),
+            "boot {boot} still owes the re-import"
+        );
+    }
+    Ok(())
+}
+
+/// A second node that the re-import itself gives a block is still a failure.
+#[tokio::test]
+async fn a_reimport_that_doubles_its_own_block_fails() -> Result<()> {
+    let f = interrupted_pair(
+        vec![new_block(EntityUri::no_parent(), PHONE_PAGE, "Phone page")],
+        true,
+    )
+    .await?;
+    let error = f
+        .pairing
+        .complete_interrupted_pairing(&f.marker)
+        .await
+        .expect_err("a doubled block must fail the re-import");
+    assert!(
+        format!("{error:#}").contains(&format!("block:{PHONE_PAGE} ×2")),
+        "the failure names the doubled block: {error:#}"
     );
     Ok(())
 }
