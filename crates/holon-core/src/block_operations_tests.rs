@@ -47,6 +47,14 @@ mod tests {
         fn stored_parent(&self) -> EntityUri {
             self.parent_id.clone().unwrap_or_else(EntityUri::no_parent)
         }
+        fn whole_line(&self) -> holon_api::Block {
+            let text = holon_api::BlockContent::text(self.content.clone());
+            holon_api::Block {
+                tags: self.tags.clone(),
+                collapsed: self.collapsed,
+                ..holon_api::Block::from_block_content(self.id.clone(), self.stored_parent(), text)
+            }
+        }
         fn content(&self) -> &str {
             &self.content
         }

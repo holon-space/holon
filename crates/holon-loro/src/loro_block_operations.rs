@@ -49,6 +49,8 @@ use holon_core::Result;
 use holon_core::TaskOperations;
 use holon_core::TextOperations;
 use holon_core::UnknownOperationError;
+use holon_core::rich_content;
+use holon_core::rich_content_value;
 use tokio::sync::RwLock;
 
 use crate::LoroDocumentStore;
@@ -491,41 +493,8 @@ fn not_held<T>(block: EntityUri) -> Result<T> {
 
 /// Whether `create` reads `key` as an instruction rather than as a
 /// property to store — the edge fields plus [`CREATE_HANDLED_FIELDS`].
-fn create_handles_field(key: &str) -> bool {
+pub(crate) fn create_handles_field(key: &str) -> bool {
     holon_api::EdgeField::is_edge_column(key) || CREATE_HANDLED_FIELDS.contains(&key)
-}
-
-/// Build the `set_field("content", Object{text, marks})` payload that restores
-/// a block's rich content (text AND marks) as ONE atomic value. Routed through
-/// the `content=Object` write path (`update_block_marked`), which clears every
-/// mark key over the full range before re-applying — so restoring an
-/// originally-plain block (empty `marks`) genuinely strips the marks a rich
-/// write added, rather than leaving them pinned to surviving scalars (the
-/// Peritext trap a text-only restore would fall into).
-fn rich_content_restore_value(text: &str, marks: &[holon_api::MarkSpan]) -> Value {
-    let mut obj = HashMap::new();
-    obj.insert("text".to_string(), Value::String(text.to_string()));
-    obj.insert(
-        "marks".to_string(),
-        Value::String(holon_api::marks_to_json(marks)),
-    );
-    Value::Object(obj)
-}
-
-/// The text and marks of a [`rich_content_restore_value`] payload.
-fn rich_content(obj: &HashMap<String, Value>) -> Result<(String, Vec<holon_api::MarkSpan>)> {
-    let text = obj
-        .get("text")
-        .and_then(|v| v.as_string())
-        .ok_or("set_field('content', Object): missing 'text' string field")?;
-    let marks = obj
-        .get("marks")
-        // ALLOW(jsonb_as_string): payload field, not CDC row.
-        .and_then(|v| v.as_string())
-        .ok_or("set_field('content', Object): missing 'marks' JSON string field")?;
-    let marks = holon_api::marks_from_json(marks)
-        .map_err(|e| format!("set_field('content'): marks JSON parse error: {e}"))?;
-    Ok((text.to_string(), marks))
 }
 
 /// The marks that a typed text's param `key` names.
@@ -615,7 +584,7 @@ impl LoroBlockOperations {
             ("field".to_string(), Value::String("content".to_string())),
             (
                 "value".to_string(),
-                rich_content_restore_value(&spliced.old.text, &spliced.old.marks),
+                rich_content_value(&spliced.old.text, &spliced.old.marks),
             ),
             (
                 holon_api::BEFORE_TEXT_PARAM.to_string(),
@@ -668,10 +637,8 @@ impl CrudOperations<Block> for LoroBlockOperations {
             "content" if matches!(value, Value::String(_)) => {
                 // The dispatcher folds the derived `marks` write into this same
                 // undoable step, so the inverse restores text AND marks.
-                let old = rich_content_restore_value(
-                    &prior.content,
-                    &prior.marks.clone().unwrap_or_default(),
-                );
+                let old =
+                    rich_content_value(&prior.content, &prior.marks.clone().unwrap_or_default());
                 let old_text = Value::String(prior.content.clone());
                 let mut params = HashMap::new();
                 params.insert("id".to_string(), Value::String(id.to_string()));
@@ -732,7 +699,7 @@ impl CrudOperations<Block> for LoroBlockOperations {
             "content" if matches!(value, Value::Object(_)) => {
                 // Rich content write (text + marks). The exact inverse restores
                 // BOTH prior text and prior marks atomically as one `content`
-                // Object value (see `rich_content_restore_value`). The
+                // Object value (see `rich_content_value`). The
                 // `content` FieldDelta arms the stale-guard ONLY when the text
                 // actually changed: a marks-only edit under an Object write
                 // leaves the projected `content` column untouched, so a real
@@ -741,7 +708,7 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 // `changes` (single-writer-safe), matching the `marks` arm
                 // below.
                 let prior_marks = prior.marks.clone().unwrap_or_default();
-                let old = rich_content_restore_value(&prior.content, &prior_marks);
+                let old = rich_content_value(&prior.content, &prior_marks);
                 let new_text = match &value {
                     Value::Object(obj) => obj
                         .get("text")
@@ -774,7 +741,7 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 // a marks-only edit — empty `changes` (single-writer-safe),
                 // while the inverse is still a real, provably-correct restore.
                 let prior_marks = prior.marks.clone().unwrap_or_default();
-                let old = rich_content_restore_value(&prior.content, &prior_marks);
+                let old = rich_content_value(&prior.content, &prior_marks);
                 let mut params = HashMap::new();
                 params.insert("id".to_string(), Value::String(id.to_string()));
                 params.insert("field".to_string(), Value::String("content".to_string()));
@@ -1583,7 +1550,7 @@ impl MarkOperations<Block> for LoroBlockOperations {
                 ("field".to_string(), Value::String("content".to_string())),
                 (
                     "value".to_string(),
-                    rich_content_restore_value(&prior.content, &prior_marks),
+                    rich_content_value(&prior.content, &prior_marks),
                 ),
             ]),
         );
@@ -1638,7 +1605,7 @@ impl MarkOperations<Block> for LoroBlockOperations {
                 ("field".to_string(), Value::String("content".to_string())),
                 (
                     "value".to_string(),
-                    rich_content_restore_value(&prior.content, &prior_marks),
+                    rich_content_value(&prior.content, &prior_marks),
                 ),
             ]),
         );

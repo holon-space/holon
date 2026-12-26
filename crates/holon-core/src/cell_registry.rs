@@ -161,6 +161,15 @@ pub fn share_exiting_delete_changes(deleted: &str, exited: &[ExitedShare]) -> Ve
     changes
 }
 
+/// The second line of a step that joins two lines or parts one.
+pub enum OtherLine<'a> {
+    Put {
+        line: &'a holon_api::Block,
+        to: &'a holon_api::render_types::Placement,
+    },
+    Remove(&'a EntityUri),
+}
+
 /// The op a [`ShareExitRefused`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemovingAction {
@@ -296,6 +305,18 @@ pub trait EntityCellRegistry: Send + Sync {
         _: BlockContent,
         _: &std::collections::HashMap<String, holon_api::Value>,
         _: &holon_api::BlockEdges,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Write the text and marks of `target` and make or remove `other`, all in
+    /// one commit. `Ok(false)` when this registry holds no write authority.
+    async fn rewrite_lines(
+        &self,
+        _: &EntityUri,
+        _: &str,
+        _: &[holon_api::MarkSpan],
+        _: &OtherLine<'_>,
     ) -> Result<bool> {
         Ok(false)
     }

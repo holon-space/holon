@@ -13,11 +13,14 @@ use holon::core::sql_operation_provider::SqlOperationProvider;
 use holon::di::test_helpers::create_test_engine_with_providers;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon_api::EntityName;
+use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::UndoOutcome;
 use holon_api::Value;
 use holon_api::block::Block;
 use holon_core::OperationProvider;
+use holon_core::line_value;
+use holon_core::rich_content_value;
 use holon_core::storage::types::StorageEntity;
 use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
@@ -191,9 +194,16 @@ async fn every_block_operation_undoes_and_redoes_at_the_top_level() {
             "restore_split",
             vec![
                 ("target_id", id("block:a")),
-                ("target_content", id("aa")),
+                ("target_text", rich_content_value("aa", &[])),
                 ("block_id", id("block:x")),
-                ("block_content", id("xx")),
+                (
+                    "line",
+                    line_value(&Block::new_text(
+                        EntityUri::parse("block:x").expect("a block id"),
+                        EntityUri::parse(ROOT).expect("the root"),
+                        "xx",
+                    )),
+                ),
                 ("block_parent", id(ROOT)),
                 ("after_id", id("block:a")),
             ],

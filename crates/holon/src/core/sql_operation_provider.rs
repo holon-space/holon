@@ -304,7 +304,7 @@ fn marks_of_column(column: &Value) -> Result<Vec<holon_api::MarkSpan>> {
 /// materialized view change detection and real-time UI updates.
 #[derive(Clone)]
 pub struct SqlOperationProvider {
-    db_handle: DbHandle,
+    pub(super) db_handle: DbHandle,
     /// The open transaction that the reads of this copy belong to; see
     /// [`planned`](Self::planned).
     tx: Option<TxReads>,

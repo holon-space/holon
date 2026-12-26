@@ -629,6 +629,34 @@ impl EntityCellRegistry for BlockCellRegistry {
         Ok(true)
     }
 
+    async fn rewrite_lines(
+        &self,
+        target: &EntityUri,
+        text: &str,
+        marks: &[holon_api::MarkSpan],
+        other: &holon_core::cell_registry::OtherLine<'_>,
+    ) -> Result<bool> {
+        use holon_core::cell_registry::OtherLine;
+        let mut named = vec![target];
+        match other {
+            OtherLine::Put { to, .. } => {
+                self.refuse_create_under(&to.parent)?;
+                named.extend(to.after.as_ref());
+            }
+            OtherLine::Remove(id) => named.push(id),
+        }
+        for uri in named {
+            if !self.backend.is_live_anywhere(uri.id()).await {
+                return Err(not_held(uri));
+            }
+        }
+        self.backend
+            .rewrite_lines(target, text, marks, other)
+            .await
+            .map_err(|e| anyhow!("rewrite_lines({target}): {e:#}"))?;
+        Ok(true)
+    }
+
     /// Authoritative block delete through `LoroBackend::delete_block`. Mirrors
     /// [`create_entity`](EntityCellRegistry::create_entity): the block leaves
     /// the Loro tree first and the outbound projector emits the SQL DELETE.

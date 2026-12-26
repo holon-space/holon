@@ -23,6 +23,7 @@ use holon::core::sql_operation_provider::SqlOperationProvider;
 use holon::di::test_helpers::create_test_engine_with_providers;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon_api::EntityName;
+use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::OperationDescriptor;
 use holon_api::PAGE_TAG;
@@ -37,6 +38,8 @@ use holon_api::marking::MarkingDelta;
 use holon_api::marking::StructuralFlow;
 use holon_api::marking::TextFlow;
 use holon_core::OperationProvider;
+use holon_core::line_value;
+use holon_core::rich_content_value;
 use holon_core::storage::types::StorageEntity;
 use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
@@ -219,9 +222,19 @@ impl Fixture {
             ("block", "join_block") => vec![("id", id("b")), ("position", Value::Integer(0))],
             ("block", "restore_split") => vec![
                 ("target_id", id("a")),
-                ("target_content", s("alpha text restored")),
+                (
+                    "target_text",
+                    rich_content_value("alpha text restored", &[]),
+                ),
                 ("block_id", id("n")),
-                ("block_content", s("restored")),
+                (
+                    "line",
+                    line_value(&Block::new_text(
+                        EntityUri::parse(&self.id("n")).expect("a block id"),
+                        EntityUri::parse(&self.id("page")).expect("a block id"),
+                        "restored",
+                    )),
+                ),
                 ("block_parent", Value::String(self.id("page"))),
             ],
             ("block", "restore_join") => vec![

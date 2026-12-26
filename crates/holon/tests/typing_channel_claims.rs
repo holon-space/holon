@@ -13,6 +13,7 @@ use holon::di::test_helpers::create_test_engine_with_providers;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon_api::BEFORE_TEXT_PARAM;
 use holon_api::EntityName;
+use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::Operation;
 use holon_api::SOURCE_TEXT_FIELD;
@@ -21,6 +22,8 @@ use holon_api::Value;
 use holon_api::admission::AdmissionCensus;
 use holon_api::block::Block;
 use holon_core::OperationProvider;
+use holon_core::line_value;
+use holon_core::rich_content_value;
 use holon_core::storage::types::StorageEntity;
 use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
@@ -74,10 +77,10 @@ async fn block_engine() -> Arc<BackendEngine> {
     .expect("test engine with the SqlOnly block providers")
 }
 
-fn params(pairs: &[(&str, &str)]) -> StorageEntity {
+fn params<V: Clone + Into<Value>>(pairs: &[(&str, V)]) -> StorageEntity {
     pairs
         .iter()
-        .map(|(k, v)| ((*k).into(), Value::String((*v).to_string())))
+        .map(|(k, v)| ((*k).into(), v.clone().into()))
         .collect()
 }
 
@@ -106,10 +109,10 @@ async fn hold_a_write(engine: &Arc<BackendEngine>) -> tokio::task::JoinHandle<()
 }
 
 /// Park a user's `op` with `pairs` inside its claim.
-async fn hold(
+async fn hold<V: Clone + Into<Value>>(
     engine: &Arc<BackendEngine>,
     op: &'static str,
-    pairs: &[(&str, &str)],
+    pairs: &[(&str, V)],
 ) -> tokio::task::JoinHandle<()> {
     engine.dispatch_hold().hold_next("block", op);
     let held = tokio::spawn(engine.execute_operation(
@@ -356,7 +359,7 @@ async fn a_keystroke_on_the_anchor_waits_behind_a_held_move() {
 async fn assert_a_keystroke_on_waits_behind(
     subject: &str,
     op: &'static str,
-    pairs: &[(&str, &str)],
+    pairs: &[(&str, Value)],
 ) {
     let engine = block_engine().await;
     seed(&engine).await;
@@ -393,11 +396,18 @@ async fn a_keystroke_on_the_restore_parent_waits_behind_a_held_restore_split() {
         HELD,
         "restore_split",
         &[
-            ("target_id", TYPED),
-            ("target_content", "kept"),
-            ("block_id", "block:restored"),
-            ("block_content", "restored"),
-            ("block_parent", HELD),
+            ("target_id", TYPED.into()),
+            ("target_text", rich_content_value("kept", &[])),
+            ("block_id", "block:restored".into()),
+            (
+                "line",
+                line_value(&Block::new_text(
+                    EntityUri::parse("block:restored").expect("a block id"),
+                    EntityUri::parse(HELD).expect("a block id"),
+                    "restored",
+                )),
+            ),
+            ("block_parent", HELD.into()),
         ],
     )
     .await;
@@ -410,9 +420,9 @@ async fn a_keystroke_on_the_update_anchor_waits_behind_a_held_update() {
         HELD,
         "update",
         &[
-            ("id", TYPED),
-            ("content", "moved"),
-            ("after_block_id", HELD),
+            ("id", TYPED.into()),
+            ("content", "moved".into()),
+            ("after_block_id", HELD.into()),
         ],
     )
     .await;
@@ -474,7 +484,7 @@ async fn an_unrelated_keystroke_during_a_held_40_row_patch_finishes() {
             .execute_operation(
                 &EntityName::new("block"),
                 "create",
-                params(&[("id", row), ("parent_id", PAGE), ("content", row)]),
+                params(&[("id", row.as_str()), ("parent_id", PAGE), ("content", row)]),
                 OpOrigin::Sync,
             )
             .await

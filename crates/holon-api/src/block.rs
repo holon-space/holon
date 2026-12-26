@@ -913,6 +913,45 @@ impl Block {
         row
     }
 
+    /// The fields that a step which makes or removes a line names in its undo
+    /// entry.
+    pub const LINE_FIELDS: [&'static str; 10] = [
+        "id",
+        "content",
+        "marks",
+        "collapsed",
+        "widget_only",
+        "block_type",
+        "tags",
+        "requires",
+        "advice_suppressed",
+        "contributes_to",
+    ];
+
+    /// The value of a field of [`Self::LINE_FIELDS`], `parent_id` or an own
+    /// property, as an undo entry keeps it.
+    pub fn field_value(&self, field: &str) -> Value {
+        if let Some(edge) = crate::EdgeField::ALL.iter().find(|e| e.column() == field) {
+            return edge.param_value(self);
+        }
+        match field {
+            "id" => self.id.to_string().into(),
+            "parent_id" => self.parent_id.to_string().into(),
+            "content" => self.content.clone().into(),
+            "marks" => match self.marks.as_deref() {
+                None | Some([]) => Value::Null,
+                Some(marks) => crate::marks_to_json(marks).into(),
+            },
+            "collapsed" => self.collapsed.into(),
+            "widget_only" => self.widget_only.into(),
+            "block_type" => match &self.block_type {
+                Some(name) => name.clone().into(),
+                None => Value::Null,
+            },
+            property => self.get_property(property).unwrap_or(Value::REMOVED),
+        }
+    }
+
     /// The params of a `create` that gives this line back, its place among its
     /// siblings excepted. Every field is taken apart by name, so a new one does
     /// not compile until it is given back too.

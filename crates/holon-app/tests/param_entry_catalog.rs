@@ -105,7 +105,7 @@ fn declared_type(op: &str, param: &str) -> Option<Declared> {
         ("move_to_position" | "move_block", "parent_id" | "after_block_id") => of::<Placement>(),
         ("split_block" | "join_block", "position") => of::<i64>(),
         ("restore_split", "target_id" | "block_id") => of::<EntityUri>(),
-        ("restore_split", "target_content" | "block_content") => of::<String>(),
+        ("restore_split", "target_text" | "line") => of::<Value>(),
         ("restore_split", "block_parent" | "after_id") => of::<Placement>(),
         ("restore_join", "target_id" | "deleted_id") => of::<EntityUri>(),
         ("restore_join", "target_content") => of::<String>(),

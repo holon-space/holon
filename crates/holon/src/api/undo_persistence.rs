@@ -138,25 +138,15 @@ impl UndoStateReader for SqlUndoStateReader {
         // The block table can be a projection that lands after the write, and
         // an undo right behind an edit must see that edit.
         let property = !holon_api::schema::BLOCK.columns().contains(&field);
-        let typed = holon_api::BlockWriteField::TYPED
-            .iter()
-            .any(|f| f.as_str() == field);
         if entity.is_block()
-            && (property || typed || matches!(field, "id" | "content" | "parent_id"))
+            && (property || field == "parent_id" || holon_api::Block::LINE_FIELDS.contains(&field))
         {
             let block = self
                 .block_authority
                 .block(entity)
                 .await
                 .map_err(|e| anyhow::anyhow!("undo reader: {field} of {entity}: {e}"))?;
-            return Ok(block.map(|b| match field {
-                "id" => Value::String(b.id.to_string()),
-                "content" => Value::String(b.content),
-                "parent_id" => Value::String(b.parent_id.to_string()),
-                _ => holon_api::BlockWriteField::typed_value(field, &b)
-                    .or_else(|| b.get_property(field))
-                    .unwrap_or(Value::REMOVED),
-            }));
+            return Ok(block.map(|b| b.field_value(field)));
         }
         let table = self.table_of(entity)?;
         assert_identifier(field, "field")?;

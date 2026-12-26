@@ -1102,6 +1102,65 @@ fn update_text_field(
     })
 }
 
+fn write_marked_text(
+    doc: &loro::LoroDoc,
+    meta: &loro::LoroMap,
+    new_text: &str,
+    marks: &[holon_api::MarkSpan],
+) -> anyhow::Result<()> {
+    update_text_field(doc, meta, CONTENT_RAW, new_text)?;
+
+    // Re-apply marks. First clear every known mark key over the
+    // full text range so removed marks disappear; then set the
+    // new ones. `mark` is idempotent for the same key+range.
+    let text = crate::mergeable_child::ensure_text(meta, CONTENT_RAW)?;
+    crate::doc_lock::mutate_guarded(doc, "a block mark rewrite", || {
+        let len_chars = text.len_unicode();
+        if len_chars > 0 {
+            for key in holon_api::InlineMark::all_loro_keys() {
+                text.unmark(0..len_chars, key)
+                    .map_err(|e| anyhow::anyhow!("LoroText unmark {key}: {:?}", e))?;
+            }
+        }
+        for span in marks {
+            let key = span.mark.loro_key();
+            let value: loro::LoroValue = mark_to_loro_value(&span.mark);
+            text.mark(span.start..span.end, key, value)
+                .map_err(|e| anyhow::anyhow!("LoroText mark {key}: {:?}", e))?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn refuse_spans_past_the_end(
+    id: &str,
+    new_text: &str,
+    marks: &[holon_api::MarkSpan],
+) -> Result<(), ApiError> {
+    // Spans index the text THIS call installs. One reaching past its end
+    // means the caller measured the marks against a different (typically
+    // newer, longer) string than `new_text` — name both sides here, since
+    // Loro's own `OutOfBound` names neither the block nor the text.
+    let len_chars = new_text.chars().count();
+    if let Some(bad) = marks
+        .iter()
+        .find(|span| span.start > span.end || span.end > len_chars)
+    {
+        return Err(ApiError::InternalError {
+            message: format!(
+                "marks of {id}: mark span {}..{} ({}) is out of range for the \
+                 {len_chars}-char text this call installs — the mark set was derived from \
+                 content other than `new_text`",
+                bad.start,
+                bad.end,
+                bad.mark.loro_key(),
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub fn write_content_to_meta(
     doc: &loro::LoroDoc,
     meta: &loro::LoroMap,
@@ -3863,6 +3922,118 @@ impl LoroBackend {
         Ok(())
     }
 
+    /// Write the text and marks of `target_id` and make or remove `other`, in
+    /// one commit. Everything that can refuse is asked before the first write.
+    pub async fn rewrite_lines(
+        &self,
+        target_id: &EntityUri,
+        text: &str,
+        marks: &[holon_api::MarkSpan],
+        other: &holon_core::cell_registry::OtherLine<'_>,
+    ) -> Result<(), ApiError> {
+        use holon_core::cell_registry::OtherLine;
+        enum Other {
+            Put(Box<NewBlockWithProperties>, Option<loro::TreeID>),
+            Remove(loro::TreeID),
+        }
+        refuse_spans_past_the_end(target_id.as_str(), text, marks)?;
+        let target = self
+            .resolve_write_target_checked(target_id.as_str())
+            .await?;
+        let (write_doc, target_node) = self.target_doc(&target);
+        let two_documents = || ApiError::InvalidOperation {
+            message: format!("{target_id} and the other line of the step are in two documents"),
+        };
+        let step = match other {
+            OtherLine::Put { line, to } => {
+                let parent = self
+                    .resolve_write_target_for_parent(&to.parent, Some(&line.id))
+                    .await?;
+                if parent.doc_key() != target.doc_key() {
+                    return Err(two_documents());
+                }
+                let predecessor = match &to.after {
+                    Some(after) => {
+                        let anchor = self.resolve_write_target(after.as_str()).await?;
+                        Some(match self.placement_mount(&anchor)? {
+                            Some(mount) => mount,
+                            None => self.target_doc(&anchor).1,
+                        })
+                    }
+                    None => None,
+                };
+                let mut properties = line.create_params();
+                properties
+                    .retain(|key, _| !crate::loro_block_operations::create_handles_field(key));
+                properties.extend(line.properties.clone());
+                let request = NewBlockWithProperties {
+                    parent_id: parent.parent.clone(),
+                    id: line.id.clone(),
+                    content: line.to_block_content(),
+                    properties,
+                    edges: holon_api::BlockEdges::of(line),
+                };
+                Other::Put(Box::new(request), predecessor)
+            }
+            OtherLine::Remove(id) => {
+                let removed = self.resolve_write_target_checked(id.as_str()).await?;
+                self.refuse_removing_shares(&removed, id.as_str())?;
+                if removed.doc_key() != target.doc_key() {
+                    return Err(two_documents());
+                }
+                Other::Remove(self.target_doc(&removed).1)
+            }
+        };
+        let now = self.now_millis();
+        write_doc
+            .with_write(WriteOrigin::BlockOps, |doc| {
+                let tree = doc.get_tree(TREE_NAME);
+                match &step {
+                    Other::Put(request, predecessor) => {
+                        let (_, node) = write_new_node(doc, &tree, request, now)?;
+                        match predecessor {
+                            Some(predecessor) => tree.mov_after(node, *predecessor)?,
+                            None => match resolve_parent_tree_id(doc, &request.parent_id)? {
+                                Some(parent) => tree.mov_to(node, parent, 0)?,
+                                None => tree.mov_to(node, loro::TreeParentId::Root, 0)?,
+                            },
+                        }
+                    }
+                    Other::Remove(node) => {
+                        let roots = crate::deleted_container_purge::subtree_roots(&tree, *node)?;
+                        tree.delete(*node)?;
+                        crate::deleted_container_purge::purge_roots(doc, &roots)?;
+                    }
+                }
+                let meta = tree.get_meta(target_node)?;
+                write_marked_text(doc, &meta, text, marks)?;
+                meta.insert("updated_at", loro::LoroValue::from(now))?;
+                doc.commit();
+                Ok(())
+            })
+            .map_err(|e| ApiError::InternalError {
+                message: format!("Failed to rewrite {target_id} and another line: {e:#}"),
+            })?;
+
+        let origin = ChangeOrigin::local_with_current_span;
+        self.emit_change(match other {
+            OtherLine::Put { line, .. } => Change::Created {
+                data: self.get_block(line.id.as_str()).await?,
+                origin: origin(),
+            },
+            OtherLine::Remove(id) => Change::Deleted {
+                id: id.to_string(),
+                origin: origin(),
+            },
+        });
+        self.emit_change(Change::Updated {
+            id: target_id.to_string(),
+            data: self.get_block(target_id.as_str()).await?,
+            origin: origin(),
+        });
+        Ok(())
+    }
+
     /// Update a block's text AND its inline marks together.
     ///
     /// Replaces the `LoroText` content via `update_text_field` (same as
@@ -3887,26 +4058,7 @@ impl LoroBackend {
         let (write_doc, tree_id) = self.target_doc(&target);
         let marks_owned: Vec<holon_api::MarkSpan> = marks.to_vec();
 
-        // Spans index the text THIS call installs. One reaching past its end
-        // means the caller measured the marks against a different (typically
-        // newer, longer) string than `new_text` — name both sides here, since
-        // Loro's own `OutOfBound` names neither the block nor the text.
-        let len_chars = new_text.chars().count();
-        if let Some(bad) = marks_owned
-            .iter()
-            .find(|span| span.start > span.end || span.end > len_chars)
-        {
-            return Err(ApiError::InternalError {
-                message: format!(
-                    "update_block_marked({id}): mark span {}..{} ({}) is out of range for the \
-                     {len_chars}-char text this call installs — the mark set was derived from \
-                     content other than `new_text`",
-                    bad.start,
-                    bad.end,
-                    bad.mark.loro_key(),
-                ),
-            });
-        }
+        refuse_spans_past_the_end(id, new_text, marks)?;
 
         write_doc
             .with_write(WriteOrigin::BlockOps, |doc| {
@@ -3930,29 +4082,7 @@ impl LoroBackend {
                     return Ok(());
                 }
 
-                update_text_field(doc, &meta, CONTENT_RAW, new_text)?;
-
-                // Re-apply marks. First clear every known mark key over the
-                // full text range so removed marks disappear; then set the
-                // new ones. `mark` is idempotent for the same key+range.
-                let text = crate::mergeable_child::ensure_text(&meta, CONTENT_RAW)?;
-                crate::doc_lock::mutate_guarded(doc, "a block mark rewrite", || {
-                    let len_chars = text.len_unicode();
-                    if len_chars > 0 {
-                        for key in holon_api::InlineMark::all_loro_keys() {
-                            text.unmark(0..len_chars, key)
-                                .map_err(|e| anyhow::anyhow!("LoroText unmark {key}: {:?}", e))?;
-                        }
-                    }
-                    for span in &marks_owned {
-                        let key = span.mark.loro_key();
-                        let value: loro::LoroValue = mark_to_loro_value(&span.mark);
-                        text.mark(span.start..span.end, key, value)
-                            .map_err(|e| anyhow::anyhow!("LoroText mark {key}: {:?}", e))?;
-                    }
-                    Ok(())
-                })?;
-
+                write_marked_text(doc, &meta, new_text, &marks_owned)?;
                 meta.insert("updated_at", loro::LoroValue::from(self.now_millis()))?;
                 doc.commit();
                 Ok(())

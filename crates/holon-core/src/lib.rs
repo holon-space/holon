@@ -142,6 +142,7 @@ pub use traits::PageBoundaryRefused;
 pub use traits::RenameOperations;
 pub use traits::Result;
 pub use traits::StoredDefinitions;
+pub use traits::StoredLine;
 pub use traits::StreamProvider;
 pub use traits::SyncTokenStore;
 pub use traits::SyncableProvider;
@@ -157,7 +158,10 @@ pub use traits::WriteAuthorityReads;
 pub use traits::classify_for_net;
 pub use traits::generate_sync_operation;
 pub use traits::has_sync_fan_out_name;
+pub use traits::line_value;
 pub use traits::owning_page_by_hops;
+pub use traits::rich_content;
+pub use traits::rich_content_value;
 // Re-export macro-generated operation dispatch functions
 pub use traits::{
     __operations_block_operations, __operations_crud_operations, __operations_mark_operations,

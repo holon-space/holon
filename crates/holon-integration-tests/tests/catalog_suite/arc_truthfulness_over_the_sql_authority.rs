@@ -55,12 +55,15 @@ use holon::storage::BLOCK_WRITE_TABLE;
 use holon::storage::turso::DbHandle;
 use holon::storage::turso::TursoBackend;
 use holon_api::EntityName;
+use holon_api::EntityUri;
 use holon_api::OperationDescriptor;
 use holon_api::TransitionArcs;
 use holon_api::Value;
 use holon_api::block::Block;
 use holon_core::OperationProvider;
 use holon_core::UndoAction;
+use holon_core::line_value;
+use holon_core::rich_content_value;
 use holon_core::storage::types::StorageEntity;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
@@ -592,17 +595,22 @@ async fn observations() -> Vec<Observation> {
             "embed_entity",
             param(&[("id", "block:A"), ("target_uri", "block:B")]),
         ),
-        (
-            "restore_split",
-            param(&[
+        ("restore_split", {
+            let mut params = param(&[
                 ("target_id", "block:A"),
-                ("target_content", "alpha"),
                 ("block_id", "block:N"),
-                ("block_content", " text"),
                 ("block_parent", "block:P"),
                 ("after_id", "block:A"),
-            ]),
-        ),
+            ]);
+            let line = Block::new_text(
+                EntityUri::parse("block:N").expect("a block id"),
+                EntityUri::parse("block:P").expect("a block id"),
+                " text",
+            );
+            params.insert("target_text".into(), rich_content_value("alpha", &[]));
+            params.insert("line".into(), line_value(&line));
+            params
+        }),
         (
             "restore_join",
             param(&[

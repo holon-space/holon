@@ -63,6 +63,7 @@ use holon_core::storage::types::StorageEntity;
 use crate::core::queryable_cache::HasCache;
 use crate::core::queryable_cache::QueryableCache;
 use crate::core::sql_operation_provider::SqlOperationProvider;
+use crate::core::sql_write_authority::SqlWriteAuthority;
 
 /// The decision an order re-key makes, before anything is written.
 struct RekeyPlan {
@@ -429,7 +430,11 @@ impl BlockDataSourceHelpers<Block> for SqlBlockOperations {
     async fn block_authoritative(&self, id: &holon_api::EntityUri) -> Result<Option<Block>> {
         match &self.write_authority {
             Some(authority) => self.decision_block(authority.as_ref(), id).await,
-            None => self.get_by_id(id.as_str()).await,
+            None => {
+                SqlWriteAuthority::new(self.sql_ops.db_handle.clone())
+                    .block(id)
+                    .await
+            }
         }
     }
 
@@ -502,6 +507,46 @@ impl BlockDataSourceHelpers<Block> for SqlBlockOperations {
             .ok_or_else(|| "SqlBlockOperations::create_at: missing 'id'".to_string())?;
         let result = self.sql_ops.create_row(fields, Some(position)).await?;
         Ok((id, result))
+    }
+
+    async fn rewrite_lines(
+        &self,
+        target: &EntityUri,
+        text: &str,
+        marks: &[holon_api::MarkSpan],
+        other: holon_core::StoredLine,
+    ) -> Result<()> {
+        use holon_core::StoredLine;
+        let op = |name: &str, params, position| holon_core::BatchOp {
+            op_name: name.to_string(),
+            params,
+            position,
+        };
+        let marks = match marks {
+            [] => Value::Null,
+            marks => holon_api::marks_to_json(marks).into(),
+        };
+        let update = StorageEntity::from([
+            ("id".into(), target.to_string().into()),
+            ("content".into(), text.into()),
+            ("marks".into(), marks),
+        ]);
+        let other = match other {
+            StoredLine::Create(fields, position) => op("create", fields, Some(position)),
+            StoredLine::Delete(id) => op(
+                "delete",
+                StorageEntity::from([("id".into(), id.to_string().into())]),
+                None,
+            ),
+        };
+        self.sql_ops
+            .execute_batch_with_origin(
+                &EntityName::new(Block::entity_name()),
+                vec![other, op("update", update, None)],
+                EventOrigin::Other("sql".into()),
+            )
+            .await?;
+        Ok(())
     }
 }
 
