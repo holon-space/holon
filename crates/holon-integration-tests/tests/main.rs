@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod a_join_blocks_no_action;
 mod advice_live_mcp_gate;
 mod an_undone_move_under_lag;
 mod attestation_counter_reader;

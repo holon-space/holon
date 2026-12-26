@@ -1,0 +1,360 @@
+//! While a device copies the store of the device it joins, each other action
+//! of the person ends, and each is in the store that the join leaves.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use holon_api::EntityName;
+use holon_api::EntityUri;
+use holon_api::Value;
+use holon_frontend::FrontendSession;
+use holon_integration_tests::pbt::composed::builder::ComposedSut;
+use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
+use holon_integration_tests::pbt::op_write_cap::IdResolver;
+use holon_loro::LoroDocumentStore;
+use holon_loro::device_pairing_op::PairingInvite;
+use holon_loro::loro_document_store::DocScope;
+use holon_loro::pairing_swap;
+use holon_orgmode::models::OrgBlockExt;
+use holon_pbt_core::ComponentSet;
+use proptest::prelude::*;
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+
+/// An end, not a speed: the copy is held for as long as an action runs, so an
+/// action that waits for the copy never ends.
+const LIMIT: Duration = Duration::from_secs(20);
+
+const PAGE: &str = "join-page";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Edit,
+    Toggle,
+    EditThenUndo,
+    Delete,
+    RenamePage,
+}
+
+const ACTIONS: [Action; 5] = [
+    Action::Edit,
+    Action::Toggle,
+    Action::EditThenUndo,
+    Action::Delete,
+    Action::RenamePage,
+];
+
+impl Action {
+    /// The block that only this action changes.
+    fn target(self) -> &'static str {
+        match self {
+            Action::Edit => "join-edit",
+            Action::Toggle => "join-toggle",
+            Action::EditThenUndo => "join-undo",
+            Action::Delete => "join-delete",
+            Action::RenamePage => PAGE,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    actions: Vec<Action>,
+    /// The copy goes on after this many actions.
+    exchange_at: usize,
+    /// The next action waits for the end of the join.
+    settled: bool,
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    proptest::sample::subsequence(ACTIONS.to_vec(), 1..=ACTIONS.len())
+        .prop_shuffle()
+        .prop_flat_map(|actions| (0..=actions.len(), any::<bool>(), Just(actions)))
+        .prop_map(|(exchange_at, settled, actions)| Case {
+            actions,
+            exchange_at,
+            settled,
+        })
+}
+
+/// `(content, task state)` of a block, `None` when it is not there.
+type Seen = Option<(String, Option<String>)>;
+
+fn uri(id: &str) -> String {
+    EntityUri::block(id).to_string()
+}
+
+fn text(v: impl Into<String>) -> Value {
+    Value::String(v.into())
+}
+
+/// Carries the packets between the two devices, from the moment it is opened.
+async fn held_link(owner: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+    let near = UdpSocket::bind("127.0.0.1:0").await.expect("near socket");
+    let far = UdpSocket::bind("127.0.0.1:0").await.expect("far socket");
+    let addr = near.local_addr().expect("near address");
+    let (open, mut opened) = watch::channel(false);
+    tokio::spawn(async move {
+        if opened.wait_for(|open| *open).await.is_err() {
+            return;
+        }
+        let (mut out, mut back) = (vec![0; 65_536], vec![0; 65_536]);
+        let mut joiner = None;
+        loop {
+            // A send that fails is a lost packet, which QUIC sends again.
+            tokio::select! {
+                Ok((n, from)) = near.recv_from(&mut out) => {
+                    joiner = Some(from);
+                    let _ = far.send_to(&out[..n], owner).await;
+                }
+                Ok((n, _)) = far.recv_from(&mut back) => {
+                    if let Some(to) = joiner {
+                        let _ = near.send_to(&back[..n], to).await;
+                    }
+                }
+            }
+        }
+    });
+    (addr, open)
+}
+
+struct Joiner {
+    session: Arc<FrontendSession>,
+    store: LoroDocumentStore,
+}
+
+impl Joiner {
+    async fn run(&self, entity: &str, op: &str, params: &[(&str, Value)]) -> anyhow::Result<()> {
+        let params: HashMap<String, Value> = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        self.session
+            .execute_operation(&EntityName::new(entity), op, params)
+            .await
+            .map(|_| ())
+    }
+
+    async fn write(&self, id: &str, content: &str) -> anyhow::Result<()> {
+        let params = [
+            ("id", text(uri(id))),
+            ("field", text("content")),
+            ("value", text(content)),
+        ];
+        self.run("block", "set_field", &params).await
+    }
+
+    async fn act(&self, action: Action) -> anyhow::Result<()> {
+        let id = action.target();
+        match action {
+            Action::Edit | Action::RenamePage => self.write(id, "changed").await,
+            Action::Toggle => {
+                self.run("block", "cycle_task_state", &[("id", text(uri(id)))])
+                    .await
+            }
+            Action::EditThenUndo => {
+                self.write(id, "changed").await?;
+                let outcome = self.session.undo().await?;
+                anyhow::ensure!(outcome.applied(), "the undo gave {outcome:?}");
+                Ok(())
+            }
+            Action::Delete => self.run("block", "delete", &[("id", text(uri(id)))]).await,
+        }
+    }
+
+    async fn seen(&self, id: &str) -> Seen {
+        let doc = self
+            .store
+            .get_doc(DocScope::Global)
+            .await
+            .expect("the global document");
+        let blocks = doc
+            .with_read(|d| Ok(holon_loro::loro_backend::snapshot_blocks_from_doc(d)))
+            .expect("the blocks of the document");
+        blocks.get(&uri(id)).map(|snap| {
+            let state = snap.block.task_state().map(|s| s.keyword.to_string());
+            (snap.block.content.clone(), state)
+        })
+    }
+
+    fn paired(&self) -> bool {
+        let dir = self.store.storage_dir();
+        let record = pairing_swap::read_record(dir).expect("the pairing record");
+        let marker = pairing_swap::read_marker(dir).expect("the pairing marker");
+        record.is_some() && marker.is_none()
+    }
+}
+
+/// What a block holds after `actions`; every block starts as `(id, no state)`.
+fn expected(id: &str, actions: &[Action]) -> Seen {
+    let done = |action: Action| actions.contains(&action) && action.target() == id;
+    if done(Action::Delete) {
+        return None;
+    }
+    let content = if done(Action::Edit) || done(Action::RenamePage) {
+        "changed"
+    } else {
+        id
+    };
+    Some((
+        content.to_string(),
+        done(Action::Toggle).then(|| "TODO".to_string()),
+    ))
+}
+
+async fn boot() -> ComposedSut {
+    let set = ComponentSet::full_headless();
+    compose_sut_windowed_base_seeded(&set, &IdResolver::default(), &[], &[]).await
+}
+
+async fn check(case: &Case) {
+    let (owner, bundle) = (boot().await, boot().await);
+    let joiner = Joiner {
+        session: bundle.session.clone().expect("a session"),
+        store: bundle
+            .frontend
+            .as_ref()
+            .and_then(|f| f.loro_doc_store())
+            .expect("a Loro store"),
+    };
+    for id in [PAGE, "join-edit", "join-toggle", "join-undo", "join-delete"] {
+        let mut params = vec![
+            ("id", text(uri(id))),
+            ("content", text(id)),
+            ("content_type", holon_api::ContentType::Text.into()),
+        ];
+        if id == PAGE {
+            params.push(("parent_id", text(EntityUri::no_parent().as_str())));
+            params.push(("tags", Value::Array(vec![text(holon_api::PAGE_TAG)])));
+        } else {
+            params.push(("parent_id", text(uri(PAGE))));
+        }
+        joiner
+            .run("block", "create", &params)
+            .await
+            .expect("create");
+    }
+
+    let offer = owner
+        .session
+        .as_ref()
+        .expect("a session")
+        .execute_operation(
+            &EntityName::new("device"),
+            "pair_offer",
+            HashMap::from([("capability".to_string(), text("write"))]),
+        )
+        .await
+        .expect("an offer");
+    let response = offer.response.expect("the offer's response");
+    let response: serde_json::Value =
+        serde_json::from_str(response.as_string().expect("text")).expect("JSON");
+    let invite = PairingInvite::decode(response["invite"].as_str().expect("an invite"))
+        .expect("the owner's invite");
+    let port = invite.containers[0]
+        .addr
+        .ip_addrs()
+        .find(|a| a.is_ipv4())
+        .expect("the owner listens on IPv4")
+        .port();
+    let (link, open) = held_link(([127, 0, 0, 1], port).into()).await;
+    let mut wire = serde_json::to_value(invite).expect("the invite as JSON");
+    wire["containers"][0]["addr"]["addrs"] = serde_json::json!([{ "Ip": link.to_string() }]);
+    let invite = serde_json::from_value::<PairingInvite>(wire)
+        .expect("the invite over the held link")
+        .encode()
+        .expect("encodes");
+
+    // Admitted at this call, before every action below.
+    let join = joiner.session.execute_operation(
+        &EntityName::new("device"),
+        "pair_with_owner",
+        HashMap::from([("invite".to_string(), text(invite))]),
+    );
+    let join = tokio::spawn(join);
+    let settle = async || {
+        for _ in 0..600 {
+            if joiner.paired() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the join did not end within 60 s of its copy going on: {case:?}");
+    };
+
+    for (n, action) in case.actions.iter().enumerate() {
+        if n == case.exchange_at {
+            assert!(!joiner.paired(), "the copy was not held: {case:?}");
+            open.send_replace(true);
+            if case.settled {
+                settle().await;
+            }
+        }
+        tokio::time::timeout(LIMIT, joiner.act(*action))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{action:?} did not end within {LIMIT:?}; the copy is {}: {case:?}",
+                    if n < case.exchange_at {
+                        "held"
+                    } else {
+                        "not held"
+                    }
+                )
+            })
+            .unwrap_or_else(|e| panic!("{action:?} failed: {e:#}: {case:?}"));
+    }
+    assert!(
+        case.exchange_at < case.actions.len() || !joiner.paired(),
+        "the copy was not held: {case:?}"
+    );
+    open.send_replace(true);
+    settle().await;
+    join.await
+        .expect("the join's task")
+        .unwrap_or_else(|e| panic!("the join failed: {e:#}: {case:?}"));
+
+    for action in ACTIONS {
+        let id = action.target();
+        assert_eq!(
+            joiner.seen(id).await,
+            expected(id, &case.actions),
+            "`{id}` after the join: {case:?}"
+        );
+    }
+}
+
+fn run(case: &Case) {
+    tokio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(check(case));
+}
+
+#[test]
+fn an_action_beside_a_join_ends_and_is_kept_fixed_cases() {
+    for (exchange_at, settled) in [(ACTIONS.len(), true), (0, false), (0, true)] {
+        run(&Case {
+            actions: ACTIONS.to_vec(),
+            exchange_at,
+            settled,
+        });
+    }
+}
+
+#[test]
+fn an_action_beside_a_join_ends_and_is_kept() {
+    proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 8,
+        // A case is five actions at most, and each red one costs `LIMIT`.
+        max_shrink_iters: 0,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&case(), |case| {
+        run(&case);
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
