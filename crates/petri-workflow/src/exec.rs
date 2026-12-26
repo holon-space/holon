@@ -3491,6 +3491,8 @@ pub struct Executor<V: Clone + fmt::Debug + 'static> {
     requests: Vec<EffectRequest<V>>,
     kernel: Kernel<V>,
     now: Duration,
+    /// False after a call that ran out of rounds, until a call quiesces.
+    at_rest: bool,
     next_attempt: u64,
     next_minted: u64,
     #[cfg(feature = "naive-twins")]
@@ -3582,6 +3584,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             requests: Vec::new(),
             kernel,
             now: Duration::ZERO,
+            at_rest: true,
             next_attempt: 0,
             next_minted: 0,
             handed: Vec::new(),
@@ -3763,9 +3766,13 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
 
     /// The earliest time at which [`step`](Self::step) fires a timer if no
     /// input comes before; `None` when no timer waits. After `step(t)` it is
-    /// later than `t`. One call reads every attempt in flight and every run,
-    /// as `step` does.
+    /// later than `t`. After a call that ran out of rounds it is the time of
+    /// the last call: a `step` goes on with the firings left. One call reads
+    /// every attempt in flight and every run, as `step` does.
     pub fn next_due(&self) -> Option<Duration> {
+        if !self.at_rest {
+            return Some(self.now);
+        }
         self.due_timers().map(|(_, due)| due).min()
     }
 
@@ -3828,6 +3835,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             requests,
             kernel: _,
             now: _,
+            at_rest: _,
             next_attempt: _,
             next_minted: _,
             #[cfg(feature = "naive-twins")]
@@ -4244,6 +4252,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         if self.twin(Twin::NoQuiescence) {
             return Ok(std::mem::take(&mut self.requests));
         }
+        self.at_rest = false;
         for _ in 0..MAX_ROUNDS {
             self.apply_pending_undos();
             self.release_held(now);
@@ -4256,6 +4265,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             let Some((l0, s)) = next else {
                 self.disclose_declines();
                 self.derive_parked_waits();
+                self.at_rest = true;
                 return Ok(std::mem::take(&mut self.requests));
             };
             let t = &self.net.transitions[self.kernel.l1[l0.0]];

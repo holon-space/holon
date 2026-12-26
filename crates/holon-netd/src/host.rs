@@ -278,3 +278,42 @@ probes:
         loop_.abort();
     }
 }
+
+#[cfg(test)]
+mod endless {
+    use super::*;
+
+    /// `put` on a ring of automatic firings: netd stops the net loudly.
+    #[tokio::test]
+    async fn a_net_that_never_quiesces_stops_after_a_put() {
+        for ring in [2, 3, 5] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut text = String::from("name: ring\nplaces:\n");
+            for i in 0..ring {
+                text += &format!("  P{i}:\n    capacity: register\n");
+            }
+            text += "transitions:\n";
+            for i in 0..ring {
+                text += &format!(
+                    "  T{i}:\n    trigger: auto\n    priority: 0\n    consumes:\n    - P{i}\n    produces:\n    - P{}\n",
+                    (i + 1) % ring
+                );
+            }
+            let path = dir.path().join("ring.yaml");
+            std::fs::write(&path, text).unwrap();
+            let host = Arc::new(HostedNet::load(&path, dir.path(), &BTreeMap::new()).unwrap());
+            let loop_ = tokio::spawn(Arc::clone(&host).drive());
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            // The call of the tool `put`.
+            let put = host.shell.apply(|exec, now| {
+                exec.write("P0", "a", Default::default(), now).map(holon_net::exec::Stepped::from)
+            });
+            let end = tokio::time::timeout(std::time::Duration::from_secs(10), loop_).await;
+            println!("ring {ring}: put {put:?}; the loop: {end:?}");
+            assert!(
+                matches!(end, Ok(Ok(Err(NetdError::Stopped { .. })))),
+                "ring {ring}: put {put:?}, and the loop of the net sleeps on: {end:?}"
+            );
+        }
+    }
+}
