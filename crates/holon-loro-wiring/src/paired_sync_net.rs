@@ -30,6 +30,7 @@ use holon_conditions::condition_bus::ConditionKind;
 use holon_loro::debounced_commit_worker;
 use holon_loro::debounced_commit_worker::DebouncedCommitWorkerHandle;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
@@ -38,12 +39,12 @@ use holon_net::exec::EffectResult;
 use holon_net::exec::ExecError;
 use holon_net::exec::Executor;
 use holon_net::exec::NetDef;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Payload;
 use holon_net::exec::Place;
 use holon_net::exec::Reader;
 use holon_net::exec::Receiver;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
@@ -238,7 +239,7 @@ pub struct Boot {
 
 fn put(shell: &Shell, place: &str, subject: &str, content: Content) {
     shell
-        .apply(|exec, now| exec.write(place, subject, content, now).map(|q| q.requests))
+        .apply(|exec, now| exec.write(place, subject, content, now).map(Stepped::from))
         .unwrap_or_else(|e| panic!("the paired-sync net takes a {place} token: {e}"));
 }
 
@@ -320,7 +321,7 @@ fn complete(shell: &Shell, request: &EffectRequest, result: EffectResult) {
     shell
         .apply(|exec, now| {
             exec.complete(request.attempt, result, now)
-                .map(|q| q.requests)
+                .map(Stepped::from)
         })
         .unwrap_or_else(|e| panic!("the paired-sync net stopped: {e}"));
 }
@@ -354,8 +355,8 @@ async fn round<E: PairedSyncEngine>(
     shell
         .apply(|exec, now| {
             // Before the end of the round, which can start a pause.
-            let mut requests = match broken_rounds(exec, &request.subject) {
-                (_, 0) if !broken => Vec::new(),
+            let counted = match broken_rounds(exec, &request.subject) {
+                (_, 0) if !broken => None,
                 (count, in_a_row) => {
                     let row = if broken {
                         (count + 1, in_a_row + 1)
@@ -366,12 +367,15 @@ async fn round<E: PairedSyncEngine>(
                         (COUNT.to_string(), Value::Integer(row.0)),
                         (IN_A_ROW.to_string(), Value::Integer(row.1)),
                     ]);
-                    exec.write(BROKEN, request.subject.as_str(), row, now)?
-                        .requests
+                    Some(exec.write(BROKEN, request.subject.as_str(), row, now)?)
                 }
             };
-            requests.extend(exec.complete(request.attempt, result, now)?.requests);
-            Ok::<_, ExecError>(requests)
+            let mut stepped = Stepped::from(exec.complete(request.attempt, result, now)?);
+            if let Some(counted) = counted {
+                stepped.requests.splice(0..0, counted.requests);
+                stepped.settled.splice(0..0, counted.settled);
+            }
+            Ok::<_, ExecError>(stepped)
         })
         .unwrap_or_else(|e| panic!("the paired-sync net stopped: {e}"));
 }
@@ -411,7 +415,7 @@ async fn pause(shell: Shell, request: EffectRequest) {
                 Vec::new()
             };
             exec.complete(request.attempt, EffectResult::Done(outputs), now)
-                .map(|q| q.requests)
+                .map(Stepped::from)
         })
         .unwrap_or_else(|e| panic!("the paired-sync net stopped: {e}"));
 }
@@ -565,7 +569,7 @@ impl<E: PairedSyncEngine> PairedSyncNet<E> {
                     !exec.tokens().subjects(ENROLLED).is_empty(),
                     "a swap ends after the owner is enrolled"
                 );
-                exec.retract(SWAPPING, GLOBAL, now).map(|q| q.requests)
+                exec.retract(SWAPPING, GLOBAL, now).map(Stepped::from)
             })
             .unwrap_or_else(|e| panic!("a swap ends once: {e}"));
     }
@@ -581,7 +585,7 @@ impl<E: PairedSyncEngine> PairedSyncNet<E> {
         self.shell
             .apply(|exec, now| {
                 let subject = serve_subject(peer, n);
-                let occurrence = OccurrenceId::caller(&format!("serve#{n}"));
+                let occurrence = CallerId::new(&format!("serve#{n}"));
                 let accepted =
                     exec.fire(SERVE, subject.as_str(), occurrence, Content::new(), now)?;
                 let (own, others): (Vec<_>, Vec<_>) = accepted
@@ -589,7 +593,10 @@ impl<E: PairedSyncEngine> PairedSyncNet<E> {
                     .into_iter()
                     .partition(|r| r.subject == subject);
                 serving.request = own.into_iter().next();
-                Ok::<_, holon_net::exec::FireError>(others)
+                Ok::<_, holon_net::exec::FireError>(Stepped {
+                    requests: others,
+                    settled: accepted.settled,
+                })
             })
             .map_err(|e| {
                 RoundFailure::Unreachable(
@@ -604,16 +611,17 @@ impl<E: PairedSyncEngine> PairedSyncNet<E> {
             .expect("an accepted Serve is one effect");
         self.shell
             .apply(|exec, now| {
-                let mut requests = exec
-                    .complete(request.attempt, EffectResult::Done(Vec::new()), now)?
-                    .requests;
-                let occurrence = OccurrenceId::caller(&format!("served#{n}"));
+                let mut stepped = Stepped::from(exec.complete(
+                    request.attempt,
+                    EffectResult::Done(Vec::new()),
+                    now,
+                )?);
+                let occurrence = CallerId::new(&format!("served#{n}"));
                 let peer = peer.to_string();
-                requests.extend(
-                    exec.fire(PEER_SERVED, &peer, occurrence, Content::new(), now)?
-                        .requests,
-                );
-                anyhow::Ok(requests)
+                let fired = exec.fire(PEER_SERVED, &peer, occurrence, Content::new(), now)?;
+                stepped.requests.extend(fired.requests);
+                stepped.settled.extend(fired.settled);
+                anyhow::Ok(stepped)
             })
             .unwrap_or_else(|e| panic!("the paired-sync net stopped: {e}"));
         Ok(())
