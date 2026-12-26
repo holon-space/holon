@@ -186,6 +186,66 @@ fn split_at_byte_boundary_right_after_multibyte_char() {
     assert_eq!(out.right.marks, vec![MarkSpan::new(0, 3, link("bar"))]);
 }
 
+/// Each letter with the marks on it, for marks that a split may cut.
+type Letters = Vec<(char, [bool; 2])>;
+
+const CUT_KINDS: [InlineMark; 2] = [InlineMark::Bold, InlineMark::Italic];
+
+fn text_and_spans(letters: &Letters) -> (String, Vec<MarkSpan>) {
+    let mut spans = Vec::new();
+    for (kind, mark) in CUT_KINDS.into_iter().enumerate() {
+        for (at, (_, on)) in letters.iter().enumerate() {
+            if on[kind] {
+                spans.push(MarkSpan::new(at, at + 1, mark.clone()));
+            }
+        }
+    }
+    canonicalize_marks(&mut spans);
+    (letters.iter().map(|(letter, _)| letter).collect(), spans)
+}
+
+fn letters_of(side: &SplitSide) -> Letters {
+    let on = |at, mark: &InlineMark| {
+        side.marks
+            .iter()
+            .any(|m| m.mark == *mark && (m.start..m.end).contains(&at))
+    };
+    side.content
+        .chars()
+        .enumerate()
+        .map(|(at, letter)| (letter, CUT_KINDS.each_ref().map(|mark| on(at, mark))))
+        .collect()
+}
+
+proptest::proptest! {
+    /// Letters of 1, 2 and 4 bytes: byte, UTF-16 and letter counts all differ.
+    #[test]
+    fn a_letter_keeps_its_marks_in_a_split(
+        letters in proptest::collection::vec(
+            (proptest::sample::select(vec!['a', 'ä', '😀', ' ']), proptest::prelude::any::<[bool; 2]>()),
+            1..12,
+        ),
+        cut in proptest::prelude::any::<proptest::sample::Index>(),
+    ) {
+        let cut = cut.index(letters.len() + 1);
+        let (content, spans) = text_and_spans(&letters);
+        let (left, right) = letters.split_at(cut);
+        let byte = left.iter().map(|(letter, _)| letter.len_utf8()).sum();
+        let blank = |(letter, _): &&(char, [bool; 2])| *letter == ' ';
+        let kept = left.len() - left.iter().rev().take_while(blank).count();
+        let dropped = right.iter().take_while(blank).count();
+
+        let out = split_content_marks(&content, &spans, byte);
+
+        proptest::prop_assert_eq!(letters_of(&out.left), left[..kept].to_vec());
+        proptest::prop_assert_eq!(letters_of(&out.right), right[dropped..].to_vec());
+        for side in [&out.left, &out.right] {
+            let end = side.content.chars().count();
+            proptest::prop_assert!(side.marks.iter().all(|m| m.end <= end), "{:?}", side.marks);
+        }
+    }
+}
+
 #[test]
 fn round_trip_simple_marks() {
     let marks = vec![
