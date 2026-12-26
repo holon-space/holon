@@ -499,7 +499,8 @@ fn drawn_outside_edits_are_painted() {
     );
     let mut runner = TestRunner::new(Config {
         cases,
-        max_shrink_iters: 10,
+        // A red try waits 20 s, and the hang watchdog stops the test at 105 s.
+        max_shrink_iters: 1,
         failure_persistence: None,
         ..Config::default()
     });
