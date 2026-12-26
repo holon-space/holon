@@ -1003,3 +1003,97 @@ fn a_start_that_cannot_join_keeps_the_own_store_and_says_why() {
     assert!(joiner.side.paired(), "not joined");
     assert_none(joiner.differs_from(&whole).into_iter());
 }
+
+/// One order of steps, nothing to draw: while a copy waits, this device neither
+/// offers its store nor joins again, and the person can take the copy back.
+#[test]
+fn a_ready_copy_can_be_taken_back() {
+    let (owner, joiner, whole) = copied();
+    let withdrawn = owner.run(owner.side.run("device", "pair_cancel", &[]));
+    withdrawn.expect("the first offer is withdrawn");
+    let (invite, open) = owner.run(held_invite(&owner.side));
+    open.send_replace(true);
+    joiner.run(async {
+        let write = [("capability", text("write"))];
+        let offer = joiner.side.run("device", "pair_offer", &write).await;
+        assert!(
+            offer.is_err(),
+            "offered a store that the next start replaces"
+        );
+        let again = joiner.side.join(&invite).await.expect("the join's task");
+        let refused = again.expect_err("joined twice").to_string();
+        assert!(refused.contains("not finished"), "{refused}");
+        let cancel = joiner.side.run("device", "pair_cancel_join", &[]).await;
+        cancel.expect("the cancel");
+    });
+
+    let joiner = joiner.restart(|dir| async move {
+        let mut left = std::fs::read_dir(&dir).expect("the store's folder");
+        let is_copy = |name: std::ffi::OsString| {
+            let name = name.into_string().expect("a readable name");
+            name.starts_with(pairing_swap::STAGING_PREFIX)
+        };
+        assert!(!left.any(|entry| is_copy(entry.expect("an entry").file_name())));
+    });
+    assert!(!joiner.side.paired(), "joined after the cancel");
+    let (blocks, files) = &whole.own;
+    assert_none(
+        joiner
+            .run(joiner.side.differs_from(blocks, files))
+            .into_iter(),
+    );
+}
+
+/// One order of steps, nothing to draw: the owner works on and saves in new
+/// sessions, which cut its history, before the joining device starts again.
+#[test]
+fn an_owner_that_works_on_before_the_start_keeps_the_history() {
+    let (owner, joiner, mut whole) = copied();
+    let mut owner = owner;
+    for now in ["one", "two"] {
+        let to = format!("{OWNER_NOTE} {now}");
+        owner
+            .run(owner.side.write(OWNER_NOTE, &to))
+            .expect("the edit");
+        whole.change(OWNER_NOTE, &to);
+        // Another device has all of it, so only the joining one holds the cut
+        // back.
+        let cut = OwnerHistory::CutForADevice;
+        owner = owner.restart(|dir| async move { cut.cut(&dir).await });
+    }
+
+    let joiner = joiner.restart(|_| async {});
+    assert!(joiner.side.paired(), "not joined");
+    assert_none(sync(&joiner, &owner, &whole).into_iter());
+    let both = edit_both_ways(&joiner, &owner, &mut whole, "later");
+    assert_none(both.into_iter());
+}
+
+/// The measured row of a real owner, nothing to draw: joined by one device,
+/// two rounds, two starts that write nothing, and then a second device joins.
+#[test]
+fn a_second_device_joins_an_owner_that_was_only_started() {
+    let (owner, first, mut whole) = copied();
+    let first = first.restart(|_| async {});
+    assert_none(sync(&first, &owner, &whole).into_iter());
+    for now in ["one", "two"] {
+        assert_none(edit_both_ways(&first, &owner, &mut whole, now).into_iter());
+    }
+    let cut = |dir: PathBuf| async move { first_save_of_a_session(&dir).await };
+    let owner = owner.restart(cut).restart(cut);
+    assert!(owner.is_cut(), "the owner cut nothing");
+
+    let second = Device::new();
+    let own = "second-note";
+    second.run(second.side.create(own, None));
+    second.join(&owner);
+    let second = second.restart(|_| async {});
+    assert!(second.side.paired(), "the second device is not joined");
+    let theirs = owner.run(owner.side.blocks());
+    let mut ours = second.run(second.side.blocks());
+    assert!(ours.remove(&uri(own)).is_some(), "the own text is lost");
+    assert_none(wrong_blocks(&ours, &theirs).into_iter());
+
+    let more = edit_both_ways(&first, &owner, &mut whole, "three");
+    assert_none(more.into_iter());
+}

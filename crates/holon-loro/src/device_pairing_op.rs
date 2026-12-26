@@ -575,10 +575,6 @@ pub(crate) fn mounted_share_ids(doc: &crate::LoroDocument) -> anyhow::Result<Vec
 /// Returned in PARENT-BEFORE-CHILD order, siblings by their stored sort
 /// key, because that is the order [`BlockOrdering::create_in_tree_batch`]
 /// creates in and the order sibling positions come out in.
-///
-/// Read from `doc` rather than from the live store: after the swap the live
-/// store is the owner's, and the content to re-import is in the archived
-/// document.
 pub(crate) fn own_content(
     doc: &crate::LoroDocument,
 ) -> anyhow::Result<Vec<(String, holon_api::SnapshotBlock)>> {

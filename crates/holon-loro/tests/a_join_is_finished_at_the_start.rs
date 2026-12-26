@@ -77,9 +77,20 @@ async fn add(store: &LoroDocumentStore, id: &str) {
     store.save_all().await.expect("the save");
 }
 
-/// One session of the person, who types a block.
-async fn type_block(store_dir: &Path, id: &str) {
-    add(&LoroDocumentStore::new(store_dir.to_path_buf()), id).await;
+fn typed_in(session: &str) -> [String; 2] {
+    [session.to_string(), format!("{session}-in-the-log")]
+}
+
+/// One session of the person, who types two blocks. The first save of a session
+/// writes the snapshot, so only the update log holds the second block.
+async fn session(store_dir: &Path, id: &str) -> [String; 2] {
+    let store = LoroDocumentStore::new(store_dir.to_path_buf());
+    let typed = typed_in(id);
+    add(&store, &typed[0]).await;
+    add(&store, &typed[1]).await;
+    let log = update_log::log_path(&pairing_swap::global_snapshot(store_dir));
+    assert!(update_log::holds_records(&log).expect("the log"), "{id}");
+    typed
 }
 
 fn blocks(dir: &Path) -> Blocks {
@@ -113,7 +124,7 @@ fn files(dir: &Path) -> Vec<Option<Vec<u8>>> {
 /// A device with a block of its own, and a complete copy of the owner's store.
 async fn ready(dir: &Path, owner_is_cut: bool) -> PathBuf {
     let owner = tempfile::tempdir().expect("the owner's folder");
-    type_block(owner.path(), "owner").await;
+    session(owner.path(), "owner").await;
     let (doc, _) = update_log::read_persisted(&pairing_swap::global_snapshot(owner.path()))
         .expect("the owner's store");
     let form = if owner_is_cut {
@@ -126,7 +137,7 @@ async fn ready(dir: &Path, owner_is_cut: bool) -> PathBuf {
     let copy = pairing_swap::global_snapshot(&staging);
     std::fs::write(copy, doc.export(form).expect("the copy")).expect("the copy");
 
-    type_block(dir, "first").await;
+    session(dir, "first").await;
     let own = PeerVersions::open(dir).expect("the ledger");
     PeerVersions::create(&staging, own.device())
         .expect("the ledger of the copy")
@@ -162,15 +173,13 @@ async fn check(case: Case) {
     let owners = PeerVersions::open(&dir.join(format!("staging-{STAMP}")))
         .expect("the ledger of the copy")
         .known();
-    let mut ids = vec!["first".to_string()];
+    let mut ids = typed_in("first").to_vec();
 
     // A stop leaves the files to the next start: nobody opens them between.
     let mut stopped = false;
     for (n, fault) in case.starts.iter().enumerate() {
         if !stopped {
-            let typed = format!("typed-{n}");
-            type_block(dir, &typed).await;
-            ids.push(typed);
+            ids.extend(session(dir, &format!("typed-{n}")).await);
         }
         let before = files(dir);
         match start(dir, Some(*fault)) {
@@ -206,7 +215,7 @@ async fn check(case: Case) {
         );
     }
 
-    ids.push("owner".to_string());
+    ids.extend(typed_in("owner"));
     assert_eq!(blocks(dir), all(&ids), "the joined store: {case:?}");
     assert_eq!(PeerVersions::open(dir).unwrap().known(), owners, "{case:?}");
     assert!(pairing_swap::read_record(dir).unwrap().is_some());
@@ -220,8 +229,7 @@ async fn check(case: Case) {
     assert!(matches!(start(dir, None), Some(AtStart::NoJoin)));
 
     // The joined store goes on: an edit is there after the next open.
-    type_block(dir, "later").await;
-    ids.push("later".to_string());
+    ids.extend(session(dir, "later").await);
     assert_eq!(blocks(dir), all(&ids), "{case:?}");
 }
 
