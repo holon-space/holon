@@ -7213,6 +7213,88 @@ fn keep_a_copy_leaves_the_blocks_of_a_page_without_a_row() {
     );
 }
 
+/// A file that is held because Holon has no Base for it: the user changed its
+/// first line.
+async fn held_without_a_base() -> Result<Run, String> {
+    let (registered, start) = (Registered::BeforeBoot, Start::FileOnDisk);
+    let kind = MountKind::PageShare;
+    let mut run = Run::start(kind, registered, start, true, Habits::default(), None).await?;
+    edit_outside(&run.v.path, 0, &OutsideEdit::Content { pick: 0 })?;
+    let bases = run.v.path.parent().unwrap().join(".holon").join("bases");
+    std::fs::remove_dir_all(&bases).map_err(|e| format!("remove the Bases: {e}"))?;
+    (run.controller, run.net) = controller(&run.v, &run.fs, &run.mount);
+    let seen = scan(&mut run.controller, &run.v).await?.ok_or("no file")?;
+    match held_cause(seen)? {
+        holon_filesystem::HeldCause::NoBase => Ok(run),
+        cause => Err(format!("the hold names {cause:?}")),
+    }
+}
+
+/// While the file is held, the end of the share reads which hold stands. After
+/// each exit it reads none, and a guest's line outlives the end, a restart and
+/// a new save.
+///
+/// Every case of the input space runs, so there is nothing to draw.
+#[test]
+fn the_end_of_a_share_waits_for_an_exit_of_the_hold() {
+    use holon_filesystem::writeback_net::DISCARD_FILE_EDIT;
+    use holon_filesystem::writeback_net::KEEP_FILE_COPY;
+    use holon_filesystem::writeback_net::PUBLISH_HERE;
+    // `None`: the user writes the page's own text into the file.
+    let cases = [
+        (true, Some(PUBLISH_HERE)),
+        (true, Some(DISCARD_FILE_EDIT)),
+        (true, Some(KEEP_FILE_COPY)),
+        (true, None),
+        (false, Some(DISCARD_FILE_EDIT)),
+        (false, Some(KEEP_FILE_COPY)),
+        (false, None),
+    ];
+    each_case(cases, |(foreign, exit)| async move {
+        let page = EntityUri::block(DOC_ID);
+        let mut run = match foreign {
+            true => held_mount(MountKind::PageShare).await?,
+            false => held_without_a_base().await?,
+        };
+        let guest = EntityUri::block(HEADLINES[1]);
+        run.v.store.lock().unwrap().get_mut(&guest).unwrap().content = "from the guest".into();
+        let hold = run.controller.hold_of(&page).ok_or("no hold is named")?;
+        let cause = match foreign {
+            true => "declares blocks of another document",
+            false => "holds no Base for it",
+        };
+        if !hold.contains(cause) || !hold.contains(page.as_str()) {
+            return Err(format!("the hold reads {hold:?}"));
+        }
+        if let Some(other) = run.controller.hold_of(&EntityUri::block(OTHER_PAGE)) {
+            return Err(format!("the page beside it is held: {other}"));
+        }
+        match exit {
+            Some(exit) => run.fire_exit(0, exit).await?,
+            None => {
+                let text = render(&run.v)?;
+                run.user.write(&text)?;
+                run.watch().await?;
+            }
+        }
+        if let Some(hold) = run.controller.hold_of(&page) {
+            return Err(format!("after the exit the file is held: {hold}"));
+        }
+
+        run.mount.registered.store(false, Ordering::SeqCst);
+        run.reopen(true).await?;
+        boot_scan(&mut run.controller, &run.v).await?;
+        let text = read_page(&run.v.path)?;
+        run.user.write(&format!("{text}* saved again\n"))?;
+        run.watch().await?;
+        let now = run.v.store.lock().unwrap()[&guest].content.clone();
+        match now.as_str() {
+            "from the guest" => Ok(()),
+            _ => Err(format!("the guest's line reads {now:?}")),
+        }
+    });
+}
+
 /// What reaches the file first after the end of the share.
 #[derive(Clone, Copy, Debug)]
 enum AfterTheEnd {

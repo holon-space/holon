@@ -115,7 +115,7 @@ pub(super) struct SharedLife {
     ends_at_once: bool,
     /// Before which of the edits, or after the last, an end of the share
     /// fails in its first step.
-    failed_end: Option<Pick>,
+    failed_end: Option<(Pick, FailedEnd)>,
 }
 
 fn drawn_words() -> impl Strategy<Value = String> {
@@ -263,6 +263,33 @@ fn drawn_edit_beside() -> impl Strategy<Value = Edit> {
     ]
 }
 
+/// Why the first end of a share fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FailedEnd {
+    /// A sync of the share panicked.
+    PanickedSync,
+    FileHeld,
+    /// The hold begins after the end asked for the first time.
+    FileHeldMeanwhile,
+}
+
+impl FailedEnd {
+    const ALL: [Self; 3] = [Self::PanickedSync, Self::FileHeld, Self::FileHeldMeanwhile];
+}
+
+/// The file sync of the owner: its next answers, then "not held".
+#[derive(Default)]
+struct PageFile(std::sync::Mutex<std::collections::VecDeque<Option<String>>>);
+
+const HOLD: &str = "Holon holds no Base for the file";
+
+#[async_trait]
+impl holon_filesystem::ShareFileHolds for PageFile {
+    async fn hold_of(&self, _page: &EntityUri) -> anyhow::Result<Option<String>> {
+        Ok(self.0.lock().unwrap().pop_front().flatten())
+    }
+}
+
 fn shared_life() -> impl Strategy<Value = SharedLife> {
     let who = prop_oneof![Just(Who::Owner), Just(Who::Guest)];
     let edit = prop_oneof![
@@ -273,7 +300,7 @@ fn shared_life() -> impl Strategy<Value = SharedLife> {
         drawn_page(),
         proptest::collection::vec(edit, 0..6),
         any::<bool>(),
-        proptest::option::of(drawn_pick()),
+        proptest::option::of((drawn_pick(), proptest::sample::select(&FailedEnd::ALL[..]))),
     )
         .prop_map(|(page, edits, ends_at_once, failed_end)| SharedLife {
             page,
@@ -588,6 +615,7 @@ fn misdrawn(forest: &[RawLine], rows: &HashMap<String, StorageEntity>) -> Option
 pub(super) struct OwnedShare {
     pub(super) owner: Arc<LoroShareBackend>,
     sql: Arc<RecordingSqlOps>,
+    file: Arc<PageFile>,
     guest: Option<Arc<LoroShareBackend>>,
     pub(super) id: SharedTreeId,
     /// What `unshare` takes: the page, or the container of a block share.
@@ -655,7 +683,9 @@ impl OwnedShare {
         with_guest: bool,
     ) -> std::result::Result<Self, String> {
         let projection = Arc::new(MainRows::default());
-        let (owner, sql, dir) = make_backend_with_sql_and_projection(Some(projection.clone()));
+        let file = Arc::new(PageFile::default());
+        let (owner, sql, dir) =
+            make_backend_with_file(Some(projection.clone()), Some(file.clone()));
         projection.attach(&owner, &sql, &dir).await;
         let mut dirs = vec![dir];
         seed_page(&owner, "host", None, "Host").await;
@@ -720,6 +750,7 @@ impl OwnedShare {
         Ok(Self {
             owner,
             sql,
+            file,
             guest,
             id,
             handle,
@@ -923,7 +954,7 @@ impl OwnedShare {
 struct Tally(std::sync::Mutex<BTreeMap<String, usize>>);
 
 impl Tally {
-    const KINDS: [&str; 27] = [
+    const KINDS: [&str; 30] = [
         "page share",
         "block share",
         "block from under a plain block",
@@ -951,6 +982,9 @@ impl Tally {
         "row of a deleted line at the end",
         "row with a dropped property at the end",
         "edit after a failed end",
+        "end fails: PanickedSync",
+        "end fails: FileHeld",
+        "end fails: FileHeldMeanwhile",
     ];
 
     fn hit(&self, kind: &str) {
@@ -1091,29 +1125,65 @@ fn first_difference(want: &[RawLine], got: &[RawLine]) -> Option<String> {
     })
 }
 
-/// An end of the share that fails in its first step, because a sync of the
-/// share panicked. The owner reads the error and no notice.
-async fn fail_the_end(share: &OwnedShare) -> CaseResult {
+/// An end of the share that fails for `cause`. The owner reads the error and no
+/// notice, and both documents stay as they are.
+async fn fail_the_end(share: &OwnedShare, cause: FailedEnd) -> CaseResult {
+    let main = share.owner.global_doc().await.map_err(|e| e.to_string())?;
+    let before = (
+        raw_forest(&main),
+        raw_forest(&share.shared_doc(&share.owner)),
+    );
     let notices_before = share.owner.degraded_bus().current();
-    let kick = tokio::spawn(async { panic!("{PLANTED_IN_KICK}") });
-    // The end aborts a kick that has not panicked yet, and that is no failure.
-    while !kick.is_finished() {
-        tokio::task::yield_now().await;
+    match cause {
+        FailedEnd::PanickedSync => {
+            let kick = tokio::spawn(async { panic!("{PLANTED_IN_KICK}") });
+            // The end aborts a kick that has not panicked yet, and that is no
+            // failure.
+            while !kick.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            share
+                .owner
+                .kicks
+                .lock()
+                .unwrap()
+                .push((share.id.clone(), kick));
+        }
+        FailedEnd::FileHeld => *share.file.0.lock().unwrap() = [Some(HOLD.into())].into(),
+        FailedEnd::FileHeldMeanwhile => {
+            *share.file.0.lock().unwrap() = [None, Some(HOLD.into())].into()
+        }
     }
-    share
-        .owner
-        .kicks
-        .lock()
-        .unwrap()
-        .push((share.id.clone(), kick));
     let ended = share.owner.unshare(&share.handle).await;
-    if !ended.as_ref().is_err_and(|e| {
-        matches!(
-            e.downcast_ref::<UnshareRefusal>(),
-            Some(UnshareRefusal::StillShared { share: id, .. }) if *id == share.id
-        )
-    }) {
-        return Err(format!("expected StillShared, got {ended:?}"));
+    if !ended
+        .as_ref()
+        .is_err_and(|e| match (cause, e.downcast_ref::<UnshareRefusal>()) {
+            (FailedEnd::PanickedSync, Some(UnshareRefusal::StillShared { share: id, .. })) => {
+                *id == share.id
+            }
+            (
+                FailedEnd::FileHeld | FailedEnd::FileHeldMeanwhile,
+                Some(UnshareRefusal::FileHeld { page, hold }),
+            ) => *page == share.handle && hold == HOLD,
+            _ => false,
+        })
+    {
+        return Err(format!(
+            "the end that fails for {cause:?} answered {ended:?}"
+        ));
+    }
+    if !share.file.0.lock().unwrap().is_empty() {
+        return Err("the end did not ask for the file a second time".into());
+    }
+    let after = (
+        raw_forest(&main),
+        raw_forest(&share.shared_doc(&share.owner)),
+    );
+    if after != before {
+        return Err(format!("the failed end changed {before:?} to {after:?}"));
+    }
+    if !is_mounted(&share.owner, &share.id).await {
+        return Err("the failed end took the mount away".into());
     }
     let notices = share.owner.degraded_bus().current();
     if format!("{notices:?}") != format!("{notices_before:?}") {
@@ -1150,14 +1220,22 @@ async fn rows_follow(share: &OwnedShare, doc: &LoroDoc) -> CaseResult {
 async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
     let with_guest = life.edits.iter().any(|(who, _)| *who == Who::Guest);
     let mut share = OwnedShare::start(&life.page, with_guest).await?;
-    let failed_end = life.failed_end.map(|pick| pick.index(life.edits.len() + 1));
+    let failed_end = life
+        .failed_end
+        .map(|(pick, cause)| (pick.index(life.edits.len() + 1), cause));
+    let fail_at = |n: usize| {
+        failed_end
+            .filter(|(at, _)| *at == n)
+            .map(|(_, cause)| cause)
+    };
     for (n, (who, edit)) in life.edits.iter().enumerate() {
-        if failed_end == Some(n) {
-            fail_the_end(&share).await?;
+        if let Some(cause) = fail_at(n) {
+            fail_the_end(&share, cause).await?;
+            tally.hit(&format!("end fails: {cause:?}"));
         }
         if let Some(done) = share.edit(*who, edit).await? {
             tally.hit(done);
-            if failed_end.is_some_and(|failed| failed <= n) {
+            if failed_end.is_some_and(|(failed, _)| failed <= n) {
                 tally.hit("edit after a failed end");
             }
             if *who == Who::Guest {
@@ -1165,8 +1243,9 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
             }
         }
     }
-    if failed_end == Some(life.edits.len()) {
-        fail_the_end(&share).await?;
+    if let Some(cause) = fail_at(life.edits.len()) {
+        fail_the_end(&share, cause).await?;
+        tally.hit(&format!("end fails: {cause:?}"));
     }
     if !life.ends_at_once {
         share
@@ -1357,12 +1436,16 @@ fn an_owner_who_unshares_keeps_the_page() {
         };
         rt.block_on(keeps_the_page(life.clone(), &tally))
             .unwrap_or_else(|e| panic!("{kind:?} share with a guest's line: {e}"));
-        let life = SharedLife {
-            failed_end: Some(Pick(0)),
-            ..life
-        };
-        rt.block_on(keeps_the_page(life, &tally))
-            .unwrap_or_else(|e| panic!("{kind:?} share whose first end failed: {e}"));
+        for cause in FailedEnd::ALL {
+            let life = SharedLife {
+                failed_end: Some((Pick(0), cause)),
+                ..life.clone()
+            };
+            rt.block_on(keeps_the_page(life, &tally))
+                .unwrap_or_else(|e| {
+                    panic!("{kind:?} share whose first end failed for {cause:?}: {e}")
+                });
+        }
     }
     // The owner drops a property and deletes a line, then ends the share before
     // the rows follow.
