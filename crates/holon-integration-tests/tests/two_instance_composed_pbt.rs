@@ -1612,7 +1612,22 @@ fn the_reverse_leg_reaches_the_owner_under_the_owners_own_audience() {
         two.share_container("holon_tree", "receiver").await;
         two.sync_now(true).await;
 
-        let before = recv.owner_block_ids().await;
+        // A round on the iroh wire exchanges both ways, so only a block that is
+        // younger than the first round can cross in the reverse one.
+        let late = holon_api::EntityUri::parse("block:reverse-leg-late").expect("a URI");
+        let top = holon_api::EntityUri::no_parent().to_string();
+        handle
+            .receiver()
+            .frontend()
+            .expect("the receiver boots the full_headless frontend")
+            .create_page_block(late.as_str(), &top, "Written after the first round")
+            .await;
+        holon_integration_tests::pbt::composed::wide_e2e::converge_handle(
+            handle.receiver(),
+            PAIR_SETTLE,
+        )
+        .await;
+        assert!(!recv.owner_block_ids().await.contains(&late));
         let witness = two.sync_now(false).await;
         holon_integration_tests::pbt::composed::wide_e2e::converge_handle(
             handle.owner(),
@@ -1637,11 +1652,8 @@ fn the_reverse_leg_reaches_the_owner_under_the_owners_own_audience() {
         );
         let after = recv.owner_block_ids().await;
         assert!(
-            after.len() > before.len(),
-            "the owner's store did not grow across the reverse round ({} -> {}) — the \
-             receiver-authored state never landed",
-            before.len(),
-            after.len()
+            after.contains(&late),
+            "the receiver's `{late}` is not in the owner's store after the reverse round"
         );
     });
 }

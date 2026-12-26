@@ -406,7 +406,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `iroh-init-drain-recv-stream`
 - `iroh-nat-traversal-address-set`
 - `iroh-proptest-fork-parent-aborted-before-first-case-load`
-- `iroh-reverse-leg-imports-nothing-at-owner`
 - `join-then-stale-second-join`
 - `journal-feed-main-panel-still-loading`
 - `journals-sibling-order-after-paste-copy`
