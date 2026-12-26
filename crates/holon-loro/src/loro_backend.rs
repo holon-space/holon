@@ -3007,8 +3007,8 @@ impl LoroBackend {
         let Some(store) = self.shared_trees.as_ref() else {
             return Ok(None);
         };
-        // ALLOW(loro_doc_escape): the hold reads the address of the document.
         #[cfg(test)]
+        // ALLOW(loro_doc_escape): the hold is keyed by the document.
         crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc.doc());
         // ALLOW(entity_uri_from_raw): backend string-id resolve surface
         // (accepts both id formats)
@@ -5806,8 +5806,8 @@ impl CoreOperations for LoroBackend {
             // device's block set even though it is outside the replication set.
             result.extend(self.layout_blocks(&traversal)?);
 
-            // ALLOW(loro_doc_escape): the hold is keyed by the document.
             #[cfg(test)]
+            // ALLOW(loro_doc_escape): the hold is keyed by the document.
             crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc.doc());
             // Follow mount nodes into shared trees
             if let Some(store) = &shared_trees {

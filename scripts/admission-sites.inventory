@@ -23,7 +23,8 @@
 5 crates/holon-frontend/src/user_driver.rs entry
 1 crates/holon-loro-wiring/src/device_joins.rs below
 1 crates/holon-loro-wiring/src/event_infra_module.rs below
-5 crates/holon-loro/src/loro_share_backend.rs below
+3 crates/holon-loro/src/loro_share_backend.rs below
+1 crates/holon-loro/src/loro_share_backend/owner_unshare.rs below
 1 crates/holon-mcp-client/src/mcp_provider.rs below
 1 crates/holon/src/api/action_watcher.rs entry
 3 crates/holon/src/api/backend_engine.rs entry

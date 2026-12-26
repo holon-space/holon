@@ -1708,8 +1708,8 @@ impl LoroProjection {
         // its lines to the next pass, and again AFTER the SQL snapshot: a share
         // is registered and its doc written before its projection writes a row.
         let sql_rows = self.read_sql_snapshot().await?;
-        // ALLOW(loro_doc_escape): the hold is keyed by the document.
         #[cfg(test)]
+        // ALLOW(loro_doc_escape): the hold is keyed by the document.
         crate::iroh_advertiser::holds::at_share_lookup(&collab.doc());
         share_rows.extend(
             collab.with_read(|doc| registered_share_rows(doc, self.shared_trees.as_deref()))?,

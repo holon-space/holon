@@ -7,6 +7,7 @@ use anyhow::Result;
 use anyhow::bail;
 use holon_api::EntityUri;
 use holon_api::InlineMark;
+use holon_api::identity_minting::MintedId;
 use loro::Container;
 use loro::LoroDoc;
 use loro::LoroMap;
@@ -52,8 +53,11 @@ pub fn copy_subtrees(
     index: usize,
 ) -> Result<Option<TreeID>> {
     let lines = read_lines(source, roots)?;
+    // ALLOW(loro_doc_escape): the document of an open write batch, not a handle
+    // that leaves its lock.
+    let target = target.doc();
     for line in &lines {
-        if crate::stable_id_index::lookup(target.doc(), &line.id).is_some() {
+        if crate::stable_id_index::lookup(target, &line.id).is_some() {
             bail!(
                 "block {} is already in the document that takes the copy",
                 EntityUri::block(&line.id)
@@ -61,14 +65,14 @@ pub fn copy_subtrees(
         }
     }
 
-    let tree = target.doc().get_tree(TREE_NAME);
+    let tree = target.get_tree(TREE_NAME);
     let mut nodes: Vec<TreeID> = Vec::with_capacity(lines.len());
     for line in lines {
         let node = match line.parent {
             None => tree.create_at(parent, index)?,
             Some(parent) => tree.create(nodes[parent])?,
         };
-        crate::stable_id_index::write_stable_id(target.doc(), node, &line.id)?;
+        crate::stable_id_index::write_stable_id(target, node, &line.id)?;
         write_map(&tree.get_meta(node)?, line.meta)
             .with_context(|| format!("copy block {}", line.id))?;
         nodes.push(node);
@@ -99,7 +103,7 @@ fn read_lines(source: &LoroDoc, roots: &[TreeID]) -> Result<Vec<CopiedLine>> {
             }
         }
         if !ids.insert(id.clone()) {
-            id = uuid::Uuid::new_v4().to_string();
+            id = MintedId::random().as_entity_uri().id().to_string();
         }
         let own = Some(lines.len());
         nodes.extend(

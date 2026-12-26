@@ -3340,9 +3340,13 @@ impl LoroShareBackend {
         #[cfg(test)]
         self.hold_before(UnshareStep::TakeLines).await;
         let kept = if failures.is_empty() {
-            self.take_lines_home(&collab, mount, &info, &shared)
-                .map_err(|e| failures.push(format!("{e:#}")))
-                .ok()
+            match self.take_lines_home(&collab, mount, &info, &shared) {
+                Ok(kept) => Some(kept),
+                Err(e) => {
+                    failures.push(format!("{e:#}"));
+                    None
+                }
+            }
         } else {
             None
         };
