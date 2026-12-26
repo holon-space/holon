@@ -1102,12 +1102,35 @@ fn update_text_field(
     })
 }
 
+fn holds_source(meta: &loro::LoroMap) -> bool {
+    let content_type: ContentType = meta
+        .get_typed(CONTENT_TYPE, |val| val.as_string().map(|s| s.to_string()))
+        .unwrap_or_else(|| "text".to_string())
+        .parse()
+        .expect("Invalid content_type");
+    content_type == ContentType::Source
+}
+
+fn refuse_marks_on_source(
+    meta: &loro::LoroMap,
+    marks: &[holon_api::MarkSpan],
+) -> anyhow::Result<()> {
+    if holds_source(meta) && !marks.is_empty() {
+        anyhow::bail!("source blocks cannot carry inline marks");
+    }
+    Ok(())
+}
+
 fn write_marked_text(
     doc: &loro::LoroDoc,
     meta: &loro::LoroMap,
     new_text: &str,
     marks: &[holon_api::MarkSpan],
 ) -> anyhow::Result<()> {
+    refuse_marks_on_source(meta, marks)?;
+    if holds_source(meta) {
+        return update_text_field(doc, meta, SOURCE_CODE, new_text);
+    }
     update_text_field(doc, meta, CONTENT_RAW, new_text)?;
 
     // Re-apply marks. First clear every known mark key over the
@@ -3996,6 +4019,8 @@ impl LoroBackend {
         write_doc
             .with_write(WriteOrigin::BlockOps, |doc| {
                 let tree = doc.get_tree(TREE_NAME);
+                let meta = tree.get_meta(target_node)?;
+                refuse_marks_on_source(&meta, marks)?;
                 match &step {
                     Other::Put(request, predecessor) => {
                         let (_, node) = write_new_node(doc, &tree, request, now)?;
@@ -4024,7 +4049,6 @@ impl LoroBackend {
                         crate::deleted_container_purge::purge_roots(doc, &roots)?;
                     }
                 }
-                let meta = tree.get_meta(target_node)?;
                 write_marked_text(doc, &meta, text, marks)?;
                 meta.insert("updated_at", loro::LoroValue::from(now))?;
                 doc.commit();
@@ -4092,24 +4116,6 @@ impl LoroBackend {
             .with_write(WriteOrigin::BlockOps, |doc| {
                 let tree = doc.get_tree(TREE_NAME);
                 let meta = tree.get_meta(tree_id)?;
-
-                let content_type: ContentType = meta
-                    .get_typed(CONTENT_TYPE, |val| val.as_string().map(|s| s.to_string()))
-                    .unwrap_or_else(|| "text".to_string())
-                    .parse()
-                    .expect("Invalid content_type");
-                if content_type == ContentType::Source {
-                    if !marks_owned.is_empty() {
-                        return Err(anyhow::anyhow!(
-                            "update_block_marked: source blocks cannot carry inline marks"
-                        ));
-                    }
-                    update_text_field(doc, &meta, SOURCE_CODE, new_text)?;
-                    meta.insert("updated_at", loro::LoroValue::from(self.now_millis()))?;
-                    doc.commit();
-                    return Ok(());
-                }
-
                 write_marked_text(doc, &meta, new_text, &marks_owned)?;
                 meta.insert("updated_at", loro::LoroValue::from(self.now_millis()))?;
                 doc.commit();
