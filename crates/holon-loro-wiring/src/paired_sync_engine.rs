@@ -143,6 +143,8 @@ impl IrohPairedSync {
             swapping: pairing_swap::read_marker(dir)?.is_some(),
         };
         let this = Self {
+            // ALLOW(loro_doc_escape): the iroh transport of a round takes the
+            // raw document.
             doc: store.get_doc(DocScope::Global).await?.doc(),
             versions: store.peer_versions()?,
             roster: Arc::new(Mutex::new(devices.roster(ROOT_CONTAINER_ID))),
@@ -350,6 +352,8 @@ pub(crate) async fn run_session(
     let engine = Arc::new(engine);
     let net = Arc::new(PairedSyncNet::start(
         engine.clone(),
+        // ALLOW(loro_doc_escape): the net registers a subscription for local
+        // commits.
         engine.doc(),
         bus,
         clock,
