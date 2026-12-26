@@ -219,7 +219,14 @@ pub struct UiConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(clap::Args))]
 pub struct HooksConfig {
-    /// Shell command to run after writing an org file
+    /// Shell command that Holon runs in the vault folder after it writes or
+    /// removes a file. One run at a time: writes during a run are followed by
+    /// one more run. HOLON_FILES holds the paths of all writes since the start
+    /// of the last run, one per line, and HOLON_FILE the newest one. Very many
+    /// paths are split over several runs, one after the other, and HOLON_FILE
+    /// is then the newest path of its own part. Holon cannot wait for a
+    /// command, such as `jj`, that you or another program starts by hand in the
+    /// same repository at the same moment.
     #[cfg_attr(
         not(target_arch = "wasm32"),
         arg(long = "hooks-post-org-write", env = "HOLON_HOOKS_POST_ORG_WRITE")

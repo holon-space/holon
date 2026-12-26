@@ -37,6 +37,7 @@ use holon_api::SnapshotBlock;
 use holon_api::Value;
 use holon_api::block::Block;
 use holon_api::capability::Consolidator;
+use holon_api::content_canonical::compared_text;
 use holon_conditions::HolonChange;
 use holon_core::CanonicalPath;
 use holon_core::DownstreamProjection;
@@ -64,6 +65,7 @@ use crate::fs_port::SlotText;
 use crate::fs_port::StampedRead;
 use crate::fs_port::WriteBack;
 use crate::ingest_progress;
+use crate::post_write_command::PostWriteCommand;
 use crate::sync_ports::AliasRegistrar;
 use crate::sync_ports::BlockMatchStrategy;
 use crate::sync_ports::BlockReader;
@@ -84,6 +86,8 @@ use crate::vault_path::PathCollisionKey;
 use crate::vault_path::VaultPath;
 use crate::vault_path::why_two_files_name_one_page;
 
+#[cfg(all(test, unix))]
+mod post_write_command_tests;
 mod writeback;
 
 /// Bump when the org renderer changes in a way that alters the canonical
@@ -99,7 +103,10 @@ mod writeback;
 /// re-ingest re-stamps each hash under the new version, so only the first boot
 /// after the bump pays for it, and paired devices converge because each
 /// re-derives from the same authored letters.
-pub const RENDERER_VERSION: &str = "2";
+///
+/// `3` reads each page's file-level drawer into the store: a row without it
+/// makes the next write-back delete those lines from the file.
+pub const RENDERER_VERSION: &str = "3";
 
 /// One block's membership change in a document, as the `home_by` combinator
 /// derived it from the CDC block feed.
@@ -1007,8 +1014,8 @@ pub struct FileSyncController {
     /// documents may not be written.
     read_only_docs: Option<Arc<ReadOnlyDocuments>>,
 
-    /// Shell command to run after each org file write (from holon.toml).
-    post_write_hook: Option<String>,
+    /// The user's command after each file write (from holon.toml).
+    post_write_command: Option<PostWriteCommand>,
 
     /// Binary image data provider (Loro-backed). Used to materialize image
     /// files to disk on render and ingest them from disk on parse.
@@ -1446,7 +1453,7 @@ impl FileSyncController {
             alias_registrar: None,
             doc_home: DocHomes::default(),
             read_only_docs: None,
-            post_write_hook: None,
+            post_write_command: None,
             image_data: None,
             formats,
             ordering,
@@ -2003,8 +2010,8 @@ impl FileSyncController {
         self
     }
 
-    pub fn with_post_write_hook(mut self, cmd: String) -> Self {
-        self.post_write_hook = Some(cmd);
+    pub fn with_post_write_command(mut self, command: PostWriteCommand) -> Self {
+        self.post_write_command = Some(command);
         self
     }
 
@@ -2300,15 +2307,33 @@ impl FileSyncController {
     /// re-seed pass; the hash is then re-stamped under the new tag, so only
     /// the first boot after a flip pays the full parse.
     pub fn projection_hash(&self, disk_bytes: &str) -> String {
+        self.projection_hash_of(RENDERER_VERSION, disk_bytes)
+    }
+
+    fn projection_hash_of(&self, version: &str, disk_bytes: &str) -> String {
         use sha2::Digest;
         use sha2::Sha256;
         let mut hasher = Sha256::new();
-        hasher.update(RENDERER_VERSION.as_bytes());
+        hasher.update(version.as_bytes());
         hasher.update(b"\0");
         hasher.update(format!("{:?}", self.ordering.consolidator()).as_bytes());
         hasher.update(b"\0");
         hasher.update(disk_bytes.as_bytes());
         hex::encode(hasher.finalize())
+    }
+
+    /// Whether `text` is what the `file` row of `canonical` recorded, under
+    /// this renderer version or an older one.
+    fn is_recorded_text(&self, canonical: &CanonicalPath, text: &str) -> bool {
+        let current: u32 = RENDERER_VERSION
+            .parse()
+            .expect("the renderer version is a number");
+        self.last_projection_hash
+            .get(canonical)
+            .is_some_and(|recorded| {
+                (1..=current)
+                    .any(|version| *recorded == self.projection_hash_of(&version.to_string(), text))
+            })
     }
 
     /// Cold-boot fast-path guard: is this file's content present in EVERY
@@ -5419,7 +5444,7 @@ impl FileSyncController {
             self.released = released;
             for adopter in adopters {
                 let adopter_path = adopter.as_path_buf().clone();
-                match Box::pin(self.ingest_file(&adopter_path)).await {
+                match self.ingest_file(&adopter_path).await {
                     Ok(IngestOutcome::Ingested) => {
                         self.settle_ingest(&adopter, &IngestOutcome::Ingested)
                             .await?
@@ -6166,6 +6191,30 @@ impl FileSyncController {
         Ok(())
     }
 
+    /// What the store and `path` hold: their blocks, and the page itself where
+    /// the file has another one and the stored one is more than a name.
+    fn texts_of_both(
+        &self,
+        path: &Path,
+        page: &Block,
+        page_of_file: Option<&Block>,
+        stored: &[Block],
+        parsed: &[Block],
+    ) -> Result<(Vec<Block>, Vec<Block>)> {
+        let mut in_store = stored.to_vec();
+        in_store.retain(|block| block.id != page.id);
+        let mut in_file = parsed.to_vec();
+        if let Some(page_of_file) = page_of_file {
+            let name_only = Block::new_text(page.id.clone(), page.parent_id.clone(), page.title());
+            let text_of = |page: &Block| self.text_without_id(path, &page.id, page);
+            if text_of(&self.in_file_terms(path, &page.id, page)?)? != text_of(&name_only)? {
+                in_store.insert(0, page.clone());
+                in_file.push(as_page(page_of_file.clone(), page));
+            }
+        }
+        Ok((in_store, in_file))
+    }
+
     /// Save the version of `page` in the store as a conflict copy, and
     /// disclose it, when `known`, the blocks that `path` holds or held, lack a
     /// text of `stored`.
@@ -6182,7 +6231,7 @@ impl FileSyncController {
             .map(text_of)
             .collect::<Result<HashSet<String>>>()?;
         let mut unheld: HashMap<EntityUri, (String, String)> = HashMap::new();
-        for block in stored.iter().filter(|block| block.id != page.id) {
+        for block in stored {
             let text = text_of(&self.in_file_terms(path, &page.id, block)?)?;
             if !held.contains(&text) {
                 unheld.insert(block.id.clone(), (text, format!("{:?}", block.content)));
@@ -6200,7 +6249,8 @@ impl FileSyncController {
                 )
                 .with_context(|| format!("parse the bundled asset {}", asset.display()))?;
             if seed.document.id == page.id {
-                for block in &seed.blocks {
+                let shipped_page = as_page(seed.document, page);
+                for block in seed.blocks.iter().chain([&shipped_page]) {
                     let shipped = text_of(block)?;
                     unheld.retain(|_, (text, _)| *text != shipped);
                 }
@@ -6301,9 +6351,11 @@ impl FileSyncController {
                     continue;
                 }
             };
+            let copied_page = as_page(parsed.document, page);
             let held = parsed
                 .blocks
                 .iter()
+                .chain([&copied_page])
                 .map(|block| self.text_without_id(path, &page.id, block))
                 .collect::<Result<HashSet<String>>>()?;
             if texts.iter().all(|text| held.contains(*text)) {
@@ -6314,15 +6366,31 @@ impl FileSyncController {
     }
 
     /// `block` alone as the format writes it, without its id: a headline that
-    /// has none gets a new one at each parse.
+    /// has none gets a new one at each parse. The page `doc` comes without its
+    /// layout, which a page that no file was read into does not have.
     fn text_without_id(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<String> {
         let mut block = block.clone();
-        block.id = EntityUri::block("any");
+        let MarkedText { text, marks } = compared(&block);
+        block.content = text;
+        block.marks = (!marks.is_empty()).then_some(marks);
+        if block.id == *doc {
+            block.properties.retain(|key, _| !key.starts_with('_'));
+        } else {
+            block.id = EntityUri::block("any");
+        }
         self.block_file_text(path, doc, &block)
     }
 
-    /// `block` alone, as the format writes it into `path`.
+    /// `block` alone, as the format writes it into `path`; the page `doc`
+    /// itself is the part of the file above the first headline.
     fn block_file_text(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<String> {
+        if block.id == *doc {
+            return Ok(self
+                .adapter(path)?
+                .render_document(block, &[], path, doc)
+                .with_context(|| format!("render page {doc} as {} writes it", path.display()))?
+                .text);
+        }
         let mut alone = block.clone();
         alone.parent_id = doc.clone();
         Ok(self
@@ -6362,10 +6430,7 @@ impl FileSyncController {
         old: &HashMap<EntityUri, Block>,
     ) -> Result<HashMap<EntityUri, Vec<EntityUri>>> {
         let canonical = CanonicalPath::new(path);
-        let base_text = match self.last_projection.get(&canonical) {
-            Some(last) if !last.is_empty() => last.clone(),
-            _ => self.booted_base_for(&canonical, rel_path).await,
-        };
+        let base_text = self.base_text(&canonical, rel_path).await;
         let mut order: HashMap<EntityUri, Vec<EntityUri>> = HashMap::new();
         if base_text.is_empty() {
             return Ok(order);
@@ -6485,13 +6550,114 @@ impl FileSyncController {
         Ok(())
     }
 
+    /// The text of the merge base of `path`; empty when there is none.
+    async fn base_text(&self, canonical: &CanonicalPath, rel_path: &Path) -> String {
+        match self.last_projection.get(canonical) {
+            Some(last) if !last.is_empty() => last.clone(),
+            _ => self.booted_base_for(canonical, rel_path).await,
+        }
+    }
+
+    /// The page row to store for a file whose own is `disk`: each side's change
+    /// since the base, or `None` where Holon changed nothing or no base says
+    /// so. `landed` is Holon's text that may be in the file beside the base.
+    async fn merge_page(
+        &self,
+        path: &Path,
+        rel_path: &Path,
+        disk: &Block,
+        store: &Block,
+        landed: Option<&str>,
+    ) -> Result<Option<MergedPage>> {
+        let base_text = self.base_text(&CanonicalPath::new(path), rel_path).await;
+        if base_text.is_empty() {
+            return Ok(None);
+        }
+        let format = self.adapter(path)?;
+        let page_of = |text: &str| -> Result<Block> {
+            let parsed = format
+                .parse(path, text, &EntityUri::no_parent(), &self.root_dir)
+                .with_context(|| format!("parse the page of the base of {}", path.display()))?;
+            Ok(as_page(parsed.document, store))
+        };
+        let doc = &store.id;
+        let disk = as_page(disk.clone(), store);
+        let mut base = page_of(&base_text)?;
+        let mut text_merge = self.text_merge.as_deref();
+        if let Some(landed) = landed.map(page_of).transpose()? {
+            if block_differs(format.as_ref(), &disk, &base)
+                && block_differs(format.as_ref(), &landed, &base)
+            {
+                let [of_base, of_landed, of_disk] =
+                    [&base, &landed, &disk].map(|page| compared(page).text);
+                let from_landed = made_from_landed(&of_base, &of_landed, &of_disk);
+                if !block_differs(format.as_ref(), &disk, &landed) || from_landed == Some(true) {
+                    base = landed;
+                } else if from_landed.is_none() && of_landed != of_base {
+                    // A text merge from the wrong one of the two applies
+                    // Holon's change twice.
+                    text_merge = None;
+                }
+            }
+        }
+        // A field that the store lacks is unknown there, not deleted.
+        let mut known = store.clone();
+        for (key, value) in &base.properties {
+            if !key.starts_with('_') && !known.properties.contains_key(key) {
+                known.properties.insert(key.clone(), value.clone());
+            }
+        }
+        let before = self.in_file_terms(path, doc, &base)?;
+        let held = self.in_file_terms(path, doc, &known)?;
+        let positional = format.positional_property_keys();
+        if !fields_differ(&before, &held, positional) {
+            return Ok(None);
+        }
+        let (mut row, mut conflicts) = merge_adopted(
+            Some(&before),
+            &self.in_file_terms(path, doc, &disk)?,
+            &held,
+            positional,
+            text_merge,
+            OnConflict::TakeStore,
+        )
+        .with_context(|| format!("merge page {doc} of {} with the store", path.display()))?;
+        // The layout of a page rendered alone is not that of its file.
+        let changed = layout_updates(&disk, &base);
+        row.properties.retain(|key, _| !key.starts_with('_'));
+        for (side, from_file) in [(&disk, true), (store, false)] {
+            for (key, value) in &side.properties {
+                if key.starts_with('_') && (from_file || !changed.contains_key(key.as_str())) {
+                    row.properties.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        conflicts.extend(
+            format
+                .merge_page_carriers(&base, &disk, store, &mut row)
+                .with_context(|| format!("merge the head of page {doc} of {}", path.display()))?,
+        );
+        Ok(Some(MergedPage {
+            row,
+            disk,
+            conflicts,
+        }))
+    }
+
     /// `block` as the format writes and re-reads it, so a field the file
     /// cannot carry never reads as an edit.
     fn in_file_terms(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<Block> {
         let text = self.block_file_text(path, doc, block)?;
-        self.adapter(path)?
+        let parsed = self
+            .adapter(path)?
             .parse(path, &text, &EntityUri::no_parent(), &self.root_dir)
-            .with_context(|| format!("re-read block {} as {} writes it", block.id, path.display()))?
+            .with_context(|| {
+                format!("re-read block {} as {} writes it", block.id, path.display())
+            })?;
+        if block.id == *doc {
+            return Ok(as_page(parsed.document, block));
+        }
+        parsed
             .blocks
             .into_iter()
             .find(|b| b.id == block.id)
@@ -7110,6 +7276,11 @@ impl FileSyncController {
     /// ops.
     #[tracing::instrument(skip(self), name = "org.ingest_file", fields(path = %path.display()))]
     async fn ingest_file(&mut self, path: &Path) -> Result<IngestOutcome> {
+        // Boxed: inline, the state of the body overflows a 2 MiB test thread.
+        Box::pin(self.ingest_file_body(path)).await
+    }
+
+    async fn ingest_file_body(&mut self, path: &Path) -> Result<IngestOutcome> {
         // Model.md invariant 11: skip (only) a byte-syncer conflict artifact
         // that appears at runtime — ingesting it would create a duplicate-ID
         // document. Disclosed, never silent; normal files are unaffected.
@@ -7357,6 +7528,14 @@ impl FileSyncController {
                             registrar.register_alias(root, path).await;
                         }
                         self.trace_mount_step("Boot", path).await?;
+                        // The store was at the bytes of this hash, so they are
+                        // the base, also of an edit that no write began.
+                        if !self.booted_base_hash.contains_key(&canonical)
+                            && !self.is_read_only_path(path)
+                        {
+                            self.record_missing_base(&canonical, &disk_hash, &disk_content)
+                                .await?;
+                        }
                         self.last_projection.insert(canonical.clone(), disk_content);
                         return Ok(IngestOutcome::Ingested);
                     }
@@ -7728,7 +7907,14 @@ impl FileSyncController {
         // taken the path since: then its base and hash say nothing here.
         let recorded = self.last_projection_doc.get(&canonical).cloned();
         let row_of_other_page = recorded.as_ref().is_some_and(|doc| *doc != document_uri);
-        let recorded_file_of_page = recorded.as_ref() == Some(&document_uri);
+        // Such a row says that the store was at the bytes of this file, so
+        // Holon has no text that the file never had.
+        let store_was_at_file = recorded.as_ref() == Some(&document_uri)
+            && self.last_projection_hash.contains_key(&canonical);
+        // A page that this read made has no text of Holon.
+        let page_differs = !doc_was_created
+            && ingest_adapter.write_tier() != WriteTier::ReadOnly
+            && ingest_adapter.sync_document_metadata(&new_parse.document, &mut document.clone());
         self.note_doc_home(&document_uri, path, membership)?;
         // Until the stored texts are safe this is not the page's recorded
         // file: the next try would overrule them without a copy.
@@ -7829,12 +8015,19 @@ impl FileSyncController {
                             path.display()
                         )
                     })?;
-                // Without a base no one can tell whether the user wrote a text
-                // in Holon or took it out of the file. A read-only file has no
-                // renderer to keep it with.
-                if !recorded_file_of_page && !self.is_read_only_path(path) {
-                    self.keep_unheld_texts(path, &document, &stored, &new_parse.blocks)
-                        .await?;
+                // Else no one can tell whether the user wrote a text in Holon
+                // or took it out of the file. A read-only file has no renderer
+                // to keep it with.
+                if !store_was_at_file && !self.is_read_only_path(path) {
+                    let page_of_file = page_differs.then_some(&new_parse.document);
+                    let (in_store, in_file) = self.texts_of_both(
+                        path,
+                        &document,
+                        page_of_file,
+                        &stored,
+                        &new_parse.blocks,
+                    )?;
+                    Box::pin(self.keep_unheld_texts(path, &document, &in_store, &in_file)).await?;
                 }
                 stored.into_iter().map(|b| (b.id.clone(), b)).collect()
             } else {
@@ -7899,16 +8092,33 @@ impl FileSyncController {
         // diff meets it as new once the copy resolves.
         let old_blocks = without_subtrees(old_blocks, &self.copies_held_by(&canonical));
 
-        // The ingest contract for document metadata: the adapter's parsed
-        // document title and property bag reach the persisted document block,
-        // on this ingest and every re-ingest. `sync_document_metadata`'s
-        // default IS that contract (`holon_core::apply_document_metadata`);
-        // org overrides it to route the same two things through its header and
-        // file-level drawer.
+        // The ingest contract for document metadata: the title and property
+        // bag of the file's page, merged with what Holon changed since the
+        // base, reach the persisted document block on every ingest.
+        // `sync_document_metadata`'s default IS that contract
+        // (`holon_core::apply_document_metadata`); org overrides it to route
+        // the same two things through its header and file-level drawer.
         let mut doc = document;
         let stored_title = doc.properties.get(holon_core::DOCUMENT_TITLE_KEY).cloned();
         let mut title_refused = false;
-        if ingest_adapter.sync_document_metadata(&new_parse.document, &mut doc) {
+        // Boxed: the stack frame of this function is at its limit.
+        let merged_page = if page_differs && !row_of_other_page {
+            Box::pin(self.merge_page(
+                path,
+                rel_path,
+                &new_parse.document,
+                &doc,
+                maybe_landed.as_deref(),
+            ))
+            .await?
+            .map(Box::new)
+        } else {
+            None
+        };
+        let page_to_store = merged_page
+            .as_ref()
+            .map_or(&new_parse.document, |page| &page.row);
+        if ingest_adapter.sync_document_metadata(page_to_store, &mut doc) {
             // A block share's container title is this device's own: an
             // edit of it is refused, and the render writes it back below.
             if mount == MountBase::Ingest(crate::sync_ports::MountKind::BlockShare)
@@ -7983,7 +8193,8 @@ impl FileSyncController {
                     path.display(),
                     holder.as_path_buf().display(),
                 );
-                let outcome = Box::pin(self.ingest_file(holder.as_path_buf()))
+                let outcome = self
+                    .ingest_file(holder.as_path_buf())
                     .await
                     .with_context(|| {
                         format!(
@@ -8100,7 +8311,7 @@ impl FileSyncController {
                         id: b.id.clone(),
                         parent: b.parent_id.clone(),
                         seq,
-                        content: b.content.clone(),
+                        content: compared(b).text,
                     }
                 })
                 .collect();
@@ -8118,7 +8329,7 @@ impl FileSyncController {
                     } else {
                         b.parent_id.clone()
                     },
-                    content: b.content.clone(),
+                    content: compared(b).text,
                     minted: minted.contains(b.id.id()),
                 })
                 .collect();
@@ -8731,7 +8942,7 @@ impl FileSyncController {
         // Set when the store keeps a change made in Holon that this file does
         // not hold, so the file must be written even when nothing structural
         // changed.
-        let mut keeps_holon_change = false;
+        let mut keeps_holon_change = merged_page.is_some();
         let mut created_ids: Vec<String> = Vec::new();
         let mut updated_via_conflict_ids: Vec<String> = Vec::new();
 
@@ -9228,8 +9439,10 @@ impl FileSyncController {
             }
             if let Some(old_block) = old_blocks.get(id) {
                 let file_text = marked_text(new_block);
-                let file_changed_text = file_text != marked_text(old_block);
-                if !file_changed_text && !ingest_adapter.content_differs(old_block, new_block) {
+                let file_changed_text = !same_text(old_block, new_block);
+                if !file_changed_text
+                    && !block_differs(ingest_adapter.as_ref(), old_block, new_block)
+                {
                     continue;
                 }
                 let parent_id = &parents[id];
@@ -9277,8 +9490,8 @@ impl FileSyncController {
                     let before = self.in_file_terms(path, &document_uri, old_block)?;
                     let disk = self.in_file_terms(path, &document_uri, new_block)?;
                     let mut store = self.in_file_terms(path, &document_uri, store_block)?;
-                    let holon_text = marked_text(&store);
-                    if holon_text != marked_text(&before) {
+                    let holon_version = store.clone();
+                    if !same_text(&before, &holon_version) {
                         base_text = marked_text(old_block);
                     }
                     if upstream {
@@ -9325,11 +9538,10 @@ impl FileSyncController {
                         layout(key.as_ref()) || (in_place && positional.contains(&key.as_ref()))
                     }));
                     params = merged_params;
-                    let merged_text = marked_text(&merged);
-                    text = if merged_text == holon_text {
+                    text = if same_text(&merged, &holon_version) {
                         marked_text(store_block)
                     } else {
-                        merged_text
+                        marked_text(&merged)
                     };
                 }
                 if upstream {
@@ -9677,14 +9889,16 @@ impl FileSyncController {
         }
         for (new_block, base, file) in text_merges {
             let id = &new_block.id;
+            let is_source = is_source(new_block) || old_blocks.get(id).is_some_and(is_source);
             let merger = self.text_merge.clone();
             let mut outcome = None;
             self.ordering
                 .merge_content(id, &mut |current| {
-                    let text = merge_text(Some(&base), &file, current, merger.as_deref())?;
+                    let text =
+                        merge_text(Some(&base), &file, current, is_source, merger.as_deref())?;
                     let written = match &text {
                         MergedText::Disk => Some(file.clone()),
-                        MergedText::Merged(merged) => Some(merged.as_str().into()),
+                        MergedText::Merged(merged) => Some(merged.clone()),
                         MergedText::Store | MergedText::Conflict(_) => None,
                     };
                     outcome = Some(text);
@@ -9708,6 +9922,20 @@ impl FileSyncController {
                         .push(field.to_string());
                 }
             }
+        }
+        if let Some(page) = merged_page.filter(|page| !page.conflicts.is_empty()) {
+            let MergedPage {
+                disk, conflicts, ..
+            } = *page;
+            Box::pin(self.disclose_fields_overruled(
+                path,
+                &document_uri,
+                &disk,
+                conflicts,
+                &disk_content,
+                &mut conflict_copy,
+            ))
+            .await?;
         }
         for block in &new_blocks_vec {
             if let Some(fields) = field_conflicts.remove(&block.id) {
@@ -10361,6 +10589,35 @@ impl FileSyncController {
         .await
     }
 
+    /// Record `bytes`, which hash to `hash`, as the base of a file whose row
+    /// has the hash but no base.
+    async fn record_missing_base(
+        &mut self,
+        canonical: &CanonicalPath,
+        hash: &str,
+        bytes: &str,
+    ) -> Result<()> {
+        let path = canonical.as_path_buf();
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is outside the vault {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        let base_hash = self.store_base_or_disclose(rel_path, bytes).await;
+        if base_hash.is_empty() {
+            return Ok(());
+        }
+        let row = EntityUri::file(&rel_path.to_string_lossy());
+        self.block_reader
+            .record_file_hash(&row, hash, &base_hash)
+            .await
+            .with_context(|| format!("record the merge base in the file row {row}"))?;
+        self.booted_base_hash.insert(canonical.clone(), base_hash);
+        Ok(())
+    }
+
     /// Store `projection` as the merge base of `rel_path` and return the hash
     /// its row may record: the empty one when the store failed, which is
     /// disclosed.
@@ -10404,21 +10661,40 @@ impl FileSyncController {
 
     /// The base the previous run left for `canonical`, read from
     /// `.holon/bases/` only now, because this file's bytes no longer hash to
-    /// what its row recorded. Empty when there is none to TRUST — no row hash,
-    /// no sidecar, or a sidecar the row does not vouch for — which is
+    /// what its row recorded. Without one to TRUST — no row hash, no sidecar,
+    /// or a sidecar the row does not vouch for — a file that still has the
+    /// recorded bytes is its own base. Else empty, and a base that is gone is
     /// disclosed, because the ingest then diffs against the store instead.
     async fn booted_base_for(&self, canonical: &CanonicalPath, rel_path: &Path) -> String {
-        let Some(expected) = self.booted_base_hash.get(canonical) else {
-            return String::new();
-        };
-        let row = EntityUri::file(&rel_path.to_string_lossy());
-        let found = self.base_sidecars.get(&row, expected).await;
-        let why = match found {
-            Ok(Some(base)) => return base,
-            Ok(None) => {
-                "the merge base is missing or does not match the hash its row recorded".to_string()
+        let why = match self.booted_base_hash.get(canonical) {
+            Some(expected) => {
+                let row = EntityUri::file(&rel_path.to_string_lossy());
+                let mut base = self.base_sidecars.get(&row, expected).await;
+                // A write that ended stores its text as the base before the row
+                // records it, and a stop can come between.
+                if let (Ok(None), Some(intent)) = (&base, self.undecided_intent(canonical)) {
+                    let hash = crate::base_sidecar::BaseSidecars::hash(intent);
+                    base = self.base_sidecars.get(&row, &hash).await;
+                }
+                match base {
+                    Ok(Some(base)) => return base,
+                    Ok(None) => Some(
+                        "the merge base is missing or does not match the hash its row recorded"
+                            .to_string(),
+                    ),
+                    Err(e) => Some(format!("the merge base could not be read: {e}")),
+                }
             }
-            Err(e) => format!("the merge base could not be read: {e}"),
+            None => None,
+        };
+        // A file that cannot be read here is no base; its ingest reports it.
+        if let Ok(text) = self.fs.read_to_string(canonical.as_path_buf()).await {
+            if self.is_recorded_text(canonical, &text) {
+                return text;
+            }
+        }
+        let Some(why) = why else {
+            return String::new();
         };
         if let Some(disclosure) = &self.writeback_disclosure {
             disclosure.writeback_degraded(&format!(
@@ -11433,13 +11709,12 @@ impl FileSyncController {
                         .owner_deleted = true;
                     for file in files {
                         let path = file.as_path_buf().clone();
-                        let outcome =
-                            Box::pin(self.ingest_file(&path)).await.with_context(|| {
-                                format!(
-                                    "ingest {} to bring back block {id}, deleted in Holon",
-                                    path.display()
-                                )
-                            })?;
+                        let outcome = self.ingest_file(&path).await.with_context(|| {
+                            format!(
+                                "ingest {} to bring back block {id}, deleted in Holon",
+                                path.display()
+                            )
+                        })?;
                         self.settle_ingest(&file, &outcome).await?;
                         if !matches!(outcome, IngestOutcome::Ingested) {
                             tracing::warn!(
@@ -13085,47 +13360,11 @@ impl FileSyncController {
         Ok(target.into_path_buf())
     }
 
-    /// Run the post-org-write hook (fire-and-forget).
+    /// Tell the user's command that Holon wrote or removed `path`.
     fn run_post_write_hook(&self, path: &Path) {
-        let Some(ref cmd) = self.post_write_hook else {
-            return;
-        };
-        let cmd = cmd.clone();
-        let root_dir = self.root_dir.clone();
-        let file_path = path.to_path_buf();
-        tokio::spawn(async move {
-            let result = tokio::process::Command::new("sh")
-                .arg("-l")
-                .arg("-c")
-                .arg(&cmd)
-                .current_dir(&root_dir)
-                .env("HOLON_FILE", &file_path)
-                .output()
-                .await;
-            match result {
-                Ok(output) if output.status.success() => {
-                    info!(
-                        "[FileSyncController] post_write hook succeeded for {}",
-                        file_path.display()
-                    );
-                }
-                Ok(output) => {
-                    tracing::warn!(
-                        "[FileSyncController] post_write hook failed (exit={}) for {}: {}",
-                        output.status,
-                        file_path.display(),
-                        String::from_utf8_lossy(&output.stderr),
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[FileSyncController] post_write hook spawn failed for {}: {}",
-                        file_path.display(),
-                        e,
-                    );
-                }
-            }
-        });
+        if let Some(command) = &self.post_write_command {
+            command.wanted(path);
+        }
     }
 
     /// Fork B B1' / ADR 0025: compute the ungrounded drops a block-driven
@@ -14921,6 +15160,60 @@ struct KeptFromDelete {
     changed: HashSet<EntityUri>,
 }
 
+/// The row of a page that its file and Holon changed since the base.
+struct MergedPage {
+    row: Block,
+    /// The page as the file holds it.
+    disk: Block,
+    /// The fields both sides changed apart: Holon's value is in `row`.
+    conflicts: Vec<String>,
+}
+
+/// `parsed`, the document of a file, as the stored `page`: the id and the
+/// first line are the store's, because neither is text of the file's page.
+fn as_page(mut parsed: Block, page: &Block) -> Block {
+    let body = parsed.content.split_once('\n').map(|(_, body)| body);
+    parsed.content = match body {
+        Some(body) => format!("{}\n{body}", page.title()),
+        None => page.title(),
+    };
+    parsed.id = page.id.clone();
+    parsed
+}
+
+/// Whether an editor made `disk` from `landed` and not from `base`, by the
+/// lines that only one of the two has; `None` where those lines do not agree.
+fn made_from_landed(base: &str, landed: &str, disk: &str) -> Option<bool> {
+    let [base, landed, disk] = [base, landed, disk].map(|t| t.lines().collect::<HashSet<_>>());
+    let of_landed = landed.difference(&base).map(|line| disk.contains(line));
+    let of_base = base.difference(&landed).map(|line| !disk.contains(line));
+    let mut votes = of_landed.chain(of_base);
+    let first = votes.next()?;
+    votes.all(|vote| vote == first).then_some(first)
+}
+
+/// The `_`-prefixed layout of `file` that `store` does not hold as it stands
+/// there, with the removal of what `file` does not have.
+fn layout_updates(file: &Block, store: &Block) -> holon_api::StorageEntity {
+    let layout = |block: &Block| -> std::collections::BTreeMap<String, Value> {
+        block
+            .properties
+            .iter()
+            .filter(|(key, _)| key.starts_with('_') && *key != ROUTING_DOC_URI_KEY)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    let (file, store) = (layout(file), layout(store));
+    file.keys()
+        .chain(store.keys())
+        .filter(|key| file.get(*key) != store.get(*key))
+        .map(|key| {
+            let value = file.get(key).cloned().unwrap_or(Value::REMOVED);
+            (key.as_str().into(), value)
+        })
+        .collect()
+}
+
 fn marked_text(block: &Block) -> MarkedText {
     let mut marks = block.marks.clone().unwrap_or_default();
     holon_api::canonicalize_marks(&mut marks);
@@ -14930,12 +15223,39 @@ fn marked_text(block: &Block) -> MarkedText {
     }
 }
 
+fn is_source(block: &Block) -> bool {
+    block.content_type == holon_api::ContentType::Source
+}
+
+/// The text of `block` in the one form in which base, file, row and live text
+/// are compared.
+fn compared(block: &Block) -> MarkedText {
+    compared_text(&marked_text(block), is_source(block))
+}
+
+fn same_text(a: &Block, b: &Block) -> bool {
+    let is_source = is_source(a) || is_source(b);
+    compared_text(&marked_text(a), is_source) == compared_text(&marked_text(b), is_source)
+}
+
+/// Whether the format finds a change between two versions of a block that is
+/// more than the blanks [`same_text`] passes over.
+fn block_differs(format: &dyn FileFormatAdapter, a: &Block, b: &Block) -> bool {
+    format.content_differs(a, b)
+        && (!same_text(a, b) || {
+            let mut b = b.clone();
+            b.content = a.content.clone();
+            b.marks = a.marks.clone();
+            format.content_differs(a, &b)
+        })
+}
+
 /// What a merge makes of one block's text with its marks.
 #[derive(Debug, PartialEq)]
 enum MergedText {
     Disk,
     Store,
-    Merged(String),
+    Merged(MarkedText),
     /// Both sides changed it apart. Names the field for the user.
     Conflict(&'static str),
 }
@@ -14943,31 +15263,65 @@ enum MergedText {
 /// The 3-way rule for a block's text. Its marks index into it, so the two are
 /// one field, and only text without marks is merged: merged text matches
 /// neither side's marks. `base` is the text both sides last agreed on, never
-/// the store's current text; without it the two must agree.
+/// the store's current text; without it the two must agree. A side that differs
+/// only in the blanks [`compared_text`] drops did not change; such a blank in
+/// the store can be one that a person just typed, so it stays where the merger
+/// can place it.
 fn merge_text(
     base: Option<&MarkedText>,
     disk: &MarkedText,
     store: &MarkedText,
+    is_source: bool,
     merger: Option<&dyn ThreeWayTextMerge>,
 ) -> Result<MergedText> {
-    if base == Some(disk) {
+    let [disk_form, store_form] = [disk, store].map(|text| compared_text(text, is_source));
+    let base_form = base.map(|base| compared_text(base, is_source));
+    if base_form.as_ref() == Some(&disk_form) {
         return Ok(MergedText::Store);
     }
-    if base == Some(store) || disk == store {
+    if disk == store {
         return Ok(MergedText::Disk);
     }
-    let (Some(base), Some(merger)) = (base, merger) else {
+    let marked = [Some(disk), Some(store), base]
+        .iter()
+        .flatten()
+        .any(|t| !t.marks.is_empty());
+    if base_form.as_ref() == Some(&store_form) {
+        let holds_blank = base != Some(store) && store.text != store_form.text;
+        if holds_blank && marked {
+            return Ok(with_typed_end(base, disk, store, &store_form));
+        }
+        return Ok(match merger.filter(|_| holds_blank) {
+            // Over the form, so the merger only adds the blanks of the store.
+            // The raw base can end with a blank that the store cut.
+            Some(merger) => match merger
+                .merge_text(&store_form.text, &disk.text, &store.text)
+                .context("merge of the file's text with a blank in Holon's")?
+            {
+                TextMergeOutcome::Merged(text) => MergedText::Merged(text.as_str().into()),
+                TextMergeOutcome::TooLarge | TextMergeOutcome::Conflict => MergedText::Disk,
+            },
+            None => MergedText::Disk,
+        });
+    }
+    // The live text can hold a blank that a person just typed.
+    if disk_form == store_form {
+        return Ok(MergedText::Store);
+    }
+    let (Some(base), Some(merger)) = (base_form, merger) else {
         return Ok(MergedText::Conflict("text"));
     };
-    if [base, disk, store].iter().any(|t| !t.marks.is_empty()) {
+    if marked {
         return Ok(MergedText::Conflict("text with its formatting"));
     }
     Ok(
         match merger
-            .merge_text(&base.text, &disk.text, &store.text)
+            // A blank that only the store dropped would read as its deletion,
+            // and join the word the file adds behind it.
+            .merge_text(&base.text, &disk_form.text, &store.text)
             .context("3-way merge of the file's text with Holon's")?
         {
-            TextMergeOutcome::Merged(text) => MergedText::Merged(text),
+            TextMergeOutcome::Merged(text) => MergedText::Merged(text.as_str().into()),
             TextMergeOutcome::TooLarge => {
                 MergedText::Conflict("text (the two edits are too large to merge)")
             }
@@ -14976,6 +15330,36 @@ fn merge_text(
             }
         },
     )
+}
+
+/// The file's text for a store that differs from `base` only in blanks, where
+/// a text has marks. Blanks typed at the end of the whole text go behind the
+/// file's text, where they move no mark; the file's own stay if they are as
+/// long. A blank typed at the end of the title has no such place.
+fn with_typed_end(
+    base: Option<&MarkedText>,
+    disk: &MarkedText,
+    store: &MarkedText,
+    store_form: &MarkedText,
+) -> MergedText {
+    let typed_from = store.text.trim_end();
+    let known = [Some(store_form), base];
+    if !known
+        .iter()
+        .flatten()
+        .any(|t| t.text.trim_end() == typed_from)
+    {
+        return MergedText::Conflict("text with its formatting");
+    }
+    let disk_from = disk.text.trim_end();
+    let typed = &store.text[typed_from.len()..];
+    if typed.chars().count() <= disk.text[disk_from.len()..].chars().count() {
+        return MergedText::Disk;
+    }
+    MergedText::Merged(MarkedText {
+        text: format!("{disk_from}{typed}"),
+        marks: disk.marks.clone(),
+    })
 }
 
 /// `store` with each element `disk` added to `base` or removed from it.
@@ -15065,7 +15449,7 @@ fn base_per_block(
     format: &dyn FileFormatAdapter,
 ) -> (HashMap<EntityUri, Block>, Vec<EntityUri>) {
     let same = |a: Option<&Block>, b: Option<&Block>| match (a, b) {
-        (Some(a), Some(b)) => !format.content_differs(a, b),
+        (Some(a), Some(b)) => !block_differs(format, a, b),
         (a, b) => a.is_none() && b.is_none(),
     };
     let mut intent: HashMap<EntityUri, Block> =
@@ -15285,8 +15669,7 @@ fn fields_differ(a: &Block, b: &Block, positional: &[&str]) -> bool {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     };
-    a.content != b.content
-        || a.marks != b.marks
+    !same_text(a, b)
         || a.content_type != b.content_type
         || a.source_language != b.source_language
         || a.source_name != b.source_name
@@ -15369,13 +15752,14 @@ fn merge_adopted(
         base.map(marked_text).as_ref(),
         &disk_text,
         &store_text,
+        is_source(disk) || is_source(store),
         merger,
     )
     .with_context(|| format!("the text of block {}", disk.id))?
     {
         MergedText::Disk => disk_text,
         MergedText::Store => store_text,
-        MergedText::Merged(text) => text.as_str().into(),
+        MergedText::Merged(text) => text,
         MergedText::Conflict(field) => {
             picker.conflicts.push(field.to_string());
             if picker.take_store {
@@ -16686,7 +17070,7 @@ mod three_way_merge_tests {
             Some(&ConflictMerge),
         ];
         for merger in mergers {
-            let merged = merge_text(base, echo, echo, merger).unwrap();
+            let merged = merge_text(base, echo, echo, false, merger).unwrap();
             proptest::prop_assert!(
                 matches!(merged, MergedText::Disk | MergedText::Store),
                 "{:?} on both sides over base {:?} gave {:?}",
@@ -16862,26 +17246,71 @@ mod three_way_merge_tests {
 
     /// Every way three versions can agree or differ, text and marks: the side
     /// that changed wins, and only two different changes without marks reach
-    /// the merger.
+    /// the merger. A blank at the end is no change; the store's goes to the
+    /// merger, or behind the file's text where one has marks, and is never a
+    /// conflict.
     #[test]
     fn the_side_that_changed_wins_and_two_changes_merge() {
-        let texts: Vec<MarkedText> = ["abc", "Xabc", "abcY"]
-            .into_iter()
-            .flat_map(|text| [false, true].map(|bold| marked_text(&text_block(text, bold))))
-            .collect();
+        let mut texts: Vec<(&str, MarkedText)> = Vec::new();
+        for text in ["abc", "Xabc", "abcY"] {
+            for end in ["", " ", "\t", "\n\n"] {
+                for bold in [false, true] {
+                    texts.push((text, marked(&format!("{text}{end}"), bold)));
+                }
+            }
+        }
+        let same =
+            |a: &(&str, MarkedText), b: &(&str, MarkedText)| a.0 == b.0 && a.1.marks == b.1.marks;
         for base in &texts {
             for file in &texts {
                 for current in &texts {
-                    let got = merge_text(Some(base), file, current, Some(&StubMerge)).unwrap();
-                    let without_merger = merge_text(Some(base), file, current, None).unwrap();
-                    if file == base {
+                    let merge = |merger| {
+                        merge_text(Some(&base.1), &file.1, &current.1, false, merger).unwrap()
+                    };
+                    let got = merge(Some(&StubMerge as &dyn ThreeWayTextMerge));
+                    let without_merger = merge(None);
+                    let marked = [base, file, current].iter().any(|t| !t.1.marks.is_empty());
+                    if same(file, base) {
                         assert_eq!(got, MergedText::Store);
-                    } else if current == base || current == file {
+                    } else if same(current, base) && current.1 != base.1 && !marked {
+                        let (on_disk, live) = (&file.1.text, &current.1.text);
+                        let expected = if live == current.0 || live == on_disk {
+                            MergedText::Disk
+                        } else {
+                            let merged = format!("MERGED({}|{on_disk}|{live})", base.0);
+                            MergedText::Merged(merged.as_str().into())
+                        };
+                        assert_eq!(got, expected);
+                        for merger in [
+                            None,
+                            Some(&TooLargeMerge as &dyn ThreeWayTextMerge),
+                            Some(&ConflictMerge),
+                        ] {
+                            assert_eq!(merge(merger), MergedText::Disk);
+                        }
+                        continue;
+                    } else if same(current, base) && current.1 != base.1 && current.1 != file.1 {
+                        let end = |t: &(&str, MarkedText)| t.1.text[t.0.len()..].to_string();
+                        let expected = if end(current).len() > end(file).len() {
+                            MergedText::Merged(MarkedText {
+                                text: format!("{}{}", file.0, end(current)),
+                                marks: file.1.marks.clone(),
+                            })
+                        } else {
+                            MergedText::Disk
+                        };
+                        assert_eq!(got, expected);
+                    } else if same(current, base) || current.1 == file.1 {
                         assert_eq!(got, MergedText::Disk);
+                    } else if same(current, file) {
+                        assert_eq!(got, MergedText::Store);
                     } else {
-                        let marked = [base, file, current].iter().any(|t| !t.marks.is_empty());
                         assert_eq!(matches!(got, MergedText::Conflict(_)), marked, "{got:?}");
-                        assert_eq!(matches!(got, MergedText::Merged(_)), !marked, "{got:?}");
+                        if !marked {
+                            let to_merge =
+                                format!("MERGED({}|{}|{})", base.0, file.0, current.1.text);
+                            assert_eq!(got, MergedText::Merged(to_merge.as_str().into()));
+                        }
                         assert!(matches!(without_merger, MergedText::Conflict(_)));
                         continue;
                     }

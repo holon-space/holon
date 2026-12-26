@@ -4,7 +4,8 @@
     side-by-side.py <recipe> <red words> <seconds> <rows> (<name> <log> <last line> <count> <word>...)...
 
 Each check writes its own log. The logs are printed in list order, each with `PASS <name>` or `FAIL <name> (exit N)` after
-it; a check without words is a skipped one, whose log holds its skip line. A check is red when its exit is not 0, when it
+it; a check without words is a skipped one, whose log holds its skip line. One line at the end gives the seconds of each
+check, the longest first. A check is red when its exit is not 0, when it
 passes the time limit (exit 124), or when the last line of its output is not <last line>,
 where `*` stands for any text and `|` divides two forms.
 HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
@@ -89,7 +90,8 @@ def start(check, seconds):
     with open(check.log, "wb") as log:
         check.process = subprocess.Popen(["bash", "-uo", "pipefail", "-c", '"$@"', "bash", *check.words],
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    check.deadline = time.monotonic() + seconds
+    check.started = time.monotonic()
+    check.deadline = check.started + seconds
 
 
 def ends_green(check):
@@ -102,6 +104,7 @@ def ends_green(check):
 
 def settle(check, recipe, seconds, over_time):
     """Sets the verdict, and gives the log a line end and the reason that its own text does not show."""
+    check.seconds = round(time.monotonic() - check.started)
     code = check.process.returncode
     code = 124 if over_time else 128 - code if code < 0 else code
     reason = ""
@@ -178,6 +181,8 @@ def main():
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda got, _: stopped_by.append(got))
     run(recipe, checks, rows, checks_at_once(), int(seconds))
+    ran = sorted((check for check in checks if check.words), key=lambda check: -check.seconds)
+    print(f"{recipe}: seconds per check: {', '.join(f'{check.name} {check.seconds}' for check in ran)}")
     red = [check.name for check in checks if check.verdict.startswith("FAIL")]
     if red:
         print(f"{recipe}: {red_words}: {' '.join(red)}")

@@ -159,6 +159,13 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # A test of holon-filesystem runs the real jj on a repository.
+      - name: Install jj
+        run: |
+          curl -fsSL -o /tmp/jj.tar.gz https://github.com/jj-vcs/jj/releases/download/v0.48.0/jj-v0.48.0-x86_64-unknown-linux-musl.tar.gz
+          echo "8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e  /tmp/jj.tar.gz" | sha256sum --check
+          sudo tar -xzf /tmp/jj.tar.gz -C /usr/local/bin ./jj
+
       # Tests and the worker rot-guard run BEFORE clippy on purpose: lint debt
       # must never mask test or build signal. Formatting stays first only
       # because it is seconds, not minutes.

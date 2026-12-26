@@ -23,6 +23,7 @@ use holon_api::OpOrigin;
 use holon_api::Value;
 use holon_core::storage::types::StorageEntity;
 use holon_frontend::config::HolonConfig;
+use holon_frontend::config::HooksConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
 use holon_loro::LoroBackend;
@@ -43,7 +44,12 @@ struct Booted {
 
 /// One state dir (DB + config) per session, as each build keeps its own DB.
 async fn boot(vault: &Path, state: &Path) -> Booted {
+    boot_with(vault, state, HooksConfig::default()).await
+}
+
+async fn boot_with(vault: &Path, state: &Path, hooks: HooksConfig) -> Booted {
     let holon_config = HolonConfig {
+        hooks,
         db_path: Some(state.join("holon.db")),
         vault: VaultConfig {
             root: Some(vault.to_path_buf()),
@@ -101,6 +107,39 @@ async fn snapshot_holds(vault: &Path, bare_id: &str) -> bool {
 
 fn page_file(vault: &Path) -> String {
     std::fs::read_to_string(vault.join("page.org")).expect("read the page file")
+}
+
+/// Not a property test: the drawn counts, lengths and pauses are in
+/// `post_write_command_tests` of holon-filesystem. This is the way from the
+/// setting to the quit.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_the_command_after_the_last_write() {
+    let vault = tempfile::tempdir().expect("create the vault dir");
+    std::fs::write(vault.path().join("page.org"), VAULT_ORG).expect("write the vault page");
+    let state = tempfile::tempdir().expect("state dir");
+    let log = state.path().join("runs");
+    let command = format!(
+        "sleep 1; cp page.org '{state}/seen'; echo \"$HOLON_FILES\" >> '{log}'",
+        state = state.path().display(),
+        log = log.display()
+    );
+    let hooks = HooksConfig {
+        post_org_write: Some(command),
+    };
+    let session = boot_with(vault.path(), state.path(), hooks).await;
+    create_block(&session.engine, "written-last").await;
+    holon_app::shutdown_session(&session.injector)
+        .await
+        .expect("the session shuts down");
+
+    let runs = std::fs::read_to_string(&log).expect("the command ran before the quit answered");
+    assert!(runs.contains("page.org"), "{runs}");
+    let seen = std::fs::read_to_string(state.path().join("seen")).expect("the copy of the run");
+    assert!(
+        seen.contains(":ID: written-last"),
+        "no whole run after the last write:\n{seen}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -187,4 +226,56 @@ async fn a_refused_write_back_fails_the_shutdown_by_name() {
         err.contains("watcher-that-never-ends"),
         "the shutdown error must also name the watcher that did not stop: {err}"
     );
+}
+
+/// Not a property test: the drawn exit codes are in `post_write_command_tests`
+/// of holon-filesystem. This is the way from a failed command to the notices
+/// of a running Holon.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_command_reaches_the_notices_and_a_good_run_ends_it() {
+    let vault = tempfile::tempdir().expect("create the vault dir");
+    std::fs::write(vault.path().join("page.org"), VAULT_ORG).expect("write the vault page");
+    let state = tempfile::tempdir().expect("state dir");
+    let good = state.path().join("good");
+    let command = format!(
+        "[ -e '{}' ] || {{ echo no such luck >&2; exit 7; }}",
+        good.display()
+    );
+    let hooks = HooksConfig {
+        post_org_write: Some(command),
+    };
+    let session = boot_with(vault.path(), state.path(), hooks).await;
+    let bus = session
+        .injector
+        .resolve::<Arc<holon_conditions::ConditionBus>>();
+    let notices = async |wanted: usize| {
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            seen = bus
+                .current()
+                .into_iter()
+                .filter(|c| c.reason.condition_kind() == "post-write-command-failed")
+                .map(|c| format!("{:?}", c.reason))
+                .collect::<Vec<_>>();
+            if seen.len() == wanted {
+                return seen;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("wanted {wanted} notices of the command, there are {seen:?}");
+    };
+
+    create_block(&session.engine, "one").await;
+    let failed = notices(1).await;
+    assert!(
+        failed[0].contains("exit status: 7") && failed[0].contains("no such luck"),
+        "{failed:?}"
+    );
+    std::fs::write(&good, "").expect("let the command succeed");
+    create_block(&session.engine, "two").await;
+    notices(0).await;
+    holon_app::shutdown_session(&session.injector)
+        .await
+        .expect("the session shuts down");
 }

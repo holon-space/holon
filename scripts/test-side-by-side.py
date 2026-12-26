@@ -6,6 +6,7 @@ Each case takes the real text of a recipe, puts 1 to 6 stand-in checks in the pl
 limit 1 and with a limit from 2 to 4. For each run:
 - one `PASS <name>` or `FAIL <name> (exit N)` line per check, in list order; the recipe fails iff a check is red, and then
   names every red check in one line;
+- one line gives the seconds of every check;
 - a check is red when its exit is not 0, when a signal ends it, when it passes its time limit, or when it exits 0 and its
   last line is not its verdict line;
 - each log, and its place in the recipe's output, holds that check's whole output and no other's;
@@ -176,6 +177,10 @@ def problems(scratch, recipe, checks, limit, row=()):
     red = " ".join(name for name, (_, verdict) in want.items() if verdict.startswith("FAIL"))
     if red and not any(re.fullmatch(f"{recipe}: red \\w+: {red}", line) for line in lines):
         bad.append(f"no line names all red checks: {red}")
+    times = [line.partition(": seconds per check: ")[2] for line in lines if line.startswith(f"{recipe}: seconds per check: ")]
+    timed = sorted(entry.split()[0] for line in times for entry in line.split(", "))
+    if len(times) != 1 or timed != sorted(want):
+        bad.append(f"the seconds per check are {times}, want one line with {sorted(want)}")
     printed = [line for line in lines if re.match(rf"(not )?({'|'.join(want)}) ", line)]
     whole = [line for out, _ in want.values() for line in out.splitlines() if line.strip()]
     if printed != whole:

@@ -162,16 +162,21 @@ pub fn build_block_params(
         params.insert(AuthoredKey::new(&k).property().into(), Value::String(v));
     }
 
-    // `drawer_properties()` hides the `_`-prefixed parser carriers, so only
-    // this explicit forward gets them to the store.
-    for carrier in crate::models::org_props::PARSER_CARRIERS {
+    // `drawer_properties()` hides the `_`-prefixed carriers, so only this
+    // explicit forward gets them to the store.
+    let carriers = || {
+        let of_page = crate::models::org_props::FILE_PROPERTIES;
+        let of_parser = crate::models::org_props::PARSER_CARRIERS;
+        of_parser.iter().copied().chain([of_page])
+    };
+    for carrier in carriers() {
         if let Some(value) = block.get_property(carrier) {
-            params.insert((*carrier).into(), value);
+            params.insert(carrier.into(), value);
         }
     }
 
     // `priority`, `scheduled` and `deadline` are stored in the properties bag,
-    // where a Null is a stored JSON null rather than a clear, and the two `_`
+    // where a Null is a stored JSON null rather than a clear, and the `_`
     // carriers are out of reach of the drawer loop below.
     if let Some(previous) = previous {
         for key in [
@@ -180,7 +185,7 @@ pub fn build_block_params(
             crate::models::org_props::DEADLINE,
         ]
         .into_iter()
-        .chain(crate::models::org_props::PARSER_CARRIERS.iter().copied())
+        .chain(carriers())
         {
             if !params.contains_key(key) && previous.get_property(key).is_some() {
                 params.insert(key.into(), Value::REMOVED);

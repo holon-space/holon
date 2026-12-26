@@ -1,6 +1,10 @@
 //! Org parse / render / write-back and vault-ingest tests.
 
+mod a_code_block_takes_each_outside_save;
 mod a_copied_block_below_another_heading;
+mod a_series_of_outside_saves_arrives;
+mod a_typed_blank_stays_under_an_outside_save;
+mod a_typed_blank_stays_when_its_block_is_saved;
 mod bidirectional_sync;
 mod conflict_copy_on_adoption;
 mod convert_block_to_page_inherits_the_source_ring;
