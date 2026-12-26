@@ -1217,8 +1217,8 @@ mod tests {
 
     /// The Loro arm of a position-0 split of a PARENTLESS block: `split_block`
     /// anchors the minted empty block on the origin's predecessor, and a
-    /// parentless origin has none, so `create_block_via_cells` creates it and
-    /// then asserts the first slot with `write_position(new, no_parent, None)`.
+    /// parentless origin has none, so the new block takes the first slot,
+    /// `write_position(new, no_parent, None)`.
     /// Tree roots must accept that — a refusal there is a fail-loud abort of an
     /// ordinary Enter-at-start, and the minted block landing anywhere but first
     /// puts the empty block BELOW the text it was inserted above.
@@ -1245,11 +1245,7 @@ mod tests {
         assert!(wrote, "a root create must take the Loro route");
 
         let placed = rt.block_on(registry.write_position(&minted, no_parent.as_str(), None))?;
-        assert!(
-            placed,
-            "the first slot among roots must be expressible — `create_block_via_cells` treats a \
-             refusal as a hard error"
-        );
+        assert!(placed, "the first slot among roots must be expressible");
 
         use crate::loro_backend::LoroMapExt;
         let tree = doc.get_tree(TREE_NAME);

@@ -1359,8 +1359,12 @@ impl<S: ComposedSlice> ComposedSut<S> {
         // minted a synthetic for them, so counting them here would make
         // `real_new` outrun `synthetic` and panic on a block the model is not
         // responsible for. Their own side-scoped oracle judges them.
+        // A real id that is paired already is a line an undo or a redo gave
+        // back.
+        let paired: BTreeSet<&EntityUri> = map.values().collect();
         let mut real_new: Vec<EntityUri> = after
             .difference(&before)
+            .filter(|id| !paired.contains(id))
             .filter(|id| !is_peer_scheme_id(id))
             .filter(|id| !sut.foreign_ids.contains(*id))
             .filter(|id| !ref_state.domain.block_state.blocks.contains_key(*id))

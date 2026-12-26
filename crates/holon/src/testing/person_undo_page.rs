@@ -417,6 +417,8 @@ fn text() -> impl Strategy<Value = String> {
     prop_oneof![
         1 => Just(String::new()),
         6 => "[a-zä]([a-zä ]{0,6}[a-zä])?",
+        // A split before the keyword makes a task.
+        1 => "[a-zä]{1,3} TODO [a-zä]{1,3}",
     ]
 }
 
@@ -632,6 +634,25 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                     write(0, "content", "[[t-widget:aa]]".into()),
                     PageStep::Split { line: 0, at: 2 },
                 ],
+                ThereAndBack,
+            ),
+            case(
+                "the new line becomes a task",
+                vec![plain("one TODO two")],
+                vec![PageStep::Split { line: 0, at: 3 }],
+                ThereAndBack,
+            ),
+            case(
+                "the new line becomes a task with a link",
+                vec![Block {
+                    marks: Some(vec![MarkSpan {
+                        start: 9,
+                        end: 12,
+                        mark: link("t-widget:aa", "two".into()),
+                    }]),
+                    ..plain("one TODO two")
+                }],
+                vec![PageStep::Split { line: 0, at: 3 }],
                 ThereAndBack,
             ),
             case(

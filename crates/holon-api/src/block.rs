@@ -915,13 +915,14 @@ impl Block {
 
     /// The fields that a step which makes or removes a line names in its undo
     /// entry.
-    pub const LINE_FIELDS: [&'static str; 10] = [
+    pub const LINE_FIELDS: [&'static str; 11] = [
         "id",
         "content",
         "marks",
         "collapsed",
         "widget_only",
         "block_type",
+        "properties",
         "tags",
         "requires",
         "advice_suppressed",
@@ -948,6 +949,7 @@ impl Block {
                 Some(name) => name.clone().into(),
                 None => Value::Null,
             },
+            "properties" => Value::Object(self.properties.clone()),
             property => self.get_property(property).unwrap_or(Value::REMOVED),
         }
     }

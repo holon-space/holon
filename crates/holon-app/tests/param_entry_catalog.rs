@@ -108,7 +108,7 @@ fn declared_type(op: &str, param: &str) -> Option<Declared> {
         ("restore_split", "target_text" | "line") => of::<Value>(),
         ("restore_split", "block_parent" | "after_id") => of::<Placement>(),
         ("restore_join", "target_id" | "deleted_id") => of::<EntityUri>(),
-        ("restore_join", "target_content") => of::<String>(),
+        ("restore_join", "target_text") => of::<Value>(),
         ("embed_entity", "target_uri") => of::<EntityUri>(),
         ("rename", "id") => of::<str>(),
         ("rename", "name") => of::<String>(),

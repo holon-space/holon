@@ -163,7 +163,7 @@ areas:
         mode_axes: Storage
         entry: "`crates/holon-core/src/undo.rs`, `crates/holon/src/core/operation_log.rs`"
       - feature: Redo
-        what: Redo re-executes the forward op and mints a **fresh** id
+        what: Redo re-executes the forward op and gives the block back under its old id
         transitions: [Redo]
         invariants: [inv-undo-redo-reference-heal]
         ruled_by: "[0031](../adr/0031-native-transition-catalog-and-macro-reification.md)"

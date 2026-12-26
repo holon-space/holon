@@ -535,6 +535,15 @@ pub struct PageBoundaryRefused {
     pub block: EntityUri,
 }
 
+/// The undo of a split refused because lines stand below the line that the
+/// split made: the undo would remove them too. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{count} lines stand below {line}, which this undo would remove")]
+pub struct LinesBelowRefused {
+    pub line: EntityUri,
+    pub count: usize,
+}
+
 /// Error raised when a trait's dispatch helper does not recognize an operation
 /// name.
 #[derive(Debug)]
@@ -1289,10 +1298,11 @@ where
         }
         self.set_field(target.as_str(), "content", text.into())
             .await?;
-        if !marks.is_empty() {
-            let marks = holon_api::marks_to_json(marks).into();
-            self.set_field(target.as_str(), "marks", marks).await?;
-        }
+        let marks = match marks {
+            [] => Value::Null,
+            marks => holon_api::marks_to_json(marks).into(),
+        };
+        self.set_field(target.as_str(), "marks", marks).await?;
         Ok(())
     }
 }
@@ -1457,66 +1467,10 @@ fn read_content_via_cells(
     Some(cell.current())
 }
 
-/// Authoritative block create through the cell registry.
-///
-/// Routes `split_block`'s new-block create into Loro (tree.create +
-/// LoroText init + positional move). The outbound projector then emits
-/// the SQL INSERT tagged `EventOrigin::Loro`, which the inbound gate
-/// `EchoSuppress`es. The SQL-direct `BlockOperations::create` path tags
-/// events `EventOrigin::Other("sql")`, which the post-3.3-flip gate
-/// drops as an unmigrated chord-op write.
-///
-/// `after_id` is the new block's predecessor, `None` meaning FIRST child —
-/// the same reading `write_position` and `OrderKeyMinting::new_child_anchor`
-/// use. `create_entity`'s own `None` means "leave it where the create landed"
-/// (its tree-level append, which the org reconciler relies on), so the first
-/// slot is asserted here with an explicit `write_position` after the create.
-///
-/// Returns `Ok(false)` when no cell route is available (synthetic
-/// stores, SqlOnly mode); caller invokes `BlockOperations::create`. //
-/// ALLOW(fallback): doc describes default path
-async fn create_block_via_cells(
-    registry: Option<&dyn crate::cell_registry::EntityCellRegistry>,
-    parent_id: &EntityUri,
-    after_id: Option<&EntityUri>,
-    new_id: &EntityUri,
-    content: holon_api::BlockContent,
-) -> Result<bool> {
-    let Some(reg) = registry else {
-        return Ok(false);
-    };
-    let wrote = reg
-        .create_entity(
-            parent_id,
-            after_id,
-            new_id,
-            content,
-            &std::collections::HashMap::<String, holon_api::Value>::new(),
-            &holon_api::BlockEdges::default(),
-        )
-        .await
-        .map_err(crate::cell_registry::registry_error)?;
-    if wrote && after_id.is_none() {
-        let placed = reg
-            .write_position(new_id, parent_id.as_str(), None)
-            .await
-            .map_err(crate::cell_registry::registry_error)?;
-        if !placed {
-            return Err(anyhow::anyhow!(
-                "create_block_via_cells({new_id}): the cell route created the block but refused \
-                 to place it first under {parent_id} — sibling order would silently diverge"
-            )
-            .into());
-        }
-    }
-    Ok(wrote)
-}
-
 /// Authoritative block delete through the cell registry.
 ///
-/// Mirrors [`create_block_via_cells`]: routes `join_block`'s merged-away
-/// block delete into Loro (`tree.delete`), so the outbound projector emits
-/// the SQL DELETE tagged `EventOrigin::Loro`. The SQL-direct
+/// Routes a block delete into Loro (`tree.delete`), so the outbound projector
+/// emits the SQL DELETE tagged `EventOrigin::Loro`. The SQL-direct
 /// `BlockOperations::delete` path removes only the SQL row — the inbound
 /// gate drops its event for Loro, leaving the dead block alive in the Loro
 /// tree (the Full-slice SplitBlock→DeleteBackward divergence).
@@ -2094,18 +2048,6 @@ where
         // Get current timestamp
         let now = holon_api::clock::now_millis();
 
-        // Route the new-block create through the cell registry when a Loro
-        // backing is available. The SQL-direct `self.create(...)` path
-        // publishes a `Created` event tagged `EventOrigin::Other("sql")`,
-        // which the post-Phase-3.3 inbound runtime gate drops as an
-        // unmigrated chord-op write — leaving Loro without the new block
-        // and the old block's SQL `content` column stuck on the
-        // pre-split value (the prefix-trim UPDATE then has nothing to
-        // race against, but the cell write also can't propagate because
-        // the projector sees inconsistent state). Routing through Loro
-        // first makes the outbound `LoroSyncController.on_loro_changed`
-        // the only SQL writer, with `EventOrigin::Loro` events that the
-        // gate correctly `EchoSuppress`es.
         let parent_for_split = block.stored_parent();
         let new_block_uri = EntityUri::block(&new_block_uuid);
         // Slot for the minted block: directly ABOVE the origin at a position-0
@@ -2119,153 +2061,30 @@ where
         } else {
             Some(id.clone())
         };
-        let wrote_create_via_cell = create_block_via_cells(
-            self.cells(),
-            &parent_for_split,
-            after_uri.as_ref(),
-            &new_block_uri,
-            // The minted block carries whichever mark partition went with its
-            // half of the text (empty at a position-0 split). RichText when
-            // there are marks so the cell registry applies them via Peritext;
-            // plain Text otherwise (a source-block split is not a
-            // user-reachable op).
-            if minted_marks.is_empty() {
-                holon_api::BlockContent::text(minted_content.clone())
-            } else {
-                holon_api::BlockContent::RichText {
-                    text: minted_content.clone(),
-                    marks: minted_marks.clone(),
-                }
+        let minted = holon_api::Block {
+            marks: (!minted_marks.is_empty()).then_some(minted_marks),
+            created_at: now,
+            updated_at: now,
+            ..holon_api::Block::new_text(
+                new_block_uri.clone(),
+                parent_for_split.clone(),
+                minted_content,
+            )
+        };
+        let mut origin = block.whole_line();
+        origin.content = content_owned.clone();
+        let changes = write_two_lines(
+            self,
+            &origin,
+            &kept_content,
+            &kept_marks,
+            crate::cell_registry::OtherLine::Put {
+                line: &minted,
+                to: &Placement::new(parent_for_split, after_uri),
             },
+            None,
         )
         .await?;
-
-        tracing::trace!(
-            "[split_block] new_block_id={} parent={} after={:?} wrote_create_via_cell={}",
-            new_block_id,
-            parent_for_split.as_str(),
-            after_uri.as_ref().map(EntityUri::as_str),
-            wrote_create_via_cell,
-        );
-
-        let mut changes = Vec::new();
-        if !wrote_create_via_cell {
-            // ALLOW(fallback): synthetic-store / SqlOnly mode has no Loro
-            // authority — the SQL `create` path is the only way to persist
-            // the new block. Disclosed and intentional.
-            //
-            // The new block's position is pre-minted below through the
-            // `OrderKeyMinting` seam and handed to `create_at` TYPED. The Loro
-            // path (`wrote_create_via_cell == true`) never reaches this branch:
-            // the fractional index is authoritative in the tree and
-            // `apply_create` derives it from `position_after_block_id`
-            // (Replication.md §5).
-            let mut new_block_fields = crate::storage::types::StorageEntity::new();
-            new_block_fields.insert("id".into(), Value::String(new_block_id.clone()));
-            new_block_fields.insert("content".into(), Value::String(minted_content.clone()));
-            if !minted_marks.is_empty() {
-                // The minted block's mark partition. The SqlOnly create path
-                // writes the `marks` column AND derives the `block_links`
-                // junction from this param (links increment 2).
-                new_block_fields.insert(
-                    "marks".into(),
-                    Value::String(holon_api::marks_to_json(&minted_marks)),
-                );
-            }
-            new_block_fields.insert(
-                "parent_id".into(),
-                Value::String(parent_for_split.to_string()),
-            );
-            // Positional intent for Full (Loro) mode. The literal key here
-            // must match `event_bus::POSITION_AFTER_BLOCK_ID_PARAM` over in the
-            // `holon` crate — we can't depend on it from `holon-core`, so the
-            // contract is duplicated as a string. `SqlOperationProvider::
-            // prepare_create` strips it from SQL fields and from the event
-            // payload, and lifts the value onto the typed
-            // `Event::position_after_block_id` field that `apply_create`
-            // reads. Absent when the minted block is the parent's new FIRST
-            // child (a position-0 split of the first sibling) — there is no
-            // predecessor to name.
-            if let Some(after) = after_uri.as_ref() {
-                new_block_fields.insert(
-                    "after_block_id".into(),
-                    Value::String(after.as_str().to_string()),
-                );
-            }
-            new_block_fields.insert("created_at".into(), Value::Integer(now));
-            new_block_fields.insert("updated_at".into(), Value::Integer(now));
-            new_block_fields.insert("collapsed".into(), Value::Boolean(false));
-            new_block_fields.insert("widget_only".into(), Value::Boolean(false));
-
-            // Pre-mint the new block's position through the OrderKeyMinting
-            // seam (the SqlOnly Store order owner; the in-memory test substrate
-            // supplies one too), then hand it to `create_at` TYPED: `sort_key`
-            // AND the sibling re-keys the key is expressed against, landing in
-            // the create's OWN transaction (ADR 0030 D1/D4, amended). The
-            // re-keys never ride a `_order_rekeys` params key.
-            let minter = self.order_key_minter().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "split_block's SqlOnly create path requires an OrderKeyMinting seam (the \
-                     Store consolidator's order owner) — this BlockOperations impl returned None \
-                     from order_key_minter()"
-                )
-            })?;
-            let position = minter
-                .new_child_anchor(&parent_for_split, after_uri.as_ref()) // ALLOW(order_minting): routed through the sibling-set owner's OrderKeyMinting seam
-                .await?;
-            let (_new_block_id, create_result) = self.create_at(new_block_fields, position).await?;
-            changes.extend(create_result.changes);
-        } else {
-            // Loro (cell) create path emits no FieldDelta of its own.
-            // Fingerprint the new block's post-split content so the split's
-            // inverse (`restore_join`, which DELETES this block) is dropped
-            // LOUDLY if the block was deleted or edited under a later undo —
-            // closing the stale-guard gap that let an undo-after-delete destroy
-            // unrelated blocks (BugFunnel dogfood #4). `content` is a projected
-            // column the `SqlUndoStateReader` can read.
-            changes.push(FieldDelta::new(
-                new_block_id.clone(),
-                "content",
-                Value::Null,
-                Value::String(minted_content.clone()),
-            ));
-        }
-
-        // Write the origin's half of the split. `set_field("content")`
-        // is the single content-write seam: it routes through the cell registry
-        // (Loro in Full mode) and falls back to a direct SQL write when no cell
-        // route exists (SqlOnly, synthetic test store, block not yet in the
-        // Loro tree). The value stays a plain String — the cell registry's
-        // content arm only accepts a String, and a Loro String content write
-        // already resets that block's Peritext marks, so marks are
-        // re-established by the dedicated `set_field("marks")` write below.
-        let content_result = self
-            .set_field(id_str, "content", Value::String(kept_content))
-            .await?;
-        changes.extend(content_result.changes);
-
-        // Re-establish the origin's marks as ITS partition. Writing only
-        // `content` leaves the `marks` column STALE: spans computed against the
-        // pre-split content, now out of bounds — the `scalar_range_to_bytes`
-        // crash condition and the dogfood 2026-07-20 link-loss. We fire this
-        // write exactly when the origin HAD marks (so a plain-text split is
-        // byte-unchanged and the synthetic in-memory test store — which models
-        // no marks — is untouched). `set_field("marks")` routes to the SQL
-        // authority (write_field returns `false` for `marks`), which writes the
-        // column AND re-derives the `block_links` junction. An empty partition
-        // is written as `Null` to CLEAR the column (every mark went to the
-        // minted block). In Loro/Full mode this lands in the SQL projection but
-        // not Peritext — a documented follow-up; the SqlOnly desktop path (the
-        // reported repro) is correct.
-        if !origin_marks.is_empty() {
-            let kept_marks_value = if kept_marks.is_empty() {
-                Value::Null
-            } else {
-                Value::String(holon_api::marks_to_json(&kept_marks))
-            };
-            let marks_result = self.set_field(id_str, "marks", kept_marks_value).await?;
-            changes.extend(marks_result.changes);
-        }
 
         // Focus moves to the TEXT-bearing lower block at caret offset 0 — the
         // minted block for a mid-text split, the origin itself at position 0.
@@ -2274,13 +2093,8 @@ where
         // moves the in-memory focus authority in-process, so focus never
         // round-trips through the Turso `editor_cursor` cache (ADR 0010).
         //
-        // Inverse: collapse the split. `restore_join` deletes the minted block
-        // and resets the origin's content to its EXACT pre-split value
-        // (`content_owned`, captured before the prefix/suffix whitespace trim)
-        // — so the untrimmed original is restored byte-for-byte, not the
-        // trimmed half. Its own returned inverse re-splits deterministically
-        // (same minted id, same slot — `restore_split` re-anchors on the minted
-        // block's recorded predecessor) so redo re-applies.
+        // Inverse: `restore_join` deletes the minted block and gives the origin
+        // the text and marks from before the split, untrimmed.
         use crate::__operations_block_operations;
         Ok(OperationResult::new(
             changes,
@@ -2290,7 +2104,7 @@ where
                 // placeholder scheme so EntityName::new's debug-assert passes.
                 "placeholder",
                 id,
-                content_owned.clone(),
+                rich_content_value(&content_owned, &origin_marks),
                 &new_block_uri,
             ),
         )
@@ -2648,7 +2462,7 @@ where
             __operations_block_operations::restore_join_op(
                 "placeholder",
                 target_id,
-                target.content,
+                rich_content_value(&target.content, target.marks.as_deref().unwrap_or_default()),
                 block_id,
             ),
         ))
@@ -2656,18 +2470,10 @@ where
 
     /// Inverse primitive — delete a leaf block and reset a sibling's content.
     ///
-    /// The exact inverse of [`restore_split`]. Deletes `deleted_id` and resets
-    /// `target_id`'s content to `target_content`. `deleted_id` MUST be a leaf:
-    /// a block with children cannot be deleted and later restored by this
-    /// single primitive (its subtree would be orphaned), so that is a loud
-    /// error rather than a lossy inverse. `split_block`'s new block is always a
-    /// leaf, and `join_block` only chooses this inverse for the leaf case, so
-    /// the guard never trips on the sanctioned paths. Refused when `deleted_id`
-    /// is a shared page ([`crate::ShareExitRefused`]).
-    ///
-    /// The arcs are `delete`'s plus the target's content: the whole deleted row
-    /// leaves, including its edge sets, and `set_field` then rewrites the
-    /// target's text.
+    /// Deletes `deleted_id` and gives `target_id` the text and marks in
+    /// `target_text`, both in one write. Refused with [`LinesBelowRefused`]
+    /// when `deleted_id` has children, and with [`crate::ShareExitRefused`]
+    /// when it is a shared page.
     #[holon_macros::affects("content", "parent_id", "sort_key")]
     #[holon_macros::boundary_behavior(private_only)]
     #[holon_macros::reads("block.id", "block.parent_id", "block.sort_key")]
@@ -2690,9 +2496,13 @@ where
     async fn restore_join(
         &self,
         target_id: &EntityUri,
-        target_content: String,
+        target_text: Value,
         deleted_id: &EntityUri,
     ) -> Result<OperationResult> {
+        let Value::Object(target_text) = &target_text else {
+            return Err(anyhow::anyhow!("restore_join: target_text {target_text:?}").into());
+        };
+        let (text, marks) = rich_content(target_text)?;
         refuse_share_exit(
             self.cells(),
             deleted_id,
@@ -2704,7 +2514,6 @@ where
             .await?
             .ok_or_else(|| anyhow::anyhow!("restore_join: block {deleted_id} not found"))?;
 
-        // Leaf-only guard.
         let children: Vec<EntityUri> = match self.ordering() {
             Some(ordering) => ordering.children(deleted_id).await?,
             None => self
@@ -2715,11 +2524,10 @@ where
                 .collect(),
         };
         if !children.is_empty() {
-            return Err(anyhow::anyhow!(
-                "restore_join: block {deleted_id} has {} children; the leaf-only inverse cannot \
-                 restore a subtree",
-                children.len()
-            )
+            return Err(LinesBelowRefused {
+                line: deleted_id.clone(),
+                count: children.len(),
+            }
             .into());
         }
 
@@ -2735,34 +2543,23 @@ where
             .await?
             .map(|p| p.id().clone());
 
-        // Capture the target's current content for the redo inverse.
-        let target_prior = match read_content_via_cells(self.cells(), target_id) {
-            Some(c) => c,
-            None => self
-                .get_by_id(target_id.as_str())
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("restore_join: target {target_id} not found"))?
-                .content()
-                .to_string(),
-        };
-
-        // Delete the block through the same seam split/join use.
-        let mut changes = Vec::new();
-        let wrote_via_cell = delete_block_via_cells(self.cells(), deleted_id).await?;
-        if !wrote_via_cell {
-            // ALLOW(fallback): SqlOnly / synthetic store — no Loro authority.
-            let delete_result = self.delete(deleted_id.as_str()).await?;
-            changes.extend(delete_result.changes);
+        let mut target = self
+            .block_authoritative(target_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("restore_join: target {target_id} not found"))?
+            .whole_line();
+        if let Some(live) = read_content_via_cells(self.cells(), target_id) {
+            target.content = live;
         }
-        if let Some(reg) = self.cells() {
-            reg.on_entity_deleted(deleted_id);
-        }
-
-        // Reset the target's content.
-        let content_result = self
-            .set_field(target_id.as_str(), "content", Value::String(target_content))
-            .await?;
-        changes.extend(content_result.changes);
+        let changes = write_two_lines(
+            self,
+            &target,
+            &text,
+            &marks,
+            crate::cell_registry::OtherLine::Remove(deleted_id),
+            Some(&line),
+        )
+        .await?;
 
         // Inverse: expand again (recreate `deleted_id` at its slot, restore the
         // target's pre-restore content).
@@ -2772,7 +2569,7 @@ where
             __operations_block_operations::restore_split_op(
                 "placeholder",
                 target_id,
-                rich_content_value(&target_prior, &[]),
+                rich_content_value(&target.content, target.marks.as_deref().unwrap_or_default()),
                 deleted_id,
                 line_value(&line),
                 Placement::new(block_parent.clone(), after.clone()),

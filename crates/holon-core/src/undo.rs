@@ -65,7 +65,8 @@ pub async fn verify_precondition(
         let matches = match &current {
             Some(v) => v == &fp.expected,
             None => matches!(fp.expected, Value::Null),
-        };
+        } || (fp.field == "marks"
+            && same_marks(reader, fp, current.as_ref()).await?);
         if !matches {
             return Ok(Some(format!(
                 "state changed under undo: {}.{} expected {:?} but found {:?}",
@@ -74,6 +75,28 @@ pub async fn verify_precondition(
         }
     }
     Ok(None)
+}
+
+/// Whether a line shows the marks that a step wrote. A write of marks alone can
+/// reach past the end of the text, and every reader clips it there.
+async fn same_marks(
+    reader: &dyn UndoStateReader,
+    fp: &FieldFingerprint,
+    current: Option<&Value>,
+) -> anyhow::Result<bool> {
+    let Some(Value::String(text)) = reader.field_value(&fp.entity_id, "content").await? else {
+        return Ok(false);
+    };
+    let shown = |value: Option<&Value>| -> anyhow::Result<Vec<holon_api::MarkSpan>> {
+        let mut marks = match value {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(json) | Value::Json(json)) => holon_api::marks_from_json(json)?,
+            Some(other) => anyhow::bail!("marks of {} are {other:?}", fp.entity_id),
+        };
+        holon_api::canonicalize_marks_against(&text, &mut marks, fp.entity_id.as_str());
+        Ok(marks)
+    };
+    Ok(shown(current)? == shown(Some(&fp.expected))?)
 }
 
 /// The expected current value of one (entity, field) — one component of a
@@ -146,15 +169,23 @@ impl Precondition {
 
     /// Fingerprint of the *post-inverse* state (what an undo restores): checked
     /// before a redo replays the forward ops.
+    ///
+    /// Of an entity that the step made, only its absence is checked: a later
+    /// change of the same step can name a field of it as removed.
     pub fn inverse(changes: &[FieldDelta]) -> Self {
-        Self {
-            fields: first_per_field(
-                changes
-                    .iter()
-                    .filter_map(|d| FieldFingerprint::of(d, &d.old_value))
-                    .collect(),
-            ),
-        }
+        let mut fields = first_per_field(
+            changes
+                .iter()
+                .filter_map(|d| FieldFingerprint::of(d, &d.old_value))
+                .collect(),
+        );
+        let made: Vec<_> = fields
+            .iter()
+            .filter(|fp| fp.field == "id" && fp.expected == Value::Null)
+            .map(|fp| fp.entity_id.clone())
+            .collect();
+        fields.retain(|fp| fp.field == "id" || !made.contains(&fp.entity_id));
+        Self { fields }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -494,10 +525,25 @@ impl UndoEntry {
     }
 }
 
+/// The inverse of a split. Its own inverse is [`PUTS_SPLIT_LINE`], which a redo
+/// runs in place of the split: a split run again would make a line with a new
+/// id.
+pub const REMOVES_SPLIT_LINE: &str = "restore_join";
+const PUTS_SPLIT_LINE: &str = "restore_split";
+
 /// The typed texts among `ops` go on with what their replay in the other
 /// direction changed in the store. `opposites` come in the order of that
 /// replay, one per typed text; `None` keeps an op as it is.
 fn follow_replay(ops: &mut [Operation], opposites: Vec<Option<Operation>>) {
+    let (splits, opposites): (Vec<_>, Vec<_>) = opposites
+        .into_iter()
+        .partition(|op| matches!(op, Some(op) if op.op_name == PUTS_SPLIT_LINE));
+    let split_lines = ops
+        .iter_mut()
+        .filter(|op| matches!(op.op_name.as_str(), "split_block" | PUTS_SPLIT_LINE));
+    for (op, split) in split_lines.rev().zip(splits.into_iter().flatten()) {
+        *op = split;
+    }
     let typed: Vec<_> = ops
         .iter_mut()
         .filter(|op| op.params.contains_key(BEFORE_TEXT_PARAM))

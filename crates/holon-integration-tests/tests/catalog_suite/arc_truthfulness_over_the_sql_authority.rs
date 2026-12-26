@@ -611,14 +611,12 @@ async fn observations() -> Vec<Observation> {
             params.insert("line".into(), line_value(&line));
             params
         }),
-        (
-            "restore_join",
-            param(&[
-                ("target_id", "block:A"),
-                ("target_content", "alpha text beta text"),
-                ("deleted_id", "block:B"),
-            ]),
-        ),
+        ("restore_join", {
+            let mut params = param(&[("target_id", "block:A"), ("deleted_id", "block:B")]);
+            let text = rich_content_value("alpha text beta text", &[]);
+            params.insert("target_text".into(), text);
+            params
+        }),
     ] {
         let h = harness().await;
         seeded(&h.handle).await;

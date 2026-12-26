@@ -1410,10 +1410,15 @@ impl DispatchingOperationEngine {
             .dispatcher
             .execute_operation(&op.entity_name, &op.op_name, params)
             .await
-            .map_err(|e| anyhow::anyhow!("undo/redo replay of '{}' failed: {e}", op.op_name))?;
+            .map_err(|e| match e.downcast::<holon_core::LinesBelowRefused>() {
+                Ok(refusal) => anyhow::Error::new(*refusal),
+                Err(e) => anyhow::anyhow!("undo/redo replay of '{}' failed: {e}", op.op_name),
+            })?;
         let is_typed = |op: &Operation| op.params.contains_key(holon_api::BEFORE_TEXT_PARAM);
         if is_typed(op) {
             opposites.push(result.undo.into_option().filter(is_typed));
+        } else if op.op_name == holon_core::undo::REMOVES_SPLIT_LINE {
+            opposites.push(result.undo.into_option());
         }
         if let Some(root) = &rehomed {
             self.recategorize(root).await?;
@@ -3205,20 +3210,50 @@ impl DispatchingOperationEngine {
             let Some(content) = delta.new_value.as_string() else {
                 continue;
             };
+            let written = |field: &str| {
+                changes
+                    .iter()
+                    .rfind(|d| d.entity_id == delta.entity_id && d.field == field)
+            };
+            let mut task_state = None;
             let writes = match self
                 .keyword_convergence(&delta.entity_id, &delta.entity_id, content, false)
                 .await?
             {
-                Some(promotion) => vec![
-                    ("content", promotion.stripped),
-                    ("task_state", promotion.keyword.keyword),
-                ],
+                Some(promotion) => {
+                    let marks = written("marks").and_then(|d| Some((d, d.new_value.as_string()?)));
+                    let stripped = match marks {
+                        Some((marks, json)) => {
+                            let kept = holon_api::split_content_marks(
+                                content,
+                                &holon_api::marks_from_json(json)?,
+                                promotion.consumed_prefix,
+                            )
+                            .right
+                            .marks;
+                            extra_changes.push(FieldDelta {
+                                new_value: match kept.as_slice() {
+                                    [] => Value::Null,
+                                    kept => holon_api::marks_to_json(kept).into(),
+                                },
+                                ..marks.clone()
+                            });
+                            holon_core::rich_content_value(&promotion.stripped, &kept)
+                        }
+                        None => promotion.stripped.into(),
+                    };
+                    task_state = Some(promotion.keyword.clone());
+                    vec![
+                        ("content", stripped),
+                        ("task_state", promotion.keyword.keyword.into()),
+                    ]
+                }
                 // An empty question is not a question.
                 None if self
                     .leaves_empty_question(&delta.entity_id, content)
                     .await? =>
                 {
-                    vec![("task_state", String::new())]
+                    vec![("task_state", String::new().into())]
                 }
                 None => continue,
             };
@@ -3226,7 +3261,7 @@ impl DispatchingOperationEngine {
                 let mut p = StorageEntity::new();
                 p.insert("id".into(), Value::String(delta.entity_id.clone()));
                 p.insert("field".into(), Value::String(field.to_string()));
-                p.insert("value".into(), Value::String(value));
+                p.insert("value".into(), value);
                 let (fwd, inv, ch) = self
                     .dispatch_task_keyword_constituent(CONVERGE_TASK_KEYWORD_OP, p, origin)
                     .await?;
@@ -3235,6 +3270,19 @@ impl DispatchingOperationEngine {
                 // text it was derived from.
                 inverses.insert(0, inv);
                 extra_changes.extend(ch);
+            }
+            // The undo check compares the whole bag of a new line.
+            if let Some(state) = task_state
+                && let Some(bag) = written("properties")
+                && let Value::Object(mut properties) = bag.new_value.clone()
+            {
+                let category = state.category.as_str().to_string();
+                properties.insert("task_state".into(), state.keyword.into());
+                properties.insert("task_state_category".into(), category.into());
+                extra_changes.push(FieldDelta {
+                    new_value: Value::Object(properties),
+                    ..bag.clone()
+                });
             }
         }
         Ok((forwards, inverses, extra_changes))
@@ -4422,12 +4470,16 @@ impl DispatchingOperationEngine {
         let replay_all = async {
             for (idx, op) in ops.iter().enumerate() {
                 let replayed = self.replay(op, &mut opposites).await.map_err(|e| {
+                    if idx == 0 && e.is::<holon_core::LinesBelowRefused>() {
+                        return e.into_boxed_dyn_error();
+                    }
                     anyhow::anyhow!(
                         "composite {} op {idx} of {count} ('{}' on '{}') failed: {e}",
                         leg.op_kind(),
                         op.op_name,
                         op.entity_name
                     )
+                    .into()
                 })?;
                 vacuous &= Self::changes_are_vacuous(&replayed);
                 done = idx + 1;

@@ -239,7 +239,7 @@ impl Fixture {
             ],
             ("block", "restore_join") => vec![
                 ("target_id", id("a")),
-                ("target_content", s("alpha")),
+                ("target_text", rich_content_value("alpha", &[])),
                 ("deleted_id", id("c")),
             ],
             ("block", "move_up") => vec![("id", id("b"))],

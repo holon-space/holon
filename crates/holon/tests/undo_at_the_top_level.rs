@@ -213,7 +213,7 @@ async fn every_block_operation_undoes_and_redoes_at_the_top_level() {
             "restore_join",
             vec![
                 ("target_id", id("block:a")),
-                ("target_content", id("aabb")),
+                ("target_text", rich_content_value("aabb", &[])),
                 ("deleted_id", id("block:b")),
             ],
             Expect::RoundTrip,
