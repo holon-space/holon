@@ -1566,22 +1566,40 @@ fn pitch_case() -> impl proptest::strategy::Strategy<Value = PitchCase> {
         })
 }
 
-fn fixed_pitch_cases(width: f32) -> Vec<PitchCase> {
-    let slots = [
-        Slot::OneLine("Echo".to_string()),
-        Slot::Empty,
-        Slot::Marked(MARKED[2]),
-        Slot::Wrapped,
-    ];
-    [0, 1, 2]
+/// One case for each width; each of the three one-line slots is edited on a
+/// phone and on the desktop.
+fn fixed_pitch_cases() -> Vec<PitchCase> {
+    PITCH_WIDTHS
         .into_iter()
-        .map(|edited| PitchCase {
+        .zip([0, 1, 2].into_iter().cycle())
+        .map(|(width, edited)| PitchCase {
             width,
-            slots: slots.clone(),
+            slots: [
+                Slot::OneLine("Echo".to_string()),
+                Slot::Empty,
+                Slot::Marked(MARKED[2]),
+                Slot::Wrapped,
+            ],
             keyword: "TODO".to_string(),
             edited: Some(edited),
         })
         .collect()
+}
+
+/// A row whose text is one line and whose source text fills the line of a
+/// narrow window.
+fn long_source_in_the_editor(marked: &'static str) -> PitchCase {
+    PitchCase {
+        width: 300.0,
+        slots: [
+            Slot::Empty,
+            Slot::Marked(marked),
+            Slot::Marked(MARKED[0]),
+            Slot::Empty,
+        ],
+        keyword: "LATER".to_string(),
+        edited: Some(1),
+    }
 }
 
 /// Runs every fixed example and then `cases` drawn ones, and panics at the
@@ -1708,6 +1726,19 @@ impl<'a> Pitch<'a> {
         width: f32,
         mode: &str,
     ) -> Vec<String> {
+        self.pitch_misses_around(els, pairs, width, mode, None)
+    }
+
+    /// As [`Self::pitch_misses`], where the row `taller.0` is `taller.1`
+    /// higher than one line.
+    fn pitch_misses_around(
+        &self,
+        els: &[RenderedElement],
+        pairs: &[(&str, &str)],
+        width: f32,
+        mode: &str,
+        taller: Option<(&str, f32)>,
+    ) -> Vec<String> {
         let want = expected_pitch(width);
         let pitches: Vec<f32> = pairs
             .iter()
@@ -1719,7 +1750,10 @@ impl<'a> Pitch<'a> {
         pairs
             .iter()
             .zip(pitches)
-            .filter(|(_, pitch)| (pitch - want).abs() > slack(width))
+            .filter(|((upper, _), pitch)| {
+                let more = taller.filter(|(id, _)| id == upper).map_or(0.0, |t| t.1);
+                (pitch - want - more).abs() > slack(width)
+            })
             .map(|((upper, lower), pitch)| {
                 format!("{upper} starts {pitch}px above {lower} ({mode})")
             })
@@ -1751,6 +1785,7 @@ impl<'a> Pitch<'a> {
             },
         );
         let one_line_h = self.win.text_rect(&read, PT_PLAIN_A, width).height;
+        let line_h = self.win.text_rect(&read, PT_TWO_LINES, width).height - one_line_h;
         let mut pairs: Vec<(&str, &str)> = PT_ONE_LINE_PAIRS.to_vec();
         for i in 0..PT_SLOTS.len() - 1 {
             if case.slots[i].one_line() {
@@ -1808,8 +1843,42 @@ impl<'a> Pitch<'a> {
                     one_line_h
                 );
             }
-            misses.extend(self.pitch_misses(&edit, &pairs, width, &format!("editing {id}")));
-            self.counts.hit("edited");
+            let more = after.height - before.height;
+            if case.slots[i].one_line() {
+                // The editor shows the source text: keyword and markup can
+                // wrap a row that is one line as text.
+                let lines = (more / line_h).round();
+                let chars = |els: &[RenderedElement]| {
+                    text_box(els, &EntityUri::block(id))
+                        .and_then(|t| t.displayed_text.as_ref())
+                        .map_or(0, |text| text.chars().count())
+                };
+                proptest::prop_assert!(
+                    (more - lines * line_h).abs() <= TOLERANCE
+                        && (lines == 0.0 || (lines > 0.0 && chars(&edit) > chars(&read))),
+                    "R1 editor height at {}px: {} is {}px high as text ({} characters) and {}px \
+                     in the editor ({} characters), a line is {}px",
+                    width,
+                    id,
+                    before.height,
+                    chars(&read),
+                    after.height,
+                    chars(&edit),
+                    line_h
+                );
+                self.counts.hit(if lines == 0.0 {
+                    "edited on one line"
+                } else {
+                    "edited on more lines"
+                });
+            }
+            misses.extend(self.pitch_misses_around(
+                &edit,
+                &pairs,
+                width,
+                &format!("editing {id}"),
+                Some((id, more)),
+            ));
         }
         assert_pitch(misses, width)
     }
@@ -1979,14 +2048,21 @@ fn one_line_rows_take_the_pitch_of_the_width() {
         let pitch = Pitch::new(
             win,
             &[
-                "phone", "desktop", "edited", "empty", "wrapped", "marked", "task",
+                "phone",
+                "desktop",
+                "edited on one line",
+                "edited on more lines",
+                "empty",
+                "wrapped",
+                "marked",
+                "task",
             ],
         );
         run_part(
             "pitch",
-            PITCH_WIDTHS
+            fixed_pitch_cases()
                 .into_iter()
-                .flat_map(fixed_pitch_cases)
+                .chain([MARKED[2], MARKED[0]].map(long_source_in_the_editor))
                 .collect(),
             pitch_case(),
             CASES,
