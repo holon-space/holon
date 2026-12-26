@@ -1,7 +1,7 @@
 //! Iroh P2P sync for shared LoroTree collaboration.
 //!
 //! Protocol (incremental, version-vector-based) and explicit close handshake:
-//! 1. Initiator sends its hello: `holon-sync/2`, its VersionVector (VV) and its
+//! 1. Initiator sends its hello: `holon-sync/3`, its VersionVector (VV) and its
 //!    map of what each paired device holds ([`crate::peer_versions`])
 //! 2. Acceptor receives the hello, computes delta, sends delta + its own hello.
 //!    A first frame that is no hello is an older protocol: the acceptor closes
@@ -18,6 +18,13 @@
 //!    `conn.closed().await` and returns the moment it arrives. No timing sleep,
 //!    no dangling connection, no race between two peers dropping `Connection`
 //!    at different moments.
+//!
+//! An update goes as its length (`u64`, at most [`MAX_UPDATE`]) and then in
+//! parts of [`PART`] bytes, the last one shorter. The parts carry no length of
+//! their own, so a peer cannot hold a connection with tiny ones. The receiver
+//! takes memory only for the parts that came, and imports only the whole
+//! update. A side that finds an update too long closes the connection with
+//! [`UPDATE_TOO_LARGE_CODE`] and the length as the reason.
 //!
 //! Each shared tree is synced on its own ALPN channel:
 //! `{prefix}/{shared_tree_id}`.
@@ -73,22 +80,104 @@ mod adapter {
     use crate::share_enrollment::peer_fingerprint;
     use crate::shared_tree::SharedTreeStore;
 
-    const MAX_MSG_SIZE: usize = 10 * 1024 * 1024;
+    const MAX_HELLO: usize = 1024 * 1024;
 
-    const HELLO_MAGIC: &[u8] = b"holon-sync/2\n";
+    /// The bytes of an update that travel under one time limit.
+    const PART: usize = 256 * 1024;
+
+    /// The longest update that one sync carries.
+    pub const MAX_UPDATE: u64 = 1024 * 1024 * 1024;
+
+    /// How long a side waits for the next part, or for the peer to take one.
+    const PART_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// How long a side waits while the peer imports one update and exports the
+    /// next. No byte can arrive in that time.
+    const ANSWER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+    const HELLO_MAGIC: &[u8] = b"holon-sync/3\n";
 
     /// The QUIC close code of an acceptor that refused a peer's protocol.
     pub const PROTOCOL_MISMATCH_CODE: u32 = 3;
 
-    /// A peer whose handshake frame is no `holon-sync/2` hello.
+    /// The QUIC close code of a side that found an update longer than
+    /// [`MAX_UPDATE`]. The close reason is the length in decimal digits.
+    pub const UPDATE_TOO_LARGE_CODE: u32 = 4;
+
+    /// One of the two sides does not speak `holon-sync/3`.
     #[derive(Debug, thiserror::Error)]
-    #[error(
-        "peer {peer:?} speaks another sync protocol: its {bytes}-byte handshake frame is no \
-         `holon-sync/2` hello; refusing"
-    )]
+    #[error("peer {peer:?} speaks another sync protocol than `holon-sync/3`")]
     pub struct SyncProtocolMismatch {
         pub peer: PeerFingerprint,
-        pub bytes: usize,
+    }
+
+    /// An update to or from `peer` is longer than one sync carries.
+    #[derive(Debug, thiserror::Error)]
+    #[error(
+        "an update of {bytes} bytes is too large to sync with peer {peer:?} (at most {MAX_UPDATE})"
+    )]
+    pub struct UpdateTooLarge {
+        pub peer: PeerFingerprint,
+        pub bytes: u64,
+    }
+
+    /// `peer` sent or took nothing for the whole of a time limit.
+    #[derive(Debug, thiserror::Error)]
+    #[error("timed out: peer {peer:?} was silent for {waited:?}")]
+    pub struct PeerSilent {
+        pub peer: PeerFingerprint,
+        pub waited: Duration,
+    }
+
+    async fn in_time<T, E: Into<anyhow::Error>>(
+        peer: PeerFingerprint,
+        limit: Duration,
+        step: impl Future<Output = std::result::Result<T, E>>,
+    ) -> Result<T> {
+        match timeout(limit, step).await {
+            Ok(done) => done.map_err(Into::into),
+            Err(_) => Err(PeerSilent {
+                peer,
+                waited: limit,
+            }
+            .into()),
+        }
+    }
+
+    /// Tell the peer about a refusal of ours, or read the peer's refusal out
+    /// of the close that ended our exchange with `err`.
+    fn disclose_refusal_to_peer(
+        conn: &iroh::endpoint::Connection,
+        peer: PeerFingerprint,
+        err: anyhow::Error,
+    ) -> anyhow::Error {
+        if err.downcast_ref::<SyncProtocolMismatch>().is_some() {
+            conn.close(PROTOCOL_MISMATCH_CODE.into(), b"sync protocol mismatch");
+            return err;
+        }
+        if let Some(refused) = err.downcast_ref::<UpdateTooLarge>() {
+            conn.close(
+                UPDATE_TOO_LARGE_CODE.into(),
+                refused.bytes.to_string().as_bytes(),
+            );
+            return err;
+        }
+        let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
+        else {
+            return err;
+        };
+        if close.error_code == PROTOCOL_MISMATCH_CODE.into() {
+            return anyhow::Error::new(SyncProtocolMismatch { peer }).context(format!("{err:#}"));
+        }
+        if close.error_code == UPDATE_TOO_LARGE_CODE.into() {
+            return match std::str::from_utf8(&close.reason).map(str::parse) {
+                Ok(Ok(bytes)) => {
+                    anyhow::Error::new(UpdateTooLarge { peer, bytes }).context(format!("{err:#}"))
+                }
+                _ => err.context("peer refused an update as too large but named no length"),
+            };
+        }
+        err
     }
 
     fn encode_hello(versions: Option<&PeerVersions>, doc: &LoroDoc) -> Result<Vec<u8>> {
@@ -104,11 +193,7 @@ mod adapter {
 
     fn decode_hello(frame: &[u8], peer: PeerFingerprint) -> Result<Hello> {
         let Some(body) = frame.strip_prefix(HELLO_MAGIC) else {
-            return Err(SyncProtocolMismatch {
-                peer,
-                bytes: frame.len(),
-            }
-            .into());
+            return Err(SyncProtocolMismatch { peer }.into());
         };
         serde_json::from_slice(body).with_context(|| format!("decode the sync hello of {peer:?}"))
     }
@@ -135,11 +220,6 @@ mod adapter {
         });
         true
     }
-
-    /// Upper bound on any single acceptor-side network await. The initiator is
-    /// already bounded by `CONNECT_TIMEOUT` at its call sites; this stops a
-    /// stalled/malicious peer from pinning an accept task forever (slowloris).
-    const ACCEPT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Export the updates the peer is missing (relative to `peer_vv`).
     ///
@@ -187,35 +267,77 @@ mod adapter {
         }
     }
 
-    async fn write_framed(stream: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
-        if data.len() > MAX_MSG_SIZE {
-            anyhow::bail!(
-                "refusing to send oversize frame: {} bytes (max {MAX_MSG_SIZE})",
-                data.len()
-            );
-        }
-        let len = (data.len() as u32).to_be_bytes();
-        stream.write_all(&len).await?;
-        stream.write_all(data).await?;
+    async fn write_hello(stream: &mut (impl AsyncWrite + Unpin), hello: &[u8]) -> Result<()> {
+        anyhow::ensure!(
+            hello.len() <= MAX_HELLO,
+            "refusing to send oversize hello: {} bytes (max {MAX_HELLO})",
+            hello.len()
+        );
+        stream
+            .write_all(&(hello.len() as u32).to_be_bytes())
+            .await?;
+        stream.write_all(hello).await?;
         Ok(())
     }
 
-    async fn read_framed(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
-        let mut len_buf = [0u8; 4];
+    async fn read_hello(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+        let len = stream.read_u32().await.context("read hello length")? as usize;
+        anyhow::ensure!(
+            len <= MAX_HELLO,
+            "peer sent oversize hello: {len} bytes (max {MAX_HELLO})"
+        );
+        let mut hello = vec![0u8; len];
         stream
-            .read_exact(&mut len_buf)
+            .read_exact(&mut hello)
             .await
-            .context("Failed to read frame length")?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len > MAX_MSG_SIZE {
-            anyhow::bail!("peer sent oversize frame: {len} bytes (max {MAX_MSG_SIZE})");
+            .context("read hello body")?;
+        Ok(hello)
+    }
+
+    async fn write_update(
+        stream: &mut (impl AsyncWrite + Unpin),
+        update: &[u8],
+        peer: PeerFingerprint,
+    ) -> Result<()> {
+        let bytes = update.len() as u64;
+        if bytes > MAX_UPDATE {
+            return Err(UpdateTooLarge { peer, bytes }.into());
         }
-        let mut data = vec![0u8; len];
-        stream
-            .read_exact(&mut data)
+        in_time(peer, PART_TIMEOUT, stream.write_u64(bytes))
             .await
-            .context("Failed to read frame body")?;
-        Ok(data)
+            .context("write update length")?;
+        for part in update.chunks(PART) {
+            in_time(peer, PART_TIMEOUT, stream.write_all(part))
+                .await
+                .context("write update part")?;
+        }
+        Ok(())
+    }
+
+    /// Append the peer's next update to `update`, which stays incomplete on an
+    /// error.
+    async fn read_update(
+        stream: &mut (impl AsyncRead + Unpin),
+        update: &mut Vec<u8>,
+        peer: PeerFingerprint,
+    ) -> Result<()> {
+        let bytes = in_time(peer, ANSWER_TIMEOUT, stream.read_u64())
+            .await
+            .context("read update length")?;
+        if bytes > MAX_UPDATE {
+            return Err(UpdateTooLarge { peer, bytes }.into());
+        }
+        let mut rest = bytes as usize;
+        while rest > 0 {
+            let part = rest.min(PART);
+            let start = update.len();
+            update.resize(start + part, 0);
+            in_time(peer, PART_TIMEOUT, stream.read_exact(&mut update[start..]))
+                .await
+                .with_context(|| format!("read update: {rest} of {bytes} bytes are missing"))?;
+            rest -= part;
+        }
+        Ok(())
     }
 
     /// Drain the receive stream until the peer's EOF, which proves the peer
@@ -404,11 +526,12 @@ mod adapter {
         // Our VV and delta go out on this stream, so the peer reads us here.
         authorize_peer_read(admitted).context("[init] peer may not read this container")?;
         debug!("[init] connected, opening bi...");
-        let (mut send, mut recv) = conn
-            .open_bi()
+        let (mut send, mut recv) = in_time(admitted.peer(), PART_TIMEOUT, conn.open_bi())
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to open bi stream: {e}"))?;
-        exchange_as_initiator(&mut send, &mut recv, doc, admitted, versions).await?;
+            .context("[init] Failed to open bi stream")?;
+        exchange_as_initiator(&mut send, &mut recv, doc, admitted, versions)
+            .await
+            .map_err(|e| disclose_refusal_to_peer(&conn, admitted.peer(), e))?;
         // Close the connection explicitly with a graceful code so the
         // acceptor's `conn.closed().await` returns promptly with
         // `ApplicationClosed` instead of having to observe a dropped
@@ -428,20 +551,25 @@ mod adapter {
         admitted: &AdmittedPeer,
         versions: Option<&PeerVersions>,
     ) -> Result<()> {
-        write_framed(send, &encode_hello(versions, doc)?).await?;
+        let peer = admitted.peer();
+        let hello = encode_hello(versions, doc)?;
+        in_time(peer, PART_TIMEOUT, write_hello(send, &hello))
+            .await
+            .context("[init] Failed to send hello")?;
         debug!("[init] hello sent, reading peer delta...");
 
-        let peer_delta = read_framed(recv)
+        let mut peer_delta = Vec::new();
+        read_update(recv, &mut peer_delta, peer)
             .await
             .context("[init] Failed to read peer delta")?;
         debug!(
             "[init] got delta ({} bytes), reading peer hello...",
             peer_delta.len()
         );
-        let peer_hello_frame = read_framed(recv)
+        let peer_hello_frame = in_time(peer, PART_TIMEOUT, read_hello(recv))
             .await
             .context("[init] Failed to read peer hello")?;
-        let peer_hello = decode_hello(&peer_hello_frame, admitted.peer())?;
+        let peer_hello = decode_hello(&peer_hello_frame, peer)?;
         debug!("[init] got hello, importing delta...");
 
         #[cfg(test)]
@@ -457,12 +585,14 @@ mod adapter {
         let peer_vv = peer_hello.version()?;
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "init")?;
         debug!("[init] sending our delta ({} bytes)...", our_delta.len());
-        write_framed(send, &our_delta).await?;
+        write_update(send, &our_delta, peer)
+            .await
+            .context("[init] Failed to send our delta")?;
         send.shutdown().await?;
         debug!("[init] send finished, draining recv until peer EOF...");
         // The acceptor finishes its stream only AFTER it has imported our
         // delta, so its EOF proves it consumed everything we wrote.
-        drain_until_eof(recv)
+        in_time(peer, ANSWER_TIMEOUT, drain_until_eof(recv))
             .await
             .context("[init] drain recv stream")
     }
@@ -513,19 +643,6 @@ mod adapter {
         EndpointAddr::from_parts(id, transport_addrs)
     }
 
-    /// Bound an acceptor-side await by `ACCEPT_IO_TIMEOUT`, turning a stall
-    /// into a loud error instead of a task pinned forever by a slowloris
-    /// peer.
-    async fn with_accept_timeout<F, T>(what: &str, fut: F) -> Result<T>
-    where
-        F: std::future::Future<Output = Result<T>>,
-    {
-        match timeout(ACCEPT_IO_TIMEOUT, fut).await {
-            Ok(r) => r,
-            Err(_) => anyhow::bail!("[accept] {what} timed out after {ACCEPT_IO_TIMEOUT:?}"),
-        }
-    }
-
     /// Run the VV-based sync handshake against an already-accepted connection.
     /// Factored out of `sync_doc_accept` so the persistent advertiser loop can
     /// reuse it.
@@ -541,30 +658,26 @@ mod adapter {
     ) -> Result<()> {
         let admitted = access.admitted();
         debug!("[accept] connected, accepting bi...");
-        let (mut send, mut recv) = match timeout(ACCEPT_IO_TIMEOUT, conn.accept_bi()).await {
-            Ok(r) => r.map_err(|e| anyhow::anyhow!("Failed to accept bi stream: {e}"))?,
-            Err(_) => anyhow::bail!("[accept] accept_bi timed out after {ACCEPT_IO_TIMEOUT:?}"),
-        };
+        let peer = admitted.peer();
+        let (mut send, mut recv) = in_time(peer, PART_TIMEOUT, conn.accept_bi())
+            .await
+            .context("[accept] Failed to accept bi stream")?;
         debug!("[accept] bi stream open");
 
-        if let Err(e) = exchange_as_acceptor(&mut send, &mut recv, doc, admitted, versions).await {
-            if e.downcast_ref::<SyncProtocolMismatch>().is_some() {
-                conn.close(PROTOCOL_MISMATCH_CODE.into(), b"sync protocol mismatch");
-            }
-            return Err(e);
-        }
+        exchange_as_acceptor(&mut send, &mut recv, doc, admitted, versions)
+            .await
+            .map_err(|e| disclose_refusal_to_peer(&conn, peer, e))?;
         // Wait for the initiator to explicitly close the connection
         // (see `sync_doc_initiate`). `conn.closed()` resolves the
         // moment the peer's close packet lands — with no timing guess.
         // We drop conn immediately after, so there's no lingering
         // reference to trip up the accept loop. A peer that never closes
         // is misbehaving, so a timeout here is an error, not a clean exit.
-        let close_reason = match timeout(ACCEPT_IO_TIMEOUT, conn.closed()).await {
-            Ok(reason) => reason,
-            Err(_) => anyhow::bail!(
-                "[accept] peer never closed connection (timed out after {ACCEPT_IO_TIMEOUT:?})"
-            ),
-        };
+        let close_reason = in_time(peer, PART_TIMEOUT, async {
+            anyhow::Ok(conn.closed().await)
+        })
+        .await
+        .context("[accept] peer never closed connection")?;
         debug!("[accept] connection closed: {close_reason}");
         Ok(())
     }
@@ -578,24 +691,27 @@ mod adapter {
         versions: Option<&PeerVersions>,
     ) -> Result<()> {
         debug!("[accept] reading peer hello...");
-        let peer_hello_frame = with_accept_timeout("read peer hello", read_framed(recv))
+        let peer = admitted.peer();
+        let peer_hello_frame = in_time(peer, PART_TIMEOUT, read_hello(recv))
             .await
             .context("[accept] Failed to read peer hello")?;
-        let peer_hello = decode_hello(&peer_hello_frame, admitted.peer())?;
+        let peer_hello = decode_hello(&peer_hello_frame, peer)?;
         let peer_vv = peer_hello.version()?;
 
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "accept")?;
         let our_hello = encode_hello(versions, doc)?;
         debug!("[accept] sending delta ({} bytes) + hello", our_delta.len());
-        // Bound the writes too: a peer that stops reading stalls `write_all`
-        // once QUIC flow control fills the send buffer (a write-side
-        // slowloris).
-        with_accept_timeout("send delta", write_framed(send, &our_delta)).await?;
-        with_accept_timeout("send hello", write_framed(send, &our_hello)).await?;
+        write_update(send, &our_delta, peer)
+            .await
+            .context("[accept] Failed to send our delta")?;
+        in_time(peer, PART_TIMEOUT, write_hello(send, &our_hello))
+            .await
+            .context("[accept] Failed to send hello")?;
 
         // Receive peer's delta
         debug!("[accept] reading peer delta...");
-        let peer_delta = with_accept_timeout("read peer delta", read_framed(recv))
+        let mut peer_delta = Vec::new();
+        read_update(recv, &mut peer_delta, peer)
             .await
             .context("[accept] Failed to read peer delta")?;
         debug!("[accept] got peer delta ({} bytes)", peer_delta.len());
@@ -614,7 +730,7 @@ mod adapter {
         debug!("[accept] send finished, draining recv until peer EOF...");
         // The initiator finishes its stream only AFTER writing its delta, so
         // its EOF proves nothing follows the delta we read.
-        with_accept_timeout("drain recv stream", drain_until_eof(recv))
+        in_time(peer, PART_TIMEOUT, drain_until_eof(recv))
             .await
             .context("[accept] drain recv stream")?;
 
@@ -1165,11 +1281,91 @@ mod adapter {
             Ok(())
         }
 
-        /// A peer that sends a length header exceeding `MAX_MSG_SIZE` must
+        /// Both sides end with the same typed refusal, whichever side found
+        /// it: the finder closes with its code, the other side reads it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_dialer_names_a_refusal_of_either_side() -> Result<()> {
+            #[derive(Clone, Copy, Debug)]
+            enum Acceptor {
+                ClosesWith(u32, &'static [u8]),
+                NamesAnUpdateOf(u64),
+            }
+            let too_large = |e: &anyhow::Error| e.downcast_ref::<UpdateTooLarge>().map(|u| u.bytes);
+            for (n, acceptor) in [
+                Acceptor::ClosesWith(PROTOCOL_MISMATCH_CODE, b"sync protocol mismatch"),
+                Acceptor::ClosesWith(UPDATE_TOO_LARGE_CODE, b"1073741825"),
+                Acceptor::ClosesWith(UPDATE_TOO_LARGE_CODE, b"\xff no number"),
+                Acceptor::ClosesWith(0, b"1073741825"),
+                Acceptor::NamesAnUpdateOf(4 << 30),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let alpn = make_alpn("loro-sync", &format!("refusal-{n}"));
+                let ep1 = create_endpoint(vec![alpn.clone()]).await?;
+                let ep2 = create_endpoint(vec![alpn.clone()]).await?;
+                let addr2 = ep2.addr();
+                let accepted = tokio::spawn(async move {
+                    let conn = ep2.accept().await.context("no connection")?.await?;
+                    let (mut send, mut recv) = conn.accept_bi().await?;
+                    read_hello(&mut recv).await?;
+                    match acceptor {
+                        Acceptor::ClosesWith(code, reason) => conn.close(code.into(), reason),
+                        Acceptor::NamesAnUpdateOf(bytes) => send.write_u64(bytes).await?,
+                    }
+                    let closed = conn.closed().await;
+                    ep2.close().await;
+                    anyhow::Ok(closed)
+                });
+                let err = timeout(
+                    Duration::from_secs(20),
+                    sync_doc_initiate(
+                        &ep1,
+                        &fresh_peer(1),
+                        &alpn,
+                        addr2,
+                        "refusal",
+                        Capabilities::read_write(),
+                    ),
+                )
+                .await
+                .with_context(|| format!("{acceptor:?}: the dialer waits"))?
+                .expect_err("a refused exchange is an error");
+                let closed = accepted.await??;
+                let mismatch = err.downcast_ref::<SyncProtocolMismatch>().is_some();
+                let expected = match acceptor {
+                    Acceptor::ClosesWith(PROTOCOL_MISMATCH_CODE, _) => (true, None),
+                    Acceptor::ClosesWith(UPDATE_TOO_LARGE_CODE, b"1073741825") => {
+                        (false, Some(MAX_UPDATE + 1))
+                    }
+                    Acceptor::ClosesWith(..) => (false, None),
+                    Acceptor::NamesAnUpdateOf(bytes) => {
+                        assert!(
+                            matches!(
+                                &closed,
+                                iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                                    if close.error_code == UPDATE_TOO_LARGE_CODE.into()
+                                        && close.reason == bytes.to_string()
+                            ),
+                            "the dialer closed without the length: {closed:?}"
+                        );
+                        (false, Some(bytes))
+                    }
+                };
+                assert_eq!(
+                    (mismatch, too_large(&err)),
+                    expected,
+                    "{acceptor:?}: {err:#}"
+                );
+            }
+            Ok(())
+        }
+
+        /// A peer that sends a length header exceeding `MAX_HELLO` must
         /// produce a loud `Err` (not a panic, not a giant allocation).
         #[tokio::test]
         #[serial_test::serial]
-        async fn read_framed_rejects_oversize_length_without_panic() -> Result<()> {
+        async fn read_hello_rejects_oversize_length_without_panic() -> Result<()> {
             let alpn = make_alpn("loro-sync", "oversize-test");
             let ep1 = create_endpoint(vec![alpn.clone()]).await?;
             let ep2 = create_endpoint(vec![alpn.clone()]).await?;
@@ -1188,7 +1384,7 @@ mod adapter {
                     .accept_bi()
                     .await
                     .map_err(|e| anyhow::anyhow!("accept_bi failed: {e}"))?;
-                read_framed(&mut recv).await
+                read_hello(&mut recv).await
             });
 
             sleep(Duration::from_millis(500)).await;
@@ -1200,12 +1396,12 @@ mod adapter {
                 .map_err(|e| anyhow::anyhow!("open_bi failed: {e}"))?;
             // Only a raw oversize length header, no body — the reader must
             // reject on the length alone before allocating.
-            let oversize_len = ((MAX_MSG_SIZE + 1) as u32).to_be_bytes();
+            let oversize_len = ((MAX_HELLO + 1) as u32).to_be_bytes();
             send.write_all(&oversize_len).await?;
             send.finish()?;
 
             let result = handle.await?;
-            let err = result.expect_err("read_framed should reject an oversize length");
+            let err = result.expect_err("read_hello should reject an oversize length");
             assert!(
                 err.to_string().contains("oversize"),
                 "expected an oversize error, got: {err}"
@@ -1217,12 +1413,12 @@ mod adapter {
 
         /// A peer that opens a stream, sends a length header, then stalls
         /// without sending the body must NOT pin the accept task forever:
-        /// `sync_doc_accept` returns a timeout `Err` after `ACCEPT_IO_TIMEOUT`.
+        /// `sync_doc_accept` returns a timeout `Err` after `PART_TIMEOUT`.
         /// Ignored by default because it waits the full 30s timeout; the fast
         /// oversize test above covers the framing bound in the default suite.
         #[tokio::test(flavor = "multi_thread")]
         #[serial_test::serial]
-        #[ignore = "waits ACCEPT_IO_TIMEOUT (~30s); run with --ignored"]
+        #[ignore = "waits PART_TIMEOUT (~30s); run with --ignored"]
         async fn acceptor_times_out_on_stalled_peer() -> Result<()> {
             let alpn = make_alpn("loro-sync", "slowloris-test");
             let ep1 = create_endpoint(vec![alpn.clone()]).await?;
@@ -1247,13 +1443,13 @@ mod adapter {
             // against.
             send.write_all(&16u32.to_be_bytes()).await?;
 
-            let outcome = tokio::time::timeout(ACCEPT_IO_TIMEOUT + Duration::from_secs(5), handle)
+            let outcome = tokio::time::timeout(PART_TIMEOUT + Duration::from_secs(5), handle)
                 .await
-                .context("acceptor did not return within ACCEPT_IO_TIMEOUT bound")?;
+                .context("acceptor did not return within PART_TIMEOUT bound")?;
             let result = outcome.context("acceptor task panicked")?;
             let err = result.expect_err("acceptor should error on a stalled peer");
             assert!(
-                format!("{err:#}").contains("timed out"),
+                err.downcast_ref::<PeerSilent>().is_some(),
                 "expected a timeout error, got: {err:#}"
             );
             // Hold the stalling initiator open until the assertion completes.
@@ -1275,13 +1471,21 @@ pub use adapter::IrohSync;
 // re-exported: it is reachable only from inside the private `adapter` module,
 // and only in a build where `test` or `test-helpers` is on.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use adapter::MAX_UPDATE;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::PROTOCOL_MISMATCH_CODE;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use adapter::PeerSilent;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::SharedTreeSyncManager;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::SyncBackend;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::SyncProtocolMismatch;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use adapter::UPDATE_TOO_LARGE_CODE;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use adapter::UpdateTooLarge;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::connection_remote_addr;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

@@ -1949,7 +1949,11 @@ mod tests {
             let conn = client_ep.connect(addr, &alpn).await?;
             initiator_enroll(&conn, &capability, tree_id).await?;
             let (mut send, mut recv) = conn.open_bi().await?;
-            let old_hello = client_doc.oplog_vv().encode();
+            let mut old_hello = b"holon-sync/2\n".to_vec();
+            serde_json::to_writer(
+                &mut old_hello,
+                &crate::peer_versions::Hello::untracked(&client_doc.oplog_vv()),
+            )?;
             send.write_all(&(old_hello.len() as u32).to_be_bytes())
                 .await?;
             send.write_all(&old_hello).await?;

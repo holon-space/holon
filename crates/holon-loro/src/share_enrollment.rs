@@ -820,8 +820,8 @@ mod wire {
     /// handshake. The handshake is a tiny fixed exchange (challenge → proof →
     /// ack) on a loopback-or-LAN QUIC stream, so a peer that stalls this long
     /// is misbehaving. A bound turns a silent/hostile peer into a loud error
-    /// instead of a hang — the same discipline the sync path applies with
-    /// `ACCEPT_IO_TIMEOUT`.
+    /// instead of a hang — the same discipline the sync path applies to
+    /// each part of an update.
     const ENROLL_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// QUIC application close code the acceptor sets when — and ONLY when —

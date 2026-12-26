@@ -1305,7 +1305,7 @@ impl Rig {
                 .dial(&id.clone(), self.dev_addr(), None, move |conn| async move {
                     mixed_proof(&conn, &cap, &cap, &id).await?;
                     let (mut send, _recv) = conn.open_bi().await?;
-                    write_frame(&mut send, b"holon-sync/2\n{").await?;
+                    write_frame(&mut send, b"holon-sync/3\n{").await?;
                     Ok(conn.closed().await)
                 }),
         )

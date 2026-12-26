@@ -16,8 +16,6 @@ use tokio::io::ReadBuf;
 
 use super::*;
 
-const PART: usize = 256 * 1024;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Way {
     ToInitiator,
@@ -25,19 +23,28 @@ enum Way {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum Place {
+    Byte(usize),
+    /// Before the first byte of the update that goes this way, where the other
+    /// side waits for this side's import and export.
+    Answer,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Link {
     Whole,
     /// Holds each way for five seconds after every part.
     Slow,
-    /// Both ways end when a byte after the first `after` bytes of `way` comes.
+    /// Both ways end when a byte after `after` comes on `way`.
     Cut {
         way: Way,
-        after: usize,
+        after: Place,
     },
-    /// `way` passes `after` bytes and then nothing, not even its end.
+    /// `way` passes the bytes before `after` and then nothing, not even its
+    /// end.
     Stands {
         way: Way,
-        after: usize,
+        after: Place,
     },
 }
 
@@ -104,12 +111,16 @@ async fn carry(
     mut to: DuplexStream,
     link: Link,
     way: Way,
+    answer: usize,
     disturbed: &AtomicBool,
 ) -> Result<(), ()> {
     let mut buf = vec![0; 64 * 1024];
     let mut passed = 0;
     let stop = match link {
-        Link::Cut { way: w, after } | Link::Stands { way: w, after } if w == way => after,
+        Link::Cut { way: w, after } | Link::Stands { way: w, after } if w == way => match after {
+            Place::Byte(n) => n,
+            Place::Answer => answer,
+        },
         _ => usize::MAX,
     };
     loop {
@@ -173,10 +184,11 @@ async fn round(initiator: &Arc<LoroDoc>, acceptor: &Arc<LoroDoc>, link: Link) ->
     let a = async move {
         exchange_as_acceptor(&mut a_send, &mut a_recv, acceptor, &to_initiator, None).await
     };
+    let hello = 4 + encode_hello(None, initiator).unwrap().len();
     let relay = async {
         let carried = tokio::try_join!(
-            carry(up_in, up_out, link, Way::ToAcceptor, &disturbed),
-            carry(down_in, down_out, link, Way::ToInitiator, &disturbed),
+            carry(up_in, up_out, link, Way::ToAcceptor, hello, &disturbed),
+            carry(down_in, down_out, link, Way::ToInitiator, 0, &disturbed),
         );
         if carried.is_err() {
             cut.store(true, Ordering::SeqCst);
@@ -251,6 +263,20 @@ async fn check(case: Case) -> Result<(), String> {
         if got.initiator.is_ok() || got.acceptor.is_ok() {
             return Err(format!("a side calls a broken exchange complete: {sides}"));
         }
+        if let Link::Stands { way, after } = case.link {
+            let waiting = match way {
+                Way::ToInitiator => &got.initiator,
+                Way::ToAcceptor => &got.acceptor,
+            };
+            let silent = waiting.as_ref().unwrap_err().downcast_ref::<PeerSilent>();
+            if silent.is_none()
+                || matches!(after, Place::Answer) && silent.unwrap().waited != ANSWER_TIMEOUT
+            {
+                return Err(format!(
+                    "the waiting side does not name the silence: {sides}"
+                ));
+            }
+        }
         if (after.0 != before.0 && after.0 != merged) || (after.1 != before.1 && after.1 != merged)
         {
             return Err(format!("a document holds a part of an update: {sides}"));
@@ -282,9 +308,10 @@ fn link() -> impl Strategy<Value = Link> {
     let at = || {
         let way = prop_oneof![Just(Way::ToInitiator), Just(Way::ToAcceptor)];
         let after = prop_oneof![
-            0..200usize,
-            (1..=4usize, 0..600usize).prop_map(|(parts, more)| parts * PART + more),
-            0..5 * PART,
+            Just(Place::Answer),
+            (0..200usize).prop_map(Place::Byte),
+            (1..=4usize, 0..600usize).prop_map(|(parts, more)| Place::Byte(parts * PART + more)),
+            (0..5 * PART).prop_map(Place::Byte),
         ];
         (way, after)
     };
@@ -306,9 +333,14 @@ fn an_exchange_moves_whole_updates_or_nothing_over_any_link() {
     let broken = [Way::ToInitiator, Way::ToAcceptor]
         .into_iter()
         .flat_map(|way| {
-            [100, PART + 300, 2 * PART + 300]
-                .into_iter()
-                .flat_map(move |after| [Link::Cut { way, after }, Link::Stands { way, after }])
+            [
+                Place::Answer,
+                Place::Byte(100),
+                Place::Byte(PART + 300),
+                Place::Byte(2 * PART + 300),
+            ]
+            .into_iter()
+            .flat_map(move |after| [Link::Cut { way, after }, Link::Stands { way, after }])
         })
         .map(|link| (several, several, link));
     let failed: Vec<String> = fixed
@@ -343,4 +375,147 @@ fn an_exchange_moves_whole_updates_or_nothing_over_any_link() {
         },
     )
     .unwrap();
+}
+
+/// What a peer puts on the wire as one update: the length it names, the bytes
+/// it sends, and whether it then ends its stream or stands.
+#[derive(Clone, Copy, Debug)]
+struct Wire {
+    named: u64,
+    sent: usize,
+    ends: bool,
+}
+
+async fn check_wire(wire: Wire) -> Result<(), String> {
+    let peer = PeerFingerprint::from_bytes([7; 32]);
+    let sent = letters(3, wire.sent).into_bytes();
+    let (mut near, mut far) = tokio::io::duplex(64 * 1024);
+    let writes = async {
+        // The reader may leave before it took everything.
+        let _ = near.write_u64(wire.named).await;
+        let _ = near.write_all(&sent).await;
+        if wire.ends {
+            drop(near);
+            return;
+        }
+        std::future::pending().await
+    };
+    let start = tokio::time::Instant::now();
+    let mut update = Vec::new();
+    let reads = async {
+        read_update(&mut far, &mut update, peer).await?;
+        let end = drain_until_eof(&mut far).await.is_ok();
+        anyhow::Ok(end)
+    };
+    tokio::pin!(writes);
+    let got = tokio::select! {
+        got = reads => got,
+        got = async { (&mut writes).await; std::future::pending().await } => got,
+    };
+    let waited = start.elapsed();
+    let says = format!("{got:?} after {waited:?}, capacity {}", update.capacity());
+    let ok = if wire.named > MAX_UPDATE {
+        let refused = got
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<UpdateTooLarge>());
+        refused.is_some_and(|e| e.bytes == wire.named) && update.capacity() == 0
+    } else if wire.sent as u64 >= wire.named {
+        let clean = wire.sent as u64 == wire.named;
+        got.as_ref().is_ok_and(|end| *end == clean) && update == sent[..wire.named as usize]
+    } else {
+        let silent = got
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<PeerSilent>());
+        got.is_err()
+            && silent.is_none() == wire.ends
+            && (wire.ends || waited.abs_diff(PART_TIMEOUT) < Duration::from_secs(1))
+            && update.capacity() <= 2 * (wire.sent + PART)
+    };
+    ok.then_some(()).ok_or(format!("{wire:?}: {says}"))
+}
+
+async fn check_written(bytes: usize) -> Result<(), String> {
+    let peer = PeerFingerprint::from_bytes([7; 32]);
+    let update = letters(4, bytes).into_bytes();
+    let (mut near, mut far) = tokio::io::duplex(64 * 1024);
+    let mut read = Vec::new();
+    let (written, got) = tokio::join!(
+        write_update(&mut near, &update, peer),
+        read_update(&mut far, &mut read, peer),
+    );
+    if written.is_err() || got.is_err() || read != update {
+        return Err(format!("{bytes} bytes: write {written:?}, read {got:?}"));
+    }
+    Ok(())
+}
+
+fn update_bytes() -> impl Strategy<Value = usize> {
+    prop_oneof![
+        (0..=4usize, 0..3usize).prop_map(|(parts, more)| (parts * PART + more).saturating_sub(1)),
+        0..5 * PART,
+    ]
+}
+
+fn wire() -> impl Strategy<Value = Wire> {
+    let named = prop_oneof![
+        4 => update_bytes().prop_map(|n| n as u64),
+        1 => (0..3u64).prop_map(|more| MAX_UPDATE - 1 + more),
+        1 => any::<u64>(),
+    ];
+    (named, update_bytes(), any::<bool>(), any::<bool>()).prop_map(|(named, sent, exact, ends)| {
+        // A reader that got all it was told of then waits for the end.
+        let whole = sent as u64 >= named;
+        Wire {
+            named,
+            sent: if exact && whole { named as usize } else { sent },
+            ends: ends || whole,
+        }
+    })
+}
+
+#[test]
+fn an_update_is_read_whole_or_refused_in_the_memory_of_what_came() {
+    let sizes = [0, 1, PART - 1, PART, PART + 1, 3 * PART + 7];
+    let wires = [
+        (4 << 30, 0, false),
+        (MAX_UPDATE + 1, PART, true),
+        (MAX_UPDATE, 0, false),
+        (MAX_UPDATE, 2 * PART + 1, false),
+        (MAX_UPDATE, 2 * PART + 1, true),
+        (PART as u64, PART + 1, true),
+        (PART as u64, PART - 1, true),
+        (PART as u64 + 1, PART, false),
+    ];
+    let failed: Vec<String> = sizes
+        .into_iter()
+        .filter_map(|bytes| in_virtual_time(check_written(bytes)).err())
+        .chain(wires.into_iter().filter_map(|(named, sent, ends)| {
+            in_virtual_time(check_wire(Wire { named, sent, ends })).err()
+        }))
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+
+    let mut runner = TestRunner::new(Config {
+        cases: 64,
+        ..Config::default()
+    });
+    runner
+        .run(&(update_bytes(), wire()), |(bytes, wire)| {
+            in_virtual_time(check_written(bytes)).map_err(TestCaseError::fail)?;
+            in_virtual_time(check_wire(wire)).map_err(TestCaseError::fail)
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_side_sends_no_byte_of_its_own_update_that_is_too_long() {
+    // Zeroed memory that nobody reads costs no pages.
+    let update = vec![0; MAX_UPDATE as usize + 1];
+    let mut sent = Vec::new();
+    let peer = PeerFingerprint::from_bytes([7; 32]);
+    let refused = in_virtual_time(write_update(&mut sent, &update, peer)).unwrap_err();
+    let refused = refused.downcast_ref::<UpdateTooLarge>().unwrap();
+    assert_eq!((refused.bytes, sent.len()), (MAX_UPDATE + 1, 0));
 }
