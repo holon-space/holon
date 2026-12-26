@@ -2,8 +2,9 @@
 //! beside the database.
 //!
 //! @pbt covers close-keeps-typed-text — for each answer of the store to typed
-//! text (accepts, refuses, answers late, never answers, breaks for good), over
-//! two sessions on one directory: no letter is lost, the quit ends in time, a
+//! text (accepts, refuses, answers late, never answers, breaks for good and
+//! forgets what it accepted but did not save), over two sessions on one
+//! directory: no letter is lost, the quit ends in time, a
 //! file that cannot be written is an error with the text in it, and text for a
 //! broken store is in the file before the quit
 
@@ -89,6 +90,10 @@ struct Session {
     rest: Answer,
     /// The place of the file is taken, so it cannot be written.
     file_blocked: bool,
+    /// The time from the answer of the store to its save.
+    saves_after_ms: u64,
+    /// The store breaks after the last key, and no key tells it.
+    breaks_before_quit: bool,
 }
 
 fn session() -> impl Strategy<Value = Session> {
@@ -113,13 +118,19 @@ fn session() -> impl Strategy<Value = Session> {
         prop::collection::vec(answer(), 0..6),
         answer(),
         prop::bool::weighted(0.2),
+        prop_oneof![Just(0), 0..60_000u64],
+        prop::bool::weighted(0.3),
     )
-        .prop_map(|(keys, answers, rest, file_blocked)| Session {
-            keys,
-            answers,
-            rest,
-            file_blocked,
-        })
+        .prop_map(
+            |(keys, answers, rest, file_blocked, saves_after_ms, breaks_before_quit)| Session {
+                keys,
+                answers,
+                rest,
+                file_blocked,
+                saves_after_ms,
+                breaks_before_quit,
+            },
+        )
 }
 
 fn fixed_sessions() -> Vec<[Session; 2]> {
@@ -141,6 +152,13 @@ fn fixed_sessions() -> Vec<[Session; 2]> {
         answers: answers.to_vec(),
         rest,
         file_blocked,
+        saves_after_ms: 0,
+        breaks_before_quit: false,
+    };
+    let unsaved = |session: Session, breaks_before_quit| Session {
+        saves_after_ms: 60_000,
+        breaks_before_quit,
+        ..session
     };
     let now = Answer::Accept { after_ms: 0 };
     let on_the_way = Answer::Accept { after_ms: 1_000 };
@@ -173,17 +191,47 @@ fn fixed_sessions() -> Vec<[Session; 2]> {
             of(&[], now, false),
         ],
         [of(&[], break_late, true), of(&[], now, false)],
+        [
+            unsaved(of(&[], now, false), true),
+            unsaved(of(&[], now, true), true),
+        ],
+        [
+            unsaved(of(&[now, now, break_now], now, false), false),
+            unsaved(of(&[now, now, panic_now], now, true), false),
+        ],
     ]
 }
 
 /// Answers typed text as the script says.
 struct Store {
     stored: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Each accepted letter of this session, with its time and block.
+    accepted: Arc<Mutex<Vec<(tokio::time::Instant, String, char)>>>,
+    saves_after: Duration,
     answers: Mutex<VecDeque<Answer>>,
     rest: Answer,
     broken: Arc<AtomicBool>,
     /// Each text that met the broken store.
     met_broken: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+/// The store breaks: what it accepted and did not save is gone.
+fn break_store(
+    broken: &AtomicBool,
+    stored: &Mutex<BTreeMap<String, String>>,
+    accepted: &Mutex<Vec<(tokio::time::Instant, String, char)>>,
+    saves_after: Duration,
+) {
+    if broken.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut stored = stored.lock().unwrap();
+    for (at, block, letter) in accepted.lock().unwrap().iter() {
+        if at.elapsed() < saves_after {
+            let text = stored.get_mut(block).expect("the store accepted a letter");
+            text.retain(|c| c != *letter);
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -213,6 +261,8 @@ impl OperationEngine for Store {
             .unwrap_or(self.rest);
         let broken = Arc::clone(&self.broken);
         let met_broken = Arc::clone(&self.met_broken);
+        let accepted = Arc::clone(&self.accepted);
+        let saves_after = self.saves_after;
         async move {
             let after_ms = match answer {
                 Answer::Accept { after_ms }
@@ -222,7 +272,7 @@ impl OperationEngine for Store {
             };
             tokio::time::sleep(Duration::from_millis(after_ms)).await;
             if matches!(answer, Answer::Break { .. }) {
-                broken.store(true, Ordering::SeqCst);
+                break_store(&broken, &stored, &accepted, saves_after);
             }
             if broken.load(Ordering::SeqCst) {
                 met_broken.lock().unwrap().push((block, value));
@@ -235,6 +285,9 @@ impl OperationEngine for Store {
                 Answer::Accept { .. } => {
                     let mut stored = stored.lock().unwrap();
                     let typed = value.chars().filter(|c| !before.contains(*c));
+                    let mut accepted = accepted.lock().unwrap();
+                    let now = tokio::time::Instant::now();
+                    accepted.extend(typed.clone().map(|c| (now, block.clone(), c)));
                     stored.entry(block).or_default().extend(typed);
                     Ok(OpOutcome::proven(None))
                 }
@@ -372,33 +425,43 @@ async fn check(sessions: [Session; 2]) {
 
     for script in sessions {
         let earlier = unsaved_texts(&file);
-        let all_in_time = script
-            .answers
-            .iter()
-            .chain([&script.rest])
-            .all(|answer| matches!(answer, Answer::Accept { after_ms } if *after_ms <= 1_000));
+        let all_in_time =
+            !script.breaks_before_quit
+                && script.answers.iter().chain([&script.rest]).all(
+                    |answer| matches!(answer, Answer::Accept { after_ms } if *after_ms <= 1_000),
+                );
+        let broken: Arc<AtomicBool> = Arc::default();
+        let accepted: Arc<Mutex<Vec<_>>> = Arc::default();
+        let saves_after = Duration::from_millis(script.saves_after_ms);
         let met_broken: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let (injector, session) = session_over(
             dir.path(),
             Store {
                 stored: Arc::clone(&stored),
+                accepted: Arc::clone(&accepted),
+                saves_after,
                 answers: Mutex::new(script.answers.into()),
                 rest: script.rest,
-                broken: Arc::default(),
+                broken: Arc::clone(&broken),
                 met_broken: Arc::clone(&met_broken),
             },
         );
         let mut on_screen = stored.lock().unwrap().clone();
         let mut typed: Vec<(String, char)> = Vec::new();
+        let mut keys = tokio::task::JoinSet::new();
         for key in script.keys {
             let block = BLOCKS[key.block].to_string();
             let letter = letters.next().expect("enough letters");
             let text = on_screen.entry(block.clone()).or_default();
             let before = text.clone();
             text.push(letter);
-            tokio::spawn(type_text(&session, &block, &before, text));
+            keys.spawn(type_text(&session, &block, &before, text));
             typed.push((block, letter));
             tokio::time::sleep(Duration::from_millis(key.then_wait_ms)).await;
+        }
+
+        if script.breaks_before_quit {
+            break_store(&broken, &stored, &accepted, saves_after);
         }
 
         let at_once = unsaved_texts(&file);
@@ -426,6 +489,8 @@ async fn check(sessions: [Session; 2]) {
             "the quit took {:?}",
             quit.elapsed()
         );
+        // The end of the process: no late answer reaches the next session.
+        keys.shutdown().await;
         let in_store = stored.lock().unwrap().clone();
         if script.file_blocked {
             std::fs::remove_dir(&file).expect("nothing is in the place of the file");

@@ -856,6 +856,95 @@ async fn text_typed_after_a_panic_survives_a_read_and_a_kill() {
     typed_text_survives_a_panic(false, Typed::After, End::ReadThenKill).await;
 }
 
+/// The store accepts a key and has not saved it when its document breaks: a
+/// save waits during both. No key follows that would meet the broken store.
+async fn a_key_accepted_before_the_save_survives_a_panic(quit: bool) {
+    let device = Device::new();
+    std::fs::write(device.vault.path().join("page.org"), PAGE_ORG).expect("write the page");
+    let s = device.boot().await;
+    device.shows("paired-page").await;
+    s.write("first", "start").await;
+    device.shows("start").await;
+    let failures = s.failures();
+    let store = s.store();
+    let doc = store.get_doc(DocScope::Global).await.expect("the doc");
+    let (reached, _subscription) = panic_in_the_next_import(&doc);
+
+    let (holds, held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let runtime = tokio::runtime::Handle::current();
+    let save = tokio::task::spawn_blocking(move || {
+        runtime.block_on(store.replace_global_files(|_| {
+            holds.send(()).expect("the test waits for the hold");
+            released.recv().expect("the test releases the save");
+            Ok(())
+        }))
+    });
+    held.await.expect("the save waits");
+    let mut editor = Editor {
+        text: "start".into(),
+        keys: 0,
+    };
+    editor.key(&s).await.expect("the store accepts the key");
+    let import = tokio::task::spawn_blocking(move || {
+        let fork = doc.with_read(|d| Ok(d.fork())).expect("a second document");
+        fork.get_text("forced").insert(0, "x").expect("an edit");
+        fork.commit();
+        let fork = LoroDocument::from_existing(Arc::new(fork), "fork");
+        doc.apply_update(&fork.export_snapshot().expect("the data of a round"))
+    });
+    assert!(
+        import.await.expect_err("the import panics").is_panic() && reached.load(Ordering::SeqCst)
+    );
+    release.send(()).expect("the save waits");
+    save.await
+        .expect("the save ends")
+        .expect("the files were not changed");
+
+    let file = device
+        .state
+        .path()
+        .join(crate::close_keeps_typed_text::UNSAVED_FILE);
+    let in_file = || {
+        crate::close_keeps_typed_text::unsaved_texts(&file)
+            .last()
+            .is_some_and(|text| text.value == editor.text)
+    };
+    if !quit {
+        until("the text in the file before the quit", in_file).await;
+        let shown = failures.lock().unwrap().clone();
+        assert!(
+            shown.iter().any(|n| n.contains("the last minutes")
+                && n.contains(&editor.text)
+                && n.contains(&file.display().to_string())),
+            "no notice names the text and its file: {shown:?}"
+        );
+    }
+    eprintln!(
+        "STOPPED {:?}",
+        holon_app::shutdown_session(&s.injector).await
+    );
+    drop(s);
+    let s = device.boot().await;
+    assert!(
+        device.pages().contains(&editor.text) || in_file(),
+        "`{}` is lost; the pages: {}",
+        editor.text,
+        device.pages()
+    );
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_accepted_before_the_save_is_kept_at_the_quit() {
+    a_key_accepted_before_the_save_survives_a_panic(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_accepted_before_the_save_is_kept_before_the_quit() {
+    a_key_accepted_before_the_save_survives_a_panic(false).await;
+}
+
 /// The devices are not paired, so only the document of the share breaks.
 #[tokio::test(flavor = "multi_thread")]
 async fn text_typed_after_a_panic_in_a_round_of_a_share_survives() {
@@ -889,7 +978,9 @@ async fn text_typed_after_a_panic_in_a_round_of_a_share_survives() {
     taker.shows("start").await;
 
     let failures = t.failures();
-    let id = share["shared_tree_id"].as_str().expect("the share has an id");
+    let id = share["shared_tree_id"]
+        .as_str()
+        .expect("the share has an id");
     let doc = t
         .injector
         .resolve::<Arc<SharedTreeSyncManager>>()
@@ -929,7 +1020,9 @@ async fn text_typed_after_a_panic_in_a_round_of_a_share_survives() {
     );
     let names = [editor.text.clone(), file.display().to_string()];
     assert!(
-        shown.iter().any(|n| names.iter().all(|name| n.contains(name))),
+        shown
+            .iter()
+            .any(|n| names.iter().all(|name| n.contains(name))),
         "no notice names the text and its file: {shown:?}"
     );
 

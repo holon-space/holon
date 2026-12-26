@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -35,6 +37,8 @@ use holon_frontend::platform::BootStep;
 use holon_frontend::platform::PlatformCapabilities;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::typed_writes::KEEP_ACCEPTED;
+use holon_frontend::typed_writes::UnsavedText;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
@@ -1021,5 +1025,90 @@ async fn text_for_a_broken_store_is_in_the_file_and_the_notice_says_so() {
             broken && !blocked,
             "{case}"
         );
+    }
+}
+
+/// Not a PBT: these are all cases. The store breaks after it accepted a text
+/// and no key follows: the text is in the file while the session runs, unless
+/// it is older than the limit, and a text refused later stands behind it.
+#[tokio::test(start_paused = true)]
+async fn accepted_text_is_in_the_file_once_the_store_breaks() {
+    let old = KEEP_ACCEPTED + Duration::from_secs(1);
+    let young = KEEP_ACCEPTED - Duration::from_secs(1);
+    for (age, blocked) in [
+        (Duration::ZERO, false),
+        (Duration::ZERO, true),
+        (young, false),
+        (old, false),
+    ] {
+        let case = format!("{age:?} blocked={blocked}");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("holon.unsaved-text.jsonl");
+        if blocked {
+            std::fs::create_dir(&file).unwrap();
+        }
+        let broken = Arc::new(AtomicBool::new(false));
+        let asked = broken.clone();
+        let store = Arc::new(Mutex::new(Store::default()));
+        let engine = build_engine_with(&store, |parts| {
+            parts.config_dir = dir.path().to_path_buf();
+            parts.store_broken =
+                Arc::new(move || std::future::ready(asked.load(Ordering::SeqCst)).boxed());
+        });
+        let notices: Arc<Mutex<Vec<String>>> = Arc::default();
+        let shown = notices.clone();
+        engine
+            .ui_state()
+            .set_op_failure_sink(Arc::new(move |text| shown.lock().unwrap().push(text)));
+        let editor = editor(0);
+        for (text, answer) in [
+            ("older text", Answer::Accept),
+            ("accepted text", Answer::Accept),
+            ("refused text", Answer::Refuse),
+        ] {
+            if answer == Answer::Refuse {
+                tokio::time::sleep(age).await;
+                assert!(!file.is_file(), "{case}: the store is not broken");
+                broken.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let about: Vec<String> = notices.lock().unwrap().clone();
+                assert_eq!(about.len(), usize::from(age != old), "{case}: {about:?}");
+                for notice in about {
+                    assert!(
+                        notice.contains("accepted text")
+                            && notice.contains("the last minutes")
+                            && notice.contains(&file.display().to_string())
+                            && notice.contains("Copy this text") == blocked,
+                        "{case}: {notice}"
+                    );
+                }
+            }
+            dispatch_text_change(&mut editor.lock().unwrap(), engine.as_ref(), text).unwrap();
+            idle().await;
+            let (_, waiting) = store.lock().unwrap().waiting.remove(0);
+            assert!(waiting.send(answer).is_ok(), "{case}: the store was asked");
+            idle().await;
+        }
+        if blocked {
+            std::fs::remove_dir(&file).unwrap();
+            dispatch_text_change(&mut editor.lock().unwrap(), engine.as_ref(), "last text")
+                .unwrap();
+            idle().await;
+            let (_, waiting) = store.lock().unwrap().waiting.remove(0);
+            assert!(waiting.send(Answer::Refuse).is_ok(), "{case}");
+            idle().await;
+        }
+        let kept: Vec<String> = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str::<UnsavedText>(line).unwrap().value)
+            .collect();
+        let expected: &[&str] = match (age == old, blocked) {
+            (true, _) => &["refused text"],
+            (false, false) => &["accepted text", "refused text"],
+            (false, true) => &["accepted text", "refused text", "last text"],
+        };
+        assert_eq!(kept, expected, "{case}");
     }
 }
