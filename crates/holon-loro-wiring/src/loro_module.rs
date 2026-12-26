@@ -41,6 +41,13 @@ use tracing::info;
 
 use crate::focus_roots_feed::FocusRootsFeed;
 
+/// Resolved once no join that an earlier session began is unfinished.
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+struct InterruptedJoinFinished;
+
 /// The SQL write authority for the `block` entity. Every Loro-side writer of
 /// blocks resolves its provider here, so all of them write through one
 /// configuration.
@@ -355,6 +362,59 @@ impl Module for LoroModule {
             },
         ));
 
+        // A pair whose re-import never ran leaves the owner's store in place
+        // and this device's own content only in the archive. The file sync and
+        // the sync controller both start after this: a page file that is read
+        // between the plan and the write of the re-import gives two nodes with
+        // one id.
+        #[cfg(all(
+            feature = "iroh-sync",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        ))]
+        injector.provide::<InterruptedJoinFinished>(Provider::root_async(|resolver| async move {
+            let store_dir = resolver
+                .resolve::<LoroDocumentStore>()
+                .storage_dir()
+                .to_path_buf();
+            if let Some(marker) = holon_loro::pairing_swap::read_marker(&store_dir)
+                .expect("[LoroModule] reading the pairing marker")
+            {
+                let pairing = resolver
+                    .resolve_async::<Arc<holon_loro::device_pairing_op::DevicePairing>>()
+                    .await;
+                let done = pairing
+                    .complete_interrupted_pairing(&marker)
+                    .await
+                    .expect("[LoroModule] finishing an interrupted pairing re-import");
+                match done {
+                    holon_loro::device_pairing_op::PairingCompletion::Completed(done) => {
+                        info!(
+                            "[LoroModule] finished an interrupted pair to {}: re-imported {} \
+                                 block(s), {} kept as a conflict copy",
+                            marker.owner, done.blocks, done.conflict_copies
+                        );
+                    }
+                    // Boots without them (D94.a): the archive keeps every
+                    // one, the marker keeps the retry, and the user has a
+                    // banner naming both.
+                    holon_loro::device_pairing_op::PairingCompletion::Deferred {
+                        orphans,
+                        archive,
+                    } => {
+                        tracing::warn!(
+                            "[LoroModule] the pair to {} left {} block(s) in {} that the \
+                                 owner's store has no parent for: {}",
+                            marker.owner,
+                            orphans.len(),
+                            archive.display(),
+                            orphans.join(", ")
+                        );
+                    }
+                }
+            }
+            Shared::new(InterruptedJoinFinished)
+        }));
+
         // Load the persisted shared subtrees locally, once per boot; the
         // device-key net starts their network legs once the key is read.
         injector.provide::<holon_filesystem::SharesRehydrated>(Provider::root_async(
@@ -366,6 +426,7 @@ impl Module for LoroModule {
                 {
                     use holon_loro::loro_share_backend::LoroShareBackend;
                     use holon_loro::loro_share_backend::rehydrate_shared_trees;
+                    resolver.resolve_async::<InterruptedJoinFinished>().await;
                     let backend = resolver.resolve_async::<Arc<LoroShareBackend>>().await;
                     let collab = resolver
                         .resolve::<LoroDocumentStore>()
@@ -469,57 +530,13 @@ impl Module for LoroModule {
                 }
             }
 
-            // A pair whose re-import never ran leaves the owner's store in
-            // place and this device's own content only in the archive. Finish
-            // it here, where the block-ordering authority the re-import writes
-            // through exists, and before the watermark advance, so the blocks
-            // it writes reach SQL.
+            // Before the watermark advance, so the blocks that it writes reach
+            // SQL.
             #[cfg(all(
                 feature = "iroh-sync",
                 not(all(target_arch = "wasm32", target_os = "unknown"))
             ))]
-            {
-                let store_dir = {
-                    let store = doc_store_arc.read().await;
-                    store.storage_dir().to_path_buf()
-                };
-                if let Some(marker) = holon_loro::pairing_swap::read_marker(&store_dir)
-                    .expect("[LoroModule] reading the pairing marker")
-                {
-                    let pairing = resolver
-                        .resolve_async::<Arc<holon_loro::device_pairing_op::DevicePairing>>()
-                        .await;
-                    let done = pairing
-                        .complete_interrupted_pairing(&marker)
-                        .await
-                        .expect("[LoroModule] finishing an interrupted pairing re-import");
-                    match done {
-                        holon_loro::device_pairing_op::PairingCompletion::Completed(done) => {
-                            info!(
-                                "[LoroModule] finished an interrupted pair to {}: re-imported {} \
-                                 block(s), {} kept as a conflict copy",
-                                marker.owner, done.blocks, done.conflict_copies
-                            );
-                        }
-                        // Boots without them (D94.a): the archive keeps every
-                        // one, the marker keeps the retry, and the user has a
-                        // banner naming both.
-                        holon_loro::device_pairing_op::PairingCompletion::Deferred {
-                            orphans,
-                            archive,
-                        } => {
-                            tracing::warn!(
-                                "[LoroModule] the pair to {} left {} block(s) in {} that the \
-                                 owner's store has no parent for: {}",
-                                marker.owner,
-                                orphans.len(),
-                                archive.display(),
-                                orphans.join(", ")
-                            );
-                        }
-                    }
-                }
-            }
+            resolver.resolve_async::<InterruptedJoinFinished>().await;
 
             // Advance the shared projection watermark to the current frontiers
             // so the controller's first reconcile starts from the loaded doc
