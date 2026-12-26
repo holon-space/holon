@@ -1463,6 +1463,7 @@ pub struct NewBlockWithProperties {
     /// The block's stable identity.
     pub id: EntityUri,
     pub content: BlockContent,
+    /// An integer `created_at` is the created time of the node.
     pub properties: HashMap<String, Value>,
     pub edges: holon_api::BlockEdges,
 }
@@ -1537,6 +1538,10 @@ pub fn write_new_node(
     crate::stable_id_index::write_stable_id(doc, node, &stable_id)?;
     let meta = tree.get_meta(node)?;
     write_content_to_meta(doc, &meta, &request.content)?;
+    let created_at = match request.properties.get("created_at") {
+        Some(Value::Integer(ms)) => *ms,
+        _ => now,
+    };
     replace_properties_in_meta(&meta, &request.properties)?;
     // Tags are edge fields (block_tags), stored in Loro meta as a JSON list
     // under "tags" (mirrors `set_block_tags`). Carrying them in the create
@@ -1568,23 +1573,9 @@ pub fn write_new_node(
             .map_err(|e| anyhow::anyhow!("serialize {}: {e}", field.column()))?;
         meta.insert(field.column(), loro::LoroValue::from(serialized.as_str()))?;
     }
-    meta.insert("created_at", loro::LoroValue::from(now))?;
+    meta.insert("created_at", loro::LoroValue::from(created_at))?;
     meta.insert("updated_at", loro::LoroValue::from(now))?;
-
-    let parent_uri = match parent_tree_id {
-        Some(pid) => block_uri_from_meta(&tree.get_meta(pid)?, pid),
-        None => EntityUri::no_parent(),
-    };
-    let mut block = Block::from_block_content(
-        EntityUri::block(&stable_id),
-        parent_uri,
-        request.content.clone(),
-    );
-    block.set_properties_map(request.properties.clone());
-    request.edges.apply_to(&mut block);
-    block.created_at = now;
-    block.updated_at = now;
-    Ok((block, node))
+    Ok((read_block_from_tree(tree, node, parent_tree_id), node))
 }
 
 /// A frontier as a consolidator [`Version`]: Loro's own binary encoding, hex.

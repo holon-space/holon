@@ -454,13 +454,6 @@ fn block_op(op_name: &str, params: HashMap<String, Value>) -> Operation {
 /// routes them somewhere dedicated (content, marks, edge junctions, positional
 /// anchors) or because they are operation-control metadata.
 ///
-/// Read by BOTH directions of the create path, which is what keeps them honest:
-/// `create` strips these from the props it writes, and
-/// `delete_inverse_create_params` strips them from the properties it splats
-/// back as params. A doc written before `marks` joined this list stores a stale
-/// `properties["marks"]`; without the second use the inverse would hand that
-/// string straight back to `create` as a real marks param and resurrect a plain
-/// block RICH (or fail on junk JSON).
 /// Edge fields are handled too; `create_handles_field` enumerates those from
 /// [`holon_api::EdgeField`].
 const CREATE_HANDLED_FIELDS: [&str; 12] = [
@@ -1153,7 +1146,13 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 BlockContent::Source(sb)
             }
             ContentType::Image => BlockContent::image(content.clone()),
-            ContentType::Text => BlockContent::text(content.clone()),
+            ContentType::Text => match &restore_marks {
+                Some(marks) => BlockContent::RichText {
+                    text: content.clone(),
+                    marks: marks.clone(),
+                },
+                None => BlockContent::text(content.clone()),
+            },
         };
 
         let backend = self.get_backend(&doc_id).await?;
@@ -1169,6 +1168,20 @@ impl CrudOperations<Block> for LoroBlockOperations {
         // upsert that updates an existing block is left irreversible.
         let is_new = existing_block.is_none();
 
+        // Set additional properties (excluding fields handled above and source
+        // block fields)
+        let mut props = HashMap::new();
+        for (key, value) in &fields {
+            if !create_handles_field(key.as_ref()) {
+                props.insert(key.to_string(), value.clone());
+            }
+        }
+        // The bag is flattened into individual keys, exactly like
+        // `SqlOperationProvider`. Explicit per-key params win over the bag
+        // (`or_insert`), matching Turso's merge order.
+        for (k, v) in bag {
+            props.entry(k).or_insert(v);
+        }
         let block = if let Some(existing) = existing_block {
             // Block exists - update it instead of creating
             tracing::debug!(
@@ -1204,44 +1217,28 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 .map_err(|e| format!("Failed to get updated block: {}", e))?
         } else {
             // Block doesn't exist - create it
+            let born: HashMap<String, Value> = props
+                .iter()
+                .filter(|(_, value)| !value.is_removed())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
             backend
-                .create_block_with_properties(
-                    parent_uri,
-                    block_content,
-                    block_uri,
-                    &HashMap::new(),
-                    &edges,
-                )
+                .create_block_with_properties(parent_uri, block_content, block_uri, &born, &edges)
                 .await
                 .map_err(|e| format!("Failed to create block: {}", e))?
         };
 
-        // Set additional properties (excluding fields handled above and source
-        // block fields)
-        let mut props = HashMap::new();
-        for (key, value) in &fields {
-            if !create_handles_field(key.as_ref()) {
-                props.insert(key.to_string(), value.clone());
-            }
-        }
-        // The bag is flattened into individual keys, exactly like
-        // `SqlOperationProvider`. Explicit per-key params win over the bag
-        // (`or_insert`), matching Turso's merge order.
-        for (k, v) in bag {
-            props.entry(k).or_insert(v);
-        }
-        if !props.is_empty() {
+        if !is_new && !props.is_empty() {
             backend
                 .update_block_properties(block.id.as_str(), &props)
                 .await
                 .map_err(|e| format!("Failed to set properties: {}", e))?;
         }
 
-        // Apply the block's marks via Peritext over the just-written text —
-        // `create_block_with_properties` and `update_block` write raw text
-        // only, so a marked block would otherwise be born (or resurrect) plain.
-        // `update_block_marked` rewrites text AND marks together.
-        if let Some(marks) = &restore_marks {
+        // A new line of text has its marks already; `update_block_marked`
+        // refuses them on a source block.
+        let born_with_marks = is_new && content_type == ContentType::Text;
+        if let Some(marks) = restore_marks.as_ref().filter(|_| !born_with_marks) {
             backend
                 .update_block_marked(block.id.as_str(), &content, marks)
                 .await
@@ -1419,66 +1416,16 @@ impl LoroBlockOperations {
         Ok(())
     }
 
-    /// Build the `create`-op params that resurrect a just-deleted LEAF block
-    /// identically: same id, parent, content (rich `Object{text, marks}` when
-    /// the block carried marks, else plain text), edge fields, every stored
-    /// property (task_state + its category sidecar, DEADLINE/PRIORITY, …), and
-    /// an `after` positional anchor (predecessor sibling id, or `Null` for
-    /// "first child") so `create` restores it at its original slot.
+    /// The `create` params that give a deleted leaf back at its old slot:
+    /// `after` names the sibling above, `Null` the first place.
     fn delete_inverse_create_params(
         block: &Block,
         predecessor: Option<String>,
     ) -> HashMap<String, Value> {
-        let mut params = HashMap::new();
-        params.insert("id".into(), Value::String(block.id.to_string()));
-        params.insert(
-            "parent_id".into(),
-            Value::String(block.parent_id.to_string()),
-        );
-        params.insert(
-            "content_type".into(),
-            Value::String(block.content_type.to_string()),
-        );
-        // Rich block ⇒ atomic Object payload so `create` reapplies marks over
-        // the same text; plain block ⇒ bare string.
-        let content = match &block.marks {
-            Some(marks) => rich_content_restore_value(&block.content, marks),
-            None => Value::String(block.content.clone()),
-        };
-        params.insert("content".into(), content);
-        if let Some(lang) = &block.source_language {
-            params.insert("source_language".into(), Value::String(lang.to_string()));
-        }
-        if let Some(name) = &block.source_name {
-            params.insert("source_name".into(), Value::String(name.clone()));
-        }
-        // Every edge field through the one canonical builder. Hand-listing
-        // them here dropped `contributes_to` from the resurrected block
-        // and bypassed the builder's duplicate-target fold, which the
-        // junction primary keys make mandatory.
-        for field in holon_api::EdgeField::ALL {
-            if field.is_empty(block) {
-                continue;
-            }
-            params.insert(field.column().into(), field.param_value(block));
-        }
-        // Stored properties become params verbatim EXCEPT the ones `create`
-        // reads as instructions rather than data. `block.marks` above is the
-        // only source of truth for this block's marks; a `properties["marks"]`
-        // left by a doc written before that key was routed to Peritext would
-        // otherwise be handed back as a real marks param.
-        for (key, value) in &block.properties {
-            if create_handles_field(key.as_str()) {
-                continue;
-            }
-            params.insert(key.clone(), value.clone());
-        }
+        let mut params = block.create_params();
         params.insert(
             "after".into(),
-            match predecessor {
-                Some(pred) => Value::String(pred),
-                None => Value::Null,
-            },
+            predecessor.map_or(Value::Null, Value::String),
         );
         params
     }
@@ -2620,11 +2567,10 @@ mod advice_dismiss_tests {
             "content must stay the plain string form, got {:?}",
             params.get("content")
         );
-        assert_eq!(
-            params.get("effort"),
-            Some(&Value::String("A".into())),
-            "ordinary properties must still splat through"
-        );
+        let Some(Value::Object(bag)) = params.get("properties") else {
+            panic!("no properties in {params:?}");
+        };
+        assert_eq!(bag.get("effort"), Some(&Value::String("A".into())));
     }
 
     /// A mark-only `set_field("marks", ...)` write must be reversible: the
@@ -2838,7 +2784,7 @@ mod advice_dismiss_tests {
         assert_eq!(result.changes.len(), 1);
         assert_eq!(result.changes[0].field, "id");
 
-        // Inverse shape: a `create` of the SAME id, rich Object content, placed
+        // Inverse shape: a `create` of the SAME id, with its marks, placed
         // after its predecessor c1.
         let inverse = match &result.undo {
             UndoAction::Undo(op) => op.clone(),
@@ -2849,10 +2795,7 @@ mod advice_dismiss_tests {
             inverse.params.get("id").and_then(|v| v.as_string()),
             Some(c2.as_str())
         );
-        assert!(
-            matches!(inverse.params.get("content"), Some(Value::Object(_))),
-            "rich block ⇒ Object content payload in the inverse"
-        );
+        assert!(inverse.params.contains_key("marks"), "{inverse:?}");
         assert_eq!(
             inverse.params.get("after").and_then(|v| v.as_string()),
             Some(c1.as_str()),

@@ -912,6 +912,65 @@ impl Block {
         );
         row
     }
+
+    /// The params of a `create` that gives this line back, its place among its
+    /// siblings excepted. Every field is taken apart by name, so a new one does
+    /// not compile until it is given back too.
+    pub fn create_params(&self) -> HashMap<String, Value> {
+        let Block {
+            id,
+            parent_id,
+            tags: _,
+            requires: _,
+            advice_suppressed: _,
+            contributes_to: _,
+            content,
+            content_type,
+            source_language,
+            source_name,
+            properties,
+            marks,
+            collapsed,
+            widget_only,
+            block_type,
+            created_at,
+            // Giving a line back is a write.
+            updated_at: _,
+        } = self;
+        let mut params: HashMap<String, Value> = HashMap::from([
+            ("id".into(), id.to_string().into()),
+            ("parent_id".into(), parent_id.to_string().into()),
+            ("content".into(), content.clone().into()),
+            ("content_type".into(), content_type.to_string().into()),
+            ("created_at".into(), Value::Integer(*created_at)),
+        ]);
+        for field in crate::EdgeField::ALL {
+            if !field.is_empty(self) {
+                params.insert(field.column().into(), field.param_value(self));
+            }
+        }
+        if let Some(language) = source_language {
+            params.insert("source_language".into(), language.to_string().into());
+        }
+        if let Some(name) = source_name {
+            params.insert("source_name".into(), name.clone().into());
+        }
+        if !properties.is_empty() {
+            params.insert("properties".into(), Value::Object(properties.clone()));
+        }
+        if let Some(marks) = marks {
+            params.insert("marks".into(), crate::marks_to_json(marks).into());
+        }
+        for (field, on) in [("collapsed", collapsed), ("widget_only", widget_only)] {
+            if *on {
+                params.insert(field.into(), true.into());
+            }
+        }
+        if let Some(name) = block_type {
+            params.insert("block_type".into(), name.clone().into());
+        }
+        params
+    }
 }
 
 /// The `block_type` every untyped block stored while the column was NOT NULL.
