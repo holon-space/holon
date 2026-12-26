@@ -156,6 +156,7 @@ mod stable_id_index;
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 mod stored_iroh_formats;
+pub mod subtree_copy;
 /// The transport seam every true-sharing backend implements. Not iroh-gated and
 /// pure-Rust: Android builds it.
 pub mod sync_transport;

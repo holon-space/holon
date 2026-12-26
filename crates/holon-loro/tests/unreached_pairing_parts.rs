@@ -51,6 +51,9 @@ impl DownstreamProjection for UnreachedParts {
     async fn flush(&self) -> Result<ProjectionPass> {
         panic!("{PROJECTION}")
     }
+    async fn flush_against_sink(&self) -> Result<ProjectionPass> {
+        panic!("{PROJECTION}")
+    }
     fn disclose_degraded(&self, why: String) {
         panic!("{PROJECTION}: {why}")
     }

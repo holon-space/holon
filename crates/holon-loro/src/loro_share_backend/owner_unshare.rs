@@ -1,0 +1,218 @@
+//! The steps by which an owner stops a share and keeps its page. Each step
+//! stands alone; `unshare` holds their order.
+
+use super::*;
+use crate::loro_document::LoroDocument;
+
+/// Why `unshare` leaves a share as it is.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnshareRefusal {
+    #[error(
+        "cannot stop sharing {page}: this device did not record whether it is the owner of the \
+         share or a guest. The page stays as it is. Copy its lines to a new page, then delete \
+         {page}."
+    )]
+    RoleNotRecorded { page: String },
+    #[error(
+        "cannot stop sharing {page}: its document is not loaded, so its lines cannot be kept. \
+         The page stays as it is. Start Holon again, then try again."
+    )]
+    NotLoaded { page: String },
+}
+
+impl LoroShareBackend {
+    /// End all network work of the share and wait for it: afterwards no guest
+    /// writes to its document. Answers what failed; everything has ended then
+    /// too.
+    pub(super) async fn end_network(&self, shared_tree_id: &SharedTreeId) -> Vec<String> {
+        let sync = self.sync_workers.write().await.remove(shared_tree_id);
+        let mut failures = cancel_workers(sync.map(|w| w.handle)).await;
+
+        // Before the endpoint drops the share: a round that goes on would dial
+        // the next peer after the drop, and the last dial of an ended kick is
+        // ended by that drop.
+        let kicks: Vec<_> = self
+            .kicks
+            .lock()
+            .unwrap()
+            .extract_if(.., |(id, _)| id == shared_tree_id)
+            .collect();
+        failures.extend(end_kicks(kicks).await);
+
+        // A share whose roster could not be rebuilt at rehydration is loaded
+        // unadvertised.
+        if let Some(identity) = self.identity.ready() {
+            failures.extend(self.stop_serving(&identity, shared_tree_id).await);
+        } else {
+            failures.extend(self.end_admissions(shared_tree_id).await);
+        }
+        failures
+    }
+
+    /// End the share's projection into SQL and wait for it.
+    pub(super) async fn end_projection(&self, shared_tree_id: &SharedTreeId) -> Vec<String> {
+        let projection = self
+            .projection_workers
+            .write()
+            .await
+            .remove(shared_tree_id.as_str());
+        cancel_workers(
+            projection
+                .into_iter()
+                .flat_map(|worker| [worker.content, worker.placement]),
+        )
+        .await
+    }
+
+    /// End the share's snapshot saves and wait for them.
+    pub(super) async fn end_saves(&self, shared_tree_id: &SharedTreeId) -> Vec<String> {
+        let save = self.save_workers.write().await.remove(shared_tree_id);
+        cancel_workers(save.map(|w| w.handle)).await
+    }
+
+    /// Project the share's rows again, for a share that stays.
+    pub(super) async fn resume_projection(
+        &self,
+        shared_tree_id: &SharedTreeId,
+        doc: &Arc<LoroDoc>,
+    ) -> Result<()> {
+        self.attach_projection_worker(shared_tree_id.to_string(), doc.clone())
+            .await?;
+        self.project_descendants_to_sql(doc, shared_tree_id).await
+    }
+
+    /// Move the share's lines into the main document, to the place of `mount`,
+    /// in one write batch. The share's document is closed and unregistered
+    /// under the same guards, so each line has one home at every moment.
+    /// Answers the id of the root line.
+    pub(super) fn take_lines_home(
+        &self,
+        collab: &LoroDocument,
+        mount: TreeID,
+        info: &shared_tree::MountInfo,
+        shared: &Arc<LoroDoc>,
+    ) -> anyhow::Result<String> {
+        let shared_tree_id = &info.shared_tree_id;
+        let shared = LoroDocument::from_existing(shared.clone(), shared_tree_id.to_string());
+        collab.with_write(WriteOrigin::ShareLifecycle, |txn| {
+            shared.close_after(|source| {
+                let roots = source.get_tree(crate::loro_backend::TREE_NAME).roots();
+                anyhow::ensure!(
+                    roots == [info.shared_root],
+                    "share {shared_tree_id} has the roots {roots:?}, not only {:?}; its other \
+                     lines have no place on this device",
+                    info.shared_root
+                );
+                let tree = txn.doc().get_tree(crate::loro_backend::TREE_NAME);
+                let parent = tree
+                    .parent(mount)
+                    .ok_or_else(|| anyhow::anyhow!("mount {mount:?} has no parent"))?;
+                let index = tree
+                    .children(parent)
+                    .and_then(|brothers| brothers.iter().position(|b| *b == mount))
+                    .ok_or_else(|| anyhow::anyhow!("mount {mount:?} is not under {parent:?}"))?;
+                let root = crate::subtree_copy::copy_subtree(
+                    source,
+                    info.shared_root,
+                    txn,
+                    parent,
+                    index,
+                )?;
+                delete_mount(txn.doc(), mount)?;
+                txn.commit();
+                self.manager.remove(shared_tree_id);
+                read_stable_id(&tree, root)
+                    .map(|id| block_uri_from_bare(&id))
+                    .ok_or_else(|| anyhow::anyhow!("the copied root {root:?} has no id"))
+            })
+        })
+    }
+
+    /// Save the main document; a failure is also a notice about `subject`.
+    pub(super) async fn save_main_document(&self, subject: &str) -> Result<()> {
+        if let Err(e) = self.store.read().await.save_all().await {
+            self.degraded_bus.emit(Condition {
+                subject: subject.to_string(),
+                reason: ConditionKind::SnapshotSaveFailed(format!(
+                    "global doc save_all failed after unshare: {e:#}"
+                )),
+            });
+            return Err(err(format!("global doc save_all after unshare: {e:#}")));
+        }
+        Ok(())
+    }
+
+    /// Bring the main document's rows into SQL, also the rows that the share's
+    /// projection wrote before.
+    pub(super) async fn project_main_document(&self) -> Result<()> {
+        let Some(projection) = self.downstream_projection.as_ref() else {
+            return Ok(());
+        };
+        let pass = projection
+            .flush_against_sink()
+            .await
+            .map_err(|e| err(format!("project the kept page: {e:#}")))?;
+        if pass.withheld() > 0 {
+            return Err(err(format!(
+                "the global projection withheld {} FK-ungrounded op(s), so the kept page did not \
+                 reach SQL",
+                pass.withheld()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Delete one row of the block table.
+    pub(super) async fn delete_row(&self, id: &str) -> Result<()> {
+        let Some(sql_ops) = self.sql_ops.as_ref() else {
+            return Ok(());
+        };
+        let mut params = StorageEntity::new();
+        params.insert("id".into(), Value::String(id.to_string()));
+        sql_ops
+            .execute_operation(&EntityName::new("block"), "delete", params)
+            .await
+            .map_err(|e| err(format!("unshare: delete row {id} from SQL: {e}")))?;
+        Ok(())
+    }
+
+    /// Delete what this device holds of the share outside its documents: the
+    /// snapshot with its roster sidecar, and the capability secret, without
+    /// which every ticket ever issued for the share is inert.
+    pub(super) async fn forget_share(&self, shared_tree_id: &SharedTreeId) -> Result<()> {
+        self.snapshot_store
+            .delete_snapshot(shared_tree_id)
+            .map_err(|e| err(format!("delete_snapshot({shared_tree_id}): {e:#}")))?;
+        self.credentials
+            .forget_capability(shared_tree_id)
+            .await
+            .map_err(|e| err(format!("revoke the capability for {shared_tree_id}: {e:#}")))?;
+        Ok(())
+    }
+}
+
+async fn cancel_workers(
+    handles: impl IntoIterator<Item = DebouncedCommitWorkerHandle>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for handle in handles {
+        if let Err(e) = handle.cancel().await {
+            failures.push(e.to_string());
+        }
+    }
+    failures
+}
+
+/// Delete `mount` and its containers from the main document.
+pub(super) fn delete_mount(doc: &LoroDoc, mount: TreeID) -> anyhow::Result<()> {
+    let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+    // Name the mount's root containers BEFORE the delete: the delete cascades
+    // and a gone node no longer names its roots. Without the purge they
+    // outlive it, holding their content in every export of the document.
+    let roots = crate::deleted_container_purge::subtree_roots(&tree, mount)
+        .map_err(|e| anyhow::anyhow!("collect mount node roots to purge: {e:#}"))?;
+    tree.delete(mount)
+        .map_err(|e| anyhow::anyhow!("delete mount node {mount:?}: {e:#}"))?;
+    crate::deleted_container_purge::purge_roots(doc, &roots)
+        .map_err(|e| anyhow::anyhow!("purge mount node containers: {e:#}"))
+}

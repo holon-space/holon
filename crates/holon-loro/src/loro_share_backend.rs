@@ -90,6 +90,10 @@ use crate::shared_tree::{self};
 use crate::ticket::Ticket;
 use crate::write_origin::WriteOrigin;
 
+mod owner_unshare;
+
+pub use owner_unshare::UnshareRefusal;
+
 /// The history row of a share placed on this device at `handle`.
 fn share_placed(handle: &str, shared_tree_id: &str) -> FieldDelta {
     FieldDelta::history_only(
@@ -3150,14 +3154,32 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
                 })
         })?;
         let shared_tree_id = info.shared_tree_id.clone();
-        self.teardown_share(
-            mount_tid,
-            info,
-            TeardownCause::Unshare,
-            ExitRoot::WithSubtree,
-        )
-        .await?;
-        let response = serde_json::json!({ "unshared": id });
+        let response = match info.role {
+            Some(MountRole::Recipient) => {
+                self.teardown_share(
+                    mount_tid,
+                    info,
+                    TeardownCause::Unshare,
+                    ExitRoot::WithSubtree,
+                )
+                .await?;
+                serde_json::json!({ "unshared": id })
+            }
+            Some(MountRole::Owner) => {
+                let kept = self.unshare_as_owner(id, mount_tid, info).await?;
+                serde_json::json!({
+                    "unshared": id,
+                    "kept": kept,
+                    "note": "The page stays on this device. Edits that a guest made and that did \
+                             not reach this device before the end are not in it.",
+                })
+            }
+            None => {
+                return Err(Box::new(UnshareRefusal::RoleNotRecorded {
+                    page: id.to_string(),
+                }));
+            }
+        };
         Ok(OperationResult::irreversible(vec![FieldDelta::history_only(
             id,
             SHARED_TREE_ID_PROPERTY,
@@ -3266,6 +3288,71 @@ impl LoroShareBackend {
             .map_err(|e| err(format!("forget the capability for {id}: {e:#}")))
     }
 
+    /// Stop an owner's share and keep its page: the lines go back into the main
+    /// document, to where `mount` stands. Answers the id of the page.
+    ///
+    /// The main document is on the disk before the share's file goes, so a
+    /// restart at any point finds the page once.
+    async fn unshare_as_owner(
+        &self,
+        handle: &str,
+        mount: TreeID,
+        info: shared_tree::MountInfo,
+    ) -> Result<String> {
+        let id = &info.shared_tree_id;
+        let shared = self.manager.get_doc(id).ok_or_else(|| {
+            Box::new(UnshareRefusal::NotLoaded {
+                page: handle.to_string(),
+            })
+        })?;
+        let failed = |what: &str, failures: Vec<String>| {
+            err(format!(
+                "unshare {handle} (share {id}): {what}: {}. The page stays as it is; try again.",
+                failures.join("; ")
+            ))
+        };
+        let collab = self.global_doc().await?;
+        let container = match info.placed_page() {
+            Some(_) => None,
+            None => Some(handle),
+        };
+
+        let failures = self.end_network(id).await;
+        if !failures.is_empty() {
+            return Err(failed("end its network work", failures));
+        }
+        let mut failures = self.end_projection(id).await;
+        let kept = if failures.is_empty() {
+            self.take_lines_home(&collab, mount, &info, &shared)
+                .map_err(|e| failures.push(format!("{e:#}")))
+                .ok()
+        } else {
+            None
+        };
+        let Some(kept) = kept else {
+            if let Err(e) = self.resume_projection(id, &shared).await {
+                failures.push(format!("project the share again: {e}"));
+            }
+            return Err(failed("take its lines back", failures));
+        };
+        let saved = self.save_main_document(&kept).await;
+        self.project_main_document().await?;
+        if let Some(container) = container {
+            self.delete_row(container).await?;
+        }
+        saved?;
+        let failures = self.end_saves(id).await;
+        self.forget_share(id).await?;
+        if !failures.is_empty() {
+            return Err(err(format!(
+                "{kept} is no longer shared and stays on this device, but the end of the share's \
+                 saves failed: {}",
+                failures.join("; ")
+            )));
+        }
+        Ok(kept)
+    }
+
     /// Tear a share down on this device, in a resurrection-safe order. Two
     /// teardowns are disclosed: a recipient leaving a page share (the page
     /// vanishes here and nowhere else), and an owner's delete revoking a share
@@ -3318,46 +3405,12 @@ impl LoroShareBackend {
         // for SQL row deletion below.
         let shared_doc = self.unregister_shared_doc(&info, &handle, root)?;
 
-        // (2) End the per-share workers and wait for them, so no save, sync or
-        // projection work call in flight resurrects the snapshot (or
-        // re-projects SQL) after we tear the rest down.
-        let save = self.save_workers.write().await.remove(&shared_tree_id);
-        let sync = self.sync_workers.write().await.remove(&shared_tree_id);
-        let projection = self
-            .projection_workers
-            .write()
-            .await
-            .remove(shared_tree_id.as_str());
-        let mut handles: Vec<DebouncedCommitWorkerHandle> = Vec::new();
-        handles.extend(save.map(|w| w.handle));
-        handles.extend(sync.map(|w| w.handle));
-        if let Some(projection) = projection {
-            handles.extend([projection.content, projection.placement]);
-        }
-        let mut failures = Vec::new();
-        for handle in handles {
-            if let Err(e) = handle.cancel().await {
-                failures.push(e.to_string());
-            }
-        }
-
-        // Before (3): a round that goes on would dial the next peer after the
-        // drop, and the last dial of an ended kick is ended by that drop.
-        let kicks: Vec<_> = self
-            .kicks
-            .lock()
-            .unwrap()
-            .extract_if(.., |(id, _)| *id == shared_tree_id)
-            .collect();
-        failures.extend(end_kicks(kicks).await);
-
-        // (3) Close the advertiser endpoint + stop advertising. A share whose
-        // roster could not be rebuilt at rehydration is loaded unadvertised.
-        if let Some(identity) = self.identity.ready() {
-            failures.extend(self.stop_serving(&identity, &shared_tree_id).await);
-        } else {
-            failures.extend(self.end_admissions(&shared_tree_id).await);
-        }
+        // (2) End everything of the share that still runs, so nothing in flight
+        // resurrects the snapshot (or re-projects SQL) after we tear the rest
+        // down.
+        let mut failures = self.end_saves(&shared_tree_id).await;
+        failures.extend(self.end_projection(&shared_tree_id).await);
+        failures.extend(self.end_network(&shared_tree_id).await);
         if !failures.is_empty() {
             return Err(err(format!(
                 "{cause:?} of share {shared_tree_id}: {}",
@@ -3365,24 +3418,12 @@ impl LoroShareBackend {
             )));
         }
 
-        // (4) Delete the mount node from the global tree, then flush to disk.
+        // (3) Delete the mount node from the global tree, then flush to disk.
         // The share's rows are the share projection's alone — the global
         // projection skips mounts and never reads the shared doc — so they are
         // deleted here, explicitly.
         collab.with_write(WriteOrigin::ShareLifecycle, |txn| {
-            let doc = txn.doc();
-            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
-            // Name the mount's root containers BEFORE the delete: the delete
-            // cascades and a gone node no longer names its roots. Without the
-            // purge they outlive it, holding their content in the global doc's
-            // state and so in every export of it.
-            let mount_roots = crate::deleted_container_purge::subtree_roots(&tree, mount_tid)
-                .map_err(|e| anyhow::anyhow!("collect mount node roots to purge: {e:#}"))?;
-            tree.delete(mount_tid)
-                .map_err(|e| anyhow::anyhow!("delete mount node {mount_tid:?}: {e:#}"))?;
-            crate::deleted_container_purge::purge_roots(doc, &mount_roots)
-                .map_err(|e| anyhow::anyhow!("purge mount node containers: {e:#}"))?;
-            Ok(())
+            owner_unshare::delete_mount(txn.doc(), mount_tid)
         })?;
         self.store
             .read()
@@ -3391,49 +3432,17 @@ impl LoroShareBackend {
             .await
             .map_err(|e| err(format!("global doc save_all after unshare: {e:#}")))?;
 
-        if let Some(sql_ops) = self.sql_ops.as_ref() {
-            let entity = EntityName::new("block");
-            if let Some(doc) = shared_doc.as_ref() {
-                for id in crate::loro_backend::snapshot_blocks_from_doc(doc).into_keys() {
-                    let mut params = StorageEntity::new();
-                    params.insert("id".into(), Value::String(id.clone()));
-                    sql_ops
-                        .execute_operation(&entity, "delete", params)
-                        .await
-                        .map_err(|e| {
-                            err(format!("unshare: delete descendant row {id} from SQL: {e}"))
-                        })?;
-                }
-            }
-            if let Some(mount_row) = mount_row.filter(|_| info.placed_page().is_none()) {
-                let mut params = StorageEntity::new();
-                params.insert("id".into(), Value::String(mount_row.clone()));
-                sql_ops
-                    .execute_operation(&entity, "delete", params)
-                    .await
-                    .map_err(|e| {
-                        err(format!(
-                            "unshare: delete container row {mount_row} from SQL: {e}"
-                        ))
-                    })?;
+        if let Some(doc) = shared_doc.as_ref() {
+            for id in crate::loro_backend::snapshot_blocks_from_doc(doc).into_keys() {
+                self.delete_row(&id).await?;
             }
         }
+        if let Some(mount_row) = mount_row.filter(|_| info.placed_page().is_none()) {
+            self.delete_row(&mount_row).await?;
+        }
 
-        // (5) Delete the on-disk snapshot — now safe, all workers are gone.
-        // This also removes the roster sidecar, so no restart can rebuild an
-        // acceptor roster for a share that no longer exists here.
-        self.snapshot_store
-            .delete_snapshot(&shared_tree_id)
-            .map_err(|e| err(format!("delete_snapshot({shared_tree_id}): {e:#}")))?;
-
-        // (6) Revoke the share as a whole: drop its capability secret. Every
-        // ticket ever issued for it is now inert — this device can no longer
-        // build the roster a holder would prove itself against, and cannot
-        // prove itself to anyone else either.
-        self.credentials
-            .forget_capability(&shared_tree_id)
-            .await
-            .map_err(|e| err(format!("revoke the capability for {shared_tree_id}: {e:#}")))?;
+        // (4) Now safe, all workers are gone.
+        self.forget_share(&shared_tree_id).await?;
 
         if let Some(reason) = disclosure {
             self.degraded_bus.emit(Condition {
@@ -3445,7 +3454,8 @@ impl LoroShareBackend {
     }
 
     /// Unregister `info`'s shared doc. `root` is checked under the doc's guard,
-    /// which excludes every writer until the doc can no longer be resolved.
+    /// so no line is added between the check and the unregistration. A writer
+    /// that found the doc before still writes to it, and the page is gone.
     fn unregister_shared_doc(
         &self,
         info: &shared_tree::MountInfo,
@@ -6732,6 +6742,12 @@ mod tests {
     #[async_trait]
     impl holon_core::DownstreamProjection for FixedPassProjection {
         async fn flush(&self) -> holon_core::traits::Result<holon_core::ProjectionPass> {
+            Ok(self.0)
+        }
+
+        async fn flush_against_sink(
+            &self,
+        ) -> holon_core::traits::Result<holon_core::ProjectionPass> {
             Ok(self.0)
         }
 

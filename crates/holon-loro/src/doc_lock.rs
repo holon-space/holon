@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -50,6 +51,14 @@ pub type AfterReadHook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(any(test, feature = "test-helpers"))]
 type HookSlot = Arc<parking_lot::Mutex<Option<AfterReadHook>>>;
 
+/// A write reached a document whose page moved to another document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "this change was not saved: the page is no longer shared, and this editor still holds the \
+     document of the share. Copy the text, then open the page again."
+)]
+pub struct DocumentClosed;
+
 #[derive(Clone)]
 pub(crate) struct DocLock {
     key: DocKey,
@@ -59,6 +68,8 @@ pub(crate) struct DocLock {
     /// a path that is already about to park for up to [`LOCK_WAIT_BUDGET`].
     /// An uncontended acquire never touches it.
     waiting: Arc<AtomicUsize>,
+    /// Set under the write guard and read under it: no write follows it.
+    closed: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-helpers"))]
     after_read: HookSlot,
 }
@@ -69,6 +80,7 @@ struct Entry {
     doc: Weak<LoroDoc>,
     lock: Arc<RwLock<()>>,
     waiting: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
     stable_ids: StableIds,
     #[cfg(any(test, feature = "test-helpers"))]
     after_read: HookSlot,
@@ -112,6 +124,7 @@ impl DocLock {
             doc: Arc::downgrade(doc),
             lock: Arc::new(RwLock::new(())),
             waiting: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
             stable_ids: StableIds::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             after_read: HookSlot::default(),
@@ -120,6 +133,7 @@ impl DocLock {
             key,
             lock: entry.lock.clone(),
             waiting: entry.waiting.clone(),
+            closed: entry.closed.clone(),
             #[cfg(any(test, feature = "test-helpers"))]
             after_read: entry.after_read.clone(),
         }
@@ -276,7 +290,20 @@ impl DocLock {
             key: self.key,
             write: true,
         };
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(DocumentClosed.into());
+        }
         f()
+    }
+
+    /// Run `f` with exclusive access and, when it succeeds, refuse every later
+    /// write with [`DocumentClosed`]. Reads stay possible.
+    pub(crate) fn close_after<R>(&self, doc_id: &str, f: impl FnOnce() -> Result<R>) -> Result<R> {
+        self.write(doc_id, || {
+            let result = f()?;
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(result)
+        })
     }
 
     /// Run `f` with shared access to the doc. Passes through when this thread

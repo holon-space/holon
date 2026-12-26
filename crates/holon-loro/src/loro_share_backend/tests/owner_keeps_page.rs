@@ -444,6 +444,10 @@ impl holon_core::DownstreamProjection for MainRows {
         self.projection().flush().await
     }
 
+    async fn flush_against_sink(&self) -> holon_core::traits::Result<holon_core::ProjectionPass> {
+        self.projection().flush_against_sink().await
+    }
+
     fn disclose_degraded(&self, why: String) {
         panic!("no pass of this rig fails: {why}");
     }

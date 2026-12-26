@@ -238,6 +238,9 @@ enum FullReason {
     /// A prior pass's sink or sidecar write failed; this pass rebuilds the
     /// base from sink truth and retries.
     SinkFail,
+    /// A caller asked for it: rows of another writer belong to this projection
+    /// now.
+    RowsTakenOver,
 }
 
 impl FullReason {
@@ -250,6 +253,7 @@ impl FullReason {
             FullReason::Orphan => "orphan",
             FullReason::Oversized => "oversized",
             FullReason::SinkFail => "sink_fail",
+            FullReason::RowsTakenOver => "rows_taken_over",
         }
     }
 }
@@ -2311,6 +2315,17 @@ impl holon_core::DownstreamProjection for LoroProjection {
         self.project()
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { format!("{e:#}").into() })
+    }
+
+    async fn flush_against_sink(&self) -> holon_core::traits::Result<ProjectionPass> {
+        {
+            // A running pass read the documents before this call; its end must
+            // not count as the pass that is asked for.
+            let _guard = self.project_lock.lock().await;
+            self.seeded.store(false, Ordering::SeqCst);
+            *self.pending_reseed_reason.lock().unwrap() = Some(FullReason::RowsTakenOver);
+        }
+        self.flush().await
     }
 
     fn disclose_degraded(&self, why: String) {

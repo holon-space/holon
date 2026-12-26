@@ -389,6 +389,12 @@ impl holon_core::downstream_projection::DownstreamProjection for DirectProjectio
         Ok(holon_core::downstream_projection::ProjectionPass::Converged)
     }
 
+    async fn flush_against_sink(
+        &self,
+    ) -> holon_core::traits::Result<holon_core::downstream_projection::ProjectionPass> {
+        self.flush().await
+    }
+
     fn disclose_degraded(&self, why: String) {
         panic!("a converged projection has nothing to disclose: {why}");
     }
@@ -413,6 +419,12 @@ impl holon_core::downstream_projection::DownstreamProjection for UnsettledProjec
     ) -> holon_core::traits::Result<holon_core::downstream_projection::ProjectionPass> {
         *self.passes.lock().unwrap() += 1;
         Ok(holon_core::downstream_projection::ProjectionPass::Unsettled)
+    }
+
+    async fn flush_against_sink(
+        &self,
+    ) -> holon_core::traits::Result<holon_core::downstream_projection::ProjectionPass> {
+        self.flush().await
     }
 
     async fn consolidator_behind_sink(&self) -> holon_core::traits::Result<bool> {

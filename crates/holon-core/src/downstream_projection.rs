@@ -68,6 +68,12 @@ pub trait DownstreamProjection: Send + Sync {
     /// success either.
     async fn flush(&self) -> Result<ProjectionPass>;
 
+    /// Like [`flush`](Self::flush), but compares every row the sink holds, not
+    /// only the changes since the last pass. For a caller after which rows that
+    /// another writer wrote belong to this projection: a pass over the changes
+    /// leaves a value of such a row that the consolidator does not hold.
+    async fn flush_against_sink(&self) -> Result<ProjectionPass>;
+
     /// Raise the projection's degraded banner with `why` as its reason, for a
     /// caller that stops re-driving a pass it can still proceed past. The
     /// projection's next converged pass clears it.

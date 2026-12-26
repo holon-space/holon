@@ -17558,6 +17558,10 @@ mod downstream_flush_tests {
                 .unwrap_or(ProjectionPass::Converged))
         }
 
+        async fn flush_against_sink(&self) -> holon_core::traits::Result<ProjectionPass> {
+            panic!("the file sync takes over no rows");
+        }
+
         async fn consolidator_behind_sink(&self) -> holon_core::traits::Result<bool> {
             Ok(false)
         }

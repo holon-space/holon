@@ -77,7 +77,7 @@ const PROPERTIES: &str = "properties";
 /// `LoroMap` resolves conflicts per key, so concurrent edits to *different*
 /// properties (e.g. `TODO` vs `PRIORITY`) merge instead of one peer's blob
 /// winning. Each value is its `serde_json::Value` JSON-encoded into a string.
-const PROPERTIES_MAP: &str = "properties_map";
+pub(crate) const PROPERTIES_MAP: &str = "properties_map";
 /// Stable block identity — a UUID assigned at creation that travels with the
 /// CRDT node across peers. Used as the SQL primary key.
 pub const STABLE_ID: &str = "id";
@@ -2835,6 +2835,24 @@ impl LoroBackend {
     /// Synchronous twin of [`Self::resolve_write_target`]: the whole resolve is
     /// a cache probe plus tree walks under the doc lock, never I/O.
     fn resolve_write_target_sync(&self, id: &str) -> Result<WriteTarget, ApiError> {
+        self.under_main_guard(|| self.resolve_write_target_guarded(id))
+    }
+
+    /// Run a lookup that asks the main document and then the shares while the
+    /// main document cannot change: a page that moves between the two is
+    /// found in one of them.
+    fn under_main_guard<R>(
+        &self,
+        lookup: impl FnOnce() -> Result<R, ApiError>,
+    ) -> Result<R, ApiError> {
+        self.collab_doc
+            .with_read(|_| Ok(lookup()))
+            .map_err(|e| ApiError::InternalError {
+                message: format!("look up a block in the main document and the shares: {e:#}"),
+            })?
+    }
+
+    fn resolve_write_target_guarded(&self, id: &str) -> Result<WriteTarget, ApiError> {
         if let Some(target) = self.resolve_layout(id) {
             return Ok(target);
         }
@@ -3479,6 +3497,14 @@ impl LoroBackend {
 
     /// Synchronous twin of [`Self::resolve_write_target_for_parent`].
     fn resolve_write_target_for_parent_sync(
+        &self,
+        parent: &EntityUri,
+        child: Option<&EntityUri>,
+    ) -> Result<ParentRoute, ApiError> {
+        self.under_main_guard(|| self.resolve_parent_route_guarded(parent, child))
+    }
+
+    fn resolve_parent_route_guarded(
         &self,
         parent: &EntityUri,
         child: Option<&EntityUri>,

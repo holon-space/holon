@@ -324,6 +324,12 @@ impl LoroDocument {
             .write(&self.doc_id, || self.write_batch(origin, f))
     }
 
+    /// Run `f` under the doc's write guard and, when it succeeds, close the
+    /// doc: each later write returns [`crate::doc_lock::DocumentClosed`].
+    pub(crate) fn close_after<R>(&self, f: impl FnOnce(&LoroDoc) -> Result<R>) -> Result<R> {
+        self.lock.close_after(&self.doc_id, || f(&self.doc))
+    }
+
     fn write_batch<F, R>(&self, origin: WriteOrigin, f: F) -> Result<R>
     where
         F: FnOnce(&WriteTxn) -> Result<R>,

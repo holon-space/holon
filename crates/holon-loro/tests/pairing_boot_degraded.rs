@@ -149,6 +149,10 @@ impl DownstreamProjection for CountingProjection {
         Ok(ProjectionPass::Converged)
     }
 
+    async fn flush_against_sink(&self) -> holon_core::Result<ProjectionPass> {
+        self.flush().await
+    }
+
     fn disclose_degraded(&self, why: String) {
         panic!("a converged projection has nothing to disclose: {why}");
     }
