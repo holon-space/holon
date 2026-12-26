@@ -76,14 +76,16 @@ const JOIN: &str = "pairing-join";
 /// Tab presses that must reach any Devices control from the open modal.
 const MAX_TABS: usize = 16;
 
+/// The chars of an invite typed key by key: each key costs a frame, and an
+/// invite is hundreds of chars.
+const TYPED_CHARS: usize = 16;
+
 /// What the section says when the field holds no invite (the join's Pre).
 const NO_INVITE: &str = "no invite";
-/// A join dials for up to 30 s (`DIAL_BUDGET`) before it refuses; the settle
-/// harness caps a deadline at 60 s.
 const OP_SETTLE: HangDeadline = HANG_DEADLINE;
 
-/// Each case replays several window settles and may dial, so few cases; the
-/// static examples run first through the same checks.
+/// Each case replays several window settles, so few cases; the static examples
+/// run first through the same checks.
 const CASES: u32 = 6;
 
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +199,13 @@ fn static_examples() -> Vec<Vec<Step>> {
             Step::Paste(Drawn::UnknownContainer, Key),
             Step::Dismiss(Key),
         ],
+        // A whole invite entered by keyboard, over a pasted one.
+        vec![
+            Step::Paste(Drawn::ClosedOffer, Click),
+            Step::Type(Drawn::UnknownContainer),
+            Step::Join(Key),
+            Step::ConfirmAdopt(Key),
+        ],
         // Join with this device's own live invite: refused by name, never a
         // self-pair.
         vec![
@@ -284,19 +293,32 @@ impl Booted {
     /// Dispatch one key; returns whether gpui handled it and the key contexts
     /// it was dispatched through.
     fn key(&self, key: &str, key_char: Option<String>) -> (bool, String) {
-        let window = self.rebind.window();
-        let keystroke = gpui::Keystroke {
+        self.keystroke(gpui::Keystroke {
             modifiers: Default::default(),
             key: key.to_string(),
             key_char,
-        };
+        })
+    }
+
+    /// Press `key` with the platform's shortcut modifier.
+    fn shortcut(&self, key: &str) {
+        self.keystroke(gpui::Keystroke {
+            modifiers: gpui::Modifiers::secondary_key(),
+            key: key.to_string(),
+            key_char: None,
+        });
+    }
+
+    fn keystroke(&self, keystroke: gpui::Keystroke) -> (bool, String) {
+        let window = self.rebind.window();
+        let pressed = keystroke.to_string();
         self.app.borrow_mut().update(|cx| {
             window
                 .update(cx, |_, win, cx| {
                     let contexts = format!("{:?}", win.context_stack());
                     (win.dispatch_keystroke(keystroke, cx), contexts)
                 })
-                .unwrap_or_else(|e| panic!("window alive for the {key} key: {e}"))
+                .unwrap_or_else(|e| panic!("window alive for the {pressed} key: {e}"))
         })
     }
 
@@ -338,14 +360,18 @@ impl Booted {
         ))
     }
 
-    /// Clear the invite field and type `text` into it, key by key.
+    /// Clear the invite field and enter `text`: its last [`TYPED_CHARS`] key by
+    /// key, what is before them with the paste shortcut.
     fn type_into_field(&self, text: &str) -> Result<(), String> {
         self.focus_by_tab(FIELD)?;
-        let held = self.text(FIELD).unwrap_or_default().chars().count();
-        for _ in 0..=held {
-            self.key("backspace", None);
+        self.shortcut("a");
+        self.key("backspace", None);
+        let pasted = text.chars().count().saturating_sub(TYPED_CHARS);
+        if pasted > 0 {
+            self.set_clipboard(&text.chars().take(pasted).collect::<String>());
+            self.shortcut("v");
         }
-        for c in text.chars() {
+        for c in text.chars().skip(pasted) {
             let key = if c == ' ' {
                 "space".to_string()
             } else {
