@@ -172,7 +172,7 @@ async fn page(engine: &BackendEngine, root: &EntityUri) -> Page {
 }
 
 /// The fixed cases, then `drawn` cases of `kind`, all on one engine.
-fn page_undo(fixed: Vec<person_undo_page::Case>, drawn: Option<Kind>) {
+fn page_undo(kind: Kind) {
     let runtime = runtime();
     let engine = runtime.block_on(block_engine());
     let number = std::cell::Cell::new(0);
@@ -187,35 +187,33 @@ fn page_undo(fixed: Vec<person_undo_page::Case>, drawn: Option<Kind>) {
             case,
         ))
     };
-    let red: Vec<String> = fixed
+    let red: Vec<String> = person_undo_page::examples(kind)
         .iter()
         .filter_map(|case| Some(format!("{}: {}", case.name, run(case).err()?)))
         .collect();
     assert!(red.is_empty(), "{}", red.join("\n"));
-    if let Some(kind) = drawn {
-        proptest!(cases(64), |(case in person_undo_page::cases(kind))| {
-            run(&case)?;
-        });
-    }
+    proptest!(cases(64), |(case in person_undo_page::cases(kind))| {
+        run(&case)?;
+    });
     runtime.block_on(close(&engine));
 }
 
 #[test]
 fn undo_gives_a_deleted_line_back_whole() {
-    page_undo(person_undo_page::examples(Kind::Delete), Some(Kind::Delete));
+    page_undo(Kind::Delete);
 }
 
 #[test]
 fn undo_gives_joined_lines_back_whole() {
-    page_undo(person_undo_page::examples(Kind::Join), Some(Kind::Join));
+    page_undo(Kind::Join);
 }
 
 #[test]
 fn undo_gives_a_split_line_back_whole() {
-    page_undo(person_undo_page::examples(Kind::Split), Some(Kind::Split));
+    page_undo(Kind::Split);
 }
 
 #[test]
 fn a_line_of_another_kind_is_not_joined() {
-    page_undo(person_undo_page::joins_that_write_nothing(), None);
+    page_undo(Kind::RefusedJoin);
 }

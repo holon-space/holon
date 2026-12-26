@@ -32,6 +32,7 @@ use validated::Validated;
 use crate::pbt::transition_budgets::ExpectedSql;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::REACTIVE_BASE;
+use crate::pbt::transitions::join_block::backspace_target;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transitions::join_block::join_expected_sql;
 
@@ -116,20 +117,7 @@ where
         // no-ops without one, so the ref no-ops too and the next
         // backspace hits the same wall).
         commit_active_editor_if_changed(state);
-        let prev = state.previous_sibling(&block_id);
-        let target = match (&prev, state.parent_of(&block_id)) {
-            (Some(_), _) => holon_pbt_core::capabilities::join_merge_target(&block_id, state),
-            // Ruling BS-1(a): a page parent is the document's title, not a
-            // merge target — Backspace in its first block does nothing.
-            (None, Some(parent)) => (state.is_text_block(&parent)
-                && !state.is_layout_block(&parent)
-                && !state.is_page_block(&parent)
-                && !parent.is_no_parent()
-                && !parent.is_sentinel())
-            .then_some(parent),
-            (None, None) => None,
-        };
-        let Some(target) = target else {
+        let Some(target) = backspace_target(&block_id, state) else {
             continue;
         };
         // Join boundary = the merge target's pre-join content length —

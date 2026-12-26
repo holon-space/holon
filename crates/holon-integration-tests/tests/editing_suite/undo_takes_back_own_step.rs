@@ -215,7 +215,7 @@ async fn page(app: &TestEnvironment, root: &EntityUri) -> Page {
 }
 
 /// The fixed cases, then drawn cases of `kind`, all in one session.
-fn page_undo(fixed: Vec<person_undo_page::Case>, drawn: Option<Kind>) {
+fn page_undo(kind: Kind) {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let app = runtime.block_on(async {
         let app = TestEnvironment::new(runtime.clone()).expect("environment");
@@ -234,39 +234,37 @@ fn page_undo(fixed: Vec<person_undo_page::Case>, drawn: Option<Kind>) {
             case,
         ))
     };
-    let red: Vec<String> = fixed
+    let red: Vec<String> = person_undo_page::examples(kind)
         .iter()
         .filter_map(|case| Some(format!("{}: {}", case.name, run(case).err()?)))
         .collect();
     assert!(red.is_empty(), "{}", red.join("\n"));
-    if let Some(kind) = drawn {
-        let config = ProptestConfig {
-            cases: 16,
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        };
-        proptest!(config, |(case in person_undo_page::cases(kind))| {
-            run(&case)?;
-        });
-    }
+    let config = ProptestConfig {
+        cases: 16,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(case in person_undo_page::cases(kind))| {
+        run(&case)?;
+    });
 }
 
 #[test]
 fn undo_gives_a_deleted_line_back_whole_with_loro() {
-    page_undo(person_undo_page::examples(Kind::Delete), Some(Kind::Delete));
+    page_undo(Kind::Delete);
 }
 
 #[test]
 fn undo_gives_joined_lines_back_whole_with_loro() {
-    page_undo(person_undo_page::examples(Kind::Join), Some(Kind::Join));
+    page_undo(Kind::Join);
 }
 
 #[test]
 fn undo_gives_a_split_line_back_whole_with_loro() {
-    page_undo(person_undo_page::examples(Kind::Split), Some(Kind::Split));
+    page_undo(Kind::Split);
 }
 
 #[test]
 fn a_line_of_another_kind_is_not_joined_with_loro() {
-    page_undo(person_undo_page::joins_that_write_nothing(), None);
+    page_undo(Kind::RefusedJoin);
 }

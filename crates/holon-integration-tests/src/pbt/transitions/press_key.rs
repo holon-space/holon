@@ -39,6 +39,7 @@ use crate::pbt::transition_budgets::MutationKind;
 use crate::pbt::transition_budgets::REACTIVE_BASE;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::expected_sql_for_kind;
+use crate::pbt::transitions::join_block::backspace_target;
 
 /// Press a structural key chord (Enter, Backspace, Escape) in the active
 /// editor. Gated to `PBT_ATOMIC_EDITOR=1` runs.
@@ -251,29 +252,12 @@ impl<
         }
         // Backspace at position 0: commit, then join — IF a merge target
         // exists. Unlike `JoinBlock` (whose preconditions guarantee a target),
-        // a Backspace-at-0 chord can land on a first child with no joinable
-        // parent; prod's `join_block` op finds no merge target and no-ops, so
-        // the ref no-ops too. When a target exists, join semantics are the
+        // a Backspace-at-0 chord can land on a block that prod does not join;
+        // the ref then writes nothing too. When a target exists, join semantics are the
         // shared cap fn's.
         else if matches!(single, Some(Key::Backspace)) && !has_modifier && cursor_byte == 0 {
             commit_active_editor_if_changed(state);
-            let prev = state.previous_sibling(&block_id);
-            let parent = state.parent_of(&block_id);
-            let joinable = match (&prev, &parent) {
-                (Some(_), _) => true,
-                (None, Some(p)) => {
-                    // Only join into parent if parent is a non-layout text
-                    // block, and never into a page — ruling BS-1(a): that
-                    // parent is the document's title.
-                    state.is_text_block(p)
-                        && !state.is_layout_block(p)
-                        && !state.is_page_block(p)
-                        && !p.is_no_parent()
-                        && !p.is_sentinel()
-                }
-                _ => false,
-            };
-            if joinable {
+            if backspace_target(&block_id, state).is_some() {
                 crate::pbt::transitions::join_block::join_block_apply_to_ref(&block_id, state);
                 // The joined (deleted) block's editor closes; prod's follow-up
                 // re-focus lands on the merge target via the op response, which

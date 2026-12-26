@@ -3434,7 +3434,7 @@ impl ReferenceState {
         let prev_id = self.previous_sibling(block_id);
         let target_id = match &prev_id {
             Some(_) => holon_pbt_core::capabilities::join_merge_target(block_id, self)
-                .expect("join_block: a previous sibling yields a merge target"),
+                .expect("join_block: both lines are text"),
             None => block.parent_id.clone(),
         };
         let into_parent = prev_id.is_none();

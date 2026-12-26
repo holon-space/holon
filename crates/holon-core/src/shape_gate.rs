@@ -302,6 +302,7 @@ pub async fn judge_plan(
             if e.is::<crate::BlockNotInWriteAuthority>()
                 || e.is::<crate::PageBoundaryRefused>()
                 || e.is::<crate::LinesBelowRefused>()
+                || e.is::<crate::JoinRefused>()
             {
                 return e;
             }

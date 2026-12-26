@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use chrono::DateTime;
 use chrono::Utc;
 use holon_api::Change;
+use holon_api::ContentType;
 use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::Operation;
@@ -533,6 +534,35 @@ pub type CreateResult = (String, OperationResult);
 )]
 pub struct PageBoundaryRefused {
     pub block: EntityUri,
+}
+
+/// A join refused because one of its two lines is not a line of text: a page
+/// title, a typed line, a source block or a picture. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Only lines of text can be joined: {line} is {kind}")]
+pub struct JoinRefused {
+    pub line: EntityUri,
+    pub kind: &'static str,
+}
+
+impl JoinRefused {
+    fn check(line: &holon_api::Block) -> std::result::Result<(), Self> {
+        let kind = if line.is_page() {
+            "a page"
+        } else if line.block_type.is_some() {
+            "a typed line"
+        } else {
+            match line.content_type {
+                ContentType::Text => return Ok(()),
+                ContentType::Source => "a source block",
+                ContentType::Image => "a picture",
+            }
+        };
+        Err(Self {
+            line: line.id.clone(),
+            kind,
+        })
+    }
 }
 
 /// The undo of a split refused because lines stand below the line that the
@@ -2254,6 +2284,11 @@ where
                 .ok_or_else(|| anyhow::anyhow!("Cannot join: parent {parent_id} not found"))?
         };
 
+        let mut target_line = target.whole_line();
+        let mut line = block.whole_line();
+        JoinRefused::check(&target_line)?;
+        JoinRefused::check(&line)?;
+
         let target_uri = target.id().clone();
         let target_content = read_content_via_cells(self.cells(), &target_uri)
             .unwrap_or_else(|| target.content().to_string());
@@ -2313,9 +2348,7 @@ where
             }
         }
 
-        let mut target_line = target.whole_line();
         target_line.content = target_content;
-        let mut line = block.whole_line();
         line.content = block_content;
         let target_marks = target_line.marks.clone().unwrap_or_default();
         changes.extend(

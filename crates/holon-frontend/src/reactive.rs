@@ -6023,10 +6023,7 @@ fn interaction_span(entity_name: &str, op_name: &str, block: Option<&str>) -> tr
 /// Log an op failure under `what`. An expected refusal the user is told about
 /// is a WARN; any other failure is an app error on `tracker`.
 fn disclose_op_failure(tracker: &holon_core::PublishErrorTracker, what: &str, err: &anyhow::Error) {
-    if err
-        .downcast_ref::<holon_core::PageBoundaryRefused>()
-        .is_some()
-    {
+    if err.is::<holon_core::PageBoundaryRefused>() || err.is::<holon_core::JoinRefused>() {
         tracing::warn!("{what}: {err:#}");
     } else {
         tracker.record_error();

@@ -50,6 +50,13 @@ pub struct JoinBlock {
 
 // ── Capability-bound free functions (Phase 3) ─────────────────────
 
+/// The block that Backspace at the start of `id` joins it into. `None` when
+/// prod writes nothing, and for a first child of a layout block.
+pub(crate) fn backspace_target<R: RefBlockTree>(id: &EntityUri, state: &R) -> Option<EntityUri> {
+    holon_pbt_core::capabilities::join_merge_target(id, state)
+        .filter(|target| state.previous_sibling(id).is_some() || !state.is_layout_block(target))
+}
+
 pub fn join_block_preconditions<R: RefBlockTree + RefFocus + RefLifecycle>(
     block_id: &EntityUri,
     state: &R,
@@ -93,30 +100,10 @@ pub fn join_block_preconditions<R: RefBlockTree + RefFocus + RefLifecycle>(
         Reason::FocusedNotDescendantOfFocusRoot,
     ));
 
-    // Case 1: a previous sibling exists → join into the block above it in the
-    // visible outline (that sibling's deepest last visible descendant), which
-    // must be text.
-    let prev_text = state.previous_sibling(block_id).is_some()
-        && holon_pbt_core::capabilities::join_merge_target(block_id, state)
-            .is_some_and(|target| state.is_text_block(&target));
-
-    // Case 2: no previous sibling AND parent is a non-layout, non-PAGE text
-    // block. Ruling BS-1(a): the page above a document's first block is its
-    // title, so prod refuses the join and the transition must not generate one.
-    let parent_ok = if !prev_text && state.previous_sibling(block_id).is_none() {
-        match state.parent_of(block_id) {
-            Some(parent) => {
-                state.is_text_block(&parent)
-                    && !state.is_layout_block(&parent)
-                    && !state.is_page_block(&parent)
-            }
-            None => false,
-        }
-    } else {
-        prev_text
-    };
-
-    checks.push(check(prev_text || parent_ok, Reason::PreconditionFailed));
+    checks.push(check(
+        backspace_target(block_id, state).is_some(),
+        Reason::PreconditionFailed,
+    ));
     checks
         .into_iter()
         .collect::<Validated<Vec<()>, _>>()

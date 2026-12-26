@@ -126,6 +126,7 @@ pub use traits::Delivery;
 pub use traits::DeltaFingerprint;
 pub use traits::EventOrigin;
 pub use traits::FieldDelta;
+pub use traits::JoinRefused;
 pub use traits::LinesBelowRefused;
 pub use traits::MarkOperations;
 pub use traits::MatviewHook;

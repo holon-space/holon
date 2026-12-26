@@ -21,6 +21,7 @@ use holon_api::OpOrigin;
 use holon_api::Tags;
 use holon_api::UndoOutcome;
 use holon_api::Value;
+use holon_core::JoinRefused;
 use holon_core::storage::types::StorageEntity;
 use proptest::prelude::*;
 
@@ -53,8 +54,10 @@ pub enum Expect {
     /// Another writer does this after the steps; the undo then writes nothing
     /// and says so.
     KeepsForeign(PageStep),
-    /// The step writes nothing.
-    NoWrite,
+    /// As [`Expect::ThereAndBack`]; between the last step and its undo, a join
+    /// of this line is refused with [`JoinRefused`], writes nothing and leaves
+    /// no undo step.
+    JoinRefused(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +75,8 @@ pub enum Kind {
     Delete,
     Join,
     Split,
+    /// A join of a line of text and a line of another kind.
+    RefusedJoin,
 }
 
 /// Each copy of the page that the store keeps, the write authority's first;
@@ -164,12 +169,30 @@ fn differences(expected: &Page, actual: &Page) -> Vec<String> {
     found
 }
 
-async fn op(engine: &BackendEngine, name: &str, params: StorageEntity, origin: OpOrigin) {
-    let shown = format!("{name} {params:?}");
+async fn try_op(
+    engine: &BackendEngine,
+    name: &str,
+    params: StorageEntity,
+    origin: OpOrigin,
+) -> anyhow::Result<()> {
     engine
         .execute_operation(&EntityName::new("block"), name, params, origin)
+        .await?;
+    Ok(())
+}
+
+async fn op(engine: &BackendEngine, name: &str, params: StorageEntity, origin: OpOrigin) {
+    let shown = format!("{name} {params:?}");
+    try_op(engine, name, params, origin)
         .await
         .unwrap_or_else(|e| panic!("{shown}: {e:#}"));
+}
+
+/// Backspace at the start of `line`.
+async fn join(engine: &BackendEngine, page: &Page, line: usize) -> anyhow::Result<()> {
+    let id = page[0][line + 1].id.to_string();
+    let join = params(vec![("id", id.into()), ("position", 0_i64.into())]);
+    try_op(engine, "join_block", join, OpOrigin::User).await
 }
 
 fn params(pairs: Vec<(&str, Value)>) -> StorageEntity {
@@ -284,10 +307,7 @@ async fn take(engine: &BackendEngine, page: &Page, step: &PageStep, origin: OpOr
     let at = |line: usize| &page[0][line + 1];
     let id = |line: usize| ("id", Value::from(at(line).id.to_string()));
     match step {
-        PageStep::Join(line) => {
-            let join = params(vec![id(*line), ("position", 0_i64.into())]);
-            op(engine, "join_block", join, origin).await
-        }
+        PageStep::Join(line) => join(engine, page, *line).await.expect("a join"),
         PageStep::Split { line, at: letter } => {
             let content = &at(*line).content;
             let byte = content
@@ -340,7 +360,15 @@ pub async fn undo_gives_the_page_back(
         )))
     };
     match &case.expect {
-        Expect::NoWrite => return same(&pages[0], last, "a step that writes nothing".into()),
+        Expect::JoinRefused(line) => {
+            let outcome = join(engine, last, *line).await;
+            let after = read(&root).await;
+            same(last, &after, format!("a join that answered {outcome:?}"))?;
+            prop_assert!(
+                outcome.as_ref().is_err_and(|e| e.is::<JoinRefused>()),
+                "a join that must be refused answered {outcome:?}"
+            );
+        }
         Expect::KeepsForeign(foreign) => {
             let agent = OpOrigin::Agent {
                 session_id: "s".into(),
@@ -483,14 +511,9 @@ fn line() -> impl Strategy<Value = Block> {
         )
 }
 
-/// One step of `kind` on a drawn page of three lines.
-pub fn cases(kind: Kind) -> impl Strategy<Value = Case> {
-    let step = (0..3_usize, 0..9_usize).prop_map(move |(line, at)| match kind {
-        Kind::Delete => PageStep::Delete(line),
-        Kind::Join => PageStep::Join(line),
-        Kind::Split => PageStep::Split { line, at },
-    });
-    (proptest::collection::vec(line(), 3), step).prop_map(|(mut lines, step)| {
+/// Three drawn lines.
+fn lines() -> impl Strategy<Value = Vec<Block>> {
+    proptest::collection::vec(line(), 3).prop_map(|mut lines| {
         for (index, line) in lines.iter_mut().enumerate() {
             for edges in [
                 &mut line.requires,
@@ -500,13 +523,45 @@ pub fn cases(kind: Kind) -> impl Strategy<Value = Case> {
                 edges.retain(|target| *target != line_uri(index));
             }
         }
-        Case {
-            name: "drawn".into(),
-            lines,
-            steps: vec![step],
-            expect: Expect::ThereAndBack,
-        }
+        lines
     })
+}
+
+/// One step of `kind` on a drawn page of three lines.
+pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
+    let case = |lines, step, expect| Case {
+        name: "drawn".into(),
+        lines,
+        steps: vec![step],
+        expect,
+    };
+    if let Kind::RefusedJoin = kind {
+        let other = proptest::sample::select(other_kinds().to_vec());
+        return (lines(), other, 1..3_usize, any::<bool>())
+            .prop_map(move |(mut lines, (_, other), joined, above)| {
+                let (other_line, text_line) = match above {
+                    true => (joined - 1, joined),
+                    false => (joined, joined - 1),
+                };
+                lines[other_line] = other;
+                let write = PageStep::Write {
+                    line: text_line,
+                    field: "Note",
+                    value: "written before the join".into(),
+                };
+                case(lines, write, Expect::JoinRefused(joined))
+            })
+            .boxed();
+    }
+    let step = (0..3_usize, 0..9_usize).prop_map(move |(line, at)| match kind {
+        Kind::Delete => PageStep::Delete(line),
+        Kind::Join => PageStep::Join(line),
+        Kind::Split => PageStep::Split { line, at },
+        Kind::RefusedJoin => unreachable!("drawn above"),
+    });
+    (lines(), step)
+        .prop_map(move |(lines, step)| case(lines, step, Expect::ThereAndBack))
+        .boxed()
 }
 
 /// A task with a tag, a date, a link, bold words, an edge and a property.
@@ -564,6 +619,7 @@ pub fn examples(kind: Kind) -> Vec<Case> {
     let write = |line, field, value| PageStep::Write { line, field, value };
     use Expect::*;
     match kind {
+        Kind::RefusedJoin => refused_joins(),
         Kind::Delete => vec![
             case("a task", page(), vec![PageStep::Delete(1)], ThereAndBack),
             case(
@@ -677,8 +733,8 @@ pub fn examples(kind: Kind) -> Vec<Case> {
     }
 }
 
-/// Backspace between a line of text and a line of another kind, both ways.
-pub fn joins_that_write_nothing() -> Vec<Case> {
+/// A line of each kind that Backspace does not join.
+fn other_kinds() -> [(&'static str, Block); 4] {
     let typed = Block {
         block_type: Some(EntityName::new("person")),
         ..plain("Ada")
@@ -702,18 +758,23 @@ pub fn joins_that_write_nothing() -> Vec<Case> {
         ("a source block", source),
         ("a page", page),
     ]
-    .into_iter()
-    .flat_map(|(name, other)| {
-        [
-            (format!("{name} above"), vec![other.clone(), plain("text")]),
-            (format!("{name} below"), vec![plain("text"), other]),
-        ]
-    })
-    .map(|(name, lines)| Case {
-        name,
-        lines,
-        steps: vec![PageStep::Join(1)],
-        expect: Expect::NoWrite,
-    })
-    .collect()
+}
+
+/// A line of another kind above or below a line of text.
+fn refused_joins() -> Vec<Case> {
+    other_kinds()
+        .into_iter()
+        .flat_map(|(name, other)| {
+            [
+                (format!("{name} above"), vec![other.clone(), plain("text")]),
+                (format!("{name} below"), vec![plain("text"), other]),
+            ]
+        })
+        .map(|(name, lines)| Case {
+            name,
+            lines,
+            steps: Vec::new(),
+            expect: Expect::JoinRefused(1),
+        })
+        .collect()
 }

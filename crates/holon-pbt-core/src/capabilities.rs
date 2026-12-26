@@ -386,13 +386,16 @@ pub const OUTLINE_DESCENT_LIMIT: usize = 4096;
 /// and renders collapsed-until-clicked). Without a previous sibling the block
 /// above IS the parent, which is the child→parent join.
 ///
-/// `None` when `id` is the first child of a virtual root — nothing precedes it.
+/// `None` when `id` is the first child of a virtual root — nothing precedes it
+/// — and when `id` or the block above is a page or no text: prod refuses that
+/// join.
 pub fn join_merge_target<R: RefBlockTree + ?Sized>(id: &EntityUri, state: &R) -> Option<EntityUri> {
+    let joinable = |id: &EntityUri| state.is_text_block(id) && !state.is_page_block(id);
+    if !joinable(id) {
+        return None;
+    }
     let Some(prev) = state.previous_sibling(id) else {
-        // Ruling BS-1(a), 2026-08-18: above a document's FIRST block sits its
-        // page, whose content is the title — identity, not text. Backspace
-        // there is a no-op; the child→parent join stays for non-page parents.
-        return state.parent_of(id).filter(|p| !state.is_page_block(p));
+        return state.parent_of(id).filter(joinable);
     };
     let mut target = prev;
     let mut visited: Vec<EntityUri> = vec![target.clone()];
@@ -409,7 +412,7 @@ pub fn join_merge_target<R: RefBlockTree + ?Sized>(id: &EntityUri, state: &R) ->
             &visited[visited.len().saturating_sub(16)..]
         );
     }
-    Some(target)
+    Some(target).filter(joinable)
 }
 
 /// Block-tree mutations. Concrete impls maintain whatever bookkeeping
