@@ -648,12 +648,58 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Every name is one part of the static cases and of the draws, and one test,
+/// so that no single test needs the time of all cases.
+macro_rules! parts {
+    ($($part:ident)+) => {
+        const PARTS: &[&str] = &[$(stringify!($part)),+];
+
+        mod share_mount_boot_keeps_writeback_running {
+            $(#[test]
+            fn $part() {
+                super::run_part(stringify!($part));
+            })+
+        }
+    };
+}
+
+parts!(part_1 part_2 part_3 part_4);
+
+/// The draws of all parts together.
+const DRAWN_CASES: u32 = 8;
+
+fn static_part(name: &str) -> Vec<Case> {
+    let part = PARTS.iter().position(|part| *part == name);
+    static_cases()
+        .into_iter()
+        .skip(part.expect("a part of the list"))
+        .step_by(PARTS.len())
+        .collect()
+}
+
+fn draws_per_part() -> u32 {
+    DRAWN_CASES / PARTS.len() as u32
+}
+
+/// A fixed list has no input to draw, so this is no property test.
 #[test]
-fn share_mount_boot_keeps_writeback_running() {
+fn the_parts_hold_each_static_case_once_and_all_draws() {
+    let sorted = |cases: Vec<Case>| {
+        let mut cases: Vec<_> = cases.iter().map(|case| format!("{case:?}")).collect();
+        cases.sort();
+        cases
+    };
+    let parts = PARTS.iter().flat_map(|part| static_part(part)).collect();
+    assert_eq!(sorted(parts), sorted(static_cases()));
+    assert_eq!(draws_per_part() * PARTS.len() as u32, DRAWN_CASES);
+}
+
+fn run_part(name: &str) {
     init_tracing();
     let known_reds = KnownReds::load().expect("known-reds registry");
-    // Every static case runs, so one red names all the shapes it hits.
-    let failed: Vec<String> = static_cases()
+    // Every static case of the part runs, so one red names all the shapes it
+    // hits.
+    let failed: Vec<String> = static_part(name)
         .iter()
         .filter_map(|case| {
             let checked = check_case(case);
@@ -672,10 +718,10 @@ fn share_mount_boot_keeps_writeback_running() {
     // known-reds classifier reads as the signature.
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 
-    const CASES: u32 = 8;
+    let cases = draws_per_part();
     let Sample { result, tally, .. } = draw_sample(
         ProptestConfig {
-            cases: CASES,
+            cases,
             failure_persistence: None,
             ..ProptestConfig::default()
         },
@@ -688,11 +734,11 @@ fn share_mount_boot_keeps_writeback_running() {
             }
         },
     );
-    eprint!("{}", tally.disclose(CASES));
+    eprint!("{}", tally.disclose(cases));
     if let Err(e) = result {
         panic!("{e}");
     }
-    if let Err(breach) = tally.check_floor(CASES) {
+    if let Err(breach) = tally.check_floor(cases) {
         panic!("{breach}");
     }
 }
