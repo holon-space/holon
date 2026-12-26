@@ -177,7 +177,7 @@ async fn close_typed_writes(injector: &fluxdi::Injector) -> Result<()> {
     let file = injector
         .resolve::<HolonConfig>()
         .resolve_unsaved_text_file(&injector.resolve::<crate::ConfigDir>().0);
-    if let Err(e) = crate::unsaved_text::keep(&file, &unsaved) {
+    if let Err(e) = holon_frontend::typed_writes::unsaved_text::keep(&file, &unsaved) {
         let texts: Vec<&str> = unsaved.iter().map(|text| text.value.as_str()).collect();
         anyhow::bail!(
             "shutdown: typed text was not saved, and {} cannot be written: {e}. The text: {}",
