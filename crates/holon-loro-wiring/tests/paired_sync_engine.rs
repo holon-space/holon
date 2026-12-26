@@ -1033,7 +1033,40 @@ fn unsaved(device: usize, trims: bool) -> Op {
     Op::KillUnsaved { device, trims }
 }
 
-fn fixed_cases() -> Vec<(&'static str, usize, Vec<Op>)> {
+type FixedCase = (&'static str, usize, Vec<Op>);
+
+fn sleep_cases() -> Vec<FixedCase> {
+    vec![
+        (
+            "the phone sleeps in the middle of a round that it dialled",
+            2,
+            vec![
+                JOIN,
+                JOIN,
+                JOIN,
+                Op::Sleep {
+                    device: 1,
+                    dials: true,
+                },
+            ],
+        ),
+        (
+            "the phone sleeps in the middle of a round of the owner",
+            2,
+            vec![
+                JOIN,
+                JOIN,
+                JOIN,
+                Op::Sleep {
+                    device: 1,
+                    dials: false,
+                },
+            ],
+        ),
+    ]
+}
+
+fn fixed_cases() -> Vec<FixedCase> {
     let restart = |device| Op::Restart {
         device,
         times: 1,
@@ -1128,32 +1161,6 @@ fn fixed_cases() -> Vec<(&'static str, usize, Vec<Op>)> {
                 .fold(vec![JOIN; 3], |ops, op| [ops, vec![op]].concat()),
         ),
         (
-            "the phone sleeps in the middle of a round that it dialled",
-            2,
-            vec![
-                JOIN,
-                JOIN,
-                JOIN,
-                Op::Sleep {
-                    device: 1,
-                    dials: true,
-                },
-            ],
-        ),
-        (
-            "the phone sleeps in the middle of a round of the owner",
-            2,
-            vec![
-                JOIN,
-                JOIN,
-                JOIN,
-                Op::Sleep {
-                    device: 1,
-                    dials: false,
-                },
-            ],
-        ),
-        (
             "the owner quits right after the phone started",
             2,
             vec![JOIN, JOIN, JOIN, restart(0), alone(0), alone(1)],
@@ -1200,30 +1207,47 @@ fn cases() -> u32 {
     }
 }
 
-#[test]
-fn paired_devices_keep_in_sync_by_themselves() {
-    let met = Mutex::new(Met::new());
-    let add = |more: Met| {
-        for (what, n) in more {
-            *met.lock().unwrap().entry(what).or_default() += n;
-        }
-    };
+fn count(met: &mut Met, more: Met) {
+    for (what, n) in more {
+        *met.entry(what).or_default() += n;
+    }
+}
+
+/// Runs `cases` at the same time; together they meet each of `wanted`.
+fn check_fixed(cases: Vec<FixedCase>, wanted: &[&str]) -> Met {
+    let mut met = Met::new();
     let mut failures = Vec::new();
     std::thread::scope(|scope| {
-        let cases = fixed_cases().into_iter();
         let runs: Vec<_> = cases
+            .into_iter()
             .map(|(name, devices, ops)| (name, scope.spawn(move || check(devices, &ops))))
             .collect();
         for (name, run) in runs {
             match run.join().expect("a fixed case panicked") {
-                Ok(more) => add(more),
+                Ok(more) => count(&mut met, more),
                 Err(e) => failures.push(format!("fixed case, {name}: {e:#}")),
             }
         }
     });
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    println!("FIXED {:?}", met.lock().unwrap());
-    for what in [
+    println!("FIXED {met:?}");
+    for what in wanted {
+        assert!(met.contains_key(what), "no fixed case met: {what}");
+    }
+    met
+}
+
+/// A test of its own, because it takes longer than [`SLEEP`]. Its cases are
+/// not drawn for the same reason; the test of the net draws the waits.
+#[test]
+fn a_phone_that_slept_in_a_round_syncs_again_by_itself() {
+    let wanted = ["a sleep in a dialled round", "a sleep in a served round"];
+    check_fixed(sleep_cases(), &wanted);
+}
+
+#[test]
+fn paired_devices_keep_in_sync_by_themselves() {
+    let wanted = [
         "settled",
         "an edit arrived by itself",
         "a swap that stopped halfway",
@@ -1232,17 +1256,11 @@ fn paired_devices_keep_in_sync_by_themselves() {
         "an edit went out unsaved",
         "a trim while the peer was gone",
         "a quit beside a round to a peer that is gone",
-        "a sleep in a dialled round",
-        "a sleep in a served round",
         "the owner trimmed",
         "the owner quit before the first round",
-    ] {
-        assert!(
-            met.lock().unwrap().contains_key(what),
-            "no fixed case met: {what}"
-        );
-    }
-    let fixed = std::mem::take(&mut *met.lock().unwrap());
+    ];
+    let fixed = check_fixed(fixed_cases(), &wanted);
+    let met = Mutex::new(Met::new());
     let ops = (0..=6usize, prop::collection::vec(op(), 0..14))
         .prop_map(|(joins, ops)| [vec![JOIN; joins], ops].concat());
     let drawn = (2..=3usize, ops);
@@ -1260,7 +1278,7 @@ fn paired_devices_keep_in_sync_by_themselves() {
                     runner.run(&drawn, |(devices, ops)| {
                         let more = check(devices, &ops)
                             .map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
-                        add(more);
+                        count(&mut met.lock().unwrap(), more);
                         Ok(())
                     })
                 })
