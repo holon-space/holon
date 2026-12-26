@@ -11642,6 +11642,46 @@ mod tests {
         assert!(has_note(&owner, &id, "late"));
     }
 
+    /// A page of more than 10 MiB is accepted, and a sync takes an update of
+    /// that size the other way. One fixed case, because the sizes are drawn on
+    /// the exchange itself (`tests/exchange_pbt.rs`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_share_longer_than_ten_mebibytes_goes_both_ways() {
+        const LONG: usize = 11 * 1024 * 1024;
+        // Letters that do not compress, from a linear congruential generator.
+        let mut state = 1u64;
+        let mut long = || -> String {
+            let letters = std::iter::repeat_with(|| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                char::from(b'a' + (state >> 32) as u8 % 26)
+            });
+            letters.take(LONG).collect()
+        };
+        let (owner, _dir) = make_backend();
+        seed_block(&owner, "shared", None, "base").await;
+        let page = long();
+        seed_block(&owner, "long", Some("shared"), &page).await;
+        let (ticket, id) = share_and_ticket(&owner, "block:shared").await;
+        let (joiner, _joiner_dir) = make_backend();
+        seed_block(&joiner, "root-b", None, "root-b").await;
+        joiner
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
+            .await
+            .unwrap();
+        let theirs = owner.manager.get_doc(&id).unwrap();
+        let ours = joiner.manager.get_doc(&id).unwrap();
+        assert!(format!("{:?}", ours.get_deep_value()).contains(&page));
+        assert!(ours.get_deep_value() == theirs.get_deep_value());
+
+        stop_sync_worker(&joiner, &id).await;
+        ours.get_map("notes").insert("long", long()).unwrap();
+        ours.commit();
+        assert_eq!(joiner.sync_with_peers(&id).await.unwrap(), 1);
+        assert!(ours.get_deep_value() == theirs.get_deep_value());
+    }
+
     /// The kinds of things that `backend` holds for the share `id`.
     async fn held_for_share(
         backend: &LoroShareBackend,

@@ -438,6 +438,33 @@ fn a_device_without_a_document_takes_none_from_an_older_archive() {
     });
 }
 
+/// A copy that stopped before it was ready has a folder and no marker. The next
+/// start removes the folder and touches nothing else. Fixed cases: nothing of
+/// the copy, a part of it, all of it.
+#[test]
+fn a_copy_that_was_never_ready_is_gone_after_the_next_start() {
+    runtime().block_on(async {
+        for parts in 0..=2 {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            session(dir, "first").await;
+            let staging = ready(dir, false).await;
+            pairing_swap::remove_marker(dir).unwrap();
+            let copy = pairing_swap::global_snapshot(&staging);
+            let mut came = std::fs::read(&copy).unwrap();
+            came.truncate(came.len() * parts / 2);
+            std::fs::write(&copy, came).unwrap();
+            let (own, older) = (files(dir), files(&archive(dir, OLDER)));
+
+            let end = start(dir, None);
+            assert!(matches!(end, Some(AtStart::NoJoin)), "{parts}: {end:?}");
+            assert!(!staging.exists(), "{parts}: the copy stays on the disk");
+            assert!(files(dir) == own, "{parts}: the own store changed");
+            assert!(files(&archive(dir, OLDER)) == older, "{parts}");
+        }
+    });
+}
+
 /// One state, nothing to draw: a share that the person opened after the copy.
 #[test]
 fn a_device_with_an_open_share_keeps_its_own_store() {
