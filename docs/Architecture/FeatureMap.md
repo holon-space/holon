@@ -444,6 +444,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `quick-open-vault-scale-timeout`
 - `read-model-never-seeded-sql-rows`
 - `read-only-home-refuses-writes-moved-recipe`
+- `readable-save-notice-given-twice`
 - `reaper-deletes-saved-headless-newborn`
 - `ref-diverge-content-ref-empty`
 - `ref-diverge-content-text-drift`
