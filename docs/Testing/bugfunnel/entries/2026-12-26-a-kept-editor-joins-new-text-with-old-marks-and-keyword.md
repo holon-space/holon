@@ -32,8 +32,8 @@ key inside such a false link stored a link to a page that nobody made.
   `converge_input`, which projected it with the marks and the keyword of the
   old copy (`project_authority` in `frontends/gpui/src/views/editor_view.rs`).
 - Evidence: `frontends/gpui/tests/editor_present_row_windowed.rs`, red on the
-  base in 12 fixed cases with Loro and 9 without, each with an old mark, an old
-  keyword or a missing text from outside.
+  base in both modes, with an old mark, an old keyword or a missing text from
+  outside.
 
 ## Missing piece
 - ENVIRONMENT: the keystone's headless editor (`HeadlessEditorMirror`) seeds a
@@ -70,6 +70,9 @@ design without that delivery is already a red replay of the spec
 - The window property `editor_present_row_windowed` draws the marks, the
   keyword and the text from outside, before a click, while the editor is open
   and between two keys, in both modes.
+- The property `an_editor_follows_each_version_of_its_row` drives the editor
+  alone, through its row cell: in the window each repaint binds the row again
+  and hides an editor that sleeps through a change of the marks.
 - Without Loro this also ends the lost text of
   `2026-07-21-editor-stale-buffer-clobber-new-manifestation` for a change that
   comes while the editor is open and at rest. A change between a key and its
