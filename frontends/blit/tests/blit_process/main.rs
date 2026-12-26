@@ -234,8 +234,8 @@ const SIGNAL_BYTES: &[u8] = &[0x03, 0x1c, 0x1a];
 #[test]
 fn fixed_keys_typed_before_the_query_are_handled_as_after_the_first_frame() {
     for keys in [
-        b"ab\x7f".as_slice(),
-        b"a\r",
+        b"a\r".as_slice(),
+        b"ab\x7f",
         b" \x1b[Z",
         b" \x1b[1;5B",
         b" \x1b[1;2A",
@@ -287,6 +287,8 @@ fn drawn_boot_keys_are_the_session_keys(during_boot: Typed) {
 
 #[test]
 fn drawn_keys_typed_before_the_query_are_handled_as_after_the_first_frame() {
+    // Six drawn cases can hold no Enter, the one key that ICRNL changes.
+    boot_keys_are_the_session_keys(b"a\r", Typed::BeforeTheQuery);
     drawn_boot_keys_are_the_session_keys(Typed::BeforeTheQuery);
 }
 
