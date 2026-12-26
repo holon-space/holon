@@ -14,11 +14,13 @@ limit 1 and with a limit from 2 to 4. For each run:
 - at most `limit` checks run at the same time, and never two of one row.
 EXAMPLES holds one case per behaviour, two checks that need each other to run, two red checks, and the check lines that
 bash can lose.
-A recipe that gets INT, TERM or HUP ends red, and no process of its checks is left.
+A recipe that gets INT, TERM or HUP ends red, and no process of its checks is left; so also when `ps` fails then, or when
+the output has no reader.
 """
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -63,6 +65,8 @@ OLD_RUNS = [("green", "@ broke"), ("verdict line missing", "@ all good"), ("exit
 STOPS = [("cargo-free-checks", "INT to the group", 1), ("cargo-free-checks", "TERM to just", 3),
          ("gate-arch", "TERM to just", 1), ("gate-arch", "INT to the group", 3),
          ("cargo-free-checks", "HUP to the helper", 2)]
+# (how many calls of `ps` in the recipe work before each one fails, whether the output has a reader)
+PS_FAILS = [(0, True), (1, True), (0, False)]
 
 
 def stand_in(name, behaviour, pause):
@@ -103,8 +107,10 @@ def check_line(name):
 
 
 class Run:
-    def __init__(self, scratch, recipe, checks, limit, form="{}", seconds=CHECK_SECONDS, extra=(), old=None):
-        """`old`: check -> last line that this check of an earlier, killed run writes when the new check has written all."""
+    def __init__(self, scratch, recipe, checks, limit, form="{}", seconds=CHECK_SECONDS, extra=(), old=None,
+                 ps_works=None, reader=True):
+        """`old`: check -> last line that this check of an earlier, killed run writes when the new check has written all.
+        `ps_works`, `reader`: as in PS_FAILS; None: every `ps` works."""
         self.dir = Path(tempfile.mkdtemp(dir=scratch))
         (self.dir / "scripts").symlink_to(REPO / "scripts")
         self.old = old or {}
@@ -120,8 +126,16 @@ class Run:
         (self.dir / "justfile").write_text(
             recipe_text(recipe, [*extra, form.format(check_line(checks[0][0]))] + [check_line(c[0]) for c in checks[1:]], seconds))
         env = {**os.environ, "HOLON_CHECKS_AT_ONCE": str(limit)}
+        if ps_works is not None:
+            (self.dir / "bin").mkdir()
+            self.put("bin/ps", f"#!/bin/sh\necho call >>'{self.dir}/ps-calls'\n"
+                               f"[ $(wc -l <'{self.dir}/ps-calls') -le {ps_works} ] || exit 1\nexec {shutil.which('ps')} \"$@\"\n")
+            env["PATH"] = f"{self.dir / 'bin'}:{env['PATH']}"
         self.out = self.dir / "out"
-        with open(self.out, "wb") as out:
+        if not reader:
+            read, write = os.pipe()
+            os.close(read)
+        with open(self.out, "wb") if reader else os.fdopen(write, "wb") as out:
             self.proc = subprocess.Popen(["just", recipe], cwd=self.dir, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                          stderr=subprocess.STDOUT, start_new_session=True)
 
@@ -253,8 +267,8 @@ def lost_problems(scratch, recipe, form):
     return []
 
 
-def stop_problems(scratch, recipe, how, limit):
-    run = Run(scratch, recipe, [(name, "ignores signals", 0) for name in NAMES[:4]], limit, seconds=600)
+def stop_problems(scratch, recipe, how, limit, ps_works=None, reader=True):
+    run = Run(scratch, recipe, [(name, "ignores signals", 0) for name in NAMES[:4]], limit, seconds=600, ps_works=ps_works, reader=reader)
     started = time.monotonic()
     while run.text("events").count("end ") < limit and time.monotonic() - started < 20:
         time.sleep(0.05)
@@ -277,6 +291,10 @@ def stop_problems(scratch, recipe, how, limit):
         bad.append(f"exit {rc} after the stop")
     if left:
         bad.append(f"{len(left)} process(es) of the checks are left")
+    if ps_works is not None and not run.text("ps-calls"):
+        bad.append("the recipe called no `ps`")
+    if ps_works is not None and reader and not re.search(r"'ps'.* returned non-zero", run.text("out")):
+        bad.append(f"the error of `ps` is not printed: {run.text('out').splitlines()}")
     return bad
 
 
@@ -350,6 +368,9 @@ def main():
                 report(f"{recipe}, `{form.format('check ...')}`", lost_problems(scratch, recipe, form))
         for recipe, how, limit in STOPS:
             report(f"{recipe}, {how}, limit {limit}", stop_problems(scratch, recipe, how, limit))
+        for ps_works, reader in PS_FAILS:
+            report(f"gate-arch, TERM to just, `ps` fails after {ps_works} calls, {'a' if reader else 'no'} reader of the output",
+                   stop_problems(scratch, "gate-arch", "TERM to just", 3, ps_works, reader))
         for seconds in [LONGEST_MODEL_CHECK, 1] + [draw_model_check_seconds(rng) for _ in range(4)]:
             report(f"model checks that take {seconds} s", long_check_problems(scratch, seconds))
         for _ in range(int(os.environ.get("CASES", "12"))):
