@@ -6,9 +6,11 @@ Run: `python3 scripts/test-integrate-track-walls.py` (CASES=<n>, SEED=<s>). The 
 """
 import atexit
 import importlib.util
+import itertools
 import os
 import json
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -27,6 +29,28 @@ atexit.register(shutil.rmtree, SCRATCH)
 FOURTEEN = [(809, 915, 523), (1192, 1130, 999), (1028, 963, 388), (1112, 950, 797), (1557, 919, 1705),
             (1980, 1401, 333), (1287, 1333, 385), (1006, 1920, 292), (1415, 1321, 375), (2147, 1911, 1006),
             (1226, 1280, 709), (1388, 1310, 498), (549, 961, 258), (454, 597, 141)]
+
+# Wall time (s) of each track step in ten full integrate runs, one column per run.
+STEP_TIMES = {
+    "hand-authored": [253, 600, 973, 767, 1757, 1586, 1204, 1100, 454, 720],
+    "timing-gate-build": [14, 33, 47, 773, 44, 45, 46, 30, 29, 27],
+    "gate-arch": [1227, 2030, 3244, 3374, 3846, 2065, 2997, 4073, 3412, 4847],
+    "projector-lag-lock": [90, 165, 205, 147, 144, 120, 150, 132, 119, 97],
+    "check-dioxus-web-wasm": [1, 4, 7, 36, 21, 2, 21, 17, 2, 5],
+    "check-worker-wasm": [3, 59, 65, 240, 108, 47, 148, 85, 5, 48],
+    "arch-validate": [4, 7, 14, 21, 6, 6, 16, 7, 6, 5],
+    "featuremap": [1778, 1621, 2907, 5392, 2244, 2088, 6486, 1578, 1073, 980],
+    "guests-verify": [2, 2, 2, 6, 2, 9, 7, 3, 2, 2],
+    "extra-nextest": [1854, 2903, 3824, 3577, 4334, 3573, 3901, 4733, 3663, 3233],
+    "windowed-gate": [487, 586, 1078, 982, 752, 612, 900, 840, 826, 829],
+    "keystone-smoke": [210, 238, 561, 507, 1211, 822, 554, 717, 326, 392],
+    "check-release-shape": [47, 103, 168, 311, 427, 448, 494, 229, 59, 162],
+    "check-frontend-wasm": [3, 6, 12, 605, 78, 10, 67, 54, 5, 7],
+    "loro-suite": [25, 50, 52, 45, 46, 54, 57, 126, 138, 98],
+    "analyze-arch": [20, 50, 58, 34, 45, 56, 50, 51, 45, 38],
+    "keystone-tour": [122, 255, 361, 295, 299, 384, 362, 417, 448, 266],
+    "test-blit-linuxfb-armv7": [45, 61, 74, 62, 66, 60, 78, 99, 76, 63],
+}
 
 
 def load():
@@ -75,6 +99,21 @@ def planned_verdict_only_grows_with_step_time(m, rng):
     for t in tracks:
         rng.shuffle(t)
     assert m.planned_over(tracks, times, m.BOUND_S) == before, "the step order inside a track changed the plan"
+
+
+def no_move_of_one_step_makes_the_layout_of_this_repo_much_shorter(m, rng):
+    """The planned wall is the longest track; the steps of the quiet track stay where they are."""
+    text = (SCRIPT.parent / "gate-integrate.sh").read_text()
+    tracks = m.parse_tracks(text)
+    quiet = int(re.search(r"^QUIET_TRACK=(\d+)$", text, re.M)[1])
+    runs = [{s: v[k] * rng.uniform(0.8, 1.25) for s, v in STEP_TIMES.items()} for k in range(10)]
+    wall = lambda tracks: sum(max(sum(run[s] for s in t) for t in tracks) for run in runs)
+    now = wall(tracks)
+    for src, dst in itertools.permutations([t for t in range(len(tracks)) if t != quiet], 2):
+        for step in tracks[src]:
+            moved = [[s for s in t if s != step] + [step] * (k == dst) for k, t in enumerate(tracks)]
+            assert wall(moved) >= 0.9 * now, \
+                f"{step} in track {dst} instead of {src} makes ten gates {(now - wall(moved)) / 60:.0f} of {now / 60:.0f} min shorter"
 
 
 def draw_runs(rng, k):
@@ -307,6 +346,7 @@ def the_meter_refuses_a_layout_whose_track_count_is_not_its_track_seats(m, rng):
 PROPERTIES = [
     layout_with_every_step_once_is_accepted_and_a_dropped_or_doubled_one_is_named,
     planned_verdict_only_grows_with_step_time,
+    no_move_of_one_step_makes_the_layout_of_this_repo_much_shorter,
     measured_verdict_obeys_the_p80_rule,
     a_read_run_has_track_walls_no_shorter_than_its_step_sums,
     a_read_run_takes_each_track_wall_from_its_records,
