@@ -27,8 +27,10 @@
 //!   and the receiver's SQL store, so a convergence regression names the side
 //!   that lost the block instead of only reporting that it is gone.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use holon_api::EntityUri;
 use holon_integration_tests::pbt::composed::harness::ComposedSut;
 use holon_integration_tests::pbt::composed::two_instance::TwoInstanceE2E;
 use holon_integration_tests::pbt::composed::two_instance::boot_two_instances;
@@ -74,6 +76,7 @@ fn two_instance_composed_pbt() {
     }
 
     let reach = std::sync::atomic::AtomicUsize::new(0);
+    let ends = std::sync::Mutex::new(BTreeMap::from(SHARE_END_STATES.map(|state| (state, 0))));
     let strategy = Machine::sequential_strategy(1..8);
     let mut runner = TestRunner::new(config.clone());
     let result = runner.run(&strategy, |(initial_state, transitions, seen_counter)| {
@@ -81,6 +84,15 @@ fn two_instance_composed_pbt() {
             outside_edits_of_a_shared_page(&initial_state, &transitions),
             std::sync::atomic::Ordering::Relaxed,
         );
+        for t in &transitions {
+            if let E2ETransition::UnsharePage(end) = t {
+                *ends
+                    .lock()
+                    .expect("no holder of the tally panics")
+                    .get_mut(share_end_state(&end.file))
+                    .expect("SHARE_END_STATES names every state") += 1;
+            }
+        }
         Sut::test_sequential(config.clone(), initial_state, transitions, seen_counter);
         Ok(())
     });
@@ -88,8 +100,27 @@ fn two_instance_composed_pbt() {
         "[reach] ExternalLineEdit on a shared page: {} drawn step(s) over {cases} case(s)",
         reach.into_inner()
     );
+    eprintln!(
+        "[reach] UnsharePage by state of the page's file: {:?} over {cases} case(s)",
+        ends.into_inner().expect("no holder of the tally panics")
+    );
     if let Err(e) = result {
         panic!("{e}\n{runner}");
+    }
+}
+
+const SHARE_END_STATES: [&str; 3] = ["in step", "edited, seen", "edited, unseen"];
+
+fn share_end_state(file: &FileAtShareEnd) -> &'static str {
+    match file {
+        FileAtShareEnd::InStep => SHARE_END_STATES[0],
+        FileAtShareEnd::Edited {
+            watcher_sees: true, ..
+        } => SHARE_END_STATES[1],
+        FileAtShareEnd::Edited {
+            watcher_sees: false,
+            ..
+        } => SHARE_END_STATES[2],
     }
 }
 
@@ -103,7 +134,10 @@ fn outside_edits_of_a_shared_page(
     let mut count = 0;
     for t in transitions {
         if let E2ETransition::ExternalLineEdit(edit) = t
-            && state.page_shares().contains_key(&edit.doc)
+            && state
+                .page_shares()
+                .get(&edit.doc)
+                .is_some_and(|share| share.ended.is_none())
         {
             count += 1;
         }
@@ -255,22 +289,9 @@ fn outside_line_then_its_edit(
     use holon_pbt_core::TransitionRef;
     use holon_pbt_core::types::ExternalFileEdit;
 
-    let add = E2ETransition::ExternalLineEdit(ExternalLineEdit {
-        doc: page.clone(),
-        edit: ExternalFileEdit::AddIdlessHeadline {
-            title: "outside".to_string(),
-        },
-    });
+    let add = outside_line_added(page);
     let state = Machine::apply(initial.clone(), &add);
-    let blocks = &state.domain.block_state;
-    let [block] = blocks
-        .block_documents
-        .iter()
-        .filter(|(id, doc)| *doc == page && blocks.blocks[*id].content == "outside")
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("the model holds exactly one `outside` headline in the page");
+    let block = outside_line(&state, page);
     let edit = ExternalLineEdit {
         doc: page.clone(),
         edit: ExternalFileEdit::EditLine {
@@ -284,6 +305,32 @@ fn outside_line_then_its_edit(
         "the added headline is a line the outside editor can edit: {edit:?}"
     );
     [add, E2ETransition::ExternalLineEdit(edit)]
+}
+
+/// An outside editor appends the headline `outside` to the file of `page`.
+fn outside_line_added(page: &EntityUri) -> E2ETransition {
+    E2ETransition::ExternalLineEdit(
+        holon_integration_tests::pbt::transitions::ExternalLineEdit {
+            doc: page.clone(),
+            edit: holon_pbt_core::types::ExternalFileEdit::AddIdlessHeadline {
+                title: "outside".to_string(),
+            },
+        },
+    )
+}
+
+/// The line [`outside_line_added`] put into `page`, in the model.
+fn outside_line(state: &ReferenceState, page: &EntityUri) -> EntityUri {
+    let blocks = &state.domain.block_state;
+    let [line] = blocks
+        .block_documents
+        .iter()
+        .filter(|(id, doc)| *doc == page && blocks.blocks[*id].content == "outside")
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("the model holds exactly one `outside` headline in the page");
+    line
 }
 
 /// The executed-witness, in the vocabulary of whichever wire ran. Every
@@ -3436,6 +3483,8 @@ use holon_integration_tests::pbt::transitions::DeletePlacementRecord;
 use holon_integration_tests::pbt::transitions::JoinPlacedRoot;
 use holon_integration_tests::pbt::transitions::MovePlacedRoot;
 use holon_integration_tests::pbt::transitions::SharePage;
+use holon_integration_tests::pbt::transitions::UnsharePage;
+use holon_pbt_core::types::FileAtShareEnd;
 
 /// One invariant's verdict, demanded: absent or `Skipped` is a failure, because
 /// the chain exists to put the store in exactly the state it judges.
@@ -3552,6 +3601,52 @@ fn recipient_delete_chain(subtree: bool) {
     );
     let report = sut.run_report_now(&ref_state);
     assert_engaged_and_ok(&report, "inv-overlay-placement-local");
+    <Sut as StateMachineTest>::check_invariants(&sut, &ref_state);
+}
+
+/// **The end of a share leaves the page with its owner and a copy with the
+/// receiver.** One chain for each state of the page's file at the end: in step
+/// with the store, or with an outside edit Holon has not read, with and
+/// without a watcher event for that save.
+#[test]
+fn an_ended_share_leaves_the_owner_its_page_and_the_receiver_its_copy() {
+    share_end_chain(|_| FileAtShareEnd::InStep);
+    for watcher_sees in [true, false] {
+        share_end_chain(|line| FileAtShareEnd::Edited {
+            block: line,
+            disk_text: "outside".to_string(),
+            text: "outside edited".to_string(),
+            watcher_sees,
+        });
+    }
+}
+
+/// Share a page, add the line `outside` to it, end the share with the file in
+/// the state `file` makes of that line.
+fn share_end_chain(file: impl Fn(EntityUri) -> FileAtShareEnd) {
+    let mut ref_state = wide_e2e_ref();
+    let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
+    let page = ref_state
+        .shareable_pages()
+        .into_iter()
+        .next()
+        .expect("the booted owner holds a user page to share");
+
+    sut = page_share_step(
+        sut,
+        &mut ref_state,
+        E2ETransition::SharePage(SharePage { page: page.clone() }),
+    );
+    sut = page_share_step(sut, &mut ref_state, outside_line_added(&page));
+    let file = file(outside_line(&ref_state, &page));
+    sut = page_share_step(
+        sut,
+        &mut ref_state,
+        E2ETransition::UnsharePage(UnsharePage { page, file }),
+    );
+    let report = sut.run_report_now(&ref_state);
+    assert_engaged_and_ok(&report, "inv-overlay-placement-local");
+    assert_engaged_and_ok(&report, "inv-share-mount-carries-page-identity");
     <Sut as StateMachineTest>::check_invariants(&sut, &ref_state);
 }
 

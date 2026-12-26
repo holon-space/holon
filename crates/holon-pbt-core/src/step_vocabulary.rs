@@ -731,6 +731,18 @@ step_field_via_json!(
     ]
 );
 step_field_via_json!(
+    crate::types::FileAtShareEnd,
+    vec![
+        crate::types::FileAtShareEnd::InStep,
+        crate::types::FileAtShareEnd::Edited {
+            block: holon_api::EntityUri::block("blk-a"),
+            disk_text: "old".to_string(),
+            text: "new".to_string(),
+            watcher_sees: false,
+        },
+    ]
+);
+step_field_via_json!(
     Option<crate::types::RetitleWhileDown>,
     vec![
         None,

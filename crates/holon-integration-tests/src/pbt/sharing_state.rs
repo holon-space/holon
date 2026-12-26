@@ -217,6 +217,11 @@ impl SharingRefState {
                             owner_parent: resolve(&v.owner_parent),
                             moved: v.moved,
                             left: v.left,
+                            ended: v.ended.as_ref().map(|copy| {
+                                copy.iter()
+                                    .map(|(id, texts)| (resolve(id), texts.clone()))
+                                    .collect()
+                            }),
                         },
                     )
                 })

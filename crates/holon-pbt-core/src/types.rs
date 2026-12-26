@@ -270,6 +270,23 @@ pub enum ExternalFileEdit {
     AddIdlessHeadline { title: String },
 }
 
+/// The state of a shared page's org file when the owner ends the share.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FileAtShareEnd {
+    /// The file holds what the store holds.
+    InStep,
+    /// An external editor has just retitled `block`'s headline `disk_text` to
+    /// `text`, and Holon has not read the file since. Unless `watcher_sees`,
+    /// the save reaches Holon without a watcher event, so the end always meets
+    /// it unread.
+    Edited {
+        block: holon_api::EntityUri,
+        disk_text: String,
+        text: String,
+        watcher_sees: bool,
+    },
+}
+
 /// What [`ExternalFileEdit::Empty`] with `whitespace` leaves in the file.
 pub const WHITESPACE_ONLY: &str = " \t\n  \n";
 

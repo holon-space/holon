@@ -94,6 +94,10 @@ const NOT_TOURED: &[(&str, &str)] = &[
         "needs a second instance, which full_headless does not wire",
     ),
     (
+        "UnsharePage",
+        "needs a second instance, which full_headless does not wire",
+    ),
+    (
         "DeletePlacedRoot",
         "needs a second instance, which full_headless does not wire",
     ),

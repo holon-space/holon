@@ -4496,6 +4496,11 @@ pub trait SutTwoInstance {
     /// op when `subtree`, else its bare `delete` op.
     async fn delete_on_receiver(&self, id: &EntityUri, subtree: bool);
 
+    /// End the share of `page` on the OWNER through its production `unshare`
+    /// op, with the page's file in the state `file`. The file and the page's
+    /// rows must stand at every look while the end runs.
+    async fn unshare_on_owner(&self, page: &EntityUri, file: &crate::types::FileAtShareEnd);
+
     /// `join_block` at position 0 on `id` on the RECEIVER through its
     /// production op. A refusal must be the share-exit refusal; an accepted
     /// join is undone through the receiver's engine, as a user would.
@@ -4601,6 +4606,11 @@ pub struct PageShare {
     /// Whether the receiver has left the share by deleting the page. The owner
     /// still shares it.
     pub left: bool,
+    /// `None` while the owner shares the page. Once it ended the share: the
+    /// blocks of the copy the receiver keeps, each with every text that copy
+    /// may show. An edit the end overtook gives a block two texts, because
+    /// nothing fixes whether it still crossed.
+    pub ended: Option<BTreeMap<EntityUri, BTreeSet<String>>>,
 }
 
 /// Reference-side view of what the receiver is ENTITLED to hold, and how many
@@ -4685,6 +4695,10 @@ pub trait RefSharedViewMut: RefSharedView {
 
     /// Record the receiver deleting the shared `page`, which leaves the share.
     fn note_placed_root_left(&mut self, page: &EntityUri);
+
+    /// Record the owner ending the share of `page`; `copy` is what the
+    /// receiver keeps, see [`PageShare::ended`].
+    fn note_share_ended(&mut self, page: &EntityUri, copy: BTreeMap<EntityUri, BTreeSet<String>>);
 }
 
 #[cfg(test)]

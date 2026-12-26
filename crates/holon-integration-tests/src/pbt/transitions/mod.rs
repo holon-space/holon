@@ -226,6 +226,7 @@ pub mod trigger_slash_command;
 pub mod type_chars;
 mod undo_last_mutation;
 mod unpin_block;
+pub mod unshare_page;
 mod wheel_scroll;
 pub(crate) mod write_org_file;
 mod write_private_field_generically;
@@ -370,6 +371,7 @@ pub use trigger_slash_command::TriggerSlashCommand;
 pub use type_chars::TypeChars;
 pub use undo_last_mutation::UndoLastMutation;
 pub use unpin_block::UnpinBlock;
+pub use unshare_page::UnsharePage;
 pub use wheel_scroll::WheelScroll;
 pub use write_org_file::WriteOrgFile;
 pub use write_private_field_generically::WritePrivateFieldGenerically;
@@ -502,6 +504,7 @@ crate::declare_e2e_transitions! {
         SharePage(SharePage),
         MovePlacedRoot(MovePlacedRoot),
         DeletePlacedRoot(DeletePlacedRoot),
+        UnsharePage(UnsharePage),
         JoinPlacedRoot(JoinPlacedRoot),
         DeletePlacementParent(DeletePlacementParent),
         DeletePlacementRecord(DeletePlacementRecord),

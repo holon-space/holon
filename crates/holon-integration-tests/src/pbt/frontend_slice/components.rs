@@ -6059,6 +6059,118 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
     }
 }
 
+impl HeadlessFrontendComponent {
+    /// Runs `end`, the end of the share of `page`, with the page's file in the
+    /// state `file`, and looks at the page all the while: at each look the file
+    /// exists and reads as before but for the lines of the mark, and every row
+    /// of the page is in the store. Afterwards the file carries no mark.
+    pub async fn end_share_of_file(
+        &self,
+        page: &EntityUri,
+        file: &holon_pbt_core::types::FileAtShareEnd,
+        end: impl std::future::Future<Output = ()>,
+    ) {
+        use holon_pbt_core::types::FileAtShareEnd;
+        const SEAM: &str = "end_share_of_file";
+        let path = self.doc_file(page, SEAM).await;
+        let disk = self.read_vault_file(&path, SEAM).await;
+        assert_ne!(
+            without_share_mark(&disk),
+            disk,
+            "[{SEAM}] {path:?} carries no share mark while {page} is shared"
+        );
+        let rows = subtree_ids(&self.all_blocks().await, &self.resolve_id(page));
+        let at_end = match file {
+            FileAtShareEnd::InStep => disk,
+            FileAtShareEnd::Edited {
+                block,
+                disk_text,
+                text,
+                watcher_sees,
+            } => {
+                let edited = headline_retitled(&disk, &self.resolve_id(block), disk_text, text);
+                if !watcher_sees {
+                    self.org_fs().lose_next_change(&path);
+                }
+                self.write_org_file(&path, &edited, SEAM).await;
+                edited
+            }
+        };
+        let want = without_share_mark(&at_end);
+
+        let look = || async {
+            let now = self.read_vault_file(&path, SEAM).await;
+            assert_eq!(
+                without_share_mark(&now),
+                want,
+                "[{SEAM}] {path:?} changed by more than the share mark while the share of {page} \
+                 ended"
+            );
+            let held = self.all_blocks().await;
+            let gone: Vec<_> = rows
+                .iter()
+                .filter(|id| !held.iter().any(|b| &b.id == *id))
+                .collect();
+            assert!(
+                gone.is_empty(),
+                "[{SEAM}] the store lost {gone:?} while the share of {page} ended"
+            );
+        };
+        let mut looks = 0;
+        {
+            let mut end = std::pin::pin!(end);
+            loop {
+                tokio::select! {
+                    () = &mut end => break,
+                    () = async {
+                        look().await;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    } => looks += 1,
+                }
+            }
+        }
+        look().await;
+        eprintln!("[{SEAM}] {looks} look(s) while the share of {page} ended, file {file:?}");
+
+        self.await_ingest(&path, SEAM).await;
+        self.settle_projections(SEAM).await;
+        if let FileAtShareEnd::Edited { block, text, .. } = file {
+            self.await_block_headline(&self.resolve_id(block), text, SEAM)
+                .await;
+        }
+        assert_eq!(
+            self.read_vault_file(&path, SEAM).await,
+            want,
+            "[{SEAM}] {path:?} after the share of {page} ended"
+        );
+    }
+}
+
+/// `disk` without the drawer lines a share stamps on its blocks.
+fn without_share_mark(disk: &str) -> String {
+    let marks = [
+        format!(":{}:", holon_api::share_props::SHARED_TREE_ID_PROPERTY),
+        format!(":{}:", holon_api::share_props::SHARE_ROLE_PROPERTY),
+    ];
+    disk.split_inclusive('\n')
+        .filter(|line| !marks.iter().any(|mark| line.trim_start().starts_with(mark)))
+        .collect()
+}
+
+/// `root` and every block below it in `blocks`.
+fn subtree_ids(blocks: &[Block], root: &EntityUri) -> std::collections::BTreeSet<EntityUri> {
+    let mut ids = std::collections::BTreeSet::from([root.clone()]);
+    let mut frontier = vec![root.clone()];
+    while let Some(parent) = frontier.pop() {
+        for child in blocks.iter().filter(|b| b.parent_id == parent) {
+            if ids.insert(child.id.clone()) {
+                frontier.push(child.id.clone());
+            }
+        }
+    }
+    ids
+}
+
 /// `disk`, with the headline of `block` (its `:ID:` drawer, or the title
 /// `disk_text` in a file without ids) retitled to `text`.
 fn headline_retitled(disk: &str, block: &EntityUri, disk_text: &str, text: &str) -> String {

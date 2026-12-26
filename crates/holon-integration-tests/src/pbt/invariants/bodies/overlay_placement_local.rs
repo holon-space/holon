@@ -63,7 +63,9 @@ where
                          leave the share"
                     ));
                 }
-                let subtree = ref_.page_share_subtree(&page);
+                let subtree = super::share_mount_carries_page_identity::page_share_members(
+                    ref_, &page, &share,
+                );
                 if let Some(kept) = receiver.iter().find(|b| subtree.contains(&b.id)) {
                     return InvariantResult::Fail(format!(
                         "[inv-overlay-placement-local] the receiver left the share of {page}, yet \

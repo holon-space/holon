@@ -29,7 +29,8 @@
 //! share the receiver holds carries the MODEL's text, an outside edit of the
 //! owner's page file included. Judged against the model, not the owner: an
 //! owner that never ingested the edit converges with its receiver and still
-//! lost it.
+//! lost it. Once the owner ended the share, the receiver keeps the copy it had
+//! then.
 //!
 //! ## The unshared branch has teeth too
 //! With nothing shared, the receiver must hold NO owner-exclusive block — the
@@ -37,6 +38,10 @@
 //! (`SyncRoundWitness`) proving `sync_once` ran and consulted the transport, so
 //! this body demands a witness and FAILS on a vacuous zero-round claim.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use holon_api::EntityUri;
 use holon_pbt_core::capabilities::RefBlockTree;
 use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::capabilities::SutReceiverBackend;
@@ -184,33 +189,48 @@ where
     }
 }
 
-/// The first block of a page share the receiver holds whose receiver text is
-/// not the model's.
+/// The first block of a page share the receiver holds whose receiver text the
+/// model does not permit: the model's own text, or, once the share ended, one
+/// of the texts the receiver's copy may show.
 async fn page_share_text_off_model<R, S>(ref_: &R, sut: &S) -> Option<String>
 where
     R: RefSharedView + RefBlockTree,
     S: SutReceiverBackend,
 {
-    let members = super::share_mount_carries_page_identity::held_page_share_members(ref_);
-    if members.is_empty() {
+    let mut wanted: BTreeMap<EntityUri, BTreeSet<String>> = BTreeMap::new();
+    for (page, share) in ref_.page_shares() {
+        if share.left {
+            continue;
+        }
+        wanted.extend(share.ended.unwrap_or_else(|| {
+            ref_.page_share_subtree(&page)
+                .into_iter()
+                .map(|id| {
+                    let want = ref_.block_content(&id).unwrap_or_else(|| {
+                        panic!("the model puts {id} in a page share but holds no such block")
+                    });
+                    let want = BTreeSet::from([want.to_string()]);
+                    (id, want)
+                })
+                .collect()
+        }));
+    }
+    if wanted.is_empty() {
         return None;
     }
     let rows = sut.receiver_block_raw_snapshot().await;
-    members.iter().find_map(|id| {
-        let want = ref_.block_content(id).unwrap_or_else(|| {
-            panic!("the model puts {id} in a page share but holds no such block")
-        });
-        match rows.iter().find(|b| &b.id == id) {
+    wanted
+        .iter()
+        .find_map(|(id, want)| match rows.iter().find(|b| &b.id == id) {
             None => Some(format!(
                 "the receiver lacks {id}, which the model puts in a page share it holds, with \
                  text {want:?}"
             )),
-            Some(row) if row.content != want => Some(format!(
-                "the receiver's {id} reads {:?}, the model's {want:?}: an edit of the shared \
-                 page did not reach the peer",
+            Some(row) if !want.contains(&row.content) => Some(format!(
+                "the receiver's {id} reads {:?}, the model permits {want:?}: an edit of the \
+                 shared page did not reach the peer, or one crossed after the share ended",
                 row.content
             )),
             Some(_) => None,
-        }
-    })
+        })
 }

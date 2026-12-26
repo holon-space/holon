@@ -105,6 +105,7 @@ use crate::pbt::transitions::ShareContainer;
 use crate::pbt::transitions::SharePage;
 use crate::pbt::transitions::SyncNow;
 use crate::pbt::transitions::TypeChars;
+use crate::pbt::transitions::UnsharePage;
 
 /// Loro peer ids for the two instances. Fixed and distinct — the reference
 /// model's merge prediction assumes low, stable peer ids, and RGA tiebreaks on
@@ -803,6 +804,27 @@ impl SutTwoInstance for TwoInstanceHandle {
         dispatch_op(&self.receiver, "receiver", "block", op, params)
             .await
             .unwrap_or_else(|e| panic!("the receiver refused to delete {id}: {e:#}"));
+        self.settle_shares().await;
+    }
+
+    async fn unshare_on_owner(
+        &self,
+        page: &EntityUri,
+        file: &holon_pbt_core::types::FileAtShareEnd,
+    ) {
+        let real = self.resolve_owner_id(page);
+        let mut params = holon_api::StorageEntity::new();
+        params.insert("id".into(), holon_api::Value::String(real.to_string()));
+        let end = async {
+            dispatch_op(&self.owner, "owner", "tree", "unshare", params)
+                .await
+                .unwrap_or_else(|e| panic!("the owner could not end its share of {real}: {e:#}"));
+        };
+        self.owner
+            .frontend()
+            .expect("the owner boots a frontend session")
+            .end_share_of_file(page, file, end)
+            .await;
         self.settle_shares().await;
     }
 
@@ -2162,6 +2184,7 @@ impl ReferenceStateMachine for TwoInstanceMachine {
         offer!(SharePage);
         offer!(MovePlacedRoot);
         offer!(DeletePlacedRoot);
+        offer!(UnsharePage);
         offer!(JoinPlacedRoot);
         offer!(DeletePlacementParent);
         offer!(DeletePlacementRecord);

@@ -46,7 +46,7 @@ pub struct ExternalLineEdit {
 
 /// Childless text blocks whose title (first line) is unique in their
 /// document, so the headline is found by its title even in a file without ids.
-fn line_candidates(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, String)> {
+pub(super) fn line_candidates(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, String)> {
     let blocks = &state.domain.block_state.blocks;
     let docs = &state.domain.block_state.block_documents;
     let mut out = Vec::new();
@@ -86,7 +86,7 @@ fn headline_title(content: &str) -> &str {
 }
 
 /// Documents whose file Holon ingests: not refused as emptied.
-fn open_docs(state: &ReferenceState) -> Vec<EntityUri> {
+pub(super) fn open_docs(state: &ReferenceState) -> Vec<EntityUri> {
     state
         .files
         .documents

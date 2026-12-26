@@ -5,7 +5,8 @@
 //!   `block_raw`, with the owner's row as the field reference.
 //! @pbt covers two-instance-page-share — a page share that projects a mount row
 //!   under a fresh id, drops the page's own row, or copies only part of the
-//!   page's fields onto the mount.
+//!   page's fields onto the mount; a stamp the owner's rows keep after the
+//!   share ended.
 //!
 //! The mount node is the receiver's PLACEMENT record (Overlay proposal §2): it
 //! decides where the page hangs, never what the page is. So the row a reader
@@ -17,6 +18,7 @@ use std::collections::BTreeSet;
 use holon_api::share_props::SHARE_ROLE_MOUNT;
 use holon_api::share_props::SHARE_ROLE_PROPERTY;
 use holon_api::share_props::SHARED_TREE_ID_PROPERTY;
+use holon_pbt_core::capabilities::PageShare;
 use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::capabilities::SutBackend;
 use holon_pbt_core::capabilities::SutReceiverBackend;
@@ -37,22 +39,35 @@ fn property_str(block: &holon_api::Block, key: &str) -> Option<String> {
         .and_then(|v| v.as_string().map(str::to_string))
 }
 
-/// Every block the model puts in a page share the RECEIVER still holds: each
-/// such page and everything below it in the model.
+/// The blocks of one page share: the page and everything below it in the
+/// model, or, once the share ended, the copy the receiver keeps.
+pub fn page_share_members<R: RefSharedView>(
+    ref_: &R,
+    page: &holon_api::EntityUri,
+    share: &PageShare,
+) -> BTreeSet<holon_api::EntityUri> {
+    match &share.ended {
+        Some(copy) => copy.keys().cloned().collect(),
+        None => ref_.page_share_subtree(page),
+    }
+}
+
+/// Every block the model puts in a page share the RECEIVER still holds.
 pub fn held_page_share_members<R: RefSharedView>(ref_: &R) -> BTreeSet<holon_api::EntityUri> {
     ref_.page_shares()
         .into_iter()
         .filter(|(_, share)| !share.left)
-        .flat_map(|(page, _)| ref_.page_share_subtree(&page))
+        .flat_map(|(page, share)| page_share_members(ref_, &page, &share))
         .collect()
 }
 
-/// Every block the model puts in any page share the OWNER made — the owner
-/// keeps sharing a page the receiver left.
+/// Every block the model puts in any page share the OWNER has not ended — the
+/// owner keeps sharing a page the receiver left.
 fn owned_page_share_members<R: RefSharedView>(ref_: &R) -> BTreeSet<holon_api::EntityUri> {
     ref_.page_shares()
-        .into_keys()
-        .flat_map(|page| ref_.page_share_subtree(&page))
+        .into_iter()
+        .filter(|(_, share)| share.ended.is_none())
+        .flat_map(|(page, _)| ref_.page_share_subtree(&page))
         .collect()
 }
 
@@ -100,7 +115,6 @@ where
             .page_shares()
             .into_iter()
             .filter(|(_, share)| !share.left)
-            .map(|(page, _)| page)
             .collect();
         if shares.is_empty() {
             return InvariantResult::Skipped(
@@ -110,7 +124,7 @@ where
         }
         let owner_ids: BTreeSet<_> = owner.iter().map(|b| b.id.clone()).collect();
 
-        for page in &shares {
+        for (page, share) in &shares {
             for (side, rows) in [("owner", &owner), ("receiver", &receiver)] {
                 let named: Vec<_> = rows.iter().filter(|b| &b.id == page).collect();
                 if named.len() != 1 {
@@ -129,6 +143,11 @@ where
                         named.len()
                     ));
                 }
+            }
+            if share.ended.is_some() {
+                // The two sides are two pages now: neither owes the other a
+                // field.
+                continue;
             }
             let owner_row = owner
                 .iter()

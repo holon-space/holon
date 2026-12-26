@@ -137,6 +137,7 @@ impl RefSharedViewMut for ReferenceState {
                 owner_parent,
                 moved: false,
                 left: false,
+                ended: None,
             },
         );
     }
@@ -155,5 +156,16 @@ impl RefSharedViewMut for ReferenceState {
             panic!("DeletePlacedRoot names {page}, which the model never shared")
         });
         share.left = true;
+    }
+
+    fn note_share_ended(&mut self, page: &EntityUri, copy: BTreeMap<EntityUri, BTreeSet<String>>) {
+        let share =
+            self.sharing.page_shares.get_mut(page).unwrap_or_else(|| {
+                panic!("UnsharePage names {page}, which the model never shared")
+            });
+        assert!(
+            share.ended.replace(copy).is_none(),
+            "the model ended the share of {page} twice"
+        );
     }
 }
