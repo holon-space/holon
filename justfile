@@ -1674,6 +1674,7 @@ cargo-free-checks *skip:
     check tree hickory-dnssec-off target/gate-logs/gate-arch-hickory-dnssec-off.log '[hickory-dnssec] PASS: *' ./scripts/check-hickory-dnssec-off.py . {{DENY_OWN_LOCKS}}
     check tree hickory-dnssec-off-self-check target/gate-logs/gate-arch-hickory-dnssec-off-self-check.log '[hickory-dnssec] self-check: * lock files, 0 wrong' ./scripts/check-hickory-dnssec-off.py --self-check
     check tree every-test-has-a-recipe target/gate-logs/gate-arch-every-test-has-a-recipe.log 'test-every-test-has-a-recipe: 0 failure(s) *' ./scripts/test-every-test-has-a-recipe.py
+    check script gate-run target/gate-logs/gate-arch-gate-run.log 'test-gate-run: 0 failure(s) *' ./scripts/test-gate-run.py
     check script side-by-side target/gate-logs/gate-arch-side-by-side.log 'test-side-by-side: 0 failure(s) *' ./scripts/test-side-by-side.py
     check script android target/gate-logs/gate-arch-android.log '* passed*' ./scripts/test-android.sh
     check script arch-gaps-items target/gate-logs/gate-arch-arch-gaps-items.log 'ok' uv run --no-project --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-items.py

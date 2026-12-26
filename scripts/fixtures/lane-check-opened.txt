@@ -254,3 +254,5 @@ target-gc	scripts/target-gc.py
 target-gc	scripts/test-target-gc.py
 known-reds-gating-seed	scripts/known-reds-property-checks.py
 known-reds-gating-seed	scripts/test-known-reds-property-checks.py
+gate-run	scripts/gate-run.py
+gate-run	scripts/test-gate-run.py
