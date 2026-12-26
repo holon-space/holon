@@ -23,6 +23,9 @@ const LATE: &str = "late words";
 /// Pages drawn for each order; with five actors each step is reached 20 times.
 const CASES: u32 = 4;
 
+/// The longest end that a person who goes on typing may meet.
+const END_WHILE_TYPING: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Actor {
     /// An editor that found the document of the share before the end began.
@@ -651,12 +654,17 @@ async fn typed_without_a_pause(page: DrawnPage, tally: &Tally) -> CaseResult {
         }
         (in_share, in_main)
     });
+    let begun = std::time::Instant::now();
     let answer = within("the end while somebody types", case.end()).await;
+    let took = begun.elapsed();
     ended.store(true, std::sync::atomic::Ordering::SeqCst);
     let (in_share, in_main) = typing.await.expect("the editor does not panic");
     answer?
         .expect("the end does not panic")
         .map_err(|e| format!("unshare: {e:#}"))?;
+    if took > END_WHILE_TYPING {
+        return Err(format!("the end took {took:?} while somebody typed"));
+    }
     let typed = text_of(&case.main, WRITTEN).chars().count() - before;
     if typed != in_share + in_main {
         return Err(format!("{typed} letters of {in_share} and {in_main}"));

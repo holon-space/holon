@@ -55,8 +55,10 @@ impl ProjectionPass {
     }
 }
 
-/// Holds the passes of a [`DownstreamProjection`] while it lives.
-pub type PassHold<'a> = Box<dyn Send + 'a>;
+/// Holds the passes of a [`DownstreamProjection`] while it lives. It is not
+/// `Send`, so a task that has to be `Send` cannot wait for anything, such as
+/// the network, while it holds the passes: that does not compile.
+pub type PassHold<'a> = Box<dyn std::fmt::Debug + 'a>;
 
 /// Pull edge of the consolidator → sink convergent feed.
 #[async_trait]
