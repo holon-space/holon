@@ -481,6 +481,8 @@ pub struct LoroShareBackend {
     /// persisted.
     admissions: std::sync::Mutex<Option<Admissions>>,
     #[cfg(test)]
+    accept_limit: std::sync::Mutex<Option<Duration>>,
+    #[cfg(test)]
     admission_gate: std::sync::Mutex<Option<AdmissionGate>>,
     #[cfg(test)]
     admission_release: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -1113,6 +1115,8 @@ impl LoroShareBackend {
             accepting: Arc::new(std::sync::Mutex::new(HashSet::new())),
             kicks: std::sync::Mutex::new(Vec::new()),
             admissions: std::sync::Mutex::new(Some(Admissions::default())),
+            #[cfg(test)]
+            accept_limit: std::sync::Mutex::new(None),
             #[cfg(test)]
             admission_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -2850,19 +2854,31 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
         // The ticket author owns the subtree we just accepted, so it authors
         // into our copy. We prove the ticket's capability to it before any
         // bytes move; a forged ticket gets no further than this dial.
-        let conn = self
-            .dial_share(
-                &identity,
-                &shared_tree_id,
-                t.addr.clone(),
-                &shared_arc,
-                &t.capability,
-            )
-            .await
-            .map_err(|e| {
+        let limit = self.accept_limit();
+        let exchange = self.dial_share(
+            &identity,
+            &shared_tree_id,
+            t.addr.clone(),
+            &shared_arc,
+            &t.capability,
+        );
+        let exchanged = timeout(limit, exchange).await.unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "the copy of the share did not end within {limit:?}. Nothing of it stays on this \
+                 device; accept the share again to try once more"
+            ))
+        });
+        let conn = match exchanged {
+            Ok(conn) => conn,
+            Err(e) => {
                 disclose_sync_refusal(&self.degraded_bus, &shared_tree_id, &e);
-                err(format!("initial sync failed: {e:#}"))
-            })?;
+                let kept = match self.forget_failed_accept(&identity, &shared_tree_id).await {
+                    Ok(()) => String::new(),
+                    Err(kept) => format!("; removing what the accept had prepared failed: {kept}"),
+                };
+                return Err(err(format!("initial sync failed: {e:#}{kept}")));
+            }
+        };
 
         // Pin the author we just dialed. QUIC authenticated it as the node key
         // the ticket named and it accepted our capability proof, so its later
@@ -3178,6 +3194,78 @@ impl LoroShareBackend {
             .await
     }
 
+    async fn stop_serving(&self, identity: &ShareIdentity, id: &SharedTreeId) -> Vec<String> {
+        let ended = identity.advertiser().end_share(id).await;
+        let mut failures: Vec<String> = ended
+            .err()
+            .map(|e| format!("end_share: {e:#}"))
+            .into_iter()
+            .collect();
+        failures.extend(self.end_admissions(id).await);
+        failures
+    }
+
+    /// An admission in flight writes the share's sidecars, so it ends before
+    /// the caller deletes them, and a later one is refused.
+    async fn end_admissions(&self, id: &SharedTreeId) -> Vec<String> {
+        #[cfg(test)]
+        self.release_held_admission();
+        // `None`: the workers stopped and admit no one.
+        let admissions = match self.admissions.lock().unwrap().as_mut() {
+            Some(admissions) => {
+                admissions.ended.insert(id.to_string());
+                std::mem::take(&mut admissions.tasks)
+            }
+            None => Vec::new(),
+        };
+        let mut failures = Vec::new();
+        for admission in admissions {
+            if let Err(e) = admission.await {
+                failures.push(format!("an admission's roster write: {e}"));
+            }
+        }
+        failures
+    }
+
+    /// How long the first exchange of an accept may last in all. It runs inside
+    /// the operation, so an action of the person can wait for it.
+    fn accept_limit(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(limit) = *self.accept_limit.lock().unwrap() {
+            return limit;
+        }
+        CONNECT_TIMEOUT
+    }
+
+    /// Take back what an accept prepared before its first exchange.
+    async fn forget_failed_accept(
+        &self,
+        identity: &ShareIdentity,
+        id: &SharedTreeId,
+    ) -> Result<()> {
+        let failures = self.stop_serving(identity, id).await;
+        if !failures.is_empty() {
+            return Err(err(failures.join("; ")));
+        }
+        self.known_peers.write().await.remove(id.as_str());
+        // A snapshot on the disk is older than this accept, which writes its
+        // own only after the exchange.
+        let snapshots = self
+            .snapshot_store
+            .list_snapshots()
+            .map_err(|e| err(format!("list_snapshots: {e:#}")))?;
+        if snapshots.iter().any(|on_disk| on_disk == id.as_str()) {
+            return Ok(());
+        }
+        self.snapshot_store
+            .delete_snapshot(id)
+            .map_err(|e| err(format!("delete_snapshot({id}): {e:#}")))?;
+        self.credentials
+            .forget_capability(id)
+            .await
+            .map_err(|e| err(format!("forget the capability for {id}: {e:#}")))
+    }
+
     /// Tear a share down on this device, in a resurrection-safe order. Two
     /// teardowns are disclosed: a recipient leaving a page share (the page
     /// vanishes here and nowhere else), and an owner's delete revoking a share
@@ -3265,27 +3353,10 @@ impl LoroShareBackend {
 
         // (3) Close the advertiser endpoint + stop advertising. A share whose
         // roster could not be rebuilt at rehydration is loaded unadvertised.
-        if let Some(identity) = self.identity.ready()
-            && let Err(e) = identity.advertiser().end_share(&shared_tree_id).await
-        {
-            failures.push(format!("end_share: {e:#}"));
-        }
-        // An admission in flight writes the share's sidecars, so it ends before
-        // (5) deletes them, and a later one is refused. `None`: the workers
-        // stopped and admit no one.
-        #[cfg(test)]
-        self.release_held_admission();
-        let admissions = match self.admissions.lock().unwrap().as_mut() {
-            Some(admissions) => {
-                admissions.ended.insert(shared_tree_id.to_string());
-                std::mem::take(&mut admissions.tasks)
-            }
-            None => Vec::new(),
-        };
-        for admission in admissions {
-            if let Err(e) = admission.await {
-                failures.push(format!("an admission's roster write: {e}"));
-            }
+        if let Some(identity) = self.identity.ready() {
+            failures.extend(self.stop_serving(&identity, &shared_tree_id).await);
+        } else {
+            failures.extend(self.end_admissions(&shared_tree_id).await);
         }
         if !failures.is_empty() {
             return Err(err(format!(
