@@ -27,6 +27,7 @@ use exec_support::string;
 use holon_api::Value;
 use holon_net::exec::AttemptId;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Completion;
@@ -312,7 +313,8 @@ impl<const CANDIDATE: bool> StateMachineTest for Test<CANDIDATE> {
         let products = sut
             .d
             .exec()
-            .occurrences()
+            .outcomes()
+            .into_iter()
             .filter(|(o, s)| {
                 matches!(o, OccurrenceId::Minted { transition, .. } if PRODUCERS.contains(&&**transition))
                     && matches!(s, Some(Settled::Done))
@@ -356,7 +358,7 @@ fn a_late_done_resolves_the_parked_occurrence() {
         .clone();
     d.tick(ABANDON + 1).expect("the net quiesces");
     assert!(
-        matches!(d.exec().settled(&occ), Ok(Some(Settled::OutcomeUnknown(_)))),
+        matches!(d.exec().outcome(&occ), Ok(Some(Settled::OutcomeUnknown(_)))),
         "the abandoned attempt parks"
     );
     d.tick(1).expect("the net quiesces");
@@ -370,7 +372,7 @@ fn a_late_done_resolves_the_parked_occurrence() {
     .expect("the net quiesces");
 
     assert_eq!(
-        d.exec().settled(&occ),
+        d.exec().outcome(&occ),
         Ok(Some(Settled::Done)),
         "late_done_resolves: the late Done of {occ}"
     );
@@ -401,7 +403,7 @@ fn fired_send(receiver: Receiver) -> (Driver, EffectRequest) {
     .consumes("Msg")
     .abandon(Duration::from_secs(ABANDON));
     let send = if receiver == Receiver::Keyed {
-        send.retry(Duration::ZERO, 2)
+        send.retry(Duration::from_millis(1), 2)
     } else {
         send
     };
@@ -412,7 +414,7 @@ fn fired_send(receiver: Receiver) -> (Driver, EffectRequest) {
     let mut d = Driver::new(net);
     d.write("Msg", APP, content(&[("n", Value::Integer(1))]))
         .expect("the net quiesces");
-    d.fire("Send", APP, OccurrenceId::caller("send#1"))
+    d.fire("Send", APP, CallerId::new("send#1"))
         .expect("Msg holds a message");
     let req = d.pending.front().expect("Send runs").clone();
     (d, req)
@@ -424,7 +426,7 @@ fn parked_send() -> (Driver, EffectRequest) {
     d.tick(ABANDON + 1).expect("the net quiesces");
     assert!(
         matches!(
-            d.exec().settled(&req.occurrence),
+            d.exec().outcome(&req.occurrence),
             Ok(Some(Settled::OutcomeUnknown(_)))
         ),
         "the abandoned attempt parks"
@@ -440,7 +442,7 @@ fn retry_waits_for_a_newer_firing_in_flight() {
     let (mut d, first) = parked_send();
     d.write("Msg", APP, content(&[("n", Value::Integer(2))]))
         .expect("the net quiesces");
-    d.fire("Send", APP, OccurrenceId::caller("send#2"))
+    d.fire("Send", APP, CallerId::new("send#2"))
         .expect("Msg holds a newer message");
     let newer = d.pending.back().expect("the newer Send runs").clone();
     assert_eq!(
@@ -463,7 +465,7 @@ fn a_late_failed_returns_the_input() {
     d.complete_oldest(|_| EffectResult::Failed(Cause::definite("rejected")))
         .expect("the net quiesces");
 
-    let settled = d.exec().settled(&req.occurrence);
+    let settled = d.exec().outcome(&req.occurrence);
     assert!(
         matches!(settled, Ok(Some(Settled::Failed(_)))),
         "late_failed_resolves: the late Failed left {settled:?}"
@@ -493,11 +495,11 @@ fn a_late_unknown_keeps_the_occurrence_parked() {
     assert_eq!(late, Ok(Completion::StillUnknown));
     assert!(
         matches!(
-            d.exec().settled(&req.occurrence),
+            d.exec().outcome(&req.occurrence),
             Ok(Some(Settled::OutcomeUnknown(_)))
         ),
         "late_unknown_stays_parked: {:?}",
-        d.exec().settled(&req.occurrence)
+        d.exec().outcome(&req.occurrence)
     );
     assert_eq!(
         d.exec().tokens().subjects(OUTCOME_UNKNOWN),
@@ -510,7 +512,7 @@ fn a_late_unknown_keeps_the_occurrence_parked() {
         EffectResult::Done(vec![Output::new("Sent", &req.subject, req.input.clone())]),
     );
     assert_eq!(done, Ok(Completion::Recorded));
-    assert_eq!(d.exec().settled(&req.occurrence), Ok(Some(Settled::Done)));
+    assert_eq!(d.exec().outcome(&req.occurrence), Ok(Some(Settled::Done)));
     assert!(
         d.exec().tokens().token("Sent", APP).is_some(),
         "the later Done recorded"
@@ -547,9 +549,9 @@ fn rejected() -> EffectResult {
 
 fn assert_still_parked(d: &mut Driver, occ: &OccurrenceId, rule: &str) {
     assert!(
-        matches!(d.exec().settled(occ), Ok(Some(Settled::OutcomeUnknown(_)))),
+        matches!(d.exec().outcome(occ), Ok(Some(Settled::OutcomeUnknown(_)))),
         "{rule}: {occ} settled {:?}",
-        d.exec().settled(occ)
+        d.exec().outcome(occ)
     );
     assert!(
         d.exec().tokens().token("Msg", APP).is_none(),
@@ -557,7 +559,7 @@ fn assert_still_parked(d: &mut Driver, occ: &OccurrenceId, rule: &str) {
     );
     assert!(
         matches!(
-            d.fire("Send", APP, OccurrenceId::caller("send#2")),
+            d.fire("Send", APP, CallerId::new("send#2")),
             Err(FireError::NotEnabled { .. })
         ),
         "{rule}: Send can fire again"
@@ -618,7 +620,7 @@ fn an_older_failed_and_a_newer_done_is_done() {
         Completion::StillUnknown
     );
     assert_eq!(
-        d.exec().settled(&first.occurrence),
+        d.exec().outcome(&first.occurrence),
         Ok(None),
         "the retry still runs"
     );
@@ -626,7 +628,7 @@ fn an_older_failed_and_a_newer_done_is_done() {
         answer_attempt(&mut d, &second, sent(&second)),
         Completion::Recorded
     );
-    assert_eq!(d.exec().settled(&first.occurrence), Ok(Some(Settled::Done)));
+    assert_eq!(d.exec().outcome(&first.occurrence), Ok(Some(Settled::Done)));
     assert!(
         d.exec().tokens().token("Sent", APP).is_some(),
         "done_when_any_attempt_done"
@@ -646,11 +648,11 @@ fn every_attempt_failed_returns_the_input() {
     answer_attempt(&mut d, &first, rejected());
     assert!(
         matches!(
-            d.exec().settled(&first.occurrence),
+            d.exec().outcome(&first.occurrence),
             Ok(Some(Settled::Failed(_)))
         ),
         "all_failed_settles_failed: {:?}",
-        d.exec().settled(&first.occurrence)
+        d.exec().outcome(&first.occurrence)
     );
     assert!(
         d.exec().tokens().token("Msg", APP).is_some(),
@@ -693,7 +695,7 @@ proptest! {
         let mut d = Driver::new(net);
         d.write("Msg", APP, content(&[("n", Value::Integer(1))]))
             .expect("the net quiesces");
-        d.fire("Send", APP, OccurrenceId::caller("send#1"))
+        d.fire("Send", APP, CallerId::new("send#1"))
             .expect("Msg holds a message");
         for _ in 0..reissues {
             d.tick(ABANDON + 1).expect("the keyed receiver re-issues");

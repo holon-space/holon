@@ -172,9 +172,10 @@ fn a_stale_effect_on_a_data_place_applies_and_discloses() {
 fn stale_routes(d: &Driver) -> Vec<(&'static str, Route)> {
     let routes: Vec<_> = d
         .exec()
-        .occurrences()
-        .filter_map(|(_, s)| match s {
-            Some(Settled::OverChangedInputs { routes, .. }) => Some(routes.clone()),
+        .outcomes()
+        .into_values()
+        .filter_map(|s| match s {
+            Some(Settled::OverChangedInputs { routes, .. }) => Some(routes),
             _ => None,
         })
         .collect();
@@ -314,8 +315,9 @@ fn a_consumed_input_is_never_stale() {
     );
     assert!(
         !d.exec()
-            .occurrences()
-            .any(|(_, s)| matches!(s, Some(Settled::OverChangedInputs { .. }))),
+            .outcomes()
+            .values()
+            .any(|s| matches!(s, Some(Settled::OverChangedInputs { .. }))),
         "a consumed input was treated as stale"
     );
 }
@@ -414,8 +416,9 @@ fn a_fact_rewrite_of_a_read_row_is_a_compare_and_set() {
     assert_eq!(base_n(&d), 2, "the second rewrite compared and set");
     assert!(
         !d.exec()
-            .occurrences()
-            .any(|(_, s)| matches!(s, Some(Settled::OverChangedInputs { .. }))),
+            .outcomes()
+            .values()
+            .any(|s| matches!(s, Some(Settled::OverChangedInputs { .. }))),
         "no firing read a row that moved"
     );
 }
@@ -448,9 +451,10 @@ fn a_fact_into_a_read_row_that_moved_loses_to_the_newer_token() {
     );
     let routes: Vec<_> = d
         .exec()
-        .occurrences()
-        .filter_map(|(_, s)| match s {
-            Some(Settled::OverChangedInputs { routes, .. }) => Some(routes.clone()),
+        .outcomes()
+        .into_values()
+        .filter_map(|s| match s {
+            Some(Settled::OverChangedInputs { routes, .. }) => Some(routes),
             _ => None,
         })
         .flatten()
@@ -589,7 +593,7 @@ proptest! {
     ) {
         let mut d = Driver::new(cause_net());
         for (i, cause) in causes.iter().enumerate() {
-            d.fire("Try", DOC, holon_net::exec::OccurrenceId::caller(&format!("try{i}")))
+            d.fire("Try", DOC, holon_net::exec::CallerId::new(&format!("try{i}")))
                 .expect("Try is manual and reads nothing");
             let req = d
                 .pending
@@ -617,7 +621,7 @@ proptest! {
         )
         .expect("the net quiesces");
         let stale = matches!(
-            d.exec().settled(&report.occurrence),
+            d.exec().outcome(&report.occurrence),
             Ok(Some(Settled::OverChangedInputs { .. }))
         );
         prop_assert_eq!(stale, causes[1..].iter().any(|c| *c != causes[0]));

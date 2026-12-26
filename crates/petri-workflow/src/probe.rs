@@ -18,12 +18,12 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 
-use crate::exec::EffectRequest;
 use crate::exec::ExecError;
 use crate::exec::Executor;
 use crate::exec::FactFn;
 use crate::exec::Place;
 use crate::exec::Record;
+use crate::exec::Stepped;
 use crate::exec::Subject;
 use crate::file::CommandSpec;
 use crate::file::ProbeSpec;
@@ -101,6 +101,16 @@ impl Probes {
         Self { probes }
     }
 
+    /// The earliest `next` of a probe that does not run now; `None` when
+    /// every probe runs or there is none. The end of a run is an input.
+    pub fn next_due(&self) -> Option<Duration> {
+        self.probes
+            .values()
+            .filter(|s| !s.running)
+            .map(|s| s.next)
+            .min()
+    }
+
     /// The probes to start at `now`, with their commands. Each is running
     /// until its [`Probes::settle`].
     pub fn due(&mut self, now: Duration) -> Vec<(String, CommandSpec)> {
@@ -116,14 +126,14 @@ impl Probes {
 
     /// Commits the facts of a run of `probe` that ended at `now`, and
     /// schedules its next run one interval later. Returns the effects the
-    /// changed facts enabled.
+    /// changed facts enabled and the outcomes they settled.
     pub fn settle<V: Clone + PartialEq + fmt::Debug + 'static>(
         &mut self,
         exec: &mut Executor<V>,
         probe: &str,
         outcome: ProbeOutcome,
         now: Duration,
-    ) -> Result<Vec<EffectRequest<V>>, ExecError> {
+    ) -> Result<Stepped<V>, ExecError> {
         let state = self
             .probes
             .get_mut(probe)
@@ -145,12 +155,16 @@ impl Probes {
             Err(cause) => {
                 let since = state.failure.as_ref().map_or(now, |(_, since)| *since);
                 state.failure = Some((cause, since));
-                return Ok(Vec::new());
+                return Ok(Stepped {
+                    requests: Vec::new(),
+                    settled: Vec::new(),
+                });
             }
         };
         state.failure = None;
         let place = &state.spec.facts_into;
         let mut requests = Vec::new();
+        let mut settled = Vec::new();
         let gone: Vec<Subject> = state
             .subjects
             .union(&state.held)
@@ -160,16 +174,20 @@ impl Probes {
         state.held.clear();
         for gone in gone {
             if exec.tokens().token(place, &gone).is_some() {
-                requests.extend(exec.retract(place, &gone, now)?.requests);
+                let q = exec.retract(place, &gone, now)?;
+                requests.extend(q.requests);
+                settled.extend(q.settled);
             } else if exec.holder(&Place::new(place), &gone).is_some() {
                 state.held.insert(gone);
             }
         }
         state.subjects = facts.keys().cloned().collect();
         for (subject, content) in facts {
-            requests.extend(exec.write(place, &subject, content, now)?.requests);
+            let q = exec.write(place, &subject, content, now)?;
+            requests.extend(q.requests);
+            settled.extend(q.settled);
         }
-        Ok(requests)
+        Ok(Stepped { requests, settled })
     }
 
     /// One condition per probe whose last run failed.

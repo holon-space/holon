@@ -8,6 +8,7 @@
 pub mod model;
 pub mod names;
 
+pub mod tally;
 pub mod twin_names;
 pub mod values;
 
@@ -25,6 +26,7 @@ use holon_net::exec::AskMetas;
 use holon_net::exec::Asks;
 use holon_net::exec::AttemptId;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Capacity;
 use holon_net::exec::Class;
 use holon_net::exec::Completion;
@@ -50,11 +52,13 @@ use holon_net::exec::Receiver;
 use holon_net::exec::Resolution;
 use holon_net::exec::Retry;
 use holon_net::exec::Settled;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
 use holon_net::exec::UndoError;
 use holon_net::exec::Undone;
+use holon_net::exec::UnknownOccurrence;
 use holon_net::exec::WhyNot;
 use holon_net::exec::ask_places;
 use holon_transition_contract::AnswerCall;
@@ -429,6 +433,28 @@ pub fn load(net: NetDef) -> Result<Checked, LoadError> {
 pub struct Checked {
     exec: Executor,
     crashed: Option<Executor>,
+    /// Every terminal outcome the executor handed out.
+    handed: BTreeMap<OccurrenceId, Settled>,
+}
+
+/// The outcomes one call hands out.
+pub type Handed = Vec<(OccurrenceId, Settled)>;
+
+/// A call answer that hands out settled outcomes.
+trait HandsOut {
+    fn settled(&self) -> &[(OccurrenceId, Settled)];
+}
+
+impl<T> HandsOut for Quiesced<T> {
+    fn settled(&self) -> &[(OccurrenceId, Settled)] {
+        &self.settled
+    }
+}
+
+impl HandsOut for Stepped {
+    fn settled(&self) -> &[(OccurrenceId, Settled)] {
+        &self.settled
+    }
 }
 
 impl From<Executor> for Checked {
@@ -440,6 +466,7 @@ impl From<Executor> for Checked {
         Self {
             exec,
             crashed: Some(crashed),
+            handed: BTreeMap::new(),
         }
     }
 }
@@ -535,15 +562,41 @@ impl Checked {
         }
     }
 
+    /// The outcome of `occurrence`: the kept one, or the one handed out if
+    /// the executor no longer keeps it.
+    pub fn outcome(&self, occurrence: &OccurrenceId) -> Result<Option<Settled>, UnknownOccurrence> {
+        match self.exec.settled(occurrence) {
+            Err(UnknownOccurrence::Dropped(id)) => match self.handed.get(&id) {
+                Some(settled) => Ok(Some(settled.clone())),
+                None => Err(UnknownOccurrence::Dropped(id)),
+            },
+            kept => kept,
+        }
+    }
+
+    /// The outcome of every occurrence of the run, kept or handed out.
+    pub fn outcomes(&self) -> BTreeMap<OccurrenceId, Option<Settled>> {
+        let handed = self
+            .handed
+            .iter()
+            .map(|(o, s)| (o.clone(), Some(s.clone())));
+        let kept = self
+            .exec
+            .occurrences()
+            .map(|(o, s)| (o.clone(), s.cloned()));
+        handed.chain(kept).collect()
+    }
+
     /// The executor with no check, for a test that counts the bind calls of
     /// one operation: the checks run every bind again. Its changes reach
-    /// only this executor, so the crash check ends here.
+    /// only this executor, so the crash check ends here, and what it hands
+    /// out is not recorded.
     pub fn unchecked(&mut self) -> &mut Executor {
         self.crashed = None;
         &mut self.exec
     }
 
-    fn run<T: Debug + PartialEq, E: Debug + PartialEq>(
+    fn run<T: Debug + PartialEq + HandsOut, E: Debug + PartialEq>(
         &mut self,
         op: &str,
         call: impl Fn(&mut Executor) -> Result<T, E>,
@@ -555,8 +608,12 @@ impl Checked {
             assert_same(op, &r, &c);
             assert_same(op, &observable(&self.exec), &observable(crashed));
         }
-        if r.is_ok() {
+        if let Ok(answer) = &r {
             self.assert_level_dead(op);
+            for (id, settled) in answer.settled() {
+                let before = self.handed.insert(id.clone(), settled.clone());
+                assert_eq!(before, None, "{id} is handed out a second time by {op}");
+            }
         }
         r
     }
@@ -584,7 +641,7 @@ impl Checked {
         })
     }
 
-    pub fn step(&mut self, now: Duration) -> Result<Vec<EffectRequest>, ExecError> {
+    pub fn step(&mut self, now: Duration) -> Result<Stepped, ExecError> {
         self.run(&format!("step at {now:?}"), |e| e.step(now))
     }
 
@@ -592,7 +649,7 @@ impl Checked {
         &mut self,
         transition: &str,
         subject: &str,
-        occurrence: OccurrenceId,
+        occurrence: CallerId,
         value: Content,
         now: Duration,
     ) -> Result<Quiesced<Accepted>, FireError> {
@@ -656,6 +713,17 @@ fn with_twin(_: Executor, name: &str) -> Executor {
     panic!("HOLON_NET_TWIN={name} needs --features naive-twins")
 }
 
+/// Where [`Driver::step_at_due`] steps, relative to `next_due`.
+#[derive(Clone, Copy, Debug)]
+pub enum AtDue {
+    Exact,
+    /// One nanosecond before; with no due time, an hour later.
+    Before,
+    After(Duration),
+}
+
+const NO_DUE_HORIZON: Duration = Duration::from_secs(3600);
+
 /// Runs every operation on the executor and on the reference model, and
 /// compares their answers and their full observable state after each one.
 pub struct Driver {
@@ -669,6 +737,26 @@ pub struct Driver {
     pub pending: VecDeque<EffectRequest>,
     /// Every effect request ever returned.
     pub requests: Vec<EffectRequest>,
+    /// The last call that ran rounds ran out of them.
+    ran_out: bool,
+}
+
+/// The call answer without its handed-out outcomes, and those outcomes.
+fn split_settled<T, E>(r: Result<Quiesced<T>, E>) -> (Result<Quiesced<T>, E>, Handed) {
+    match r {
+        Ok(mut q) => {
+            let settled = std::mem::take(&mut q.settled);
+            (Ok(q), settled)
+        }
+        Err(e) => (Err(e), Vec::new()),
+    }
+}
+
+fn split_stepped(r: Result<Stepped, ExecError>) -> (Result<Vec<EffectRequest>, ExecError>, Handed) {
+    match r {
+        Ok(s) => (Ok(s.requests), s.settled),
+        Err(e) => (Err(e), Vec::new()),
+    }
 }
 
 fn diverge<T: Debug>(op: &str, what: &str, sut: T, model: T) -> ! {
@@ -702,14 +790,20 @@ impl Driver {
             now: Duration::ZERO,
             pending: VecDeque::new(),
             requests: Vec::new(),
+            ran_out: false,
         };
         d.step().expect("the initial marking quiesces");
         d
     }
 
     /// The executor, read-only: every change goes through the driver.
-    pub fn exec(&self) -> &Executor {
+    pub fn exec(&self) -> &Checked {
         &self.exec
+    }
+
+    /// The reference model: it keeps the full history.
+    pub fn model(&self) -> &Model {
+        &self.model
     }
 
     pub fn asks(&self) -> Result<Vec<AskRow>, DeriveError> {
@@ -724,6 +818,10 @@ impl Driver {
         sut: Result<Quiesced<T>, E>,
         model: Result<Quiesced<T>, E>,
     ) -> Result<T, E> {
+        let (sut, sut_settled) = split_settled(sut);
+        let (model, model_settled) = split_settled(model);
+        self.note_rounds(&sut);
+        self.hand_out(op, sut_settled, model_settled);
         let r = if self.compare {
             self.properties(op);
             let r = agree(op, "answer", sut, model);
@@ -739,6 +837,38 @@ impl Driver {
         })
     }
 
+    /// A refused call runs no round, so it leaves the answer as it is.
+    fn note_rounds<T, E: Debug>(&mut self, answer: &Result<T, E>) {
+        match answer {
+            Ok(_) => self.ran_out = false,
+            Err(e) if format!("{e:?}").starts_with("NoQuiescence") => {
+                self.ran_out = true;
+                assert_eq!(
+                    self.exec.next_due(),
+                    Some(self.now),
+                    "next_due after a call that ran out of rounds"
+                );
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The two sides hand out the same outcomes in one call, in any order.
+    fn hand_out(&self, op: &str, sut: Handed, model: Handed) {
+        if self.compare {
+            let sorted = |mut v: Handed| {
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                v
+            };
+            agree(
+                op,
+                "settled outcomes handed out",
+                sorted(sut),
+                sorted(model),
+            );
+        }
+    }
+
     /// An outside commit.
     pub fn write(&mut self, place: &str, subject: &str, content: Content) -> Result<(), ExecError> {
         let op = format!("write {place}/{subject} {content:?}");
@@ -750,8 +880,10 @@ impl Driver {
     /// Fires the timers due at `now`, then quiesces.
     pub fn step(&mut self) -> Result<(), ExecError> {
         let op = format!("step at {:?}", self.now);
-        let sut = self.exec.step(self.now);
-        let model = self.model.step(self.now);
+        let (sut, sut_settled) = split_stepped(self.exec.step(self.now));
+        let (model, model_settled) = split_stepped(self.model.step(self.now));
+        self.note_rounds(&sut);
+        self.hand_out(&op, sut_settled, model_settled);
         let new = if self.compare {
             self.properties(&op);
             let new = agree(&op, "effect requests", sut, model);
@@ -761,9 +893,61 @@ impl Driver {
             sut
         };
         let new = new?;
+        if let Some(due) = self.exec.next_due() {
+            assert!(
+                due > self.now,
+                "next_due {due:?} after {op} is not later than the step: a driver loops"
+            );
+        }
         self.requests.extend(new.iter().cloned());
         self.pending.extend(new);
         Ok(())
+    }
+
+    /// Steps at a time drawn around `next_due`, and checks it with a
+    /// copy of the model stepped at the same time: before `next_due` nothing
+    /// changes, at it something does. Returns the kinds of the model's timers
+    /// due at the time stepped; `None` when the draw has no time to step at.
+    pub fn step_at_due(&mut self, at: AtDue) -> Option<Vec<&'static str>> {
+        let due = self.exec.next_due();
+        let t = match (at, due) {
+            (AtDue::Exact, Some(d)) => d,
+            (AtDue::Before, Some(d)) => d - Duration::from_nanos(1),
+            (AtDue::Before, None) => self.now + NO_DUE_HORIZON,
+            (AtDue::After(by), Some(d)) => d + by,
+            (AtDue::Exact | AtDue::After(_), None) => return None,
+        };
+        let fired = self
+            .model
+            .timer_dues()
+            .into_iter()
+            .filter(|(_, d)| *d <= t)
+            .map(|(kind, _)| kind)
+            .collect();
+        let mut copy = self.model.clone();
+        let stepped = copy.step(t).expect("the model quiesces");
+        let changed = !stepped.requests.is_empty()
+            || !stepped.settled.is_empty()
+            || copy.snapshot() != self.model.snapshot();
+        match at {
+            AtDue::Before => assert!(
+                !changed,
+                "nothing before next_due: the model changes at {t:?}, next_due {due:?}"
+            ),
+            AtDue::Exact => assert!(changed, "the step at next_due {t:?} changes nothing"),
+            AtDue::After(_) => {}
+        }
+        let before = (format!("{:?}", observable(&self.exec)), self.requests.len());
+        self.now = t;
+        self.step().expect("the net quiesces");
+        if let AtDue::Before = at {
+            assert_eq!(
+                (format!("{:?}", observable(&self.exec)), self.requests.len()),
+                before,
+                "nothing before next_due: the executor changes at {t:?}, next_due {due:?}"
+            );
+        }
+        Some(fired)
     }
 
     pub fn tick(&mut self, secs: u64) -> Result<(), ExecError> {
@@ -775,7 +959,7 @@ impl Driver {
         &mut self,
         transition: &str,
         subject: &str,
-        occurrence: OccurrenceId,
+        occurrence: CallerId,
     ) -> Result<Accepted, FireError> {
         let op = format!("fire {transition}/{subject} as {occurrence}");
         let sut = self.exec.fire(
@@ -785,9 +969,13 @@ impl Driver {
             Content::new(),
             self.now,
         );
-        let model = self
-            .model
-            .fire(transition, subject, occurrence, Content::new(), self.now);
+        let model = self.model.fire(
+            transition,
+            subject,
+            OccurrenceId::from(occurrence),
+            Content::new(),
+            self.now,
+        );
         self.quiesced(&op, sut, model)
     }
 
@@ -900,29 +1088,11 @@ impl Driver {
             "P1 soundness after {op}: a commit on a view that differs from the committed front: {:?}",
             self.model.dirty_commits()
         );
-        for c in self.exec.conditions() {
-            let Condition::WaitsOnParkedTake {
-                reader_occurrence,
-                take_occurrence,
-                ..
-            } = c
-            else {
-                continue;
-            };
-            assert!(
-                matches!(
-                    self.exec.settled(take_occurrence),
-                    Ok(Some(Settled::OutcomeUnknown(_)))
-                ),
-                "P4 wait condition after {op}: {c}, but the take is not parked"
-            );
-            assert!(
-                matches!(
-                    self.exec.settled(reader_occurrence),
-                    Ok(None | Some(Settled::OutcomeUnknown(_))) | Err(_)
-                ),
-                "P4 wait condition after {op}: {c}, but the reader's wait ended"
-            );
+        // The executor derives these conditions when a call quiesces.
+        if !self.ran_out
+            && let Some(fault) = self.wait_condition_faults().first()
+        {
+            panic!("P4 wait condition after {op}: {fault}");
         }
         for (occ, edges) in self.exec.held() {
             assert_eq!(
@@ -943,6 +1113,34 @@ impl Driver {
                 );
             }
         }
+    }
+
+    /// Each disclosed wait on a parked take that is no such wait now.
+    pub fn wait_condition_faults(&self) -> Vec<String> {
+        let mut faults = Vec::new();
+        for c in self.exec.conditions() {
+            let Condition::WaitsOnParkedTake {
+                reader_occurrence,
+                take_occurrence,
+                ..
+            } = c
+            else {
+                continue;
+            };
+            if !matches!(
+                self.exec.settled(take_occurrence),
+                Ok(Some(Settled::OutcomeUnknown(_)))
+            ) {
+                faults.push(format!("{c}, but the take is not parked"));
+            }
+            if !matches!(
+                self.exec.settled(reader_occurrence),
+                Ok(None | Some(Settled::OutcomeUnknown(_))) | Err(UnknownOccurrence::Never(_))
+            ) {
+                faults.push(format!("{c}, but the reader's wait ended"));
+            }
+        }
+        faults
     }
 
     fn check(&self, op: &str) {
@@ -1126,7 +1324,18 @@ impl Driver {
             .occurrences()
             .map(|(o, s)| (o.clone(), s.cloned()))
             .collect();
-        agree(op, "occurrences", sut_occs, self.model.occurrences());
+        agree(
+            op,
+            "kept occurrences (closed minted ones dropped)",
+            sut_occs,
+            self.model.kept_occurrences(),
+        );
+        agree(
+            op,
+            "occurrences with kept attempts",
+            self.exec.open_attempts().cloned().collect::<Vec<_>>(),
+            self.model.kept_attempts(),
+        );
         agree(op, "held readers", self.exec.held(), self.model.held());
 
         let sut_flight: Vec<_> = self

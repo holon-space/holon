@@ -56,10 +56,10 @@ fn subjects(exec: &Executor, place: &str) -> Vec<String> {
 async fn tick(exec: &mut Executor, probes: &mut Probes, now: Duration) {
     for (name, command) in probes.due(now) {
         let outcome = run(&command).await;
-        let requests = probes
+        let stepped = probes
             .settle(exec, &name, outcome, now)
             .expect("the net quiesces");
-        assert_eq!(requests, vec![], "the test net runs no effect");
+        assert_eq!(stepped.requests, vec![], "the test net runs no effect");
     }
 }
 

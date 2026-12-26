@@ -41,6 +41,7 @@ use holon_net::exec::NetDef;
 use holon_net::exec::Output;
 use holon_net::exec::Reader;
 use holon_net::exec::Receiver;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
@@ -268,7 +269,7 @@ impl ShareCredentialNet {
         self.shell
             .apply(|exec, now| {
                 exec.write(CREDENTIAL_REQUEST, subject.as_str(), Content::new(), now)
-                    .map(|q| q.requests)
+                    .map(Stepped::from)
             })
             .unwrap_or_else(|e| panic!("the share-credential net takes a request: {e}"));
         let place = loop {
@@ -288,7 +289,7 @@ impl ShareCredentialNet {
         self.shell
             .apply(|exec, now| {
                 exec.retract(place, subject.as_str(), now)
-                    .map(|q| q.requests)
+                    .map(Stepped::from)
             })
             .unwrap_or_else(|e| panic!("the caller takes its outcome token: {e}"));
         // The wait ends with the outcome, before the caller sees it.
@@ -318,7 +319,7 @@ async fn drive(shell: Shell, effects: Arc<Effects>) {
                     .unwrap_or_else(|e| panic!("the share-credential net stopped: {e}"));
             });
         }
-        shell.fired().await;
+        shell.due(None).await;
     }
 }
 

@@ -16,12 +16,12 @@ use exec_support::Transition;
 use exec_support::bind;
 use exec_support::content;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::EffectResult;
 use holon_net::exec::FireError;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Place;
 use holon_net::exec::Receiver;
@@ -231,7 +231,7 @@ impl Run {
             Op::Manual(i, m) => {
                 let s = SUBJECTS[i];
                 self.occurrences += 1;
-                let occ = OccurrenceId::caller(&format!("op-{}", self.occurrences));
+                let occ = CallerId::new(&format!("op-{}", self.occurrences));
                 match self.d.fire(MANUAL[m], s, occ) {
                     Ok(_) => fired_on = Some(s),
                     Err(FireError::NotEnabled { .. }) => {}

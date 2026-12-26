@@ -198,6 +198,7 @@ impl Asks for Executor {
             Ok(fired) => Ok(Quiesced {
                 value: call.answer,
                 requests: fired.requests,
+                settled: fired.settled,
             }),
             Err(FireError::ClockWentBack(ClockWentBack { clock, now })) => {
                 Err(UftError::ClockWentBack { clock, now })

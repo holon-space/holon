@@ -18,9 +18,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::time::Duration;
-use std::time::Instant;
 
+use holon_api::Clock;
+use holon_api::Mono;
+use holon_api::SystemClock;
 use holon_net::exec::Accepted;
+use holon_net::exec::CallerId;
 use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
@@ -31,6 +34,7 @@ use holon_net::exec::LoadError;
 use holon_net::exec::NetDef;
 use holon_net::exec::OccurrenceId;
 use holon_net::exec::Settled;
+use holon_net::exec::Stepped;
 use holon_net::exec::UnknownOccurrence;
 
 #[derive(Clone)]
@@ -49,21 +53,47 @@ struct Inner {
     /// The effects a `write`, `fire` or `complete` quiesced into, oldest
     /// first: the next [`Shell::step`] hands them to the owner.
     pending: Mutex<Vec<EffectRequest>>,
-    epoch: Instant,
+    clock: Arc<dyn Clock>,
+    epoch: Mono,
     /// Woken by a manual fire: its effect runs on the next [`Shell::drive`].
     fired: tokio::sync::Notify,
+    /// Woken by every call that may make an earlier time due or queue an
+    /// effect: the waits of [`Shell::due`] read the net again.
+    changed: tokio::sync::Notify,
     /// Bumped whenever an occurrence may have settled.
     progress: tokio::sync::watch::Sender<u64>,
 }
 
+/// Wakes the waits of a shell when a call ends, however it ends.
+struct Wake<'a> {
+    inner: &'a Inner,
+    fired: bool,
+}
+
+impl Drop for Wake<'_> {
+    fn drop(&mut self) {
+        self.inner.changed.notify_waiters();
+        self.inner.progress.send_modify(|n| *n += 1);
+        if self.fired {
+            self.inner.fired.notify_one();
+        }
+    }
+}
+
 impl Shell {
     pub fn new(net: NetDef) -> Result<Self, LoadError> {
+        Self::with_clock(net, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(net: NetDef, clock: Arc<dyn Clock>) -> Result<Self, LoadError> {
         Ok(Self {
             inner: Arc::new(Inner {
                 exec: Mutex::new(Executor::new(net)?),
                 pending: Mutex::new(Vec::new()),
-                epoch: Instant::now(),
+                epoch: clock.now(),
+                clock,
                 fired: tokio::sync::Notify::new(),
+                changed: tokio::sync::Notify::new(),
                 progress: tokio::sync::watch::Sender::new(0),
             }),
         })
@@ -71,7 +101,7 @@ impl Shell {
 
     /// The shell's clock: the time since it started.
     pub fn now(&self) -> Duration {
-        self.inner.epoch.elapsed()
+        self.inner.clock.now() - self.inner.epoch
     }
 
     fn exec(&self) -> MutexGuard<'_, Executor> {
@@ -88,12 +118,31 @@ impl Shell {
         f(&mut exec, self.now())
     }
 
-    fn queue(&self, requests: Vec<EffectRequest>) {
+    fn pending(&self) -> MutexGuard<'_, Vec<EffectRequest>> {
         self.inner
             .pending
             .lock()
             .expect("the net pending-effect lock is poisoned")
-            .extend(requests);
+    }
+
+    /// Every call that changes the executor: queues its effects, traces what
+    /// it settled (the executor does not keep the outcome of a minted
+    /// occurrence) and wakes the waits. A call that fails or panics wakes them
+    /// too, because it may have changed the net before. `fired` wakes
+    /// [`Shell::fired`] as well.
+    fn call<T, E>(
+        &self,
+        fired: bool,
+        f: impl FnOnce(&mut Executor, Duration) -> Result<(T, Stepped), E>,
+    ) -> Result<T, E> {
+        let _wake = Wake {
+            inner: &self.inner,
+            fired,
+        };
+        let (value, output) = self.at_now(f)?;
+        trace_settled(&output.settled);
+        self.pending().extend(output.requests);
+        Ok(value)
     }
 
     /// Reads the executor: the marking, marks, occurrences.
@@ -106,11 +155,10 @@ impl Shell {
     ///
     /// A net that does not quiesce after a write is a net-definition bug.
     pub fn write(&self, place: &str, subject: &str, content: Content) {
-        let quiesced = self
-            .at_now(|exec, now| exec.write(place, subject, content, now))
-            .unwrap_or_else(|e| panic!("the net has no quiescence after a write to {place}: {e}"));
-        self.queue(quiesced.requests);
-        self.inner.progress.send_modify(|n| *n += 1);
+        self.call(false, |exec, now| {
+            Ok::<_, ExecError>(((), exec.write(place, subject, content, now)?.into()))
+        })
+        .unwrap_or_else(|e| panic!("the net has no quiescence after a write to {place}: {e}"));
     }
 
     /// Runs `f` on the executor at [`Shell::now`]: a write, a retraction, a
@@ -118,13 +166,9 @@ impl Shell {
     /// [`Shell::drive`], and [`Shell::fired`] wakes the owner for them.
     pub fn apply<E>(
         &self,
-        f: impl FnOnce(&mut Executor, Duration) -> Result<Vec<EffectRequest>, E>,
+        f: impl FnOnce(&mut Executor, Duration) -> Result<Stepped, E>,
     ) -> Result<(), E> {
-        let requests = self.at_now(f)?;
-        self.queue(requests);
-        self.inner.progress.send_modify(|n| *n += 1);
-        self.inner.fired.notify_one();
-        Ok(())
+        self.call(true, |exec, now| Ok(((), f(exec, now)?)))
     }
 
     /// A manual fire, answered at bind. The owner's next [`Shell::drive`]
@@ -133,14 +177,12 @@ impl Shell {
         &self,
         transition: &str,
         subject: &str,
-        occurrence: OccurrenceId,
+        occurrence: CallerId,
     ) -> Result<Accepted, FireError> {
-        let accepted = self
-            .at_now(|exec, now| exec.fire(transition, subject, occurrence, Content::new(), now))?;
-        self.queue(accepted.requests);
-        self.inner.progress.send_modify(|n| *n += 1);
-        self.inner.fired.notify_one();
-        Ok(accepted.value)
+        self.call(true, |exec, now| {
+            let accepted = exec.fire(transition, subject, occurrence, Content::new(), now)?;
+            Ok((accepted.value.clone(), accepted.into()))
+        })
     }
 
     /// Completes when a manual fire or an [`Shell::apply`] left an effect for
@@ -149,32 +191,55 @@ impl Shell {
         self.inner.fired.notified().await;
     }
 
+    /// Completes when the owner has work: an effect waits for the next
+    /// [`Shell::step`], or the earlier of the executor's next due time and
+    /// `also` is reached on the shell's clock. `also` is a time of the owner
+    /// on [`Shell::now`]'s scale. A time that has passed completes at once,
+    /// so the owner hands in a later one after each step, or it loops. So does
+    /// a call that ran out of rounds, until a [`Shell::step`] quiesces.
+    ///
+    /// A call that changes the net wakes the wait, also a failed one, on
+    /// whatever thread; a
+    /// dropped wait loses no wake, because each call reads the net again.
+    pub async fn due(&self, also: Option<Duration>) {
+        loop {
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let queued = !self.pending().is_empty();
+            if queued {
+                return;
+            }
+            let next = self.exec().next_due();
+            match next.into_iter().chain(also).min() {
+                None => changed.await,
+                Some(at) if at <= self.now() => return,
+                Some(at) => tokio::select! {
+                    () = changed => {}
+                    () = self.inner.clock.sleep_until(self.inner.epoch + at) => return,
+                },
+            }
+        }
+    }
+
     /// One step of the net: the effects it asks for. Each is handed back
     /// with [`Shell::complete`]; an empty step means the net is quiescent.
     /// [`Shell::drive`] is the loop for an owner whose effects are `Send` in
     /// every lifetime.
     pub fn step(&self) -> Result<Vec<EffectRequest>, ExecError> {
-        let new = self.at_now(|exec, now| exec.step(now))?;
-        let mut requests = std::mem::take(
-            &mut *self
-                .inner
-                .pending
-                .lock()
-                .expect("the net pending-effect lock is poisoned"),
-        );
-        requests.extend(new);
-        if requests.is_empty() {
-            self.inner.progress.send_modify(|n| *n += 1);
-        }
-        Ok(requests)
+        self.call(false, |exec, now| {
+            let mut new = exec.step(now)?;
+            let mut requests = std::mem::take(&mut *self.pending());
+            requests.append(&mut new.requests);
+            Ok((requests, new))
+        })
     }
 
     /// Hands the result of a [`Shell::step`] effect back.
     pub fn complete(&self, request: &EffectRequest, result: EffectResult) -> Result<(), ExecError> {
-        let quiesced = self.at_now(|exec, now| exec.complete(request.attempt, result, now))?;
-        self.queue(quiesced.requests);
-        self.inner.progress.send_modify(|n| *n += 1);
-        Ok(())
+        self.call(false, |exec, now| {
+            Ok(((), exec.complete(request.attempt, result, now)?.into()))
+        })
     }
 
     /// Steps the net to quiescence, running each effect with `run` and
@@ -217,6 +282,14 @@ impl Shell {
     }
 }
 
+fn trace_settled(settled: &[(OccurrenceId, Settled)]) {
+    for (occurrence, settled) in settled {
+        if let OccurrenceId::Minted { .. } = occurrence {
+            tracing::debug!(%occurrence, ?settled, "a firing settled");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use holon_net::exec::Body;
@@ -254,7 +327,7 @@ mod tests {
     async fn a_manual_fire_settles_after_the_owner_drives_its_effect() {
         let shell = Shell::new(net()).unwrap();
         shell.write("In", "a", Content::new());
-        let accepted = shell.fire("Go", "a", OccurrenceId::caller("op-1")).unwrap();
+        let accepted = shell.fire("Go", "a", CallerId::new("op-1")).unwrap();
         let waiter = {
             let shell = shell.clone();
             let occ = accepted.0.clone();
@@ -291,7 +364,7 @@ mod tests {
                                 shell
                                     .apply(|exec, now| {
                                         exec.write("In", &format!("{t}-{i}"), Content::new(), now)
-                                            .map(|q| q.requests)
+                                            .map(Stepped::from)
                                     })
                                     .err()
                                     .map(|e| e.to_string())

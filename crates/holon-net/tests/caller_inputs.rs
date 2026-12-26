@@ -20,6 +20,7 @@ use holon_api::Value;
 use holon_net::exec::AskMetas;
 use holon_net::exec::Asks;
 use holon_net::exec::AttemptId;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
@@ -84,6 +85,7 @@ mod forms;
 use forms::Answer;
 
 use crate::exec_support::Checked;
+use crate::exec_support::Handed;
 use crate::exec_support::values::value;
 
 const PLACES: [&str; 4] = ["P0", "P1", "P2", "P3"];
@@ -1609,6 +1611,14 @@ impl Machine {
         }
     }
 
+    /// A drawn minted or work id fires as the caller id of the same text.
+    fn caller_id(&mut self, g: &OccGen) -> CallerId {
+        match self.occurrence(g) {
+            OccurrenceId::Caller(id) => CallerId::new(&id),
+            other => CallerId::new(&other.to_string()),
+        }
+    }
+
     fn picked_occurrence(&self, p: &Pick) -> OccurrenceId {
         match p {
             Pick::Known(i) if !self.occurrences.is_empty() => {
@@ -1627,8 +1637,18 @@ impl Machine {
         }
     }
 
-    fn take_requests(&mut self, requests: Option<&Vec<EffectRequest>>) {
-        for r in requests.into_iter().flatten() {
+    /// The requests of a call, and the occurrences it settled: a closed
+    /// minted one is in no later `occurrences()`.
+    fn take_output(&mut self, output: Option<(&Vec<EffectRequest>, &Handed)>) {
+        let Some((requests, settled)) = output else {
+            return;
+        };
+        for (o, _) in settled {
+            if self.known.insert(o.clone()) {
+                self.occurrences.push(o.clone());
+            }
+        }
+        for r in requests {
             let n = self
                 .exec
                 .attempt_numbers()
@@ -1640,7 +1660,8 @@ impl Machine {
 
     /// A call before the clock is refused for the clock and changes
     /// nothing; any other call is not refused for the clock, and its `now`
-    /// becomes the clock. Returns whether the call went before the clock.
+    /// becomes the clock. Returns whether the call went before the clock, and
+    /// counts a call that ran out of rounds.
     fn check_clock<T: Debug, E: Debug>(
         &mut self,
         what: &str,
@@ -1669,6 +1690,7 @@ impl Machine {
             self.clock
         );
         self.clock = now;
+        self.ran_out += usize::from(names_error(r, "NoQuiescence"));
         Ok(false)
     }
 
@@ -1779,7 +1801,7 @@ impl Machine {
                 let r = no_panic(&format!("write({place:?}, {subject:?}, {now:?})"), || {
                     exec.write(&place, subject, content.clone(), now)
                 })?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 if !self.check_clock("write", now, &before, &r)? {
                     self.check_place_refusal("write", &place, &before, &r)?;
                 }
@@ -1806,7 +1828,7 @@ impl Machine {
                 let r = no_panic(&format!("retract({place:?}, {subject:?}, {now:?})"), || {
                     exec.retract(&place, subject, now)
                 })?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 if !self.check_clock("retract", now, &before, &r)? {
                     self.check_place_refusal("retract", &place, &before, &r)?;
                     if declared && !held {
@@ -1828,20 +1850,17 @@ impl Machine {
             } => {
                 let transition = transition.of(&transitions);
                 let now = now(self.clock, dt);
-                let occurrence = self.occurrence(occurrence);
+                let occurrence = self.caller_id(occurrence);
                 let value_fields: BTreeSet<String> = value.iter().map(|(k, _)| k.clone()).collect();
                 let value: Content = value.iter().cloned().collect();
-                let answer_ok = matches!(
-                    &occurrence,
-                    OccurrenceId::Caller(id)
-                        if value.get(ANSWER_ID_KEY) == Some(&Value::String(id.to_string()))
-                );
+                let answer_ok = value.get(ANSWER_ID_KEY)
+                    == Some(&Value::String(occurrence.as_str().to_owned()));
                 let exec = &mut self.exec;
                 let r = no_panic(
                     &format!("fire({transition:?}, {subject:?}, {occurrence}, {value:?}, {now:?})"),
                     || exec.fire(&transition, subject, occurrence.clone(), value, now),
                 )?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 if self.check_clock("fire", now, &before, &r)? {
                 } else if !transitions.contains(&transition) {
                     self.check_refused(
@@ -1873,7 +1892,7 @@ impl Machine {
                 let now = now(self.clock, dt);
                 let exec = &mut self.exec;
                 let r = no_panic(&format!("step({now:?})"), || exec.step(now))?;
-                self.take_requests(r.as_ref().ok());
+                self.take_output(r.as_ref().ok().map(|s| (&s.requests, &s.settled)));
                 self.check_clock("step", now, &before, &r)?;
             }
             Op::WhyNot {
@@ -1919,7 +1938,7 @@ impl Machine {
                     &format!("complete({attempt:?}, {result:?}, {now:?})"),
                     || exec.complete(attempt, result, now),
                 )?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 self.check_clock("complete", now, &before, &r)?;
             }
             Op::Resolve {
@@ -1944,7 +1963,7 @@ impl Machine {
                 let r = no_panic(&format!("resolve({occurrence}, {now:?})"), || {
                     exec.resolve(&occurrence, resolution, now)
                 })?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 self.check_clock("resolve", now, &before, &r)?;
             }
             Op::Answer {
@@ -1991,7 +2010,7 @@ impl Machine {
                     &format!("answer({work:?}, {subject:?}, {id:?}, {now:?})"),
                     || exec.answer(call, now),
                 )?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 self.check_clock("answer", now, &before, &r)?;
                 if in_flight {
                     let form = if repeated {
@@ -2036,7 +2055,7 @@ impl Machine {
                 let r = no_panic(&format!("undo({answer}, {now:?})"), || {
                     exec.undo(&answer, now)
                 })?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 self.check_clock("undo", now, &before, &r)?;
             }
             Op::Asks => {
@@ -3205,10 +3224,8 @@ fn run(net: NetGen, exec: Checked, ops: &[Op], endless: usize) -> Result<Machine
     );
     let mut m = Machine::new(net, exec);
     for op in ops {
-        let seen = m.occurrences.len();
         m.calls_after_ran_out += usize::from(m.ran_out > 0);
         m.apply(op)?;
-        m.ran_out += usize::from(m.occurrences.len() - seen >= MAX_ROUNDS);
         if m.ran_out == endless {
             break;
         }
@@ -3443,7 +3460,7 @@ proptest! {
             value.insert("caller-only".to_owned(), v);
         }
         let r = no_panic("fire", || {
-            exec.fire("T0", &s, OccurrenceId::caller("o1"), value, Duration::ZERO)
+            exec.fire("T0", &s, CallerId::new("o1"), value, Duration::ZERO)
         })?;
         prop_assert!(
             names_error(&r, "ValueCollides"),
@@ -3468,7 +3485,7 @@ proptest! {
         let Some(mut exec) = load(&net)? else { return Ok(()) };
         enable(&mut exec, &net, 0, &s)?;
         let r = no_panic("fire", || {
-            exec.fire("T0", &s, OccurrenceId::caller("o1"), value, Duration::ZERO)
+            exec.fire("T0", &s, CallerId::new("o1"), value, Duration::ZERO)
         })?;
         prop_assert!(r.is_ok(), "fire with a disjoint value was refused: {r:?}");
     }
@@ -3500,7 +3517,7 @@ proptest! {
         let Some(mut exec) = load(&net)? else { return Ok(()) };
         let before = snapshot(&exec, &net);
         let r = no_panic("fire", || {
-            exec.fire(&other, &s, OccurrenceId::caller("o1"), Content::new(), Duration::ZERO)
+            exec.fire(&other, &s, CallerId::new("o1"), Content::new(), Duration::ZERO)
         })?;
         prop_assert!(names_error(&r, "UnknownTransition"), "fire of {other:?}: {r:?}");
         prop_assert_eq!(before, snapshot(&exec, &net));
@@ -3528,7 +3545,7 @@ proptest! {
         let place = net.stored()[0].clone();
         let call = |exec: &mut Checked, now: Duration| -> String {
             match which {
-                0 => format!("{:?}", exec.fire("T0", &s, OccurrenceId::caller("o1"), Content::new(), now)),
+                0 => format!("{:?}", exec.fire("T0", &s, CallerId::new("o1"), Content::new(), now)),
                 1 => format!("{:?}", exec.step(now)),
                 2 => format!("{:?}", exec.write(&place, &s, Content::new(), now)),
                 3 => format!("{:?}", exec.retract(&place, &s, now)),
@@ -3566,7 +3583,7 @@ proptest! {
         prop_assume!(!net.transition_names().contains(&other));
         let Some(mut exec) = load(&net)? else { return Ok(()) };
         let r = no_panic("fire", || {
-            exec.fire(&other, "s", OccurrenceId::caller("o1"), Content::new(), Duration::from_nanos(later))
+            exec.fire(&other, "s", CallerId::new("o1"), Content::new(), Duration::from_nanos(later))
         })?;
         prop_assert!(r.is_err(), "premise: the fire of {other:?} is refused");
         let between = Duration::from_nanos(between.min(later - 1));
@@ -3632,7 +3649,7 @@ proptest! {
             prop_assert!(!names_error(&w, "ClockWentBack"));
             let first = if manual {
                 format!("{:?}", no_panic("fire", || {
-                    exec.fire("T0", &s, OccurrenceId::caller("o1"), Content::new(), Duration::from_secs(1))
+                    exec.fire("T0", &s, CallerId::new("o1"), Content::new(), Duration::from_secs(1))
                 })?)
             } else {
                 format!("{:?}", no_panic("step", || exec.step(Duration::from_secs(1)))?)
@@ -3746,7 +3763,7 @@ proptest! {
                 let w = no_panic("write", || exec.write("In", &s, Content::new(), Duration::ZERO))?;
                 prop_assert!(w.is_ok(), "premise: the write is accepted: {w:?}");
                 let _ = no_panic(&format!("fire with an output into {into:?}"), || {
-                    exec.fire("T", &s, OccurrenceId::caller("o1"), Content::new(), Duration::ZERO)
+                    exec.fire("T", &s, CallerId::new("o1"), Content::new(), Duration::ZERO)
                 })?;
             }
             _ => {

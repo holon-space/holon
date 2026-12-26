@@ -19,6 +19,7 @@ use exec_support::bind;
 use exec_support::content;
 use holon_api::Value;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Capacity;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
@@ -328,7 +329,7 @@ impl Sut {
     }
 
     fn settled(&self, o: &OccurrenceId) -> Option<Settled> {
-        self.d.exec().settled(o).expect("a known occurrence")
+        self.d.exec().outcome(o).expect("a known occurrence")
     }
 
     fn apply(&mut self, op: &Op) {
@@ -369,7 +370,7 @@ impl Sut {
             Op::Step => quiesced(self.d.tick(BACKOFF + 1)),
             Op::FireT2 if self.net.t2 => {
                 self.fired_t2 += 1;
-                let o = OccurrenceId::caller(&format!("t2-{}", self.fired_t2));
+                let o = CallerId::new(&format!("t2-{}", self.fired_t2));
                 match self.d.fire("T2", S, o) {
                     Ok(_) | Err(FireError::NotEnabled { .. }) => {}
                     Err(e) => panic!("T2 fire: {e}"),
@@ -429,13 +430,7 @@ impl Sut {
         }
         let now = self.p0_ids();
         self.seen.extend(now.iter().copied());
-        let t1: Vec<OccurrenceId> = self
-            .d
-            .exec()
-            .occurrences()
-            .filter(|(o, _)| is_t1(o))
-            .map(|(o, _)| o.clone())
-            .collect();
+        let t1: Vec<OccurrenceId> = self.d.exec().outcomes().into_keys().filter(is_t1).collect();
         for o in t1 {
             let open = matches!(self.settled(&o), None | Some(Settled::OutcomeUnknown(_)));
             let missed = &self.seen - &now;
@@ -472,7 +467,8 @@ impl Sut {
         let (o, s) = self
             .d
             .exec()
-            .occurrences()
+            .outcomes()
+            .into_iter()
             .find(|(o, _)| is_t1(o))
             .unwrap_or_else(|| panic!("T1 never fired: {:?}", self.d.exec().why_not("T1", S)));
         match s {
@@ -481,7 +477,7 @@ impl Sut {
             Some(Settled::Failed(c)) if c.text.starts_with("stale inputs") => Verdict::Stale,
             other => panic!(
                 "{o} did not record: {other:?}; occurrences {:?}",
-                self.d.exec().occurrences().collect::<Vec<_>>()
+                self.d.exec().outcomes()
             ),
         }
     }
