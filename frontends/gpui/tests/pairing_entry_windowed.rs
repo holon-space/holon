@@ -76,14 +76,15 @@ const JOIN: &str = "pairing-join";
 /// Tab presses that must reach any Devices control from the open modal.
 const MAX_TABS: usize = 16;
 
+/// The chars of an invite typed key by key: each key costs a frame, and an
+/// invite is hundreds of chars.
+const TYPED_CHARS: usize = 16;
+
 /// What the section says when the field holds no invite (the join's Pre).
 const NO_INVITE: &str = "no invite";
-/// A join dials for up to 30 s (`DIAL_BUDGET`) before it refuses; the settle
-/// harness caps a deadline at 60 s.
 const OP_SETTLE: HangDeadline = HANG_DEADLINE;
 
-/// Each case replays several window settles and may dial, so few cases; the
-/// static examples run first through the same checks.
+/// Each case replays several window settles, so few cases.
 const CASES: u32 = 6;
 
 #[derive(Debug, Clone, Copy)]
@@ -115,8 +116,13 @@ enum Step {
     /// Clipboard holds the drawn invite; Paste fills the field and asks to
     /// confirm when the field is not blank.
     Paste(Drawn, Input),
-    /// The drawn invite typed into the field from the keyboard.
-    Type(Drawn),
+    /// The drawn invite entered into the field from the keyboard; its last
+    /// [`TYPED_CHARS`] key by key, what is before them with the paste shortcut.
+    /// First the given number of Backspace presses erase the old text's end.
+    Type(Drawn, usize),
+    /// The drawn invite entered key by key to its last char, after
+    /// Backspace has erased the old text char by char.
+    TypeWhole(Drawn),
     Join(Input),
     ConfirmAdopt(Input),
     Dismiss(Input),
@@ -143,13 +149,27 @@ fn drawn() -> impl Strategy<Value = Drawn> {
     ]
 }
 
+/// Backspace presses on the text the field holds.
+fn erased() -> impl Strategy<Value = usize> {
+    0..4usize
+}
+
+/// A drawn invite entered by keyboard: mostly its end, sometimes the whole of
+/// it, over whatever the section shows.
+fn typed() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        3 => (drawn(), erased()).prop_map(|(d, n)| Step::Type(d, n)),
+        1 => drawn().prop_map(Step::TypeWhole),
+    ]
+}
+
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         3 => input().prop_map(Step::Offer),
         2 => input().prop_map(Step::CopyInvite),
         2 => input().prop_map(Step::Cancel),
         3 => (drawn(), input()).prop_map(|(d, i)| Step::Paste(d, i)),
-        2 => drawn().prop_map(Step::Type),
+        2 => typed(),
         2 => input().prop_map(Step::Join),
         3 => input().prop_map(Step::ConfirmAdopt),
         1 => input().prop_map(Step::Dismiss),
@@ -157,7 +177,7 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-/// The fixed sequences, run before the drawn cases.
+/// The fixed sequences, in a test of their own: the hang limit holds per test.
 fn static_examples() -> Vec<Vec<Step>> {
     use Input::*;
     vec![
@@ -189,13 +209,19 @@ fn static_examples() -> Vec<Vec<Step>> {
             Step::Offer(Key),
             Step::CopyInvite(Key),
             Step::Cancel(Key),
-            Step::Type(Drawn::Whitespace),
+            Step::Type(Drawn::Whitespace, 0),
             Step::Join(Key),
-            Step::Type(Drawn::Garbage),
+            Step::Type(Drawn::Garbage, 0),
             Step::Join(Key),
             Step::ConfirmAdopt(Key),
             Step::Paste(Drawn::UnknownContainer, Key),
             Step::Dismiss(Key),
+        ],
+        vec![
+            Step::Paste(Drawn::ClosedOffer, Click),
+            Step::Type(Drawn::UnknownContainer, 1),
+            Step::Join(Key),
+            Step::ConfirmAdopt(Key),
         ],
         // Join with this device's own live invite: refused by name, never a
         // self-pair.
@@ -205,6 +231,20 @@ fn static_examples() -> Vec<Vec<Step>> {
             Step::ConfirmAdopt(Tap),
             Step::Cancel(Tap),
         ],
+    ]
+}
+
+/// A whole invite entered by keyboard, over a pasted one and while an offer is
+/// live. In a test of its own, because each erased or typed char costs a frame.
+fn whole_invite_typed() -> Vec<Step> {
+    use Input::*;
+    vec![
+        Step::Offer(Tap),
+        Step::Paste(Drawn::ClosedOffer, Click),
+        Step::TypeWhole(Drawn::UnknownContainer),
+        Step::Join(Key),
+        Step::ConfirmAdopt(Key),
+        Step::Cancel(Tap),
     ]
 }
 
@@ -284,19 +324,32 @@ impl Booted {
     /// Dispatch one key; returns whether gpui handled it and the key contexts
     /// it was dispatched through.
     fn key(&self, key: &str, key_char: Option<String>) -> (bool, String) {
-        let window = self.rebind.window();
-        let keystroke = gpui::Keystroke {
+        self.keystroke(gpui::Keystroke {
             modifiers: Default::default(),
             key: key.to_string(),
             key_char,
-        };
+        })
+    }
+
+    /// Press `key` with the platform's shortcut modifier.
+    fn shortcut(&self, key: &str) {
+        self.keystroke(gpui::Keystroke {
+            modifiers: gpui::Modifiers::secondary_key(),
+            key: key.to_string(),
+            key_char: None,
+        });
+    }
+
+    fn keystroke(&self, keystroke: gpui::Keystroke) -> (bool, String) {
+        let window = self.rebind.window();
+        let pressed = keystroke.to_string();
         self.app.borrow_mut().update(|cx| {
             window
                 .update(cx, |_, win, cx| {
                     let contexts = format!("{:?}", win.context_stack());
                     (win.dispatch_keystroke(keystroke, cx), contexts)
                 })
-                .unwrap_or_else(|e| panic!("window alive for the {key} key: {e}"))
+                .unwrap_or_else(|e| panic!("window alive for the {pressed} key: {e}"))
         })
     }
 
@@ -338,14 +391,38 @@ impl Booted {
         ))
     }
 
-    /// Clear the invite field and type `text` into it, key by key.
-    fn type_into_field(&self, text: &str) -> Result<(), String> {
+    /// Press Backspace `presses` times: each takes the last char of the field.
+    fn erase_by_key(&self, presses: usize) -> Result<(), String> {
         self.focus_by_tab(FIELD)?;
-        let held = self.text(FIELD).unwrap_or_default().chars().count();
-        for _ in 0..=held {
+        let mut left = self.text(FIELD).unwrap_or_default();
+        for _ in 0..presses {
             self.key("backspace", None);
+            left.pop();
         }
-        for c in text.chars() {
+        self.settle(OP_SETTLE);
+        let got = self.text(FIELD).unwrap_or_default();
+        if got != left {
+            return Err(format!(
+                "{presses} Backspace presses left {} chars in {FIELD}, not the first {}",
+                got.chars().count(),
+                left.chars().count()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clear the invite field and enter `text`: at most its last `typed` chars
+    /// key by key, what is before them with the paste shortcut.
+    fn type_into_field(&self, text: &str, typed: usize) -> Result<(), String> {
+        self.focus_by_tab(FIELD)?;
+        self.shortcut("a");
+        self.key("backspace", None);
+        let pasted = text.chars().count().saturating_sub(typed);
+        if pasted > 0 {
+            self.set_clipboard(&text.chars().take(pasted).collect::<String>());
+            self.shortcut("v");
+        }
+        for c in text.chars().skip(pasted) {
             let key = if c == ' ' {
                 "space".to_string()
             } else {
@@ -680,10 +757,16 @@ fn apply(booted: &Booted, fx: &mut Fixture, step: Step) -> Result<(), String> {
             fx.field = Some(kind);
             ask_to_confirm(booted, fx, PASTE, input, &text)?;
         }
-        Step::Type(kind) => {
+        Step::Type(kind, _) | Step::TypeWhole(kind) => {
             let text = drawn_text(fx, kind, "   ");
             let paired_before = booted.paired();
-            booted.type_into_field(&text)?;
+            let held = booted.text(FIELD).unwrap_or_default().chars().count();
+            let (erased, typed) = match step {
+                Step::Type(_, erased) => (erased, TYPED_CHARS),
+                _ => (held + 1, usize::MAX),
+            };
+            booted.erase_by_key(erased)?;
+            booted.type_into_field(&text, typed)?;
             if booted.paired() != paired_before {
                 return Err("typing dispatched a join; only Confirm adopt may".into());
             }
@@ -831,32 +914,47 @@ fn run_case(booted: &Booted, fx: &mut Fixture, steps: &[Step]) -> Result<(), Str
     outcome.and_then(|()| reset(booted, fx))
 }
 
-#[test]
-fn the_devices_section_offers_copies_cancels_and_joins_by_tap_and_click() {
+/// Open the Devices section over a session of its own and `play` cases in it.
+fn in_devices_section(play: impl FnOnce(&Booted, &mut Fixture) -> Result<(), String>) {
     let (booted, pairing) = boot();
     let mut fx = fixture(&booted, &pairing);
 
-    let mut verdict = open_settings(&booted).and_then(|()| check_invariants(&booted, &mut fx));
-    for (n, steps) in static_examples().iter().enumerate() {
-        if verdict.is_err() {
-            break;
+    let verdict = open_settings(&booted)
+        .and_then(|()| check_invariants(&booted, &mut fx))
+        .and_then(|()| play(&booted, &mut fx));
+
+    booted.shutdown();
+    verdict.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_devices_section_offers_copies_cancels_and_joins_in_fixed_sequences() {
+    in_devices_section(|booted, fx| {
+        for (n, steps) in static_examples().iter().enumerate() {
+            run_case(booted, fx, steps).map_err(|e| format!("example {n}: {e}"))?;
         }
-        verdict = run_case(&booted, &mut fx, steps).map_err(|e| format!("example {n}: {e}"));
-    }
-    if verdict.is_ok() {
+        Ok(())
+    });
+}
+
+#[test]
+fn the_devices_section_offers_copies_cancels_and_joins_with_a_whole_invite_typed() {
+    in_devices_section(|booted, fx| run_case(booted, fx, &whole_invite_typed()));
+}
+
+#[test]
+fn the_devices_section_offers_copies_cancels_and_joins_in_drawn_sequences() {
+    in_devices_section(|booted, fx| {
         let fx = RefCell::new(fx);
         let mut runner = TestRunner::new(Config {
             cases: CASES,
             failure_persistence: None,
             ..Config::default()
         });
-        verdict = runner
+        runner
             .run(&prop::collection::vec(step(), 1..8), |steps| {
-                run_case(&booted, &mut fx.borrow_mut(), &steps).map_err(TestCaseError::fail)
+                run_case(booted, &mut fx.borrow_mut(), &steps).map_err(TestCaseError::fail)
             })
-            .map_err(|e| e.to_string());
-    }
-
-    booted.shutdown();
-    verdict.unwrap_or_else(|e| panic!("{e}"));
+            .map_err(|e| e.to_string())
+    });
 }

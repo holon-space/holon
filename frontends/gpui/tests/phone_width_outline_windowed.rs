@@ -1075,8 +1075,7 @@ impl Wrap<'_> {
 }
 
 impl Wrap<'_> {
-    /// The static examples, then the random cases; then every slot goes back
-    /// to a one-line content so the next tree paints in the window.
+    /// The static examples, then the random cases.
     fn run(&self) {
         for width in [360.0, 1200.0] {
             self.check(&card_case(width)).unwrap_or_else(|e| {
@@ -1107,10 +1106,6 @@ impl Wrap<'_> {
             "vacuity on {}: no case drew a content that wraps, so the right-edge check judged no wrapping text",
             self.tree.path
         );
-        for (id, _) in self.tree.slots {
-            set_block_field(self.runtime, self.env, id, "content", id);
-        }
-        self.runtime.block_on(self.env.settle());
     }
 }
 
@@ -1139,9 +1134,9 @@ fn graft_wrap_tree(
     runtime.block_on(env.settle());
 }
 
-#[test]
-fn long_block_text_wraps_inside_the_row() {
-    use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+/// `tree`, grafted under `root`, in a window of its own: one test per tree, so
+/// no test runs the cases of all three.
+fn long_block_text_wraps(tree: &WrapTree, root: &str) {
     let Booted {
         mut app,
         runtime,
@@ -1154,32 +1149,29 @@ fn long_block_text_wraps_inside_the_row() {
     runtime
         .block_on(graft_displayed_text_tree(&env))
         .expect("graft the main-panel tree");
-    graft_wrap_tree(&runtime, &env, &MAIN_TOP, GRAFT_PAGE_ID);
-    // `parent` is the top-level block `graft_displayed_text_tree` grafts.
-    graft_wrap_tree(&runtime, &env, &MAIN_DEEP, "parent");
-    runtime
-        .block_on(graft_empty_journal_day(&env, DAY_ID, DAY_CONTENT))
-        .expect("graft the day page");
-    graft_wrap_tree(&runtime, &env, &JOURNAL_DEEP, DAY_ID);
-    for tree in [&MAIN_TOP, &MAIN_DEEP, &JOURNAL_DEEP] {
-        if tree.path == JOURNAL_DEEP.path {
-            focus_main(&runtime, &env, &EntityUri::block(JOURNALS_ID));
-        }
-        Wrap {
-            app: std::cell::RefCell::new(&mut app),
-            window,
-            bounds: &bounds,
-            runtime: &runtime,
-            env: &env,
-            sink: &sink,
-            tree,
-            current: std::cell::RefCell::new(tree.slots.map(|(id, _)| id.to_string())),
-            keyword: std::cell::RefCell::new("TODO".to_string()),
-            one_line_h: std::cell::Cell::new(None),
-            wrapped_cases: std::cell::Cell::new(0),
-        }
-        .run();
+    if root == DAY_ID {
+        runtime
+            .block_on(graft_empty_journal_day(&env, DAY_ID, DAY_CONTENT))
+            .expect("graft the day page");
     }
+    graft_wrap_tree(&runtime, &env, tree, root);
+    if root == DAY_ID {
+        focus_main(&runtime, &env, &EntityUri::block(JOURNALS_ID));
+    }
+    Wrap {
+        app: std::cell::RefCell::new(&mut app),
+        window,
+        bounds: &bounds,
+        runtime: &runtime,
+        env: &env,
+        sink: &sink,
+        tree,
+        current: std::cell::RefCell::new(tree.slots.map(|(id, _)| id.to_string())),
+        keyword: std::cell::RefCell::new("TODO".to_string()),
+        one_line_h: std::cell::Cell::new(None),
+        wrapped_cases: std::cell::Cell::new(0),
+    }
+    .run();
     Booted {
         app,
         runtime,
@@ -1190,6 +1182,24 @@ fn long_block_text_wraps_inside_the_row() {
     }
     .shutdown();
 }
+
+#[test]
+fn long_top_level_block_text_wraps_inside_the_row() {
+    use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+    long_block_text_wraps(&MAIN_TOP, GRAFT_PAGE_ID);
+}
+
+#[test]
+fn long_nested_block_text_wraps_inside_the_row() {
+    // `parent` is the top-level block `graft_displayed_text_tree` grafts.
+    long_block_text_wraps(&MAIN_DEEP, "parent");
+}
+
+#[test]
+fn long_journal_block_text_wraps_inside_the_row() {
+    long_block_text_wraps(&JOURNAL_DEEP, DAY_ID);
+}
+
 /// The node the real shadow builder emits for `dsl`, bound to one block row.
 fn fixture_node(
     dsl: &str,
