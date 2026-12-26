@@ -2319,7 +2319,7 @@ fn production_pairing_refuses_a_receiver_that_holds_mounts() {
             holon_integration_tests::pbt::composed::two_instance::boot_two_instances_with_an_empty_receiver_on(&resolver, &ref_state, TransportChoice::Relay).await;
 
         let mount = mount_the_owners_subtree_on_the_receiver(&handle).await;
-        let (handle, _, accepted) = run_production_pairing(caps, handle).await;
+        let (_handle, _, accepted) = run_production_pairing(caps, handle).await;
 
         let refusal = accepted.expect_err(
             "pairing a receiver that holds a mount SUCCEEDED; the mount's shared doc is outside \
