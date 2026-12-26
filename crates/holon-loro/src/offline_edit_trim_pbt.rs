@@ -54,14 +54,31 @@ enum Step {
 #[derive(Clone, Debug)]
 enum End {
     Whole,
-    /// The connection goes after the dialer imported, before the acceptor did.
-    Cut,
+    /// One side drops the round there. The connection stays up, so the other
+    /// side sees only the end of the stream.
+    Cut(Side, RoundHold),
     /// The steps run after the dialer got the answer, before it imports it.
     BeforeDialerImports(Vec<Step>),
     /// The steps run while the acceptor makes its answer: its delta and its
     /// hello.
     WhileAcceptorAnswers(Vec<Step>),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Side {
+    Dialer,
+    Acceptor,
+}
+
+const CUTS: [(Side, RoundHold); 7] = [
+    (Side::Dialer, RoundHold::Start),
+    (Side::Dialer, RoundHold::Import),
+    (Side::Dialer, RoundHold::End),
+    (Side::Acceptor, RoundHold::Start),
+    (Side::Acceptor, RoundHold::Answer),
+    (Side::Acceptor, RoundHold::Import),
+    (Side::Acceptor, RoundHold::End),
+];
 
 struct Device {
     doc: Mutex<Arc<LoroDoc>>,
@@ -182,14 +199,18 @@ impl Run {
         let had: BTreeSet<char> = from.edits().union(&to.edits()).copied().collect();
         let hold = match end {
             End::Whole => None,
-            End::Cut => Some(arm_round(RoundHold::Import, &to_doc)),
+            End::Cut(Side::Dialer, at) => Some(arm_round(*at, &from_doc)),
+            End::Cut(Side::Acceptor, at) => Some(arm_round(*at, &to_doc)),
             End::BeforeDialerImports(_) => Some(arm_round(RoundHold::Import, &from_doc)),
             End::WhileAcceptorAnswers(_) => Some(arm_round(RoundHold::Answer, &to_doc)),
         };
 
+        let kept = Arc::new(Mutex::new(Vec::new()));
         let (endpoint, versions) = (to.endpoint.clone(), to.versions.clone());
+        let keeps = kept.clone();
         let served = tokio::spawn(async move {
             let conn = endpoint.accept().await.context("a dial")?.await?;
+            keeps.lock().push(conn.clone());
             let peer = peer_fingerprint(&conn);
             let admitted = AdmittedPeer::ungated(CONTAINER, peer, Capabilities::read_write());
             let access = authorize_peer_read(&admitted)?;
@@ -197,8 +218,10 @@ impl Run {
         });
         let (endpoint, versions) = (from.endpoint.clone(), from.versions.clone());
         let (addr, alpn) = (to.endpoint.addr(), self.alpn.clone());
+        let keeps = kept.clone();
         let dialed = tokio::spawn(async move {
             let conn = endpoint.connect(addr, &alpn).await?;
+            keeps.lock().push(conn.clone());
             let peer = peer_fingerprint(&conn);
             let admitted = AdmittedPeer::dialed(CONTAINER, peer, Capabilities::read_write());
             sync_on_connection_initiator(conn, &from_doc, &admitted, Some(&versions)).await
@@ -209,11 +232,19 @@ impl Run {
         }
         match end {
             End::Whole => {}
-            End::Cut => {
-                served.abort();
+            End::Cut(side, _) => {
                 *self.met.lock().entry("cut round").or_default() += 1;
-                // The dropped stream can reach the dialer as a normal end.
-                let _lost = bounded("the dialer ends", dialed).await??;
+                let other = match side {
+                    Side::Dialer => {
+                        dialed.abort();
+                        bounded("the acceptor ends", served).await??
+                    }
+                    Side::Acceptor => {
+                        served.abort();
+                        bounded("the dialer ends", dialed).await??.map(drop)
+                    }
+                };
+                ensure!(other.is_err(), "the other side took {end:?} as complete");
                 return Ok(());
             }
             End::BeforeDialerImports(steps) | End::WhileAcceptorAnswers(steps) => {
@@ -281,15 +312,15 @@ fn round(dialer: usize, acceptor: usize, end: End) -> Step {
 }
 
 /// Device 0 is the owner. Every case trims on it.
-fn fixed_cases() -> Vec<(&'static str, Case)> {
+fn fixed_cases() -> Vec<(String, Case)> {
     use End::BeforeDialerImports;
-    use End::Cut;
     use End::WhileAcceptorAnswers;
     use End::Whole;
     use Step::Edit;
     use Step::Trim;
     let case = |devices, steps| Case { devices, steps };
-    vec![
+    let cut = || End::Cut(Side::Acceptor, RoundHold::Import);
+    let mut cases = vec![
         (
             "a1: a device at the border types offline, it dials",
             case(2, vec![Edit(1), Trim(0), round(1, 0, Whole)]),
@@ -317,7 +348,7 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
                 vec![
                     Edit(1),
                     Edit(0),
-                    round(1, 0, Cut),
+                    round(1, 0, cut()),
                     Trim(0),
                     round(1, 0, Whole),
                 ],
@@ -362,7 +393,11 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
                 2,
                 vec![
                     Edit(0),
-                    round(0, 1, WhileAcceptorAnswers(vec![Edit(1), round(1, 0, Cut)])),
+                    round(
+                        0,
+                        1,
+                        WhileAcceptorAnswers(vec![Edit(1), round(1, 0, cut())]),
+                    ),
                     Trim(0),
                     round(1, 0, Whole),
                 ],
@@ -387,6 +422,27 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
             ),
         ),
     ]
+    .into_iter()
+    .map(|(name, case)| (name.to_owned(), case))
+    .collect::<Vec<_>>();
+    cases.extend(CUTS.map(|(side, at)| {
+        let steps = vec![
+            Edit(1),
+            Edit(0),
+            round(1, 0, End::Cut(side, at)),
+            Trim(0),
+            round(1, 0, Whole),
+        ];
+        (
+            format!("e: the {side:?} drops the round at {at:?}"),
+            case(2, steps),
+        )
+    }));
+    cases
+}
+
+fn a_cut() -> impl Strategy<Value = End> {
+    prop::sample::select(&CUTS[..]).prop_map(|(side, at)| End::Cut(side, at))
 }
 
 fn step(devices: usize) -> impl Strategy<Value = Step> {
@@ -394,13 +450,12 @@ fn step(devices: usize) -> impl Strategy<Value = Step> {
         move || (0..devices, 1..devices).prop_map(move |(from, by)| (from, (from + by) % devices));
     let inner = prop_oneof![
         2 => (0..devices).prop_map(Step::Edit),
-        3 => (pair(), any::<bool>()).prop_map(|((dialer, acceptor), cut)| {
-            round(dialer, acceptor, if cut { End::Cut } else { End::Whole })
-        }),
+        3 => (pair(), prop_oneof![Just(End::Whole), a_cut()])
+            .prop_map(|((dialer, acceptor), end)| round(dialer, acceptor, end)),
     ];
     let end = prop_oneof![
         2 => Just(End::Whole),
-        1 => Just(End::Cut),
+        1 => a_cut(),
         1 => prop::collection::vec(inner.clone(), 1..4).prop_map(End::BeforeDialerImports),
         3 => prop::collection::vec(inner, 1..4).prop_map(End::WhileAcceptorAnswers),
     ];
@@ -430,6 +485,7 @@ fn an_unsent_edit_is_taken_after_any_trim_of_a_peer() {
             Err(e) => failures.push(format!("{name}: {e:#}")),
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     let met = RefCell::new(BTreeMap::<&'static str, usize>::new());
     let drawn = TestRunner::new(ProptestConfig {
         failure_persistence: None,
@@ -446,9 +502,6 @@ fn an_unsent_edit_is_taken_after_any_trim_of_a_peer() {
         Ok(())
     });
     println!("DRAWN {:?}", met.borrow());
-    if let Err(e) = drawn {
-        failures.push(format!("drawn: {e}"));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    drawn.unwrap_or_else(|e| panic!("drawn: {e}"));
     assert_eq!(met.borrow().len(), 2, "{:?}", met.borrow());
 }

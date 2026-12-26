@@ -12,7 +12,8 @@
 //!    the receive stream until `Ok(None)` — observing the peer's EOF proves the
 //!    peer consumed everything we wrote (in this protocol, both sides call
 //!    `send.finish()` only AFTER processing the peer's last framed message, so
-//!    an EOF from them implies they already have our payload).
+//!    an EOF from them implies they already have our payload). A side that
+//!    leaves the round earlier resets its stream, so the peer gets an error.
 //! 5. The initiator then calls `conn.close(0, "sync complete")` — a graceful
 //!    QUIC CONNECTION_CLOSE frame. The acceptor is awaiting
 //!    `conn.closed().await` and returns the moment it arrives. No timing sleep,
@@ -58,6 +59,10 @@ mod adapter {
     use tracing::info;
     use tracing::warn;
 
+    #[cfg(test)]
+    use crate::iroh_advertiser::holds::RoundHold;
+    #[cfg(test)]
+    use crate::iroh_advertiser::holds::at_round;
     use crate::peer_import::AdmittedPeer;
     use crate::peer_import::PeerReadAccess;
     use crate::peer_import::PeerUpdateRefused;
@@ -75,6 +80,9 @@ mod adapter {
 
     /// The QUIC close code of an acceptor that refused a peer's protocol.
     pub const PROTOCOL_MISMATCH_CODE: u32 = 3;
+
+    /// The QUIC reset code of a round that ended before it was complete.
+    const ROUND_BROKEN_CODE: u32 = 6;
 
     /// A peer whose handshake frame is no `holon-sync/2` hello.
     #[derive(Debug, thiserror::Error)]
@@ -196,6 +204,40 @@ mod adapter {
         Ok(())
     }
 
+    /// The sending half of a round. QUIC ends a dropped stream like a finished
+    /// one; this resets it, so the peer reads an end only after
+    /// [`Self::finish`].
+    struct RoundSend {
+        stream: iroh::endpoint::SendStream,
+        finished: bool,
+    }
+
+    impl RoundSend {
+        fn new(stream: iroh::endpoint::SendStream) -> Self {
+            Self {
+                stream,
+                finished: false,
+            }
+        }
+
+        /// Tells the peer that this side took everything and sent everything.
+        fn finish(&mut self) -> Result<()> {
+            self.stream.finish()?;
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for RoundSend {
+        fn drop(&mut self) {
+            if !self.finished
+                && let Err(closed) = self.stream.reset(ROUND_BROKEN_CODE.into())
+            {
+                debug!("a broken round had no open stream: {closed}");
+            }
+        }
+    }
+
     async fn read_framed(stream: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>> {
         let mut len_buf = [0u8; 4];
         stream
@@ -215,7 +257,7 @@ mod adapter {
     }
 
     /// Drain the receive stream until the peer's EOF. `Ok(None)` from
-    /// `RecvStream::read` proves the peer called `send.finish()` and
+    /// `RecvStream::read` proves the peer called [`RoundSend::finish`] and
     /// every byte they wrote has landed in our receive buffer — no
     /// further bytes will ever arrive.
     ///
@@ -402,13 +444,16 @@ mod adapter {
         // Our VV and delta go out on this stream, so the peer reads us here.
         authorize_peer_read(admitted).context("[init] peer may not read this container")?;
         debug!("[init] connected, opening bi...");
-        let (mut send, mut recv) = conn
+        let (send, mut recv) = conn
             .open_bi()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to open bi stream: {e}"))?;
+        let mut send = RoundSend::new(send);
         debug!("[init] bi open, sending hello...");
+        #[cfg(test)]
+        at_round(RoundHold::Start, doc).await;
 
-        write_framed(&mut send, &encode_hello(versions, doc)?).await?;
+        write_framed(&mut send.stream, &encode_hello(versions, doc)?).await?;
         debug!("[init] hello sent, reading peer delta...");
 
         let peer_delta = read_framed(&mut recv)
@@ -425,11 +470,7 @@ mod adapter {
         debug!("[init] got hello, importing delta...");
 
         #[cfg(test)]
-        crate::iroh_advertiser::holds::at_round(
-            crate::iroh_advertiser::holds::RoundHold::Import,
-            doc,
-        )
-        .await;
+        at_round(RoundHold::Import, doc).await;
         if !peer_delta.is_empty() {
             import_peer_delta(doc, admitted, &peer_delta)
                 .context("[init] Failed to import peer delta")?;
@@ -441,7 +482,9 @@ mod adapter {
         let peer_vv = peer_hello.version()?;
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "init")?;
         debug!("[init] sending our delta ({} bytes)...", our_delta.len());
-        write_framed(&mut send, &our_delta).await?;
+        write_framed(&mut send.stream, &our_delta).await?;
+        #[cfg(test)]
+        at_round(RoundHold::End, doc).await;
         send.finish()?;
         debug!("[init] send finished, draining recv until peer EOF...");
         // Pull the acceptor's stream to EOF. In the protocol above,
@@ -539,11 +582,14 @@ mod adapter {
     ) -> Result<()> {
         let admitted = access.admitted();
         debug!("[accept] connected, accepting bi...");
-        let (mut send, mut recv) = match timeout(ACCEPT_IO_TIMEOUT, conn.accept_bi()).await {
+        let (send, mut recv) = match timeout(ACCEPT_IO_TIMEOUT, conn.accept_bi()).await {
             Ok(r) => r.map_err(|e| anyhow::anyhow!("Failed to accept bi stream: {e}"))?,
             Err(_) => anyhow::bail!("[accept] accept_bi timed out after {ACCEPT_IO_TIMEOUT:?}"),
         };
+        let mut send = RoundSend::new(send);
         debug!("[accept] bi stream open");
+        #[cfg(test)]
+        at_round(RoundHold::Start, doc).await;
 
         debug!("[accept] reading peer hello...");
         let peer_hello_frame = with_accept_timeout("read peer hello", read_framed(&mut recv))
@@ -564,18 +610,14 @@ mod adapter {
         // names.
         let our_hello = encode_hello(versions, doc)?;
         #[cfg(test)]
-        crate::iroh_advertiser::holds::at_round(
-            crate::iroh_advertiser::holds::RoundHold::Answer,
-            doc,
-        )
-        .await;
+        at_round(RoundHold::Answer, doc).await;
         let our_delta = export_delta_or_full_snapshot(doc, &peer_vv, "accept")?;
         debug!("[accept] sending delta ({} bytes) + hello", our_delta.len());
         // Bound the writes too: a peer that stops reading stalls `write_all`
         // once QUIC flow control fills the send buffer (a write-side
         // slowloris).
-        with_accept_timeout("send delta", write_framed(&mut send, &our_delta)).await?;
-        with_accept_timeout("send hello", write_framed(&mut send, &our_hello)).await?;
+        with_accept_timeout("send delta", write_framed(&mut send.stream, &our_delta)).await?;
+        with_accept_timeout("send hello", write_framed(&mut send.stream, &our_hello)).await?;
 
         // Receive peer's delta
         debug!("[accept] reading peer delta...");
@@ -584,11 +626,7 @@ mod adapter {
             .context("[accept] Failed to read peer delta")?;
         debug!("[accept] got peer delta ({} bytes)", peer_delta.len());
         #[cfg(test)]
-        crate::iroh_advertiser::holds::at_round(
-            crate::iroh_advertiser::holds::RoundHold::Import,
-            doc,
-        )
-        .await;
+        at_round(RoundHold::Import, doc).await;
         if !peer_delta.is_empty() {
             import_peer_delta(doc, admitted, &peer_delta)
                 .context("[accept] Failed to import peer delta")?;
@@ -598,6 +636,8 @@ mod adapter {
             versions.record(&peer_hello)?;
         }
 
+        #[cfg(test)]
+        at_round(RoundHold::End, doc).await;
         send.finish()?;
         debug!("[accept] send finished, draining recv until peer EOF...");
         // Pull the initiator's stream to EOF. The initiator only calls

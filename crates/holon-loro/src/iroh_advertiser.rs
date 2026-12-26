@@ -1543,10 +1543,14 @@ pub(crate) mod holds {
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum RoundHold {
+        /// The stream is open, no frame is sent.
+        Start,
         /// Before the import into the doc.
         Import,
         /// Between the delta and the hello that the acceptor answers with.
         Answer,
+        /// Everything is exchanged and recorded, the stream is not finished.
+        End,
     }
 
     /// A round over an armed doc stops at the hold, once.
