@@ -29,6 +29,14 @@ JOB_END = ORCH.parent.parent / "gh-kanban/flow/job_end.py"
 KINDS = ["exit0", "exit1", "term"]
 _block = re.search(r"^TRACKS=\(\n(.*?)^\)", INTEGRATE.read_text(), re.M | re.S).group(1)
 TRACKS = [[e.split(":")[1] for e in line.strip().strip('"').split()] for line in _block.splitlines()]
+
+
+def recipe(step):
+    """The `just` recipe that the gate runs for a step; most steps have the name of their recipe."""
+    own = re.search(rf"^ *{re.escape(step)}\) set -- just (\S+) ;;", INTEGRATE.read_text(), re.M)
+    return own[1] if own else step
+
+
 SCRATCH = Path(tempfile.mkdtemp(prefix="test-gate-integrate-tmpdir-"))
 if not os.environ.get("KEEP"):
     atexit.register(shutil.rmtree, SCRATCH, ignore_errors=True)
@@ -102,7 +110,7 @@ def case_env(home, stubs, job_tmp, probe, case):
     if case["owner"] != "unset":
         env["FLOW_JOB_TMPDIR_OWNER"] = env["FLOW_JOB_ID"] if case["owner"] == "own" else "another-job"
     for t, steps in enumerate(TRACKS):
-        env[f"LAST_STEP_{t}"] = steps[-1]
+        env[f"LAST_STEP_{t}"] = recipe(steps[-1])
         env[f"PROBE_END_{t}"] = f"{case['delay'][t]} {case['kind'][t]}"
     if case["selected"] != [0, 1, 2]:
         selection = home / "selected"
