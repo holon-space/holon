@@ -33,6 +33,7 @@ pub mod content_canonical;
 pub mod decision;
 pub mod decision_block;
 pub mod delivery_ledger;
+pub mod device_joins;
 #[cfg(feature = "test-helpers")]
 pub mod duration_budget;
 pub mod edge_field;
@@ -103,6 +104,8 @@ pub mod widget_spec;
 pub mod write_seq;
 
 pub use caseless::caseless_fold;
+pub use device_joins::DeviceJoins;
+pub use device_joins::JoinEnd;
 pub use entity_profile::EntityProfile;
 pub use entity_profile::ProfileCache;
 pub use entity_profile::ProfileResolving;

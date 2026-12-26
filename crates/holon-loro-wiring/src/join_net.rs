@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
+use holon_api::JoinEnd;
 use holon_api::Secret;
 use holon_api::Value;
 use holon_net::exec::Body;
@@ -167,16 +168,6 @@ pub trait JoinSteps: Send + Sync + 'static {
     /// Exchanges the two stores and gives the answer for the person. The
     /// staging folder is its own: only it knows if a restart needs the folder.
     async fn exchange(&self, staged: Self::Staged) -> anyhow::Result<Value>;
-}
-
-/// How a join ended.
-#[derive(Debug, Clone, PartialEq)]
-pub enum JoinEnd {
-    Joined(Value),
-    Failed(String),
-    Cancelled,
-    /// The session stopped before the join had an end.
-    Stopped,
 }
 
 /// The one place that hears the end of a join.
@@ -363,6 +354,12 @@ impl<S: JoinSteps> JoinNet<S> {
             effects,
             issued: AtomicU64::new(0),
         }
+    }
+
+    /// Whether a join runs, from its start to its end.
+    pub fn joining(&self) -> bool {
+        self.shell
+            .read(|exec| exec.tokens().token(NO_JOIN_RUNS, SUBJECT).is_none())
     }
 
     fn fire(&self, transition: &str, refusal: &'static str) -> anyhow::Result<()> {

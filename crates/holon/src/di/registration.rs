@@ -745,6 +745,9 @@ pub fn register_core_services_with_backend(
         |_| Shared::new(LateService::new()),
     ));
 
+    injector
+        .provide::<LateService<BackendEngine>>(Provider::root(|_| Shared::new(LateService::new())));
+
     let backend_for_engine = backend.clone();
     injector.provide::<BackendEngine>(
         Provider::root_async(move |inj| {
@@ -825,6 +828,7 @@ pub fn register_core_services_with_backend(
                 );
                 inj.resolve::<LateService<dyn crate::entity_profile::ProfileResolving>>()
                     .fill(engine.profile_resolver());
+                inj.resolve::<LateService<BackendEngine>>().fill(&engine);
                 engine
             }
         })

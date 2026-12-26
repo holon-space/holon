@@ -656,11 +656,14 @@ fn disclose_legacy_key_files(
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 fn register_subtree_share(injector: &Injector) {
+    use holon::api::BackendEngine;
+    use holon::di::LateService;
     use holon_core::OperationProvider;
     use holon_loro::iroh_sync_adapter::SharedTreeSyncManager;
     use holon_loro::loro_share_backend::LoroShareBackend;
     use holon_loro::share_identity::IdentitySlot;
 
+    use crate::device_joins::DeviceJoinProvider;
     use crate::device_key_net::DeviceKeyNet;
 
     injector.provide::<Arc<SharedTreeSyncManager>>(Provider::root(|_| {
@@ -833,12 +836,28 @@ fn register_subtree_share(injector: &Injector) {
             )))
         },
     ));
+    injector.provide::<Arc<DeviceJoinProvider>>(Provider::root_async(|resolver| async move {
+        let pairing = resolver
+            .resolve_async::<Arc<holon_loro::device_pairing_op::DevicePairing>>()
+            .await;
+        // Late: the exchange of a join runs through the engine, which is built
+        // from this provider.
+        let engine = resolver.resolve::<LateService<BackendEngine>>().reference();
+        Shared::new(Arc::new(DeviceJoinProvider::start(
+            (*pairing).clone(),
+            engine,
+        )))
+    }));
+    injector.provide::<Arc<dyn holon_api::DeviceJoins>>(Provider::root_async(
+        |resolver| async move {
+            let joins = resolver.resolve_async::<Arc<DeviceJoinProvider>>().await;
+            Shared::new((*joins).clone() as Arc<dyn holon_api::DeviceJoins>)
+        },
+    ));
     injector.provide_into_set::<dyn OperationProvider>(Provider::root_async(
         |resolver| async move {
-            let pairing = resolver
-                .resolve_async::<Arc<holon_loro::device_pairing_op::DevicePairing>>()
-                .await;
-            (*pairing).clone() as Arc<dyn OperationProvider>
+            let joins = resolver.resolve_async::<Arc<DeviceJoinProvider>>().await;
+            (*joins).clone() as Arc<dyn OperationProvider>
         },
     ));
 }

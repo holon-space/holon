@@ -93,6 +93,9 @@ const LAYOUT_ROOT: &str = holon_api::DEFAULT_DOC_BLOCK_ID;
 /// The layout asset `holon-app`'s seed parses into the store.
 const BUNDLED_LAYOUT: &str = include_str!("../../../assets/default/index.org");
 
+/// The directory name of a copy of the owner's store, before its stamp.
+const STAGING_PREFIX: &str = "staging-";
+
 /// Every id the layout seed writes: `:ID:` on a heading, `:id` on a source
 /// block. The asset authors all of them, so a block under [`LAYOUT_ROOT`] that
 /// is not here is the user's.
@@ -261,6 +264,8 @@ pub enum PairingRefused {
          the other device shows"
     )]
     OwnInvite,
+    #[error("no copy of another device's store with the name {copy} waits for its exchange")]
+    NoSuchCopy { copy: String },
 }
 
 /// The first few ids plus a count, so a refusal message stays readable on a
@@ -492,13 +497,12 @@ where
     #[holon_macros::affects("parent_id")]
     async fn pair_cancel(&self) -> Result<OperationResult>;
 
-    /// Adopt the store the invite advertises. Refuses — before any wire I/O —
-    /// a device that holds mounts or is already paired, and an invite this
-    /// device minted itself. A non-empty store is
-    /// not refused: its global documents are archived and their content is
-    /// re-imported into the adopted store.
+    /// The last step of a join: replace this device's store with the complete
+    /// copy named `copy`, and import its own content again. Only the join that
+    /// made the copy calls it, as an operation that runs alone, so it reads
+    /// what this device holds at that moment.
     #[holon_macros::affects("parent_id")]
-    async fn pair_with_owner(&self, invite: holon_api::Secret<String>) -> Result<OperationResult>;
+    async fn pair_exchange(&self, copy: String) -> Result<OperationResult>;
 
     /// Re-attempt the re-import a boot deferred, and clear the marker when it
     /// completes. The action behind the deferred-re-import banner: it is worth
@@ -509,6 +513,27 @@ where
     async fn pair_retry_reimport(&self) -> Result<OperationResult>;
 }
 
+/// The join of another device. Its copy runs beside the engine, so these
+/// operations only start and stop it.
+#[holon_macros::operations_trait]
+#[async_trait]
+pub trait DeviceJoinOperations<T>: MaybeSendSync
+where
+    T: MaybeSendSync + 'static,
+{
+    /// Start to adopt the store that the invite advertises, and return the
+    /// number of the join. The join refuses a device that holds mounts or is
+    /// paired, and an invite of this device. A store with content is not
+    /// refused: it is archived, and its content is imported again.
+    #[holon_macros::affects("parent_id")]
+    async fn pair_with_owner(&self, invite: holon_api::Secret<String>) -> Result<OperationResult>;
+
+    /// End the copy of the join that runs. Refused from the start of its
+    /// exchange on.
+    #[holon_macros::affects("parent_id")]
+    async fn pair_cancel_join(&self) -> Result<OperationResult>;
+}
+
 /// What one `pair_offer` put on the wire, held so `pair_cancel` can take it all
 /// back. The rosters are kept alive because `start_share_gated` binds a roster
 /// at advertise time: dropping one would leave an advertised container nobody
@@ -516,6 +541,24 @@ where
 struct LiveOffer {
     containers: Vec<String>,
     rosters: Vec<SharedRoster>,
+}
+
+/// A complete copy of the owner's store, with what the exchange needs of the
+/// invite. The invite itself is a credential and stays out.
+pub struct OwnerCopy {
+    /// Names the copy, its staging directory and the archive of the exchange.
+    stamp: String,
+    staging: std::path::PathBuf,
+    doc: std::sync::Arc<crate::LoroDocument>,
+    versions: crate::peer_versions::PeerVersions,
+    owner: String,
+    containers: Vec<String>,
+}
+
+impl OwnerCopy {
+    pub fn stamp(&self) -> &str {
+        &self.stamp
+    }
 }
 
 /// The pairing operations' production home.
@@ -531,6 +574,8 @@ pub struct DevicePairing {
     /// root, which therefore holds no read-only-format document either.
     write_tier: Option<std::sync::Arc<dyn holon_core::WriteTierAuthority>>,
     bus: std::sync::Arc<ConditionBus>,
+    /// The copy that waits for its exchange, and who hears the answer.
+    handed: std::sync::Mutex<Option<(OwnerCopy, tokio::sync::oneshot::Sender<Value>)>>,
     #[cfg(feature = "test-helpers")]
     swap_hold: std::sync::Mutex<Option<SwapHold>>,
 }
@@ -559,6 +604,7 @@ impl DevicePairing {
             projection,
             write_tier,
             bus,
+            handed: Default::default(),
             #[cfg(feature = "test-helpers")]
             swap_hold: Default::default(),
         }
@@ -725,16 +771,12 @@ impl DevicePairing {
     /// the staging store owns, and the staging store is written to its own
     /// directory. A failure here — an unreachable owner, a refused enrollment,
     /// a stale invite — leaves the device exactly as it was.
-    async fn stage_owner_documents(
-        &self,
-        invite: &PairingInvite,
-        stamp: &str,
-    ) -> anyhow::Result<(
-        std::path::PathBuf,
-        std::sync::Arc<crate::LoroDocument>,
-        crate::peer_versions::PeerVersions,
-    )> {
-        let dir = self.store.storage_dir().join(format!("staging-{stamp}"));
+    async fn stage_owner_documents(&self, invite: &PairingInvite) -> anyhow::Result<OwnerCopy> {
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+        let dir = self
+            .store
+            .storage_dir()
+            .join(format!("{STAGING_PREFIX}{stamp}"));
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating the pairing staging directory {}", dir.display()))?;
 
@@ -792,22 +834,74 @@ impl DevicePairing {
         staged
             .save_to_file(&crate::pairing_swap::global_snapshot(&dir))
             .context("writing the owner's document to the pairing staging directory")?;
-        Ok((dir, staged, versions))
+        Ok(OwnerCopy {
+            stamp,
+            staging: dir,
+            doc: staged,
+            versions,
+            owner: owner_endpoint(invite),
+            containers: invite
+                .containers
+                .iter()
+                .map(|t| t.shared_tree_id.to_string())
+                .collect(),
+        })
+    }
+
+    /// Copies the owner's store beside this device's own, which stays as it is.
+    /// A drop of the future ends the copy.
+    pub async fn copy_from_owner(
+        &self,
+        invite: holon_api::Secret<String>,
+    ) -> anyhow::Result<OwnerCopy> {
+        self.identity()?;
+        // The outer context names the error kind; the inner serde/base64 error
+        // can quote the input.
+        let invite =
+            PairingInvite::decode(invite.expose()).map_err(|e| anyhow::anyhow!("invite: {e}"))?;
+        self.refuse_unpairable(&invite).await?;
+        self.stage_owner_documents(&invite).await
+    }
+
+    /// Leaves `copy` for [`DevicePairingOperations::pair_exchange`]. The
+    /// receiver hears the answer of that exchange.
+    pub fn hand_over(&self, copy: OwnerCopy) -> tokio::sync::oneshot::Receiver<Value> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        *self.handed.lock().unwrap() = Some((copy, answer));
+        answered
+    }
+
+    /// Removes every copy but the one that an exchange has begun to put in
+    /// place: the next start finishes that one.
+    pub fn discard_copies(&self) -> anyhow::Result<()> {
+        self.handed.lock().unwrap().take();
+        let store_dir = self.store.storage_dir();
+        let begun = crate::pairing_swap::read_marker(store_dir)?.map(|marker| marker.staging);
+        for entry in std::fs::read_dir(store_dir)
+            .with_context(|| format!("listing {}", store_dir.display()))?
+        {
+            let path = entry?.path();
+            let is_copy = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(STAGING_PREFIX));
+            if is_copy && begun.as_ref() != Some(&path) {
+                std::fs::remove_dir_all(&path)
+                    .with_context(|| format!("removing the copy {}", path.display()))?;
+            }
+        }
+        Ok(())
     }
 
     /// Refuse the pair when the owner would refuse this device's edits. The
     /// adoption keeps this device's own first changes, and an owner that
     /// trimmed its history refuses them (they share no history with it).
-    async fn refuse_trimmed_owner(
-        &self,
-        invite: &PairingInvite,
-        staged: &crate::LoroDocument,
-    ) -> anyhow::Result<()> {
+    async fn refuse_trimmed_owner(&self, copy: &OwnerCopy) -> anyhow::Result<()> {
         let own = self.store.get_doc(DocScope::Global).await?.with_read(|d| {
             d.export(loro::ExportMode::all_updates())
                 .map_err(|e| anyhow::anyhow!("exporting this device's history: {e}"))
         })?;
-        let refusal = staged.with_read(|owner_doc| {
+        let refusal = copy.doc.with_read(|owner_doc| {
             if !owner_doc.is_shallow() {
                 return Ok(None);
             }
@@ -816,7 +910,7 @@ impl DevicePairing {
         let Some(error) = refusal else {
             return Ok(());
         };
-        let owner = owner_endpoint(invite);
+        let owner = copy.owner.clone();
         self.bus.emit(Condition {
             subject: DEVICE_ENTITY.to_string(),
             reason: ConditionKind::PeerUpdateRefused {
@@ -1010,15 +1104,7 @@ impl DevicePairing {
     /// Every reason this device cannot adopt this invite, decided before the
     /// store is touched and before any dial.
     async fn refuse_unpairable(&self, invite: &PairingInvite) -> anyhow::Result<()> {
-        self.refuse_holding_mounts().await?;
-        if let Some(record) = crate::pairing_swap::read_record(self.store.storage_dir())? {
-            return Err(PairingRefused::AlreadyPaired {
-                owner: record.owner,
-                paired_at: record.paired_at,
-                archive: record.archive.display().to_string(),
-            }
-            .into());
-        }
+        self.refuse_present_state().await?;
         let set = self.registry().replication_set().await?;
         for ticket in &invite.containers {
             if !set.iter().any(|c| c.id == ticket.shared_tree_id.as_str()) {
@@ -1041,6 +1127,21 @@ impl DevicePairing {
         Ok(())
     }
 
+    /// Refuse pairing for what this device holds now. It can change while the
+    /// copy runs, so the exchange asks again.
+    async fn refuse_present_state(&self) -> anyhow::Result<()> {
+        self.refuse_holding_mounts().await?;
+        if let Some(record) = crate::pairing_swap::read_record(self.store.storage_dir())? {
+            return Err(PairingRefused::AlreadyPaired {
+                owner: record.owner,
+                paired_at: record.paired_at,
+                archive: record.archive.display().to_string(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     /// Refuse pairing while this device holds a share: the wipe of its tree
     /// would remove the share's mount without the share's exit.
     async fn refuse_holding_mounts(&self) -> anyhow::Result<()> {
@@ -1049,6 +1150,74 @@ impl DevicePairing {
             return Err(PairingRefused::ReceiverHoldsMounts { shares }.into());
         }
         Ok(())
+    }
+
+    /// Replaces this device's store with `copy`. Everything it needs to know of
+    /// this device it reads here, after the last edit beside the copy.
+    async fn exchange(&self, copy: OwnerCopy) -> anyhow::Result<Value> {
+        self.refuse_present_state().await?;
+        self.refuse_trimmed_owner(&copy).await?;
+
+        // From here the live store changes. The marker names both directories,
+        // so a process killed at any point between the two renames is finished
+        // by `complete_interrupted_swap` at the next boot instead of opening a
+        // store with no global document.
+        let store_dir = self.store.storage_dir().to_path_buf();
+        let marker = crate::pairing_swap::PairingMarker {
+            archive: store_dir.join("archive").join(&copy.stamp),
+            staging: copy.staging,
+            owner: copy.owner,
+            started_at: copy.stamp.clone(),
+        };
+        crate::pairing_swap::write_marker(&store_dir, &marker)?;
+
+        self.store
+            .replace_global_files(|dir| {
+                crate::pairing_swap::archive_global(dir, &copy.stamp)?;
+                crate::pairing_swap::promote_staged(dir, &marker.staging)
+            })
+            .await
+            .context("archiving this device's global document for the owner's")?;
+
+        #[cfg(feature = "test-helpers")]
+        {
+            let hold = self.swap_hold.lock().unwrap().take();
+            if let Some((at_wipe, released)) = hold {
+                at_wipe.send(()).expect("the test waits for the backup");
+                released.await.expect("the test lets the exchange go on");
+            }
+        }
+
+        self.adopt_staged_document(&copy.doc).await?;
+        self.store.peer_versions()?.merge_from(&copy.versions)?;
+        let reimported = self.reimport_from_archive(&marker.archive).await?;
+
+        self.store
+            .save_all()
+            .await
+            .context("flushing the adopted store to disk")?;
+        crate::pairing_swap::write_record(
+            &store_dir,
+            &crate::pairing_swap::PairingRecord {
+                owner: marker.owner.clone(),
+                paired_at: copy.stamp,
+                containers: copy.containers.clone(),
+                archive: marker.archive.clone(),
+            },
+        )?;
+        crate::pairing_swap::remove_marker(&store_dir)?;
+
+        self.disclose(&marker.archive, &reimported);
+
+        Ok(Value::String(
+            serde_json::json!({
+                "containers": copy.containers.len(),
+                "reimported_blocks": reimported.blocks,
+                "conflict_copies": reimported.divergent.len(),
+                "conflict_query": conflict_copies_query(),
+            })
+            .to_string(),
+        ))
     }
 
     /// Re-import the content this device wrote before the swap, read from the
@@ -1345,88 +1514,20 @@ impl DevicePairingOperations<()> for DevicePairing {
         }
     }
 
-    async fn pair_with_owner(&self, invite: holon_api::Secret<String>) -> Result<OperationResult> {
-        self.identity()?;
-        // The outer context names the error kind; the inner serde/base64 error
-        // can quote the input.
-        let invite =
-            PairingInvite::decode(invite.expose()).map_err(|e| anyhow::anyhow!("invite: {e}"))?;
-        self.refuse_unpairable(&invite).await?;
-
-        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
-        let (staging, staged, versions) = self.stage_owner_documents(&invite, &stamp).await?;
-        self.refuse_trimmed_owner(&invite, &staged).await?;
-        // A share accepted while the dial ran would be wiped below.
-        self.refuse_holding_mounts().await?;
-
-        // From here the live store changes. The marker names both directories,
-        // so a process killed at any point between the two renames is finished
-        // by `complete_interrupted_swap` at the next boot instead of opening a
-        // store with no global document.
-        let store_dir = self.store.storage_dir().to_path_buf();
-        let marker = crate::pairing_swap::PairingMarker {
-            archive: store_dir.join("archive").join(&stamp),
-            staging,
-            owner: owner_endpoint(&invite),
-            started_at: stamp.clone(),
-        };
-        crate::pairing_swap::write_marker(&store_dir, &marker)?;
-
-        self.store
-            .replace_global_files(|dir| {
-                crate::pairing_swap::archive_global(dir, &stamp)?;
-                crate::pairing_swap::promote_staged(dir, &marker.staging)
-            })
-            .await
-            .context("archiving this device's global document for the owner's")?;
-
-        #[cfg(feature = "test-helpers")]
-        {
-            let hold = self.swap_hold.lock().unwrap().take();
-            if let Some((at_wipe, released)) = hold {
-                at_wipe.send(()).expect("the test waits for the backup");
-                released.await.expect("the test lets the exchange go on");
-            }
-        }
-
-        self.adopt_staged_document(&staged).await?;
-        self.store.peer_versions()?.merge_from(&versions)?;
-        let reimported = self.reimport_from_archive(&marker.archive).await?;
-
-        self.store
-            .save_all()
-            .await
-            .context("flushing the adopted store to disk")?;
-        crate::pairing_swap::write_record(
-            &store_dir,
-            &crate::pairing_swap::PairingRecord {
-                owner: marker.owner.clone(),
-                paired_at: stamp,
-                containers: invite
-                    .containers
-                    .iter()
-                    .map(|t| t.shared_tree_id.to_string())
-                    .collect(),
-                archive: marker.archive.clone(),
-            },
-        )?;
-        crate::pairing_swap::remove_marker(&store_dir)?;
-
-        self.disclose(&marker.archive, &reimported);
-
+    async fn pair_exchange(&self, copy: String) -> Result<OperationResult> {
+        let (copy, answer) = self
+            .handed
+            .lock()
+            .unwrap()
+            .take_if(|(waiting, _)| waiting.stamp == copy)
+            .ok_or(PairingRefused::NoSuchCopy { copy })?;
+        let exchanged = self.exchange(copy).await?;
+        // An error here says that the join's session has ended.
+        let _ = answer.send(exchanged);
         Ok(OperationResult::declared_irreversible(
             vec![],
-            "device.pair_with_owner: an adopted store cannot be un-adopted",
-        )
-        .with_response(Value::String(
-            serde_json::json!({
-                "containers": invite.containers.len(),
-                "reimported_blocks": reimported.blocks,
-                "conflict_copies": reimported.divergent.len(),
-                "conflict_query": conflict_copies_query(),
-            })
-            .to_string(),
-        )))
+            "device.pair_exchange: an adopted store cannot be un-adopted",
+        ))
     }
 }
 
@@ -1967,14 +2068,14 @@ mod tests {
             hold.release();
         });
         let (joiner, ..) = device(&joiner_dir, 2);
-        let staged = joiner.stage_owner_documents(&invite, "slow").await;
+        let staged = joiner.stage_owner_documents(&invite).await;
         assert!(released.is_finished(), "the pairing did not wait");
         staged.expect("a slow owner is no error of the pairing");
     }
 
-    /// The pairing screen shows the error of `pair_with_owner`: it names the
-    /// reason, and the device holds what it held. Fixed cases: the two reasons,
-    /// and a person who ends the wait by quitting, which drops the operation.
+    /// The pairing screen shows the error of the copy: it names the reason, and
+    /// the device holds what it held. Fixed cases: the two reasons, and a
+    /// person who ends the wait, which drops the copy.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pairing_that_stops_says_why_and_changes_nothing() {
         use holon_conditions::condition_bus::SyncStop;
@@ -2007,13 +2108,13 @@ mod tests {
             let (joiner, store, bus) = device(&dir, 2);
             let doc = store.get_doc(DocScope::Global).await.unwrap();
             let before = doc.with_read(|d| Ok(d.oplog_vv())).unwrap();
-            let pair = joiner.pair_with_owner(holon_api::Secret::new(invite));
+            let pair = joiner.copy_from_owner(holon_api::Secret::new(invite));
             if quits {
                 let left = tokio::time::timeout(std::time::Duration::from_secs(5), pair).await;
                 assert!(left.is_err(), "the pairing did not wait");
                 assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
             } else {
-                let error = error_chain(pair.await.expect_err("nothing was sent").as_ref());
+                let error = error_chain(pair.await.err().expect("nothing was sent").as_ref());
                 let (reason, words) = if bytes > MAX_UPDATE {
                     let limit = MAX_UPDATE;
                     (
@@ -2036,6 +2137,12 @@ mod tests {
                     bus.current()
                 );
             }
+            joiner.discard_copies().unwrap();
+            let mut left = std::fs::read_dir(dir.path()).unwrap();
+            assert!(!left.any(|entry| {
+                let name = entry.unwrap().file_name();
+                name.to_str().unwrap().starts_with(STAGING_PREFIX)
+            }));
             assert!(
                 crate::pairing_swap::read_marker(dir.path())
                     .unwrap()
@@ -2070,9 +2177,10 @@ mod tests {
             bus,
         );
         let err = pairing
-            .pair_with_owner(holon_api::Secret::new(wire))
+            .copy_from_owner(holon_api::Secret::new(wire))
             .await
-            .expect_err("a malformed invite is refused");
+            .err()
+            .expect("a malformed invite is refused");
         error_chain(err.as_ref())
     }
 

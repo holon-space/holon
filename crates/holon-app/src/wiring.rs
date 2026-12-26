@@ -970,7 +970,12 @@ impl FrontendInjectorExt for Injector {
                     ),
                 )
                     as Arc<dyn holon_core::storage::BlockQuerySource>;
+                let device_joins = resolver
+                    .optional_resolve_async::<Arc<dyn holon_api::DeviceJoins>>()
+                    .await
+                    .map(|joins| (*joins).clone());
                 let session = FrontendSession::from_parts(SessionParts {
+                    device_joins,
                     query_engine,
                     block_query,
                     operation_engine,

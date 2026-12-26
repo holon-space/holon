@@ -23,6 +23,11 @@
     feature = "iroh-sync",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
+pub mod device_joins;
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub mod device_key_net;
 pub mod event_infra_module;
 pub mod focus_roots_feed;

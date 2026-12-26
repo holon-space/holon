@@ -8,6 +8,7 @@
 //! enters a toast, a log line or a condition.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -17,6 +18,7 @@ use gpui_component::input::Input;
 use gpui_component::input::InputEvent;
 use gpui_component::input::InputState;
 use holon_api::EntityName;
+use holon_api::JoinEnd;
 use holon_api::Value;
 use holon_frontend::FrontendSession;
 use holon_frontend::render_epoch::UiWatermark;
@@ -210,12 +212,18 @@ impl PairingUiState {
                     .take()
                     .expect("Confirm adopt is painted only after an ask");
                 self.status = None;
-                let params = HashMap::from([("invite".to_string(), Value::String(invite))]);
                 self.joins += 1;
-                self.dispatch_device_op("pair_with_owner", params, cx, |this, result, cx| {
+                let join = self.session.join_device(invite);
+                self.await_device_op("pair_with_owner", join, cx, |this, result, cx| {
                     this.joins -= 1;
-                    match result {
-                        Ok(_) => {
+                    let joined = result.and_then(|end| match end {
+                        JoinEnd::Joined(_) => Ok(()),
+                        JoinEnd::Failed(why) => Err(why),
+                        JoinEnd::Cancelled => Err("The join was cancelled.".into()),
+                        JoinEnd::Stopped => Err("Holon stopped before the join ended.".into()),
+                    });
+                    match joined {
+                        Ok(()) => {
                             this.status = Some(PAIRED.into());
                             toast(
                                 LocalToastKind::Info,
@@ -269,21 +277,29 @@ impl PairingUiState {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, Result<Option<Value>, String>, &mut Context<Self>) + 'static,
     ) {
-        let (tx, rx) = futures::channel::oneshot::channel::<Result<Option<Value>, String>>();
         let run = self
             .session
             .execute_operation(&EntityName::new("device"), op, params);
+        let response = async move { run.await.map(|outcome| outcome.response) };
+        self.await_device_op(op, response, cx, done);
+    }
+
+    /// Hand the result of `run`, or its error with the cause chain, to `done`.
+    fn await_device_op<R: Send + 'static>(
+        &self,
+        op: &'static str,
+        run: impl Future<Output = anyhow::Result<R>> + Send + 'static,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Result<R, String>, &mut Context<Self>) + 'static,
+    ) {
+        let (tx, rx) = futures::channel::oneshot::channel::<Result<R, String>>();
         let owed = self
             .watermark
             .register_check(format!("device.{op} result"), || true);
         self.rt_handle.spawn(async move {
             // The receiver is gone only when the window closed; nobody is
             // left to show the result to.
-            let _ = tx.send(
-                run.await
-                    .map(|outcome| outcome.response)
-                    .map_err(|e| format!("{e:#}")),
-            );
+            let _ = tx.send(run.await.map_err(|e| format!("{e:#}")));
         });
         cx.spawn(async move |this, cx| {
             let _owed = owed;

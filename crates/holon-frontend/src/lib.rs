@@ -255,6 +255,8 @@ pub struct FrontendSession<T = ()> {
     /// [`FrontendSession::query_engine`] and degrade visibly when it is
     /// absent rather than branching on the storage backend.
     query_engine: Option<Arc<dyn holon_api::QueryEngine>>,
+    /// `None` for a session that offers no device pairing.
+    device_joins: Option<Arc<dyn holon_api::DeviceJoins>>,
     /// The block read seam (ADR 0004 Phase 9). Present in **both** wirings: the
     /// Turso session holds a `TursoBlockQuerySource` over its CDC mirrors, a
     /// no-Turso session a `LoroBlockQuerySource`. Consumers read blocks through
@@ -353,6 +355,8 @@ pub struct SessionParts {
     pub query_engine: Option<Arc<dyn holon_api::QueryEngine>>,
     pub block_query: Arc<dyn holon_core::storage::BlockQuerySource>,
     pub operation_engine: Option<Arc<dyn holon_api::OperationEngine>>,
+    /// `None` for a session that offers no device pairing.
+    pub device_joins: Option<Arc<dyn holon_api::DeviceJoins>>,
     pub ui_watcher: Arc<dyn holon_api::UiWatcher>,
     pub profiles: Arc<dyn holon_api::entity_profile::ProfileResolving>,
     pub link_classifier: holon_api::link_parser::LinkTargetClassifier,
@@ -392,6 +396,7 @@ impl SessionParts {
             query_engine,
             block_query,
             operation_engine,
+            device_joins: None,
             ui_watcher,
             profiles,
             link_classifier,
@@ -432,6 +437,7 @@ impl FrontendSession<()> {
                 .clone()
                 .map(typed_writes::WriteQueue::new),
             operation_engine: parts.operation_engine,
+            device_joins: parts.device_joins,
             ui_watcher: parts.ui_watcher,
             profiles: parts.profiles,
             link_classifier: parts.link_classifier,
@@ -984,6 +990,24 @@ impl<T> FrontendSession<T> {
         params: HashMap<String, Value>,
     ) -> BoxFuture<'static, Result<holon_api::OpOutcome>> {
         self.execute_operation_with_origin(entity_name, op_name, params, holon_api::OpOrigin::User)
+    }
+
+    /// Joins the device that made `invite`, and waits for the end of the join.
+    /// Only its start is an operation, admitted at this call: other actions run
+    /// beside the wait.
+    pub fn join_device(&self, invite: String) -> BoxFuture<'static, Result<holon_api::JoinEnd>> {
+        let started = self.execute_operation(
+            &EntityName::new("device"),
+            "pair_with_owner",
+            HashMap::from([("invite".to_string(), Value::String(invite))]),
+        );
+        let joins = self.device_joins.clone();
+        Box::pin(async move {
+            let number = started.await?.response.and_then(|v| v.as_i64());
+            let number = number.expect("pair_with_owner answers the number of its join");
+            let joins = joins.expect("a session that starts a join hears its end");
+            Ok(joins.end(number).await)
+        })
     }
 
     /// Execute an intent as the user's gesture. A typed text goes after the
