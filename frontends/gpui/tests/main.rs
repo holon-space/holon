@@ -77,6 +77,7 @@ mod nested_band_height_spike;
 mod nested_page_chevron_gate;
 #[cfg(feature = "pbt")]
 mod nested_page_real_engine;
+mod outside_edit_paints_windowed;
 mod overlay_sidebar_dismisses_windowed;
 mod pairing_conflict_badge_windowed;
 mod pairing_copy_line_windowed;
