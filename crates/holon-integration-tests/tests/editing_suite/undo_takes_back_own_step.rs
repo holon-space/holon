@@ -10,6 +10,7 @@ use holon::core::sql_write_authority::SqlWriteAuthority;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon::testing::person_undo::*;
 use holon::testing::person_undo_page;
+use holon::testing::person_undo_page::Counts;
 use holon::testing::person_undo_page::Kind;
 use holon::testing::person_undo_page::Page;
 use holon::testing::person_undo_page::joins_with_lines_below;
@@ -231,6 +232,7 @@ fn session() -> (Arc<tokio::runtime::Runtime>, TestEnvironment) {
 fn page_undo(kind: Kind) {
     let (runtime, app) = session();
     let number = std::cell::Cell::new(0);
+    let counts = Counts::default();
     let run = |case: &person_undo_page::Case| {
         number.set(number.get() + 1);
         let read = async |root: &EntityUri| page(&app, root).await;
@@ -240,6 +242,7 @@ fn page_undo(kind: Kind) {
             number.get(),
             read,
             case,
+            &counts,
         ))
     };
     let red: Vec<String> = person_undo_page::examples(kind)
@@ -255,6 +258,14 @@ fn page_undo(kind: Kind) {
     proptest!(config, |(case in person_undo_page::cases(kind))| {
         run(&case)?;
     });
+    if let Kind::Steps = kind {
+        counts.report("Loro store");
+    }
+}
+
+#[test]
+fn undo_walks_back_through_every_step_with_loro() {
+    page_undo(Kind::Steps);
 }
 
 #[test]

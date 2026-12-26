@@ -6,6 +6,7 @@
 //! The page as it was read before a step is the model: nothing here says what a
 //! step does, only that undo and redo lead to pages that were there.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
@@ -43,13 +44,54 @@ pub enum PageStep {
         field: &'static str,
         value: Value,
     },
-    /// A new line inside `line`.
-    Child(usize),
+    /// A new line inside `line`; `number` is new for each one of a case.
+    Child {
+        line: usize,
+        number: usize,
+    },
     /// `line` becomes the first line inside `under`.
     Move {
         line: usize,
         under: usize,
     },
+    /// An operation that takes the line and nothing else.
+    Op {
+        line: usize,
+        name: &'static str,
+    },
+    /// Bold from the first letter to the letter `to`, or to the end of a
+    /// shorter line. The SQL store has no such operation and refuses it.
+    Bold {
+        line: usize,
+        to: usize,
+    },
+}
+
+impl PageStep {
+    fn line(&mut self) -> &mut usize {
+        match self {
+            PageStep::Join(line) | PageStep::Delete(line) => line,
+            PageStep::Split { line, .. }
+            | PageStep::Write { line, .. }
+            | PageStep::Child { line, .. }
+            | PageStep::Move { line, .. }
+            | PageStep::Op { line, .. }
+            | PageStep::Bold { line, .. } => line,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            PageStep::Join(_) => "join",
+            PageStep::Split { .. } => "split",
+            PageStep::Delete(_) => "delete",
+            PageStep::Write { field, .. } => field,
+            PageStep::Child { .. } => "new line inside",
+            PageStep::Move { .. } => "move into another line",
+            PageStep::Op { name, .. } => name,
+            PageStep::Bold { .. } => "bold",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +101,13 @@ pub enum Expect {
     /// Another writer does this after the steps; the undo then writes nothing
     /// and says so.
     KeepsForeign(PageStep),
+    /// Another writer does this after the steps; the undo still gives the page
+    /// from before the last step.
+    TakesForeignAlong(PageStep),
+    /// As [`Expect::ThereAndBack`] for the steps that write. A line is counted
+    /// modulo the lines that are there; a refused step leaves the page as it is
+    /// and no undo step; a step that has no undo is not taken.
+    WalksBack,
     /// As [`Expect::ThereAndBack`]; between the last step and its undo, a join
     /// of this line is refused with [`JoinRefused`], writes nothing and leaves
     /// no undo step.
@@ -82,6 +131,59 @@ pub enum Kind {
     Split,
     /// A join of a line of text and a line of another kind.
     RefusedJoin,
+    /// Up to eight steps of any kind on a page with lines of any kind.
+    Steps,
+}
+
+/// What the cases of a test reached.
+#[derive(Default)]
+pub struct Counts(RefCell<BTreeMap<String, usize>>);
+
+impl Counts {
+    fn add(&self, what: String) {
+        *self.0.borrow_mut().entry(what).or_default() += 1;
+    }
+
+    /// Prints the counts of a [`Kind::Steps`] test. Each field of a line that a
+    /// step can take away was in a line that came back.
+    pub fn report(&self, store: &str) {
+        let counts = self.0.borrow();
+        for (what, count) in counts.iter() {
+            println!("{store}: {count:5} {what}");
+        }
+        let expected = |step: &'static str, never: &'static [&'static str]| {
+            let fields = fields(&plain("")).into_keys();
+            fields
+                .filter(move |field| !PLACE.contains(field) && !never.contains(field))
+                .map(move |field| came_back(step, field))
+        };
+        let missing: Vec<String> = expected("delete", &[])
+            .chain(expected(
+                "join",
+                &[
+                    "content_type",
+                    "source_language",
+                    "source_name",
+                    "block_type",
+                ],
+            ))
+            .chain(
+                [
+                    "both lines of a join hold tags",
+                    "a join into the line it is in",
+                    "a join into a deeper line",
+                    "a split inside a mark",
+                ]
+                .map(String::from),
+            )
+            .filter(|what| !counts.contains_key(what))
+            .collect();
+        assert!(missing.is_empty(), "{store}: never reached: {missing:?}");
+    }
+}
+
+fn came_back(step: &str, field: &str) -> String {
+    format!("{step}: a line with {field} came back")
 }
 
 /// Each copy of the page that the store keeps, the write authority's first;
@@ -145,6 +247,63 @@ fn fields(block: &Block) -> Fields {
     ])
 }
 
+/// The fields that name a line and its place; every line holds them.
+const PLACE: [&str; 3] = ["id", "parent_id", "created_at"];
+
+/// The fields in which a line holds something.
+fn held(line: &Block) -> Vec<&'static str> {
+    let empty = fields(&plain(""));
+    let held = fields(line).into_iter();
+    held.filter(|(field, value)| !PLACE.contains(field) && empty[field] != *value)
+        .map(|(field, _)| field)
+        .collect()
+}
+
+/// Counts what `step` took from the page `before`, which gave the page `after`.
+fn count_step(counts: &Counts, step: &PageStep, before: &[Block], after: &[Block]) {
+    let name = step.name();
+    counts.add(format!("{name}: undone and redone"));
+    let mut step = step.clone();
+    let line = &before[*step.line() + 1];
+    let now = |id: &EntityUri| after.iter().find(|line| line.id == *id);
+    if let PageStep::Split { at, .. } = step {
+        let at = at.min(line.content.chars().count());
+        let marks = line.marks.iter().flatten();
+        if marks
+            .into_iter()
+            .any(|mark| mark.start < at && at < mark.end)
+        {
+            counts.add("a split inside a mark".into());
+        }
+    }
+    if !matches!(step, PageStep::Join(_) | PageStep::Delete(_)) {
+        return;
+    }
+    // A join into an empty line above can leave the other line.
+    let Some(gone) = before.iter().find(|line| now(&line.id).is_none()) else {
+        return;
+    };
+    for field in held(gone) {
+        counts.add(came_back(name, field));
+    }
+    if let PageStep::Join(_) = step {
+        let changed = |line: &&Block| now(&line.id).is_some_and(|now| now.content != line.content);
+        let Some(above) = before.iter().find(changed) else {
+            return;
+        };
+        for field in held(above) {
+            if held(gone).contains(&field) {
+                counts.add(format!("both lines of a join hold {field}"));
+            }
+        }
+        if above.id == gone.parent_id {
+            counts.add("a join into the line it is in".into());
+        } else if above.parent_id != gone.parent_id {
+            counts.add("a join into a deeper line".into());
+        }
+    }
+}
+
 /// What differs, one line of text each; empty when the pages are equal.
 fn differences(expected: &Page, actual: &Page) -> Vec<String> {
     assert_eq!(expected.len(), actual.len(), "copies of the page");
@@ -204,13 +363,16 @@ fn params(pairs: Vec<(&str, Value)>) -> StorageEntity {
     pairs.into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
 
-async fn set(engine: &BackendEngine, id: &EntityUri, field: &str, value: Value, origin: OpOrigin) {
-    let write = params(vec![
+fn field_write(id: &EntityUri, field: &str, value: Value) -> StorageEntity {
+    params(vec![
         ("id", id.to_string().into()),
         ("field", field.into()),
         ("value", value),
-    ]);
-    op(engine, "set_field", write, origin).await;
+    ])
+}
+
+async fn set(engine: &BackendEngine, id: &EntityUri, field: &str, value: Value, origin: OpOrigin) {
+    op(engine, "set_field", field_write(id, field, value), origin).await;
 }
 
 /// Writes the lines below a new block `root` and gives the page.
@@ -308,11 +470,16 @@ pub async fn write_page(
     page
 }
 
-async fn take(engine: &BackendEngine, page: &Page, step: &PageStep, origin: OpOrigin) {
+async fn take(
+    engine: &BackendEngine,
+    page: &Page,
+    step: &PageStep,
+    origin: OpOrigin,
+) -> anyhow::Result<()> {
     let at = |line: usize| &page[0][line + 1];
     let id = |line: usize| ("id", Value::from(at(line).id.to_string()));
     match step {
-        PageStep::Join(line) => join(engine, page, *line).await.expect("a join"),
+        PageStep::Join(line) => join(engine, page, *line).await,
         PageStep::Split { line, at: letter } => {
             let content = &at(*line).content;
             let byte = content
@@ -320,25 +487,38 @@ async fn take(engine: &BackendEngine, page: &Page, step: &PageStep, origin: OpOr
                 .nth(*letter)
                 .map_or(content.len(), |(byte, _)| byte);
             let split = params(vec![id(*line), ("position", (byte as i64).into())]);
-            op(engine, "split_block", split, origin).await
+            try_op(engine, "split_block", split, origin).await
         }
-        PageStep::Delete(line) => op(engine, "delete", params(vec![id(*line)]), origin).await,
+        PageStep::Delete(line) => try_op(engine, "delete", params(vec![id(*line)]), origin).await,
         PageStep::Write { line, field, value } => {
-            set(engine, &at(*line).id, field, value.clone(), origin).await
+            let write = field_write(&at(*line).id, field, value.clone());
+            try_op(engine, "set_field", write, origin).await
         }
-        PageStep::Child(line) => {
+        PageStep::Child { line, number } => {
             let parent = &at(*line).id;
             let create = params(vec![
-                ("id", format!("{parent}-child").into()),
+                ("id", format!("{parent}-child{number}").into()),
                 ("parent_id", parent.to_string().into()),
                 ("content", "a line of another writer".into()),
             ]);
-            op(engine, "create", create, origin).await
+            try_op(engine, "create", create, origin).await
         }
         PageStep::Move { line, under } => {
             let under = Value::from(at(*under).id.to_string());
             let to = params(vec![id(*line), ("parent_id", under)]);
-            op(engine, "move_block", to, origin).await
+            try_op(engine, "move_block", to, origin).await
+        }
+        PageStep::Op { line, name } => try_op(engine, name, params(vec![id(*line)]), origin).await,
+        PageStep::Bold { line, to } => {
+            let letters = at(*line).content.chars().count();
+            let bold = serde_json::to_string(&InlineMark::Bold).expect("a mark");
+            let mark = params(vec![
+                id(*line),
+                ("range_start", 0_i64.into()),
+                ("range_end", (letters.min(*to) as i64).into()),
+                ("mark_json", bold.into()),
+            ]);
+            try_op(engine, "apply_mark", mark, origin).await
         }
     }
 }
@@ -354,6 +534,76 @@ fn same(expected: &Page, actual: &Page, when: String) -> Result<(), TestCaseErro
     )))
 }
 
+/// Takes `steps` as [`Expect::WalksBack`] says. Gives the steps that wrote and
+/// adds the page after each to `pages`.
+async fn walk(
+    engine: &BackendEngine,
+    pages: &mut Vec<Page>,
+    read: &impl AsyncFn() -> Page,
+    steps: &[PageStep],
+    counts: &Counts,
+) -> Result<Vec<PageStep>, TestCaseError> {
+    let mut taken: Vec<PageStep> = Vec::new();
+    let mut typed_in = None;
+    for step in steps {
+        let page = pages.last().expect("a page");
+        let lines = page[0].len() - 1;
+        if lines == 0 {
+            break;
+        }
+        let mut step = step.clone();
+        *step.line() %= lines;
+        if let PageStep::Move { under, .. } = &mut step {
+            *under %= lines;
+        }
+        let name = step.name();
+        let line = &page[0][*step.line() + 1].id;
+        let lines_below = page[0].iter().any(|other| other.parent_id == *line);
+        if lines_below && matches!(step, PageStep::Join(_) | PageStep::Delete(_)) {
+            counts.add(format!(
+                "{name} of a line with lines below: no undo, not taken"
+            ));
+            continue;
+        }
+        if let PageStep::Bold { to, .. } = step {
+            let line = &page[0][*step.line() + 1];
+            let to = to.min(line.content.chars().count());
+            let bold = |span: &MarkSpan| span.mark == InlineMark::Bold && span.end >= to;
+            if to == 0 || line.marks.iter().flatten().any(|m| m.start == 0 && bold(m)) {
+                counts.add(
+                    "bold of no letter or of bold letters: an undo step without a write, not taken"
+                        .into(),
+                );
+                continue;
+            }
+        }
+        // Two texts written into one line in a row can be one undo step.
+        let typed = (name == "content").then(|| line.clone());
+        if typed.is_some() && typed == typed_in {
+            continue;
+        }
+        let outcome = take(engine, page, &step, OpOrigin::User).await;
+        let after = read().await;
+        if let Err(e) = outcome {
+            counts.add(format!("{name}: refused"));
+            same(
+                page,
+                &after,
+                format!("{step:?} after {taken:?} was refused with {e:#}"),
+            )?;
+            continue;
+        }
+        if differences(page, &after).is_empty() {
+            counts.add(format!("{name}: writes nothing"));
+            continue;
+        }
+        typed_in = typed;
+        taken.push(step);
+        pages.push(after);
+    }
+    Ok(taken)
+}
+
 /// Runs `case` on a new page below `above`. `number` is new for each case of an
 /// engine; `read` gives the page with its root line first.
 pub async fn undo_gives_the_page_back(
@@ -362,13 +612,28 @@ pub async fn undo_gives_the_page_back(
     number: usize,
     read: impl AsyncFn(&EntityUri) -> Page,
     case: &Case,
+    counts: &Counts,
 ) -> Result<(), TestCaseError> {
     let root = EntityUri::block(&format!("page{number}"));
     let mut pages = vec![write_page(engine, above, &root, &case.lines, &read).await];
-    for step in &case.steps {
-        take(engine, pages.last().expect("a page"), step, OpOrigin::User).await;
-        pages.push(read(&root).await);
-    }
+    let steps = if let Expect::WalksBack = case.expect {
+        walk(
+            engine,
+            &mut pages,
+            &async || read(&root).await,
+            &case.steps,
+            counts,
+        )
+        .await?
+    } else {
+        for step in &case.steps {
+            let page = pages.last().expect("a page");
+            let taken = take(engine, page, step, OpOrigin::User).await;
+            taken.unwrap_or_else(|e| panic!("{step:?}: {e:#}"));
+            pages.push(read(&root).await);
+        }
+        case.steps.clone()
+    };
     let last = pages.last().expect("a page");
     match &case.expect {
         Expect::JoinRefused(line) => {
@@ -380,12 +645,24 @@ pub async fn undo_gives_the_page_back(
                 "a join that must be refused answered {outcome:?}"
             );
         }
+        Expect::TakesForeignAlong(foreign) => {
+            let taken = take(engine, last, foreign, agent()).await;
+            taken.unwrap_or_else(|e| panic!("{foreign:?}: {e:#}"));
+            let written = read(&root).await;
+            prop_assert!(!differences(last, &written).is_empty(), "the agent's step");
+            let outcome = engine.undo().await;
+            let before = &pages[steps.len() - 1];
+            same(
+                before,
+                &read(&root).await,
+                format!("undo answered {outcome:?}"),
+            )?;
+            prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+            return Ok(());
+        }
         Expect::KeepsForeign(foreign) => {
-            let agent = OpOrigin::Agent {
-                session_id: "s".into(),
-                tool_call_id: "t".into(),
-            };
-            take(engine, last, foreign, agent).await;
+            let taken = take(engine, last, foreign, agent()).await;
+            taken.unwrap_or_else(|e| panic!("{foreign:?}: {e:#}"));
             let written = read(&root).await;
             prop_assert!(!differences(last, &written).is_empty(), "the agent's step");
             let outcome = engine.undo().await;
@@ -400,15 +677,15 @@ pub async fn undo_gives_the_page_back(
             );
             return Ok(());
         }
-        Expect::ThereAndBack => {}
+        Expect::ThereAndBack | Expect::WalksBack => {}
     }
-    for (k, step) in case.steps.iter().enumerate() {
+    for (k, step) in steps.iter().enumerate() {
         prop_assert!(
             !differences(&pages[k], &pages[k + 1]).is_empty(),
             "step {k} {step:?} writes nothing"
         );
     }
-    for (k, step) in case.steps.iter().enumerate().rev() {
+    for (k, step) in steps.iter().enumerate().rev() {
         let outcome = engine.undo().await;
         same(
             &pages[k],
@@ -417,16 +694,41 @@ pub async fn undo_gives_the_page_back(
         )?;
         prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
     }
-    for (k, step) in case.steps.iter().enumerate() {
+    for (k, step) in steps.iter().enumerate() {
         let outcome = engine.redo().await;
+        let actual = read(&root).await;
+        if let PageStep::Child { .. } = step {
+            // A redone `create` gives the line the time of the redo.
+            let made = &actual[0][..];
+            let made = made
+                .iter()
+                .find(|line| pages[k][0].iter().all(|old| old.id != line.id));
+            let (id, created_at) = made
+                .map(|line| (line.id.clone(), line.created_at))
+                .expect("the new line");
+            let later = pages[k + 1..].iter_mut().flatten().flatten();
+            later
+                .filter(|line| line.id == id)
+                .for_each(|line| line.created_at = created_at);
+        }
         same(
             &pages[k + 1],
-            &read(&root).await,
+            &actual,
             format!("redo of step {k} {step:?} answered {outcome:?}"),
         )?;
         prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+        if let Expect::WalksBack = case.expect {
+            count_step(counts, step, &pages[k][0], &pages[k + 1][0]);
+        }
     }
     Ok(())
+}
+
+fn agent() -> OpOrigin {
+    OpOrigin::Agent {
+        session_id: "s".into(),
+        tool_call_id: "t".into(),
+    }
 }
 
 /// Each field is written out, so a new field of a line does not compile here.
@@ -475,14 +777,16 @@ fn line() -> impl Strategy<Value = Block> {
         "[a-z ]{1,6}".prop_map(Value::from),
         any::<i32>().prop_map(|n| Value::Integer(n.into())),
         any::<bool>().prop_map(Value::from),
+        Just(Value::from("")),
     ]);
+    let key = proptest::sample::select(vec!["Probe", "my_probe"]);
     let deadline = proptest::option::of(Just("<2026-12-30 Wed>"));
     (
         text(),
         mark,
         [edges(), edges(), edges()],
         proptest::collection::vec(proptest::sample::select(vec!["urgent", "home"]), 0..3),
-        (state, deadline, free),
+        (state, deadline, (key, free)),
         any::<[bool; 2]>(),
     )
         .prop_map(
@@ -498,11 +802,11 @@ fn line() -> impl Strategy<Value = Block> {
                     };
                     vec![MarkSpan { start, end, mark }]
                 });
-                let (state, deadline, free) = bag;
+                let (state, deadline, (key, free)) = bag;
                 let properties = [
                     ("task_state", state.map(Value::from)),
                     ("DEADLINE", deadline.map(Value::from)),
-                    ("Probe", free),
+                    (key, free),
                 ];
                 Block {
                     tags: tags.into_iter().map(String::from).collect(),
@@ -538,7 +842,62 @@ fn lines() -> impl Strategy<Value = Vec<Block>> {
     })
 }
 
-/// One step of `kind` on a drawn page of three lines.
+fn any_step() -> impl Strategy<Value = PageStep> {
+    let line = || 0..8_usize;
+    let text = prop_oneof![3 => text(), 1 => Just("[[t-widget:aa]]".into())];
+    let tags = proptest::sample::subsequence(vec!["urgent", "home"], 0..=2).prop_map(|tags| {
+        let tags = tags.into_iter().map(|tag| Value::from(tag.to_string()));
+        Value::Array(tags.collect())
+    });
+    let probe = proptest::sample::select(vec![Value::from(""), 7_i64.into(), true.into()]);
+    let write = prop_oneof![
+        2 => text.prop_map(|text| ("content", Value::from(text))),
+        1 => tags.prop_map(|tags| ("tags", tags)),
+        1 => Just(("DEADLINE", Value::from("<2026-12-31 Thu>"))),
+        1 => probe.prop_map(|value| ("Probe", value)),
+    ];
+    let ops = vec![
+        "cycle_task_state",
+        "indent",
+        "outdent",
+        "move_up",
+        "move_down",
+    ];
+    let op = (line(), proptest::sample::select(ops));
+    prop_oneof![
+        3 => line().prop_map(PageStep::Join),
+        3 => (line(), 0..9_usize).prop_map(|(line, at)| PageStep::Split { line, at }),
+        2 => line().prop_map(PageStep::Delete),
+        3 => (line(), write).prop_map(|(line, (field, value))| PageStep::Write { line, field, value }),
+        4 => op.prop_map(|(line, name)| PageStep::Op { line, name }),
+        1 => (line(), 1..5_usize).prop_map(|(line, to)| PageStep::Bold { line, to }),
+        1 => line().prop_map(|line| PageStep::Child { line, number: 0 }),
+        1 => (line(), line()).prop_map(|(line, under)| PageStep::Move { line, under }),
+    ]
+}
+
+fn walks() -> impl Strategy<Value = Case> {
+    let other = proptest::option::weighted(0.25, proptest::sample::select(other_kinds().to_vec()));
+    let steps = proptest::collection::vec(any_step(), 1..=8);
+    (lines(), other, 0..3_usize, steps).prop_map(|(mut lines, other, at, mut steps)| {
+        if let Some((_, other)) = other {
+            lines[at] = other;
+        }
+        for (index, step) in steps.iter_mut().enumerate() {
+            if let PageStep::Child { number, .. } = step {
+                *number = index;
+            }
+        }
+        Case {
+            name: "drawn".into(),
+            lines,
+            steps,
+            expect: Expect::WalksBack,
+        }
+    })
+}
+
+/// One step of `kind`, or a walk, on a drawn page of three lines.
 pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
     let case = |lines, step, expect| Case {
         name: "drawn".into(),
@@ -546,6 +905,9 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
         steps: vec![step],
         expect,
     };
+    if let Kind::Steps = kind {
+        return walks().boxed();
+    }
     if let Kind::RefusedJoin = kind {
         let other = proptest::sample::select(other_kinds().to_vec());
         return (lines(), other, 1..3_usize, any::<bool>())
@@ -565,7 +927,7 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
             .boxed();
     }
     if let Kind::Split = kind {
-        let foreign = proptest::option::of((0..4_usize, 0..3_usize));
+        let foreign = proptest::option::of((0..6_usize, 0..3_usize));
         return (lines(), 0..3_usize, 0..9_usize, foreign)
             .prop_map(move |(lines, line, at, foreign)| {
                 let new = match at == 0 || lines[line].content.is_empty() {
@@ -582,7 +944,12 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
                     Some((what, other)) => Expect::KeepsForeign(match what {
                         0 => write("content", "the agent's text".into()),
                         1 => write("Probe", 8_i64.into()),
-                        2 => PageStep::Child(new),
+                        2 => write("tags", Value::Array(vec!["agent".into()])),
+                        3 => write("collapsed", true.into()),
+                        4 => PageStep::Child {
+                            line: new,
+                            number: 0,
+                        },
                         _ => PageStep::Move {
                             line: new,
                             under: (new + 1 + other) % 4,
@@ -596,7 +963,7 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
     let step = (0..3_usize).prop_map(move |line| match kind {
         Kind::Delete => PageStep::Delete(line),
         Kind::Join => PageStep::Join(line),
-        Kind::Split | Kind::RefusedJoin => unreachable!("drawn above"),
+        Kind::Split | Kind::RefusedJoin | Kind::Steps => unreachable!("drawn above"),
     });
     (lines(), step)
         .prop_map(move |(lines, step)| case(lines, step, Expect::ThereAndBack))
@@ -659,6 +1026,59 @@ pub fn examples(kind: Kind) -> Vec<Case> {
     use Expect::*;
     match kind {
         Kind::RefusedJoin => refused_joins(),
+        Kind::Steps => {
+            let whole = |content: &str| Block {
+                advice_suppressed: vec![line_uri(0)],
+                contributes_to: vec![line_uri(0)],
+                collapsed: true,
+                widget_only: true,
+                ..full(content)
+            };
+            let source = Block {
+                content_type: ContentType::Source,
+                source_language: Some("python".parse().expect("a language")),
+                source_name: Some("a name".into()),
+                block_type: Some(EntityName::new("person")),
+                ..plain("print(1)")
+            };
+            let op = |line, name| PageStep::Op { line, name };
+            vec![
+                case(
+                    "a line with every field goes by Backspace and by delete",
+                    vec![
+                        Block {
+                            tags: Tags::from(vec!["home".to_string()]),
+                            ..plain("one")
+                        },
+                        whole("ab cd two"),
+                        whole("ab cd three"),
+                        source,
+                    ],
+                    vec![PageStep::Join(1), PageStep::Delete(1), PageStep::Delete(1)],
+                    WalksBack,
+                ),
+                case(
+                    "Backspace joins into a deeper line, then into the line it is in",
+                    vec![plain("one"), plain("two"), plain("three")],
+                    vec![op(1, "indent"), PageStep::Join(1), PageStep::Join(1)],
+                    WalksBack,
+                ),
+                case(
+                    "Enter in a link, a new text, a date and a state, then moves",
+                    page(),
+                    vec![
+                        PageStep::Split { line: 1, at: 4 },
+                        write(2, "content", "typed".into()),
+                        write(2, "DEADLINE", "<2026-12-31 Thu>".into()),
+                        op(2, "cycle_task_state"),
+                        op(2, "move_up"),
+                        op(1, "indent"),
+                        op(3, "outdent"),
+                    ],
+                    WalksBack,
+                ),
+            ]
+        }
         Kind::Delete => vec![
             case("a task", page(), vec![PageStep::Delete(1)], ThereAndBack),
             case(
@@ -766,7 +1186,7 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                 "another writer puts a line into the new line",
                 page(),
                 vec![PageStep::Split { line: 1, at: 4 }],
-                KeepsForeign(PageStep::Child(2)),
+                KeepsForeign(PageStep::Child { line: 2, number: 0 }),
             ),
             case(
                 "another writer moves the new line into the line above the split",
@@ -779,6 +1199,21 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                 page(),
                 vec![PageStep::Split { line: 1, at: 4 }],
                 KeepsForeign(PageStep::Move { line: 2, under: 1 }),
+            ),
+            case(
+                "another writer makes the new line a source block",
+                page(),
+                vec![PageStep::Split { line: 1, at: 4 }],
+                KeepsForeign(write(2, "content_type", "source".into())),
+            ),
+            case(
+                "another writer moves the new line below the next one",
+                page(),
+                vec![PageStep::Split { line: 1, at: 4 }],
+                TakesForeignAlong(PageStep::Op {
+                    line: 2,
+                    name: "move_down",
+                }),
             ),
         ],
     }
