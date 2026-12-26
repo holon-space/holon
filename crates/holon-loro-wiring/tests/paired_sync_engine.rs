@@ -38,6 +38,7 @@ use holon_loro::share_enrollment::CapabilitySecret;
 use holon_loro_wiring::paired_sync_engine::ADDRESSES_FILE;
 use holon_loro_wiring::paired_sync_engine::IrohPairedSync;
 use holon_loro_wiring::paired_sync_net::GLOBAL;
+use holon_loro_wiring::paired_sync_net::PairedSyncEngine;
 use holon_loro_wiring::paired_sync_net::PairedSyncNet;
 use holon_loro_wiring::paired_sync_net::RESUME;
 use holon_loro_wiring::paired_sync_net::SYNCED;
@@ -56,6 +57,8 @@ use tokio::sync::oneshot;
 
 const EDITS: &str = "edits";
 const BUDGET: Duration = Duration::from_secs(30);
+/// The time that a quit of the app gives the sync.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// What stops the first try of a joining device to end its swap.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +96,13 @@ enum Op {
     KillUnsaved {
         device: usize,
         trims: bool,
+    },
+    /// `device` quits `after_ms` after an edit while its peer is gone, and the
+    /// edit reaches the peer after the next start. The time goes over each step
+    /// of a round: the wait for more edits, the save, the dial.
+    QuitInRound {
+        device: usize,
+        after_ms: u64,
     },
     Settle,
     /// The next joining device goes one step on: the owner enrolls it, gives
@@ -367,14 +377,19 @@ impl World {
     async fn stop(&mut self, d: usize) -> Result<()> {
         let run = self.devices[d].run.take().expect("the device runs");
         run.no_refusal()?;
-        let end = async {
-            run.advertiser.end_share(ROOT_CONTAINER_ID).await?;
-            run.net.stop().await?;
-            run.advertiser.close_all().await
-        };
-        tokio::time::timeout(BUDGET, end)
+        tokio::time::timeout(STOP_LIMIT, run.engine.stop(&run.net))
             .await
             .with_context(|| format!("device {d} did not stop"))??;
+        // A round that started before the stop and has not dialled yet.
+        for p in self.peers(d) {
+            let round = tokio::time::timeout(STOP_LIMIT, run.engine.round(key(p)))
+                .await
+                .with_context(|| format!("device {d} dials {p} after its stop"))?;
+            ensure!(round.is_err(), "device {d} synced with {p} after its stop");
+        }
+        tokio::time::timeout(BUDGET, run.advertiser.close_all())
+            .await
+            .with_context(|| format!("the endpoint of device {d} did not close"))??;
         run.store.checkpoint().await
     }
 
@@ -779,6 +794,26 @@ impl World {
                     self.kill_unsaved(d, p, trims).await?;
                 }
             }
+            Op::QuitInRound { device, after_ms } => {
+                let started = self.started();
+                let d = started[device % started.len()];
+                let [p] = self.peers(d)[..] else {
+                    return Ok(());
+                };
+                if self.pending() {
+                    return Ok(());
+                }
+                self.settle().await?;
+                self.stop(p).await?;
+                self.write(d)?;
+                tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                self.write(d)?;
+                self.stop(d).await?;
+                self.start(p, false).await?;
+                self.start(d, false).await?;
+                self.settle().await?;
+                self.meet("a quit beside a round to a peer that is gone");
+            }
             Op::Settle => self.settle().await?,
             Op::Join(halt) => {
                 let next = self.devices.iter().position(|d| d.stage != Stage::Started);
@@ -953,6 +988,15 @@ fn fixed_cases() -> Vec<(&'static str, usize, Vec<Op>)> {
             vec![JOIN, JOIN, JOIN, unsaved(1, true)],
         ),
         (
+            "a quit at each step of a round to a peer that is gone",
+            2,
+            [0, 300, 495, 500, 505, 510, 520, 600, 1500]
+                .iter()
+                .enumerate()
+                .map(|(device, &after_ms)| Op::QuitInRound { device, after_ms })
+                .fold(vec![JOIN; 3], |ops, op| [ops, vec![op]].concat()),
+        ),
+        (
             "the owner quits right after the phone started",
             2,
             vec![JOIN, JOIN, JOIN, restart(0), alone(0), alone(1)],
@@ -981,6 +1025,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (0..3usize, 1..3u8, any::<bool>()).prop_map(|(device, times, late)| Op::Restart { device, times, late }),
         1 => (0..3usize).prop_map(|device| Op::Kill { device }),
         1 => (0..3usize, any::<bool>()).prop_map(|(device, trims)| unsaved(device, trims)),
+        1 => (0..3usize, 0..1200u64).prop_map(|(device, after_ms)| Op::QuitInRound { device, after_ms }),
         1 => Just(Op::Settle),
         4 => halt.prop_map(Op::Join),
     ]
@@ -1027,6 +1072,7 @@ fn paired_devices_keep_in_sync_by_themselves() {
         "a process was gone",
         "an edit went out unsaved",
         "a trim while the peer was gone",
+        "a quit beside a round to a peer that is gone",
         "the owner trimmed",
         "the owner quit before the first round",
     ] {

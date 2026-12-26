@@ -36,6 +36,7 @@ use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use loro::LoroDoc;
 use tokio::sync::Mutex;
+use tokio::sync::watch;
 
 use crate::paired_sync_net::Boot;
 use crate::paired_sync_net::PairedSyncEngine;
@@ -124,6 +125,7 @@ pub struct IrohPairedSync {
     advertiser: IrohAdvertiser,
     bus: Arc<ConditionBus>,
     clock: Arc<dyn Clock>,
+    stopping: watch::Sender<bool>,
 }
 
 impl IrohPairedSync {
@@ -150,6 +152,7 @@ impl IrohPairedSync {
             bus,
             clock,
             store,
+            stopping: watch::Sender::new(false),
         };
         Ok((this, boot))
     }
@@ -199,6 +202,16 @@ impl IrohPairedSync {
         pairing_swap::remove_marker(self.store.storage_dir())?;
         net.swap_ended();
         Ok(())
+    }
+
+    /// Ends `net` and each round of this engine. The net stops first: a round
+    /// that starts while the share ends would bind a new endpoint and dial on
+    /// it, and nothing would end that dial.
+    pub async fn stop(&self, net: &PairedSyncNet<Self>) -> Result<()> {
+        self.stopping.send_replace(true);
+        let share = self.advertiser.end_share(ROOT_CONTAINER_ID);
+        let (stopped, ended) = tokio::join!(biased; net.stop(), share);
+        stopped.and(ended)
     }
 
     /// A round tells the peer what this device has, so that must survive a
@@ -255,7 +268,8 @@ impl PairedSyncEngine for IrohPairedSync {
             RoundFailure::Unreachable(anyhow::anyhow!("no address of this peer is known yet"))
         })?;
         let (doc, versions) = (self.doc.clone(), self.versions.clone());
-        let exchange = self
+        let mut stopping = self.stopping.subscribe();
+        let dial = self
             .advertiser
             // A boot round can bind the endpoint before `advertise` does.
             .dial(
@@ -278,8 +292,14 @@ impl PairedSyncEngine for IrohPairedSync {
                     .await
                     .map(drop)
                 },
-            )
-            .await;
+            );
+        let exchange = tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopping| *stopping) => {
+                Err(anyhow::anyhow!("the session ends"))
+            }
+            exchange = dial => exchange,
+        };
         self.ended(peer, exchange)
     }
 
@@ -326,7 +346,7 @@ pub(crate) async fn run_session(
     let document = store.get_doc(DocScope::Global).await?;
     let advertiser = (**identity.advertiser()).clone();
     let (engine, boot) =
-        IrohPairedSync::open(store, advertiser.clone(), bus.clone(), clock.clone()).await?;
+        IrohPairedSync::open(store, advertiser, bus.clone(), clock.clone()).await?;
     let engine = Arc::new(engine);
     let net = Arc::new(PairedSyncNet::start(
         engine.clone(),
@@ -342,8 +362,8 @@ pub(crate) async fn run_session(
             () = document.until_broken() => {}
         }
     }
-    let ended = advertiser.end_share(ROOT_CONTAINER_ID).await;
-    let ended = net.stop().await.and(advertised).and(ended);
+    let stopped = engine.stop(&net).await;
+    let ended = advertised.and(stopped);
     if document.is_broken() {
         let broke = "the document broke in this session; restart Holon";
         return Err(match ended {
