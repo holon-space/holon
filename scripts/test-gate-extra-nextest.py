@@ -22,6 +22,7 @@ import io
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,8 +71,8 @@ def draw_invalid(rng):
 
 def run_step(root, script, args, plan):
     logs = root / "target/gate-logs"
-    for f in logs.iterdir():
-        f.unlink()
+    shutil.rmtree(logs)
+    logs.mkdir()
     env = {**os.environ, "GATE": GATE, "PBT_FEATURES": "pbt", "PLAN": plan, "CARGO_TARGET_DIR": str(root / "target")}
     # The gate that runs this test has its own values of these.
     for name in ("GATE_STEP_ARGS", "GATE_ONLY_IDS", "GATE_IDS_FILE"):
