@@ -506,9 +506,9 @@ mod tests {
             free
         });
         assert!(!free_without_mark, "a waiting thread finds no mark");
-        futures::executor::block_on(lock.until_broken());
         let other = DocLock::for_doc(&d);
         assert!(other.is_broken());
+        futures::executor::block_on(lock.until_broken());
         for access in [other.read("t", || Ok(())), other.write("t", || Ok(()))] {
             let refusal = access.expect_err("a broken doc takes no access");
             assert!(refusal.to_string().contains("restart Holon"), "{refusal}");

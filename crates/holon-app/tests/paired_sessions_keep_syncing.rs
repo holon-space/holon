@@ -10,6 +10,10 @@
 //! both sessions after a boot, and after a restart on the stored port
 
 use std::collections::HashSet;
+#[cfg(feature = "crash-injection")]
+use std::panic::AssertUnwindSafe;
+#[cfg(feature = "crash-injection")]
+use std::panic::catch_unwind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +29,10 @@ use holon_api::lifecycle::DEFAULT_SHUTDOWN_TIMEOUT;
 use holon_api::lifecycle::SessionShutdown;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKind;
+#[cfg(feature = "crash-injection")]
+use holon_core::cell_registry::EntityCellRegistry;
+#[cfg(feature = "crash-injection")]
+use holon_core::cell_registry::EntityCellRegistryExt;
 use holon_core::storage::types::StorageEntity;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
@@ -33,12 +41,17 @@ use holon_frontend::reactive::BuilderServicesSlot;
 use holon_frontend::reactive::ReactiveEngine;
 use holon_frontend::reactive::RenderInterpreterInjectorExt;
 use holon_frontend::reactive::make_interpret_fn;
+use holon_loro::LoroDocument;
 use holon_loro::LoroDocumentStore;
+#[cfg(feature = "crash-injection")]
+use holon_loro::block_cell_registry::BlockCellRegistry;
 use holon_loro::container_registry::ROOT_CONTAINER_ID;
 use holon_loro::device_key_custody::testing::shared_store;
 use holon_loro::fleet_roster::DeviceKey;
 use holon_loro::fleet_roster::DeviceList;
+use holon_loro::iroh_sync_adapter::SharedTreeSyncManager;
 use holon_loro::loro_document_store::DocScope;
+use holon_loro::share_credentials::ShareCredentials;
 use holon_loro::share_identity::IdentitySlot;
 
 const PAGE_ORG: &str = "* Paired page\n:PROPERTIES:\n:ID: paired-page\n:END:\n";
@@ -141,6 +154,17 @@ impl Session {
         shown
     }
 
+    /// The text of a block as an open editor holds it.
+    #[cfg(feature = "crash-injection")]
+    async fn content_cell(&self, block: &str) -> holon_core::cell::Cell<String> {
+        let cells = self.injector.resolve_async::<BlockCellRegistry>().await;
+        let cells: &dyn EntityCellRegistry = cells.as_ref();
+        let block = holon_api::EntityUri::parse(block).expect("a block id");
+        cells
+            .editable_field::<String>(&block, "content")
+            .expect("the cell of the block")
+    }
+
     async fn stop(self) {
         holon_app::shutdown_session(&self.injector)
             .await
@@ -175,6 +199,9 @@ impl Device {
     }
 
     async fn boot_as(&self, change: impl FnOnce(SessionConfig) -> SessionConfig) -> Session {
+        let credentials = Arc::new(ShareCredentials::in_memory(
+            &self.state.path().to_string_lossy(),
+        ));
         let holon_config = HolonConfig {
             db_path: Some(self.state.path().join("holon.db")),
             vault: VaultConfig {
@@ -191,8 +218,11 @@ impl Device {
             self.state.path().to_path_buf(),
             HashSet::new(),
             Arc::new(ConditionBus::new()),
-            |injector| {
+            move |injector| {
                 holon::testing::database_stuck_guard::report_database_stuck_in(injector);
+                injector.override_provider::<ShareCredentials>(fluxdi::Provider::root(move |_| {
+                    credentials.clone()
+                }));
                 let slot = injector.resolve::<BuilderServicesSlot>();
                 injector.set_render_interpreter(make_interpret_fn(slot.0.clone()));
                 Ok(())
@@ -621,10 +651,9 @@ async fn the_page_files_are_read_before_the_first_round() {
     assert_eq!(pages, joiner.pages());
 }
 
-/// The next import into the main document of `s` panics in the middle, as a
-/// fault of the document library does: its locks are held at that moment.
-async fn panic_in_the_next_import(s: &Session) -> (Arc<AtomicBool>, impl Sized + use<>) {
-    let doc = s.store().get_doc(DocScope::Global).await.expect("the doc");
+/// The next import into `doc` panics in the middle, as a fault of the document
+/// library does: its locks are held at that moment.
+fn panic_in_the_next_import(doc: &LoroDocument) -> (Arc<AtomicBool>, impl Sized + use<>) {
     let reached = Arc::new(AtomicBool::new(false));
     let subscription = doc.doc().subscribe_root(Arc::new({
         let reached = reached.clone();
@@ -642,6 +671,16 @@ enum Typed {
     /// The person types until the panic and no key after it.
     Before,
     After,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Quit,
+    #[cfg(feature = "crash-injection")]
+    Kill,
+    /// The window reads the block after the panic, then the process dies.
+    #[cfg(feature = "crash-injection")]
+    ReadThenKill,
 }
 
 /// Keys into one block, as the editor sends them: each over the text that the
@@ -664,8 +703,8 @@ impl Editor {
 
 /// A round panics on the joiner while a person types there. `dialled`: the
 /// joiner's own round; else a round that the owner dialled.
-async fn typed_text_survives_a_panic(dialled: bool, typed: Typed) {
-    eprintln!("CASE dialled={dialled} typed={typed:?}");
+async fn typed_text_survives_a_panic(dialled: bool, typed: Typed, end: End) {
+    eprintln!("CASE dialled={dialled} typed={typed:?} end={end:?}");
     let (owner, joiner, owner_key) = paired().await;
     let (o, mut j) = boot_pair(&owner, &joiner, owner_key).await;
     o.write("first", "start").await;
@@ -678,7 +717,11 @@ async fn typed_text_survives_a_panic(dialled: bool, typed: Typed) {
         j = joiner.boot().await;
     }
     let failures = j.failures();
-    let (reached, _subscription) = panic_in_the_next_import(&j).await;
+    #[cfg(feature = "crash-injection")]
+    let shown_block = j.content_cell("block:first").await;
+    let doc = j.store().get_doc(DocScope::Global).await.expect("the doc");
+    let (reached, _subscription) = panic_in_the_next_import(&doc);
+    drop(doc);
     let mut editor = Editor {
         text: "start".into(),
         keys: 0,
@@ -694,9 +737,12 @@ async fn typed_text_survives_a_panic(dialled: bool, typed: Typed) {
     } else {
         o.write("second", "the text that meets the panic").await;
     }
-    let end = tokio::time::Instant::now() + BUDGET;
+    let deadline = tokio::time::Instant::now() + BUDGET;
     while !reached.load(Ordering::SeqCst) {
-        assert!(tokio::time::Instant::now() < end, "not in time: the panic");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not in time: the panic"
+        );
         if typed == Typed::Before {
             eprintln!("SENT before the panic: {:?}", editor.key(&j).await);
         }
@@ -731,7 +777,17 @@ async fn typed_text_survives_a_panic(dialled: bool, typed: Typed) {
         "the notice promises what is not true: {ended}"
     );
 
-    let stopped = holon_app::shutdown_session(&j.injector).await;
+    let stopped = match end {
+        End::Quit => holon_app::shutdown_session(&j.injector).await,
+        #[cfg(feature = "crash-injection")]
+        End::Kill => holon_app::kill_session(&j.injector).await,
+        #[cfg(feature = "crash-injection")]
+        End::ReadThenKill => {
+            let read = catch_unwind(AssertUnwindSafe(|| shown_block.current()));
+            eprintln!("READ after the panic: {:?}", read.map_err(drop));
+            holon_app::kill_session(&j.injector).await
+        }
+    };
     eprintln!("STOPPED {stopped:?}");
     drop(j);
     let file = joiner
@@ -764,20 +820,128 @@ async fn typed_text_survives_a_panic(dialled: bool, typed: Typed) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn text_typed_before_a_panic_in_a_served_round_survives() {
-    typed_text_survives_a_panic(false, Typed::Before).await;
+    typed_text_survives_a_panic(false, Typed::Before, End::Quit).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn text_typed_after_a_panic_in_a_served_round_survives() {
-    typed_text_survives_a_panic(false, Typed::After).await;
+    typed_text_survives_a_panic(false, Typed::After, End::Quit).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn text_typed_before_a_panic_in_a_dialled_round_survives() {
-    typed_text_survives_a_panic(true, Typed::Before).await;
+    typed_text_survives_a_panic(true, Typed::Before, End::Quit).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn text_typed_after_a_panic_in_a_dialled_round_survives() {
-    typed_text_survives_a_panic(true, Typed::After).await;
+    typed_text_survives_a_panic(true, Typed::After, End::Quit).await;
+}
+
+#[cfg(feature = "crash-injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_before_a_panic_survives_a_kill() {
+    typed_text_survives_a_panic(false, Typed::Before, End::Kill).await;
+}
+
+#[cfg(feature = "crash-injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_after_a_panic_survives_a_kill() {
+    typed_text_survives_a_panic(false, Typed::After, End::Kill).await;
+}
+
+#[cfg(feature = "crash-injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_after_a_panic_survives_a_read_and_a_kill() {
+    typed_text_survives_a_panic(false, Typed::After, End::ReadThenKill).await;
+}
+
+/// The devices are not paired, so only the document of the share breaks.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_typed_after_a_panic_in_a_round_of_a_share_survives() {
+    let (giver, taker) = (Device::new(), Device::new());
+    for device in [&giver, &taker] {
+        std::fs::write(device.vault.path().join("page.org"), PAGE_ORG).expect("write the page");
+    }
+    let (g, t) = (giver.boot().await, taker.boot().await);
+    for (device, s) in [(&giver, &g), (&taker, &t)] {
+        s.key().await;
+        device.shows("paired-page").await;
+    }
+    g.write("first", "start").await;
+    let share = g
+        .entity_op(
+            "tree",
+            "share_subtree",
+            &[("id", "block:first"), ("retention", "none")],
+        )
+        .await
+        .expect("a share has a response");
+    let share: serde_json::Value =
+        serde_json::from_str(share.as_string().expect("a text")).expect("the share is JSON");
+    let ticket = share["ticket"].as_str().expect("the share has a ticket");
+    t.entity_op(
+        "tree",
+        "accept_shared_subtree",
+        &[("parent_id", "block:paired-page"), ("ticket", ticket)],
+    )
+    .await;
+    taker.shows("start").await;
+
+    let failures = t.failures();
+    let id = share["shared_tree_id"].as_str().expect("the share has an id");
+    let doc = t
+        .injector
+        .resolve::<Arc<SharedTreeSyncManager>>()
+        .get_doc(id)
+        .expect("the document of the share");
+    let doc = LoroDocument::from_existing(doc, id);
+    let (reached, _subscription) = panic_in_the_next_import(&doc);
+    drop(doc);
+    g.op(
+        "create",
+        &[
+            ("id", "block:second"),
+            ("parent_id", "block:first"),
+            ("content", "the text that meets the panic"),
+        ],
+    )
+    .await;
+    until("the panic", || reached.load(Ordering::SeqCst)).await;
+
+    let mut editor = Editor {
+        text: "start".into(),
+        keys: 0,
+    };
+    for _ in 0..3 {
+        eprintln!("SENT after the panic: {:?}", editor.key(&t).await);
+    }
+    let file = taker
+        .state
+        .path()
+        .join(crate::close_keeps_typed_text::UNSAVED_FILE);
+    let shown = failures.lock().unwrap().clone();
+    let kept = crate::close_keeps_typed_text::unsaved_texts(&file);
+    assert!(
+        kept.last().is_some_and(|text| text.value == editor.text),
+        "`{}` is not in the file before the quit: {kept:?}; shown: {shown:?}",
+        editor.text
+    );
+    let names = [editor.text.clone(), file.display().to_string()];
+    assert!(
+        shown.iter().any(|n| names.iter().all(|name| n.contains(name))),
+        "no notice names the text and its file: {shown:?}"
+    );
+
+    let stopped = holon_app::shutdown_session(&t.injector).await;
+    eprintln!("STOPPED {stopped:?}");
+    drop(t);
+    let t = taker.boot().await;
+    let shown = t.failures().lock().unwrap().clone();
+    assert!(
+        shown.iter().any(|n| n.contains(&names[1])),
+        "the start does not name the file: {shown:?}"
+    );
+    t.stop().await;
+    g.stop().await;
 }
