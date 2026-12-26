@@ -21,6 +21,13 @@ pub enum UnshareRefusal {
     )]
     NotLoaded { page: String },
     #[error(
+        "cannot stop sharing {page}: its file is held. {hold}. The page is still shared and \
+         nothing changed. End the hold first: use \"Discard my file edit\", \"Keep a copy of my \
+         file\" or, if the notice of the hold offers it, \"Publish it here\"; or correct the \
+         file. Then try again."
+    )]
+    FileHeld { page: String, hold: String },
+    #[error(
         "cannot stop sharing {page} (share {share}): {step}: {failures}. It is still shared and \
          stays as it is; try again."
     )]
@@ -50,6 +57,25 @@ impl LoroShareBackend {
         if let Some(identity) = self.identity.ready() {
             let holds = identity.advertiser().holds();
             holds.at(Hold::OwnerUnshare(step)).await;
+        }
+    }
+
+    /// An end while the file of the shared `page` is held would make the file
+    /// an ordinary one, for which the hold's exits do not work.
+    pub(super) async fn refuse_held_file(&self, page: &str) -> Result<()> {
+        let Some(holds) = &self.share_file_holds else {
+            return Ok(());
+        };
+        let hold = holds
+            .hold_of(&EntityUri::parse(page)?)
+            .await
+            .map_err(|e| err(format!("ask whether the file of {page} is held: {e:#}")))?;
+        match hold {
+            Some(hold) => Err(Box::new(UnshareRefusal::FileHeld {
+                page: page.to_string(),
+                hold,
+            })),
+            None => Ok(()),
         }
     }
 

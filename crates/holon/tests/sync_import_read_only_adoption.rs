@@ -221,6 +221,7 @@ fn share_backend(
         Some(sink as Arc<dyn OriginTaggedWrites>),
         None,
         Some(Arc::new(Tier(documents)) as Arc<dyn WriteTierAuthority>),
+        None,
     )
 }
 

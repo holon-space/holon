@@ -451,6 +451,8 @@ pub struct LoroShareBackend {
     /// actually happens. `Option` for the same reason as `sql_ops`: tests
     /// without the DI stack skip it.
     write_tier: Option<Arc<dyn WriteTierAuthority>>,
+    /// `None` without a file sync: no file is held then.
+    share_file_holds: Option<Arc<dyn holon_filesystem::ShareFileHolds>>,
     /// `shared_tree_id → known peer endpoint addrs`. Populated on
     /// accept (ticket author's addr), on every inbound advertiser
     /// handshake, and at startup from the sidecar JSON.
@@ -1071,6 +1073,7 @@ impl LoroShareBackend {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -1090,6 +1093,7 @@ impl LoroShareBackend {
         sql_ops: Option<Arc<dyn OriginTaggedWrites>>,
         downstream_projection: Option<Arc<dyn DownstreamProjection>>,
         write_tier: Option<Arc<dyn WriteTierAuthority>>,
+        share_file_holds: Option<Arc<dyn holon_filesystem::ShareFileHolds>>,
     ) -> Arc<Self> {
         // Disclosed ONCE, here, rather than per write: a backend that projects
         // into SQL but cannot ask the tier will store a peer's blocks under a
@@ -1116,6 +1120,7 @@ impl LoroShareBackend {
             sql_ops,
             downstream_projection,
             write_tier,
+            share_file_holds,
             known_peers: Arc::new(RwLock::new(HashMap::new())),
             mount_index: Default::default(),
             save_workers: Arc::new(RwLock::new(HashMap::new())),
@@ -3327,6 +3332,8 @@ impl LoroShareBackend {
             None => Some(handle),
         };
 
+        self.refuse_held_file(handle).await?;
+
         #[cfg(test)]
         self.hold_before(UnshareStep::EndNetwork).await;
         let failures = self.end_network(id).await;
@@ -3339,7 +3346,9 @@ impl LoroShareBackend {
         let mut failures = self.end_projection(id).await;
         #[cfg(test)]
         self.hold_before(UnshareStep::TakeLines).await;
-        let kept = if failures.is_empty() {
+        // The file can be held since the first question.
+        let held = self.refuse_held_file(handle).await;
+        let kept = if failures.is_empty() && held.is_ok() {
             match self.take_lines_home(&collab, mount, &info, &shared) {
                 Ok(kept) => Some(kept),
                 Err(e) => {
@@ -3355,6 +3364,12 @@ impl LoroShareBackend {
                 failures.push(format!("project the share again: {e}"));
             }
             self.resume_network(id, &shared).await;
+            if let Err(refusal) = held {
+                if failures.is_empty() {
+                    return Err(refusal);
+                }
+                failures.push(refusal.to_string());
+            }
             return Err(still_shared("take its lines back", failures));
         };
         let subject = kept.as_deref().unwrap_or(handle);
@@ -6802,7 +6817,14 @@ mod tests {
     fn make_backend_with_sql_and_projection(
         projection: Option<Arc<dyn DownstreamProjection>>,
     ) -> (Arc<LoroShareBackend>, Arc<RecordingSqlOps>, TempDir) {
-        let (backend, sql, dir) = build_backend(projection, None);
+        make_backend_with_file(projection, None)
+    }
+
+    fn make_backend_with_file(
+        projection: Option<Arc<dyn DownstreamProjection>>,
+        holds: Option<Arc<dyn holon_filesystem::ShareFileHolds>>,
+    ) -> (Arc<LoroShareBackend>, Arc<RecordingSqlOps>, TempDir) {
+        let (backend, sql, dir) = build_backend(projection, None, holds);
         (backend, sql, dir)
     }
 
@@ -6833,7 +6855,7 @@ mod tests {
     ) {
         let (documents, step) = recipe_documents();
         let tier = Arc::new(TestTier(documents.clone())) as Arc<dyn WriteTierAuthority>;
-        let (backend, sql, dir) = build_backend(None, Some(tier));
+        let (backend, sql, dir) = build_backend(None, Some(tier), None);
         (backend, sql, documents, step, dir)
     }
 
@@ -6867,6 +6889,7 @@ mod tests {
     fn build_backend(
         projection: Option<Arc<dyn DownstreamProjection>>,
         write_tier: Option<Arc<dyn WriteTierAuthority>>,
+        holds: Option<Arc<dyn holon_filesystem::ShareFileHolds>>,
     ) -> (Arc<LoroShareBackend>, Arc<RecordingSqlOps>, TempDir) {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(RwLock::new(LoroDocumentStore::new(
@@ -6891,6 +6914,7 @@ mod tests {
             Some(sql.clone() as Arc<dyn OriginTaggedWrites>),
             projection,
             write_tier,
+            holds,
         );
         (backend, sql, dir)
     }

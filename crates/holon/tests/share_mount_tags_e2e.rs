@@ -99,6 +99,7 @@ fn share_backend(dir: &TempDir, handle: DbHandle) -> Arc<LoroShareBackend> {
         )),
         None,
         None,
+        None,
     )
 }
 

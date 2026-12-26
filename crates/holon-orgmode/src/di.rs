@@ -369,12 +369,38 @@ pub struct OrgSyncIdleSignal {
     backlog_seal: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<BacklogSealRequest>>,
     /// Set at wiring when the user has a command after a file write.
     post_write_command: std::sync::OnceLock<holon_filesystem::post_write_command::PostWriteCommand>,
+    /// Questions to the watch loop, which owns the controller. Set as
+    /// `backlog_seal` is.
+    hold_questions: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<HoldQuestion>>,
 }
 
 const FOLD_RUNNING: &str = "the home_by fold is running";
 
 /// Answered by the watch loop once its ingest writer is dropped.
 type BacklogSealRequest = tokio::sync::oneshot::Sender<()>;
+
+/// A page, and where the watch loop answers why its file is held.
+type HoldQuestion = (
+    holon_api::EntityUri,
+    tokio::sync::oneshot::Sender<Option<String>>,
+);
+
+#[async_trait::async_trait]
+impl holon_filesystem::ShareFileHolds for OrgSyncIdleSignal {
+    async fn hold_of(&self, page: &holon_api::EntityUri) -> anyhow::Result<Option<String>> {
+        let questions = self
+            .hold_questions
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("the file sync has not started yet"))?;
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        questions
+            .send((page.clone(), answer))
+            .map_err(|_| anyhow::anyhow!("the file sync has ended"))?;
+        answered
+            .await
+            .map_err(|_| anyhow::anyhow!("the file sync ended before it answered"))
+    }
+}
 
 /// Re-render requests in the write-back channel, counted per document.
 #[derive(Debug, Default)]
@@ -439,6 +465,7 @@ impl OrgSyncIdleSignal {
             writeback_fold: std::sync::OnceLock::new(),
             backlog_seal: std::sync::OnceLock::new(),
             post_write_command: std::sync::OnceLock::new(),
+            hold_questions: std::sync::OnceLock::new(),
             queued_renders: Arc::new(QueuedRenders::default()),
             writeback_feed: Arc::default(),
             writeback_net: holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
@@ -966,6 +993,10 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
     let idle_signal = OrgSyncIdleSignal::new();
     let idle_signal_for_factory = idle_signal.clone();
     injector.provide::<OrgSyncIdleSignal>(Provider::root(move |_| idle_signal_for_factory.clone()));
+    let share_file_holds = idle_signal.clone();
+    injector.provide::<dyn holon_filesystem::ShareFileHolds>(Provider::root(move |_| {
+        share_file_holds.clone() as Arc<dyn holon_filesystem::ShareFileHolds>
+    }));
     let writeback_feed = idle_signal.writeback_feed().clone();
     injector.provide::<holon_api::live_data::BlockFeedConsumer>(Provider::root(move |_| {
         Shared::new(holon_api::live_data::BlockFeedConsumer(
@@ -1198,6 +1229,11 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                     tokio::sync::mpsc::unbounded_channel::<Vec<RerenderMsg>>();
                 let (seal_tx, seal_rx) = tokio::sync::mpsc::unbounded_channel();
                 idle_signal.attach_backlog_seal(seal_tx);
+                let (hold_tx, hold_rx) = tokio::sync::mpsc::unbounded_channel();
+                idle_signal
+                    .hold_questions
+                    .set(hold_tx)
+                    .expect("the watch loop is built once per container");
                 if let Some(feed) = block_feed.clone() {
                     let tx = rerender_tx.clone();
                     let queued = idle_signal.queued_renders.clone();
@@ -1386,6 +1422,7 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                         idle_signal_weak,
                         rerender_rx,
                         seal_rx,
+                        hold_rx,
                         (ready_sender, drained_sender),
                         seed_handover,
                         asset_seed,
@@ -2002,6 +2039,7 @@ async fn run_file_sync_controller(
     idle_signal_weak: std::sync::Weak<OrgSyncIdleSignal>,
     mut rerender_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<RerenderMsg>>,
     mut seal_rx: tokio::sync::mpsc::UnboundedReceiver<BacklogSealRequest>,
+    mut hold_rx: tokio::sync::mpsc::UnboundedReceiver<HoldQuestion>,
     (ready_sender, drained_sender): (FileWatcherReadySender, FileWatcherReadySender),
     mut seed_handover: Option<SeedHandover>,
     asset_seed: Option<AssetSeedGate>,
@@ -2389,6 +2427,10 @@ async fn run_file_sync_controller(
                 }
                 // The shutdown may have stopped waiting; the seal stands either way.
                 let _ = answer.send(());
+            }
+            Some((page, answer)) = hold_rx.recv() => {
+                // The end of the share may have stopped waiting.
+                let _ = answer.send(controller.hold_of(&page));
             }
             Some((maybe_evt, change_seq)) = file_rx.recv() => {
                 let _pass = idle_signal_for_task.enter_pass();

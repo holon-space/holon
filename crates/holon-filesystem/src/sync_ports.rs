@@ -941,6 +941,14 @@ pub trait MountRegistry: Send + Sync {
     async fn registered_mount(&self, block_id: &EntityUri) -> Result<Option<MountKind>>;
 }
 
+/// Answered by the file sync: which shared page has a held file. The end of a
+/// share asks, because a hold and its exits are only for a registered mount.
+#[async_trait]
+pub trait ShareFileHolds: Send + Sync {
+    /// Why the file of `page` is held; `None` when it is not.
+    async fn hold_of(&self, page: &EntityUri) -> Result<Option<String>>;
+}
+
 /// What a registered mount's file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountKind {

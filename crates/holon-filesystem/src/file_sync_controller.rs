@@ -1655,6 +1655,16 @@ impl FileSyncController {
         self.quarantined.get(&CanonicalPath::new(path)) == Some(&QuarantineCause::Refused)
     }
 
+    /// Why the file of `page` is held; `None` when it is not.
+    pub fn hold_of(&self, page: &EntityUri) -> Option<String> {
+        let file = self.doc_home.get(page)?;
+        self.is_held(file.as_path_buf())
+            .then(|| match self.persisted_refusals.get(file) {
+                Some(refusal) => refusal.reason.clone(),
+                None => format!("Holon did not read the text of {}", file.display()),
+            })
+    }
+
     /// Emits `action` of ShareFileBase.tla when `path` is a registered mount.
     async fn trace_mount_step(&self, action: &'static str, path: &Path) -> Result<()> {
         if !tracing::enabled!(target: SHARE_FILE_BASE, tracing::Level::TRACE) {

@@ -810,6 +810,11 @@ fn register_subtree_share(injector: &Injector) {
             .await,
         );
 
+        // Absent in a container without a file sync, where no file is held.
+        let share_file_holds = resolver
+            .optional_resolve_async::<dyn holon_filesystem::ShareFileHolds>()
+            .await;
+
         Shared::new(LoroShareBackend::new_with_sql(
             store_arc,
             (*snapshot_store).clone(),
@@ -820,6 +825,7 @@ fn register_subtree_share(injector: &Injector) {
             Some(sql_ops),
             Some(downstream_projection),
             write_tier,
+            share_file_holds,
         ))
     }));
 
