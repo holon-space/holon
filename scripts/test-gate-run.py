@@ -8,7 +8,7 @@ before its children. The run then ends in one of ENDS. For each case:
   its command does not run;
 - when `start` or `cancel` returns, no process of the tree lives, and the exit code tells how the run ended;
 - a process that the run did not start lives on, also when a record holds its number with another start time;
-- the next start runs, in another folder.
+- the next start of the same gate runs, in another folder.
 Fixed cases: one tree for each end, a process that no signal ends, and a record with reused numbers.
 """
 import json
@@ -132,10 +132,10 @@ class World:
                               stderr=subprocess.STDOUT, universal_newlines=True, timeout=WAIT)
         return done.returncode, done.stdout
 
-    def second(self):
-        """A start of another gate: (exit, text, the folder in which its command ran or None)."""
+    def second(self, gate="g2"):
+        """A start of `gate`: (exit, text, the folder in which its command ran or None)."""
         (self.dir / "second").unlink(missing_ok=True)
-        rc, text = self.tool("start", "g2", "sh", "-c", 'echo "$GATE_RUN_DIR" >second')
+        rc, text = self.tool("start", gate, "sh", "-c", 'echo "$GATE_RUN_DIR" >second')
         path = self.dir / "second"
         return rc, text, path.read_text().strip() if path.exists() else None
 
@@ -146,11 +146,11 @@ class World:
         self.want(set(living) <= named, f"the refusal names {sorted(named)}, want all of {sorted(living)}")
 
     def ended(self, when):
-        """No process of the run is left, the bystander lives, and the next start runs in a new folder."""
+        """No process of the run is left, the bystander lives, and the next start of the gate runs in a new folder."""
         left = self.living()
         self.want(not left, f"{len(left)} of {len(self.pids())} processes live after {when}")
         self.want(alive(self.bystander.pid), "a process that the run did not start was ended")
-        rc, text, ran = self.second()
+        rc, text, ran = self.second("g1")
         self.want(rc == 0 and ran is not None, f"the next start: exit {rc}: {text}")
         folders = [p for p in (self.dir / "target/gate-logs/runs").iterdir() if p.is_dir()]
         self.want(ran in map(str, map(Path.resolve, folders)) and len(folders) == 2, f"folder {ran} of the next run, all: {folders}")
