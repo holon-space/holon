@@ -94,6 +94,8 @@ STATIC = [
     ("compile-shape", "crates/holon-app/tests/new_suite.rs", True),
     ("compile-shape", "crates/holon-app/tests/new_suite/part.rs", False),
     ("compile-shape", "crates/holon-app/src/lib.rs", False),
+    ("target-gc", "frontends/blit/linuxfb/kindle/test-armv7.sh", True),
+    ("target-gc", "frontends/blit/src/lib.rs", False),
 ]
 
 SPECS = "docs/Testing/ModelChecking"
@@ -191,6 +193,8 @@ def in_scope(check, path):
             ("docs/Testing/known-red-evidence/", "crates/holon-integration-tests/hand-authored-regressions/"))
     if check in ("python311", "archlint-baseline", "archlint-test-modules", "lane-check-map") and path.startswith("archlint/"):
         return True
+    if check == "target-gc":
+        return path.startswith("frontends/blit/linuxfb/")
     if check == "compile-shape":
         return path == "Cargo.toml" or path.startswith(".cargo/") or (
             len(parts) == 4 and (parts[0], parts[2]) == ("crates", "tests") and path.endswith(".rs"))
