@@ -357,9 +357,10 @@ covering tests exist at the tree).
   One more case: the editor takes the external text while the refused text is
   kept.
 - Random cases (1 to 39 steps, a new seed on each run): 256 drawn runs per
-  external class without the queue (768), 64 with it (192), because
+  external class without the queue (768), 64 with it (192, in two tests of 32
+  for each class), because
   tla-checker needs much longer for a run with the queue.
-  `KEYSTROKE_RANDOM_CASES` sets another number for both. The test asserts that
+  `KEYSTROKE_RANDOM_CASES` sets another number for each test. The test asserts that
   no random run reaches an unreachable cell. How many reachable cells they
   reach depends on the seed; the log line `RANDOM_RUNS` gives it, with the
   number of runs that had a refusal and that gave a text up.

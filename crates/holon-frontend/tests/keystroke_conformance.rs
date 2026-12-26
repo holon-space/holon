@@ -32,10 +32,10 @@ use holon_frontend::typed_writes::Step as QueueStep;
 use holon_frontend::typed_writes::Steps;
 use holon_frontend::typed_writes::Typed;
 use holon_frontend::typed_writes::TypedWrites;
+use holon_pbt_core::part_runner::part_runner;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
-use proptest::test_runner::TestRunner;
 
 /// Keys and Spaces of Keystroke_trace_*.cfg.
 const KEYS: u8 = 6;
@@ -94,10 +94,6 @@ impl External {
 enum Session {
     Direct,
     Queue,
-}
-
-impl Session {
-    const ALL: [Session; 2] = [Session::Direct, Session::Queue];
 }
 
 /// The intent the editor dispatched last before an echo decision.
@@ -802,13 +798,13 @@ fn run(
     Ok(world)
 }
 
-/// `KEYSTROKE_RANDOM_CASES` sets the number of drawn runs per external class.
+/// `KEYSTROKE_RANDOM_CASES` sets the number of drawn runs per test.
 /// tla-checker needs about ten times longer for a run with the queue.
 fn random_cases(session: Session) -> u32 {
     match std::env::var("KEYSTROKE_RANDOM_CASES") {
         Err(std::env::VarError::NotPresent) => match session {
             Session::Direct => 256,
-            Session::Queue => 64,
+            Session::Queue => 32,
         },
         Ok(v) => v
             .parse()
@@ -818,14 +814,60 @@ fn random_cases(session: Session) -> u32 {
 }
 
 /// Every run of the editor and its echo decision is a behaviour of the spec.
-#[test]
-fn every_editor_run_is_a_behaviour_of_the_keystroke_spec() {
-    for session in Session::ALL {
-        check_session(session);
+/// One test per kind of runs, so that each stays far below the time limit of a
+/// test.
+mod every_editor_run_is_a_behaviour_of_the_keystroke_spec {
+    use super::*;
+
+    #[test]
+    fn fixed() {
+        check_fixed(Session::Direct);
+    }
+
+    #[test]
+    fn fixed_with_the_queue() {
+        check_fixed(Session::Queue);
+    }
+
+    macro_rules! drawn {
+        ($($test:ident => $session:ident, $external:ident, $part:literal;)*) => {
+            $(
+                #[test]
+                fn $test() {
+                    check_drawn(Session::$session, External::$external, $part);
+                }
+            )*
+        };
+    }
+
+    drawn! {
+        drawn => Direct, None, 0;
+        drawn_beside_writes_with_seq => Direct, WithSeq, 1;
+        drawn_beside_writes_without_seq => Direct, WithoutSeq, 2;
+        drawn_with_the_queue_1 => Queue, None, 3;
+        drawn_with_the_queue_2 => Queue, None, 4;
+        drawn_with_the_queue_beside_writes_with_seq_1 => Queue, WithSeq, 5;
+        drawn_with_the_queue_beside_writes_with_seq_2 => Queue, WithSeq, 6;
+        drawn_with_the_queue_beside_writes_without_seq_1 => Queue, WithoutSeq, 7;
+        drawn_with_the_queue_beside_writes_without_seq_2 => Queue, WithoutSeq, 8;
     }
 }
 
-fn check_session(session: Session) {
+fn reachable_cells() -> BTreeSet<(&'static str, Kind, External)> {
+    let unreachable = unreachable_cells();
+    let mut all = BTreeSet::new();
+    for d in DECISIONS {
+        for k in [Kind::Keystroke, Kind::Flush, Kind::Structural] {
+            for e in External::ALL {
+                all.insert((d, k, e));
+            }
+        }
+    }
+    all.retain(|cell| !unreachable.contains_key(cell));
+    all
+}
+
+fn check_fixed(session: Session) {
     let specs: BTreeMap<&str, SpecModel> = External::ALL
         .iter()
         .map(|e| (e.cfg(session), SpecModel::load(e.cfg(session))))
@@ -845,70 +887,58 @@ fn check_session(session: Session) {
         fixed_cells.extend(world.decided.iter().map(|(d, k)| (*d, *k, *external)));
         fixed_told += usize::from(!world.told.is_empty());
     }
-    let unreachable = unreachable_cells();
-    let mut all = BTreeSet::new();
-    for d in DECISIONS {
-        for k in [Kind::Keystroke, Kind::Flush, Kind::Structural] {
-            for e in External::ALL {
-                all.insert((d, k, e));
-            }
-        }
-    }
-    let reachable: BTreeSet<_> = all
-        .iter()
-        .filter(|c| !unreachable.contains_key(*c))
-        .copied()
-        .collect();
+    let reachable = reachable_cells();
     eprintln!(
-        "{session:?} FIXED_CASES {} cells: {} of {} reachable, {} unreachable; a text given up: {fixed_told}",
+        "{session:?} FIXED_CASES {} cells: {} of {} reachable; a text given up: {fixed_told}",
         fixed.len(),
         fixed_cells.len(),
-        reachable.len(),
-        unreachable.len()
+        reachable.len()
     );
     assert_eq!(
         fixed_cells, reachable,
         "the fixed cases do not reach exactly the reachable cells"
     );
+}
 
+fn check_drawn(session: Session, external: External, part: usize) {
+    let spec = SpecModel::load(external.cfg(session));
     let random_cells = std::cell::RefCell::new(BTreeSet::new());
     let runs = std::cell::Cell::new(0u64);
     let refusals = std::cell::Cell::new(0u64);
     let told = std::cell::Cell::new(0u64);
-    for external in External::ALL {
-        let spec = &specs[external.cfg(session)];
-        let mut runner = TestRunner::new(Config {
-            cases: random_cases(session),
-            failure_persistence: None,
-            ..Config::default()
-        });
-        let result = runner.run(
-            &prop::collection::vec(drawn_strategy(session, external), 1..40),
-            |drawn| {
-                runs.set(runs.get() + 1);
-                let world =
-                    run(spec, session, external, &drawn, false).map_err(TestCaseError::fail)?;
-                let refused = world.steps.iter().any(|step| step.action == "Refuse");
-                refusals.set(refusals.get() + u64::from(refused));
-                told.set(told.get() + u64::from(!world.told.is_empty()));
-                random_cells
-                    .borrow_mut()
-                    .extend(world.decided.iter().map(|(d, k)| (*d, *k, external)));
-                Ok(())
-            },
-        );
-        if let Err(e) = result {
-            panic!("{session:?} {external:?}: {e}");
-        }
+    let config = Config {
+        cases: random_cases(session),
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let result = part_runner(config, part).run(
+        &prop::collection::vec(drawn_strategy(session, external), 1..40),
+        |drawn| {
+            runs.set(runs.get() + 1);
+            let world =
+                run(&spec, session, external, &drawn, false).map_err(TestCaseError::fail)?;
+            let refused = world.steps.iter().any(|step| step.action == "Refuse");
+            refusals.set(refusals.get() + u64::from(refused));
+            told.set(told.get() + u64::from(!world.told.is_empty()));
+            random_cells
+                .borrow_mut()
+                .extend(world.decided.iter().map(|(d, k)| (*d, *k, external)));
+            Ok(())
+        },
+    );
+    if let Err(e) = result {
+        panic!("{session:?} {external:?}: {e}");
     }
     let random_cells = random_cells.into_inner();
     eprintln!(
-        "{session:?} RANDOM_RUNS {} cells reached: {}; with a refusal: {}; a text given up: {}",
+        "{session:?} {external:?} RANDOM_RUNS {} cells reached: {}; with a refusal: {}; a text \
+         given up: {}",
         runs.get(),
         random_cells.len(),
         refusals.get(),
         told.get()
     );
+    let reachable = reachable_cells();
     let beyond: Vec<_> = random_cells.difference(&reachable).collect();
     assert!(
         beyond.is_empty(),

@@ -106,6 +106,7 @@ uuid = { workspace = true, features = ["js"] }
 holon-app.workspace = true
 holon-api = { workspace = true, features = ["test-helpers"] }
 holon-kitchen.workspace = true
+holon-pbt-core = { path = "../holon-pbt-core" }
 holon-profiles.workspace = true
 tempfile.workspace = true
 proptest.workspace = true

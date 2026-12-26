@@ -34,12 +34,12 @@ use holon_loro::block_cell_registry::BlockCellRegistry;
 use holon_loro::snapshot_blocks_from_doc;
 use holon_loro_wiring::loro_block_query_source::loro_operation_engine;
 use holon_org_format::TaskKeywordVocabulary;
+use holon_pbt_core::part_runner::part_runner;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestCaseResult;
 use tokio::sync::RwLock;
 
-use super::part_runner;
 
 const PAGE: &str = "block:typing-page";
 const TYPED: &str = "block:typing-block";

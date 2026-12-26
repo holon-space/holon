@@ -33,6 +33,7 @@ use holon_integration_tests::pbt::action_actor_state::typed_step;
 use holon_loro::LoroBlockOperations;
 use holon_loro::LoroDocumentStore;
 use holon_loro::LoroProjection;
+use holon_pbt_core::part_runner::part_runner;
 use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
 use loro::Frontiers;
@@ -42,7 +43,6 @@ use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 use tokio::sync::RwLock;
 
-use super::part_runner;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {

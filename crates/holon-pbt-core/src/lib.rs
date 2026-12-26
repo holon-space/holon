@@ -58,6 +58,7 @@ pub mod invariant;
 pub mod null_ref;
 pub mod observables;
 pub mod panic_filter;
+pub mod part_runner;
 pub mod retry;
 pub mod sibling_order;
 pub mod step_vocabulary;

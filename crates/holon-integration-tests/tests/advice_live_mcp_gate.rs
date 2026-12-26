@@ -901,39 +901,56 @@ fn run_live(case: &LiveCase) -> Result<(), String> {
     Ok(())
 }
 
-fn fixed_live_cases() -> Vec<(&'static str, LiveCase)> {
-    let put = |change: fn(&mut RuleText)| {
-        let mut rule = RULE;
-        change(&mut rule);
-        LiveStep::PutRule(rule)
-    };
-    let mut cases: Vec<_> = [
-        ("added", false, put(|_| ())),
-        ("edited", true, put(|r| r.anchor_tag = "p3")),
-        ("shorter list", true, put(|r| r.k = 1)),
-        ("switched off", true, put(|r| r.active = false)),
-        ("renamed", true, put(|r| r.name = "renamed")),
-        ("removed", true, LiveStep::RemoveRule),
-        ("build fails", true, put(|r| r.anchor_tag = "a'b")),
-        ("does not parse", true, put(|r| r.name = UNPARSEABLE)),
-    ]
-    .into_iter()
-    .map(|(name, with_rule, change)| {
-        let steps = [
-            change,
-            LiveStep::LessonText { lesson: 0, text: 1 },
-            LiveStep::Dismiss { lesson: 0 },
-            LiveStep::Restore,
-            put(|_| ()),
-            LiveStep::LessonText { lesson: 0, text: 2 },
-        ];
-        let steps = steps.map(|step| (step, true)).to_vec();
-        (name, LiveCase { with_rule, steps })
-    })
-    .collect();
-    cases.push((
-        "two edits without a pause",
-        LiveCase {
+fn put(change: fn(&mut RuleText)) -> LiveStep {
+    let mut rule = RULE;
+    change(&mut rule);
+    LiveStep::PutRule(rule)
+}
+
+/// `change`, then the edits of a lesson around the return of the first rule.
+fn changed(with_rule: bool, change: LiveStep) -> LiveCase {
+    let steps = [
+        change,
+        LiveStep::LessonText { lesson: 0, text: 1 },
+        LiveStep::Dismiss { lesson: 0 },
+        LiveStep::Restore,
+        put(|_| ()),
+        LiveStep::LessonText { lesson: 0, text: 2 },
+    ];
+    let steps = steps.map(|step| (step, true)).to_vec();
+    LiveCase { with_rule, steps }
+}
+
+/// Assures that the user sees the advice of the current rule through every
+/// state of the rule, and an error on the rule block exactly while its view
+/// cannot be built. The cases are fixed, because the start of a session costs
+/// seconds: `advice_reconciler::tests::drawn` draws the histories of the rules
+/// and `advice_weaver::tests::session` those of the lessons. One test per
+/// case, so that each stays far below the time limit of a test.
+mod the_running_weaver_follows_every_state_of_the_rule {
+    use super::*;
+
+    macro_rules! cases {
+        ($($name:ident => $case:expr;)*) => {
+            $(
+                #[test]
+                fn $name() {
+                    run_live(&$case).unwrap_or_else(|wrong| panic!("{wrong}"));
+                }
+            )*
+        };
+    }
+
+    cases! {
+        added => changed(false, put(|_| ()));
+        edited => changed(true, put(|r| r.anchor_tag = "p3"));
+        shorter_list => changed(true, put(|r| r.k = 1));
+        switched_off => changed(true, put(|r| r.active = false));
+        renamed => changed(true, put(|r| r.name = "renamed"));
+        removed => changed(true, LiveStep::RemoveRule);
+        build_fails => changed(true, put(|r| r.anchor_tag = "a'b"));
+        does_not_parse => changed(true, put(|r| r.name = UNPARSEABLE));
+        two_edits_without_a_pause => LiveCase {
             with_rule: true,
             steps: vec![
                 (put(|r| r.anchor_tag = "p3"), false),
@@ -942,36 +959,16 @@ fn fixed_live_cases() -> Vec<(&'static str, LiveCase)> {
                 (put(|_| ()), true),
                 (LiveStep::LessonText { lesson: 0, text: 1 }, true),
             ],
-        },
-    ));
-    let with_tags = |tags| LiveStep::LessonTags { lesson: 0, tags };
-    cases.push((
-        "the tags of a lesson",
-        LiveCase {
+        };
+        the_tags_of_a_lesson => LiveCase {
             with_rule: true,
-            steps: vec![
-                (with_tags(vec!["lesson", "p1"]), true),
-                (with_tags(vec!["p1", "p2"]), true),
-                (with_tags(vec!["lesson", "p1", "p2", "p3"]), true),
-            ],
-        },
-    ));
-    cases
-}
-
-/// Assures that the user sees the advice of the current rule through every
-/// state of the rule, and an error on the rule block exactly while its view
-/// cannot be built. The cases are fixed, because the start of a session costs
-/// seconds: `advice_reconciler::tests::drawn` draws the histories of the rules
-/// and `advice_weaver::tests::session` those of the lessons.
-#[test]
-fn the_running_weaver_follows_every_state_of_the_rule() {
-    let mut red = Vec::new();
-    for (name, case) in fixed_live_cases() {
-        if let Err(wrong) = run_live(&case) {
-            eprintln!("RED {name}, {wrong}");
-            red.push(name);
-        }
+            steps: [
+                vec!["lesson", "p1"],
+                vec!["p1", "p2"],
+                vec!["lesson", "p1", "p2", "p3"],
+            ]
+            .map(|tags| (LiveStep::LessonTags { lesson: 0, tags }, true))
+            .to_vec(),
+        };
     }
-    assert!(red.is_empty(), "red: {red:#?}");
 }

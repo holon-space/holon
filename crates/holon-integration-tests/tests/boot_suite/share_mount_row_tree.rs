@@ -43,6 +43,7 @@ use holon_loro::LoroBlockOperations;
 use holon_loro::iroh_sync_adapter::SharedTreeSyncManager;
 use holon_loro::share_identity::IdentitySlot;
 use holon_loro::shared_tree::SharedTreeStore as _;
+use holon_pbt_core::part_runner::part_runner;
 use proptest::prelude::*;
 
 use super::share_boot_fixtures::PageShape;
@@ -120,8 +121,8 @@ fn any_case() -> impl Strategy<Value = Case> {
 }
 
 /// Page [Before, Root(A, B), After], Root shared, which puts the mount last:
-/// move_up, move_down and indent of the mount, and the delete and the
-/// unpaging of the page above the mount.
+/// every sibling op of the mount, and the delete and the unpaging of the page
+/// above the mount. Then the share of the page itself.
 fn static_cases() -> Vec<Case> {
     let shape = PageShape {
         before: 1,
@@ -134,6 +135,7 @@ fn static_cases() -> Vec<Case> {
         MountOp::MoveUp,
         MountOp::MoveDown,
         MountOp::Indent,
+        MountOp::Outdent,
         MountOp::DeleteParent,
         MountOp::UnpageParent,
     ]
@@ -148,10 +150,16 @@ fn static_cases() -> Vec<Case> {
     // Before shared too: the indent's new parent is a mount, whose children
     // live in another document.
     cases.push(Case {
-        shape,
+        shape: shape.clone(),
         target: ShareTarget::Block,
         op: Some(MountOp::Indent),
         share_prev: true,
+    });
+    cases.push(Case {
+        shape,
+        target: ShareTarget::Page,
+        op: None,
+        share_prev: false,
     });
     cases
 }
@@ -972,22 +980,51 @@ fn check(case: &Case) -> Result<(), String> {
         .map_err(|e| format!("{case:?}: {e}"))
 }
 
-#[test]
-fn share_mount_reads_and_sibling_ops_follow_the_rows_tree() {
-    // Every static case runs, so one red names all the shapes it hits.
-    let failed: Vec<String> = static_cases()
-        .iter()
-        .filter_map(|case| check(case).err())
-        .collect();
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
-    proptest!(
-        ProptestConfig {
-            cases: 24,
+/// One test per part, so that each stays far below the time limit of a test.
+/// Every case boots an app of its own, so a part sees what the whole list saw.
+mod share_mount_reads_and_sibling_ops_follow_the_rows_tree {
+    use super::*;
+
+    #[test]
+    fn fixed() {
+        // Every static case runs, so one red names all the shapes it hits.
+        let failed: Vec<String> = static_cases()
+            .iter()
+            .filter_map(|case| check(case).err())
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    fn drawn(part: usize) {
+        let config = ProptestConfig {
+            cases: 6,
             failure_persistence: None,
             ..ProptestConfig::default()
-        },
-        |(case in any_case())| {
-            check(&case).map_err(TestCaseError::fail)?;
-        }
-    );
+        };
+        part_runner(config, part)
+            .run(&any_case(), |case| {
+                check(&case).map_err(TestCaseError::fail)
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn drawn_1() {
+        drawn(0);
+    }
+
+    #[test]
+    fn drawn_2() {
+        drawn(1);
+    }
+
+    #[test]
+    fn drawn_3() {
+        drawn(2);
+    }
+
+    #[test]
+    fn drawn_4() {
+        drawn(3);
+    }
 }

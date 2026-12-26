@@ -35,6 +35,7 @@ use holon_frontend::reactive::ReactiveEngine;
 use holon_frontend::reactive_view::ReactiveView;
 use holon_frontend::view_model::ViewKind;
 use holon_frontend::view_model::ViewModel;
+use holon_pbt_core::part_runner::part_runner;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestRunner;
@@ -114,53 +115,56 @@ struct Case {
     steps: Vec<(Op, usize)>,
 }
 
-/// Loro on, and nested keys.
-const STORES: [(bool, bool); 3] = [(false, false), (true, false), (false, true)];
+#[derive(Clone, Copy, Debug)]
+struct Store {
+    loro: bool,
+    nested_keys: bool,
+}
 
-fn case_strategy(source: Source) -> impl Strategy<Value = Case> {
+const SQL: Store = Store {
+    loro: false,
+    nested_keys: false,
+};
+const LORO: Store = Store { loro: true, ..SQL };
+const NESTED_KEYS: Store = Store {
+    nested_keys: true,
+    ..SQL
+};
+
+fn case_strategy(source: Source, store: Store) -> impl Strategy<Value = Case> {
     (
-        prop::sample::select(STORES.to_vec()),
         prop::collection::vec((any::<u128>(), 0usize..64), 1..9),
         prop::collection::vec((prop::sample::select(OPS.to_vec()), 0usize..64), 0..6),
     )
-        .prop_map(move |((loro, nested_keys), lines, steps)| Case {
+        .prop_map(move |(lines, steps)| Case {
             source,
-            loro,
-            nested_keys,
+            loro: store.loro,
+            nested_keys: store.nested_keys,
             lines,
             steps,
         })
 }
 
 /// Two lines and two children of the second, each pair with ids against its
-/// store order: unedited and under each operation at both levels, on each of
-/// `STORES`.
-fn fixed_cases(source: Source) -> Vec<Case> {
+/// store order: unedited and under each operation at both levels.
+fn fixed_cases(source: Source, store: Store) -> Vec<Case> {
     let lines = vec![
         (0xffff << 112, 0),
         (0x1111 << 112, 0),
         (0xeeee << 112, 2),
         (0x2222 << 112, 2),
     ];
-    let steps: Vec<_> = std::iter::once(vec![])
+    std::iter::once(vec![])
         .chain(
             OPS.into_iter()
                 .flat_map(|op| [vec![(op, 0)], vec![(op, 1)]]),
         )
-        .collect();
-    STORES
-        .into_iter()
-        .flat_map(|(loro, nested_keys)| {
-            steps.iter().map({
-                let lines = lines.clone();
-                move |steps| Case {
-                    source,
-                    loro,
-                    nested_keys,
-                    lines: lines.clone(),
-                    steps: steps.clone(),
-                }
-            })
+        .map(|steps| Case {
+            source,
+            loro: store.loro,
+            nested_keys: store.nested_keys,
+            lines: lines.clone(),
+            steps,
         })
         .collect()
 }
@@ -569,23 +573,26 @@ async fn run(booted: &Booted, case: &Case, tally: &Tally) -> Result<(), TestCase
     Ok(())
 }
 
-fn check(source: Source) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .unwrap();
-    let sessions = [false, true].map(|loro| runtime.block_on(boot(loro)));
-    let run = |case: &Case, tally: &Tally| {
-        runtime.block_on(run(&sessions[usize::from(case.loro)], case, tally))
-    };
+        .unwrap()
+}
 
-    let fixed = Tally::default();
-    let cases = fixed_cases(source);
+fn check_fixed(source: Source, store: Store) {
+    let runtime = runtime();
+    let session = runtime.block_on(boot(store.loro));
+    let tally = Tally::default();
+    let cases = fixed_cases(source, store);
     let red: Vec<String> = cases
         .iter()
-        .filter_map(|case| run(case, &fixed).err().map(|e| format!("{case:?}\n{e}")))
+        .filter_map(|case| {
+            let red = runtime.block_on(run(&session, case, &tally)).err()?;
+            Some(format!("{case:?}\n{red}"))
+        })
         .collect();
-    println!("fixed steps (ran, without a target): {:?}", fixed.0);
+    println!("fixed steps (ran, without a target): {:?}", tally.0);
     assert!(
         red.is_empty(),
         "{} of {} fixed cases are red:\n{}",
@@ -593,37 +600,77 @@ fn check(source: Source) {
         cases.len(),
         red.join("\n\n")
     );
+    let tally = tally.0.lock().unwrap();
     assert!(
-        fixed.0.lock().unwrap().values().all(|(_, none)| *none == 0),
-        "a fixed step has no target: {:?}",
-        fixed.0
+        OPS.iter().all(|op| tally.get(op) == Some(&(2, 0))),
+        "each operation runs at both levels: {tally:?}"
     );
+}
 
-    let drawn = Tally::default();
-    let result = TestRunner::new(Config {
-        cases: 32,
+fn check_drawn(source: Source, store: Store, part: usize) {
+    let runtime = runtime();
+    let session = runtime.block_on(boot(store.loro));
+    let tally = Tally::default();
+    let config = Config {
+        cases: 11,
         max_shrink_iters: 40,
         failure_persistence: None,
         ..Config::default()
-    })
-    .run(&case_strategy(source), |case| run(&case, &drawn));
-    println!("drawn steps (ran, without a target): {:?}", drawn.0);
+    };
+    let result = part_runner(config, part).run(&case_strategy(source, store), |case| {
+        runtime.block_on(run(&session, &case, &tally))
+    });
+    println!("drawn steps (ran, without a target): {:?}", tally.0);
     result.unwrap();
 }
 
-#[test]
-fn descendants_draws_siblings_in_store_order() {
-    check(Source::Descendants);
+/// One test per store and kind of cases, so that each stays far below the time
+/// limit of a test. A fault that needs more than 21 pages in one session is
+/// not seen.
+macro_rules! draws_siblings_in_store_order {
+    ($($test:ident => $source:expr;)*) => {
+        $(
+            mod $test {
+                use super::*;
+
+                #[test]
+                fn fixed() {
+                    check_fixed($source, SQL);
+                }
+
+                #[test]
+                fn fixed_with_loro() {
+                    check_fixed($source, LORO);
+                }
+
+                #[test]
+                fn fixed_with_nested_keys() {
+                    check_fixed($source, NESTED_KEYS);
+                }
+
+                #[test]
+                fn drawn() {
+                    check_drawn($source, SQL, 0);
+                }
+
+                #[test]
+                fn drawn_with_loro() {
+                    check_drawn($source, LORO, 1);
+                }
+
+                #[test]
+                fn drawn_with_nested_keys() {
+                    check_drawn($source, NESTED_KEYS, 2);
+                }
+            }
+        )*
+    };
 }
 
-#[test]
-fn focused_children_draws_siblings_in_store_order() {
-    check(Source::FocusedChildren);
-}
-
-#[test]
-fn a_query_that_gives_sort_key_draws_siblings_in_store_order() {
-    check(Source::WithSortKey);
+draws_siblings_in_store_order! {
+    descendants_draws_siblings_in_store_order => Source::Descendants;
+    focused_children_draws_siblings_in_store_order => Source::FocusedChildren;
+    a_query_that_gives_sort_key_draws_siblings_in_store_order => Source::WithSortKey;
 }
 
 /// The one view that takes its order from the `ORDER BY` of its query.
