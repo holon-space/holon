@@ -1314,7 +1314,10 @@ impl SpecModel {
             let state = s.state.as_ref().map(|s| format!(" /\\ {}", s.primed()));
             let state = state.unwrap_or_default();
             // The devices of this test save each import at once.
-            format!("action: {}; {} /\\ saved' = have'{state}\n", s.action, s.cell)
+            format!(
+                "action: {}; {} /\\ saved' = have'{state}\n",
+                s.action, s.cell
+            )
         };
         let text: String = steps.iter().map(line).collect();
         let scenario = tla_checker::scenario::parse_scenario(&text)
