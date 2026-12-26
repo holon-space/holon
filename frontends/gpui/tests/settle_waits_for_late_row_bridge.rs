@@ -199,39 +199,37 @@ fn held_write(
     }
 }
 
-#[test]
-fn settle_waits_for_a_late_row_bridge() {
+/// The static example, then the drawn cases, all with one pre-warm outcome.
+/// Each case boots a window, so each outcome is a test of its own.
+fn settle_waits_for_a_late_row(prewarm_timed_out: bool) {
     let parent = EntityUri::block("parent");
-    let mut initial = None;
-    for prewarm_timed_out in [true, false] {
-        let (booted, verdict) =
-            late_bridge_case(parent.clone(), "late bridge".to_string(), prewarm_timed_out);
-        if let Err(e) = verdict {
-            panic!("[late-bridge] static example, pre-warm timed out {prewarm_timed_out}: {e}");
-        }
-        initial = Some(booted);
+    let (initial, verdict) = late_bridge_case(parent, "late bridge".to_string(), prewarm_timed_out);
+    if let Err(e) = verdict {
+        panic!("[late-bridge] static example, pre-warm timed out {prewarm_timed_out}: {e}");
     }
-    let initial = initial.expect("a static example ran");
 
     let rows = initial.rendered_state_toggle_ids();
     assert!(!rows.is_empty(), "the booted window shows no block rows");
-    let strategy = (
-        prop::sample::select(rows),
-        "[a-z]{3,8}( [a-z]{3,8})?",
-        any::<bool>(),
-    );
-    // Each case boots a window: the static examples and the cases stay under
-    // the test's nextest cap at load.
-    let cases: u32 = cases_or("PROPTEST_CASES", 2);
+    let strategy = (prop::sample::select(rows), "[a-z]{3,8}( [a-z]{3,8})?");
     let mut runner = TestRunner::new(Config {
-        cases,
+        cases: cases_or("PROPTEST_CASES", 1),
         max_shrink_iters: 4,
         ..Config::default()
     });
-    let result = runner.run(&strategy, |(parent, content, prewarm_timed_out)| {
+    let result = runner.run(&strategy, |(parent, content)| {
         late_bridge_case(parent, content, prewarm_timed_out).1
     });
     if let Err(e) = result {
-        panic!("[late-bridge] {e}");
+        panic!("[late-bridge] pre-warm timed out {prewarm_timed_out}: {e}");
     }
+}
+
+#[test]
+fn settle_waits_for_a_late_row_after_a_prewarm_timeout() {
+    settle_waits_for_a_late_row(true);
+}
+
+#[test]
+fn settle_waits_for_a_late_row_after_a_prewarm() {
+    settle_waits_for_a_late_row(false);
 }
