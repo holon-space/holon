@@ -84,25 +84,22 @@ impl LoroShareBackend {
     /// Move the share's lines into the main document, to the place of `mount`,
     /// in one write batch. The share's document is closed and unregistered
     /// under the same guards, so each line has one home at every moment.
-    /// Answers the id of the root line.
+    /// Answers the id of the root line; `None` for a share without a line,
+    /// because any of its devices can delete the root of a shared block. A
+    /// batch that is taken back on two devices makes that root twice.
     pub(super) fn take_lines_home(
         &self,
         collab: &LoroDocument,
         mount: TreeID,
         info: &shared_tree::MountInfo,
         shared: &Arc<LoroDoc>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<Option<String>> {
         let shared_tree_id = &info.shared_tree_id;
         let shared = LoroDocument::from_existing(shared.clone(), shared_tree_id.to_string());
         collab.with_write(WriteOrigin::ShareLifecycle, |txn| {
             shared.close_after(|source| {
-                let roots = source.get_tree(crate::loro_backend::TREE_NAME).roots();
-                anyhow::ensure!(
-                    roots == [info.shared_root],
-                    "share {shared_tree_id} has the roots {roots:?}, not only {:?}; its other \
-                     lines have no place on this device",
-                    info.shared_root
-                );
+                let mut roots = source.get_tree(crate::loro_backend::TREE_NAME).roots();
+                roots.sort_by_key(|root| *root != info.shared_root);
                 let tree = txn.doc().get_tree(crate::loro_backend::TREE_NAME);
                 let parent = tree
                     .parent(mount)
@@ -111,19 +108,16 @@ impl LoroShareBackend {
                     .children(parent)
                     .and_then(|brothers| brothers.iter().position(|b| *b == mount))
                     .ok_or_else(|| anyhow::anyhow!("mount {mount:?} is not under {parent:?}"))?;
-                let root = crate::subtree_copy::copy_subtree(
-                    source,
-                    info.shared_root,
-                    txn,
-                    parent,
-                    index,
-                )?;
+                let root = crate::subtree_copy::copy_subtrees(source, &roots, txn, parent, index)?;
                 delete_mount(txn.doc(), mount)?;
                 txn.commit();
                 self.manager.remove(shared_tree_id);
-                read_stable_id(&tree, root)
-                    .map(|id| block_uri_from_bare(&id))
-                    .ok_or_else(|| anyhow::anyhow!("the copied root {root:?} has no id"))
+                root.map(|root| {
+                    read_stable_id(&tree, root)
+                        .map(|id| block_uri_from_bare(&id))
+                        .ok_or_else(|| anyhow::anyhow!("the copied root {root:?} has no id"))
+                })
+                .transpose()
             })
         })
     }

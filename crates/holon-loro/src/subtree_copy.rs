@@ -1,4 +1,6 @@
-//! Copies a subtree of lines from one document into another.
+//! Copies lines with all lines below them from one document into another.
+
+use std::collections::HashSet;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -36,18 +38,20 @@ struct CopiedLine {
     meta: Vec<(String, CopiedValue)>,
 }
 
-/// Copies `root` and all lines below it to position `index` under `parent` of
-/// `target`, and returns the copy of `root`. Every key of a line's `meta`
-/// travels, except the mark of a share. Any problem of the source, and an id
-/// that `target` holds already, is an error before the first write.
-pub fn copy_subtree(
+/// Copies the first of `roots` and all lines below it to position `index` under
+/// `parent` of `target`, and returns its copy. The other roots become its last
+/// children, in their order. Every key of a line's `meta` travels, except the
+/// mark of a share. A line whose id an earlier line has gets a new id. Any
+/// problem of the source, and an id that `target` holds already, is an error
+/// before the first write.
+pub fn copy_subtrees(
     source: &LoroDoc,
-    root: TreeID,
+    roots: &[TreeID],
     target: &WriteTxn,
     parent: TreeParentId,
     index: usize,
-) -> Result<TreeID> {
-    let lines = read_lines(source, root)?;
+) -> Result<Option<TreeID>> {
+    let lines = read_lines(source, roots)?;
     for line in &lines {
         if crate::stable_id_index::lookup(target.doc(), &line.id).is_some() {
             bail!(
@@ -69,18 +73,23 @@ pub fn copy_subtree(
             .with_context(|| format!("copy block {}", line.id))?;
         nodes.push(node);
     }
-    Ok(nodes[0])
+    Ok(nodes.first().copied())
 }
 
-/// The lines of the subtree, each parent before its children and siblings in
+/// The lines of the subtrees, each parent before its children and siblings in
 /// their order.
-fn read_lines(source: &LoroDoc, root: TreeID) -> Result<Vec<CopiedLine>> {
+fn read_lines(source: &LoroDoc, roots: &[TreeID]) -> Result<Vec<CopiedLine>> {
     let tree = source.get_tree(TREE_NAME);
-    let mut nodes = vec![(None, root)];
-    let mut lines = Vec::new();
+    let mut nodes: Vec<_> = roots
+        .first()
+        .map(|root| (None, *root))
+        .into_iter()
+        .collect();
+    let mut lines: Vec<CopiedLine> = Vec::new();
+    let mut ids = HashSet::new();
     while let Some(&(parent, node)) = nodes.get(lines.len()) {
         let meta = tree.get_meta(node)?;
-        let id = crate::settled_read::read_stable_id(&meta)
+        let mut id = crate::settled_read::read_stable_id(&meta)
             .with_context(|| format!("node {node:?} has no readable id"))?;
         let mut values = read_map(&meta).with_context(|| format!("read block {id}"))?;
         values.retain(|(key, _)| key != STABLE_ID);
@@ -89,6 +98,9 @@ fn read_lines(source: &LoroDoc, root: TreeID) -> Result<Vec<CopiedLine>> {
                 properties.retain(|(name, _)| name != SHARED_TREE_ID_PROPERTY);
             }
         }
+        if !ids.insert(id.clone()) {
+            id = uuid::Uuid::new_v4().to_string();
+        }
         let own = Some(lines.len());
         nodes.extend(
             tree.children(node)
@@ -96,6 +108,9 @@ fn read_lines(source: &LoroDoc, root: TreeID) -> Result<Vec<CopiedLine>> {
                 .into_iter()
                 .map(|child| (own, child)),
         );
+        if lines.is_empty() {
+            nodes.extend(roots[1..].iter().map(|root| (own, *root)));
+        }
         lines.push(CopiedLine {
             parent,
             id,

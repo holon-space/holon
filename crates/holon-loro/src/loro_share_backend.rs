@@ -245,11 +245,14 @@ where
     /// Stop sharing (on an owner) or leave (on a recipient) the share known by
     /// `id`: the page of a page share, the container row of a block share.
     ///
-    /// Tears the share down in a resurrection-safe order: unregister the
-    /// shared doc, drop the per-share workers (so no worker can re-write the
-    /// snapshot after we delete it), close the advertiser endpoint, delete
-    /// the mount node from the global tree plus the share's SQL rows, and
-    /// finally delete the on-disk snapshot. Loud error if `id` names no share.
+    /// On an owner every line stays on this device, at the place of the share.
+    ///
+    /// On a recipient it tears the share down in a resurrection-safe order:
+    /// unregister the shared doc, drop the per-share workers (so no worker can
+    /// re-write the snapshot after we delete it), close the advertiser
+    /// endpoint, delete the mount node from the global tree plus the share's
+    /// SQL rows, and finally delete the on-disk snapshot. Loud error if `id`
+    /// names no share.
     #[holon_macros::affects("parent_id")]
     async fn unshare(&self, #[entity_ref("block")] id: &str) -> Result<OperationResult>;
 }
@@ -3167,12 +3170,14 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
             }
             Some(MountRole::Owner) => {
                 let kept = self.unshare_as_owner(id, mount_tid, info).await?;
-                serde_json::json!({
-                    "unshared": id,
-                    "kept": kept,
-                    "note": "The page stays on this device. Edits that a guest made and that did \
-                             not reach this device before the end are not in it.",
-                })
+                let note = match kept {
+                    Some(_) => {
+                        "The page stays on this device. Edits that a guest made and that did not \
+                         reach this device before the end are not in it."
+                    }
+                    None => "Nothing stays on this device, because the shared lines were deleted.",
+                };
+                serde_json::json!({ "unshared": id, "kept": kept, "note": note })
             }
             None => {
                 return Err(Box::new(UnshareRefusal::RoleNotRecorded {
@@ -3298,7 +3303,7 @@ impl LoroShareBackend {
         handle: &str,
         mount: TreeID,
         info: shared_tree::MountInfo,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let id = &info.shared_tree_id;
         let shared = self.manager.get_doc(id).ok_or_else(|| {
             Box::new(UnshareRefusal::NotLoaded {
@@ -3335,7 +3340,8 @@ impl LoroShareBackend {
             }
             return Err(failed("take its lines back", failures));
         };
-        let saved = self.save_main_document(&kept).await;
+        let subject = kept.as_deref().unwrap_or(handle);
+        let saved = self.save_main_document(subject).await;
         self.project_main_document().await?;
         if let Some(container) = container {
             self.delete_row(container).await?;
@@ -3345,8 +3351,8 @@ impl LoroShareBackend {
         self.forget_share(id).await?;
         if !failures.is_empty() {
             return Err(err(format!(
-                "{kept} is no longer shared and stays on this device, but the end of the share's \
-                 saves failed: {}",
+                "unshare {subject} (share {id}): it is no longer shared and its lines stay on this device, but the end of \
+                 the share's saves failed: {}",
                 failures.join("; ")
             )));
         }
@@ -9709,7 +9715,7 @@ mod tests {
     }
 
     /// Fix 3: `unshare` stops advertising, unregisters the doc, removes the
-    /// mount node + SQL rows, deletes the snapshot, and — because the workers
+    /// mount node + its row, deletes the snapshot, and — because the workers
     /// are dropped first — a later commit to the detached doc does NOT
     /// resurrect the snapshot (the gc-resurrection guard).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9768,8 +9774,8 @@ mod tests {
             "mount row still in SQL after unshare"
         );
         assert!(
-            sql.get("block:shared-child").is_none(),
-            "descendant row still in SQL after unshare"
+            sql.get("block:shared-child").is_some(),
+            "the owner's line lost its row in the unshare"
         );
 
         // Mount node removed from the global tree.
@@ -10842,7 +10848,7 @@ mod tests {
             let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
             for i in 0..commits {
                 let node = tree.create(None::<TreeID>).unwrap();
-                tree.get_meta(node).unwrap().insert("n", i as i64).unwrap();
+                crate::stable_id_index::write_stable_id(&doc, node, &format!("n-{i}")).unwrap();
                 doc.commit();
             }
             let release = match held {
