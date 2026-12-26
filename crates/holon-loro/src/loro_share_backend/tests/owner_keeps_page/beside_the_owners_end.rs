@@ -269,19 +269,19 @@ impl OpenEditor {
     }
 }
 
-/// `device` ends its part of the share while a person types on it.
-async fn typing_while_it_ends(
+/// `end` takes the share from `device` while a person types on it.
+async fn typing_while_it_ends<T>(
     device: &Arc<LoroShareBackend>,
-    handle: &str,
+    end: impl Future<Output = Result<T>>,
 ) -> std::result::Result<OpenEditor, String> {
     let mut editor = OpenEditor::open(device).await?;
     editor.key('1');
     let (ended, until) = tokio::sync::oneshot::channel();
     let typing = tokio::task::spawn_blocking(move || editor.type_until(until));
-    let answer = within("the end while somebody types", device.unshare(handle)).await;
+    let answer = within("the end while somebody types", end).await;
     ended.send(()).expect("the person still types");
     let editor = typing.await.expect("the editor does not panic");
-    answer?.map_err(|e| format!("unshare: {e:#}"))?;
+    answer?.map_err(|e| format!("the end: {e:#}"))?;
     Ok(editor)
 }
 
@@ -293,7 +293,7 @@ async fn typed_line(share: &OwnedShare) -> CaseResult {
 async fn typing_while_the_owner_unshares(page: DrawnPage) -> CaseResult {
     let share = OwnedShare::start(&page, false).await?;
     typed_line(&share).await?;
-    let mut editor = typing_while_it_ends(&share.owner, &share.handle).await?;
+    let mut editor = typing_while_it_ends(&share.owner, share.owner.unshare(&share.handle)).await?;
     editor.refusals_are_told(&share.owner)?;
     let OpenEditor { seen, taken, .. } = editor;
     let mut again = OpenEditor::open(&share.owner).await?;
@@ -327,7 +327,7 @@ async fn typing_while_the_guest_leaves(page: DrawnPage) -> CaseResult {
         SharedKind::Page => share.handle.clone(),
         SharedKind::Block => mount_id_on(guest, &share.id).await.to_string(),
     };
-    let mut editor = typing_while_it_ends(guest, &handle).await?;
+    let mut editor = typing_while_it_ends(guest, guest.unshare(&handle)).await?;
     editor.refusals_are_told(guest)?;
     share.close().await;
     Ok(())
@@ -339,6 +339,38 @@ async fn typing_while_the_guest_leaves(page: DrawnPage) -> CaseResult {
 #[serial_test::serial]
 fn no_key_is_lost_in_silence_after_the_guest_left() {
     on_drawn_pages(typing_while_the_guest_leaves);
+}
+
+async fn typing_while_the_page_is_deleted(page: DrawnPage) -> CaseResult {
+    for by_owner in [false, true] {
+        let share = OwnedShare::start(&page, true).await?;
+        typed_line(&share).await?;
+        share.sync().await?;
+        let guest = share.guest.as_ref().expect("the share has a guest");
+        let device = if by_owner { &share.owner } else { guest };
+        if device.exit_share(&share.id, ExitRoot::Leaf).await.is_ok() {
+            return Err("a root with lines was deleted as a leaf".into());
+        }
+        let delete = device.exit_share(&share.id, ExitRoot::WithSubtree);
+        let mut editor = typing_while_it_ends(device, delete).await?;
+        if !editor.taken.starts_with("words 1") {
+            return Err("the refused delete closed the page".into());
+        }
+        editor
+            .refusals_are_told(device)
+            .map_err(|e| format!("deleted by the owner: {by_owner}: {e}"))?;
+        share.close().await;
+    }
+    Ok(())
+}
+
+/// A shared page is deleted, by its owner or by a guest, while somebody types
+/// in it: the editor keeps the keys that come after the end, and a notice says
+/// so. A delete that is refused leaves the page open.
+#[test]
+#[serial_test::serial]
+fn no_key_is_lost_in_silence_after_the_page_was_deleted() {
+    on_drawn_pages(typing_while_the_page_is_deleted);
 }
 
 /// The pairing operations of `device`, over its own store, identity and rows.

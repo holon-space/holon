@@ -3520,9 +3520,10 @@ impl LoroShareBackend {
         Ok(())
     }
 
-    /// Unregister `info`'s shared doc. `root` is checked under the doc's guard,
-    /// so no line is added between the check and the unregistration. A writer
-    /// that found the doc before still writes to it, and the page is gone.
+    /// Unregister and close `info`'s shared doc. `root` is checked under the
+    /// doc's guard, so no line is added between the check and the close. A
+    /// writer that found the doc before gets
+    /// [`crate::doc_lock::DocumentClosed`].
     fn unregister_shared_doc(
         &self,
         info: &shared_tree::MountInfo,
@@ -3543,7 +3544,7 @@ impl LoroShareBackend {
             doc,
             shared_tree_id.to_string(),
         )
-        .with_read(|doc| {
+        .close_after(|doc| {
             if root == ExitRoot::Leaf {
                 let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
                 anyhow::ensure!(
