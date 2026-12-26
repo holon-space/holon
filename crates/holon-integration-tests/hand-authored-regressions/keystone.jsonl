@@ -255,6 +255,12 @@
 # new id is red in the per-tick reconcile and in `inv-focus-roots`.
 {"name": "undo-redo-pin-names-the-line-again", "description": "A pin written before the undo of a split names the same line after the redo.", "locks": ["inv-focus-roots"], "transitions": [{"SplitBlock": {"block_id": "block:c1", "position": 0}}, {"PinBlock": {"region": "right_sidebar", "block_id": "block::split-0"}}, {"UndoLastMutation": null}, {"Redo": null}]}
 #
+# --- an undo that follows a redo ---------------------------------------------------------
+# Shrunk input of a composed run. The second undo asks for the line that the first split
+# made. A redo that gives this line a new id leaves nothing to undo.
+{"name": "split-undone-again-after-its-redo-sqlonly", "description": "Undo, redo and undo of a split at the start of a new last line: the second undo is applied as the first one.", "locks": ["inv-blocks-match-ref/block_raw"], "initial_state": {"wiring": {"storage_adapters": ["Turso"], "sync_adapters": [], "actors": []}}, "transitions": [{"SplitBlock": {"block_id": "block:c1", "position": 0}}, {"DenseProjectionEdit": {"parent_id": "block:structural-page", "edit": {"CreateChild": {"place": "Last", "content": "se", "tags": ["ops"], "properties": {}}}}}, {"SplitBlock": {"block_id": "block::create-1", "position": 0}}, {"UndoLastMutation": null}, {"Redo": null}, {"UndoLastMutation": null}]}
+{"name": "split-undone-again-after-its-redo-loro", "description": "Undo, redo and undo of a split at the start of a new last line: the second undo is applied as the first one.", "locks": ["inv-blocks-match-ref/block_raw"], "initial_state": {"wiring": {"storage_adapters": ["Loro", "Org", "Turso"], "sync_adapters": [], "actors": []}}, "transitions": [{"SplitBlock": {"block_id": "block:c1", "position": 0}}, {"DenseProjectionEdit": {"parent_id": "block:structural-page", "edit": {"CreateChild": {"place": "Last", "content": "se", "tags": ["ops"], "properties": {}}}}}, {"SplitBlock": {"block_id": "block::create-1", "position": 0}}, {"UndoLastMutation": null}, {"Redo": null}, {"UndoLastMutation": null}]}
+#
 # --- page-id rename collision (interim policy, 2026-07-26) -----------------------
 # The deterministic witness for the page-identity defect the keystone could not previously
 # REACH. Page ids are blake3(path) (`PageId::for_path`), so a collision is only reachable
