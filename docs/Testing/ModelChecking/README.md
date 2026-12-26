@@ -20,6 +20,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `ShareFileBase_trace.cfg` | The design that harness PBT replays its recorded runs against, in process (tla-checker) |
 | `BlockCarriers.tla` | Devices that sync Loro batches and create one block id offline: the import path, the carrier merge step and delete; see [ModelVerification.md](ModelVerification.md#block-carriers-after-sync) |
 | `PeerHeal.tla` | A failed push to a peer and its later retry: today's forgotten push, the heal loop of [DeviceSyncReach.md](../../Architecture/DeviceSyncReach.md), and a planted bug |
+| `PairedSync.tla` | An owner and its paired devices: the net that starts a sync round, the served round, the pairing swap, stop and restart, the ledger that holds back the history cut, and one planted bug per config. `PairedSync_large.cfg` has no row in run.py |
 | `AdviceRuleWatch.tla` | The hand-over of one advice rule from its reconciler to the weaver, with the lock around the DROP and build of its view. A CREATE that waits for a table other than the rule's view is not in the model |
 | `OccurrenceRetention.tla` | When the net executor may drop its entry of a firing: attempts that answer late, a parked firing that a person resolves, a second fire of an id |
 | `DueWake.tla` | The wait of the owner of a net shell for the next due time, against calls on other threads that queue an effect or make an earlier time due |

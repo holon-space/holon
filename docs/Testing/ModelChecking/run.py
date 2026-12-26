@@ -492,6 +492,95 @@ WORK_RUNTIME = {
         "NeverRebooted": ("INVARIANT", True, "witness of PortFreeAtBoot"),
         "NeverDialAfterStop": ("INVARIANT", True, "witness of PortFreeAtBoot for a late dial"),
     },
+    "PairedSync_good": {
+        "NoRoundWhileSwapping": ("INVARIANT", False, "property"),
+        "StoppedRunsNoRound": ("INVARIANT", False, "property"),
+        "LedgerTrue": ("INVARIANT", False, "property"),
+        "CutWithinDevices": ("INVARIANT", False, "property"),
+        "UnreachableTracksRound": ("INVARIANT", False, "property"),
+        "LagShown": ("INVARIANT", False, "property"),
+        "NoStaleNoticeWhenCalm": ("INVARIANT", False, "property"),
+        "ImportStartsNoRound": ("PROPERTY", False, "property"),
+        "ConvergesOrShown": ("PROPERTY", False, "property"),
+        "InputAnswered": ("PROPERTY", False, "property"),
+        "RoundsEnd": ("PROPERTY", False, "property"),
+        "NeverEnroll": ("PROPERTY", True, "witness: the action Enroll occurs"),
+        "NeverSwapBegin": ("PROPERTY", True, "witness: the action SwapBegin occurs"),
+        "NeverSwapEnd": ("PROPERTY", True, "witness: the action SwapEnd occurs"),
+        "NeverEdit": ("PROPERTY", True, "witness: the action Edit occurs"),
+        "NeverLocalCommit": ("PROPERTY", True, "witness: the action LocalCommit occurs"),
+        "NeverResume": ("PROPERTY", True, "witness of InputAnswered"),
+        "NeverRoundStart": ("PROPERTY", True, "witness of NoRoundWhileSwapping"),
+        "NeverServe": ("PROPERTY", True, "witness: the action Serve occurs"),
+        "NeverRoundOk": ("PROPERTY", True, "witness of RoundsEnd"),
+        "NeverRoundUnreachable": ("PROPERTY", True, "witness of UnreachableTracksRound and LagShown"),
+        "NeverRoundRefused": ("PROPERTY", True, "witness: the action RoundRefused occurs"),
+        "NeverCut": ("PROPERTY", True, "witness: the action Cut occurs"),
+        "NeverStop": ("PROPERTY", True, "witness: the action Stop occurs"),
+        "NeverStopped": ("PROPERTY", True, "witness: the action Stopped occurs"),
+        "NeverKill": ("PROPERTY", True, "witness: the action Kill occurs"),
+        "NeverRestart": ("PROPERTY", True, "witness: the action Restart occurs"),
+        "NeverPartition": ("PROPERTY", True, "witness: the action Partition occurs"),
+        "NeverReconnect": ("PROPERTY", True, "witness: the action Reconnect occurs"),
+        "NeverBothWays": ("INVARIANT", True, "witness of ConvergesOrShown"),
+        "NeverImport": ("PROPERTY", True, "witness of ImportStartsNoRound"),
+        "NeverStopWaits": ("INVARIANT", True, "witness of StoppedRunsNoRound"),
+        "NeverUnreachedHoldsCut": ("INVARIANT", True, "witness of CutWithinDevices"),
+        "NeverRestartInSwap": ("PROPERTY", True, "witness of NoRoundWhileSwapping"),
+        "NeverStaleNotice": ("INVARIANT", True, "witness: after a refusal or a later failure the notice stays until the next input or round"),
+        "NeverCutAfterRound": ("INVARIANT", True, "witness of CutWithinDevices and LedgerTrue"),
+        "NeverRepeat": ("PROPERTY", True, "witness of the exemption in ImportStartsNoRound"),
+    },
+    "PairedSync_echo": {
+        "ImportStartsNoRound": ("PROPERTY", True, "planted bug: an import counts as a local commit (echo)"),
+    },
+    "PairedSync_swapround": {
+        "NoRoundWhileSwapping": ("INVARIANT", True, "planted bug: a round starts while the store is swapped"),
+    },
+    "PairedSync_swapserve": {
+        "LedgerTrue": ("INVARIANT", True, "planted bug: a device serves rounds while its store is swapped"),
+        "CutWithinDevices": ("INVARIANT", True, "planted bug: a device serves rounds while its store is swapped"),
+    },
+    "PairedSync_stopleak": {
+        "StoppedRunsNoRound": ("INVARIANT", True, "planted bug: a stop leaves the round in flight running"),
+    },
+    "PairedSync_noledger": {
+        "CutWithinDevices": ("INVARIANT", True, "planted bug: a round without the ledger"),
+    },
+    "PairedSync_reachedonly": {
+        "CutWithinDevices": ("INVARIANT", True, "planted bug: the ledger knows a peer only after its first round"),
+    },
+    "PairedSync_lateenroll": {
+        "CutWithinDevices": ("INVARIANT", True, "planted bug: the owner hands out its store before it lists the peer"),
+    },
+    "PairedSync_latelist": {
+        "CutWithinDevices": ("INVARIANT", True, "planted bug: the receiver opens its new store before it lists the owner"),
+    },
+    "PairedSync_quietfail": {
+        "LagShown": ("INVARIANT", True, "planted bug: an unreachable peer is recorded as synced"),
+        "ConvergesOrShown": ("PROPERTY", True, "planted bug: an unreachable peer is recorded as synced"),
+    },
+    "PairedSync_nostart": {
+        "LagShown": ("INVARIANT", True, "planted bug: a fresh process counts its peers as synced"),
+        "ConvergesOrShown": ("PROPERTY", True, "planted bug: a fresh process counts its peers as synced"),
+    },
+    "PairedSync_noresume": {
+        "InputAnswered": ("PROPERTY", True, "planted bug: Round does not read Resume"),
+    },
+    "PairedSync_clearearly": {
+        "UnreachableTracksRound": ("INVARIANT", True, "planted bug: the start of a round clears the failure mark"),
+    },
+    "PairedSync_owndial": {
+        "UnreachableTracksRound": ("INVARIANT", True, "planted bug: only the own dial clears the failure mark"),
+        "NoStaleNoticeWhenCalm": ("INVARIANT", True, "planted bug: only the own dial clears the failure mark"),
+    },
+    "PairedSync_pingpong": {
+        "RoundsEnd": ("PROPERTY", True, "planted bug: a device that served a round dials back"),
+    },
+    "PairedSync_servedsync": {
+        "LagShown": ("INVARIANT", True, "planted bug: a served round counts as synced before its answer has arrived"),
+        "ConvergesOrShown": ("PROPERTY", True, "planted bug: a served round counts as synced before its answer has arrived"),
+    },
 }
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,
 # why). The design and world of each config are its constants (Keystroke.tla).
