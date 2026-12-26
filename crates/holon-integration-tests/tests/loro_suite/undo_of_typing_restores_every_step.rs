@@ -42,6 +42,8 @@ use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 use tokio::sync::RwLock;
 
+use super::part_runner;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Loro,
@@ -103,18 +105,13 @@ fn case(mode: Mode, writer: Option<OtherWrite>) -> BoxedStrategy<Case> {
         .boxed()
 }
 
-/// The runner of the drawn part number `part`: with a fixed seed too, every
-/// part draws cases of its own.
-fn part_runner(part: usize) -> TestRunner {
-    let mut runner = TestRunner::new(Config {
-        cases: 24,
+fn part_of(cases: u32, part: usize) -> TestRunner {
+    let config = Config {
+        cases,
         failure_persistence: None,
         ..Config::default()
-    });
-    for _ in 0..part {
-        runner.new_rng();
-    }
-    runner
+    };
+    part_runner(config, part)
 }
 
 fn fixed(source: bool, base: &str, pieces: &[&str]) -> Case {
@@ -553,7 +550,7 @@ fn drawn_steps_come_back(mode: Mode, writer: Option<OtherWrite>, part: usize) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let rig = rt.block_on(Rig::boot(mode));
     let counts = Counts::default();
-    let drawn = part_runner(part).run(&case(mode, writer), |case| {
+    let drawn = part_of(24, part).run(&case(mode, writer), |case| {
         rt.block_on(rig.check(&case, &counts))
     });
     if let Err(e) = drawn {
@@ -965,7 +962,7 @@ fn drawn_places_have_their_own_step(mode: Mode, part: usize) {
         prop::collection::vec(round(), 1..4),
         prop::collection::vec(any::<bool>(), 0..14),
     );
-    let drawn = part_runner(part).run(&case, |(source, base, rounds, presses)| {
+    let drawn = part_of(12, part).run(&case, |(source, base, rounds, presses)| {
         rt.block_on(rig.check_places(source, &base, &rounds, &presses, &borders))
             .map(drop)
     });
@@ -978,6 +975,8 @@ fn drawn_places_have_their_own_step(mode: Mode, part: usize) {
 }
 
 /// One test per part, so that each stays far below the time limit of a test.
+/// A part writes at most 24 blocks into one store: a fault that needs more of
+/// them in one process is not seen here.
 macro_rules! parts {
     ($mode:expr, $($test:ident => $run:ident($($arg:expr),*);)*) => {
         $(
@@ -1006,6 +1005,14 @@ macro_rules! parts {
                 => drawn_places_have_their_own_step(2);
             undo_of_typing_keeps_the_letters_of_another_place_4
                 => drawn_places_have_their_own_step(3);
+            undo_of_typing_keeps_the_letters_of_another_place_5
+                => drawn_places_have_their_own_step(4);
+            undo_of_typing_keeps_the_letters_of_another_place_6
+                => drawn_places_have_their_own_step(5);
+            undo_of_typing_keeps_the_letters_of_another_place_7
+                => drawn_places_have_their_own_step(6);
+            undo_of_typing_keeps_the_letters_of_another_place_8
+                => drawn_places_have_their_own_step(7);
         }
     };
 }

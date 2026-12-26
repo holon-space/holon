@@ -39,6 +39,8 @@ use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestCaseResult;
 use tokio::sync::RwLock;
 
+use super::part_runner;
+
 const PAGE: &str = "block:typing-page";
 const TYPED: &str = "block:typing-block";
 
@@ -1687,11 +1689,15 @@ fn require_each_draw(kind: Kind, draws: &[Draw]) {
     }
 }
 
-fn undo_takes_back_only_the_persons_letters(kind: Kind) {
+fn undo_takes_back_only_the_persons_letters(kind: Kind, part: usize) {
     let drawn = std::cell::RefCell::new(Vec::new());
-    proptest!(ProptestConfig::with_cases(64), |(
-        draws in prop::collection::vec(a_draw(), 1..=20),
-    )| {
+    let config = ProptestConfig {
+        cases: 32,
+        source_file: Some(file!()),
+        ..ProptestConfig::default()
+    };
+    let draws = prop::collection::vec(a_draw(), 1..=20);
+    let result = part_runner(config, part).run(&draws, |draws| {
         drawn.borrow_mut().extend_from_slice(&draws);
         block_on(undo_among(kind, &draws)).map_err(TestCaseError::fail)?;
         // One writer alone: the whole text comes back, letter by letter.
@@ -1699,24 +1705,42 @@ fn undo_takes_back_only_the_persons_letters(kind: Kind) {
             .into_iter()
             .filter(|draw| !matches!(draw, Draw::PeerLetter(_) | Draw::PeerErase(_)))
             .collect();
-        block_on(undo_among(kind, &alone)).map_err(|e| TestCaseError::fail(format!("alone: {e}")))?;
+        block_on(undo_among(kind, &alone)).map_err(|e| TestCaseError::fail(format!("alone: {e}")))
     });
+    if let Err(e) = result {
+        panic!("{kind:?}: {e}");
+    }
     require_each_draw(kind, &drawn.into_inner());
 }
 
 #[test]
-fn undo_takes_back_only_the_persons_letters_in_a_task() {
-    undo_takes_back_only_the_persons_letters(Kind::Task);
+fn undo_takes_back_only_the_persons_letters_in_a_task_1() {
+    undo_takes_back_only_the_persons_letters(Kind::Task, 0);
 }
 
 #[test]
-fn undo_takes_back_only_the_persons_letters_in_a_plain_block() {
-    undo_takes_back_only_the_persons_letters(Kind::Plain);
+fn undo_takes_back_only_the_persons_letters_in_a_task_2() {
+    undo_takes_back_only_the_persons_letters(Kind::Task, 1);
 }
 
 #[test]
-fn undo_takes_back_only_the_persons_letters_in_a_source_block() {
-    undo_takes_back_only_the_persons_letters(Kind::Source);
+fn undo_takes_back_only_the_persons_letters_in_a_plain_block_1() {
+    undo_takes_back_only_the_persons_letters(Kind::Plain, 2);
+}
+
+#[test]
+fn undo_takes_back_only_the_persons_letters_in_a_plain_block_2() {
+    undo_takes_back_only_the_persons_letters(Kind::Plain, 3);
+}
+
+#[test]
+fn undo_takes_back_only_the_persons_letters_in_a_source_block_1() {
+    undo_takes_back_only_the_persons_letters(Kind::Source, 4);
+}
+
+#[test]
+fn undo_takes_back_only_the_persons_letters_in_a_source_block_2() {
+    undo_takes_back_only_the_persons_letters(Kind::Source, 5);
 }
 
 /// The words of the marked text. A letter goes only between the two letters of
