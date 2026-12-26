@@ -2261,6 +2261,14 @@ impl HeadlessFrontendComponent {
             .map(|pairing| (*pairing).clone())
     }
 
+    /// The network identity of this session, which its paired devices list.
+    pub fn device_key(&self) -> holon_loro::fleet_roster::DeviceKey {
+        let slot = self
+            .injector()
+            .resolve::<Arc<holon_loro::share_identity::IdentitySlot>>();
+        holon_loro::fleet_roster::DeviceKey(slot.require().expect("the device key").public())
+    }
+
     pub(crate) fn loro_sync_handle(&self) -> Option<Arc<holon_loro::LoroSyncControllerHandle>> {
         self.injector()
             .try_resolve::<holon_loro::LoroSyncControllerHandle>()
