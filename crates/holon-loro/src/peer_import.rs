@@ -143,8 +143,8 @@ pub struct PeerAccessRefused {
     pub attempted: String,
 }
 
-/// A peer's update that this replica did not import, for example because it
-/// depends on history this replica trimmed.
+/// A peer's update that this replica did not import whole, for example because
+/// a part of it depends on history this replica trimmed.
 #[derive(Debug, thiserror::Error)]
 #[error("refused the {bytes}-byte update of peer {peer:?} for container `{container}`: {error}")]
 pub struct PeerUpdateRefused {
@@ -154,7 +154,11 @@ pub struct PeerUpdateRefused {
     pub error: String,
 }
 
-/// Apply an admitted peer's delta into `doc`.
+const WAITS: &str = "it builds on changes that this device does not have; the store of this device \
+                     may be older than its last sync, for example after a restore from a backup";
+
+/// Apply an admitted peer's delta into `doc`. After a [`PeerUpdateRefused`]
+/// `doc` holds the part of the delta that fits.
 ///
 /// Two things happen here that a bare `LoroDoc::import` does not do: the
 /// admission's capabilities are enforced, and the write goes through the
@@ -179,6 +183,10 @@ pub fn import_peer_delta(doc: &Arc<LoroDoc>, admitted: &AdmittedPeer, delta: &[u
     }
     LoroDocument::from_existing(doc.clone(), admitted.container.clone())
         .apply_update_with_origin(WriteOrigin::SyncImport, delta)
+        .and_then(|status| {
+            anyhow::ensure!(status.pending.is_none(), WAITS);
+            Ok(())
+        })
         .map_err(|e| {
             PeerUpdateRefused {
                 peer: admitted.peer,
@@ -238,8 +246,17 @@ pub fn authorize_peer_read(admitted: &AdmittedPeer) -> Result<PeerReadAccess> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::TestCaseError;
+    use proptest::test_runner::TestRunner;
+
     use super::*;
+    use crate::iroh_sync_adapter::export_delta_or_full_snapshot;
     use crate::loro_backend::TREE_NAME;
+    use crate::loro_document::SaveExport;
 
     fn peer() -> PeerFingerprint {
         PeerFingerprint::from_bytes([9u8; 32])
@@ -327,5 +344,300 @@ mod tests {
                 .missing,
             Capability::Read
         );
+    }
+
+    /// Two devices that write and swap their edits, step by step.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Write { device: usize },
+        Tell { from: usize },
+    }
+
+    #[derive(Clone, Debug)]
+    struct OlderStore {
+        steps: Vec<Step>,
+        /// After this step the store of a device is copied.
+        copied: usize,
+        /// Whose store is copied; device 0 is the one that trims and sends.
+        of: usize,
+        /// The step below whose version of device 0 the sender trims.
+        trimmed: Option<usize>,
+        /// The same for the copy, with the version of its own device.
+        copy_trimmed: Option<usize>,
+        /// Edits on the copy before the round.
+        typed: usize,
+        /// Its hello names all that it holds.
+        told_all: bool,
+    }
+
+    fn older_store() -> impl Strategy<Value = OlderStore> {
+        let step = prop_oneof![
+            (0..2usize).prop_map(|device| Step::Write { device }),
+            (0..2usize).prop_map(|from| Step::Tell { from }),
+        ];
+        (
+            prop::collection::vec(step, 1..14),
+            any::<prop::sample::Index>(),
+            0..2usize,
+            prop::option::of(any::<prop::sample::Index>()),
+            prop::option::of(any::<prop::sample::Index>()),
+            0..3usize,
+            any::<bool>(),
+        )
+            .prop_map(
+                |(steps, copied, of, trimmed, copy_trimmed, typed, told_all)| OlderStore {
+                    copied: copied.index(steps.len()),
+                    trimmed: trimmed.map(|t| t.index(steps.len())),
+                    copy_trimmed: copy_trimmed.map(|t| t.index(steps.len())),
+                    steps,
+                    of,
+                    typed,
+                    told_all,
+                },
+            )
+    }
+
+    /// A device as the next start reads it, saved below `floor`.
+    fn saved(doc: &LoroDoc, floor: Option<&loro::VersionVector>) -> LoroDoc {
+        let copy = LoroDoc::new();
+        copy.import(&doc.export(loro::ExportMode::Snapshot).unwrap())
+            .unwrap();
+        let Some(floor) = floor else {
+            return copy;
+        };
+        let bytes = LoroDocument::from_existing(Arc::new(copy), "saved")
+            .export_for_save(SaveExport::CompactSnapshotBelow(floor))
+            .unwrap()
+            .bytes;
+        let trimmed = LoroDoc::new();
+        trimmed.import(&bytes).unwrap();
+        trimmed
+    }
+
+    /// What `copy` holds after it took the data of `sender`: each op whose
+    /// direct dependencies it holds untrimmed, until no further op fits.
+    /// `full` is an untrimmed document with every op of both.
+    fn takes(full: &LoroDoc, sender: &LoroDoc, copy: &LoroDoc) -> loro::VersionVector {
+        let mut held = copy.oplog_vv();
+        if held.is_empty() {
+            return sender.oplog_vv();
+        }
+        let sent_from = sender.shallow_since_vv().to_vv();
+        let trimmed = copy.shallow_since_vv().to_vv();
+        loop {
+            let next = sender.oplog_vv().sub_iter(&held).find_map(|span| {
+                let id = loro::ID::new(span.peer, span.counter.start);
+                let builds_on = direct_deps(full, id);
+                let fits = !sent_from.includes_id(id)
+                    && (!builds_on.is_empty() || trimmed.is_empty())
+                    && builds_on
+                        .iter()
+                        .all(|dep| held.includes_id(*dep) && !trimmed.includes_id(*dep));
+                fits.then_some(id)
+            });
+            let Some(id) = next else {
+                return held;
+            };
+            held.insert(id.peer, id.counter + 1);
+        }
+    }
+
+    fn direct_deps(full: &LoroDoc, id: loro::ID) -> Vec<loro::ID> {
+        let change = full.get_change(id).expect("full holds every op");
+        if id.counter > change.id.counter {
+            return vec![loro::ID::new(id.peer, id.counter - 1)];
+        }
+        change.deps.iter().collect()
+    }
+
+    fn edits_of(doc: &LoroDoc) -> BTreeSet<String> {
+        doc.get_map("edits").keys().map(|k| k.to_string()).collect()
+    }
+
+    /// The part of the data that fits comes in, with its events, and the
+    /// import is Ok exactly when that part is all of it.
+    fn check_older_store(case: &OlderStore) -> std::result::Result<&'static str, TestCaseError> {
+        let docs = [LoroDoc::new(), LoroDoc::new()];
+        let mut edits = 0;
+        let mut write = |doc: &LoroDoc| {
+            edits += 1;
+            doc.get_map("edits")
+                .insert(&format!("e{edits}"), edits)
+                .unwrap();
+            doc.commit();
+        };
+        let mut versions = Vec::new();
+        let mut copy = None;
+        for (n, step) in case.steps.iter().enumerate() {
+            match *step {
+                Step::Write { device } => write(&docs[device]),
+                Step::Tell { from } => {
+                    let to = &docs[1 - from];
+                    let delta = docs[from]
+                        .export(loro::ExportMode::updates(&to.oplog_vv()))
+                        .unwrap();
+                    to.import(&delta).unwrap();
+                }
+            }
+            versions.push([docs[0].oplog_vv(), docs[1].oplog_vv()]);
+            if n == case.copied {
+                copy = Some(saved(&docs[case.of], None));
+            }
+        }
+        let copy = copy.expect("a store was copied");
+        let floor = case.copy_trimmed.map(|t| &versions[t][case.of]);
+        let copy = Arc::new(saved(&copy, floor));
+        for _ in 0..case.typed {
+            write(&copy);
+        }
+        let sender = saved(&docs[0], case.trimmed.map(|t| &versions[t][0]));
+        let full = LoroDoc::new();
+        for doc in [&docs[0], &docs[1], &*copy] {
+            let held = full.oplog_vv();
+            full.import(&doc.export(loro::ExportMode::updates(&held)).unwrap())
+                .unwrap();
+        }
+
+        let before = (copy.oplog_vv(), edits_of(&copy));
+        let told = match case.told_all {
+            true => before.0.clone(),
+            false => loro::VersionVector::new(),
+        };
+        let delta = export_delta_or_full_snapshot(&sender, &told, "test").unwrap();
+        let expected = takes(&full, &sender, &copy);
+        let all = expected.includes_vv(&sender.oplog_vv());
+        full.checkout(&full.vv_to_frontiers(&expected)).unwrap();
+
+        let seen = Arc::new(Mutex::new(BTreeSet::new()));
+        let sink = seen.clone();
+        let events = copy.subscribe_root(Arc::new(move |event| {
+            for change in event.events {
+                let loro::event::Diff::Map(map) = change.diff else {
+                    panic!("only the map changes");
+                };
+                let mut seen = sink.lock().unwrap();
+                seen.extend(map.updated.keys().map(|key| key.to_string()));
+            }
+        }));
+        let admitted = AdmittedPeer::dialed("holon_tree", peer(), Capabilities::read_write());
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let imported = import_peer_delta(&copy, &admitted, &delta);
+            prop_assert_eq!(imported.is_ok(), all, "{:?}", imported);
+            if let Err(e) = &imported {
+                prop_assert!(e.downcast_ref::<PeerUpdateRefused>().is_some(), "{e:#}");
+            }
+            prop_assert_eq!(&copy.oplog_vv(), &expected);
+            prop_assert_eq!(
+                copy.get_map("edits").get_deep_value(),
+                full.get_map("edits").get_deep_value()
+            );
+            results.push(imported.map_err(|e| format!("{e:#}")));
+        }
+        prop_assert_eq!(&results[0], &results[1]);
+        drop(events);
+        let came = edits_of(&copy).difference(&before.1).cloned().collect();
+        prop_assert_eq!(&*seen.lock().unwrap(), &came);
+
+        let next = saved(&copy, None);
+        write(&next);
+        let edit = next
+            .export(loro::ExportMode::updates(&copy.oplog_vv()))
+            .unwrap();
+        let imported = import_peer_delta(&copy, &admitted, &edit);
+        prop_assert!(imported.is_ok(), "the next good import: {:?}", imported);
+        prop_assert_eq!(copy.oplog_vv(), next.oplog_vv());
+
+        Ok(match (&results[0], came.is_empty()) {
+            (Ok(()), _) => match (sender.is_shallow(), copy.is_shallow()) {
+                (false, false) => "untrimmed",
+                (true, false) => "from a trimmed peer",
+                (false, true) => "into a trimmed store",
+                (true, true) => "both trimmed",
+            },
+            (Err(e), nothing) => match (e.contains(WAITS), nothing) {
+                (true, true) => "waits",
+                (true, false) => "a part waits",
+                (false, true) => "refused",
+                (false, false) => "a part is refused",
+            },
+        })
+    }
+
+    #[test]
+    fn the_part_of_a_peer_update_that_fits_comes_in_and_the_rest_is_an_error() {
+        use Step::Tell;
+        use Step::Write;
+        let backup = |told_all| OlderStore {
+            steps: vec![
+                Write { device: 0 },
+                Tell { from: 0 },
+                Write { device: 1 },
+                Tell { from: 1 },
+                Write { device: 0 },
+                Write { device: 0 },
+            ],
+            copied: 1,
+            of: 1,
+            trimmed: Some(4),
+            copy_trimmed: None,
+            typed: 1,
+            told_all,
+        };
+        // The edit of device 0 builds on the version just below the start of
+        // the copy; the later edit of device 1 builds on that start.
+        let beside = |more: &[Step], told_all| OlderStore {
+            steps: [
+                Write { device: 0 },
+                Tell { from: 0 },
+                Write { device: 1 },
+                Write { device: 0 },
+            ]
+            .iter()
+            .chain(more)
+            .copied()
+            .collect(),
+            copied: 2,
+            of: 1,
+            trimmed: None,
+            copy_trimmed: Some(2),
+            typed: 0,
+            told_all,
+        };
+        let with_a_good_part = [Write { device: 1 }, Tell { from: 1 }];
+        for told_all in [true, false] {
+            for (case, expected) in [
+                (backup(told_all), "waits"),
+                (beside(&[], told_all), "refused"),
+                (beside(&with_a_good_part, told_all), "a part is refused"),
+            ] {
+                let met = check_older_store(&case).unwrap_or_else(|e| panic!("{case:?}: {e}"));
+                assert_eq!(met, expected, "{case:?}");
+            }
+        }
+        let met = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        TestRunner::new(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::with_cases(2048)
+        })
+        .run(&older_store(), |case| {
+            *met.borrow_mut()
+                .entry(check_older_store(&case)?)
+                .or_insert(0) += 1;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        println!("DRAWN {:?}", met.borrow());
+        for kind in [
+            "untrimmed",
+            "from a trimmed peer",
+            "into a trimmed store",
+            "both trimmed",
+            "waits",
+            "refused",
+            "a part is refused",
+        ] {
+            assert!(met.borrow().contains_key(kind), "no case: {kind}");
+        }
     }
 }

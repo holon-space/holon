@@ -161,7 +161,7 @@ mod adapter {
     ///
     /// The pre-existing `Err` recovery path (below) still covers any other case
     /// where `updates` refuses. `label` tags the log line.
-    fn export_delta_or_full_snapshot(
+    pub(crate) fn export_delta_or_full_snapshot(
         doc: &LoroDoc,
         peer_vv: &loro::VersionVector,
         label: &str,
@@ -1340,6 +1340,8 @@ pub use adapter::create_endpoint;
 pub use adapter::create_endpoint_with_key;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::disclose_sync_refusal;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), test))]
+pub(crate) use adapter::export_delta_or_full_snapshot;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::make_alpn;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
