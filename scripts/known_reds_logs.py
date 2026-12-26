@@ -1376,40 +1376,41 @@ def timeout_log(unit, panics, *others):
     return render([run], random.Random(0), interleave=False).text
 
 
-PHONE_WIDTH = ("holon-gpui::main", "phone_width_outline_windowed::long_block_text_wraps_inside_the_row")
+WATCHDOG_ROW = "windowed-setfield-popup-pre-warm-timeout"
+WATCHDOG_ROW_TEST = ("holon-gpui::main", "settings_integrations_setfield_popup_windowed::escape_closes_the_param_popup_without_dispatching")
 
 
 def watchdog_log(status, watchdog):
-    """A captured run of the `phone-width-wrap-timeout-under-load` row's test ending `status` with watchdog line `watchdog`."""
-    binary, name = PHONE_WIDTH
+    """A captured run of a test of the row WATCHDOG_ROW ending `status` with watchdog line `watchdog`."""
+    binary, name = WATCHDOG_ROW_TEST
     run = Run("captured", binary, [Test(name, status, False, [], watchdog, ["[sync] retry 3"])])
     return render([run], random.Random(0), interleave=False).text
 
 
 def watchdog_examples():
-    """The phone-width row on each shape of a watchdog abort that a windowed gate run wrote."""
-    unit = " ".join(PHONE_WIDTH)
-    known = r"^PRIMARY: \[known-red:phone-width-wrap-timeout-under-load\] .* @ nextest: WATCHDOG: " + re.escape(unit) + "$"
+    """The row WATCHDOG_ROW on each shape of a watchdog abort that a windowed gate run wrote."""
+    unit = " ".join(WATCHDOG_ROW_TEST)
+    known = rf"^PRIMARY: \[known-red:{WATCHDOG_ROW}\] .* @ nextest: WATCHDOG: " + re.escape(unit) + "$"
     return [
-        ("watchdog-abort-of-a-row-test", watchdog_log("SIGABRT", PHONE_WIDTH[1]), 0, known),
-        ("watchdog-abort-sig-6-of-a-row-test", watchdog_log("ABORT SIG 6", PHONE_WIDTH[1]), 0, known),
-        ("watchdog-line-of-another-test", watchdog_log("SIGABRT", PHONE_WIDTH[1] + "_2"), 1,
+        ("watchdog-abort-of-a-row-test", watchdog_log("SIGABRT", WATCHDOG_ROW_TEST[1]), 0, known),
+        ("watchdog-abort-sig-6-of-a-row-test", watchdog_log("ABORT SIG 6", WATCHDOG_ROW_TEST[1]), 0, known),
+        ("watchdog-line-of-another-test", watchdog_log("SIGABRT", WATCHDOG_ROW_TEST[1] + "_2"), 1,
          r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
         ("watchdog-not-armed", watchdog_log("SIGABRT", NOT_ARMED), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
         ("abort-without-watchdog-line", watchdog_log("SIGABRT", ""), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
         # A watchdog line quoted inside another line is that line's text, not the watchdog's.
-        ("watchdog-line-quoted-mid-line", watchdog_log("SIGABRT", PHONE_WIDTH[1]).replace(
-            watchdog_line(PHONE_WIDTH[1]), f'expected the child to print "{watchdog_line(PHONE_WIDTH[1])}" but it did not'), 1,
+        ("watchdog-line-quoted-mid-line", watchdog_log("SIGABRT", WATCHDOG_ROW_TEST[1]).replace(
+            watchdog_line(WATCHDOG_ROW_TEST[1]), f'expected the child to print "{watchdog_line(WATCHDOG_ROW_TEST[1])}" but it did not'), 1,
          r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
-        ("watchdog-line-under-a-segv", watchdog_log("SIGSEGV", PHONE_WIDTH[1]), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGSEGV: " + re.escape(unit) + "$"),
+        ("watchdog-line-under-a-segv", watchdog_log("SIGSEGV", WATCHDOG_ROW_TEST[1]), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGSEGV: " + re.escape(unit) + "$"),
         # A TIMEOUT of a holon-gpui test means the watchdog did not end it: the row no longer accepts it.
         ("timeout-of-a-watchdog-row-test", watchdog_log("TIMEOUT", ""), 1, r"^PRIMARY: \[novel\] .* @ nextest: TIMEOUT: " + re.escape(unit) + "$"),
     ]
 
 
 def retried_log(tries, short, body_of):
-    """A captured run of the phone-width row's test that fails every one of `tries` tries as `TRY t <short>`, try t printing `body_of(t)`."""
-    unit = " ".join(PHONE_WIDTH)
+    """A captured run of the test WATCHDOG_ROW_TEST that fails every one of `tries` tries as `TRY t <short>`, try t printing `body_of(t)`."""
+    unit = " ".join(WATCHDOG_ROW_TEST)
     lines = ["    Starting 1 tests across 1 binary"]
     for t in range(1, tries + 1):
         if t > 1:
@@ -1423,8 +1424,8 @@ def retried_log(tries, short, body_of):
 
 def retry_examples():
     """Every retry shape where a fact of an earlier try (watchdog line, panic, `Error: ` line) would explain the last try: it does not."""
-    binary, name = PHONE_WIDTH
-    unit = " ".join(PHONE_WIDTH)
+    binary, name = WATCHDOG_ROW_TEST
+    unit = " ".join(WATCHDOG_ROW_TEST)
 
     def novel(sig):
         return r"\[novel\] .* @ nextest: " + re.escape(sig) + "$"
