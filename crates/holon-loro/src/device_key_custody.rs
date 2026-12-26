@@ -400,6 +400,11 @@ pub mod testing {
             };
         }
 
+        /// Every load waits until [`Self::clear_faults`]; the entries stay.
+        pub fn block(&self) {
+            self.faults.lock().unwrap().blocked = true;
+        }
+
         /// Ends every fault and releases every waiting load.
         pub fn clear_faults(&self) {
             *self.faults.lock().unwrap() = Faults::default();

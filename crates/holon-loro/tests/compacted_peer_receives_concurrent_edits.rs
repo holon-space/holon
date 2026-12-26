@@ -371,7 +371,8 @@ impl Peer {
         })
     }
 
-    /// Quit and relaunch, twice: checkpoint, then a fresh store over the same dir.
+    /// Quit and relaunch, twice: checkpoint, then a fresh store over the same
+    /// dir.
     #[tracing::instrument(name = "restart_peer", skip_all, fields(id = self.id))]
     async fn restart(&mut self, roster: &SharedRoster) -> Result<()> {
         self.advertiser.drop_share(ROOT_CONTAINER_ID).await?;

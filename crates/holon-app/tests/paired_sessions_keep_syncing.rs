@@ -1,0 +1,358 @@
+//! Two paired devices, each a real session over its own vault, exchange their
+//! edits from the start of the session to its stop, without a harness round.
+//!
+//! Fixed scripts, not drawn: what they add is the wiring of the engine into the
+//! session. The drawn orders of edits, stops and kills run one layer below, in
+//! `holon-loro-wiring/tests/paired_sync_engine.rs`.
+//!
+//! @pbt kind harness
+//! @pbt covers paired-sessions-keep-syncing — edits reach the page files of
+//! both sessions after a boot, and after a restart on the stored port
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use holon_api::EntityName;
+use holon_api::OpOrigin;
+use holon_api::Value;
+use holon_api::lifecycle::SessionShutdown;
+use holon_conditions::ConditionBus;
+use holon_conditions::ConditionKind;
+use holon_core::storage::types::StorageEntity;
+use holon_frontend::config::HolonConfig;
+use holon_frontend::config::SessionConfig;
+use holon_frontend::config::VaultConfig;
+use holon_loro::LoroDocumentStore;
+use holon_loro::container_registry::ROOT_CONTAINER_ID;
+use holon_loro::device_key_custody::testing::shared_store;
+use holon_loro::fleet_roster::DeviceKey;
+use holon_loro::fleet_roster::DeviceList;
+use holon_loro::share_identity::IdentitySlot;
+
+const PAGE_ORG: &str = "* Paired page\n:PROPERTIES:\n:ID: paired-page\n:END:\n";
+const BUDGET: Duration = Duration::from_secs(60);
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = tokio::time::Instant::now() + BUDGET;
+    while !done() {
+        assert!(tokio::time::Instant::now() < end, "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+struct Session {
+    engine: Arc<holon::api::BackendEngine>,
+    injector: fluxdi::Injector,
+    _session: Arc<holon_frontend::FrontendSession>,
+}
+
+impl Session {
+    async fn op(&self, name: &str, params: &[(&str, &str)]) -> Option<Value> {
+        self.entity_op("block", name, params).await
+    }
+
+    async fn entity_op(&self, entity: &str, name: &str, params: &[(&str, &str)]) -> Option<Value> {
+        let params: StorageEntity = params
+            .iter()
+            .map(|(k, v)| ((*k).into(), Value::String((*v).into())))
+            .collect();
+        self.engine
+            .execute_operation(&EntityName::new(entity), name, params, OpOrigin::User)
+            .await
+            .unwrap_or_else(|e| panic!("{entity}.{name}: {e:#}"))
+            .response
+    }
+
+    async fn write(&self, id: &str, text: &str) {
+        let id = format!("block:{id}");
+        self.op(
+            "create",
+            &[
+                ("id", &id),
+                ("parent_id", "block:paired-page"),
+                ("content", text),
+            ],
+        )
+        .await;
+    }
+
+    async fn rewrite(&self, id: &str, text: &str) {
+        let id = format!("block:{id}");
+        self.op(
+            "set_field",
+            &[("id", &id), ("field", "content"), ("value", text)],
+        )
+        .await;
+    }
+
+    fn registered(&self) -> Vec<String> {
+        self.injector.resolve::<SessionShutdown>().registered()
+    }
+
+    fn store(&self) -> LoroDocumentStore {
+        (*self.injector.resolve::<LoroDocumentStore>()).clone()
+    }
+
+    async fn key(&self) -> DeviceKey {
+        let slot = self.injector.resolve::<Arc<IdentitySlot>>();
+        DeviceKey(slot.loaded().await.expect("the device key").public())
+    }
+
+    fn has_key(&self) -> bool {
+        let slot = self.injector.resolve::<Arc<IdentitySlot>>();
+        slot.ready().is_some()
+    }
+
+    async fn offers_rounds(&self) -> bool {
+        let slot = self.injector.resolve::<Arc<IdentitySlot>>();
+        let identity = slot.ready().expect("the device key");
+        identity.advertiser().is_active(ROOT_CONTAINER_ID).await
+    }
+
+    fn raised(&self) -> Vec<String> {
+        self.injector
+            .resolve::<Arc<ConditionBus>>()
+            .subscribe()
+            .current
+            .iter()
+            .map(|c| c.condition_key().kind.to_string())
+            .collect()
+    }
+
+    async fn stop(self) {
+        holon_app::shutdown_session(&self.injector)
+            .await
+            .expect("the session stops");
+        assert_eq!(self.registered(), Vec::<String>::new());
+    }
+}
+
+struct Device {
+    vault: tempfile::TempDir,
+    state: tempfile::TempDir,
+}
+
+impl Device {
+    fn new() -> Self {
+        Self {
+            vault: tempfile::tempdir().expect("create the vault dir"),
+            state: tempfile::tempdir().expect("create the state dir"),
+        }
+    }
+
+    fn crdt_dir(&self) -> PathBuf {
+        self.vault.path().join(".loro")
+    }
+
+    fn keychain(&self) -> Arc<holon_loro::device_key_custody::testing::FaultKeychainStore> {
+        shared_store(&self.state.path().to_string_lossy())
+    }
+
+    async fn boot(&self) -> Session {
+        let holon_config = HolonConfig {
+            db_path: Some(self.state.path().join("holon.db")),
+            vault: VaultConfig {
+                root: Some(self.vault.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let (session, engine, injector) = crate::isolated_boot::new_from_config_with_di(
+            holon_config,
+            SessionConfig::new(
+                holon_api::UiInfo::permissive(),
+                Arc::new(holon_api::SystemClock),
+            ),
+            self.state.path().to_path_buf(),
+            HashSet::new(),
+            Arc::new(ConditionBus::new()),
+            |injector| {
+                holon::testing::database_stuck_guard::report_database_stuck_in(injector);
+                Ok(())
+            },
+            |injector| injector.clone(),
+        )
+        .await
+        .expect("the shared wiring boots a session");
+        Session {
+            engine,
+            injector,
+            _session: session,
+        }
+    }
+
+    /// The text of every page file of the vault.
+    fn pages(&self) -> String {
+        fn collect(dir: &Path, into: &mut String) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .expect("read a folder of the vault")
+                .map(|e| e.expect("a folder entry").path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    collect(&path, into);
+                } else if path.extension().is_some_and(|e| e == "org") {
+                    // A save swaps the file, so it can be gone for a moment.
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        into.push_str(&text);
+                    }
+                }
+            }
+        }
+        let mut text = String::new();
+        collect(self.vault.path(), &mut text);
+        text
+    }
+
+    /// The file `paired-peers.json`: this device's port and its peers.
+    fn peers(&self) -> Option<serde_json::Value> {
+        let bytes = std::fs::read(self.crdt_dir().join("paired-peers.json")).ok()?;
+        Some(serde_json::from_slice(&bytes).expect("the peer addresses parse"))
+    }
+
+    fn port(&self) -> Option<u64> {
+        self.peers()?["port"].as_u64()
+    }
+
+    async fn shows(&self, text: &str) {
+        until(&format!("`{text}` in a page file"), || {
+            self.pages().contains(text)
+        })
+        .await;
+    }
+}
+
+/// Two devices that hold one store and list each other. No session runs, and
+/// neither knows an address of the other. The pairing ops do not write the
+/// lists, so this does.
+async fn paired() -> (Device, Device, DeviceKey) {
+    let (owner, joiner) = (Device::new(), Device::new());
+    std::fs::write(owner.vault.path().join("page.org"), PAGE_ORG).expect("write the page");
+    let (o, j) = (owner.boot().await, joiner.boot().await);
+    let (owner_key, joiner_key) = (o.key().await, j.key().await);
+    let lists = [&owner, &joiner].map(|d| DeviceList::open(&d.crdt_dir()).expect("the list"));
+    lists[0].enroll(joiner_key, 0).expect("list the joiner");
+
+    owner.shows("paired-page").await;
+    assert!(!o.offers_rounds().await && owner.peers().is_none());
+    let offer = o
+        .entity_op("device", "pair_offer", &[("capability", "write")])
+        .await
+        .expect("the offer has a response");
+    let offer: serde_json::Value =
+        serde_json::from_str(offer.as_string().expect("a text")).expect("the offer is JSON");
+    let invite = offer["invite"].as_str().expect("the offer has an invite");
+    j.entity_op("device", "pair_with_owner", &[("invite", invite)])
+        .await;
+    lists[1].enroll(owner_key, 0).expect("list the owner");
+    for (s, peer) in [(&o, joiner_key), (&j, owner_key)] {
+        let versions = s.store().peer_versions().expect("the ledger");
+        versions.enroll(peer).expect("a ledger row of the peer");
+    }
+    joiner.shows("paired-page").await;
+    j.stop().await;
+    o.stop().await;
+    (owner, joiner, owner_key)
+}
+
+/// Boots both sessions of a pair. Only `joiner` is told an address, so the
+/// owner reaches it by the round that the joiner's boot starts.
+async fn boot_pair(owner: &Device, joiner: &Device, owner_key: DeviceKey) -> (Session, Session) {
+    let o = owner.boot().await;
+    until("the owner stores its port", || owner.port().is_some()).await;
+    let port = owner.port().expect("a port");
+    let address = serde_json::json!({
+        "port": null,
+        "peers": [{"id": owner_key, "addrs": [{"Ip": format!("127.0.0.1:{port}")}]}],
+    });
+    std::fs::write(
+        joiner.crdt_dir().join("paired-peers.json"),
+        address.to_string(),
+    )
+    .expect("write the owner's address");
+    let j = joiner.boot().await;
+    (o, j)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paired_sessions_exchange_edits_from_boot_to_stop() {
+    let (owner, joiner, owner_key) = paired().await;
+    let (o, j) = boot_pair(&owner, &joiner, owner_key).await;
+
+    o.write("by-owner", "text of the owner").await;
+    joiner.shows("text of the owner").await;
+    j.write("by-joiner", "text of the joiner").await;
+    owner.shows("text of the joiner").await;
+
+    // The stopped session serves nothing: the other one says so.
+    let port = owner.port();
+    o.stop().await;
+    j.rewrite("by-owner", "changed while the owner is away")
+        .await;
+    until("the notice of the device that is away", || {
+        j.raised()
+            .iter()
+            .any(|k| k == ConditionKind::PEER_UNREACHABLE)
+    })
+    .await;
+
+    // The boot does not wait for the keychain, and neither does a stop.
+    owner.keychain().block();
+    let o = owner.boot().await;
+    assert!(!o.has_key(), "the boot waited for the keychain");
+    assert!(!owner.pages().contains("changed while"));
+    owner.keychain().clear_faults();
+    owner.shows("changed while the owner is away").await;
+    until("the notice goes", || {
+        !j.raised()
+            .iter()
+            .any(|k| k == ConditionKind::PEER_UNREACHABLE)
+    })
+    .await;
+    assert_eq!(owner.port(), port, "the owner left its port");
+    j.rewrite("by-owner", "changed after the restart").await;
+    owner.shows("changed after the restart").await;
+
+    j.stop().await;
+    o.stop().await;
+    assert_eq!(owner.pages(), joiner.pages());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_does_not_wait_for_the_keychain() {
+    let (owner, _joiner, _) = paired().await;
+    owner.keychain().block();
+    let o = owner.boot().await;
+    assert!(!o.has_key(), "the boot waited for the keychain");
+    let stopped = holon_app::shutdown_session(&o.injector).await;
+    owner.keychain().clear_faults();
+    stopped.expect("the session stops while the keychain waits");
+}
+
+/// A store that was paired before the device list existed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_without_a_device_list_is_disclosed_and_the_session_runs() {
+    let (_owner, joiner, _) = paired().await;
+    std::fs::remove_file(joiner.crdt_dir().join(holon_loro::fleet_roster::FILE_NAME))
+        .expect("remove the list");
+    let j = joiner.boot().await;
+    until("the notice names the remedy", || {
+        j.injector
+            .resolve::<Arc<ConditionBus>>()
+            .subscribe()
+            .current
+            .iter()
+            .any(|c| {
+                c.subject == ROOT_CONTAINER_ID
+                    && matches!(&c.reason, ConditionKind::PairedSyncNotStarted { cause }
+                        if cause.contains("pair this device again"))
+            })
+    })
+    .await;
+    j.write("still-works", "an own edit").await;
+    joiner.shows("an own edit").await;
+    j.stop().await;
+}
