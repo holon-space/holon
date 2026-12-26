@@ -58,6 +58,7 @@ use holon_frontend::user_driver::UserDriver;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
+use holon_gpui::window_key_bindings;
 use holon_integration_tests::pbt::window_slice::seed::UNDO_EDIT_CONTENT;
 use holon_integration_tests::pbt::window_slice::seed::graft_undo_blur_pair;
 use holon_integration_tests::test_environment::TestEnvironment;
@@ -528,7 +529,6 @@ fn undo_a_fold_and_the_letter_before_it(rig: &Rig) {
     let Rig {
         app,
         env,
-        engine,
         bounds,
         driver,
         edit_id,
@@ -539,8 +539,6 @@ fn undo_a_fold_and_the_letter_before_it(rig: &Rig) {
     let row = EntityUri::block(edit_id).to_string();
     let child_id = format!("{edit_id}-child");
     let child = EntityUri::block(&child_id).to_string();
-    let root_id = holon_api::root_layout_block_uri();
-    let root_tree = engine.snapshot_reactive(&root_id);
 
     futures::executor::block_on(env.create_block(&child_id, &row, "gamma four"))
         .expect("a child, so that the row has a fold mark");
@@ -577,20 +575,15 @@ fn undo_a_fold_and_the_letter_before_it(rig: &Rig) {
     settle_frame(app, bounds, env, SETTLE_DEADLINE);
     shows("q", true, "the click on the fold mark");
 
-    let command = if cfg!(target_os = "macos") {
-        Key::Cmd
-    } else {
-        Key::Ctrl
-    };
+    let undo = window_key_bindings()
+        .into_iter()
+        .find(|row| row.action == "undo")
+        .expect("the window binds undo")
+        .chord;
+    let (modifier, key) = undo.rsplit_once('-').expect("a chord with a modifier");
     for (letter, after) in [("q", "undo 1"), ("", "undo 2")] {
-        futures::executor::block_on(driver.send_key_chord(
-            &root_id,
-            &root_tree,
-            &edit_target,
-            &KeyChord::new(&[command.clone(), Key::Char('z')]),
-            Default::default(),
-        ))
-        .expect("the undo chord reaches the window");
+        futures::executor::block_on(driver.send_raw_keystroke(key, &[modifier]))
+            .expect("the undo chord reaches the window");
         settle_frame(app, bounds, env, SETTLE_DEADLINE);
         shows(letter, false, after);
     }
