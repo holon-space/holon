@@ -152,8 +152,9 @@ pub fn net() -> NetDef {
             )
             .reads(ENROLLED)
             .fact(SYNCED)
-            // One attempt per input; `Pause` makes the next input.
-            .retry(Duration::ZERO, 1),
+            // One attempt per input, so the backoff never runs; `Pause` makes
+            // the next input.
+            .retry(FIRST_PAUSE, 1),
         )
         .transition(
             TransitionDef::new(
@@ -177,7 +178,7 @@ pub fn net() -> NetDef {
             // No fact: a round that ended during the pause withholds it.
             .inhibits(Place::running(ROUND).as_str())
             .produces(PAUSED)
-            .retry(Duration::ZERO, 1),
+            .retry(FIRST_PAUSE, 1),
         )
         .transition(TransitionDef::new(
             SERVE,
