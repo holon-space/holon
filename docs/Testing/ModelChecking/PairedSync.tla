@@ -106,7 +106,8 @@ Use(field, max) ==
 NewRow == IF Design \in {"noledger", "reachedonly"} THEN NoRow
           ELSE [on |-> TRUE, v |-> Zero]
 
-\* Modelling choice: proposed, no code yet. A list record, its ledger row and
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:enroll
+\* A list record, its ledger row and
 \* the token in Enrolled are one step.
 Enroll(d, p) ==
     /\ phase[d] = "running"
@@ -117,7 +118,8 @@ Enroll(d, p) ==
     /\ ledger' = [ledger EXCEPT ![d][p] = NewRow]
     /\ UNCHANGED <<have, cut, swap, staged, phase, net, up, budget>>
 
-\* Modelling choice: proposed, no code yet. The receiver puts Swapping and
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:swap_begun
+\* The receiver puts Swapping and
 \* gets the owner's document of this moment.
 SwapBegin(d) ==
     /\ swap[d] = "unpaired"
@@ -127,7 +129,8 @@ SwapBegin(d) ==
     /\ staged' = [staged EXCEPT ![d] = have[Owner]]
     /\ UNCHANGED <<have, cut, ledger, list, phase, net, up, budget>>
 
-\* Modelling choice: proposed, no code yet. The staged store replaces the
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:swap_ended
+\* The staged store replaces the
 \* document; after a restart the re-import does it, because the marker is set.
 SwapEnd(d) ==
     /\ swap[d] = "swapping"
@@ -150,7 +153,8 @@ Edit(d) ==
     /\ UNCHANGED <<cut, ledger, list, swap, staged, phase, seq, resume,
                    synced, flight, mark, last, up>>
 
-\* Modelling choice: proposed, no code yet. The debounced local-commit adapter.
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:follow_local_commits
+\* The debounced local-commit adapter.
 LocalCommit(d) ==
     /\ phase[d] = "running"
     /\ pending[d]
@@ -158,7 +162,8 @@ LocalCommit(d) ==
     /\ seq' = [seq EXCEPT ![d] = @ + 1]
     /\ UNCHANGED <<disk, phase, resume, synced, flight, mark, last, up, budget>>
 
-\* Modelling choice: proposed, no code yet. The app comes to the front.
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:resumed
+\* The app comes to the front.
 Resume(d) ==
     /\ phase[d] = "running"
     /\ Use("events", MaxEvents)
@@ -178,7 +183,8 @@ Bind(d, p) ==
          /\ mark[d][p].seq = seq[d]
          /\ (Design = "noresume" \/ mark[d][p].resume = resume[d]))
 
-\* Modelling choice: proposed, no code yet. Round fires; the effect takes the
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:net
+\* Round fires; the effect takes the
 \* document of this moment.
 RoundStart(d, p) ==
     /\ phase[d] = "running"
@@ -207,7 +213,8 @@ Import(d, v) ==
     /\ seq' = IF Design = "echo" /\ ~Leq(v, have[d])
                 THEN [seq EXCEPT ![d] = @ + 1] ELSE seq
 
-\* Modelling choice: proposed, no code yet. p imports what d sent and answers
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:serve
+\* p imports what d sent and answers
 \* with its own document; p does not yet know that the answer arrives. So p
 \* clears its mark for d but puts no Synced: an input whose round failed fires
 \* again.
@@ -226,7 +233,8 @@ Serve(d, p) ==
                    [] OTHER -> synced
     /\ UNCHANGED <<cut, list, swap, staged, phase, pending, resume, up, budget>>
 
-\* Modelling choice: proposed, no code yet. The dialer imports the answer and
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:round
+\* The dialer imports the answer and
 \* puts the fact Synced with the inputs that the round took.
 RoundOk(d, p) ==
     /\ flight[d][p].at = "reply"
@@ -252,14 +260,16 @@ Fails(d, p, kind) ==
                              resume |-> flight[d][p].resume]]
               /\ UNCHANGED synced
 
-\* Modelling choice: proposed, no code yet. The peer or its answer is lost.
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:round
+\* The peer or its answer is lost.
 RoundUnreachable(d, p) ==
     /\ flight[d][p].at # "idle"
     /\ ~Serves(p, d)
     /\ Fails(d, p, "unreachable")
     /\ UNCHANGED <<disk, phase, pending, seq, resume, up, budget>>
 
-\* Modelling choice: proposed, no code yet. The store of the peer refuses.
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:round
+\* The store of the peer refuses.
 RoundRefused(d, p) ==
     /\ flight[d][p].at = "sent"
     /\ Serves(p, d)
@@ -292,7 +302,8 @@ Cut(d) ==
 
 InFlight(d) == {p \in Devices : flight[d][p].at # "idle"}
 
-\* Modelling choice: proposed, no code yet. From here no round starts and none
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:stop
+\* From here no round starts and none
 \* is served.
 Stop(d) ==
     /\ phase[d] = "running"
@@ -309,7 +320,8 @@ Forget(d) ==
     /\ mark' = [mark EXCEPT ![d] = [p \in Devices |-> NoMark]]
     /\ last' = [last EXCEPT ![d] = [p \in Devices |-> FALSE]]
 
-\* Modelling choice: proposed, no code yet. The stop returns after its rounds.
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:drive
+\* The stop returns after its rounds.
 Stopped(d) ==
     /\ phase[d] = "stopping"
     /\ Design = "stopleak" \/ InFlight(d) = {}
@@ -326,7 +338,8 @@ Kill(d) ==
     /\ Forget(d)
     /\ UNCHANGED <<disk, up>>
 
-\* Modelling choice: proposed, no code yet. Boot puts Enrolled from the list
+\* Models: crates/holon-loro-wiring/src/paired_sync_net.rs:start
+\* Boot puts Enrolled from the list
 \* and Swapping from the marker.
 Restart(d) ==
     /\ phase[d] = "stopped"

@@ -149,6 +149,7 @@ pub enum ClearingEvent {
     GoHome,
     MountFileSwap,
     PostWriteCommand,
+    PairedRound,
 }
 
 /// The named moment that clears a condition.
@@ -798,6 +799,15 @@ const SYNC_PROTOCOL_MISMATCH: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const PEER_UNREACHABLE: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Paired device not reached",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::NextSuccessOf(ClearingEvent::PairedRound),
+    &[],
+);
+
 const SHARE_WAITING_ON_KEYCHAIN: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Share waiting on the keychain",
@@ -1312,6 +1322,7 @@ impl ConditionKind {
             Self::BearerTicketEnrollment { .. } => BEARER_TICKET_ENROLLMENT,
             Self::PeerUpdateRefused { .. } => PEER_UPDATE_REFUSED,
             Self::SyncProtocolMismatch { .. } => SYNC_PROTOCOL_MISMATCH,
+            Self::PeerUnreachable { .. } => PEER_UNREACHABLE,
             Self::OwnerRecoveryCodeNotShown => OWNER_RECOVERY_CODE_NOT_SHOWN,
             Self::ShareWaitingOnKeychain => SHARE_WAITING_ON_KEYCHAIN,
             Self::NestedShareLoaded { .. } => NESTED_SHARE_LOADED,

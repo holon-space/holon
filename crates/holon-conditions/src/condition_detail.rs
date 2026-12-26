@@ -480,6 +480,25 @@ impl ConditionKind {
                  both devices to the same version"
             )),
 
+            Self::PeerUnreachable {
+                container,
+                last_success_ms,
+            } => {
+                let last = match last_success_ms {
+                    Some(ms) => {
+                        let at = chrono::DateTime::from_timestamp_millis(*ms)
+                            .expect("the clock gives a time in chrono's range");
+                        format!("last synced {}", at.format("%Y-%m-%d %H:%M UTC"))
+                    }
+                    None => "not synced since Holon started".to_string(),
+                };
+                ConditionDetail::prose(format!(
+                    "paired device {subject} was not reached, so changes in {container} wait on \
+                     both devices ({last}). Holon tries again at the next edit or when the app \
+                     comes to the front"
+                ))
+            }
+
             // Says what is and is not at risk, because "no recovery code"
             // reads as "my data is one keychain away from gone" and that is
             // not what happened.
