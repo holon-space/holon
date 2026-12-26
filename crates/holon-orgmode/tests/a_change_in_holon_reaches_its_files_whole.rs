@@ -9464,6 +9464,37 @@ fn a_corrected_file_is_equal_to_the_store_and_keeps_each_line() {
     });
 }
 
+/// The end of a share asks the watch loop which page has a held file. Without
+/// a loop the answer is an error, never "not held". One question to each state
+/// of the loop, so not a PBT.
+#[test]
+fn the_watch_loop_answers_which_page_has_a_held_file() {
+    use holon_filesystem::ShareFileHolds;
+    on_a_fresh_rig_running(|errors| async move {
+        let page = EntityUri::block("notes");
+        let no_loop = OrgSyncIdleSignal::new().hold_of(&page).await;
+        assert!(no_loop.is_err(), "{no_loop:?}");
+
+        let vault = Vault::boot(&errors).await;
+        let holds = vault._injector.resolve::<dyn ShareFileHolds>();
+        let files = vault.files();
+        let refused = vault.save_unreadable(0).await;
+        vault.settle().await;
+        for (page, file) in &files {
+            let hold = holds.hold_of(page).await.unwrap();
+            assert_eq!(hold.is_some(), *file == refused, "{page}: {hold:?}");
+        }
+        vault.save_on_disk(&refused, str::to_string, None).await;
+        vault.settle().await;
+        for page in files.keys() {
+            assert_eq!(holds.hold_of(page).await.unwrap(), None, "{page}");
+        }
+        stop(&vault).await;
+        let ended = holds.hold_of(&page).await;
+        assert!(ended.is_err(), "{ended:?}");
+    });
+}
+
 /// A file that Holon refuses, from the refusal to its end: the file differs,
 /// the user corrects it, and file and store are equal in the same session, and
 /// again in a session that starts on the refused file. The two files that Holon
