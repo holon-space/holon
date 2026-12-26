@@ -337,9 +337,11 @@ fn raw_map(map: &loro::LoroMap) -> BTreeMap<String, RawValue> {
 }
 
 fn raw_line(tree: &loro::LoroTree, node: TreeID) -> RawLine {
+    let mut meta = raw_map(&tree.get_meta(node).unwrap());
+    meta.remove(crate::loro_backend::STABLE_ID);
     RawLine {
         id: read_stable_id(tree, node).expect("a settled line has an id"),
-        meta: raw_map(&tree.get_meta(node).unwrap()),
+        meta,
         children: raw_children(tree, tree.children(node).unwrap_or_default()),
     }
 }
@@ -370,6 +372,23 @@ impl RawLine {
         }
     }
 
+    /// A line whose id an earlier line has gets a new one: two roots of a share
+    /// can be the same line, made again on two devices.
+    fn with_ids_once(mut self, seen: &mut HashSet<String>) -> Self {
+        let mut level = vec![&mut self];
+        while !level.is_empty() {
+            let mut below = Vec::new();
+            for line in level {
+                if !seen.insert(line.id.clone()) {
+                    line.id = NEW_ID.into();
+                }
+                below.extend(line.children.iter_mut());
+            }
+            level = below;
+        }
+        self
+    }
+
     fn without_share_mark(mut self) -> Self {
         if let Some(RawValue::Map(_, properties)) = self.meta.get_mut("properties_map") {
             properties.remove(SHARED_TREE_ID_PROPERTY);
@@ -383,6 +402,9 @@ impl RawLine {
     }
 }
 
+/// Stands for an id that the end of a share makes.
+const NEW_ID: &str = "a new id";
+
 pub(super) fn lines_of(forest: &[RawLine]) -> Vec<&RawLine> {
     let mut out = Vec::new();
     forest.iter().for_each(|root| root.walk(&mut out));
@@ -390,15 +412,15 @@ pub(super) fn lines_of(forest: &[RawLine]) -> Vec<&RawLine> {
 }
 
 /// `forest` with the line `id` replaced by `page`.
-fn with_page_at(forest: Vec<RawLine>, id: &str, page: &RawLine) -> Vec<RawLine> {
+fn with_page_at(forest: Vec<RawLine>, id: &str, page: Option<&RawLine>) -> Vec<RawLine> {
     forest
         .into_iter()
-        .map(|mut line| {
+        .filter_map(|mut line| {
             if line.id == id {
-                return page.clone();
+                return page.cloned();
             }
             line.children = with_page_at(line.children, id, page);
-            line
+            Some(line)
         })
         .collect()
 }
@@ -1011,12 +1033,25 @@ impl Tally {
 
 /// The page as the main document must hold it after the end: the lines the
 /// share holds now, without the share's mark, where the mount stands now.
-fn forest_after_the_end(share: &OwnedShare, main: Vec<RawLine>) -> (RawLine, Vec<RawLine>) {
-    let mut held = raw_forest(&share.shared_doc(&share.owner));
-    assert_eq!(held.len(), 1, "a share has one root");
-    let page = held.remove(0).without_share_mark();
-    let after = with_page_at(main, &share.mount, &page);
+fn forest_after_the_end(share: &OwnedShare, main: Vec<RawLine>) -> (Option<RawLine>, Vec<RawLine>) {
+    let mut held = raw_forest(&share.shared_doc(&share.owner)).into_iter();
+    let page = held.next().map(|mut page| {
+        page.children.extend(held);
+        page.without_share_mark().with_ids_once(&mut HashSet::new())
+    });
+    let after = with_page_at(main, &share.mount, page.as_ref());
     (page, after)
+}
+
+/// `forest` with `NEW_ID` in the place of each id that is not `known`.
+fn with_new_ids_named(mut forest: Vec<RawLine>, known: &HashSet<String>) -> Vec<RawLine> {
+    for line in &mut forest {
+        if !known.contains(&line.id) {
+            line.id = NEW_ID.into();
+        }
+        line.children = with_new_ids_named(std::mem::take(&mut line.children), known);
+    }
+    forest
 }
 
 fn first_difference(want: &[RawLine], got: &[RawLine]) -> Option<String> {
@@ -1067,6 +1102,17 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
             .await
             .map_err(|e| format!("project the edits beside the page: {e}"))?;
     }
+    let main = raw_forest(&share.owner.global_doc().await.unwrap());
+    let (page, _) = forest_after_the_end(&share, main.clone());
+    let page = page.expect("no edit of this property deletes the root");
+    tally.count_page(&life.page, &raw_forest(&share.shared_doc(&share.owner)));
+    tally.count_late_rows(&page, &main, &share.sql.rows.lock().unwrap());
+    end_keeps_the_page(share, &life.page.kind).await
+}
+
+/// Ends the share: every line that it holds is in the main document then, the
+/// rows say the same, and the page can be shared again.
+async fn end_keeps_the_page(share: OwnedShare, kind: &SharedKind) -> CaseResult {
     let main_doc = share.owner.global_doc().await.map_err(|e| e.to_string())?;
     let main = raw_forest(&main_doc);
     let (page, want) = forest_after_the_end(&share, main.clone());
@@ -1080,8 +1126,7 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
             ));
         }
     }
-    tally.count_page(&life.page, &raw_forest(&share.shared_doc(&share.owner)));
-    tally.count_late_rows(&page, &main, &share.sql.rows.lock().unwrap());
+    let known: HashSet<String> = lines_of(&want).iter().map(|l| l.id.clone()).collect();
     let notices_before = share.owner.degraded_bus().current();
 
     share
@@ -1092,15 +1137,19 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
 
     let got = raw_forest(&main_doc);
     let kept: HashSet<&str> = lines_of(&got).iter().map(|l| l.id.as_str()).collect();
-    let lost: Vec<&str> = lines_of(std::slice::from_ref(&page))
+    if kept.len() != lines_of(&got).len() {
+        return Err("two lines of the main document have the same id".into());
+    }
+    let lost: Vec<&str> = lines_of(page.as_slice())
         .iter()
         .map(|l| l.id.as_str())
-        .filter(|id| !kept.contains(id))
+        .filter(|id| *id != NEW_ID && !kept.contains(id))
         .collect();
     if !lost.is_empty() {
         return Err(format!("lines {lost:?} are in no document"));
     }
-    if let Some(difference) = first_difference(&want, &got) {
+    let named = with_new_ids_named(got.clone(), &known);
+    if let Some(difference) = first_difference(&want, &named) {
         return Err(difference);
     }
 
@@ -1115,7 +1164,7 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
     if let Some(misdrawn) = misdrawn(&got, &rows) {
         return Err(misdrawn);
     }
-    if matches!(life.page.kind, SharedKind::Block) && share.sql.get(&share.handle).is_some() {
+    if matches!(kind, SharedKind::Block) && share.sql.get(&share.handle).is_some() {
         return Err("the container of the block share still has a row".into());
     }
 
@@ -1132,11 +1181,13 @@ async fn keeps_the_page(life: SharedLife, tally: &Tally) -> CaseResult {
     if mounts {
         return Err("the main document still mounts the share".into());
     }
-    share
-        .owner
-        .share_subtree(&format!("block:{ROOT_LINE}"), Retention::None)
-        .await
-        .map_err(|e| format!("share the page again: {e:#}"))?;
+    if page.is_some() {
+        share
+            .owner
+            .share_subtree(&format!("block:{ROOT_LINE}"), Retention::None)
+            .await
+            .map_err(|e| format!("share the page again: {e:#}"))?;
+    }
     share.close().await;
     Ok(())
 }
@@ -1226,4 +1277,174 @@ fn an_owner_who_unshares_keeps_the_page() {
         })
         .unwrap();
     tally.assert_every_kind_was_drawn();
+}
+
+// ---- The roots of a share ----
+
+/// An act on a line that could give the share another root than its page.
+#[derive(Clone, Copy, Debug)]
+enum RootAct {
+    /// `move_block` to the top.
+    MoveToTop(Pick),
+    /// The field write of the parent, to the top.
+    ParentToTop(Pick),
+    /// Under one of the lines, which can be a line below the moved one.
+    MoveUnder(Pick, Pick),
+    AddAtTop,
+    Delete(Pick),
+    /// A batch deletes the line and fails, so Holon takes the batch back.
+    DeleteTakenBack(Pick),
+}
+
+fn root_act() -> impl Strategy<Value = RootAct> {
+    let line = || prop_oneof![Just(Pick(0)), drawn_pick()];
+    prop_oneof![
+        1 => line().prop_map(RootAct::MoveToTop),
+        1 => line().prop_map(RootAct::ParentToTop),
+        1 => (line(), drawn_pick()).prop_map(|(a, b)| RootAct::MoveUnder(a, b)),
+        1 => Just(RootAct::AddAtTop),
+        1 => line().prop_map(RootAct::Delete),
+        6 => line().prop_map(RootAct::DeleteTakenBack),
+    ]
+}
+
+impl OwnedShare {
+    fn roots(&self, backend: &LoroShareBackend) -> Vec<TreeID> {
+        self.shared_doc(backend)
+            .with_read(|doc| Ok(doc.get_tree(crate::loro_backend::TREE_NAME).roots()))
+            .unwrap()
+    }
+
+    /// Runs `act` on one device, which can refuse it.
+    async fn act(&self, backend: &Arc<LoroShareBackend>, act: RootAct) {
+        use holon_core::batch_rollback::BatchRollback;
+        let forest = raw_forest(&self.shared_doc(backend));
+        let lines = lines_of(&forest);
+        if lines.is_empty() {
+            return;
+        }
+        let authority = authority_of(backend).await;
+        let uri = |pick: Pick| EntityUri::block(&pick.get::<&RawLine>(&lines).id);
+        let id = format!("top-{}", Uuid::new_v4());
+        let _refused_or_done = match act {
+            RootAct::MoveToTop(line) => {
+                authority
+                    .move_block(&uri(line), EntityUri::no_parent(), None)
+                    .await
+            }
+            RootAct::ParentToTop(line) => {
+                authority
+                    .update_parent_id(uri(line).as_str(), EntityUri::no_parent().to_string())
+                    .await
+            }
+            RootAct::MoveUnder(line, parent) => {
+                authority.move_block(&uri(line), uri(parent), None).await
+            }
+            RootAct::AddAtTop => authority
+                .create_block_with_properties(
+                    EntityUri::no_parent(),
+                    BlockContent::text("at the top"),
+                    Some(EntityUri::block(&id)),
+                    &HashMap::new(),
+                    &BlockEdges::default(),
+                )
+                .await
+                .map(drop),
+            RootAct::Delete(line) => authority.delete_block(uri(line).as_str()).await,
+            RootAct::DeleteTakenBack(line) => {
+                let ops = crate::LoroBlockOperations::new(
+                    backend.store.clone(),
+                    std::sync::Arc::new(holon_api::SystemClock),
+                )
+                .with_shared_trees(
+                    backend.manager.clone() as Arc<dyn crate::shared_tree::SharedTreeStore>
+                );
+                let batch = ops.open().await.unwrap();
+                let deleted = batch
+                    .id()
+                    .scope(authority.delete_block(uri(line).as_str()))
+                    .await;
+                batch.roll_back().await.expect("no share left in the batch");
+                deleted
+            }
+        };
+    }
+}
+
+/// Whatever both devices do to the lines at the same time, the end keeps the
+/// lines of every root that the share has then.
+#[test]
+#[serial_test::serial]
+fn an_owner_who_unshares_keeps_the_lines_of_every_root() {
+    type Round = (RootAct, Option<RootAct>);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ends = std::sync::Mutex::new(BTreeMap::<&str, usize>::new());
+    let run = |page: DrawnPage, rounds: Vec<Round>| -> CaseResult {
+        rt.block_on(async {
+            let share = OwnedShare::start(&page, true).await?;
+            let guest = share.guest.clone().expect("started with a guest");
+            let first = share.roots(&share.owner);
+            for (theirs, ours) in rounds {
+                share.act(&guest, theirs).await;
+                if let Some(ours) = ours {
+                    share.act(&share.owner, ours).await;
+                }
+                share.sync().await?;
+            }
+            let end = match share.roots(&share.owner).as_slice() {
+                [] => "no root",
+                [one] if *one == first[0] => "the shared root",
+                [_] => "the root made again",
+                _ => "two roots",
+            };
+            *ends.lock().unwrap().entry(end).or_default() += 1;
+            end_keeps_the_page(share, &page.kind)
+                .await
+                .map_err(|e| format!("{end}: {e}"))
+        })
+    };
+    let root = Pick(0);
+    let fixed: [Round; 3] = [
+        (RootAct::Delete(root), None),
+        (RootAct::DeleteTakenBack(root), None),
+        (
+            RootAct::DeleteTakenBack(root),
+            Some(RootAct::DeleteTakenBack(root)),
+        ),
+    ];
+    let text = |raw: &str| BlockContent::Text { raw: raw.into() };
+    for round in fixed {
+        let page = DrawnPage {
+            kind: SharedKind::Block,
+            root: plain_line(text("Recipes")),
+            lines: vec![plain_line(text("Eggs"))],
+            brothers_before: 1,
+            brothers_after: 1,
+            under_plain_block: false,
+        };
+        run(page, vec![round]).unwrap_or_else(|e| panic!("{round:?}: {e}"));
+    }
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 32,
+        failure_persistence: None,
+        ..Default::default()
+    });
+    let rounds = proptest::collection::vec((root_act(), proptest::option::of(root_act())), 1..4);
+    let page = prop_oneof![
+        1 => drawn_page(),
+        3 => drawn_page().prop_filter("a block share", |page| {
+            matches!(page.kind, SharedKind::Block)
+        }),
+    ];
+    runner
+        .run(&(page, rounds), |(page, rounds)| {
+            run(page, rounds).map_err(TestCaseError::fail)
+        })
+        .unwrap();
+    println!("ends: {:?}", ends.lock().unwrap());
+    assert_eq!(ends.lock().unwrap().len(), 4, "an end that never came");
 }
