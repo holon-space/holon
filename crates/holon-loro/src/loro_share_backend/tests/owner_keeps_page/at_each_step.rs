@@ -1,6 +1,9 @@
 //! The end of an owner's share, stopped before each of its steps while
 //! somebody uses the page, the device stops, or the step fails.
 
+use holon_core::block_ordering::BlockCreateRequest;
+use holon_core::cell_registry::EntityCellRegistry;
+
 use super::*;
 use crate::doc_lock::DocLock;
 use crate::doc_lock::DocumentClosed;
@@ -47,6 +50,8 @@ enum Before {
     /// asked the shares.
     WriteLooksUp,
     NewChildLooksUp,
+    /// The same for a file that names the line and is read again.
+    IngestLooksUp,
 }
 
 async fn within<T>(what: &str, wait: impl Future<Output = T>) -> std::result::Result<T, String> {
@@ -462,9 +467,21 @@ async fn began_before(page: DrawnPage, before: Before, tally: &Tally) -> CaseRes
         let main = case.main.doc();
         let lookup = arm_share_lookup(&main);
         let authority = authority_of(&case.share.owner).await;
+        let registry = registry_of(&case.share.owner).await;
         let write = tokio::spawn(async move {
             let line = EntityUri::block(WRITTEN);
             match before {
+                Before::IngestLooksUp => registry
+                    .create_entities(&[BlockCreateRequest {
+                        parent_id: EntityUri::block(ROOT_LINE),
+                        id: line,
+                        content: BlockContent::text(WORDS),
+                        properties: HashMap::new(),
+                        edges: BlockEdges::default(),
+                    }])
+                    .await
+                    .map(drop)
+                    .map_err(|e| format!("{e:#}")),
                 Before::NewChildLooksUp => authority
                     .create_block_with_properties(
                         line,
@@ -474,12 +491,12 @@ async fn began_before(page: DrawnPage, before: Before, tally: &Tally) -> CaseRes
                         &BlockEdges::default(),
                     )
                     .await
-                    .map(drop),
-                _ => {
-                    authority
-                        .update_block_marked(line.as_str(), LATE, &[])
-                        .await
-                }
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+                _ => authority
+                    .update_block_marked(line.as_str(), LATE, &[])
+                    .await
+                    .map_err(|e| e.to_string()),
             }
         });
         within("the lookup asks the shares", lookup.reached()).await?;
@@ -496,7 +513,7 @@ async fn began_before(page: DrawnPage, before: Before, tally: &Tally) -> CaseRes
         // The write found the share's document; the end can close it before
         // the write comes.
         if let Err(e) = &written
-            && !e.to_string().contains(&DocumentClosed.to_string())
+            && !e.contains(&DocumentClosed.to_string())
         {
             return Err(format!("the writer reads {e}"));
         }
@@ -508,7 +525,7 @@ async fn began_before(page: DrawnPage, before: Before, tally: &Tally) -> CaseRes
         if children != usize::from(new_child && written.is_ok()) {
             return Err(format!("{children} new children after {written:?}"));
         }
-        written.is_ok() && !new_child
+        written.is_ok() && before == Before::WriteLooksUp
     };
     tally.hit(&format!("{before:?}"));
     tally.hit(&format!("{before:?} accepted: {accepted}"));
@@ -798,6 +815,7 @@ fn the_page_has_one_home_when_the_end_meets_a_round_or_a_lookup() {
         Before::GuestRoundInFlight,
         Before::WriteLooksUp,
         Before::NewChildLooksUp,
+        Before::IngestLooksUp,
     ] {
         on_drawn_pages(&format!("{before:?}"), |page| {
             began_before(page, before, &tally)
