@@ -230,9 +230,13 @@ fn lines_of(log: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Longer than all runs of a case take on a busy machine, so a run that still
+/// goes after it is a fault.
+const AT_REST_WAITS: Duration = Duration::from_secs(30);
+
 /// Asks the command until no run goes and none is owed, then reads the log.
 async fn at_rest(command: &PostWriteCommand, log: &Path) -> Vec<String> {
-    command.finish(Duration::from_secs(30)).await;
+    command.finish(AT_REST_WAITS).await;
     let lines = lines_of(log);
     let of = |word: &str| lines.iter().filter(|l| l.starts_with(word)).count();
     assert_eq!(of("start"), of("end"), "a run still goes: {lines:#?}");
@@ -322,7 +326,7 @@ proptest! {
                 let path = PathBuf::from(OsString::from_vec(name.to_vec()));
                 controller.run_post_write_hook(&path);
                 if n == quit_after {
-                    command.finish(QUIT_WAITS).await;
+                    command.finish(AT_REST_WAITS).await;
                     at_quit = Some(lines_of(&log));
                 }
             }
@@ -460,6 +464,9 @@ async fn jj_new_after_each_write_never_puts_older_bytes_back() {
     );
 }
 
+/// Runs until the test writes the file `go`.
+const WAITS: &str = "echo start >> log; while [ ! -e go ]; do sleep 0.01; done; echo end >> log";
+
 /// Not a property test: the one input is a quit that gives up on the run.
 #[test]
 fn a_quit_that_gives_up_leaves_the_run_alive() {
@@ -467,21 +474,21 @@ fn a_quit_that_gives_up_leaves_the_run_alive() {
     let root = dir.path();
     let log = root.join("log");
     std::fs::write(&log, "").expect("write the log");
-    std::fs::write(root.join("plan"), "1 3\n").expect("write the plan");
     let runtime = runtime();
     runtime.block_on(async {
-        let (controller, command, _) = vault(root, EXAMPLE);
-        append(&log, b"write a.org");
+        let (controller, command, _) = vault(root, WAITS);
         controller.run_post_write_hook(Path::new("a.org"));
-        while lines_of(&log).len() < 2 {
+        while lines_of(&log).is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         command.finish(Duration::from_millis(100)).await;
     });
     drop(runtime);
-    assert_eq!(lines_of(&log).len(), 2, "the run still goes");
+    let after_the_quit = lines_of(&log);
+    std::fs::write(root.join("go"), "").expect("let the command end");
+    assert_eq!(after_the_quit, ["start"], "the run still goes");
     let until = std::time::Instant::now() + Duration::from_secs(30);
-    while lines_of(&log).len() < 3 {
+    while lines_of(&log).len() < 2 {
         assert!(
             std::time::Instant::now() < until,
             "the run did not reach its end"
@@ -494,8 +501,6 @@ fn a_quit_that_gives_up_leaves_the_run_alive() {
 /// until the notice, so it jumps to the limit while the command waits for `go`.
 #[tokio::test(start_paused = true)]
 async fn a_command_that_does_not_end_gives_a_notice_and_no_second_run() {
-    const WAITS: &str =
-        "echo start >> log; while [ ! -e go ]; do sleep 0.01; done; echo end >> log";
     let dir = tempfile::tempdir().expect("a temp vault");
     let root = dir.path();
     let log = root.join("log");
@@ -516,7 +521,20 @@ async fn a_command_that_does_not_end_gives_a_notice_and_no_second_run() {
     }
     tokio::time::resume();
     controller.run_post_write_hook(Path::new("b.org"));
+    let warned = root.join("warned");
+    let warnings = std::fs::File::create(&warned).expect("create the file of the warnings");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(Arc::new(warnings))
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
     command.finish(Duration::from_millis(200)).await;
+    drop(guard);
+    let warned = std::fs::read_to_string(warned).expect("read the warnings");
+    assert!(
+        warned.contains("the quit does not wait longer"),
+        "the quit gave up without a word: {warned:?}"
+    );
     assert_eq!(lines_of(&log), ["start"], "no run beside the first one");
     assert_eq!(notices.seen().len(), 1);
     assert!(
