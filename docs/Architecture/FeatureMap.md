@@ -485,6 +485,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `two-instance-one-way-share-receiver-org-missing`
 - `two-instance-receiver-outside-sanctioned-audience`
 - `two-instance-viewmodel-stale-displayed-text`
+- `two-writer-test-reads-a-renamed-page-file`
 - `typechars-no-focused-block`
 - `typechars-sql-reads-budget`
 - `typed-link-in-pasted-decision-block-file-disagrees`
