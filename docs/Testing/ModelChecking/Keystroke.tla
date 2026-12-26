@@ -263,7 +263,7 @@ Type ==
 
 \* One row change reaches the editor. The subscription is a deduped signal:
 \* it may skip to a later change, never back.
-\* Models: frontends/gpui/src/views/editor_view.rs:EditorView::new (the data-sync
+\* Models: frontends/gpui/src/views/editor_view.rs:EditorView::bind_row (the data-sync
 \* subscription) and
 \* crates/holon-frontend/src/editor_view_model.rs:EditorViewModel::converge_from_data_sync,
 \* with EditorViewModel::set_buffer_from_authority on Converge.
