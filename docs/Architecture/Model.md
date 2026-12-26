@@ -277,9 +277,10 @@ worst case is not "LWW per field": create the container with its node
     `EditRefused`. A create names its parent, so a create under a read-only
     block is refused. Only store-origin writes are judged. `OpOrigin::Ingest`
     is exempt: it is the file telling the store what it says. A peer's merged
-    history does not pass the dispatcher: the share projection or the pairing
-    re-import lands it, and a block that arrives under a read-only document
-    becomes read-only too (`adopt_sync_import`).
+    history does not pass the dispatcher: the share projection lands it, and a
+    block that arrives under a read-only document becomes read-only too
+    (`adopt_sync_import`). The pairing re-import runs at a start, before a page
+    file is read: its blocks become read-only when that start reads the file.
     Refusing either would break the replica it came from.
     A refusal is always DISCLOSED (`EDIT_REFUSED_READ_ONLY_FORMAT` on the
     condition bus, below): an edit that silently lands only in the store is the failure

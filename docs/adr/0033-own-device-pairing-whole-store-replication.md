@@ -123,11 +123,20 @@ replicate", §8). They stay until a later card carries shares across a pair
 There is no pair-or-solo question at first open, ever. A user may install Holon
 on a phone, use it for a week, and pair later without losing anything.
 
-Pairing a non-empty receiver does NOT merge two CRDT histories. Three steps run
-on the receiver before it joins replication:
+Pairing a non-empty receiver does NOT merge two CRDT histories. The running
+session only copies the owner's snapshot into a staging directory. When the copy
+is complete and on the disk, the join is ready, and the session goes on with its
+own document: nothing is locked and nothing is replaced. Settings says that the
+copy is here, and offers a restart of Holon (on a phone: save and close) and a
+Cancel, which removes the copy.
 
-1. **Archive.** The receiver's `holon_tree.loro` moves aside into a timestamped
-   archive directory. Nothing is deleted, so the step is reversible.
+Three steps run on the receiver at its next start, whenever that is, on the
+files, before the store opens and before a page file is read
+(`finish_ready_join` in `crates/holon-loro/src/join_at_start.rs`):
+
+1. **Archive.** The receiver's document, its update log, its version list and
+   its pairing record are copied into a timestamped archive directory. Nothing
+   is deleted, and text that was typed after the copy is in the archive too.
 2. **Bootstrap.** The receiver's document is CREATED by importing the owner's
    snapshot. Creating it by import is what makes a shallow (compacted) owner
    work: importing a shallow snapshot into a non-empty document drops the base.
@@ -141,6 +150,12 @@ on the receiver before it joins replication:
    A day block whose date already exists on the owner's side has its children
    appended under the owner's day block. User blocks keep their uuids — only
    fixed ids are shared by construction, so uuids cannot collide.
+
+Steps 2 and 3 build a new store beside the old one, and one rename makes it
+valid. A stop before the rename leaves the old store as it was, and the next
+start begins again; a stop after it only puts the new files in place again. An
+error leaves the receiver with its own document and raises `JoinNotFinished`
+with the cause; the copy stays for the next start.
 
 Worked example. A phone used solo for a week holds 6 journal days, 40 blocks and
 a page "Ideas"; the owner vault holds 900 pages. Pairing archives the phone
@@ -209,6 +224,17 @@ with its stable device identity (the device key, see
 `docs/Reference/SUBTREE_SHARING.md`, "Device key custody"), so the owner can
 recognise it later; and a completed pair writes an `Enrolled` record into the
 device list on BOTH devices.
+
+Two rules for the sync worker follow from the way a pair starts and ends (read
+in the code, not measured):
+
+- An offer advertises the global document under its container id, and the
+  advertiser refuses a second advertisement of one id ("already being
+  advertised"). An owner whose worker advertises that id for its first device
+  must still be able to offer it to a further one.
+- The joining device joins at a start, so its worker starts with the joined
+  store. The owner enrolls the new device in a running session, so its worker
+  must take up a device without a restart.
 
 #### The device list (the hand-over point to #1671)
 
@@ -417,7 +443,9 @@ device.pair_confirm(code)  <-- human types the phone's code
           ---- signed list -------------->  check the signature
                                             human taps OK
                                             persist owner key + list
-                                            archive, bootstrap, re-import (§6)
+                                            copy the owner's snapshot
+                                            next start: archive, bootstrap,
+                                            re-import (§6)
 ```
 
 A stolen invite reaches PENDING only. Its holder cannot show the code that the
@@ -471,6 +499,7 @@ home of pairing (PAIR1618). Enrollment runs through the same operations there.
 | `devices` | proposed | the device list, with added and removed times |
 | `remove(device)` | proposed | the signed `Removed` record; needs consent |
 | `pair_cancel` | exists | ends the offer |
+| `pair_cancel_join` | exists | ends a copy that runs, or removes one that waits for the next start |
 | `pair_retry_reimport` | exists | re-runs the re-import of §6 |
 
 A secret result follows the operation surfaces proposal
