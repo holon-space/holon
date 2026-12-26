@@ -111,6 +111,7 @@ pub fn finish_ready_join(
     // The caller can be on a tokio thread, which may not block on a runtime.
     std::thread::scope(|threads| {
         let start = threads.spawn(|| {
+            // ALLOW(admit-in-spawn): tokio's `build` admits nothing.
             tokio::runtime::Builder::new_current_thread()
                 .build()
                 .context("a runtime for the join of the stores")?
