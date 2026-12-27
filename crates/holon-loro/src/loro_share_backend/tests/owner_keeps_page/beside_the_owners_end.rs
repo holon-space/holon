@@ -207,9 +207,8 @@ fn a_guest_who_joins_again_in_the_middle_of_a_pass_keeps_the_rows_of_the_page() 
 
 const TYPED_LINE: &str = "typed";
 
-/// The editor's own letters, come back as a change from outside: a fault of its
-/// own (#2570).
-// shortcut: a returned letter passes here, take it out when #2570 is repaired.
+/// The editor's own letter can come back as a change from outside.
+// shortcut: a returned letter passes here, take this out when that is repaired.
 fn is_own_letter_come_back(seen: &str, delta: &holon_core::cell::TextDelta) -> bool {
     use holon_core::cell::DeltaOp;
     match delta.ops.as_slice() {
