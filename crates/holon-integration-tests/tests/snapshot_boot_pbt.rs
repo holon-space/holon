@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use holon_integration_tests::pbt::composed::boot_phases::measure;
+use holon_integration_tests::pbt::composed::boot_phases::wait_for_rest;
 use holon_integration_tests::pbt::composed::harness::ComposedSut;
 use holon_integration_tests::pbt::composed::snapshot_boot::BootKey;
 use holon_integration_tests::pbt::composed::snapshot_boot::BootTemplate;
@@ -587,22 +588,43 @@ fn a_template_boot_that_logs_an_error_is_refused() {
 #[test]
 #[ignore = "a measurement: run it alone, on a machine with nothing beside it"]
 fn boot_phase_costs() {
-    holon_integration_tests::test_tracing::SpanCollector::global();
+    let collector = holon_integration_tests::test_tracing::SpanCollector::global();
+    let origins = |start: &str| {
+        eprintln!(
+            "[boot origins] {start}\n{}{}",
+            collector.queries_by_origin(),
+            collector.sql_breakdown()
+        );
+    };
+    let rest = || wait_for_rest(std::time::Duration::from_millis(500));
     let state = wide_e2e_ref();
     for start in ["new store, first of the process", "new store"] {
-        let (sut, costs) = measure(|| ComposedSut::<WideE2E>::init_test(&state));
+        let (sut, costs) = measure(|| {
+            let sut = ComposedSut::<WideE2E>::init_test(&state);
+            rest();
+            sut
+        });
         eprint!("{}", costs.lines(start));
+        origins(start);
         drop(sut);
     }
 
     let template = BootTemplate::build(&state);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (session, costs) =
-        measure(|| runtime.block_on(restore_session(&state, template.snapshot())));
+    let (session, costs) = measure(|| {
+        let session = runtime.block_on(restore_session(&state, template.snapshot()));
+        rest();
+        session
+    });
     eprint!("{}", costs.lines("unchanged store"));
     runtime.block_on(session.shut_down_to_snapshot());
 
-    let (sut, costs) = measure(|| ComposedSut::<WideE2E>::init_restored(&template, &state));
+    let (sut, costs) = measure(|| {
+        let sut = ComposedSut::<WideE2E>::init_restored(&template, &state);
+        rest();
+        sut
+    });
     eprint!("{}", costs.lines("restored case"));
+    origins("restored case");
     drop(sut);
 }

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 use tracing::Subscriber;
@@ -23,7 +24,8 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 
 /// `boot.*` is work of the harness, `di.*` is work of the product.
-pub const PHASES: [&str; 21] = [
+pub const PHASES: [&str; 22] = [
+    "boot.rest",
     "boot.session",
     "boot.layout_seed",
     "boot.converge",
@@ -90,6 +92,7 @@ impl PhaseCosts {
 struct Ledger {
     open: Vec<(u64, &'static str)>,
     last: Cost,
+    last_query_us: u64,
     costs: PhaseCosts,
 }
 
@@ -97,6 +100,7 @@ impl Ledger {
     fn new(now: Cost) -> Self {
         Self {
             last: now,
+            last_query_us: now.wall_us,
             ..Self::default()
         }
     }
@@ -161,12 +165,32 @@ fn now(began: Instant) -> Cost {
     }
 }
 
-fn with_ledger(act: impl FnOnce(&mut Ledger, Cost)) {
+fn with_ledger<T>(act: impl FnOnce(&mut Ledger, Cost) -> T) -> Option<T> {
     let mut ledger = LEDGER.lock().expect("boot phase ledger poisoned");
-    if let Some((began, ledger)) = ledger.as_mut() {
+    ledger.as_mut().map(|(began, ledger)| {
         // Read under the lock: the ledger takes its times in order.
         let now = now(*began);
-        act(ledger, now);
+        act(ledger, now)
+    })
+}
+
+/// Blocks inside [`measure`] until no query has started for `quiet`, so that
+/// the costs hold the background work of the start. The quiet time itself is
+/// part of the wall time of `boot.rest`.
+pub fn wait_for_rest(quiet: Duration) {
+    let _rest = tracing::info_span!("boot.rest").entered();
+    let began = Instant::now();
+    loop {
+        let since_query = with_ledger(|ledger, now| now.wall_us - ledger.last_query_us)
+            .expect("a start is measured");
+        if since_query >= quiet.as_micros() as u64 {
+            return;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "the start still sends queries after 120 s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -226,7 +250,12 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> tracing_subscriber::Layer<S> for Bo
         }
         let mut kind = Kind(name.to_string());
         attrs.record(&mut kind);
-        with_ledger(|ledger, _| ledger.opened_span(kind.0));
+        with_ledger(|ledger, now| {
+            if name == "query" {
+                ledger.last_query_us = now.wall_us;
+            }
+            ledger.opened_span(kind.0);
+        });
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
