@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 
 use rustix::fs::FlockOperation;
 use rustix::fs::RenameFlags;
@@ -209,6 +210,36 @@ pub fn finish(path: &str) -> Step<Option<OpenChange>> {
         before.display()
     );
     Ok(moved)
+}
+
+/// What `open` gives for `path`, or the error of a held file when a swap went on
+/// meanwhile: the engine opens a file before it locks it, so its lock can come
+/// late, on the replaced file. Then an error of `open` says nothing about the
+/// file now at `path`.
+pub fn open_in_place(
+    path: &str,
+    open: impl FnOnce() -> Step<Arc<Database>>,
+) -> Step<Arc<Database>> {
+    let db = Path::new(path);
+    let file = || match std::fs::metadata(db) {
+        Ok(found) => Step::Ok(Some((found.dev(), found.ino()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io("read", db)(e)),
+    };
+    let [_, _, before, _] = swap_files(db);
+    let named = file()?;
+    let opened = open();
+    let replaced = match named {
+        Some(_) => file()? != named,
+        // What `open` created in the gap of two renames may be gone again.
+        None => before.exists(),
+    };
+    if replaced {
+        return Err(engine("open")(LimboError::LockingError(format!(
+            "'{path}' was replaced while it was opened. It is locked by another process"
+        ))));
+    }
+    opened
 }
 
 /// The file at `path` is usable and has this build's views: the second such
@@ -1262,5 +1293,37 @@ mod tests {
         vault.stale = false;
         vault.run(CLEAN);
         assert!(!vault.has(BEFORE), "the file is good now, so it stays");
+    }
+
+    /// Example-based: one point in time, inside the engine's open. A program
+    /// gets its lock after a whole swap, on the replaced file, or on a file it
+    /// created between the two renames.
+    #[test]
+    fn a_lock_on_a_file_that_left_its_place_is_refused() {
+        for in_the_gap in [false, true] {
+            let mut vault = Vault::new();
+            vault.run(Start::Old { view_absent: true });
+            let path = vault.path.to_str().unwrap().to_string();
+            if in_the_gap {
+                let stop = Some(Stop::At(Cut::Halfway, Fault::Error));
+                let refused = true;
+                assert_eq!(vault.run(Start::New { stop, refused }), Ended::Failed);
+            }
+            let opened = open_in_place(&path, || {
+                if in_the_gap {
+                    let created = open_file(&path, scalar_fns::ALL);
+                    let [_, ready, ..] = swap_files(&vault.path);
+                    rename(&ready, &vault.path)?;
+                    return created;
+                }
+                let same_file = vault.folder.path().join("opened.db");
+                std::fs::hard_link(&vault.path, &same_file).unwrap();
+                assert_eq!(vault.run(CLEAN), Ended::Opened);
+                open_file(same_file.to_str().unwrap(), scalar_fns::ALL)
+            });
+            let error = opened.err().expect("the file is not the one at the path");
+            assert_eq!(error.failure(), Some(DatabaseOpenFailure::Locked));
+            assert_eq!(vault.run(CLEAN), Ended::Opened);
+        }
     }
 }

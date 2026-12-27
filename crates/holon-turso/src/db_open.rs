@@ -60,6 +60,13 @@ mod swap {
         Ok(None)
     }
 
+    pub fn open_in_place(
+        _: &str,
+        open: impl FnOnce() -> Step<Arc<Database>>,
+    ) -> Step<Arc<Database>> {
+        open()
+    }
+
     pub fn views_are_stale(_: &Arc<Database>) -> Step<bool> {
         Ok(false)
     }
@@ -574,7 +581,7 @@ fn attempt(
         error,
         db: None,
     })?);
-    let db = open_file(path, fns).map_err(|error| Failed {
+    let db = swap::open_in_place(path, || open_file(path, fns)).map_err(|error| Failed {
         leg: Leg::Open,
         error,
         db: None,
