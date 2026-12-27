@@ -968,10 +968,13 @@ pub fn take_over_typed(own: &LoroDocument, joined: &LoroDocument) -> anyhow::Res
             let store = txn.get_map(row.root.as_str());
             let theirs = read_entity_in(&store, &row.root, &row.entity, &row.key)?;
             if !replaced && theirs.is_none() {
-                copy_map(
-                    &row.raw,
-                    &crate::mergeable_child::ensure_map(&store, &row.key)?,
-                )?;
+                let to = match store.get(&row.key) {
+                    // An empty map is no row, and Loro refuses a mergeable one
+                    // on its key.
+                    Some(ValueOrContainer::Container(loro::Container::Map(empty))) => empty,
+                    _ => crate::mergeable_child::ensure_map(&store, &row.key)?,
+                };
+                copy_map(&row.raw, &to)?;
                 if row.stored.live {
                     *taken.rows.entry(row.entity.to_string()).or_default() += 1;
                 }

@@ -2096,7 +2096,13 @@ impl LoroProjection {
                     left_out.extend(
                         (refused.iter()).map(|id| format!("the database refuses the row '{id}'")),
                     );
-                    only_in_database.extend(unnamed);
+                    // A peer can store an entry of a type that an integration
+                    // writes; the other rows of that table are no loss.
+                    if let Read::Tables(types) = read
+                        && types.contains(&entity)
+                    {
+                        only_in_database.extend(unnamed);
+                    }
                 }
                 Err(e) => failed.push(format!("typed entity '{entity}': {e:#}")),
             }

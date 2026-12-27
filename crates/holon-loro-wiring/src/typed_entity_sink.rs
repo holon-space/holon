@@ -255,8 +255,7 @@ impl TypedEntitySink for SqlTypedEntitySink {
         }
         let named: HashSet<&String> = rows.iter().map(|(id, _)| id).collect();
         let unnamed = (held.keys())
-            // The document is no authority over what an integration mirrors.
-            .filter(|id| type_def.owning_integration().is_none() && !named.contains(id))
+            .filter(|id| !named.contains(id))
             .cloned()
             .collect();
         let refused = self.write_differing(entity, &type_def, rows, &held).await?;

@@ -736,6 +736,20 @@ async fn check_row(case: RowCase) {
             matches!(end, Some(AtStart::Joined { .. })),
             "{end:?}: {case:?}"
         );
+        if case.row.place == Place::Row && case.of_the_owner && case.both_hold_it {
+            let store = LoroDocumentStore::new(dir.to_path_buf());
+            let doc = store.get_doc(DocScope::Global).await.expect("the document");
+            let root = format!("{ENTITY_ROOT_PREFIX}person");
+            let person = holon_api::EntityName::new("person");
+            let joined = doc.with_read(|doc| {
+                let persons = doc.get_map(root.as_str());
+                holon_loro::loro_entity_operations::read_entity_in(
+                    &persons, &root, &person, "drawn",
+                )
+            });
+            let joined = joined.expect("the read").expect("the own person");
+            assert_eq!(joined.fields["phone"], holon_api::Value::from("1"));
+        }
         return;
     }
     for n in 1..=2 {
@@ -763,6 +777,14 @@ fn a_stored_row_of_an_unknown_shape_ends_the_join_and_keeps_the_own_store() {
                 both_hold_it,
             }
         });
+    runtime().block_on(check_row(RowCase {
+        row: Row {
+            place: Place::Row,
+            held: Held::Map,
+        },
+        of_the_owner: true,
+        both_hold_it: true,
+    }));
     let result = part_runner(config, 0).run(&case, |case| {
         runtime().block_on(check_row(case));
         Ok(())
