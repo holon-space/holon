@@ -379,6 +379,14 @@ fn a_split_and_its_undo_are_written_whole_or_not_at_all() {
     runtime.block_on(close(&engine));
 }
 
+/// A line with the text "`word` `rest`" and the state `state`.
+#[derive(Debug, Clone)]
+struct KeywordText {
+    state: Option<&'static str>,
+    word: &'static str,
+    rest: String,
+}
+
 /// A task whose text starts with a task word, for example "TODO ab" in a line
 /// that is DOING, keeps its text and its state through a step and its undo.
 async fn keyword_text_survives(
@@ -387,9 +395,7 @@ async fn keyword_text_survives(
     above: &str,
     n: usize,
     step: &str,
-    state: Option<&str>,
-    word: &str,
-    rest: &str,
+    KeywordText { state, word, rest }: &KeywordText,
 ) -> Result<(), TestCaseError> {
     let entity = EntityName::new("block");
     let id = |name: &str| format!("block:kw{n}-{name}");
@@ -412,7 +418,7 @@ async fn keyword_text_survives(
         ("content", text.clone().into()),
         ("after_block_id", id("a").into()),
     ]);
-    if let Some(state) = state {
+    if let Some(state) = *state {
         second.insert("task_state".into(), state.into());
     }
     engine
@@ -445,7 +451,7 @@ async fn keyword_text_survives(
     Ok(())
 }
 
-fn keyword_texts() -> impl Strategy<Value = (Option<&'static str>, &'static str, String)> {
+fn keyword_texts() -> impl Strategy<Value = KeywordText> {
     let state = prop_oneof![
         Just(None),
         Just(Some("TODO")),
@@ -457,6 +463,7 @@ fn keyword_texts() -> impl Strategy<Value = (Option<&'static str>, &'static str,
         proptest::sample::select(vec!["TODO", "DOING", "DONE", "ab"]),
         "[a-z]{1,4}",
     )
+        .prop_map(|(state, word, rest)| KeywordText { state, word, rest })
 }
 
 fn keyword_undo(step: &'static str) {
@@ -464,7 +471,7 @@ fn keyword_undo(step: &'static str) {
     let engine = runtime.block_on(block_engine());
     let reads = SqlWriteAuthority::new(engine.db_handle().clone());
     let number = std::cell::Cell::new(0);
-    let run = |state, word: &str, rest: &str| {
+    let run = |case: &KeywordText| {
         number.set(number.get() + 1);
         runtime.block_on(keyword_text_survives(
             &engine,
@@ -472,13 +479,16 @@ fn keyword_undo(step: &'static str) {
             "sentinel:no_parent",
             number.get(),
             step,
-            state,
-            word,
-            rest,
+            case,
         ))
     };
-    run(Some("DOING"), "TODO", "ab").unwrap_or_else(|e| panic!("fixed case: {e}"));
-    proptest!(cases(32), |((state, word, rest) in keyword_texts())| { run(state, word, &rest)?; });
+    let fixed = KeywordText {
+        state: Some("DOING"),
+        word: "TODO",
+        rest: "ab".into(),
+    };
+    run(&fixed).unwrap_or_else(|e| panic!("fixed case: {e}"));
+    proptest!(cases(32), |(case in keyword_texts())| { run(&case)?; });
 }
 
 #[test]
