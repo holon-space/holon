@@ -12,6 +12,11 @@ def draw_trouble(rng):
     kids = lambda d: [t.node(*(kids(d - 1)), ignores=rng.random() < .3, session=rng.random() < .3) for _ in range(rng.randrange(1, 3) if d else 0)]
     return rng.choice(TROUBLES), rng.choice(["ends itself", "TERM to the front"]), kids(2)
 
+def linked(new):
+    try: new.symlink_to("/dev/full")
+    except FileExistsError: return False  # the runner is writing its record
+    return True
+
 def problems(world, trouble, how, kids):
     binf = world.dir / "bin"; binf.mkdir()
     (binf / "ps").write_text(PS); (binf / "ps").chmod(0o755)
@@ -30,12 +35,13 @@ def problems(world, trouble, how, kids):
         cwd=world.dir, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=open(world.dir / "err", "wb"), start_new_session=True)
     os.close(w)
     t.until("the tree", lambda: len(world.pids()) == size)
-    time.sleep(3 * t.SAMPLE)  # a reading holds every process
     folder = next(p.parent for p in world.dir.glob("target/gate-logs/runs/*/processes.json"))
+    known = lambda: {pid for pid, _ in json.loads((folder / "processes.json").read_text())["known"]}
+    t.until("a reading that holds every process", lambda: known() >= set(world.pids()))
     if trouble == "output reader gone": os.close(r)
     if trouble == "ps fails": (world.dir / "ps-fails").touch()
     if trouble == "ps cannot start": (binf / "ps").rename(binf / "ps-away")
-    if trouble == "disk full": (folder / "processes.json.new").symlink_to("/dev/full")
+    if trouble == "disk full": t.until("the link to the full disk", lambda: linked(folder / "processes.json.new"))
     time.sleep(3 * t.SAMPLE)
     if how == "ends itself": (world.dir / "go").touch()
     else:
