@@ -341,6 +341,7 @@ impl Module for LoroModule {
                     resolver
                         .resolve_async::<holon_profiles::TypeRegistry>()
                         .await,
+                    resolver.resolve::<holon::di::schema_providers::UnservedTypes>(),
                     resolver.resolve::<holon_api::InjectedClock>().0.clone(),
                 ));
                 let projection = holon_loro::loro_sync_controller::LoroProjection::from_storage(

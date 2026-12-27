@@ -882,13 +882,14 @@ pub async fn release_quarantine(db_handle: &DbHandle, table: &str) -> Result<Rel
     Ok(Release::Judge)
 }
 
-/// Drop every stored table recorded as a quarantine of `table` and forget
-/// every record of it, in one transaction. A table no record names is never
-/// dropped.
-pub async fn drop_quarantined(db_handle: &DbHandle, table: &str) -> Result<()> {
+/// Forget every record of a quarantine of `table` and drop the tables they
+/// name, in one transaction. A table in `keep` stays, as one that no record
+/// names.
+pub async fn end_quarantine(db_handle: &DbHandle, table: &str, keep: &[String]) -> Result<()> {
     let Quarantines { stored, .. } = quarantines(db_handle, table).await?;
     let mut statements: Vec<(String, Vec<turso::Value>)> = stored
         .iter()
+        .filter(|q| !keep.contains(&q.name))
         .map(|q| (format!("DROP TABLE \"{}\"", q.name), vec![]))
         .collect();
     statements.push((
@@ -898,7 +899,7 @@ pub async fn drop_quarantined(db_handle: &DbHandle, table: &str) -> Result<()> {
     db_handle
         .transaction(statements)
         .await
-        .map_err(|e| StorageError::SchemaError(format!("dropping the quarantines of {table}: {e}")))
+        .map_err(|e| StorageError::SchemaError(format!("ending the quarantine of {table}: {e}")))
 }
 
 pub async fn table_exists(db_handle: &DbHandle, table: &str) -> Result<bool> {

@@ -76,6 +76,15 @@ pub const SIDECAR_FILENAME: &str = "holon_tree.loro.sync";
 /// from before a join.
 pub const TYPED_ROWS_OWED: &str = "join-typed-rows-owed";
 
+/// What [`LoroProjection::rebuild_typed_rows`] found in the document.
+#[derive(Debug, Default)]
+pub struct RebuiltRows {
+    /// The ids that the document knows, deleted ones too.
+    pub held: std::collections::BTreeSet<String>,
+    /// Why each row that the table does not show is left out.
+    pub left_out: Vec<String>,
+}
+
 /// Process-global tally of `LoroProjection::project` passes that actually
 /// emitted ops. The per-pass `holon_latency` events are opt-in
 /// (`HOLON_LATENCY_SLO=1`), so an ordinary boot log carries none of them — boot
@@ -1920,6 +1929,26 @@ impl LoroProjection {
         projected
     }
 
+    /// Writes every row of `entity` that the Global doc holds into its table,
+    /// which is new.
+    pub async fn rebuild_typed_rows(&self, entity: &holon_api::EntityName) -> Result<RebuiltRows> {
+        let _guard = self.lock_passes().await;
+        let (collab, _) = self.docs().await?;
+        let root = crate::loro_entity_operations::entity_root_name(entity);
+        let mut of_the_type =
+            collab.with_read(|doc| Ok(crate::loro_entity_operations::held_entities(doc)))?;
+        of_the_type.retain(|(of, _)| *of == root);
+        let left_out = if of_the_type.is_empty() {
+            Vec::new()
+        } else {
+            self.project_entity_rows(&collab, &of_the_type).await?
+        };
+        let held = (of_the_type.into_iter())
+            .map(|(_, key)| format!("{}:{key}", entity.as_str()))
+            .collect();
+        Ok(RebuiltRows { held, left_out })
+    }
+
     fn typed_rows_owed_path(&self) -> PathBuf {
         self.sidecar_path.with_file_name(TYPED_ROWS_OWED)
     }
@@ -2001,8 +2030,8 @@ impl LoroProjection {
             .context("save the Loro document before the database shows its typed rows")?;
         let mut failed = Vec::new();
         for (entity, rows) in rows {
-            if !sink.declares(&entity) {
-                left_out.push(format!("the type '{entity}' is not declared"));
+            if !sink.has_table(&entity).await? {
+                left_out.push(format!("the type '{entity}' has no table in this session"));
                 continue;
             }
             match sink.project(&entity, rows).await {

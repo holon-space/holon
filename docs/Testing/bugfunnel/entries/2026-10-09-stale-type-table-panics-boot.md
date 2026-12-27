@@ -30,7 +30,7 @@ equals the declared shape.
 `crates/holon-turso/src/table_shape.rs` compares each stored table with its
 declaration by structure. A lossless difference adds the columns and raises
 `table-columns-added`. A refused type table serves every other type, raises
-`type-table-refused` with the `type_table.drop_refused_table` remedy
+`type-table-refused` with the `type_table.rebuild_refused_table` remedy
 (`crates/holon-app/src/type_table_remedy.rs`), and makes writes to that type
 fail with that reason. A failed schema module raises `schema-module-failed`
 and boot continues. Pinned by `crates/holon-app/tests/stale_type_table_boots.rs`

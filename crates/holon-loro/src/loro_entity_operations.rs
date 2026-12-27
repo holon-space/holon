@@ -1086,8 +1086,9 @@ fn copy_map(from: &LoroValue, to: &LoroMap) -> anyhow::Result<()> {
 /// Where the projector lands typed-entity rows: the Turso table of the type.
 #[async_trait]
 pub trait TypedEntitySink: Send + Sync {
-    /// Whether this session has declared the type, so that it has a table.
-    fn declares(&self, entity: &EntityName) -> bool;
+    /// Whether the type has a table in this session: it is declared, and its
+    /// stored table is not refused.
+    async fn has_table(&self, entity: &EntityName) -> anyhow::Result<bool>;
 
     /// Make `entity`'s table hold exactly `rows` for these ids: a row upserts,
     /// `None` removes it. Idempotent. Returns the ids of the rows that the

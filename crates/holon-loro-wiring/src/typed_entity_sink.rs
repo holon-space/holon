@@ -11,6 +11,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use fluxdi::Shared;
 use holon::core::SqlOperationProvider;
+use holon::di::schema_providers::UnservedTypes;
 use holon::storage::turso::DbHandle;
 use holon_api::CHANGE_ORIGIN_COLUMN;
 use holon_api::EntityName;
@@ -29,6 +30,7 @@ use holon_turso::turso_adapter::TursoAdapter;
 pub struct SqlTypedEntitySink {
     db: DbHandle,
     registry: Shared<TypeRegistry>,
+    unserved: Shared<UnservedTypes>,
     clock: std::sync::Arc<dyn holon_api::Clock>,
 }
 
@@ -36,11 +38,13 @@ impl SqlTypedEntitySink {
     pub fn new(
         db: DbHandle,
         registry: Shared<TypeRegistry>,
+        unserved: Shared<UnservedTypes>,
         clock: std::sync::Arc<dyn holon_api::Clock>,
     ) -> Self {
         Self {
             db,
             registry,
+            unserved,
             clock,
         }
     }
@@ -132,8 +136,15 @@ fn unset_value(field: &FieldSchema) -> Option<Value> {
 
 #[async_trait]
 impl TypedEntitySink for SqlTypedEntitySink {
-    fn declares(&self, entity: &EntityName) -> bool {
-        self.type_of(entity).is_some()
+    async fn has_table(&self, entity: &EntityName) -> Result<bool> {
+        let Some(type_def) = self.type_of(entity) else {
+            return Ok(false);
+        };
+        if self.unserved.condition(&type_def.name).is_none() {
+            return Ok(true);
+        }
+        let table = TursoAdapter::raw_table_name(&type_def);
+        Ok(holon_turso::table_shape::table_exists(&self.db, &table).await?)
     }
 
     async fn project(

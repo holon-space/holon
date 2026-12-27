@@ -806,7 +806,7 @@ pub enum ConditionKind {
     /// and its writes fail naming this condition.
     ///
     /// All-clear: [`RemedyApplied`](crate::condition_profile::AllClear) — the
-    /// user drops the quarantined tables and their rows.
+    /// table is built again from the document.
     TypeTableRefused {
         table: String,
         why: String,

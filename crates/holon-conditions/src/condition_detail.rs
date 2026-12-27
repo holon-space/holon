@@ -877,20 +877,10 @@ impl ConditionKind {
                         format!("Rows are kept, unread, in {} ({} rows).", q.name, q.rows)
                     }),
                 );
-                if quarantined.is_empty() {
-                    body.push(format!(
-                        "Remedy: forget Holon's record and serve {subject} from a new empty \
-                         {table}."
-                    ));
-                } else {
-                    let names: Vec<&str> = quarantined.iter().map(|q| q.name.as_str()).collect();
-                    let rows: u64 = quarantined.iter().map(|q| q.rows).sum();
-                    body.push(format!(
-                        "Remedy: drop {}, {rows} rows lost, and serve {subject} from a new empty \
-                         {table}. To keep rows, copy them out with SQL first.",
-                        names.join(", ")
-                    ));
-                }
+                body.push(
+                    "Remedy: The table is built again from your entries. No entry is deleted."
+                        .to_string(),
+                );
                 ConditionDetail::with_body(
                     format!(
                         "{subject} is not available: Holon does not serve its stored table \

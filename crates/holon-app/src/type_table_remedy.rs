@@ -1,6 +1,7 @@
 //! The remedy for a refused type table (`ConditionKind::TypeTableRefused`):
-//! serve the type from a table created from its declaration, then drop the
-//! tables Holon recorded as its quarantines, with their rows, in this session.
+//! serve the type from a table created from its declaration and filled from the
+//! document, in this session. A table that Holon recorded as a quarantine goes
+//! when the document holds its rows, else it stays and a notice names it.
 
 use std::sync::Arc;
 
@@ -14,6 +15,8 @@ use holon_api::EntityName;
 use holon_api::OperationDescriptor;
 use holon_api::OperationParam;
 use holon_api::TypeHint;
+use holon_api::Value;
+use holon_conditions::Condition;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKey;
 use holon_conditions::ConditionKind;
@@ -23,7 +26,10 @@ use holon_core::OperationResult;
 use holon_core::Result;
 use holon_core::TypeWriteAuthority;
 use holon_core::storage::types::StorageEntity;
+use holon_loro::loro_sync_controller::LoroProjection;
+use holon_loro::loro_sync_controller::RebuiltRows;
 use holon_profiles::TypeRegistry;
+use holon_turso::table_shape;
 use holon_turso::turso_adapter::TursoAdapter;
 
 const OP: OpId = OpId::RebuildRefusedTypeTable;
@@ -34,10 +40,10 @@ pub fn rebuild_refused_table_descriptor() -> OperationDescriptor {
         entity_short_name: OP.entity().to_string(),
         id_column: String::new(),
         name: OP.op().to_string(),
-        display_name: "Drop the refused table".to_string(),
-        description: "Drop the quarantined tables of a type this session does not serve, with \
-                      all their rows, and serve the type from a new empty table. NOT UNDOABLE: \
-                      the rows are deleted."
+        display_name: "Build the table again".to_string(),
+        description: "Serve a type whose stored table was refused. The table is built again from \
+                      your entries. No entry is deleted. An entry that does not fit the type is \
+                      kept, and a notice names it. NOT UNDOABLE."
             .to_string(),
         required_params: vec![OperationParam::from_hint(
             "type".to_string(),
@@ -70,6 +76,8 @@ pub struct TypeTableRemedyProvider {
     db: Arc<dyn DbHandleProvider>,
     authority: Arc<dyn TypeWriteAuthority>,
     conditions: Arc<ConditionBus>,
+    /// `None` when no document holds the entries.
+    projection: Option<Arc<LoroProjection>>,
     /// Late: this provider is a part of the dispatcher.
     dispatcher: LateRef<OperationDispatcher>,
 }
@@ -82,6 +90,11 @@ impl TypeTableRemedyProvider {
             db: injector.resolve_async::<dyn DbHandleProvider>().await,
             authority: injector.resolve_async::<dyn TypeWriteAuthority>().await,
             conditions: (*injector.resolve_async::<Arc<ConditionBus>>().await).clone(),
+            projection: match injector.try_resolve_async::<LoroProjection>().await {
+                Ok(projection) => Some(projection),
+                Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => None,
+                Err(e) => panic!("the remedy of a refused type table: {e}"),
+            },
             dispatcher: injector
                 .resolve::<LateService<OperationDispatcher>>()
                 .reference(),
@@ -144,8 +157,34 @@ impl OperationProvider for TypeTableRemedyProvider {
         let dispatcher = self.dispatcher.get(OP.op()).await?;
 
         TursoAdapter::register(&type_def, &db).await?;
-        holon_turso::table_shape::drop_quarantined(&db, &TursoAdapter::raw_table_name(&type_def))
-            .await?;
+        let RebuiltRows { held, left_out } = match &self.projection {
+            Some(projection) => {
+                projection
+                    .rebuild_typed_rows(&EntityName::new(&type_name))
+                    .await?
+            }
+            None => RebuiltRows::default(),
+        };
+        let raw_table = TursoAdapter::raw_table_name(&type_def);
+        let mut keep = Vec::new();
+        let mut not_shown = left_out;
+        for table in table_shape::quarantines(&db, &raw_table).await?.stored {
+            let sql = format!("SELECT * FROM \"{}\"", table.name);
+            let only_here = (db.query(&sql, Default::default()).await?.iter())
+                .filter(|row| match row.get("id") {
+                    Some(Value::String(id)) => !held.contains(id),
+                    _ => true,
+                })
+                .count();
+            if only_here > 0 {
+                not_shown.push(format!(
+                    "{only_here} rows are only in the old table {}, which stays",
+                    table.name
+                ));
+                keep.push(table.name);
+            }
+        }
+        table_shape::end_quarantine(&db, &raw_table, &keep).await?;
         holon::core::type_declaration::derive_write_authority(
             &type_def,
             self.authority.as_ref(),
@@ -158,6 +197,17 @@ impl OperationProvider for TypeTableRemedyProvider {
             &self.dispatcher,
         )?;
         self.unserved.remove(&type_name);
+        if !not_shown.is_empty() {
+            self.conditions.emit(Condition {
+                subject: format!("type {type_name}"),
+                reason: ConditionKind::SchemaModuleFailed {
+                    error: format!(
+                        "Entries that are kept and not shown: {}",
+                        not_shown.join("; ")
+                    ),
+                },
+            });
+        }
         self.conditions.clear(&ConditionKey {
             subject: type_name,
             kind: ConditionKind::TYPE_TABLE_REFUSED,
@@ -165,7 +215,7 @@ impl OperationProvider for TypeTableRemedyProvider {
 
         Ok(OperationResult::declared_irreversible(
             Vec::new(),
-            "dropping a table deletes its rows; nothing restores them",
+            "the table is built from the entries, and no entry changed",
         ))
     }
 }
