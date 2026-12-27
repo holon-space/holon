@@ -380,3 +380,77 @@ fn a_split_and_its_undo_are_written_whole_or_not_at_all() {
     });
     runtime.block_on(close(&engine));
 }
+
+/// A task whose text starts with a task word, for example "TODO ab" in a line
+/// that is DOING, keeps its text and its state through a step and its undo.
+async fn keyword_text_survives(
+    engine: &holon::api::backend_engine::BackendEngine,
+    reads: &dyn WriteAuthorityReads,
+    above: &str,
+    n: usize,
+    step: &str,
+    state: Option<&str>,
+    word: &str,
+    rest: &str,
+) -> Result<(), TestCaseError> {
+    let entity = EntityName::new("block");
+    let id = |name: &str| format!("block:kw{n}-{name}");
+    let text = format!("{word} {rest}");
+    let p = |pairs: Vec<(&str, Value)>| -> holon_api::StorageEntity {
+        pairs.into_iter().map(|(k, v)| (k.into(), v)).collect()
+    };
+    let first = p(vec![
+        ("id", id("a").into()),
+        ("parent_id", above.into()),
+        ("content", "above".into()),
+    ]);
+    engine.execute_operation(&entity, "create", first, OpOrigin::Sync).await.expect("create a");
+    let mut second = p(vec![
+        ("id", id("b").into()),
+        ("parent_id", above.into()),
+        ("content", text.clone().into()),
+        ("after_block_id", id("a").into()),
+    ]);
+    if let Some(state) = state {
+        second.insert("task_state".into(), state.into());
+    }
+    engine.execute_operation(&entity, "create", second, OpOrigin::Sync).await.expect("create b");
+    let uri = EntityUri::parse(&id("b")).expect("uri");
+    let read = async || {
+        let line = reads.block(&uri).await.expect("read").expect("the line");
+        (line.content.clone(), line.get_property("task_state"))
+    };
+    let before = read().await;
+    let mut params = p(vec![("id", id("b").into())]);
+    if step == "join_block" {
+        params.insert("position".into(), 0_i64.into());
+    }
+    engine.execute_operation(&entity, step, params, OpOrigin::User).await.expect("the step");
+    let outcome = engine.undo().await;
+    let after = read().await;
+    prop_assert_eq!(&after, &before, "{} of a line, undo answered {:?}", step, outcome);
+    Ok(())
+}
+
+fn keyword_texts() -> impl Strategy<Value = (Option<&'static str>, &'static str, String)> {
+    let state = prop_oneof![Just(None), Just(Some("TODO")), Just(Some("DOING")), Just(Some("DONE"))];
+    (state, proptest::sample::select(vec!["TODO", "DOING", "DONE", "ab"]), "[a-z]{1,4}")
+}
+
+fn keyword_undo(step: &'static str) {
+    let runtime = runtime();
+    let engine = runtime.block_on(block_engine());
+    let reads = SqlWriteAuthority::new(engine.db_handle().clone());
+    let number = std::cell::Cell::new(0);
+    let run = |state, word: &str, rest: &str| {
+        number.set(number.get() + 1);
+        runtime.block_on(keyword_text_survives(&engine, &reads, "sentinel:no_parent", number.get(), step, state, word, rest))
+    };
+    run(Some("DOING"), "TODO", "ab").unwrap_or_else(|e| panic!("fixed case: {e}"));
+    proptest!(cases(32), |((state, word, rest) in keyword_texts())| { run(state, word, &rest)?; });
+}
+
+#[test]
+fn keyword_text_survives_an_undone_delete() {
+    keyword_undo("delete");
+}

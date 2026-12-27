@@ -456,7 +456,17 @@ pub async fn write_page(
         for (key, value) in &line.properties {
             create.insert(key.as_str().into(), value.clone());
         }
+        // The text alone would make the line a task. A person gets such a line
+        // when they cycle the state away.
+        let cycled_away = holon_org_format::could_converge(&line.content)
+            && !line.properties.contains_key("task_state");
+        if cycled_away {
+            create.insert("task_state".into(), "DONE".into());
+        }
         op(engine, "create", create, OpOrigin::Sync).await;
+        if cycled_away {
+            set(engine, &line.id, "task_state", "".into(), OpOrigin::Sync).await;
+        }
         drawn.push(line);
     }
     for line in &drawn {
@@ -582,12 +592,14 @@ fn line_above(page: &[Block], at: usize) -> usize {
     above
 }
 
-/// `line` with one half of a split text. A half that begins with a task keyword
-/// becomes a task: `written`, the line in the store, then names the state.
+/// `line` with one half of a split text, or with a joined text. A text that
+/// begins with a task keyword makes a line without a state a task: `written`,
+/// the line in the store, then names the state.
 fn half(line: Block, text: &str, marks: Vec<MarkSpan>, written: &Block) -> Block {
     let state = |line: &Block| {
-        let state = line.properties.get("task_state")?;
-        state.as_string_owned()
+        let state = line.properties.get("task_state")?.as_string_owned()?;
+        // A state that was cycled away is stored as an empty word.
+        (!state.is_empty()).then_some(state)
     };
     if let (None, Some(keyword)) = (state(&line), state(written)) {
         let text = text.strip_prefix(&keyword).unwrap_or(text).trim_start();
@@ -614,8 +626,13 @@ pub fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(
         match *step {
             PageStep::Join(line) => {
                 let above = line_above(page, line + 1);
-                let joined = page[line + 1].content.clone();
-                page[above].content += &joined;
+                let target = page[above].clone();
+                let Some(written) = after.iter().find(|line| line.id == target.id) else {
+                    return Err(TestCaseError::fail(format!("{step:?} removed its target")));
+                };
+                let text = format!("{}{}", target.content, page[line + 1].content);
+                let marks = target.marks.clone().unwrap_or_default();
+                page[above] = half(target, &text, marks, written);
                 page.remove(line + 1);
             }
             PageStep::Split { line, at } => {
@@ -982,7 +999,13 @@ fn plain(content: &str) -> Block {
     }
 }
 
+/// A text of a line, also one that starts with a task word.
 fn text() -> impl Strategy<Value = String> {
+    prop_oneof![7 => prose(), 1 => "(TODO|DOING|DONE) [a-zä]{1,3}"]
+}
+
+/// A text that does not start with a task word.
+fn prose() -> impl Strategy<Value = String> {
     prop_oneof![
         1 => Just(String::new()),
         6 => "[a-zä😀]([a-zä😀 ]{0,6}[a-zä😀])?",
@@ -1262,7 +1285,7 @@ pub fn examples(kind: Kind) -> Vec<Case> {
     };
     let write = |line, field, value| PageStep::Write { line, field, value };
     use Expect::*;
-    match kind {
+    let mut cases = match kind {
         Kind::RefusedJoin => refused_joins(),
         Kind::Steps => {
             let whole = |content: &str| Block {
@@ -1544,7 +1567,49 @@ pub fn examples(kind: Kind) -> Vec<Case> {
             ),
         ])
         .collect(),
-    }
+    };
+    cases.extend(task_word_examples(kind));
+    cases
+}
+
+/// A text with a task word in front, in lines of any state.
+fn task_word_examples(kind: Kind) -> Vec<Case> {
+    let split = |at| PageStep::Split { line: 1, at };
+    let steps = match kind {
+        Kind::Delete => vec![PageStep::Delete(1)],
+        // Into a line of text, and with a line of text.
+        Kind::Join => vec![PageStep::Join(1), PageStep::Join(2)],
+        // In the task word, behind it and in the rest.
+        Kind::Split => vec![split(0), split(2), split(5), split(8)],
+        Kind::Steps => vec![PageStep::Write {
+            line: 0,
+            field: "content",
+            value: "TODO pasted".into(),
+        }],
+        Kind::RefusedJoin => Vec::new(),
+    };
+    let states = [None, Some("TODO"), Some("DOING")];
+    let cases = states.into_iter().flat_map(|state| {
+        let mut task = full("TODO ab cd");
+        task.properties.remove("task_state");
+        if let Some(state) = state {
+            task.properties.insert("task_state".into(), state.into());
+        }
+        steps.iter().map(move |step| Case {
+            name: format!("{step:?}, a task word in front, state {state:?}"),
+            lines: match step {
+                PageStep::Write { .. } => vec![Block {
+                    requires: Vec::new(),
+                    content: "ab cd".into(),
+                    ..task.clone()
+                }],
+                _ => vec![plain("one"), task.clone(), plain("three")],
+            },
+            steps: vec![step.clone()],
+            expect: Expect::ThereAndBack,
+        })
+    });
+    cases.collect()
 }
 
 fn writes_to_the_new_line(field: &str, foreign: PageStep) -> Case {
@@ -1655,7 +1720,7 @@ pub struct JoinPage {
 }
 
 pub fn joins_with_lines_below() -> impl Strategy<Value = JoinWithLinesBelow> {
-    (0..3_usize, any::<bool>(), 1..5_usize, [text(), text()]).prop_map(
+    (0..3_usize, any::<bool>(), 1..5_usize, [prose(), prose()]).prop_map(
         |(above, folded, below, texts)| JoinWithLinesBelow {
             above,
             folded,
@@ -1801,10 +1866,16 @@ impl SplitPage {
 
 /// A page that a window shows, and one step that a key takes in it.
 pub fn key_cases() -> impl Strategy<Value = Case> {
-    let shown = (lines(), text()).prop_map(|(mut lines, tail)| {
+    let shown = (lines(), prose()).prop_map(|(mut lines, tail)| {
         for line in &mut lines {
             line.collapsed = false;
             line.widget_only = false;
+            // shortcut: no task word in front of a text; the editor reads such
+            // a text as the source of a task, which no window case models yet.
+            if holon_org_format::could_converge(&line.content) {
+                line.content = line.content.to_lowercase();
+                line.marks = None;
+            }
         }
         // The caret steps by letters, and a mark can have signs of its own.
         lines[1].content += &tail;

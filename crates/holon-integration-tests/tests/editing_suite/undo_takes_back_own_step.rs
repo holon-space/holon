@@ -416,3 +416,88 @@ fn a_join_with_lines_below_is_one_commit_with_loro() {
         })?;
     });
 }
+
+/// A task whose text starts with a task word, for example "TODO ab" in a line
+/// that is DOING, keeps its text and its state through a step and its undo.
+async fn keyword_text_survives(
+    engine: &holon::api::backend_engine::BackendEngine,
+    reads: &dyn WriteAuthorityReads,
+    above: &str,
+    n: usize,
+    step: &str,
+    state: Option<&str>,
+    word: &str,
+    rest: &str,
+) -> Result<(), TestCaseError> {
+    let entity = EntityName::new("block");
+    let id = |name: &str| format!("block:kw{n}-{name}");
+    let text = format!("{word} {rest}");
+    let p = |pairs: Vec<(&str, Value)>| -> holon_api::StorageEntity {
+        pairs.into_iter().map(|(k, v)| (k.into(), v)).collect()
+    };
+    let first = p(vec![
+        ("id", id("a").into()),
+        ("parent_id", above.into()),
+        ("content", "above".into()),
+    ]);
+    engine.execute_operation(&entity, "create", first, OpOrigin::Sync).await.expect("create a");
+    let mut second = p(vec![
+        ("id", id("b").into()),
+        ("parent_id", above.into()),
+        ("content", text.clone().into()),
+        ("after_block_id", id("a").into()),
+    ]);
+    if let Some(state) = state {
+        second.insert("task_state".into(), state.into());
+    }
+    engine.execute_operation(&entity, "create", second, OpOrigin::Sync).await.expect("create b");
+    let uri = EntityUri::parse(&id("b")).expect("uri");
+    let read = async || {
+        let line = reads.block(&uri).await.expect("read").expect("the line");
+        (line.content.clone(), line.get_property("task_state"))
+    };
+    let before = read().await;
+    let mut params = p(vec![("id", id("b").into())]);
+    if step == "join_block" {
+        params.insert("position".into(), 0_i64.into());
+    }
+    engine.execute_operation(&entity, step, params, OpOrigin::User).await.expect("the step");
+    let outcome = engine.undo().await;
+    let after = read().await;
+    prop_assert_eq!(&after, &before, "{} of a line, undo answered {:?}", step, outcome);
+    Ok(())
+}
+
+fn keyword_texts() -> impl Strategy<Value = (Option<&'static str>, &'static str, String)> {
+    let state = prop_oneof![Just(None), Just(Some("TODO")), Just(Some("DOING")), Just(Some("DONE"))];
+    (state, proptest::sample::select(vec!["TODO", "DOING", "DONE", "ab"]), "[a-z]{1,4}")
+}
+
+fn keyword_undo(step: &'static str) {
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let app = runtime.block_on(async {
+        let app = TestEnvironment::new(runtime.clone()).expect("environment");
+        app.start_app(true).await.expect("start_app");
+        app
+    });
+    let store = app.loro_doc_store().expect("a Loro session").clone();
+    let reads = holon_loro::LoroBlockOperations::new(store, Arc::new(holon_api::SystemClock));
+    let number = std::cell::Cell::new(0);
+    let run = |state, word: &str, rest: &str| {
+        number.set(number.get() + 1);
+        runtime.block_on(keyword_text_survives(app.engine(), &reads, "block:journals", number.get(), step, state, word, rest))
+    };
+    run(Some("DOING"), "TODO", "ab").unwrap_or_else(|e| panic!("fixed case: {e}"));
+    let config = ProptestConfig { cases: 16, failure_persistence: None, ..ProptestConfig::default() };
+    proptest!(config, |((state, word, rest) in keyword_texts())| { run(state, word, &rest)?; });
+}
+
+#[test]
+fn keyword_text_survives_an_undone_delete_with_loro() {
+    keyword_undo("delete");
+}
+
+#[test]
+fn keyword_text_survives_an_undone_join_with_loro() {
+    keyword_undo("join_block");
+}
