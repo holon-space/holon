@@ -14,6 +14,9 @@ a lost log or store entry. A stand-in returns all that it really read, listed or
 A stand-in can start to read a file that its row does not name. The decision cannot see that: a wrong keep then passes only
 when the search of the sources (`unnamed`) reports the file.
 The real table has one row for each check of the two recipes.
+The runner, scripts/side-by-side.py, gets drawn lines of gates too, with real checks that end green or red or hang until the
+gate is stopped: it keeps a check exactly when its newest run was green on the same file, prints the log of that run, names
+its job, and stores each run once.
 PBT fit: the input is a history, and the oracle is what the stand-in read, which the map never learns.
 """
 import collections
@@ -23,9 +26,11 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 from pathlib import Path
 
@@ -338,6 +343,93 @@ def cases(lcm, seed, count, stats):
     return None
 
 
+def run_gates(runner, rng, folder, stats):
+    """One line of gates through the runner. Returns the first broken law, or None."""
+    tree, store = folder / "tree", folder / "store"
+    for place in ("scripts", "target", "docs/Testing/ModelChecking"):  # the map lists the last one
+        (tree / place).mkdir(parents=True)
+    git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@t"]
+    names = CHECKS[:3]
+    rows = "".join(f"{name!r}: Entry(files=('{name}.txt',)), " for name in names[:2])
+    (tree / "scripts/lane-check-map.py").write_text(f"{SOURCE}\nENTRIES = {{{rows}{names[2]!r}: 'it reads the date'}}\n")
+    (tree / "scripts/side-by-side.py").write_text(runner)
+    (tree / "justfile").write_text("cargo-free-checks:\n    #!/usr/bin/env bash\n" + "".join(f"    check tree {n} target/{n}.log ok cat\n" for n in names))
+    (tree / ".gitignore").write_text("target\n__pycache__\n")
+    for name in names:
+        (tree / f"{name}.txt").write_text("green 0")
+    subprocess.run([*git, "init", "-q"], check=True)
+    last, count = {}, collections.Counter()  # check -> (verdict, text of its file, job) of its newest run; its runs
+    todo = 'read -r how n <"$1.txt"; echo "$how $n"; [ ! -e "target/hang-$1" ] || sleep 60; [ "$how" = green ] && echo ok'
+    args = [word for n in names for word in (n, f"target/{n}.log", "ok", "5", "bash", "-c", todo, "bash", n)]
+    for step in range(rng.randint(3, 6)):
+        job, how = f"job{step}", rng.choice(["keep", "keep", "keep", "full"])
+        for name in rng.sample(names, rng.randint(0, 2)):
+            (tree / f"{name}.txt").write_text(f"{rng.choice(['green', 'green', 'red'])} {step}")
+        stop = rng.random() < 0.25
+        if stop:  # the first check hangs, and has a new text so that it runs; the next gate finds that text again
+            (tree / f"{names[0]}.txt").write_text(f"green stop{step}")
+            (tree / f"target/hang-{names[0]}").touch()
+        texts = {name: (tree / f"{name}.txt").read_text() for name in names}
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        tip = subprocess.run([*git, "rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE).stdout.decode().strip()
+        kept_file = folder / f"kept{step}"
+        env = {**os.environ, "HOLON_CHECKS_AT_ONCE": "3", "HOLON_CHECK_STORE": str(store), "HOLON_CHECK_GIT": str(tree / ".git"), "HOLON_CHECK_TIP": tip,
+               "HOLON_CHECK_JOB": job, "HOLON_CHECK_KEEP": "1" if how == "keep" else "", "HOLON_CHECK_KEPT": str(kept_file)}
+        with open(folder / "out", "wb") as out:
+            gate = subprocess.Popen([sys.executable, "scripts/side-by-side.py", "cargo-free-checks", "red checks", "50", "", *args], cwd=tree, env=env,
+                                    stdout=out, stderr=subprocess.STDOUT)
+        kept = {n: last[n][2] for n in names[:2] if how == "keep" and last.get(n, ("",))[0] == "green" and last[n][1] == texts[n]}
+        ran = [n for n in names if n not in kept]
+        stored = lambda n: len([p for p in (store / n).iterdir() if not p.name.startswith(".")]) if (store / n).is_dir() else 0
+        if stop:  # the other checks end first, so only the hanging one is stopped
+            end = time.monotonic() + 30
+            while any(stored(n) == count[n] for n in ran[1:]) and time.monotonic() < end:
+                time.sleep(0.05)
+            gate.send_signal(signal.SIGTERM)
+        code = gate.wait(60)
+        (tree / f"target/hang-{names[0]}").unlink(missing_ok=True)
+        output, verdict = (folder / "out").read_text(), {n: "stopped" if stop and n == names[0] else texts[n].split()[0] for n in ran}
+        for n in ran:
+            last[n] = (verdict[n], texts[n], job)
+            count[n] += 1
+        stats["runner: kept"] += len(kept)
+        stats["runner: a red check"] += "red" in verdict.values()
+        stats["runner: a stopped gate"] += stop
+        red = [n for n in ran if verdict[n] == "red"]
+        want = 143 if stop else 1 if red else 0
+        faults = {f"exit {code}, not {want}": code != want}
+        faults["the file of the kept checks"] = (json.loads(kept_file.read_text()) if kept_file.exists() else {}) != kept
+        faults["the runs in the store"] = any(stored(n) != count[n] for n in names)
+        if not stop:
+            blocks = [f"{texts[n]}\nok\nKEPT {n} \\(green in {kept[n]} on [0-9a-f]+, 0.0 h ago\\)\n" if n in kept
+                      else f"{texts[n]}\nok\nPASS {n}\n" if verdict[n] == "green" else f"{texts[n]}\nFAIL {n} \\(exit 1\\)\n" for n in names]
+            whole = "(?:RUNS .*\n)*" + "".join(blocks) + "cargo-free-checks: seconds per check: .*\n"
+            whole += f"cargo-free-checks: red checks: {' '.join(red)}\n" if red else f"cargo-free-checks: {len(ran)} passed, {f'{len(kept)} kept, ' if kept else ''}0 skipped\n"
+            faults["the output"] = not re.fullmatch(whole, output)
+        if any(faults.values()):
+            return f"gate {step}, {how}{', stopped' * stop}, expects kept {kept}: {', '.join(name for name, bad in faults.items() if bad)}\n{output}"
+    return None
+
+
+# (name, text of the runner, its replacement). Each one must turn a law of `run_gates` red.
+RUNNER_FAULTS = [
+    ("a stopped check is stored as green", 'store.write(check, "stopped")', 'store.write(check, "green")'),
+    ("a red check is stored as green", 'if check.verdict.startswith("PASS") else "red"', 'if check.verdict else "red"'),
+    ("a full gate keeps", 'env.get("HOLON_CHECK_KEEP") == "1"', 'True'),
+    ("a kept check is named PASS", 'check.verdict = f"KEPT {check.name} (', 'check.verdict = f"PASS {check.name} ('),
+]
+
+
+def runner_cases(runner, seed, count, stats):
+    for number in range(count):
+        with tempfile.TemporaryDirectory(prefix="test-keep-") as folder:
+            problem = run_gates(runner, random.Random(f"runner/{seed}/{number}"), Path(folder), stats)
+        if problem:
+            return f"runner case {number}: {problem}"
+    return None
+
+
 def table_problems(lcm):
     """The table has one row for each check of the two recipes, and no other."""
     dump = json.loads(subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--dump", "--dump-format", "json"], check=True,
@@ -372,6 +464,17 @@ def main():
             found = cases(load(SOURCE.replace(old, new)), seed, 10 * count, collections.Counter())
             print(f"planted fault {name!r}: {found or 'NOT FOUND'}")
             failures += [] if found else [f"planted fault {name!r} stays green"]
+    runner = (REPO / "scripts/side-by-side.py").read_text()
+    stats = collections.Counter()
+    problem = runner_cases(runner, seed, max(4, count // 4), stats)
+    failures += [problem] if problem else [f"no case has: {name}" for name in ("runner: kept", "runner: a red check", "runner: a stopped gate") if not stats[name]]
+    for name, number in sorted(stats.items()):
+        print(f"{number:6} {name}")
+    for name, old, new in RUNNER_FAULTS if not problem else ():
+        assert runner.count(old) == 1, f"planted fault {name!r}: its text stands {runner.count(old)} times in the runner"
+        found = runner_cases(runner.replace(old, new), seed, 5 * count, collections.Counter())
+        print(f"planted fault {name!r}: {(found or 'NOT FOUND').splitlines()[0]}")
+        failures += [] if found else [f"planted fault {name!r} stays green"]
     for failure in failures:
         print(f"FAIL {failure}  (SEED={seed})")
     print(f"test-keep-check-results: {len(failures)} failure(s)")

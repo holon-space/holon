@@ -132,13 +132,16 @@ track_selected() {
 # Says in the log and in a skipped row that step $1 ($2) repeats its run of job $3 (on tip $4, when it is another) with five tests at once.
 five_at_once() {
   echo "repeat with five tests at once: the time limit alone stopped the tests of $2 in $3"
+  note_row "$1" "$2" "five tests at once" "{\"reused_from\": \"$3\"${4:+, \"from_tip\": \"$4\"}}"
+}
+# Writes a skipped row for step $1 ($2) with the reason $3 and the fields of the JSON object $4.
+note_row() {
   python3 - "$ROWS" "$GATE" "$GATE_CARDS" "$@" <<'PY'
 import datetime, json, os, sys
-rows, gate, cards, n, name, red_job, old = sys.argv[1:]
+rows, gate, cards, n, name, reason, more = sys.argv[1:]
 now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 row = {"gate": gate, "cards": cards, "step": int(n), "name": name, "start": now, "end": now, "skipped": True,
-       "reason": "five tests at once", "reused_from": red_job, "job": os.environ.get("GATE_JOB_ID") or os.environ.get("FLOW_JOB_ID", ""),
-       "tip": os.environ["GATE_TIP"], **({"from_tip": old} if old else {})}
+       "reason": reason, "job": os.environ.get("GATE_JOB_ID") or os.environ.get("FLOW_JOB_ID", ""), "tip": os.environ["GATE_TIP"], **json.loads(more)}
 open(rows, "a").write(json.dumps(row) + "\n")
 PY
 }
@@ -176,7 +179,14 @@ gate_step() {
     five_at_once "$n" "$name" "${log#five:}" "$old" || return
     local -x NEXTEST_TEST_THREADS=5
   fi
+  local kept=$GATE_ATTEST_ROOT/kept-$name.json
+  if [ "$name" = featuremap ] || [ "$name" = gate-arch ]; then
+    # Their runner, scripts/side-by-side.py, stores each result, and keeps one only when steps may be reused.
+    local -x HOLON_CHECK_STORE HOLON_CHECK_GIT HOLON_CHECK_TIP=$GATE_TIP HOLON_CHECK_JOB=${GATE_JOB_ID:-$GATE} HOLON_CHECK_KEEP=${GATE_REUSE:-} HOLON_CHECK_KEPT=$kept
+    HOLON_CHECK_STORE="$(dirname "$ROWS")/check-results" HOLON_CHECK_GIT=$(jj --ignore-working-copy git root) || return
+  fi
   FLOW_JOB_ID=${GATE_JOB_ID:-${FLOW_JOB_ID:-}} step "$n" "$name" env -u GATE_RUN_DIR -u GATE_RECORD -u GATE_SELECTED -u GATE_CHANGED HOLON_JUST_RECORD_ARMED=1 TMPDIR="$GATE_STEP_TMP" "$@" || rc=$?
+  [ ! -e "$kept" ] || note_row "$n" "$name" kept "{\"kept\": $(cat "$kept")}" || return
   mkdir -p "$ATTEST_STORE/${GATE_JOB_ID:-$GATE}"
   rm -rf "$ATTEST_STORE/${GATE_JOB_ID:-$GATE}/$name"
   cp -R "$GATE_ATTEST_DIR" "$ATTEST_STORE/${GATE_JOB_ID:-$GATE}/$name"
