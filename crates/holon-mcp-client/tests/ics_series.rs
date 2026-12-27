@@ -142,6 +142,14 @@ fn instant(local: NaiveDateTime, zone: Tz) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
+/// The moment of an entry. A skipped time has the offset from before the clock
+/// change (RFC 5545, 3.3.5).
+fn moment(local: NaiveDateTime, zone: Tz) -> DateTime<Utc> {
+    let day = Duration::days(1);
+    instant(local, zone)
+        .unwrap_or_else(|| instant(local - day, zone).expect("the day before has this time") + day)
+}
+
 fn midnight(day: NaiveDate) -> NaiveDateTime {
     day.and_time(NaiveTime::MIN)
 }
@@ -223,7 +231,7 @@ impl Entry {
             End::Until(Form::Date, end) => day <= end.date(),
             End::Until(Form::Local, end) => self.local(day) <= end,
             End::Until(Form::Utc | Form::LateUtc, end) => {
-                instant(self.local(day), zone).is_some_and(|at| at <= end.and_utc())
+                moment(self.local(day), zone) <= end.and_utc()
             }
         }
     }
@@ -540,7 +548,7 @@ fn end_of(entry: &Entry, zone: Tz, drawn: DrawnEnd, time: NaiveTime) -> End {
     let written = match form {
         Form::Date => midnight(day),
         Form::LateUtc => day.and_hms_opt(23, 59, 59).expect("a time of each day"),
-        Form::Utc if !entry.is_all_day() => instant(local, zone).map_or(local, |at| at.naive_utc()),
+        Form::Utc if !entry.is_all_day() => moment(local, zone).naive_utc(),
         Form::Utc | Form::Local => local,
     };
     End::Until(form, written)
@@ -1023,6 +1031,42 @@ impl Counts {
 }
 
 // --- properties ------------------------------------------------------------
+
+/// A series is left out from the end on that includes its entry at a skipped
+/// time, and with no earlier end. Each end near an entry is tried, so nothing
+/// is drawn.
+#[test]
+fn a_skipped_time_leaves_a_series_out_only_when_it_is_an_entry() {
+    let sunday = || Names::Weekly(BTreeSet::from([6]));
+    let mut wrong = Vec::new();
+    for (zone, first, hour, names, interval, skipped) in [
+        (Tz::America__Havana, day(2026, 1, 4), 0, sunday(), 1, 9),
+        (Tz::Europe__Berlin, day(2026, 2, 3), 2, Names::Daily, 3, 18),
+        (
+            Tz::Australia__Lord_Howe,
+            day(2026, 8, 20),
+            2,
+            Names::Daily,
+            3,
+            15,
+        ),
+    ] {
+        let at = first.and_hms_opt(hour, 0, 0).expect("a time of each day");
+        let last = first + Days::new(365);
+        for (form, number) in FORMS
+            .into_iter()
+            .flat_map(|form| (0..30).map(move |number| (form, number)))
+        {
+            let mut entry = series(First::Time(at, Written::Own(zone)), names.clone(), interval);
+            let end = end_of(&entry, zone, DrawnEnd::Near(form, number, 0, 0), at.time());
+            entry.rule.as_mut().expect("a series").end = end;
+            if entry.is_drawn(zone, last) != (number < skipped) {
+                wrong.push(format!("{zone}, entry {number}, {end:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 
 /// Each entry has its row on each of its days up to and with the last one, and
 /// no other row exists.
