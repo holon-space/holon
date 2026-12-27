@@ -118,18 +118,25 @@ pub struct ReactiveView {
     row_reads: crate::reactive::ReadSink,
     /// The making a partitioned view is part of: its children are made in it,
     /// so their reads are noted into it.
-    partition_frame: Vec<crate::reactive::ReadSink>,
+    partition_frame: crate::reactive::ReadFrame,
     /// Counts the changes of an input in `row_reads`; the drivers make their
     /// rows again on each new count.
     row_wakes: Mutable<u64>,
-    /// The clock of the view inputs when the driver started.
-    rows_since: std::sync::atomic::AtomicU64,
+    /// The clock of the view inputs when the driver last made its rows for
+    /// them.
+    rows_since: Arc<std::sync::atomic::AtomicU64>,
+    /// A size change came that only the list's next space pays: its holder
+    /// gives that space when it is made again.
+    size_owed: Arc<std::sync::atomic::AtomicBool>,
+    /// The place of this list among the lists of its view with the same
+    /// `stable_cache_key`, in view order.
+    shell_slot: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "pbt"))]
     pub(crate) probe: Arc<DriverProbe>,
 }
 
 /// Virtual child slot: the parent context. The rows give the entity type.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VirtualChildSlot {
     /// The block that the collection renders; `None` in a view that names none.
     pub parent_id: Option<holon_api::EntityUri>,
@@ -792,9 +799,11 @@ impl ReactiveView {
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             row_reads: Default::default(),
-            partition_frame: Vec::new(),
+            partition_frame: Default::default(),
             row_wakes: Mutable::new(0),
             rows_since: Default::default(),
+            size_owed: Default::default(),
+            shell_slot: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -824,9 +833,11 @@ impl ReactiveView {
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             row_reads: Default::default(),
-            partition_frame: Vec::new(),
+            partition_frame: Default::default(),
             row_wakes: Mutable::new(0),
             rows_since: Default::default(),
+            size_owed: Default::default(),
+            shell_slot: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -876,7 +887,16 @@ impl ReactiveView {
     /// `Mutable::set_neq` so a no-op update is free at the signal level.
     pub fn set_space(&self, space: Option<AvailableSpace>) {
         if let Some(m) = self.space_mutable() {
+            let same = m.get_cloned() == space;
             m.set_neq(space);
+            // Rows that read the window size outside the space still owe it.
+            if self
+                .size_owed
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                && same
+            {
+                self.row_wakes.replace_with(|w| *w + 1);
+            }
         }
     }
 
@@ -905,9 +925,11 @@ impl ReactiveView {
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             row_reads: Default::default(),
-            partition_frame: crate::reactive::current_reads(),
+            partition_frame: crate::reactive::current_frame(),
             row_wakes: Mutable::new(0),
             rows_since: Default::default(),
+            size_owed: Default::default(),
+            shell_slot: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -944,9 +966,11 @@ impl ReactiveView {
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             row_reads: Default::default(),
-            partition_frame: Vec::new(),
+            partition_frame: Default::default(),
             row_wakes: Mutable::new(0),
             rows_since: Default::default(),
+            size_owed: Default::default(),
+            shell_slot: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -961,9 +985,11 @@ impl ReactiveView {
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             row_reads: Default::default(),
-            partition_frame: Vec::new(),
+            partition_frame: Default::default(),
             row_wakes: Mutable::new(0),
             rows_since: Default::default(),
+            size_owed: Default::default(),
+            shell_slot: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -981,9 +1007,11 @@ impl ReactiveView {
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             row_reads: Default::default(),
-            partition_frame: Vec::new(),
+            partition_frame: Default::default(),
             row_wakes: Mutable::new(0),
             rows_since: Default::default(),
+            size_owed: Default::default(),
+            shell_slot: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -1094,6 +1122,142 @@ impl ReactiveView {
         h.finish()
     }
 
+    /// The key of the shell that shows this list: two lists of one view with
+    /// the same `stable_cache_key` get two shells. The first one keeps the
+    /// `stable_cache_key` itself.
+    pub fn shell_key(&self) -> u64 {
+        use std::hash::Hash;
+        use std::hash::Hasher;
+        let key = self.stable_cache_key();
+        match self.shell_slot.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => key,
+            slot => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (key, slot).hash(&mut h);
+                h.finish()
+            }
+        }
+    }
+
+    /// The rows a streaming list shows, as its provider names them.
+    fn rows_identity(&self) -> Option<u64> {
+        match &self.inner {
+            ReactiveViewInner::Block { data_source, .. }
+            | ReactiveViewInner::Collection { data_source, .. }
+            | ReactiveViewInner::Grouped { data_source, .. } => Some(data_source.cache_identity()),
+            ReactiveViewInner::Static
+            | ReactiveViewInner::StaticCollection { .. }
+            | ReactiveViewInner::PartitionedStatic { .. } => None,
+        }
+    }
+
+    /// Whether `other` shows the same rows as `self` in the same way, for
+    /// every value that is written into a list when its view is made. A list
+    /// with a function that divides the width is never the same: functions
+    /// cannot be compared.
+    pub fn same_list_as(&self, other: &ReactiveView) -> bool {
+        let same_rows = |a: &Arc<dyn ReactiveRowProvider>, b: &Arc<dyn ReactiveRowProvider>| {
+            a.cache_identity() == b.cache_identity()
+        };
+        match (&self.inner, &other.inner) {
+            (
+                ReactiveViewInner::Block {
+                    _block_id: block_a,
+                    data_source: rows_a,
+                    item_template: template_a,
+                    space: _,
+                },
+                ReactiveViewInner::Block {
+                    _block_id: block_b,
+                    data_source: rows_b,
+                    item_template: template_b,
+                    space: _,
+                },
+            ) => block_a == block_b && same_rows(rows_a, rows_b) && template_a == template_b,
+            (
+                ReactiveViewInner::Collection {
+                    layout: layout_a,
+                    data_source: rows_a,
+                    item_template: template_a,
+                    sort_key: sort_a,
+                    space: _,
+                    child_space_fn: None,
+                    virtual_child: new_line_a,
+                    rules: rules_a,
+                    context_root_id: root_a,
+                },
+                ReactiveViewInner::Collection {
+                    layout: layout_b,
+                    data_source: rows_b,
+                    item_template: template_b,
+                    sort_key: sort_b,
+                    space: _,
+                    child_space_fn: None,
+                    virtual_child: new_line_b,
+                    rules: rules_b,
+                    context_root_id: root_b,
+                },
+            ) => {
+                layout_a == layout_b
+                    && same_rows(rows_a, rows_b)
+                    && template_a == template_b
+                    && sort_a == sort_b
+                    && new_line_a == new_line_b
+                    && rules_a == rules_b
+                    && root_a == root_b
+            }
+            (
+                ReactiveViewInner::Grouped {
+                    layout: layout_a,
+                    data_source: rows_a,
+                    item_template: template_a,
+                    rules: rules_a,
+                    lane_field: field_a,
+                    lane_label_default: unnamed_a,
+                    lane_order: order_a,
+                    sort_key: sort_a,
+                    space: _,
+                },
+                ReactiveViewInner::Grouped {
+                    layout: layout_b,
+                    data_source: rows_b,
+                    item_template: template_b,
+                    rules: rules_b,
+                    lane_field: field_b,
+                    lane_label_default: unnamed_b,
+                    lane_order: order_b,
+                    sort_key: sort_b,
+                    space: _,
+                },
+            ) => {
+                layout_a == layout_b
+                    && same_rows(rows_a, rows_b)
+                    && template_a == template_b
+                    && rules_a == rules_b
+                    && field_a == field_b
+                    && unnamed_a == unnamed_b
+                    && order_a == order_b
+                    && sort_a == sort_b
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether an input the rows read changed after the driver answered the
+    /// last change.
+    fn rows_outdated(&self, changes: &crate::reactive::ViewChanges) -> bool {
+        changes
+            .outdated_by(
+                &self.row_reads.lock().unwrap(),
+                self.rows_since.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .is_some()
+    }
+
+    fn is_running(&self) -> bool {
+        self.driver_handle.lock().unwrap().is_some()
+    }
+
     /// Start the streaming pipeline. Spawns the driver internally, stores
     /// AbortHandle. No-op for Static variant.
     pub fn start(
@@ -1117,15 +1281,35 @@ impl ReactiveView {
         // Stop any existing driver first
         self.stop();
 
-        let wakes: futures::future::BoxFuture<'static, ()> = match services.view_changes() {
+        let view_changes = services.view_changes();
+        let wakes: futures::future::BoxFuture<'static, ()> = match view_changes.clone() {
             Some(changes) => {
                 self.rows_since
                     .store(changes.now(), std::sync::atomic::Ordering::SeqCst);
                 let row_wakes = self.row_wakes.clone();
-                let reads = crate::reactive::ViewReads::new(changes, self.row_reads.clone());
-                Box::pin(reads.wakes().for_each(move |n| {
+                let rows_since = self.rows_since.clone();
+                let row_reads = self.row_reads.clone();
+                let size_owed = self.size_owed.clone();
+                let reads =
+                    crate::reactive::ViewReads::new(changes.clone(), self.row_reads.clone());
+                Box::pin(reads.wakes_after(changes.now()).for_each(move |n| {
                     if n > 0 {
-                        row_wakes.replace_with(|w| *w + 1);
+                        let mut others = row_reads.lock().unwrap().clone();
+                        others.remove(&crate::reactive::ViewInput::WindowSize);
+                        let only_size = changes
+                            .outdated_by(
+                                &others,
+                                rows_since.load(std::sync::atomic::Ordering::SeqCst),
+                            )
+                            .is_none();
+                        // The driver makes its rows again for every change up
+                        // to now.
+                        rows_since.store(changes.now(), std::sync::atomic::Ordering::SeqCst);
+                        if only_size {
+                            size_owed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        } else {
+                            row_wakes.replace_with(|w| *w + 1);
+                        }
                     }
                     async {}
                 }))
@@ -1138,14 +1322,21 @@ impl ReactiveView {
             notice,
             wakes,
         ));
-        let sinks = match &self.inner {
-            ReactiveViewInner::PartitionedStatic { .. } => self.partition_frame.clone(),
-            _ => vec![self.row_reads.clone()],
+        let partition_frame = match &self.inner {
+            ReactiveViewInner::PartitionedStatic { .. } => Some(self.partition_frame.clone()),
+            _ => None,
         };
+        let row_reads = self.row_reads.clone();
+        // A row's space comes from the list, whose own making read it and so
+        // wakes the list's holder; the rows count it from now.
         let driver = futures::future::poll_fn(move |cx| {
-            crate::reactive::reading_into(sinks.clone(), || {
-                std::future::Future::poll(driver.as_mut(), cx)
-            })
+            let frame = partition_frame
+                .clone()
+                .unwrap_or_else(|| crate::reactive::ReadFrame {
+                    sinks: vec![row_reads.clone()],
+                    space_at: view_changes.as_ref().map_or(0, |changes| changes.now()),
+                });
+            crate::reactive::reading_into(frame, || std::future::Future::poll(driver.as_mut(), cx))
         });
         let (abort_handle, abort_reg) = AbortHandle::new_pair();
         let abortable = futures::future::Abortable::new(driver, abort_reg);
@@ -1997,17 +2188,22 @@ impl ReactiveView {
                 None => Box::pin(std::future::pending()),
             };
 
-        // A change of a view input the rows read makes every row again.
+        // A change of a view input the rows read, or of the list's space,
+        // makes every row again, as one change of the list.
         let view_driver = {
             use futures_signals::signal::SignalExt;
             let tree = tree.clone();
             let row_map = row_map.clone();
             let interpret_unrecorded = interpret_unrecorded.clone();
             let get_sort_key = get_sort_key.clone();
-            let mut shown = self.row_wakes.get();
-            self.row_wakes.signal().for_each(move |wakes| {
-                if wakes != shown {
-                    shown = wakes;
+            let mut shown = (self.row_wakes.get(), space.get_cloned());
+            futures_signals::map_ref! {
+                let wakes = self.row_wakes.signal(),
+                let space = space.signal_cloned() => (*wakes, *space)
+            }
+            .for_each(move |now| {
+                if now != shown {
+                    shown = now;
                     let updates: Vec<crate::mutable_tree::TreeEntry<TreeRank>> = {
                         let rm = row_map.lock().unwrap();
                         rm.iter()
@@ -2022,10 +2218,7 @@ impl ReactiveView {
                             })
                             .collect()
                     };
-                    let mut t = tree.lock().unwrap();
-                    for (id, parent, sk, w, ov) in updates {
-                        t.update(&id, parent, sk, w, ov);
-                    }
+                    tree.lock().unwrap().update_all(updates);
                 }
                 async {}
             })
@@ -2130,6 +2323,7 @@ impl ReactiveView {
             let ds = data_source.clone();
             let rules = config_rules;
             let advice_tmpl = advice_tmpl.clone();
+            let shown = target.clone();
             move |tmpl: &RenderExpr,
                   row: Arc<holon_api::widget_spec::DataRow>,
                   child_space: Option<AvailableSpace>,
@@ -2170,6 +2364,17 @@ impl ReactiveView {
                 );
                 node.interpret_fn = Some(nif.clone());
                 node.occurrence = occurrence;
+                // The row shown now, not the one at the start of this making.
+                let old = node.row_id().and_then(|id| {
+                    shown
+                        .lock_ref()
+                        .iter()
+                        .find(|o| o.row_id() == Some(id.clone()) && o.occurrence == node.occurrence)
+                        .cloned()
+                });
+                if let Some(old) = old {
+                    take_over_lists(&old, &mut node, svc.as_ref());
+                }
                 let node = Arc::new(node);
                 // An item template may itself contain a collection (the
                 // integration row's `ops_of` cluster). `start_reactive_views`
@@ -2261,7 +2466,10 @@ impl ReactiveView {
                             // kind. Per-row signal cells handle leaf-level
                             // prop updates, but they can't switch the
                             // active variant — only re-interpret can.
-                            target.lock_mut().set_cloned(index, interpret_row(row, occ));
+                            // The making reads `target`, so it is not locked
+                            // meanwhile.
+                            let made = interpret_row(row, occ);
+                            target.lock_mut().set_cloned(index, made);
                         }
                     }
                     VecDiff::InsertAt {
@@ -2273,9 +2481,8 @@ impl ReactiveView {
                         if has_sort || csf.is_some() {
                             rebuild();
                         } else {
-                            target
-                                .lock_mut()
-                                .insert_cloned(index, interpret_row(row, occ));
+                            let made = interpret_row(row, occ);
+                            target.lock_mut().insert_cloned(index, made);
                         }
                     }
                     VecDiff::RemoveAt { index } => {
@@ -2292,7 +2499,8 @@ impl ReactiveView {
                         if has_sort || csf.is_some() {
                             rebuild();
                         } else {
-                            target.lock_mut().push_cloned(interpret_row(row, occ));
+                            let made = interpret_row(row, occ);
+                            target.lock_mut().push_cloned(made);
                         }
                     }
                     VecDiff::Pop {} => {
@@ -3191,21 +3399,195 @@ impl RowPass<'_> {
     }
 }
 
-/// Walk a ReactiveViewModel tree and start all ReactiveViews found within.
+/// Walk a ReactiveViewModel tree and start all ReactiveViews found within;
+/// a list taken over from an older view runs already.
 pub fn start_reactive_views(
     tree: &ReactiveViewModel,
     services: &Arc<dyn crate::reactive::BuilderServices>,
     rt: &tokio::runtime::Handle,
 ) {
-    // Start this node's collection if it has one
     if let Some(ref view) = tree.collection {
-        view.start(services.clone(), rt);
+        if !view.is_running() {
+            view.start(services.clone(), rt);
+        }
     }
 
     // Walk children recursively
     walk_children(tree, &|child| {
         start_reactive_views(child, services, rt);
     });
+}
+
+/// Gives a view made again the lists of the view it replaces, so it never
+/// shows a list with 0 rows. Old and new lists pair by their rows, in the
+/// order of the view, each old list at most once. A new list takes the old
+/// list object when both are the same list and no input its rows read is
+/// unanswered; else it starts with the old list's rows. Call it before
+/// [`start_reactive_views`].
+///
+/// Numbers the lists of `new` (see [`number_lists`]) and returns the
+/// `(old, new)` shell keys of each pair whose key changed, so the shell of
+/// the old list can show the new one.
+pub fn take_over_lists(
+    old: &ReactiveViewModel,
+    new: &mut ReactiveViewModel,
+    services: &dyn crate::reactive::BuilderServices,
+) -> Vec<(u64, u64)> {
+    let mut olds = Vec::new();
+    collect_lists(old, &mut olds);
+    let mut lists = OldLists {
+        free: olds.into_iter().map(|o| Some((o.shell_key(), o))).collect(),
+        pairs: Vec::new(),
+    };
+    take_over_in(new, &mut lists, services.view_changes().as_ref());
+    number_lists(new);
+    lists
+        .pairs
+        .into_iter()
+        .map(|(old_key, shown)| (old_key, shown.shell_key()))
+        .filter(|(old_key, new_key)| old_key != new_key)
+        .collect()
+}
+
+/// Gives each list of `tree` its place among the lists with the same
+/// `stable_cache_key`, in view order.
+pub fn number_lists(tree: &ReactiveViewModel) {
+    let mut seen: HashMap<u64, usize> = HashMap::new();
+    walk_made(tree, &mut |n| {
+        if let Some(view) = &n.collection {
+            let slot = seen.entry(view.stable_cache_key()).or_default();
+            view.shell_slot
+                .store(*slot, std::sync::atomic::Ordering::Relaxed);
+            *slot += 1;
+        }
+    });
+}
+
+/// The lists of the old view: free ones with their shell key, and the pairs
+/// made so far with the list each pair shows now.
+struct OldLists {
+    free: Vec<Option<(u64, Arc<ReactiveView>)>>,
+    pairs: Vec<(u64, Arc<ReactiveView>)>,
+}
+
+impl OldLists {
+    /// The first free old list with the rows of `new`.
+    fn claim(&mut self, new: &ReactiveView) -> Option<(u64, Arc<ReactiveView>)> {
+        let rows = new.rows_identity()?;
+        self.free
+            .iter_mut()
+            .find(|old| {
+                old.as_ref()
+                    .is_some_and(|(_, o)| o.rows_identity() == Some(rows))
+            })
+            .and_then(Option::take)
+    }
+}
+
+fn collect_lists(node: &ReactiveViewModel, out: &mut Vec<Arc<ReactiveView>>) {
+    walk_made(node, &mut |n| {
+        if let Some(view) = &n.collection {
+            out.push(view.clone());
+        }
+    });
+}
+
+/// Visits `node` and every node made with it; the rows of a streaming list
+/// are made by its driver, not with the view.
+fn walk_made(node: &ReactiveViewModel, f: &mut dyn FnMut(&ReactiveViewModel)) {
+    f(node);
+    for child in &node.children {
+        walk_made(child, f);
+    }
+    if let Some(slot) = &node.slot {
+        walk_made(&slot.content.get_cloned(), f);
+    }
+    if let Some(view) = node
+        .collection
+        .as_ref()
+        .filter(|v| v.rows_identity().is_none())
+    {
+        for item in view.children_snapshot() {
+            walk_made(&item, f);
+        }
+    }
+}
+
+fn take_over_in(
+    node: &mut ReactiveViewModel,
+    lists: &mut OldLists,
+    changes: Option<&crate::reactive::ViewChanges>,
+) {
+    if let Some(new) = node.collection.clone() {
+        if let Some((old_key, old)) = lists.claim(&new) {
+            let current = changes.is_some_and(|c| !old.rows_outdated(c));
+            if current && old.same_list_as(&new) {
+                old.set_space(new.space_mutable().and_then(|s| s.get_cloned()));
+                lists.pairs.push((old_key, old.clone()));
+                node.collection = Some(old);
+            } else {
+                start_with_rows_of(&new, &old);
+                lists.pairs.push((old_key, new));
+            }
+        }
+    }
+    for child in &mut node.children {
+        match Arc::get_mut(child) {
+            Some(child) => take_over_in(child, lists, changes),
+            None => seed_in(child, lists),
+        }
+    }
+    if let Some(slot) = &node.slot {
+        let mut content = slot.content.lock_mut();
+        match Arc::get_mut(&mut *content) {
+            Some(content) => take_over_in(content, lists, changes),
+            None => seed_in(&content, lists),
+        }
+    }
+    if let Some(view) = node
+        .collection
+        .as_ref()
+        .filter(|v| v.rows_identity().is_none())
+    {
+        for item in view.children_snapshot() {
+            seed_in(&item, lists);
+        }
+    }
+}
+
+/// A node that is not ours alone keeps its lists; they start with the rows
+/// of the old ones.
+fn seed_in(node: &ReactiveViewModel, lists: &mut OldLists) {
+    walk_made(node, &mut |n| {
+        if let Some(new) = &n.collection {
+            if let Some((old_key, old)) = lists.claim(new) {
+                start_with_rows_of(new, &old);
+                lists.pairs.push((old_key, new.clone()));
+            }
+        }
+    });
+}
+
+/// Only a provider with rows sends a first message that replaces the seed;
+/// an empty one sends nothing, and the old rows would stay.
+fn start_with_rows_of(new: &ReactiveView, old: &ReactiveView) {
+    assert!(
+        !new.is_running(),
+        "a new list starts with old rows before its driver runs"
+    );
+    let has_rows = match &new.inner {
+        ReactiveViewInner::Block { data_source, .. }
+        | ReactiveViewInner::Collection { data_source, .. }
+        | ReactiveViewInner::Grouped { data_source, .. } => !data_source.rows_snapshot().is_empty(),
+        ReactiveViewInner::Static
+        | ReactiveViewInner::StaticCollection { .. }
+        | ReactiveViewInner::PartitionedStatic { .. } => {
+            unreachable!("only a streaming list is paired with an old one")
+        }
+    };
+    if has_rows {
+        new.items.lock_mut().replace_cloned(old.children_snapshot());
+    }
 }
 
 /// Walk immediate children of a ReactiveViewModel node.
@@ -6045,86 +6427,61 @@ mod tests {
     /// A change of a view input makes again exactly what it changes: the
     /// panel, or the list whose row it is. Fixed cases first, then drawn ones,
     /// through one check.
-    mod view_wakes {
+    mod take_over {
         use std::sync::Arc;
         use std::time::Duration;
 
-        use futures::FutureExt;
-        use futures::StreamExt;
-        use futures_signals::signal::SignalExt;
         use holon_api::Value;
         use holon_api::widget_spec::DataRow;
         use proptest::prelude::*;
 
         use crate::reactive::BuilderServices;
-        use crate::reactive::ReadSink;
         use crate::reactive::StubBuilderServices;
-        use crate::reactive::ViewReads;
         use crate::reactive::ViewportInfo;
         use crate::reactive_view_model::ReactiveViewModel;
 
-        const IF_SPACE_PX: f32 = 550.0;
-        const SIDE: &str = "block:side";
         const VIEW_ROW: &str = "block:view-row";
-        const ROWS: [&str; 2] = ["block:r1", "block:r2"];
+        /// Id, content, sort key: the content order, the sort-key order and
+        /// the reverse of each all differ.
+        const ROWS: [(&str, &str, &str); 3] = [
+            ("block:r1", "b", "x"),
+            ("block:r2", "c", "z"),
+            ("block:r3", "a", "y"),
+        ];
 
-        /// What the lazy content of a panel's `expand_toggle` reads.
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum Content {
-            Plain,
-            Size,
-            Drawer,
-        }
-
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum Piece {
-            Text,
-            IfSpace,
-            Drawer,
-            Toggle(Content),
-            ListOfToggles,
-        }
-
-        #[derive(Clone, Debug)]
-        enum Change {
-            Sidebar(bool),
-            Size(f32),
-            /// `None` folds the panel's own toggle, `Some(i)` the toggle of
-            /// row `i`.
-            Fold(Option<usize>, bool),
-            /// The panel is made again, as for new data, and the change lands
-            /// after the making read its inputs and before it ends.
-            DuringMaking(Box<Change>),
+        #[derive(Clone, Debug, PartialEq)]
+        struct Panel {
+            width: f32,
+            descending: bool,
+            rule: bool,
+            /// The new-line block, under the block the panel shows.
+            new_line: bool,
         }
 
         #[derive(Clone, Debug)]
         struct Case {
-            pieces: Vec<Piece>,
-            steps: Vec<Change>,
+            old: Panel,
+            new: Panel,
+            /// Whether the old list answered the new size before the view is
+            /// made again.
+            settled: bool,
         }
 
-        fn dsl(piece: Piece) -> String {
-            let if_space = |narrow: &str, wide: &str| {
-                format!(r#"if_space({IF_SPACE_PX:.1}, text("{narrow}"), text("{wide}"))"#)
+        fn dsl(p: &Panel) -> String {
+            let sort = if p.descending { "-content" } else { "content" };
+            let rules = if p.rule {
+                r#", rules: [#{when: eq("level", 0), override: #{sortkey: "-sort_key"}}]"#
+            } else {
+                ""
             };
-            match piece {
-                Piece::Text => r#"text("plain")"#.to_string(),
-                Piece::IfSpace => if_space("narrow", "wide"),
-                Piece::Drawer => format!(r#"drawer("{SIDE}", text("side"))"#),
-                Piece::Toggle(content) => {
-                    let content = match content {
-                        Content::Plain => r#"text("body")"#.to_string(),
-                        Content::Size => if_space("narrow body", "wide body"),
-                        Content::Drawer => format!(r#"drawer("{SIDE}", text("drawer body"))"#),
-                    };
-                    format!(r#"expand_toggle(#{{header: text("head"), content: {content}}})"#)
-                }
-                Piece::ListOfToggles => concat!(
-                    r#"list(#{item_template: expand_toggle(#{header: text(col("content")), "#,
-                    r#"content: text("row body")})})"#
-                )
-                .to_string(),
-            }
+            let new_line = if p.new_line {
+                ", creation_slot: true"
+            } else {
+                ""
+            };
+            format!(
+                r#"tree(#{{parent_id: col("parent_id"), sortkey: "{sort}", item_template: column(text(col("content")), if_space(550.0, text("narrow"), text("wide"))){rules}{new_line}}})"#
+            )
         }
 
         fn viewport(width_px: f32) -> ViewportInfo {
@@ -6135,22 +6492,22 @@ mod tests {
             }
         }
 
+        fn shown(tree: &ReactiveViewModel) -> String {
+            format!("{:#?}", tree.snapshot())
+        }
+
         /// The lines around the first line where `shown` and `fresh` differ.
         fn difference(shown: &str, fresh: &str) -> String {
             let (a, b): (Vec<&str>, Vec<&str>) = (shown.lines().collect(), fresh.lines().collect());
             let first = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
             let around = |lines: &[&str]| {
-                lines[first.saturating_sub(6)..(first + 6).min(lines.len())].join("\n")
+                lines[first.saturating_sub(12)..(first + 6).min(lines.len())].join("\n")
             };
             format!(
                 "first difference at line {first}\nshown:\n{}\nfresh:\n{}",
                 around(&a),
                 around(&b)
             )
-        }
-
-        fn shown_state(tree: &ReactiveViewModel) -> String {
-            format!("{:#?}", tree.snapshot())
         }
 
         fn stop_all(tree: &ReactiveViewModel) {
@@ -6170,54 +6527,829 @@ mod tests {
             stub: Arc<StubBuilderServices>,
             services: Arc<dyn BuilderServices>,
             rows: Arc<dyn holon_api::ReactiveRowProvider>,
-            expr: holon_api::render_types::RenderExpr,
-            reads: Arc<ViewReads>,
-            wakes: std::pin::Pin<Box<dyn futures::Stream<Item = u64> + Send>>,
-            shown: ReactiveViewModel,
         }
 
         impl Harness {
-            fn ctx(&self) -> crate::RenderContext {
+            fn new(width: f32) -> Self {
+                let stub = Arc::new(
+                    StubBuilderServices::new()
+                        .with_view_state()
+                        .with_block_virtual_child(holon_api::entity_profile::VirtualChildConfig {
+                            defaults: std::collections::HashMap::from([(
+                                "content".to_string(),
+                                Value::String(String::new()),
+                            )]),
+                        }),
+                );
+                stub.view_state().ui.set_viewport(viewport(width));
+                let row_set = crate::reactive::ReactiveRowSet::new();
+                row_set.set_generation(1);
+                // The page itself is a row too, else it offers no new line;
+                // the rule sorts the top rows, so there are two.
+                let top = [(VIEW_ROW, "page", "a"), ("block:other", "query", "z")]
+                    .map(|(id, content, sort_key)| (id, content, sort_key, "block:root-layout"));
+                let lines = ROWS.map(|(id, content, sort_key)| (id, content, sort_key, VIEW_ROW));
+                for (id, content, sort_key, parent) in top.into_iter().chain(lines) {
+                    let mut row = super::make_row(id, content);
+                    row.insert("parent_id".into(), Value::String(parent.into()));
+                    row.insert("sort_key".into(), Value::String(sort_key.into()));
+                    row_set.apply_change(
+                        holon_api::Change::Created {
+                            data: super::enriched(row),
+                            origin: super::remote_origin(),
+                        },
+                        1,
+                    );
+                }
+                Self {
+                    services: stub.clone(),
+                    stub,
+                    rows: Arc::new(row_set),
+                }
+            }
+
+            /// A making of `panel` at the current state; its drivers do not
+            /// run yet.
+            fn make(&self, panel: &Panel) -> ReactiveViewModel {
+                let expr =
+                    holon_api::render_dsl::parse_render_dsl(&dsl(panel)).expect("the panel parses");
                 let mut row = DataRow::new();
                 row.insert("id".into(), Value::String(VIEW_ROW.into()));
                 let mut ctx = crate::RenderContext::for_row(Arc::new(row));
                 ctx.data_source = Some(self.rows.clone());
-                ctx.with_optional_space(self.services.viewport_snapshot())
+                let ctx = ctx
+                    .with_context_entity(VIEW_ROW)
+                    .with_optional_space(self.services.viewport_snapshot());
+                crate::reactive::reading_into(Default::default(), || {
+                    self.services.interpret(&expr, &ctx)
+                })
             }
 
-            fn apply(&self, change: &Change) {
-                match change {
-                    Change::Sidebar(open) => self.stub.set_widget_open(SIDE, *open),
-                    Change::Size(width) => self.stub.view_state().ui.set_viewport(viewport(*width)),
-                    Change::Fold(target, open) => self
-                        .stub
-                        .set_block_expanded_view(target.map_or(VIEW_ROW, |i| ROWS[i]), *open),
-                    Change::DuringMaking(_) => unreachable!("a making does not nest"),
-                }
-            }
-
-            fn make(&self, during: Option<&Change>) -> ReactiveViewModel {
-                let ctx = self.ctx();
-                let tree = self.reads.making(|| {
-                    let tree = self.services.interpret(&self.expr, &ctx);
-                    if let Some(change) = during {
-                        self.apply(change);
-                    }
-                    tree
-                });
+            fn start(&self, tree: &ReactiveViewModel) {
                 crate::reactive_view::start_reactive_views(
-                    &tree,
+                    tree,
                     &self.services,
                     &tokio::runtime::Handle::current(),
                 );
-                tree
             }
 
-            /// What a making of the current state shows; its reads wake
-            /// nothing.
+            /// What a view of `panel` made new at the current state shows.
+            async fn fresh(&self, panel: &Panel) -> String {
+                let tree = self.make(panel);
+                self.start(&tree);
+                settle().await;
+                let s = shown(&tree);
+                stop_all(&tree);
+                s
+            }
+        }
+
+        async fn check(case: &Case) -> Result<(), String> {
+            let h = Harness::new(case.old.width);
+            let old = h.make(&case.old);
+            h.start(&old);
+            settle().await;
+            if shown(&old) != h.fresh(&case.old).await {
+                return Err("two makings of one state differ; the oracle needs them equal".into());
+            }
+            h.stub
+                .view_state()
+                .ui
+                .set_viewport(viewport(case.new.width));
+            if case.settled {
+                settle().await;
+            }
+            let mut new = h.make(&case.new);
+            crate::reactive_view::take_over_lists(&old, &mut new, &*h.services);
+            drop(old);
+            let rows = new.collection.as_ref().expect("the panel is a list");
+            if rows.children_snapshot().is_empty() {
+                return Err("the view made again shows 0 rows before its driver ran".into());
+            }
+            h.start(&new);
+            settle().await;
+            let fresh = h.fresh(&case.new).await;
+            let after = shown(&new);
+            stop_all(&new);
+            if after != fresh {
+                return Err(format!(
+                    "the view made again differs from a view made new\n{}",
+                    difference(&after, &fresh)
+                ));
+            }
+            Ok(())
+        }
+
+        fn run(case: &Case) -> Result<(), String> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("a test runtime")
+                .block_on(check(case))
+        }
+
+        fn panel() -> impl Strategy<Value = Panel> {
+            (
+                prop_oneof![Just(400.0f32), Just(1200.0f32)],
+                any::<bool>(),
+                any::<bool>(),
+                any::<bool>(),
+            )
+                .prop_map(|(width, descending, rule, new_line)| Panel {
+                    width,
+                    descending,
+                    rule,
+                    new_line,
+                })
+        }
+
+        fn case() -> impl Strategy<Value = Case> {
+            (panel(), panel(), any::<bool>()).prop_map(|(old, new, settled)| Case {
+                old,
+                new,
+                settled,
+            })
+        }
+
+        /// One case per kind of change, each alone.
+        fn fixed_cases() -> Vec<Case> {
+            let base = Panel {
+                width: 1200.0,
+                descending: false,
+                rule: false,
+                new_line: true,
+            };
+            let with = |f: fn(&mut Panel)| {
+                let mut p = base.clone();
+                f(&mut p);
+                p
+            };
+            [
+                with(|_| {}),
+                with(|p| p.width = 400.0),
+                with(|p| p.descending = true),
+                with(|p| p.rule = true),
+                with(|p| p.new_line = false),
+            ]
+            .into_iter()
+            .flat_map(|new| {
+                [true, false].map(|settled| Case {
+                    old: base.clone(),
+                    new: new.clone(),
+                    settled,
+                })
+            })
+            .collect()
+        }
+
+        /// Every kind of change shows on screen, else the property could not
+        /// see a list that missed it.
+        #[test]
+        fn each_drawn_change_shows() {
+            crate::shadow_builders::register_render_dsl_widget_names();
+            let shows = |case: &Case| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(true)
+                    .build()
+                    .expect("a test runtime")
+                    .block_on(async {
+                        let h = Harness::new(case.old.width);
+                        let old = h.fresh(&case.old).await;
+                        h.stub
+                            .view_state()
+                            .ui
+                            .set_viewport(viewport(case.new.width));
+                        old != h.fresh(&case.new).await
+                    })
+            };
+            let silent: Vec<_> = fixed_cases()
+                .into_iter()
+                .filter(|c| c.settled && c.old != c.new && !shows(c))
+                .map(|c| c.new)
+                .collect();
+            assert!(silent.is_empty(), "changes that do not show: {silent:?}");
+        }
+
+        #[test]
+        fn a_view_made_again_shows_what_a_view_made_new_shows() {
+            crate::shadow_builders::register_render_dsl_widget_names();
+            let mut failures: Vec<String> = fixed_cases()
+                .iter()
+                .filter_map(|case| run(case).err().map(|e| format!("fixed {case:?}: {e}")))
+                .collect();
+            let mut runner =
+                proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+                    cases: 32,
+                    failure_persistence: None,
+                    ..proptest::test_runner::Config::default()
+                });
+            if let Err(e) = runner.run(&case(), |case| run(&case).map_err(TestCaseError::fail)) {
+                failures.push(format!("drawn: {e}"));
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        }
+    }
+
+    mod view_wakes {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use anyhow::Result;
+        use futures::FutureExt;
+        use futures::StreamExt;
+        use futures_signals::signal::SignalExt;
+        use holon_api::EntityUri;
+        use holon_api::QueryLanguage;
+        use holon_api::Value;
+        use holon_api::render_types::RenderExpr;
+        use holon_api::widget_spec::DataRow;
+        use proptest::prelude::*;
+
+        use crate::RenderContext;
+        use crate::WidgetState;
+        use crate::reactive::BuilderServices;
+        use crate::reactive::ReactiveRowSet;
+        use crate::reactive::ReadSink;
+        use crate::reactive::StubBuilderServices;
+        use crate::reactive::ViewChanges;
+        use crate::reactive::ViewReads;
+        use crate::reactive::ViewportInfo;
+        use crate::reactive_view_model::ReactiveViewModel;
+        use crate::render_interpreter::RenderInterpreter;
+
+        const IF_SPACE_PX: f32 = 550.0;
+        const SIDE: &str = "block:side";
+        const VIEW_ROW: &str = "block:view-row";
+        const ROWS: [&str; 2] = ["block:r1", "block:r2"];
+        const MODES: usize = 3;
+
+        /// What the lazy content of an `expand_toggle` reads.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Content {
+            Plain,
+            Size,
+            Drawer,
+            /// The text of the row the toggle sits on.
+            Row,
+            /// A second toggle whose own content reads the size.
+            Nested,
+            /// The toggle's row through its profile, which shows the window
+            /// width outside the space.
+            Entity,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Piece {
+            Text,
+            IfSpace,
+            Drawer,
+            Toggle(Content),
+            ListOfToggles(Content),
+            /// A list whose rows show the window width through their profile.
+            Entities,
+            /// The `view_mode_switcher` of a query block: the shipped tree,
+            /// table and board modes.
+            Switcher,
+        }
+
+        #[derive(Clone, Debug)]
+        enum Change {
+            Sidebar(bool),
+            Size(f32),
+            /// `None` folds the panel's own toggle, `Some(i)` the toggle of
+            /// row `i`.
+            Fold(Option<usize>, bool),
+            /// The panel is made again, as for new data, and the change lands
+            /// after the making read its inputs and before it ends.
+            DuringMaking(Box<Change>),
+            /// Another text of list row `i`.
+            Edit(usize),
+            /// Another text of the panel's own row; the panel is made again.
+            ViewRow,
+            /// A click on the mode at this place of the switcher's bar.
+            Click(usize),
+            /// The toggle opens, and the change lands while its content is
+            /// made.
+            OpenDuring(Option<usize>, Box<Change>),
+            /// The holder makes the panel again with this width while the
+            /// window keeps its size, as when a sidebar takes width.
+            Holder(f32),
+            /// The panel's render text changes: its rows show another column
+            /// with the same reads.
+            Restyle,
+        }
+
+        /// How a new making reaches what is shown.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Way {
+            /// A panel: the window's structural loop replaces the tree
+            /// (reactive_shell.rs).
+            Panel,
+            /// A row: `RenderEntityView::set_content` merges it with
+            /// `with_update`.
+            Row,
+        }
+
+        #[derive(Clone, Debug)]
+        struct Case {
+            way: Way,
+            pieces: Vec<Piece>,
+            steps: Vec<Change>,
+        }
+
+        /// `source` with each `col("content")` read as `col("id")` and back.
+        fn restyled(source: &str) -> String {
+            let (from, to) = (r#"col("content")"#, r#"col("id")"#);
+            match source.contains(from) {
+                true => source.replace(from, to),
+                false => source.replace(to, from),
+            }
+        }
+
+        fn if_space(narrow: &str, wide: &str) -> String {
+            format!(r#"if_space({IF_SPACE_PX:.1}, text("{narrow}"), text("{wide}"))"#)
+        }
+
+        fn content_dsl(content: Content) -> String {
+            match content {
+                Content::Plain => r#"text("body")"#.to_string(),
+                Content::Size => if_space("narrow body", "wide body"),
+                Content::Drawer => format!(r#"drawer("{SIDE}", text("drawer body"))"#),
+                Content::Row => r#"text(col("content"))"#.to_string(),
+                Content::Nested => format!(
+                    r#"expand_toggle(#{{header: text("inner head"), content: {}}})"#,
+                    if_space("narrow inner", "wide inner")
+                ),
+                Content::Entity => "render_entity()".to_string(),
+            }
+        }
+
+        /// The profile of every row: a user profile may pick its variant by
+        /// `viewport_width_px`, which is not the space.
+        fn window_profile() -> holon_api::RenderProfile {
+            let text = |s: &str| {
+                holon_api::render_dsl::parse_render_dsl(&format!(r#"text("{s}")"#))
+                    .expect("the variant parses")
+            };
+            holon_api::RenderProfile {
+                name: "by window".into(),
+                render: text("narrow window"),
+                operations: vec![],
+                variants: vec![holon_api::render_types::RenderVariant {
+                    name: "wide window".into(),
+                    render: text("wide window"),
+                    operations: vec![],
+                    condition: holon_api::Predicate::Gt {
+                        field: "viewport_width_px".into(),
+                        value: Value::Float(IF_SPACE_PX as f64),
+                    },
+                }],
+            }
+        }
+
+        fn dsl(piece: Piece) -> String {
+            match piece {
+                Piece::Text => r#"text("plain")"#.to_string(),
+                Piece::IfSpace => if_space("narrow", "wide"),
+                Piece::Drawer => format!(r#"drawer("{SIDE}", text("side"))"#),
+                Piece::Toggle(content) => format!(
+                    r#"expand_toggle(#{{header: text("head"), content: {}}})"#,
+                    content_dsl(content)
+                ),
+                Piece::ListOfToggles(content) => format!(
+                    r#"list(#{{item_template: expand_toggle(#{{header: text(col("content")), content: {}}})}})"#,
+                    content_dsl(content)
+                ),
+                Piece::Entities => r#"list(#{item_template: render_entity()})"#.to_string(),
+                Piece::Switcher => {
+                    let modes = shipped_modes();
+                    let names: Vec<_> = modes
+                        .iter()
+                        .map(|(name, _)| serde_json::json!({"name": name, "icon": "list"}))
+                        .collect();
+                    let templates: Vec<_> = modes
+                        .iter()
+                        .map(|(name, render)| format!("mode_{name}: {render}"))
+                        .collect();
+                    format!(
+                        r#"view_mode_switcher(#{{entity_uri: "{VIEW_ROW}", modes: {}, default_mode: "{}", {}}})"#,
+                        serde_json::to_string(&serde_json::to_string(&names).unwrap()).unwrap(),
+                        modes[0].0,
+                        templates.join(", ")
+                    )
+                }
+            }
+        }
+
+        /// The name and render text of each collection mode, the default first.
+        fn shipped_modes() -> Vec<(String, String)> {
+            let profile: serde_yaml::Value = serde_yaml::from_str(include_str!(
+                "../../../assets/default/types/collection_profile.yaml"
+            ))
+            .expect("the collection profile parses");
+            let modes: Vec<(String, String)> = profile["variants"]
+                .as_sequence()
+                .expect("the collection profile lists variants")
+                .iter()
+                .map(|v| {
+                    (
+                        v["name"]
+                            .as_str()
+                            .expect("a variant has a name")
+                            .to_string(),
+                        v["render"]
+                            .as_str()
+                            .expect("a variant has a render")
+                            .to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(modes.len(), MODES, "the shipped switcher's modes");
+            modes
+        }
+
+        /// A view row as the collection modes read it.
+        fn row(id: &str, content: &str) -> DataRow {
+            let mut row = super::make_row(id, content);
+            row.insert("parent_id".into(), Value::String(VIEW_ROW.into()));
+            row.insert("sort_key".into(), Value::String(id.into()));
+            row.insert("task_state".into(), Value::String("TODO".into()));
+            row
+        }
+
+        fn viewport(width_px: f32) -> ViewportInfo {
+            ViewportInfo {
+                width_px,
+                height_px: 800.0,
+                scale_factor: 1.0,
+            }
+        }
+
+        /// Stores a change of the view state, as the window does.
+        fn apply_view(stub: &StubBuilderServices, change: &Change) {
+            match change {
+                Change::Sidebar(open) => stub.set_widget_open(SIDE, *open),
+                Change::Size(width) => stub.view_state().ui.set_viewport(viewport(*width)),
+                Change::Fold(target, open) => {
+                    stub.set_block_expanded_view(target.map_or(VIEW_ROW, |i| ROWS[i]), *open)
+                }
+                other => unreachable!("{other:?} is no change of the view state"),
+            }
+        }
+
+        type Hook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+        /// The stub's services, with a hook that runs once inside the next
+        /// interpretation, after it read its inputs and before it ends.
+        #[derive(Clone)]
+        struct Hooked {
+            stub: Arc<StubBuilderServices>,
+            interpreter: Arc<RenderInterpreter<ReactiveViewModel>>,
+            hook: Hook,
+            /// Makings of an `expand_toggle`, that is of a row of a list of
+            /// toggles, by the id of the row.
+            toggles_made: Made,
+        }
+
+        type Made = Arc<Mutex<HashMap<String, usize>>>;
+
+        impl BuilderServices for Hooked {
+            fn interpret(&self, expr: &RenderExpr, ctx: &RenderContext) -> ReactiveViewModel {
+                if matches!(expr, RenderExpr::FunctionCall { name, .. } if name == "expand_toggle")
+                {
+                    let id = match ctx.row().get("id") {
+                        Some(Value::String(id)) => id.clone(),
+                        _ => String::new(),
+                    };
+                    *self.toggles_made.lock().unwrap().entry(id).or_default() += 1;
+                }
+                let made = self.interpreter.interpret(expr, ctx, self);
+                let hook = self.hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                made
+            }
+            fn value_fn_lookup<'a>(
+                &'a self,
+                ctx: &'a RenderContext,
+            ) -> Box<dyn holon_api::render_eval::ValueFnLookup + 'a> {
+                self.interpreter.value_fn_lookup(self, ctx)
+            }
+            fn clone_arc(&self) -> Arc<dyn BuilderServices> {
+                Arc::new(self.clone())
+            }
+            fn widget_state_explicit(&self, id: &str) -> Option<WidgetState> {
+                self.stub.widget_state_explicit(id)
+            }
+            fn block_expanded_view(&self, target_id: &str) -> Option<bool> {
+                self.stub.block_expanded_view(target_id)
+            }
+            fn set_block_expanded_view(&self, target_id: &str, expanded: bool) {
+                self.stub.set_block_expanded_view(target_id, expanded)
+            }
+            fn viewport_snapshot(&self) -> Option<crate::render_context::AvailableSpace> {
+                self.stub.viewport_snapshot()
+            }
+            fn ui_state(&self, block_id: &EntityUri) -> HashMap<String, Value> {
+                self.stub.ui_state(block_id)
+            }
+            fn view_changes(&self) -> Option<ViewChanges> {
+                self.stub.view_changes()
+            }
+            fn focused_block(&self) -> Option<EntityUri> {
+                self.stub.focused_block()
+            }
+            fn virtual_child_config(
+                &self,
+                entity_name: &str,
+            ) -> Option<holon_api::entity_profile::VirtualChildConfig> {
+                self.stub.virtual_child_config(entity_name)
+            }
+            fn provider_cache(&self) -> Option<Arc<crate::provider_cache::ProviderCache>> {
+                self.stub.provider_cache()
+            }
+            fn write_tier_admits(&self, subject: &EntityUri) -> bool {
+                self.stub.write_tier_admits(subject)
+            }
+            fn get_block_data(&self, id: &EntityUri) -> (RenderExpr, Vec<Arc<DataRow>>) {
+                self.stub.get_block_data(id)
+            }
+            fn link_classifier(&self) -> &holon_api::link_parser::LinkTargetClassifier {
+                self.stub.link_classifier()
+            }
+            fn resolve_profile(&self, row: &DataRow) -> Option<holon_api::RenderProfile> {
+                self.stub.resolve_profile(row)
+            }
+            fn entity_operations(
+                &self,
+                entity: &str,
+            ) -> Vec<holon_api::render_types::OperationDescriptor> {
+                self.stub.entity_operations(entity)
+            }
+            fn watch_query(
+                &self,
+                query: &str,
+                lang: QueryLanguage,
+                context: Option<crate::QueryContext>,
+            ) -> Result<holon_api::EnrichedChangeStream> {
+                self.stub.watch_query(query, lang, context)
+            }
+            fn widget_state(&self, id: &str) -> WidgetState {
+                self.stub.widget_state(id)
+            }
+            fn set_widget_open(&self, id: &str, open: bool) {
+                self.stub.set_widget_open(id, open)
+            }
+            fn set_widget_width(&self, id: &str, width: f32, done: bool) {
+                self.stub.set_widget_width(id, width, done)
+            }
+            fn dispatch_intent(&self, intent: crate::operations::OperationIntent) {
+                self.stub.dispatch_intent(intent)
+            }
+            fn dispatch_intent_awaitable(
+                &self,
+                intent: crate::operations::OperationIntent,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<holon_core::Delivery>> + Send + 'static,
+                >,
+            > {
+                self.stub.dispatch_intent_awaitable(intent)
+            }
+            fn present_op(
+                &self,
+                op: holon_api::render_types::OperationDescriptor,
+                params: HashMap<String, Value>,
+            ) {
+                self.stub.present_op(op, params)
+            }
+            fn runtime_handle(&self) -> tokio::runtime::Handle {
+                self.stub.runtime_handle()
+            }
+            fn search_link_candidates(
+                &self,
+                query: &str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Vec<holon_api::LinkCandidate>>>
+                        + Send
+                        + 'static,
+                >,
+            > {
+                self.stub.search_link_candidates(query)
+            }
+        }
+
+        /// The lines around the first line where `shown` and `fresh` differ.
+        fn difference(shown: &str, fresh: &str) -> String {
+            let (a, b): (Vec<&str>, Vec<&str>) = (shown.lines().collect(), fresh.lines().collect());
+            let first = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            let around = |lines: &[&str]| {
+                lines[first.saturating_sub(6)..(first + 6).min(lines.len())].join("\n")
+            };
+            format!(
+                "first difference at line {first}\nshown:\n{}\nfresh:\n{}",
+                around(&a),
+                around(&b)
+            )
+        }
+
+        /// A paint: the window snapshots the tree, which makes the content
+        /// of every open toggle that has none.
+        fn shown_state(tree: &ReactiveViewModel) -> String {
+            let shown = serde_json::to_value(tree.snapshot()).expect("a snapshot serializes");
+            serde_json::to_string_pretty(&sorted(shown)).expect("a JSON value prints")
+        }
+
+        /// The keys of a row are a `HashMap`, whose order differs between two
+        /// makings of one row.
+        fn sorted(value: serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let mut entries: Vec<_> = map.into_iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    serde_json::Value::Object(
+                        entries.into_iter().map(|(k, v)| (k, sorted(v))).collect(),
+                    )
+                }
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.into_iter().map(sorted).collect())
+                }
+                other => other,
+            }
+        }
+
+        /// Every node of `tree`, with the made content of its toggles.
+        fn each_node(tree: &ReactiveViewModel, f: &mut dyn FnMut(&ReactiveViewModel)) {
+            f(tree);
+            let mut nodes: Vec<Arc<ReactiveViewModel>> = tree.children.clone();
+            if let Some(view) = &tree.collection {
+                nodes.extend(view.items.lock_ref().iter().cloned());
+            }
+            if let Some(slot) = &tree.slot {
+                nodes.push(slot.content.get_cloned());
+            }
+            if let Some(content) = tree.lazy_slot.as_ref().and_then(|s| s.cache.get_cloned()) {
+                nodes.push(content);
+            }
+            for node in &nodes {
+                each_node(node, f);
+            }
+        }
+
+        /// For each toggle, by its target and its place among the toggles of
+        /// that target: whether it is open, and the content it holds.
+        fn toggles(tree: &ReactiveViewModel) -> HashMap<(String, usize), (bool, Option<usize>)> {
+            let mut seen = HashMap::new();
+            each_node(tree, &mut |node| {
+                if let Some(slot) = &node.lazy_slot {
+                    let target = node.prop_str("target_id").unwrap_or_default();
+                    let place = seen.keys().filter(|(t, _)| *t == target).count();
+                    let content = slot.cache.get_cloned().map(|c| Arc::as_ptr(&c) as usize);
+                    seen.insert((target, place), (slot.gate.get(), content));
+                }
+            });
+            seen
+        }
+
+        fn stop_all(tree: &ReactiveViewModel) {
+            if let Some(view) = &tree.collection {
+                view.stop();
+            }
+            crate::reactive_view::walk_children(tree, &|child| stop_all(child));
+        }
+
+        async fn settle() {
+            // ALLOW(physical_time): the test runtime's clock is paused, so this
+            // only lets the drivers run.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        struct Harness {
+            stub: Arc<StubBuilderServices>,
+            services: Arc<dyn BuilderServices>,
+            hook: Hook,
+            row_set: Arc<ReactiveRowSet>,
+            row_texts: [String; 2],
+            view_row_text: String,
+            /// The place of the mode a person clicked, `None` before any click.
+            mode: Option<usize>,
+            expr: RenderExpr,
+            source: String,
+            reads: Arc<ViewReads>,
+            wakes: std::pin::Pin<Box<dyn futures::Stream<Item = u64> + Send>>,
+            way: Way,
+            shown: ReactiveViewModel,
+            toggles_made: Made,
+            /// The first new making that showed a list without the rows it
+            /// had before.
+            emptied: Option<String>,
+            /// Whether the panel's own toggle is open.
+            open: bool,
+            /// The width the holder gives the panel, when not the window's.
+            holder: Option<f32>,
+        }
+
+        /// The number of rows each list of `tree` shows, in view order.
+        fn list_lengths(tree: &ReactiveViewModel) -> Vec<usize> {
+            let mut lengths = Vec::new();
+            each_node(tree, &mut |node| {
+                if let Some(view) = &node.collection {
+                    lengths.push(view.items.lock_ref().len());
+                }
+            });
+            lengths
+        }
+
+        impl Harness {
+            fn ctx(&self) -> RenderContext {
+                let mut row = DataRow::new();
+                row.insert("id".into(), Value::String(VIEW_ROW.into()));
+                row.insert("content".into(), Value::String(self.view_row_text.clone()));
+                let mut ctx = RenderContext::for_row(Arc::new(row));
+                ctx.data_source =
+                    Some(self.row_set.clone() as Arc<dyn holon_api::ReactiveRowProvider>);
+                let holder = self.holder;
+                ctx.with_optional_space(self.services.viewport_snapshot().map(
+                    |space| match holder {
+                        Some(width_px) => crate::render_context::AvailableSpace {
+                            width_px,
+                            width_physical_px: width_px * space.scale_factor,
+                            ..space
+                        },
+                        None => space,
+                    },
+                ))
+            }
+
+            fn edit(&mut self, i: usize) {
+                self.row_texts[i] += " edited";
+                self.row_set.apply_change(
+                    holon_api::Change::Updated {
+                        id: ROWS[i].to_string(),
+                        data: super::enriched(row(ROWS[i], &self.row_texts[i])),
+                        origin: super::remote_origin(),
+                    },
+                    1,
+                );
+            }
+
+            /// What a click on the chevron does: the shown toggle's own handle
+            /// and the store (gpui expand_toggle.rs).
+            fn fold(&self, target: Option<usize>, open: bool) {
+                let target = target.map_or(VIEW_ROW, |i| ROWS[i]);
+                each_node(&self.shown, &mut |node| {
+                    if node.lazy_slot.is_some()
+                        && node.prop_str("target_id").as_deref() == Some(target)
+                    {
+                        if let Some(expanded) = &node.expanded {
+                            expanded.set(open);
+                        }
+                    }
+                });
+                self.stub.set_block_expanded_view(target, open);
+            }
+
+            /// What a click on the bar does: the switcher's own handle
+            /// switches the mode.
+            fn click(&self, tree: &ReactiveViewModel) {
+                let Some(place) = self.mode else { return };
+                let mode = &shipped_modes()[place].0;
+                each_node(tree, &mut |node| {
+                    if node.widget_name().as_deref() == Some("view_mode_switcher") {
+                        node.view_mode_switch().switch_mode(mode, &self.services);
+                    }
+                });
+            }
+
+            fn make(&self, during: Option<&Change>) -> ReactiveViewModel {
+                self.reads.making(|| {
+                    let tree = self.services.interpret(&self.expr, &self.ctx());
+                    if let Some(change) = during {
+                        apply_view(&self.stub, change);
+                    }
+                    tree
+                })
+            }
+
+            fn start(&self, tree: &ReactiveViewModel) {
+                crate::reactive_view::start_reactive_views(
+                    tree,
+                    &self.services,
+                    &tokio::runtime::Handle::current(),
+                );
+            }
+
+            /// What a making of the current state shows, with the mode the
+            /// person clicked; its reads wake nothing.
             async fn fresh(&self) -> String {
                 let ctx = self.ctx();
-                let tree = crate::reactive::reading_into(Vec::new(), || {
+                let tree = crate::reactive::reading_into(Default::default(), || {
                     self.services.interpret(&self.expr, &ctx)
                 });
                 crate::reactive_view::start_reactive_views(
@@ -6225,18 +7357,50 @@ mod tests {
                     &self.services,
                     &tokio::runtime::Handle::current(),
                 );
+                self.click(&tree);
                 settle().await;
                 let shown = shown_state(&tree);
                 stop_all(&tree);
                 shown
             }
 
-            /// The new making is merged into the shown tree, as the window
-            /// merges a structural emission.
             async fn remake(&mut self, during: Option<&Change>) {
-                let fresh = self.make(during);
-                stop_all(&self.shown);
-                self.shown.apply_update(&fresh);
+                // Known gap: a clicked mode does not outlive a new making of
+                // its panel.
+                self.mode = None;
+                let before = list_lengths(&self.shown);
+                let mut fresh = self.make(during);
+                match self.way {
+                    Way::Panel => {
+                        crate::reactive_view::take_over_lists(
+                            &self.shown,
+                            &mut fresh,
+                            &*self.services,
+                        );
+                        self.start(&fresh);
+                        self.shown = fresh;
+                    }
+                    Way::Row => {
+                        crate::reactive_view::take_over_lists(
+                            &self.shown,
+                            &mut fresh,
+                            &*self.services,
+                        );
+                        self.start(&fresh);
+                        self.shown = self.shown.with_update(&fresh);
+                    }
+                }
+                if self.emptied.is_none() {
+                    let after = list_lengths(&self.shown);
+                    if let Some(i) =
+                        (0..before.len().min(after.len())).find(|&i| before[i] > 0 && after[i] == 0)
+                    {
+                        self.emptied = Some(format!(
+                            "list {i} shows 0 rows after a new making; it showed {}",
+                            before[i]
+                        ));
+                    }
+                }
                 settle().await;
             }
 
@@ -6247,55 +7411,141 @@ mod tests {
                 }
                 woken
             }
-        }
 
-        fn reads_drawer(pieces: &[Piece]) -> bool {
-            pieces
-                .iter()
-                .any(|p| matches!(p, Piece::Drawer | Piece::Toggle(Content::Drawer)))
-        }
-
-        fn reads_size(pieces: &[Piece]) -> bool {
-            pieces
-                .iter()
-                .any(|p| !matches!(p, Piece::Text | Piece::Toggle(Content::Plain)))
-        }
-
-        /// Whether `change` must wake no panel made of `pieces`.
-        fn wakes_no_panel(pieces: &[Piece], change: &Change) -> bool {
-            match change {
-                Change::Sidebar(_) => !reads_drawer(pieces),
-                Change::Size(_) => !reads_size(pieces),
-                Change::Fold(Some(_), _) => true,
-                Change::Fold(None, _) => !pieces.iter().any(|p| matches!(p, Piece::Toggle(_))),
-                Change::DuringMaking(inner) => wakes_no_panel(pieces, inner),
+            /// Does the step; returns the view change to land in the next
+            /// making of late content.
+            async fn perform(&mut self, change: &Change) -> Option<Change> {
+                match change {
+                    Change::DuringMaking(inner) => {
+                        if let Change::Fold(None, open) = **inner {
+                            self.open = open;
+                        }
+                        self.remake(Some(&**inner)).await
+                    }
+                    Change::Edit(i) => self.edit(*i),
+                    Change::ViewRow => {
+                        self.view_row_text += " edited";
+                        self.remake(None).await;
+                    }
+                    Change::Click(place) => {
+                        self.mode = Some(*place);
+                        self.click(&self.shown);
+                    }
+                    Change::OpenDuring(target, inner) => {
+                        self.open |= target.is_none();
+                        if let Change::Fold(None, open) = **inner {
+                            self.open = open;
+                        }
+                        self.fold(*target, true);
+                        return Some((**inner).clone());
+                    }
+                    Change::Fold(target, open) => {
+                        if target.is_none() {
+                            self.open = *open;
+                        }
+                        self.fold(*target, *open)
+                    }
+                    Change::Holder(width) => {
+                        self.holder = Some(*width);
+                        self.remake(None).await;
+                    }
+                    Change::Restyle => {
+                        self.source = restyled(&self.source);
+                        self.expr = holon_api::render_dsl::parse_render_dsl(&self.source)
+                            .expect("the restyled panel parses");
+                        self.remake(None).await;
+                    }
+                    plain => apply_view(&self.stub, plain),
+                }
+                None
             }
         }
 
-        async fn check(case: &Case) -> Result<(), String> {
-            let stub = Arc::new(StubBuilderServices::new().with_view_state());
+        /// A drawer is a part of the window's layout, and no view puts it into
+        /// a row. The text of a row reaches its view through the row's shared
+        /// data cell, not through a new making. A click also sets the handle
+        /// of the row; only a change from outside sets the store alone, and a
+        /// row keeps its own handle then (known gap).
+        fn fits_a_row(case: &Case) -> bool {
+            !reads_drawer(&case.pieces, true)
+                && !case
+                    .steps
+                    .iter()
+                    .any(|c| matches!(c, Change::ViewRow) || sets_the_store_alone(c))
+        }
+
+        fn sets_the_store_alone(change: &Change) -> bool {
+            matches!(change, Change::DuringMaking(inner) | Change::OpenDuring(_, inner)
+                if matches!(**inner, Change::Fold(..)))
+        }
+
+        /// `open`: whether the panel's own toggle is open; a closed toggle's
+        /// content reads nothing.
+        fn reads_drawer(pieces: &[Piece], open: bool) -> bool {
+            pieces.iter().any(|p| match p {
+                Piece::Drawer | Piece::ListOfToggles(Content::Drawer) => true,
+                Piece::Toggle(Content::Drawer) => open,
+                _ => false,
+            })
+        }
+
+        fn reads_size(pieces: &[Piece], open: bool) -> bool {
+            pieces.iter().any(|p| match p {
+                Piece::Text | Piece::Toggle(Content::Plain | Content::Row) => false,
+                Piece::Toggle(_) => open,
+                _ => true,
+            })
+        }
+
+        /// Whether `change` must wake no panel made of `pieces`; `open` is the
+        /// panel's own toggle after the change.
+        fn wakes_no_panel(pieces: &[Piece], change: &Change, open: bool) -> bool {
+            match change {
+                Change::Sidebar(_) => !reads_drawer(pieces, open),
+                Change::Size(_) => !reads_size(pieces, open),
+                Change::Fold(Some(_), _) => true,
+                Change::Fold(None, _) => !pieces.iter().any(|p| matches!(p, Piece::Toggle(_))),
+                Change::DuringMaking(inner) => wakes_no_panel(pieces, inner, open),
+                Change::Edit(_)
+                | Change::ViewRow
+                | Change::Click(_)
+                | Change::Holder(_)
+                | Change::Restyle => true,
+                Change::OpenDuring(target, inner) => {
+                    wakes_no_panel(pieces, &Change::Fold(*target, true), open)
+                        && wakes_no_panel(pieces, inner, open)
+                }
+            }
+        }
+
+        /// A panel made of `source` over the list rows `rows` (id, text).
+        fn harness(way: Way, source: &str, rows: &[(&str, &str)]) -> Harness {
+            let stub = Arc::new(
+                StubBuilderServices::new()
+                    .with_view_state()
+                    .with_profile(window_profile()),
+            );
             stub.view_state().ui.set_viewport(viewport(1200.0));
-            let services: Arc<dyn BuilderServices> = stub.clone();
-            let row_set = crate::reactive::ReactiveRowSet::new();
+            let hook: Hook = Arc::default();
+            let toggles_made = Made::default();
+            let services: Arc<dyn BuilderServices> = Arc::new(Hooked {
+                stub: stub.clone(),
+                interpreter: Arc::new(crate::shadow_builders::build_shadow_interpreter()),
+                hook: hook.clone(),
+                toggles_made: toggles_made.clone(),
+            });
+            let row_set = Arc::new(ReactiveRowSet::new());
             row_set.set_generation(1);
-            for (id, content) in ROWS.iter().zip(["one", "two"]) {
+            for (id, content) in rows {
                 row_set.apply_change(
                     holon_api::Change::Created {
-                        data: super::enriched(super::make_row(id, content)),
+                        data: super::enriched(row(id, content)),
                         origin: super::remote_origin(),
                     },
                     1,
                 );
             }
-            let source = format!(
-                "column({})",
-                case.pieces
-                    .iter()
-                    .map(|p| dsl(*p))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            let expr = holon_api::render_dsl::parse_render_dsl(&source).expect("the panel parses");
+            let expr = holon_api::render_dsl::parse_render_dsl(source).expect("the panel parses");
             let reads = ViewReads::new(
                 services.view_changes().expect("the stub has a view state"),
                 ReadSink::default(),
@@ -6307,17 +7557,55 @@ mod tests {
                 Some(Some(0)),
                 "no wake before a making"
             );
-            let mut h = Harness {
+            Harness {
                 stub,
                 services,
-                rows: Arc::new(row_set),
+                hook,
+                row_set,
+                row_texts: rows
+                    .iter()
+                    .take(2)
+                    .map(|(_, text)| text.to_string())
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap_or_default(),
+                view_row_text: "the view".to_string(),
+                mode: None,
                 expr,
+                source: source.to_string(),
                 reads,
                 wakes,
+                way,
                 shown: ReactiveViewModel::empty(),
-            };
+                toggles_made,
+                emptied: None,
+                open: false,
+                holder: None,
+            }
+        }
+
+        async fn check(case: &Case) -> Result<(), String> {
+            let source = format!(
+                "column({})",
+                case.pieces
+                    .iter()
+                    .map(|p| dsl(*p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let mut h = harness(case.way, &source, &[(ROWS[0], "one"), (ROWS[1], "two")]);
             h.shown = h.make(None);
+            h.start(&h.shown);
             settle().await;
+            let mut errors = Vec::new();
+            each_node(&h.shown, &mut |node| {
+                if node.is_error() {
+                    errors.push(node.prop_str("message").unwrap_or_default());
+                }
+            });
+            if !errors.is_empty() {
+                return Err(format!("the panel holds error nodes: {errors:?}"));
+            }
             let first = shown_state(&h.shown);
             let fresh = h.fresh().await;
             if first != fresh {
@@ -6328,32 +7616,63 @@ mod tests {
                 ));
             }
             for (n, change) in case.steps.iter().enumerate() {
-                match change {
-                    Change::DuringMaking(inner) => h.remake(Some(&**inner)).await,
-                    plain => {
-                        h.apply(plain);
-                        settle().await;
+                let toggles_before = toggles(&h.shown);
+                let mut during = h.perform(change).await;
+                let mut woken = false;
+                let mut paints = 0;
+                let mut painted = false;
+                // The window paints after each change and after each new
+                // making; a change that lands while a paint makes late content
+                // gets a paint of its own.
+                loop {
+                    settle().await;
+                    if h.woken() {
+                        if !woken && wakes_no_panel(&case.pieces, change, h.open) {
+                            return Err(format!(
+                                "step {n} {change:?}: woke a panel that reads nothing it changed"
+                            ));
+                        }
+                        woken = true;
+                        h.remake(None).await;
+                    } else if painted {
+                        break;
+                    }
+                    paints += 1;
+                    if paints > 4 {
+                        return Err(format!("step {n} {change:?}: woken again at each paint"));
+                    }
+                    painted = true;
+                    if let Some(inner) = during.take() {
+                        let stub = h.stub.clone();
+                        *h.hook.lock().unwrap() = Some(Box::new(move || apply_view(&stub, &inner)));
+                        let _ = shown_state(&h.shown);
+                        if let Some(unfired) = h.hook.lock().unwrap().take() {
+                            unfired();
+                        }
+                    } else {
+                        let _ = shown_state(&h.shown);
                     }
                 }
-                let woken = h.woken();
-                let before = shown_state(&h.shown);
-                let fresh = h.fresh().await;
-                if woken {
-                    if wakes_no_panel(&case.pieces, change) {
-                        return Err(format!(
-                            "step {n} {change:?}: woke a panel that reads nothing it changed"
-                        ));
-                    }
-                    h.remake(None).await;
+                if let Some(emptied) = h.emptied.take() {
+                    return Err(format!("step {n} {change:?}: {emptied}"));
                 }
                 let after = shown_state(&h.shown);
+                let fresh = h.fresh().await;
                 if after != fresh {
                     return Err(format!(
-                        "step {n} {change:?}: asleep (panel woken: {woken}, shown changed by \
-                         the step's own list or wake: {})\n{}",
-                        before != after,
+                        "step {n} {change:?}: asleep (panel woken: {woken})\n{}",
                         difference(&after, &fresh)
                     ));
+                }
+                let toggles_after = toggles(&h.shown);
+                for (key, (open, content)) in &toggles_after {
+                    if let Some((false, before)) = toggles_before.get(key) {
+                        if !open && content.is_some() && content != before {
+                            return Err(format!(
+                                "step {n} {change:?}: the closed toggle {key:?} made its content"
+                            ));
+                        }
+                    }
                 }
             }
             stop_all(&h.shown);
@@ -6369,22 +7688,30 @@ mod tests {
                 .block_on(check(case))
         }
 
+        fn content() -> impl Strategy<Value = Content> {
+            prop_oneof![
+                Just(Content::Plain),
+                Just(Content::Size),
+                Just(Content::Drawer),
+                Just(Content::Row),
+                Just(Content::Nested),
+                Just(Content::Entity),
+            ]
+        }
+
         fn piece() -> impl Strategy<Value = Piece> {
             prop_oneof![
                 Just(Piece::Text),
                 Just(Piece::IfSpace),
                 Just(Piece::Drawer),
-                prop_oneof![
-                    Just(Content::Plain),
-                    Just(Content::Size),
-                    Just(Content::Drawer)
-                ]
-                .prop_map(Piece::Toggle),
-                Just(Piece::ListOfToggles),
+                content().prop_map(Piece::Toggle),
+                content().prop_map(Piece::ListOfToggles),
+                Just(Piece::Entities),
+                Just(Piece::Switcher),
             ]
         }
 
-        fn plain_change() -> impl Strategy<Value = Change> {
+        fn view_change() -> impl Strategy<Value = Change> {
             prop_oneof![
                 any::<bool>().prop_map(Change::Sidebar),
                 proptest::sample::select(vec![400.0f32, 700.0, 1200.0]).prop_map(Change::Size),
@@ -6394,21 +7721,38 @@ mod tests {
         }
 
         fn case() -> impl Strategy<Value = Case> {
+            let target = proptest::option::of(0..ROWS.len());
             let change = prop_oneof![
-                4 => plain_change(),
-                1 => plain_change().prop_map(|c| Change::DuringMaking(Box::new(c))),
+                6 => view_change(),
+                1 => view_change().prop_map(|c| Change::DuringMaking(Box::new(c))),
+                1 => (0..ROWS.len()).prop_map(Change::Edit),
+                1 => Just(Change::ViewRow),
+                1 => (0..MODES).prop_map(Change::Click),
+                1 => (target, view_change())
+                    .prop_map(|(t, c)| Change::OpenDuring(t, Box::new(c))),
+                1 => proptest::sample::select(vec![400.0f32, 700.0, 1200.0])
+                    .prop_map(Change::Holder),
+                1 => Just(Change::Restyle),
             ];
             (
+                prop_oneof![Just(Way::Panel), Just(Way::Row)],
                 proptest::collection::vec(piece(), 1..4),
                 proptest::collection::vec(change, 1..7),
             )
-                .prop_map(|(pieces, steps)| Case { pieces, steps })
+                .prop_map(|(way, pieces, steps)| Case { way, pieces, steps })
+                .prop_filter("a row holds no drawer and gets no new view row", |c| {
+                    c.way == Way::Panel || fits_a_row(c)
+                })
         }
 
         fn fixed_cases() -> Vec<Case> {
             use Change::*;
-            let case = |pieces: Vec<Piece>, steps: Vec<Change>| Case { pieces, steps };
-            vec![
+            let case = |pieces: Vec<Piece>, steps: Vec<Change>| Case {
+                way: Way::Panel,
+                pieces,
+                steps,
+            };
+            let panels = vec![
                 case(
                     vec![Piece::Text],
                     vec![Sidebar(false), Size(400.0), Fold(None, true)],
@@ -6418,7 +7762,7 @@ mod tests {
                     vec![Fold(None, true), Size(400.0), Sidebar(false)],
                 ),
                 case(
-                    vec![Piece::ListOfToggles],
+                    vec![Piece::ListOfToggles(Content::Plain)],
                     vec![
                         Fold(Some(0), true),
                         Fold(Some(1), true),
@@ -6444,10 +7788,343 @@ mod tests {
                     vec![Fold(None, true), Sidebar(false)],
                 ),
                 case(
-                    vec![Piece::ListOfToggles, Piece::Text],
+                    vec![Piece::ListOfToggles(Content::Plain), Piece::Text],
                     vec![Fold(Some(0), true), Size(400.0)],
                 ),
-            ]
+                case(vec![Piece::Switcher], vec![Click(1), Size(400.0)]),
+                case(vec![Piece::Switcher], vec![Click(2), Size(400.0)]),
+                case(vec![Piece::Switcher], vec![Click(1), ViewRow]),
+                case(vec![Piece::Switcher], vec![Click(2), Edit(0)]),
+                case(
+                    vec![Piece::Switcher, Piece::Drawer],
+                    vec![Click(1), Sidebar(false), Fold(Some(0), true)],
+                ),
+                case(
+                    vec![Piece::ListOfToggles(Content::Row)],
+                    vec![Fold(Some(0), true), Edit(0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Row)],
+                    vec![Fold(None, true), ViewRow],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Size)],
+                    vec![OpenDuring(None, Box::new(Size(400.0)))],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Nested)],
+                    vec![Fold(None, true), Size(400.0)],
+                ),
+                case(
+                    vec![Piece::ListOfToggles(Content::Size)],
+                    vec![Fold(Some(0), true), Size(400.0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Size)],
+                    vec![Fold(None, true), Fold(None, false), Size(400.0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Size)],
+                    vec![Fold(None, true), Holder(400.0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Size)],
+                    vec![
+                        Fold(None, true),
+                        Fold(None, false),
+                        Holder(1200.0),
+                        Size(400.0),
+                    ],
+                ),
+                case(vec![Piece::ListOfToggles(Content::Plain)], vec![Restyle]),
+                case(
+                    vec![Piece::Toggle(Content::Row)],
+                    vec![Fold(None, true), Restyle],
+                ),
+                case(
+                    vec![Piece::ListOfToggles(Content::Size)],
+                    vec![Fold(Some(0), true), Holder(400.0), Holder(1200.0)],
+                ),
+                case(
+                    vec![Piece::ListOfToggles(Content::Plain)],
+                    vec![Size(400.0), Fold(Some(0), true)],
+                ),
+                case(
+                    vec![Piece::ListOfToggles(Content::Plain)],
+                    vec![Fold(Some(0), true), Size(400.0), Size(1200.0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Row)],
+                    vec![DuringMaking(Box::new(Fold(None, true)))],
+                ),
+                case(
+                    vec![
+                        Piece::ListOfToggles(Content::Plain),
+                        Piece::Toggle(Content::Plain),
+                    ],
+                    vec![OpenDuring(Some(0), Box::new(Fold(None, true)))],
+                ),
+                case(
+                    vec![Piece::IfSpace, Piece::Entities],
+                    vec![Holder(700.0), Size(400.0)],
+                ),
+                case(vec![Piece::Entities], vec![Size(400.0)]),
+                case(vec![Piece::Entities], vec![Holder(700.0), Size(400.0)]),
+                case(
+                    vec![Piece::Toggle(Content::Entity)],
+                    vec![Holder(700.0), Fold(None, true), Size(400.0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Entity)],
+                    vec![Holder(700.0), OpenDuring(None, Box::new(Size(400.0)))],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Entity)],
+                    vec![Fold(None, true), Holder(700.0), Size(400.0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Size)],
+                    vec![Holder(400.0), Fold(None, true)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Size)],
+                    vec![Fold(None, true), DuringMaking(Box::new(Size(400.0)))],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Nested)],
+                    vec![
+                        OpenDuring(None, Box::new(Sidebar(false))),
+                        OpenDuring(None, Box::new(Size(400.0))),
+                        Restyle,
+                        Size(700.0),
+                    ],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Nested)],
+                    vec![
+                        OpenDuring(Some(0), Box::new(Fold(None, true))),
+                        DuringMaking(Box::new(Size(400.0))),
+                    ],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Nested)],
+                    vec![OpenDuring(Some(0), Box::new(Fold(None, true))), Size(400.0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Entity)],
+                    vec![Fold(None, true), Fold(None, false), Size(400.0)],
+                ),
+            ];
+            let rows: Vec<Case> = panels
+                .iter()
+                .filter(|c| fits_a_row(c))
+                .map(|c| Case {
+                    way: Way::Row,
+                    ..c.clone()
+                })
+                .collect();
+            panels.into_iter().chain(rows).collect()
+        }
+
+        /// Paints and makes the panel again until nothing wakes it.
+        async fn come_to_rest(h: &mut Harness) {
+            loop {
+                let _ = shown_state(&h.shown);
+                settle().await;
+                if !h.woken() {
+                    return;
+                }
+                h.remake(None).await;
+            }
+        }
+
+        /// The two collections whose drivers make their rows again for a size
+        /// change: a flat list and a tree.
+        const COLLECTIONS: [&str; 2] = ["list(#{", r#"tree(#{parent_id: col("parent_id"), "#];
+
+        /// A `collection` of `n` toggles whose content reads the size, at rest.
+        async fn list_of(n: usize, collection: &str) -> (Harness, Vec<String>) {
+            let ids: Vec<String> = (0..n).map(|i| format!("block:n{i}")).collect();
+            let rows: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "line")).collect();
+            let source = format!(
+                r#"{collection}item_template: expand_toggle(#{{header: text(col("content")), content: {}}})}})"#,
+                if_space("narrow body", "wide body")
+            );
+            let mut h = harness(Way::Panel, &source, &rows);
+            h.shown = h.make(None);
+            h.start(&h.shown);
+            come_to_rest(&mut h).await;
+            (h, ids)
+        }
+
+        fn set_open(h: &Harness, id: &str, open: bool) {
+            each_node(&h.shown, &mut |node| {
+                if node.prop_str("target_id").as_deref() == Some(id) {
+                    if let Some(expanded) = &node.expanded {
+                        expanded.set(open);
+                    }
+                }
+            });
+            h.stub.set_block_expanded_view(id, open);
+        }
+
+        /// The one list of `tree`.
+        fn the_list(tree: &ReactiveViewModel) -> Arc<crate::reactive_view::ReactiveView> {
+            let mut lists = Vec::new();
+            each_node(tree, &mut |node| lists.extend(node.collection.clone()));
+            assert_eq!(lists.len(), 1, "the panel holds one list");
+            lists.remove(0)
+        }
+
+        /// The count is the rule itself (one open toggle, one size change),
+        /// not a space of inputs: a size change makes each row at most once
+        /// and reaches the list as at most one change, for any count of rows.
+        async fn count_one_row(
+            rows: usize,
+            collection: &str,
+            close_again: bool,
+        ) -> Result<(), String> {
+            use futures_signals::signal_vec::SignalVecExt;
+            let (mut h, ids) = list_of(rows, collection).await;
+            let opened = [true, false];
+            for open in &opened[..if close_again { 2 } else { 1 }] {
+                set_open(&h, &ids[0], *open);
+                come_to_rest(&mut h).await;
+            }
+            let woken_before = h.woken();
+            h.toggles_made.lock().unwrap().clear();
+            let list = the_list(&h.shown);
+            let mut changes = list.items.signal_vec_cloned().to_stream();
+            while let Some(Some(_)) = changes.next().now_or_never() {}
+            h.stub.view_state().ui.set_viewport(viewport(400.0));
+            settle().await;
+            let panel_woken = h.woken();
+            if panel_woken {
+                h.remake(None).await;
+            }
+            come_to_rest(&mut h).await;
+            let mut list_changes = Vec::new();
+            while let Some(Some(change)) = changes.next().now_or_never() {
+                list_changes.push(match change {
+                    futures_signals::signal_vec::VecDiff::Replace { .. } => "Replace",
+                    futures_signals::signal_vec::VecDiff::UpdateAt { .. } => "UpdateAt",
+                    _ => "other",
+                });
+            }
+            if !Arc::ptr_eq(&list, &the_list(&h.shown)) {
+                stop_all(&h.shown);
+                return Err("the size change replaced the list".to_string());
+            }
+            if list_changes.len() > 1 {
+                stop_all(&h.shown);
+                return Err(format!(
+                    "a size change reached the list of {rows} rows as {} changes: {:?}",
+                    list_changes.len(),
+                    list_changes
+                        .iter()
+                        .fold(std::collections::BTreeMap::new(), |mut m, k| {
+                            *m.entry(*k).or_insert(0usize) += 1;
+                            m
+                        })
+                ));
+            }
+            let made = h.toggles_made.lock().unwrap().clone();
+            let fresh = h.fresh().await;
+            let after = shown_state(&h.shown);
+            stop_all(&h.shown);
+            if after != fresh {
+                return Err(format!(
+                    "asleep after the size change\n{}",
+                    difference(&after, &fresh)
+                ));
+            }
+            let twice: Vec<_> = made.iter().filter(|(_, n)| **n > 1).collect();
+            if woken_before || !twice.is_empty() {
+                return Err(format!(
+                    "a size change made {} rows, these more than once: {twice:?} \
+                     (panel woken: {panel_woken})",
+                    made.values().sum::<usize>()
+                ));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_size_change_makes_each_row_at_most_once() {
+            crate::shadow_builders::register_render_dsl_widget_names();
+            let mut failures: Vec<String> = Vec::new();
+            for collection in COLLECTIONS {
+                for rows in [20, 100] {
+                    for close_again in [false, true] {
+                        let verdict = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .start_paused(true)
+                            .build()
+                            .expect("a test runtime")
+                            .block_on(count_one_row(rows, collection, close_again));
+                        if let Err(e) = verdict {
+                            failures.push(format!(
+                                "{collection} {rows} rows, closed again: {close_again}: {e}"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        }
+
+        /// Typing in one row of the list while another row has an open toggle
+        /// that reads the size; a fixed count, like the size change.
+        async fn count_typing() -> Result<(), String> {
+            let (mut h, ids) = list_of(100, COLLECTIONS[0]).await;
+            set_open(&h, &ids[0], true);
+            come_to_rest(&mut h).await;
+            let woken_before = h.woken();
+            h.toggles_made.lock().unwrap().clear();
+            h.row_set.apply_change(
+                holon_api::Change::Updated {
+                    id: ids[5].clone(),
+                    data: super::enriched(row(&ids[5], "line typed")),
+                    origin: super::remote_origin(),
+                },
+                1,
+            );
+            settle().await;
+            let panel_woken = h.woken();
+            if panel_woken {
+                h.remake(None).await;
+            }
+            come_to_rest(&mut h).await;
+            let made = h.toggles_made.lock().unwrap().clone();
+            let fresh = h.fresh().await;
+            let after = shown_state(&h.shown);
+            stop_all(&h.shown);
+            if after != fresh {
+                return Err(format!(
+                    "the typed text is not shown\n{}",
+                    difference(&after, &fresh)
+                ));
+            }
+            let typed_once = HashMap::from([(ids[5].clone(), 1)]);
+            if woken_before || made != typed_once {
+                return Err(format!(
+                    "typing in {} made these rows: {made:?} (panel woken: {panel_woken})",
+                    ids[5]
+                ));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn typing_in_a_row_makes_that_row_once() {
+            crate::shadow_builders::register_render_dsl_widget_names();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("a test runtime")
+                .block_on(count_typing())
+                .unwrap();
         }
 
         #[test]
@@ -6459,7 +8136,7 @@ mod tests {
                 .collect();
             let mut runner =
                 proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
-                    cases: 48,
+                    cases: 1100,
                     failure_persistence: None,
                     ..proptest::test_runner::Config::default()
                 });

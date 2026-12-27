@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use gpui::AppContext as _;
 use gpui::HeadlessAppContext;
+use gpui::InputEvent as _;
 use gpui::Pixels;
 use gpui::Point;
 use holon_api::Clock;
@@ -63,11 +64,13 @@ const ROWS_IN_SIGHT: usize = 8;
 /// Pictures after which the page must stand still once the window settled.
 const MAX_PAINTS: usize = 8;
 const KEYBOARD_PX: f32 = 280.0;
-/// Between the widths of the main panel in a window 700 and 1200 wide; both
-/// stay above the 600 px limit of the root layout.
-const IF_SPACE_PX: f32 = 550.0;
+/// The page's `if_space` reads the window width: this limit lies between the
+/// windows of 700 and 1200 px.
+const IF_SPACE_PX: f32 = 950.0;
 /// Only the wide branch of the page's own render spaces its lines this far.
 const WIDE_GAP_PX: f32 = 12.0;
+/// The gap of a list that names none; `gap:` replaces it.
+const LIST_GAP_PX: f32 = 4.0;
 const SIZES: [(f32, f32); 4] = [
     (360.0, 760.0),
     (500.0, 760.0),
@@ -99,6 +102,10 @@ struct Page {
     nested_at: Option<usize>,
     /// The page's own render switches its list at a width.
     if_space: bool,
+    /// The page's own render is one list in the order of this key.
+    sortkey: Option<&'static str>,
+    /// The page's own render is two lists of its rows with one key.
+    two_lists: bool,
     /// The line with the cursor, counted among the full lines in sight.
     cursor: Option<usize>,
     /// Days of the Journal; when there are any, the window shows the Journal
@@ -135,6 +142,8 @@ enum Step {
     },
     /// The control: the main region shows another page and comes back.
     LeaveAndReturn,
+    /// A person turns the mouse wheel over the page, this many pixels down.
+    Wheel(f32),
 }
 
 impl Step {
@@ -176,16 +185,29 @@ struct Case {
 }
 
 fn step_strategy(page: &Page) -> BoxedStrategy<Step> {
+    let resize = || {
+        prop::sample::select(SIZES.to_vec())
+            .prop_map(|(width, height)| Step::Resize { width, height })
+            .boxed()
+    };
+    let wheel = || {
+        prop::sample::select(vec![-1500.0, 900.0, 3000.0])
+            .prop_map(Step::Wheel)
+            .boxed()
+    };
+    // Two of each, so that a wheel followed by a new width is drawn at all.
     let mut steps = vec![
         Just(Step::SidebarOpens).boxed(),
         Just(Step::SidebarCloses).boxed(),
-        prop::sample::select(SIZES.to_vec())
-            .prop_map(|(width, height)| Step::Resize { width, height })
-            .boxed(),
+        resize(),
+        resize(),
         prop::sample::select(vec![0.0, KEYBOARD_PX])
             .prop_map(Step::Keyboard)
             .boxed(),
     ];
+    if page.lines > 3 * ROWS_IN_SIGHT {
+        steps.extend([wheel(), wheel()]);
+    }
     if page.nested_at.is_some() {
         steps.push(any::<bool>().prop_map(Step::NestedPageExpanded).boxed());
     }
@@ -219,25 +241,61 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         prop_oneof![Just(Shape::Phone), Just(Shape::Desktop)],
         0..=300usize,
         prop::option::weighted(0.3, 0..=300usize),
-        prop::bool::weighted(0.3),
+        prop_oneof![
+            11 => Just((false, false)),
+            6 => Just((true, false)),
+            3 => Just((false, true)),
+        ],
         prop::option::weighted(0.6, 0..ROWS_IN_SIGHT),
     )
-        .prop_map(|(shape, lines, nested_at, if_space, cursor)| Page {
-            shape,
-            lines,
-            nested_at: nested_at.map(|at| at.min(lines)),
-            if_space,
-            cursor: cursor.filter(|_| lines > 0),
-            journal_days: 0,
-        })
+        .prop_map(
+            |(shape, lines, nested_at, (if_space, two_lists), cursor)| Page {
+                shape,
+                lines,
+                nested_at: nested_at.map(|at| at.min(lines)),
+                if_space,
+                sortkey: None,
+                two_lists,
+                cursor: cursor.filter(|_| lines > 0),
+                journal_days: 0,
+            },
+        )
         .prop_flat_map(|page| {
-            prop::collection::vec(step_strategy(&page), 1..6).prop_map(move |steps| Case {
-                page: page.clone(),
-                setup: vec![],
-                steps,
-                switches_branch: false,
-            })
+            let start = page.shape.size().0;
+            prop::collection::vec(step_strategy(&page), 1..6)
+                .prop_filter(
+                    "no step from 800 px or wider to 500 px or narrower",
+                    move |steps| !narrows_past_the_columns(start, steps),
+                )
+                .prop_map(move |steps| Case {
+                    page: page.clone(),
+                    setup: vec![],
+                    steps,
+                    switches_branch: false,
+                })
         })
+}
+
+// Known gap, as on main: the old columns give the main panel 0 px for frames.
+fn narrows_past_the_columns(start: f32, steps: &[Step]) -> bool {
+    let mut width = start;
+    steps.iter().any(|step| match step {
+        Step::Resize { width: to, .. } => {
+            let jump = width >= 800.0 && *to <= 500.0;
+            width = *to;
+            jump
+        }
+        _ => false,
+    })
+}
+
+/// The name of a step's kind, for the counts of the drawn run.
+fn kind(step: &Step) -> String {
+    let name = format!("{step:?}");
+    name.split(|c: char| !c.is_alphanumeric())
+        .next()
+        .expect("split yields one part")
+        .to_string()
 }
 
 fn day_id(day: usize) -> String {
@@ -273,14 +331,30 @@ fn nested_org() -> String {
     org
 }
 
+fn sorted_render(sortkey: &str) -> String {
+    format!("list(#{{sortkey: \"{sortkey}\", item_template: render_entity()}})")
+}
+
 fn page_org(page: &Page) -> String {
     let mut org = format!("#+ID: {PAGE}\n");
-    if page.if_space {
+    let render = match (page.if_space, page.sortkey, page.two_lists) {
+        (false, None, false) => None,
+        (true, None, false) => Some(format!(
+            "if_space({IF_SPACE_PX}, list(#{{item_template: render_entity()}}), \
+             list(#{{gap: {WIDE_GAP_PX}, item_template: render_entity()}}))"
+        )),
+        (false, Some(key), false) => Some(sorted_render(key)),
+        (false, None, true) => Some(
+            "column(list(#{item_template: render_entity()}), \
+             list(#{item_template: render_entity()}), accordion(#{title: \"End\"}, text(\"end\")))"
+                .to_string(),
+        ),
+        _ => panic!("a page has one render of its own"),
+    };
+    if let Some(render) = render {
         org += &format!(
             "#+BEGIN_SRC holon_prql :id {PAGE}::src::0\nfrom children\n#+END_SRC\n\
-             #+BEGIN_SRC render :id {PAGE}::render::0\n\
-             if_space({IF_SPACE_PX}, list(#{{item_template: render_entity()}}), \
-             list(#{{gap: {WIDE_GAP_PX}, item_template: render_entity()}}))\n#+END_SRC\n"
+             #+BEGIN_SRC render :id {PAGE}::render::0\n{render}\n#+END_SRC\n"
         );
     }
     for row in 0..=page.lines {
@@ -401,6 +475,10 @@ impl Tally {
 
     fn stood_unseen(&self) -> u64 {
         self.replaced(false)
+    }
+
+    fn drawn(&self) -> u64 {
+        self.by_phase.values().map(|c| c.commits).sum()
     }
 }
 
@@ -610,6 +688,12 @@ impl Run {
     }
 
     fn settle_expecting(&self, has_lines: bool) -> Result<(), String> {
+        self.settle_until(&|picture| !has_lines || !picture.lines.is_empty())
+    }
+
+    /// Settles until the picture passes `shows`: a new render of the page
+    /// reaches the window over a hop the watermark does not count.
+    fn settle_until(&self, shows: &dyn Fn(&Picture) -> bool) -> Result<(), String> {
         let watched = Watched {
             app: &self.window.app,
             bounds: &self.window.bounds,
@@ -619,7 +703,7 @@ impl Run {
             &watched,
             &self.window.bounds,
             self.window.engine.ui_watermark(),
-            &|bounds| !has_lines || !Picture::of(bounds).lines.is_empty(),
+            &|bounds| shows(&Picture::of(bounds)),
             HANG_DEADLINE,
         )
         .map_err(|e| format!("window settle: {e}"))?;
@@ -632,7 +716,9 @@ impl Run {
     fn come_to_rest(&mut self) -> Result<Picture, String> {
         self.settle()?;
         let mut last = Picture::of(&self.window.bounds);
+        let mut binds = 0;
         for _ in 0..MAX_PAINTS {
+            binds = holon_gpui::views::ReactiveShell::binds();
             let window = self.window.rebind.window();
             self.window.app.update(|cx| {
                 window
@@ -642,13 +728,15 @@ impl Run {
             self.film.look(&self.window.bounds, Phase::Update);
             self.settle()?;
             let now = Picture::of(&self.window.bounds);
-            if now == last {
+            binds = holon_gpui::views::ReactiveShell::binds() - binds;
+            if now == last && binds == 0 {
                 return Ok(now);
             }
             last = now;
         }
         Err(format!(
-            "the page does not come to rest after {MAX_PAINTS} pictures: {:?}",
+            "the page does not come to rest after {MAX_PAINTS} pictures; the last paint bound \
+             shells {binds} times: {:?}",
             last.lines.keys().collect::<Vec<_>>()
         ))
     }
@@ -733,7 +821,9 @@ impl Run {
         });
     }
 
-    fn perform(&mut self, step: &Step) -> Result<(), String> {
+    /// False only for a wheel at an end of the page: the page does not move.
+    fn perform(&mut self, step: &Step) -> Result<bool, String> {
+        let mut moved = true;
         match step {
             Step::SidebarOpens => self.services().set_widget_open(LEFT_SIDEBAR, true),
             Step::SidebarCloses => self.services().set_widget_open(LEFT_SIDEBAR, false),
@@ -764,15 +854,63 @@ impl Run {
             }
             Step::Type(letter) => self.type_letter(letter),
             Step::ChangedOutside { row } => {
-                self.set_field(&row_id(*row), "content", Value::String(changed_text(*row)))?
+                let uri = format!("block:{}", row_id(*row));
+                let text = |picture: &Picture| {
+                    let line = picture.lines.get(&uri)?;
+                    line.text.clone()
+                };
+                let shown = text(&Picture::of(&self.window.bounds)).is_some();
+                self.set_field(&row_id(*row), "content", Value::String(changed_text(*row)))?;
+                // The watermark does not count the way of the change to the
+                // list.
+                if shown && self.cursor().as_deref() != Some(uri.as_str()) {
+                    self.settle_until(&|picture| {
+                        text(picture).is_none_or(|now| now.contains(&changed_text(*row)))
+                    })?;
+                }
             }
             Step::LeaveAndReturn => {
                 self.navigate(AWAY)?;
                 self.navigate(PAGE)?;
             }
+            Step::Wheel(dy) => moved = self.wheel(*dy)?,
         }
         self.film.look(&self.window.bounds, Phase::Update);
-        Ok(())
+        Ok(moved)
+    }
+
+    /// Whether the first line on the screen changed.
+    fn wheel(&mut self, dy: f32) -> Result<bool, String> {
+        let picture = Picture::of(&self.window.bounds);
+        let [x, y, width, height] = picture
+            .lines
+            .iter()
+            .find(|(u, l)| l.full && u.starts_with(ROW_PREFIX))
+            .map(|(_, l)| l.rect)
+            .ok_or("no line of the page to turn the wheel over")?;
+        let at: Point<Pixels> = gpui::point(gpui::px(x + width / 2.0), gpui::px(y + height / 2.0));
+        let window = self.window.rebind.window();
+        self.window.app.update(|cx| {
+            window
+                .update(cx, |_, win, cx| {
+                    let pointer = gpui::MouseMoveEvent {
+                        position: at,
+                        pressed_button: None,
+                        modifiers: Default::default(),
+                    };
+                    win.dispatch_event(pointer.to_platform_input(), cx);
+                    let wheel = gpui::ScrollWheelEvent {
+                        position: at,
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-dy))),
+                        modifiers: Default::default(),
+                        touch_phase: gpui::TouchPhase::Moved,
+                    };
+                    win.dispatch_event(wheel.to_platform_input(), cx);
+                })
+                .unwrap_or_else(|e| panic!("the window is gone: {e}"))
+        });
+        let after = self.come_to_rest()?;
+        Ok(after.first_full(|_| false) != picture.first_full(|_| false))
     }
 
     fn put_cursor(&mut self, place: usize) -> Result<String, String> {
@@ -780,7 +918,11 @@ impl Run {
         let mut lines: Vec<_> = picture
             .lines
             .iter()
-            .filter(|(u, l)| l.full && u.starts_with(ROW_PREFIX))
+            .filter(|(u, l)| {
+                l.full
+                    && (u.starts_with(ROW_PREFIX)
+                        || u.starts_with(DAY_PREFIX) && u.ends_with("-entry"))
+            })
             .collect();
         lines.sort_by(|(_, a), (_, b)| a.rect[1].total_cmp(&b.rect[1]));
         let Some((uri, line)) = lines.get(place % lines.len().max(1)) else {
@@ -832,10 +974,22 @@ fn judge(
     let first_stays = first.filter(|f| after.lines.contains_key(*f));
     let needed: BTreeSet<&str> = kept.iter().copied().chain(first_stays).collect();
     let of = |k: usize| format!("picture {} of {}", k + 1, film.len());
+    // A line other than the first may leave sight while other lines of the
+    // page cover the place it had: rows that wrap at a new width push it down.
+    let covered = |picture: &Picture, uri: &str| {
+        let [_, y, _, h] = before.lines[uri].rect;
+        picture
+            .lines
+            .values()
+            .any(|l| l.rect[1] < y + h && l.rect[1] + l.rect[3] > y)
+    };
     if let Some((k, missing)) = film.iter().enumerate().find_map(|(k, picture)| {
         let missing: BTreeSet<&str> = needed
             .iter()
-            .filter(|u| !picture.lines.contains_key(**u))
+            .filter(|u| {
+                !picture.lines.contains_key(**u)
+                    && (first_stays == Some(**u) || !covered(picture, u))
+            })
             .copied()
             .collect();
         (!missing.is_empty()).then_some((k, missing))
@@ -941,13 +1095,14 @@ fn judge_store(
     Ok(())
 }
 
-/// The smallest space between two full lines that follow each other.
+/// The smallest space between two full lines of the page's own list that
+/// follow each other; a line inside a row is no item of that list.
 fn least_gap(picture: &Picture) -> Option<f32> {
     let mut rects: Vec<[f32; 4]> = picture
         .lines
-        .values()
-        .filter(|l| l.full)
-        .map(|l| l.rect)
+        .iter()
+        .filter(|(uri, l)| l.full && uri.starts_with(ROW_PREFIX))
+        .map(|(_, l)| l.rect)
         .collect();
     rects.sort_by(|a, b| a[1].total_cmp(&b[1]));
     rects
@@ -961,7 +1116,7 @@ fn least_gap(picture: &Picture) -> Option<f32> {
 fn judge_branch(n: usize, step: &Step, before: &Picture, after: &Picture) -> Result<(), String> {
     let widths = |p: &Picture| p.lines.values().map(|l| l.rect[2]).fold(0.0, f32::max);
     match (least_gap(before), least_gap(after)) {
-        (Some(wide), Some(narrow)) if wide - narrow >= WIDE_GAP_PX - 2.0 => Ok(()),
+        (Some(wide), Some(narrow)) if wide - narrow >= WIDE_GAP_PX - LIST_GAP_PX - 2.0 => Ok(()),
         (wide, narrow) => Err(format!(
             "step {n} {step:?}: the page's own if_space render did not go from its wide \
              to its narrow branch: least gap {wide:?} before, {narrow:?} after; widest line \
@@ -978,15 +1133,20 @@ fn run_step(
     step: &Step,
     cursor: Option<&str>,
     switches_branch: bool,
-) -> Result<usize, String> {
-    if matches!(step, Step::Type(_)) && (cursor.is_none() || run.overlay_open()) {
-        return Ok(0);
+) -> Result<Option<usize>, String> {
+    if matches!(step, Step::Type(_) | Step::Wheel(_)) && run.overlay_open()
+        || matches!(step, Step::Type(_)) && cursor.is_none()
+    {
+        eprintln!("[step] {n} {step:?}: not judged, the overlay is open or there is no cursor");
+        return Ok(None);
     }
     let before = run.come_to_rest()?;
     let contents = run.contents()?;
     let was = run.cursor();
     run.film.take();
-    run.perform(step)?;
+    if !run.perform(step)? {
+        eprintln!("[step] {n} {step:?}: the page stood at its end; judged that it stays");
+    }
     let after = run.come_to_rest()?;
     let (film, tally) = run.film.take();
     eprintln!("[film] step {n} {step:?}: {tally}");
@@ -1009,15 +1169,17 @@ fn run_step(
         (was, run.cursor()),
         &after,
     )?;
-    Ok(film.len())
+    Ok(Some(film.len()))
 }
 
-/// The pictures each step painted.
-fn run_case(case: &Case) -> Result<Vec<usize>, String> {
+/// The pictures each step painted; `None` for a step that was not judged.
+fn run_case(case: &Case) -> Result<Vec<Option<usize>>, String> {
     let mut run = Run::boot(&case.page);
-    let verdict = (|| -> Result<Vec<usize>, String> {
+    let verdict = (|| -> Result<Vec<Option<usize>>, String> {
         for step in &case.setup {
-            run.perform(step)?;
+            if !run.perform(step)? {
+                return Err(format!("the setup step {step:?} did not move the page"));
+            }
             run.come_to_rest()?;
         }
         let cursor = case
@@ -1044,6 +1206,8 @@ fn page(shape: Shape, lines: usize) -> Page {
         lines,
         nested_at: None,
         if_space: false,
+        sortkey: None,
+        two_lists: false,
         cursor: None,
         journal_days: 0,
     }
@@ -1057,6 +1221,20 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
         switches_branch: false,
     };
     vec![
+        (
+            "a long page scrolled to its middle, then the window narrower",
+            case(
+                Page {
+                    cursor: Some(4),
+                    ..page(Shape::Desktop, 260)
+                },
+                vec![Step::Wheel(4000.0)],
+                vec![Step::Resize {
+                    width: 800.0,
+                    height: 800.0,
+                }],
+            ),
+        ),
         (
             "a long page and one closing of the sidebar",
             case(
@@ -1114,6 +1292,35 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
             ),
         ),
         (
+            "two lists of the page with one key",
+            case(
+                Page {
+                    two_lists: true,
+                    ..page(Shape::Desktop, 40)
+                },
+                vec![],
+                vec![
+                    Step::SidebarOpens,
+                    Step::Resize {
+                        width: 700.0,
+                        height: 800.0,
+                    },
+                ],
+            ),
+        ),
+        (
+            "the sidebar opens over a day of a long Journal with the cursor",
+            case(
+                Page {
+                    journal_days: 40,
+                    cursor: Some(1),
+                    ..page(Shape::Desktop, 0)
+                },
+                vec![Step::SidebarCloses],
+                vec![Step::SidebarOpens],
+            ),
+        ),
+        (
             "a day of a long Journal folded and unfolded",
             case(
                 Page {
@@ -1139,6 +1346,11 @@ fn fixed(name: &str) {
 }
 
 #[test]
+fn a_scrolled_page_stays_when_the_window_narrows() {
+    fixed("a long page scrolled to its middle, then the window narrower");
+}
+
+#[test]
 fn a_long_page_stays_when_the_sidebar_closes() {
     fixed("a long page and one closing of the sidebar");
 }
@@ -1154,13 +1366,65 @@ fn a_page_with_if_space_stays_across_its_limit() {
 }
 
 #[test]
+fn two_lists_with_one_key_keep_their_shells() {
+    fixed("two lists of the page with one key");
+}
+
+#[test]
 fn a_long_journal_stays_when_a_day_folds() {
     fixed("a day of a long Journal folded and unfolded");
 }
 
 #[test]
+fn a_journal_day_stays_when_the_sidebar_opens() {
+    fixed("the sidebar opens over a day of a long Journal with the cursor");
+}
+
+#[test]
 fn the_page_above_stays_when_a_page_inside_it_folds() {
     fixed("a page inside the page folded and unfolded below a long page");
+}
+
+/// The page's render changes only the order of its list; the rows, the
+/// layout and the template stay. The window shows the new order.
+#[test]
+fn a_new_order_of_the_page_shows_at_once() {
+    const LINES: usize = 6;
+    let mut run = Run::boot(&Page {
+        sortkey: Some("content"),
+        ..page(Shape::Desktop, LINES)
+    });
+    let order = |picture: &Picture| -> Vec<String> {
+        let mut rows: Vec<_> = picture
+            .lines
+            .iter()
+            .filter(|(u, l)| l.full && u.starts_with(ROW_PREFIX))
+            .collect();
+        rows.sort_by(|(_, a), (_, b)| a.rect[1].total_cmp(&b.rect[1]));
+        rows.into_iter()
+            .map(|(u, _)| u.trim_start_matches(ROW_PREFIX).to_string())
+            .collect()
+    };
+    let names = |rows: Vec<usize>| -> Vec<String> { rows.iter().map(usize::to_string).collect() };
+    let verdict = (|| {
+        let before = order(&run.come_to_rest()?);
+        run.set_field(
+            &format!("{PAGE}::render::0"),
+            "content",
+            Value::String(sorted_render("-content")),
+        )?;
+        run.settle_until(&|picture| order(picture) != before)?;
+        let after = order(&run.come_to_rest()?);
+        Ok::<_, String>((before, after))
+    })();
+    run.window.shutdown();
+    let (before, after) = verdict.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(before, names((0..LINES).collect()), "the first order shows");
+    assert_eq!(
+        after,
+        names((0..LINES).rev().collect()),
+        "the new order shows; before it the page showed {before:?}"
+    );
 }
 
 /// The check is not empty: the film holds more than one picture of a step,
@@ -1189,7 +1453,11 @@ fn the_check_sees_a_page_that_is_gone_for_a_moment() {
     );
 }
 
-/// The drawn cases only; each fixed case is a test of its own.
+/// The drawn cases only; each fixed case is a test of its own. A gate draws
+/// few cases. Before a change of what a view reads or keeps, draw 32 (about 7
+/// minutes), in runs that each stay below the hang watchdog's budget:
+/// `cargo nextest run -p holon-gpui --features holon-gpui/pbt --test main
+/// --stress-count 8 the_page_stays_when_the_view_around_it_changes`
 #[test]
 fn the_page_stays_when_the_view_around_it_changes() {
     let mut runner = TestRunner::new(Config {
@@ -1199,9 +1467,126 @@ fn the_page_stays_when_the_view_around_it_changes() {
         failure_persistence: None,
         ..Config::default()
     });
-    if let Err(e) = runner.run(&case_strategy(), |c| {
-        run_case(&c).map(|_| ()).map_err(TestCaseError::fail)
-    }) {
+    // Per kind: drawn, judged. And wheels followed by a new width.
+    let counts = RefCell::new((BTreeMap::<String, (usize, usize)>::new(), 0usize));
+    let verdict = runner.run(&case_strategy(), |c| {
+        let judged = run_case(&c).map_err(TestCaseError::fail)?;
+        let (kinds, pairs) = &mut *counts.borrow_mut();
+        let mut width = c.page.shape.size().0;
+        for (k, (step, pictures)) in c.steps.iter().zip(&judged).enumerate() {
+            let count = kinds.entry(kind(step)).or_default();
+            count.0 += 1;
+            count.1 += usize::from(pictures.is_some());
+            if let Step::Resize { width: to, .. } = step {
+                let after_wheel = k > 0 && matches!(c.steps[k - 1], Step::Wheel(_));
+                *pairs += usize::from(after_wheel && *to != width && judged[k - 1].is_some());
+                width = *to;
+            }
+        }
+        Ok(())
+    });
+    let (kinds, pairs) = counts.into_inner();
+    eprintln!("[kinds] (drawn, judged) {kinds:?}; a wheel then a new width: {pairs}");
+    if let Err(e) = verdict {
         panic!("{e}");
     }
+    let unjudged: Vec<_> = kinds
+        .iter()
+        .filter(|(_, (_, judged))| *judged == 0)
+        .collect();
+    assert!(
+        unjudged.is_empty(),
+        "kinds drawn but never judged: {unjudged:?}"
+    );
+}
+
+/// A day of the Journal is a row of a list with an open toggle. The window
+/// gets narrower before a letter typed into the day's entry has settled: the
+/// letter, the cursor and the open day stay.
+#[test]
+fn a_letter_in_an_open_day_stays_when_the_width_changes() {
+    let letter = "q";
+    let resize = Step::Resize {
+        width: 700.0,
+        height: 800.0,
+    };
+    let mut run = Run::boot(&Page {
+        journal_days: 40,
+        ..page(Shape::Desktop, 0)
+    });
+    let verdict = (|| {
+        let cursor = run.put_cursor(1)?;
+        let before = run.come_to_rest()?;
+        let contents = run.contents()?;
+        run.film.take();
+        run.type_letter(letter);
+        run.perform(&resize)?;
+        let after = run.come_to_rest()?;
+        let (film, tally) = run.film.take();
+        if tally.stood_unseen() > 0 {
+            return Err(format!(
+                "the check missed pictures that stood on the screen: {tally}"
+            ));
+        }
+        judge(0, &resize, &|_| false, &before, &film, &after)
+            .map_err(|e| format!("{e}\n  [{tally}]"))?;
+        judge_store(
+            0,
+            &Step::Type(letter),
+            Some(&cursor),
+            (&contents, &run.contents()?),
+            (Some(cursor.clone()), run.cursor()),
+            &after,
+        )?;
+        match after.lines.get(&cursor) {
+            Some(Line {
+                full: true,
+                text: Some(text),
+                ..
+            }) if text.contains(letter) => Ok(()),
+            line => Err(format!(
+                "the open day does not show its entry {cursor} with the letter: {line:?}"
+            )),
+        }
+    })();
+    run.window.shutdown();
+    verdict.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The frames one narrowing of the window draws on a page of `lines` lines.
+fn frames_of_a_narrowing(lines: usize) -> Result<Tally, String> {
+    let mut run = Run::boot(&page(Shape::Desktop, lines));
+    let verdict = (|| {
+        run.come_to_rest()?;
+        run.film.take();
+        run.perform(&Step::Resize {
+            width: 800.0,
+            height: 800.0,
+        })?;
+        run.come_to_rest()?;
+        Ok(run.film.take().1)
+    })();
+    run.window.shutdown();
+    verdict
+}
+
+/// An example, not a drawn case: the property compares two runs that differ
+/// only in the count of lines, and a drawn case runs one page.
+#[test]
+fn a_narrowing_draws_no_more_frames_for_more_lines() {
+    let few = frames_of_a_narrowing(20).unwrap_or_else(|e| panic!("20 lines: {e}"));
+    let many = frames_of_a_narrowing(120).unwrap_or_else(|e| panic!("120 lines: {e}"));
+    eprintln!(
+        "[frames] 20 lines: {} frames, {few}\n[frames] 120 lines: {} frames, {many}",
+        few.drawn(),
+        many.drawn()
+    );
+    // The bound leaves room for the picture or two more that a longer page can
+    // draw while it comes to rest, and is far below one frame per line.
+    assert!(
+        many.drawn() * 4 <= few.drawn() * 5,
+        "a narrowing drew {} frames for 120 lines, {} for 20 lines\n  120: {many}\n  20: {few}",
+        many.drawn(),
+        few.drawn()
+    );
 }

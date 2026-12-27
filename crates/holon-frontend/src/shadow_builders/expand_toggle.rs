@@ -84,11 +84,16 @@ holon_macros::widget_builder! {
         // re-collapse + re-expand is instant. `push_down_lazy_slot` carries
         // the cache forward across structural rebuilds.
         let lazy_slot = content.cloned().map(|template| {
+            let inputs = crate::reactive_view_model::LateInputs {
+                template: template.clone(),
+                row: ba.ctx.row().clone(),
+            };
             let services_arc = ba.services.clone_arc();
             let ctx = ba.ctx.clone();
             let thunk: Arc<dyn Fn() -> ViewModel + Send + Sync> =
                 Arc::new(move || services_arc.interpret(&template, &ctx));
             LazyReactiveSlot::new(expanded.read_only(), thunk)
+                .watching(ba.services.view_changes(), inputs, ba.ctx.available_space)
         });
 
         let mut __props = std::collections::HashMap::new();

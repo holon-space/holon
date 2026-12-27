@@ -71,6 +71,9 @@ pub enum ShellPlacement {
     Nested,
 }
 
+#[cfg(feature = "pbt")]
+static BINDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Unified GPUI shell for reactive views (blocks and collections).
 ///
 /// Subscribes to a `ReactiveView`'s `MutableVec` via `signal_vec_cloned()`.
@@ -83,6 +86,8 @@ pub struct ReactiveShell {
     /// `Some` only in collection mode — the `ReactiveView` whose `MutableVec`
     /// drives `apply_diff`. Block-mode shells iterate `current_tree` instead.
     reactive_view: Option<Arc<ReactiveView>>,
+    /// Applies the row diffs of `reactive_view`; collection mode only.
+    rows_task: Option<Task<()>>,
     /// Current item snapshots, updated incrementally via VecDiff.
     items: Vec<Arc<ReactiveViewModel>>,
     /// For blocks: the full interpreted tree (structural changes rebuild this).
@@ -235,13 +240,24 @@ impl ReactiveShell {
         );
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
-            while let Some(new_tree) = stream.next().await {
+            while let Some(mut new_tree) = stream.next().await {
                 let _ = this.update(cx, |view, cx| {
                     tracing::info!(
                         "[ReactiveShell] Structural change for '{}', rebuilding tree",
                         bid
                     );
-                    // Start any new ReactiveView drivers in the rebuilt tree
+                    let moved = match &view.current_tree {
+                        Some(old) => holon_frontend::reactive_view::take_over_lists(
+                            old,
+                            &mut new_tree,
+                            &*svc,
+                        ),
+                        None => {
+                            holon_frontend::reactive_view::number_lists(&new_tree);
+                            Vec::new()
+                        }
+                    };
+                    move_shells(&view.entity_cache, &moved);
                     holon_frontend::reactive_view::start_reactive_views(&new_tree, &svc, &rt);
                     // Cancel old nested-collection subscriptions before
                     // replacing the tree; re-subscribe below.
@@ -270,10 +286,12 @@ impl ReactiveShell {
         })
         .detach();
 
+        holon_frontend::reactive_view::number_lists(&tree);
         let mut view = Self {
             block_id: Some(block_id),
             placement,
             reactive_view: None,
+            rows_task: None,
             items: vec![],
             current_tree: Some(tree),
             ctx,
@@ -328,7 +346,54 @@ impl ReactiveShell {
         let item_count = items.len();
         let list_keys = line_keys(&items, &(0..item_count).collect::<Vec<_>>());
 
-        // Subscribe to the chained signal vec (real items + trailing slot).
+        let rows_task = Some(Self::follow_rows(&reactive_view, &services, cx));
+
+        let list_state =
+            ListState::new(item_count, ListAlignment::Top, px(LIST_OVERDRAW_PX)).measure_all();
+        // The list calls this for each wheel and touch scroll.
+        let shell = cx.weak_entity();
+        list_state.set_scroll_handler(move |_, _, cx| {
+            // The last painted frame can outlive the shell.
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, _| shell.forget_place());
+            }
+        });
+
+        Self {
+            block_id: None,
+            // Collection mode returns before the block-render arms, so this is
+            // never read; the conservative value is the content-sized one.
+            placement: ShellPlacement::Nested,
+            reactive_view: Some(reactive_view),
+            rows_task,
+            items,
+            current_tree: None,
+            ctx,
+            services,
+            nav,
+            bounds_registry,
+            entity_cache: Default::default(),
+            list_state,
+            visible_indices: Rc::new((0..item_count).collect()),
+            list_keys,
+            lines_changed: false,
+            keep_typed_in_view: None,
+            kept_place: None,
+            props_watchers: Vec::new(),
+            collection_subs: Vec::new(),
+            render_probe_last: std::cell::Cell::new(usize::MAX),
+            live_block_ancestors,
+            _watch_guard: None,
+        }
+    }
+
+    /// Applies the diffs of the chained signal vec (real items + trailing
+    /// slot); its first diff replaces all rows.
+    fn follow_rows(
+        reactive_view: &Arc<ReactiveView>,
+        services: &Arc<dyn BuilderServices>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         let mut stream = {
             use futures_signals::signal_vec::SignalVecExt;
             hand_off(
@@ -364,44 +429,43 @@ impl ReactiveShell {
                 });
             }
         })
-        .detach();
+    }
 
-        let list_state =
-            ListState::new(item_count, ListAlignment::Top, px(LIST_OVERDRAW_PX)).measure_all();
-        // The list calls this for each wheel and touch scroll.
-        let shell = cx.weak_entity();
-        list_state.set_scroll_handler(move |_, _, cx| {
-            // The last painted frame can outlive the shell.
-            if let Some(shell) = shell.upgrade() {
-                shell.update(cx, |shell, _| shell.forget_place());
-            }
-        });
+    /// How often a shell was bound to another list in this process.
+    #[cfg(feature = "pbt")]
+    pub fn binds() -> usize {
+        BINDS.load(std::sync::atomic::Ordering::Relaxed)
+    }
 
-        Self {
-            block_id: None,
-            // Collection mode returns before the block-render arms, so this is
-            // never read; the conservative value is the content-sized one.
-            placement: ShellPlacement::Nested,
-            reactive_view: Some(reactive_view),
-            items,
-            current_tree: None,
-            ctx,
-            services,
-            nav,
-            bounds_registry,
-            entity_cache: Default::default(),
-            list_state,
-            visible_indices: Rc::new((0..item_count).collect()),
-            list_keys,
-            lines_changed: false,
-            keep_typed_in_view: None,
-            kept_place: None,
-            props_watchers: Vec::new(),
-            collection_subs: Vec::new(),
-            render_probe_last: std::cell::Cell::new(usize::MAX),
-            live_block_ancestors,
-            _watch_guard: None,
-        }
+    /// Whether this collection shell shows `view`.
+    pub fn shows(&self, view: &Arc<ReactiveView>) -> bool {
+        let bound = self
+            .reactive_view
+            .as_ref()
+            .expect("only a collection shell shows a list");
+        Arc::ptr_eq(bound, view)
+    }
+
+    /// Shows `reactive_view` under `ctx` and `live_block_ancestors` from now
+    /// on; the list keeps its scroll place and the rows it shows until the
+    /// new list's first diff replaces them.
+    pub fn bind(
+        &mut self,
+        reactive_view: Arc<ReactiveView>,
+        ctx: RenderContext,
+        live_block_ancestors: LiveBlockAncestors,
+        cx: &mut Context<Self>,
+    ) {
+        assert!(
+            !self.shows(&reactive_view),
+            "a shell is bound only to another list"
+        );
+        #[cfg(feature = "pbt")]
+        BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.rows_task = Some(Self::follow_rows(&reactive_view, &self.services, cx));
+        self.reactive_view = Some(reactive_view);
+        self.ctx = ctx;
+        self.live_block_ancestors = live_block_ancestors;
     }
 
     pub fn block_id(&self) -> Option<&str> {
@@ -1381,11 +1445,25 @@ fn wipe_for_new_tree(cache: &EntityCache, new_tree: &ReactiveViewModel) {
     });
 }
 
+/// The shell of an old list shows the list that took its place, so it keeps
+/// its scroll place; a shell already under the new key stays. Moves all
+/// `(old, new)` keys at once: two lists may swap keys.
+fn move_shells(cache: &EntityCache, moved: &[(u64, u64)]) {
+    let mut g = cache.write().unwrap();
+    let shells: Vec<_> = moved
+        .iter()
+        .filter_map(|(old, new)| g.remove(&CacheKey::ReactiveShell(*old)).map(|s| (*new, s)))
+        .collect();
+    for (new, shell) in shells {
+        g.entry(CacheKey::ReactiveShell(new)).or_insert(shell);
+    }
+}
+
 /// Walk the tree and collect every `CacheKey` the lazy builders would look
 /// up while rendering it. Counterpart to [`wipe_for_new_tree`].
 fn collect_referenced_cache_keys(node: &ReactiveViewModel, out: &mut HashSet<CacheKey>) {
     if let Some(ref view) = node.collection {
-        out.insert(CacheKey::ReactiveShell(view.stable_cache_key()));
+        out.insert(CacheKey::ReactiveShell(view.shell_key()));
     }
 
     match node.widget_name().as_deref() {

@@ -404,9 +404,9 @@ impl RenderContext {
     }
 
     /// The space of this subtree. A making that reads it is made again when
-    /// the window size changes.
+    /// the window size changes after the making took it.
     pub fn available_space(&self) -> Option<AvailableSpace> {
-        crate::reactive::note_read(crate::reactive::ViewInput::WindowSize);
+        crate::reactive::note_space_read();
         self.available_space
     }
 

@@ -283,6 +283,36 @@ impl<K: Ord + Clone> MutableTree<K> {
         widget: Arc<ReactiveViewModel>,
         overrides: HashMap<String, Value>,
     ) {
+        if self.set_node(id, parent_id, sort_key, widget, overrides) {
+            self.reflow();
+        } else {
+            let pos = self.pos_of(id).expect("node in flat_index");
+            let node = &self.nodes[id];
+            let has_children = self
+                .children
+                .get(&Some(id.clone()))
+                .is_some_and(|c| !c.is_empty());
+            let wrapped = wrap_tree_item(&node.widget, node.depth, has_children, &node.overrides);
+            self.flat.lock_mut().set_cloned(pos, Arc::new(wrapped));
+        }
+    }
+
+    /// [`Self::update`] for every entry, published as one `VecDiff::Replace`.
+    pub fn update_all(&mut self, entries: Vec<TreeEntry<K>>) {
+        for (id, parent_id, sort_key, widget, overrides) in entries {
+            self.set_node(&id, parent_id, sort_key, widget, overrides);
+        }
+        self.reflow();
+    }
+
+    fn set_node(
+        &mut self,
+        id: &RowKey,
+        parent_id: Option<RowKey>,
+        sort_key: K,
+        widget: Arc<ReactiveViewModel>,
+        overrides: HashMap<String, Value>,
+    ) -> bool {
         let Some(old) = self.nodes.get(id) else {
             panic!("MutableTree::update on unknown node {id:?}");
         };
@@ -329,19 +359,12 @@ impl<K: Ord + Clone> MutableTree<K> {
             node.sort_key = sort_key;
             node.widget = widget;
             node.overrides = overrides;
-            self.reflow();
         } else {
-            let pos = self.pos_of(id).expect("node in flat_index");
             let node = self.nodes.get_mut(id).expect("node in nodes map");
             node.widget = widget;
             node.overrides = overrides;
-            let has_children = self
-                .children
-                .get(&Some(id.clone()))
-                .is_some_and(|c| !c.is_empty());
-            let wrapped = wrap_tree_item(&node.widget, node.depth, has_children, &node.overrides);
-            self.flat.lock_mut().set_cloned(pos, Arc::new(wrapped));
         }
+        structure_changed
     }
 
     /// Remove a node and all its descendants.

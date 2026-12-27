@@ -50,7 +50,7 @@ pub struct RenderVariant {
 /// Builders consume the merged map for both render-context flags (e.g. `role`
 /// is read by `pick_active_variant`) and chrome props (`show_bullet`,
 /// `show_chevron` on tree_item).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuleSpec {
     pub when: Predicate,
     /// `override` is a Rust keyword; field renamed to `overrides`. Serde keeps

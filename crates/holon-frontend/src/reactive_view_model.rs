@@ -446,11 +446,9 @@ impl ReactiveSlot {
 /// - Built with `gate` + `thunk`. Cache starts empty. No work runs.
 /// - First snapshot with `gate == true` invokes `thunk`, stores the result in
 ///   `cache`, and returns it.
-/// - Subsequent snapshots reuse the cached `Arc<ReactiveViewModel>` regardless
-///   of gate state — flipping the gate closed does **not** evict the cache or
-///   suspend the materialised subscriptions; the children stay live in the
-///   background and re-expand is instant. Suspend-on-collapse is a future
-///   extension.
+/// - Later snapshots reuse the cache while the gate is open; a closed gate
+///   shows nothing and keeps the cache, so re-expand is instant. A new making
+///   of the owner keeps the cache only while `keeps` holds.
 ///
 /// The thunk must be `Send + Sync` and is typically built by capturing
 /// `BuilderServices::clone_arc()`, the widget's `content_template`, and the
@@ -460,6 +458,24 @@ pub struct LazyReactiveSlot {
     pub thunk: Arc<dyn Fn() -> ReactiveViewModel + Send + Sync>,
     pub cache: Mutable<Option<Arc<ReactiveViewModel>>>,
     pub gate: futures_signals::signal::ReadOnlyMutable<bool>,
+    /// The reads of the making that filled `cache`; they travel with the
+    /// cache.
+    reads: crate::reactive::ReadSink,
+    /// The frame of the making that built this slot: content reads wake its
+    /// views too, because only their making knows the space the content gets.
+    owners: crate::reactive::ReadFrame,
+    changes: Option<crate::reactive::ViewChanges>,
+    inputs: Option<LateInputs>,
+    /// The space the content gets; it counts only for content that read it.
+    space: Option<crate::render_context::AvailableSpace>,
+}
+
+/// What late content is made from; a new making keeps the old content only
+/// when these are equal.
+#[derive(Clone, PartialEq)]
+pub struct LateInputs {
+    pub template: holon_api::render_types::RenderExpr,
+    pub row: holon_api::widget_spec::DataRow,
 }
 
 impl LazyReactiveSlot {
@@ -471,22 +487,68 @@ impl LazyReactiveSlot {
             thunk,
             cache: Mutable::new(None),
             gate,
+            reads: Default::default(),
+            owners: crate::reactive::current_frame(),
+            changes: None,
+            inputs: None,
+            space: None,
         }
     }
 
-    /// Return the materialised content if the gate is open. Materialises on
-    /// first call; subsequent calls short-circuit on the cache. Returns `None`
-    /// while the gate is closed and the cache is empty — callers should treat
-    /// this as "render nothing for the slot."
-    pub fn materialize_if_gated(&self) -> Option<Arc<ReactiveViewModel>> {
-        if let Some(cached) = self.cache.get_cloned() {
-            return Some(cached);
+    /// Content whose reads change is made again; `inputs` decide whether a
+    /// new making of the owner keeps it.
+    pub fn watching(
+        mut self,
+        changes: Option<crate::reactive::ViewChanges>,
+        inputs: LateInputs,
+        space: Option<crate::render_context::AvailableSpace>,
+    ) -> Self {
+        self.changes = changes;
+        self.inputs = Some(inputs);
+        self.space = space;
+        self
+    }
+
+    /// Whether a new making `fresh` of this slot may keep this content; if
+    /// so and it is shown, its reads count for that making, so a change of
+    /// one wakes its owners. A slot without content will read the space.
+    fn kept_by(&self, fresh: &LazyReactiveSlot) -> bool {
+        let reads = self.reads.lock().unwrap();
+        let reads_space = self.cache.lock_ref().is_none()
+            || reads.contains_key(&crate::reactive::ViewInput::WindowSize);
+        let kept = self.inputs == fresh.inputs
+            && !self
+                .changes
+                .as_ref()
+                .is_some_and(|changes| changes.outdated_by(&reads, 0).is_some())
+            && (self.space == fresh.space || !reads_space);
+        if kept && self.gate.get() {
+            for owner in &fresh.owners.sinks {
+                for (input, &at) in reads.iter() {
+                    crate::reactive::note_into(owner, input.clone(), at);
+                }
+            }
         }
+        kept
+    }
+
+    /// Return the materialised content if the gate is open. Materialises on
+    /// first call; a closed gate makes nothing. Returns `None` while the gate
+    /// is closed — callers should treat this as "render nothing for the slot."
+    pub fn materialize_if_gated(&self) -> Option<Arc<ReactiveViewModel>> {
         if !self.gate.get() {
             return None;
         }
-        let materialised = Arc::new((self.thunk)());
+        if let Some(cached) = self.cache.get_cloned() {
+            return Some(cached);
+        }
+        let mut frame = self.owners.clone();
+        frame.sinks.push(self.reads.clone());
+        let materialised = Arc::new(crate::reactive::reading_into(frame, || (self.thunk)()));
         self.cache.set(Some(materialised.clone()));
+        if let Some(changes) = &self.changes {
+            changes.look_again_if_outdated(&self.reads);
+        }
         Some(materialised)
     }
 
@@ -1088,7 +1150,21 @@ impl ReactiveViewModel {
 
                     let pushed =
                         Self::push_down_children(&old_child.children, &fresh_child.children);
-                    if pushed.len() != old_child.children.len()
+                    let late_content_changed = match (&old_child.lazy_slot, &fresh_child.lazy_slot)
+                    {
+                        (Some(old), Some(fresh)) => !old.kept_by(fresh),
+                        _ => false,
+                    };
+                    // `take_over_lists` gave the fresh child the old list when
+                    // that one is still right.
+                    let other_list = match (&old_child.collection, &fresh_child.collection) {
+                        (Some(old), Some(fresh)) => !Arc::ptr_eq(old, fresh),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if late_content_changed
+                        || other_list
+                        || pushed.len() != old_child.children.len()
                         || pushed
                             .iter()
                             .zip(old_child.children.iter())
@@ -1204,34 +1280,29 @@ impl ReactiveViewModel {
         }
     }
 
-    /// Push-down for `LazyReactiveSlot`. The fresh slot is always
-    /// unmaterialised at build time, so the old `cache` is carried forward
-    /// whole and a materialised subtree keeps what the reader built up there.
-    /// `thunk` + `gate` are adopted fresh (they carry the latest captured
-    /// context). New widget instances (no old slot) adopt fresh wholesale;
-    /// gone-from-fresh drops the lazy_slot entirely.
-    ///
-    /// The carried cache keeps the expr/props it was materialised with:
-    /// [`push_down_slot`] merges fresh ones into an eager slot, this does not,
-    /// so a render-expression change reaches a materialised lazy subtree only
-    /// when it is re-materialised.
+    /// Push-down for `LazyReactiveSlot`. The old content is kept only when
+    /// none of its inputs changed; its reads then go to the fresh owners.
+    /// Everything else is adopted fresh (it carries the latest captured
+    /// context); gone-from-fresh drops the lazy_slot.
     fn push_down_lazy_slot(
         old: &Option<LazyReactiveSlot>,
         fresh: &Option<LazyReactiveSlot>,
     ) -> Option<LazyReactiveSlot> {
-        match (old, fresh) {
-            (Some(old_lazy), Some(fresh_lazy)) => Some(LazyReactiveSlot {
-                thunk: fresh_lazy.thunk.clone(),
-                cache: old_lazy.cache.clone(),
-                gate: fresh_lazy.gate.clone(),
-            }),
-            (_, Some(fresh_lazy)) => Some(LazyReactiveSlot {
-                thunk: fresh_lazy.thunk.clone(),
-                cache: fresh_lazy.cache.clone(),
-                gate: fresh_lazy.gate.clone(),
-            }),
-            (_, None) => None,
-        }
+        let fresh_lazy = fresh.as_ref()?;
+        let kept = old.as_ref().filter(|old| old.kept_by(fresh_lazy));
+        let made = kept.unwrap_or(fresh_lazy);
+        let gate = old.as_ref().unwrap_or(fresh_lazy).gate.clone();
+        Some(LazyReactiveSlot {
+            thunk: fresh_lazy.thunk.clone(),
+            cache: made.cache.clone(),
+            // The node keeps the old `expanded`, so its gate stays the old one.
+            gate,
+            reads: made.reads.clone(),
+            owners: fresh_lazy.owners.clone(),
+            changes: fresh_lazy.changes.clone(),
+            inputs: fresh_lazy.inputs.clone(),
+            space: fresh_lazy.space,
+        })
     }
 
     /// The entity the data row belongs to; see
@@ -2783,14 +2854,12 @@ mod tests {
         let first = slot.materialize_if_gated().expect("gate open → Some");
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // Close the gate. By design, the cache is preserved — re-reading
-        // returns the same Arc, not None. Closing only affects future
-        // materialisations from an empty cache (which here never happens).
         gate.set(false);
-        let while_closed = slot
-            .materialize_if_gated()
-            .expect("cache preserved across close");
-        assert!(Arc::ptr_eq(&first, &while_closed));
+        assert!(
+            slot.materialize_if_gated().is_none(),
+            "a closed gate shows nothing"
+        );
+        assert!(slot.is_materialised(), "cache preserved across close");
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         gate.set(true);
@@ -2833,9 +2902,8 @@ mod tests {
         // Reading the merged slot must NOT re-fire either thunk; cache wins.
         let post_merge_gate = Mutable::new(true);
         let merged_with_open_gate = LazyReactiveSlot {
-            thunk: merged.thunk.clone(),
             cache: merged.cache.clone(),
-            gate: post_merge_gate.read_only(),
+            ..LazyReactiveSlot::new(post_merge_gate.read_only(), merged.thunk.clone())
         };
         merged_with_open_gate.materialize_if_gated().unwrap();
         assert_eq!(

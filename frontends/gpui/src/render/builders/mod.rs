@@ -394,18 +394,17 @@ pub(crate) fn below_notice(
         .into_any_element()
 }
 
-/// Look up or create a `ReactiveShell` entity for a ReactiveView.
+/// Look up or create a `ReactiveShell` entity for a ReactiveView. A shell
+/// found for another list object is bound to this one.
 fn get_or_create_reactive_shell(
     view: &std::sync::Arc<holon_frontend::reactive_view::ReactiveView>,
     ctx: &GpuiRenderContext,
 ) -> gpui::Entity<ReactiveShell> {
-    // Use the view's stable cache key instead of the Arc pointer. When the
-    // parent block's interpreted tree is rebuilt (e.g. on a structural
-    // change or view-mode switch), a new `Arc<ReactiveView>` is allocated
-    // but it wraps the same data source and item template — keying on the
-    // pointer would cause a fresh entity (and fresh ListState) on every
-    // rebuild, losing scroll position and re-running all row measurements.
-    let key = crate::entity_view_registry::CacheKey::ReactiveShell(view.stable_cache_key());
+    // Keyed by the list's shell key, not the Arc pointer: a view made again
+    // holds new list objects, and a new shell would lose the scroll place and
+    // measure every row again.
+    let key = crate::entity_view_registry::CacheKey::ReactiveShell(view.shell_key());
+    let list = view;
     let view = view.clone();
     let render_ctx = ctx.ctx.clone();
     let services = ctx.services.clone();
@@ -416,7 +415,7 @@ fn get_or_create_reactive_shell(
     // so descendant `live_block` builders inside the collection's items
     // can refuse cycles correctly.
     let ancestors = ctx.live_block_ancestors.clone();
-    ctx.local.get_or_create_typed(key, || {
+    let entity = ctx.local.get_or_create_typed(key, || {
         ctx.with_gpui(|_window, cx| {
             cx.new(|cx| {
                 ReactiveShell::new_for_collection(
@@ -424,7 +423,15 @@ fn get_or_create_reactive_shell(
                 )
             })
         })
-    })
+    });
+    ctx.with_gpui(|_window, cx| {
+        if !entity.read(cx).shows(list) {
+            let (list, render_ctx) = (list.clone(), ctx.ctx.clone());
+            let ancestors = ctx.live_block_ancestors.clone();
+            entity.update(cx, |shell, cx| shell.bind(list, render_ctx, ancestors, cx));
+        }
+    });
+    entity
 }
 
 fn render_unsupported(name: &str, _: &GpuiRenderContext) -> Div {

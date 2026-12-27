@@ -10,6 +10,7 @@
 //!                        (IS the cache)         (IS the join)       (IS the API)
 //! ```
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -254,7 +255,10 @@ pub trait BuilderServices: Send + Sync {
     /// that float over the main panel) start closed — an open-by-default
     /// overlay would obscure the content on first paint.
     fn drawer_open(&self, id: &str, mode: crate::view_model::DrawerMode) -> bool {
-        note_read(ViewInput::widget_open(id));
+        note_read(
+            ViewInput::widget_open(id),
+            self.view_changes().map_or(0, |changes| changes.now()),
+        );
         self.widget_state_explicit(id)
             .map(|s| s.open)
             .unwrap_or_else(|| mode.default_open())
@@ -2229,41 +2233,71 @@ impl ViewInput {
     }
 }
 
-/// The view inputs one view, or the rows of one list, read.
-pub type ReadSink = Arc<Mutex<BTreeSet<ViewInput>>>;
+/// The view inputs one view, or the rows of one list, read, each with the
+/// tick of [`ViewChanges`] up to which the value read is current.
+pub type ReadSink = Arc<Mutex<BTreeMap<ViewInput, u64>>>;
+
+/// Notes a read current up to tick `at`; of two reads of one input the older
+/// one counts.
+pub fn note_into(sink: &ReadSink, input: ViewInput, at: u64) {
+    sink.lock()
+        .unwrap()
+        .entry(input)
+        .and_modify(|tick| *tick = (*tick).min(at))
+        .or_insert(at);
+}
+
+/// The sinks a making notes into, and the tick at which its context took the
+/// space.
+#[derive(Clone, Default)]
+pub struct ReadFrame {
+    pub sinks: Vec<ReadSink>,
+    pub space_at: u64,
+}
 
 thread_local! {
-    static READ_FRAMES: std::cell::RefCell<Vec<Vec<ReadSink>>> =
+    static READ_FRAMES: std::cell::RefCell<Vec<ReadFrame>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Notes `input` into the sinks of the making that runs on this thread. A
-/// read outside any making (a snapshot) is noted nowhere: nothing wakes it.
-pub fn note_read(input: ViewInput) {
+/// Notes `input`, read at tick `at`, into the sinks of the making that runs
+/// on this thread. A read outside any making (a snapshot) is noted nowhere:
+/// nothing wakes it.
+pub fn note_read(input: ViewInput, at: u64) {
     READ_FRAMES.with(|frames| {
         if let Some(top) = frames.borrow().last() {
-            for sink in top {
-                sink.lock().unwrap().insert(input.clone());
+            for sink in &top.sinks {
+                note_into(sink, input.clone(), at);
             }
         }
     });
 }
 
-/// Runs `make` with every read noted into `sinks`, and into no outer frame.
-pub fn reading_into<R>(sinks: Vec<ReadSink>, make: impl FnOnce() -> R) -> R {
+/// Notes a read of the space the making's context holds: it is as old as
+/// that context.
+pub fn note_space_read() {
+    let at = READ_FRAMES.with(|frames| frames.borrow().last().map(|top| top.space_at));
+    if let Some(at) = at {
+        note_read(ViewInput::WindowSize, at);
+    }
+}
+
+/// Runs `make` with every read noted into the frame's sinks, and into no
+/// outer frame.
+pub fn reading_into<R>(frame: ReadFrame, make: impl FnOnce() -> R) -> R {
     struct Pop;
     impl Drop for Pop {
         fn drop(&mut self) {
             READ_FRAMES.with(|frames| frames.borrow_mut().pop());
         }
     }
-    READ_FRAMES.with(|frames| frames.borrow_mut().push(sinks));
+    READ_FRAMES.with(|frames| frames.borrow_mut().push(frame));
     let _pop = Pop;
     make()
 }
 
-/// The sinks the making on this thread notes into; empty outside a making.
-pub fn current_reads() -> Vec<ReadSink> {
+/// The frame of the making on this thread; no sinks outside a making.
+pub fn current_frame() -> ReadFrame {
     READ_FRAMES.with(|frames| frames.borrow().last().cloned().unwrap_or_default())
 }
 
@@ -2293,12 +2327,32 @@ impl ViewChanges {
         self.clock.get()
     }
 
-    /// Whether an input in `reads` changed after tick `since`.
-    pub fn any_changed(&self, reads: &BTreeSet<ViewInput>, since: u64) -> bool {
+    /// The latest change of an input in `reads` that came after its read
+    /// and after tick `since`; `None` when every read is current.
+    pub fn outdated_by(&self, reads: &BTreeMap<ViewInput, u64>, since: u64) -> Option<u64> {
         let changed = self.changed.lock().unwrap();
         reads
             .iter()
-            .any(|input| changed.get(input).is_some_and(|&at| at > since))
+            .filter_map(|(input, &read_at)| {
+                changed
+                    .get(input)
+                    .copied()
+                    .filter(|&at| at > read_at.max(since))
+            })
+            .max()
+    }
+
+    /// Makes every view look at its reads again, as after a change: a read
+    /// noted late can be outdated already.
+    pub fn look_again(&self) {
+        self.clock.set(self.clock.get() + 1);
+    }
+
+    /// Calls [`Self::look_again`] when a read in `sink` is outdated.
+    pub fn look_again_if_outdated(&self, sink: &ReadSink) {
+        if self.outdated_by(&sink.lock().unwrap(), 0).is_some() {
+            self.look_again();
+        }
     }
 }
 
@@ -2307,47 +2361,48 @@ impl ViewChanges {
 pub struct ViewReads {
     changes: ViewChanges,
     sink: ReadSink,
-    seen: std::sync::atomic::AtomicU64,
 }
 
 impl ViewReads {
     pub fn new(changes: ViewChanges, sink: ReadSink) -> Arc<Self> {
-        let seen = std::sync::atomic::AtomicU64::new(changes.now());
-        Arc::new(Self {
-            changes,
-            sink,
-            seen,
-        })
+        Arc::new(Self { changes, sink })
     }
 
-    /// A whole making: what it reads replaces what the last one read.
+    /// A whole making: what it reads replaces what the last one read. Build
+    /// the context inside `make`, so its space is no older than the making.
     pub fn making<R>(&self, make: impl FnOnce() -> R) -> R {
         self.sink.lock().unwrap().clear();
-        reading_into(vec![self.sink.clone()], make)
+        let frame = ReadFrame {
+            sinks: vec![self.sink.clone()],
+            space_at: self.changes.now(),
+        };
+        let made = reading_into(frame, make);
+        self.changes.look_again_if_outdated(&self.sink);
+        made
     }
 
-    fn woken(&self) -> bool {
-        let changed = self.changes.changed.lock().unwrap();
-        let seen = self.seen.swap(
-            self.changes.clock.get(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        self.sink
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|input| changed.get(input).is_some_and(|&at| at > seen))
-    }
-
-    /// Counts the changes of an input the view read; the view is made again
-    /// on each new count.
+    /// Counts the changes that outdate a read of the view, each once; the
+    /// view is made again on each new count.
     pub fn wakes(self: &Arc<Self>) -> impl Signal<Item = u64> + Send + 'static {
+        self.wakes_after(0)
+    }
+
+    /// [`Self::wakes`] for reads whose changes up to tick `answered` are
+    /// already answered.
+    pub fn wakes_after(
+        self: &Arc<Self>,
+        mut answered: u64,
+    ) -> impl Signal<Item = u64> + Send + 'static {
         let reads = self.clone();
         let mut wakes = 0u64;
         self.changes
             .signal()
             .map(move |_| {
-                if reads.woken() {
+                let latest = reads
+                    .changes
+                    .outdated_by(&reads.sink.lock().unwrap(), answered);
+                if let Some(latest) = latest {
+                    answered = latest;
                     wakes += 1;
                 }
                 wakes
@@ -2426,7 +2481,7 @@ impl UiState {
         // id reaches the same entry. Node LOOKUP is not: `find_expand_toggle`
         // compares against the builder's schemed `target_id` prop verbatim.
         let key = target_id.strip_prefix("block:").unwrap_or(target_id);
-        note_read(ViewInput::expanded(key));
+        note_read(ViewInput::expanded(key), self.view_changes.now());
         self.expanded_view_observed
             .lock()
             .unwrap()
@@ -2764,7 +2819,7 @@ impl UiState {
         // evaluate their `viewport_*` predicates against. Per-subtree
         // `available_*` values written by `pick_active_variant` shadow
         // these (they're merged *after* `context_for`).
-        note_read(ViewInput::WindowSize);
+        note_read(ViewInput::WindowSize, self.view_changes.now());
         if let Some(vp) = self.viewport.get_cloned() {
             ctx.insert(
                 "viewport_width_px".to_string(),
@@ -3213,10 +3268,14 @@ impl ReactiveEngine {
             // measured space `snapshot_resolved` reads.
             context_entity: Some(block_id.to_string()),
             ..Default::default()
-        }
-        .with_optional_space(services.viewport_snapshot());
+        };
         let reads = ViewReads::new(self.ui_state.view_changes().clone(), ReadSink::default());
-        let tree = reads.making(|| services.interpret(&expr, &ctx));
+        let tree = reads.making(|| {
+            services.interpret(
+                &expr,
+                &ctx.with_optional_space(services.viewport_snapshot()),
+            )
+        });
         // ReactiveView nodes inside the tree self-manage their drivers
         crate::reactive_view::start_reactive_views(&tree, &services, &self.runtime_handle);
 
@@ -3234,9 +3293,11 @@ impl ReactiveEngine {
                     data_source: Some(results_for_signal.clone()),
                     context_entity: Some(block_id_for_signal.to_string()),
                     ..Default::default()
-                }
-                .with_optional_space(services_for_signal.viewport_snapshot());
-                reads.making(|| services_for_signal.interpret(expr, &ctx))
+                };
+                reads.making(|| {
+                    let ctx = ctx.with_optional_space(services_for_signal.viewport_snapshot());
+                    services_for_signal.interpret(expr, &ctx)
+                })
             }),
             wakes,
         );
@@ -4034,10 +4095,14 @@ impl ReactiveEngine {
             data_source: Some(results.clone()),
             context_entity: context_entity.clone(),
             ..Default::default()
-        }
-        .with_optional_space(services.viewport_snapshot());
+        };
         let reads = ViewReads::new(self.ui_state.view_changes().clone(), ReadSink::default());
-        let tree = reads.making(|| services.interpret(&expr, &ctx));
+        let tree = reads.making(|| {
+            services.interpret(
+                &expr,
+                &ctx.with_optional_space(services.viewport_snapshot()),
+            )
+        });
         crate::reactive_view::start_reactive_views(&tree, &services, &self.runtime_handle);
 
         let results_for_signal = results.clone();
@@ -4050,9 +4115,11 @@ impl ReactiveEngine {
                     data_source: Some(results_for_signal.clone()),
                     context_entity: context_entity.clone(),
                     ..Default::default()
-                }
-                .with_optional_space(services_for_signal.viewport_snapshot());
-                reads.making(|| services_for_signal.interpret(expr, &ctx))
+                };
+                reads.making(|| {
+                    let ctx = ctx.with_optional_space(services_for_signal.viewport_snapshot());
+                    services_for_signal.interpret(expr, &ctx)
+                })
             }),
             wakes,
         );
@@ -5558,6 +5625,13 @@ impl BuilderServices for StubBuilderServices {
                 height_physical_px: v.height_px * v.scale_factor,
                 scale_factor: v.scale_factor,
             })
+    }
+
+    fn ui_state(&self, block_id: &EntityUri) -> HashMap<String, holon_api::Value> {
+        match &self.view_state {
+            Some(state) => state.ui.context_for(block_id),
+            None => HashMap::new(),
+        }
     }
 
     fn view_changes(&self) -> Option<ViewChanges> {
