@@ -310,10 +310,10 @@ def play(lcm, rng, folder, stats, script=()):
 
 # (name, text of the map, its replacement). Each one must turn a law red.
 FAULTS = [
-    ("a missing entry is kept", 'if not isinstance(entry, Entry):', 'if isinstance(entry, str):'),
+    ("a missing entry is kept", 'if not isinstance(entry, Entry):\n        return None', 'if isinstance(entry, str):\n        return None'),
     ("a red result is kept", 'if run.verdict != "green":', 'if False:'),
-    ("a changed file is not seen", 'if globs.match(path)}', 'if False}'),
-    ("a new file in a listed folder is not seen", 'filter(glob_regex(g).match, tree)', '()'),
+    ("a changed file is not seen", 'if seen(path)}', 'if False}'),
+    ("a new file in a listed folder is not seen", 'filter(matcher([g]), tree)', '()'),
     ("a new file is not seen", '[key for key in sorted({**now, **run.inputs})', '[key for key in sorted(run.inputs)'),
     ("the mode of a file is not seen", '{path: what for what, path in rows}', '{path: "0 " + what[7:] for what, path in rows}'),
     ("a changed skill script is not seen", 'values[key] = sha256(', 'values[key] = "" and sha256('),
@@ -436,8 +436,8 @@ def table_problems(lcm):
                                      stdout=subprocess.PIPE).stdout)
     lines = [line for name in lcm.RECIPES for line in lcm.body_lines(dump["recipes"][name])]
     checks = {found.group(1) for found in map(lcm.CHECK_LINE.match, lines) if found}
-    problems = [f"the table and the recipes differ: {name}" for name in sorted(checks ^ set(lcm.ENTRIES))]
-    listed = {name: entry for name, entry in lcm.ENTRIES.items() if isinstance(entry, lcm.Entry)}
+    problems = [f"the table and the recipes differ: {name}" for name in sorted(checks ^ (set(lcm.ENTRIES) - {"archlint", "deny"}))]
+    listed = {name: entry for name, entry in lcm.ENTRIES.items() if not entry.always}
     if listed:
         files = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z"], check=True, stdout=subprocess.PIPE).stdout.decode().split("\0")[:-1]
         found = {name: lcm.unnamed(entry, files, lambda path: (REPO / path).read_text()) for name, entry in listed.items()}

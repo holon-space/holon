@@ -34,38 +34,202 @@ def spec_sources():
 
 
 SCRIPTS = ("scripts/**", "justfile")
+RECIPES = ("cargo-free-checks", "gate-arch")
+RUNNER = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
+MAX_AGE_S = 3 * 24 * 3600
+CHECK_LINE = re.compile(r"\s*check (?:tree|scoped|script) (\S+) ")
+
+
+class Entry(NamedTuple):
+    """What a check can see. files: globs over the tree, with each path that it only asks for. names: globs of files of
+    which only the names count, for a folder that it lists. recipes: the recipes and variables of the justfile that it
+    runs or reads; what they reach counts too. outside: `skill:<path below ~/.claude/skills>`, `program:<name>`,
+    `commit:<ref>`. always: why the gate runs the check each time all the same. lane: the globs of `just lane-checks`,
+    empty for a check that it always runs."""
+    files: tuple = ()
+    names: tuple = ()
+    recipes: tuple = ()
+    outside: tuple = ()
+    always: str = ""
+    lane: tuple = ()
+
+
+def python(*own, files=(), names=(), outside=(), program="python3", **more):
+    """The entry of a Python check. Each import looks for a module in the folder of the script and in the root."""
+    return Entry((*(f"scripts/{name}" for name in own), *files), ("*.py", "scripts/*.py", "scripts/flow-checks/*.py", *names),
+                 outside=(f"program:{program}", *outside), **more)
+
+
+def python311(*own, files=(), **more):
+    return python("python311", *own, files=files, program="./scripts/python311", **more)
+
+
+def skippable(entry, *listed):
+    """The entry of a check that `just lane-checks` may skip. The lane takes all of scripts/, so no list of imports can
+    go stale there. listed: the names that decide."""
+    return entry._replace(names=(*entry.names, *listed), lane=(*listed, *(g for g in entry.files if g != "justfile" and not g.startswith("scripts/")), *SCRIPTS))
+
+
+# Why a check always runs.
+MAIN = "it judges the diff from main, which moves with each landing"
+BUILD = "it builds and runs Rust code of the workspace"
+WHOLE = "it reads the list of all tracked files from the history"
+UV = "uv fetches hypothesis without a fixed version"
+LANE = "only `just lane-checks` asks for it"
+
 KNOWN_REDS = ("docs/Testing/KeystoneKnownReds.md", "docs/Testing/known-red-evidence/**",
               "crates/holon-integration-tests/hand-authored-regressions/**",
-              "crates/holon-integration-tests/src/pbt/composed/boot_fault.rs", *SCRIPTS)
-SCOPES = {
+              "crates/holon-integration-tests/src/pbt/composed/boot_fault.rs")
+KNOWN_RED_SCRIPTS = ("check-known-red-evidence.py", "flow-checks/known_reds_table.py", "known_reds_logs.py",
+                     "keystone-known-reds.sh", "known-reds-site-anchors.py", "known-reds-replay.bash")
+RUST = ("crates/**/*.rs", "frontends/**/*.rs", "tools/**/*.rs", "workspace-hack/**/*.rs")
+# What `cargo metadata` reads, and the names by which cargo finds the targets of a package.
+MANIFESTS = ("**/Cargo.toml", "**/Cargo.lock", ".cargo/**", "rust-toolchain*")
+TARGETS = ("**/README*", "**/src/lib.rs", "**/src/main.rs", "**/build.rs",
+           *(f"**/{folder}/{name}" for folder in ("src/bin", "tests", "examples", "benches") for name in ("*.rs", "*/main.rs")))
+CARGO = ("program:cargo",)
+JUST, JJ, GIT, ZSTD = ("program:just",), ("program:jj",), ("program:git",), ("program:zstd",)
+TIMING = ("timing-split.py", "select-tests.py")
+
+# One row for each check of the two recipes and for the two that only `just lane-checks` skips. A check without a row
+# always runs.
+ENTRIES = {
     # What `archlint --all` reads (archlint.py collect_all_files), its rules and baseline, and its interpreter.
-    "archlint": ("crates/**/*.rs", "frontends/**/*.rs", "crates/**/Cargo.toml", "frontends/**/Cargo.toml",
-                 "Cargo.toml", "*.md", "archlint/**", "scripts/python311"),
+    "archlint": Entry(always=LANE, lane=("crates/**/*.rs", "frontends/**/*.rs", "crates/**/Cargo.toml", "frontends/**/Cargo.toml",
+                                         "Cargo.toml", "*.md", "archlint/**", "scripts/python311")),
     # cargo-deny judges the locked dependency set; the toolchain and `.cargo` files steer the `cargo metadata` it reads.
-    "deny": ("**/Cargo.toml", "**/Cargo.lock", "deny.toml", ".cargo/**", "rust-toolchain*", "justfile"),
-    # The steps of `just cargo-free-checks` of the kinds scoped and script. A script step gets all of scripts/, so no
-    # list of its imports can go stale.
-    "model-checking-trigger": (f"{SPECS}/**", *SCRIPTS, "crates/holon-net/nets/**", "crates/petri-workflow/**",
-                               "crates/petri-net/**", "Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**", *spec_sources()),
-    "model-checking-cache": (f"{SPECS}/**", *SCRIPTS),
-    "model-checking-keystroke-rows": (f"{SPECS}/**", *SCRIPTS),
-    "known-reds-fixture": KNOWN_REDS,
-    "known-reds-property-checks": KNOWN_REDS,
-    "gate-keystone-tour": KNOWN_REDS,
+    "deny": Entry(always=LANE, lane=("**/Cargo.toml", "**/Cargo.lock", "deny.toml", ".cargo/**", "rust-toolchain*", "justfile")),
+    # cargo-free-checks
+    "model-checking": Entry(always=MAIN),
+    "model-checking-trigger": skippable(python(
+        "side-by-side.sh", "select-tests.py", files=(
+            f"{SPECS}/**", "crates/holon-net/nets/**", "crates/petri-workflow/**", "crates/petri-net/**", "Cargo.toml", "Cargo.lock",
+            "rust-toolchain*", ".cargo/**", *spec_sources()), recipes=("CANON",), outside=(*JUST, *JJ))),
+    "model-checking-cache": skippable(python(files=(f"{SPECS}/**",))),
+    "model-checking-keystroke-rows": skippable(python(files=(f"{SPECS}/**",))),
+    "admission-sites-count": skippable(Entry(("scripts/check-admission-sites.sh", "scripts/test-admission-sites-count.sh"), ("sgconfig.y*ml",),
+                                             outside=("program:ast-grep", "program:jq"))),
+    "check-target-leftovers": skippable(Entry(("scripts/check-target-leftovers.sh", "scripts/test-check-target-leftovers.sh"))),
+    "admission-sites": Entry(always=WHOLE),
+    "regression-descriptions": python("check-regression-descriptions.sh", files=(
+        "crates/holon-integration-tests/hand-authored-regressions/*.jsonl",)),
+    "timing-assertions": python("check-timing-assertions.sh", "timing-assertions-baseline.txt", *TIMING,
+                                files=(*RUST, "**/Cargo.toml", ".config/nextest.toml", "docs/Testing/TimingCritical.md")),
+    "timing-split": python("test-timing-split.py", "windowed-gate.py", *TIMING,
+                           files=(*RUST, "**/Cargo.toml", ".config/nextest.toml", "docs/Testing/TimingCritical.md")),
+    "timing-gate-verdict": skippable(Entry(("scripts/check-timing-gate-verdict.sh", "scripts/timing-gate-steps.sh"))),
+    "timeout-margins": python("check-timeout-margins.py", files=(".config/nextest.toml",)),
+    "timeout-margins-self-check": python("check-timeout-margins.py"),
+    "windowed-gate-proof": skippable(python311("test-windowed-gate-proof.py", "windowed-gate.py")),
+    "known-red-evidence": Entry(always=WHOLE),
+    "known-red-evidence-self-check": Entry(always=WHOLE),
+    "known-reds-fixture": skippable(python("keystone-known-reds-fixture.sh", "fixtures/*", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS, outside=ZSTD)),
+    "known-reds-property-checks": skippable(python(
+        "known-reds-property-checks.py", "test-known-reds-*.py", "check-target-leftovers.sh", "fixtures/*", "lane-nextest.py",
+        "windowed-gate.py", "shims/*", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS, outside=ZSTD)),
+    "known-reds-gating-seed": skippable(python("known-reds-property-checks.py", "test-known-reds-property-checks.py")),
+    "adr-net-names": python("check-adr-net-names.py", files=("docs/adr/*.md", "crates/**/*.rs")),
+    "adr-net-names-self-check": python("check-adr-net-names.py"),
+    "share-sink-docs": Entry(always=MAIN),
+    "red-logs": python("check-red-logs.py", files=("docs/Testing/red-logs/**",)),
+    "red-logs-self-check": python("check-red-logs.py"),
     # It lists the names of the test files and opens none.
-    "compile-shape": ("Cargo.toml", ".cargo/**", "crates/*/tests/*.rs", *SCRIPTS),
-    **dict.fromkeys(("python311", "archlint-baseline", "archlint-test-modules"), ("archlint/**", *SCRIPTS)),
-    "lane-check-map": (f"{SPECS}/**", "archlint/**", *SCRIPTS),
-    **dict.fromkeys(("admission-sites-count", "check-target-leftovers", "timing-gate-verdict", "windowed-gate-proof",
-                     "nextest-no-tests-cases", "count-hash-folders", "integrate-track-walls", "known-red-evidence-row-key",
-                     "known-red-gate-load", "twin-own-red-names", "planted-fault-verdict", "bugfunnel-pbt",
-                     "wait-profile-pbt", "just-calls-once", "side-by-side", "android", "arch-gaps-items",
-                     "arch-gaps-errors", "check-gate-attestations", "copy-tree", "merged-test-list", "just-record-nested",
-                     "known-reds-gating-seed", "gate-run",
-                     "gate-run-trouble", "two-recipe-runs"), SCRIPTS),
+    "compile-shape": skippable(python("check-compile-shape.py", "test-check-compile-shape.py", "shims/cargo", files=("Cargo.toml", ".cargo/**"),
+                                      recipes=("CANON", "CLIPPY_LINTS"), outside=JUST), "crates/*/tests/*.rs"),
+    "nextest-no-tests": Entry(always=WHOLE),
+    "nextest-no-tests-reach": Entry(always=WHOLE),
+    "nextest-no-tests-cases": skippable(python("check-nextest-no-tests.py", "test-check-nextest-no-tests.py", outside=(*JUST, *JJ, *GIT))),
+    "org-sync-series": python("org-sync-series.py"),
+    "count-hash-folders": skippable(python("check-compile-shape.py", "compile-shape-baseline.txt", "count-hash-folders.py", "target-gc.py",
+                                           "test-count-hash-folders.py", recipes=("CANON", "CLIPPY_LINTS"), outside=JUST)),
+    "integrate-track-walls": skippable(python("gate-integrate.sh", "integrate-track-walls.py", "test-integrate-track-walls.py")),
+    "known-red-evidence-row-key": skippable(python("check-known-red-evidence.py", "test-known-red-evidence-row-key.py",
+                                                   "flow-checks/known_reds_table.py")),
+    "known-red-gate-load": skippable(python("known-red-gate-load.py", "test-known-red-gate-load.py")),
+    "known-red-sites": Entry(always=WHOLE),
+    "python311": skippable(python311("python_stubs.py", "test-python311.py", files=("archlint/**",))),
+    "archlint-baseline": skippable(python311(
+        "test-archlint-baseline.py", files=("archlint/**",), names=("HANDOFF.md", "crates/a/**", "crates/b/**", "crates/c/**"))),
+    "archlint-test-modules": skippable(python311("test-archlint-test-modules.py", files=("archlint/**",))),
+    "twin-own-red-names": skippable(python311("test-twin-own-red.py", "twin-own-red.sh")),
+    "planted-fault-verdict": skippable(python311("planted-fault.sh", "test-planted-fault.py", outside=JUST)),
+    "featuremap": python("featuremap.py", files=("docs/**", "assets/**", "crates/**/*.rs", "frontends/**/*.rs"),
+                         program="/usr/bin/python3"),
+    "bugfunnel-pbt": Entry(always=UV, lane=SCRIPTS),
+    "wait-profile-pbt": Entry(always=UV, lane=SCRIPTS),
+    "just-calls-once": skippable(python("check-just-calls-once.py", "test-just-calls-once.py", "shims/*")),
+    "keep-check-results": Entry(always=WHOLE),
+    "lane-check-map": python311("**", files=("justfile", f"{SPECS}/**", "archlint/**"), names=(
+        "*.md", "crates/**", "frontends/**", "Cargo.toml", "docs/Testing/known-red-evidence/**"), outside=(*JUST, *JJ))._replace(lane=(f"{SPECS}/**", "archlint/**", *SCRIPTS)),
+    "select-tests-fork-point": python("select-tests.py", "test-select-tests-fork-point.py", outside=(*JJ, *GIT)),
+    "hickory-dnssec-off": python("check-hickory-dnssec-off.py", files=("**/Cargo.lock",)),
+    "hickory-dnssec-off-self-check": python("check-hickory-dnssec-off.py"),
+    "every-test-has-a-recipe": python("**", files=("justfile",)),
+    "gate-run": skippable(python("gate-run.py", "test-gate-run.py")),
+    "gate-run-trouble": skippable(python("gate-run.py", "test-gate-run.py", "test-gate-run-trouble.py")),
+    "side-by-side": skippable(python("side-by-side.py", "side-by-side.sh", "test-side-by-side.py", recipes=RECIPES, outside=JUST)),
+    "two-recipe-runs": skippable(python("side-by-side.py", "side-by-side.sh", "test-two-recipe-runs.py")),
+    "android": Entry(always=UV, lane=SCRIPTS),
+    "arch-gaps-items": Entry(always=UV, lane=SCRIPTS),
+    "arch-gaps-errors": Entry(always=UV, lane=SCRIPTS),
+    "check-gate-attestations": skippable(python("check-gate-attestations.py", "test-check-gate-attestations.py")),
+    "copy-tree": skippable(python("jj_read.py", "known-reds-property-checks.py", "python_stubs.py", "test-cargo-free-checks.py",
+                                  "test-copy-tree-tracks-tree-under-test.py", outside=(*JJ, *GIT))),
+    "merged-test-list": skippable(python("check-merged-test-list.py")),
+    "gate-keystone-tour": skippable(python("check-target-leftovers.sh", "gate-failed-ids.py", "test-gate-keystone-tour.py",
+                                           "gate-integrate-steps.sh", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS)),
+    "just-record-nested": skippable(python311(
+        "check-just-calls-once.py", "side-by-side.py", "side-by-side.sh", "test-gate-arch-verdicts.py", "test-just-record-nested.py",
+        "test-known-reds-mutants.py", "shims/*", recipes=(*RECIPES, "arch-validate"), outside=JUST)),
     # It runs the armv7 test script on a copy of the crate.
-    "target-gc": ("frontends/blit/linuxfb/**", *SCRIPTS),
+    "target-gc": skippable(python("check-compile-shape.py", "compile-shape-baseline.txt", "count-hash-folders.py", "target-gc.py",
+                                  "test-target-gc.py", "shims/*", files=("frontends/blit/linuxfb/**",), recipes=("CANON", "CLIPPY_LINTS"),
+                                  outside=JUST)),
+    "fmt-check": Entry((*RUST, "guests/**/*.rs", *MANIFESTS, "**/rustfmt.toml", "**/.rustfmt.toml"), TARGETS, outside=CARGO),
+    # gate-arch
+    "gate-arch-verdicts": python311("side-by-side.py", "side-by-side.sh", "test-gate-arch-verdicts.py", "test-known-reds-mutants.py",
+                                    recipes=("gate-arch",), outside=JUST),
+    "run-step-header": Entry(always="no record shows yet what it reads"),
+    "select-tests-registry-data": Entry(always=WHOLE),
+    "select-tests-dev-edges": python("select-tests.py", "test-select-tests-dev-edges.py", files=MANIFESTS, names=TARGETS, outside=CARGO),
+    "light-paths-gate": Entry(always="it reads a file of gh-kanban that may not leave this machine, so it has no record"),
+    # It copies the tree, so it opens each file; `cargo metadata` and the workflows decide.
+    "release-shape-shipped-shapes": python(
+        "test-release-shape-shipped-shapes.py", files=(".github/workflows/release.yml", ".github/workflows/web.yml",
+                                                       "frontends/gpui/ios/project.yml", *MANIFESTS), names=TARGETS, outside=CARGO),
+    "planted-faults-off": Entry(always=BUILD),
+    "gate-integrate-tmpdir": Entry(always="no record shows yet what it reads"),
+    "gate-integrate-reuse": Entry(always="no record shows yet what it reads"),
+    "windowed-gate-logs": Entry(always="no record shows yet what it reads"),
+    "windowed-gate-unit-logs": python("test-windowed-gate-unit-logs.py", "windowed-gate.py"),
+    "lane-nextest": python("cargo-shape-env.sh", "lane-nextest.py", "nextest_fixture.py", "test-lane-nextest.py", "flow-checks/run-step.sh",
+                           "shims/*", *KNOWN_RED_SCRIPTS, files=(
+                               "justfile", "docs/Testing/KeystoneKnownReds.md", "rust-toolchain*",
+                               "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=(*CARGO, *JUST, *JJ)),
+    "select-tests-self-check": Entry(always=WHOLE),
+    "own-locks": python("test_own_locks_resolve.py", files=("justfile", *MANIFESTS), names=TARGETS, outside=CARGO),
+    "owned-known-reds": Entry(always="it reads old commits of the history"),
+    "tests-cover-diff": python("flow-checks/fixtures/*", "flow-checks/test-tests-cover-diff.py", "flow-checks/tests-cover-diff.py",
+                               "gate-integrate.sh", "gate-timing.sh", *TIMING, files=(*RUST, *MANIFESTS, "justfile", ".config/nextest.toml"),
+                               names=TARGETS, outside=(*CARGO, *JJ, *GIT)),
+    "undeclared-test-files": python("flow-checks/fixtures/undeclared-test-files/*", "flow-checks/test-undeclared-test-files.py",
+                                    "flow-checks/undeclared-test-files.py", files=("crates/holon-transition-contract/**", "rust-toolchain*"),
+                                    outside=CARGO),
+    "select-tests-nextest-line": python(
+        "cargo-shape-env.sh", "lane-nextest.py", "select-tests.py", "test-select-tests-nextest-line.py", "flow-checks/run-step.sh",
+        "flow-checks/tests-cover-diff.py", "shims/*", *KNOWN_RED_SCRIPTS, files=(
+            "justfile", "docs/Testing/KeystoneKnownReds.md", "rust-toolchain*",
+            "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=(*CARGO, *JUST, *JJ)),
+    "gate-extra-nextest": Entry(always=MAIN),
+    "gate-integrate-attestations": Entry(always="no record shows yet what it reads"),
+    "merged-binaries-one-process": Entry(always=BUILD),
+    "cargo-free-checks-recipe": Entry(always="it runs the whole recipe on a copy of the tree"),
+    "known-reds-mutants": Entry(always=MAIN),
+    "known-reds-draw-floor": Entry(always=MAIN),
+    "test-input-key": Entry(always=MAIN),
+    "architecture_rules": Entry(always=BUILD),
 }
+SCOPES = {check: entry.lane for check, entry in ENTRIES.items() if entry.lane}
 
 
 def glob_regex(glob):
@@ -96,24 +260,6 @@ def verdict(check, paths):
     return f"{check} skipped: diff touches none of {' '.join(SCOPES[check])}"
 
 
-RECIPES = ("cargo-free-checks", "gate-arch")
-RUNNER = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
-MAX_AGE_S = 3 * 24 * 3600
-CHECK_LINE = re.compile(r"\s*check (?:tree|scoped|script) (\S+) ")
-
-
-class Entry(NamedTuple):
-    """What a check can see. files: globs over the tree, with each path that it only asks for. names: globs of files of
-    which only the names count, for a folder that it lists. recipes: the recipes that it runs or reads; what they reach counts too. outside: `skill:<path below
-    ~/.claude/skills>`, `program:<name>`, `commit:<ref>`. always: why the
-    gate runs the check each time all the same; the files then serve `just lane-checks` alone."""
-    files: tuple = ()
-    names: tuple = ()
-    recipes: tuple = ()
-    outside: tuple = ()
-    always: str = ""
-
-
 class Run(NamedTuple):
     """One run of a check: `verdict` is green, red, stopped or gone. `inputs` is None when its tip is gone, `ancestor`
     says whether its tip is the present tip or an ancestor of it, `log` whether its log is there."""
@@ -124,106 +270,6 @@ class Run(NamedTuple):
     inputs: dict
     ancestor: bool
     log: bool
-
-
-# Why a check always runs.
-UNPROVEN = "no record shows yet what it reads"
-MAIN = "it judges the diff from main, which moves with each landing"
-BUILD = "it builds and runs Rust code of the workspace"
-# One row for each check of the two recipes: its Entry, or the reason why it always runs. Without a row it always runs.
-ENTRIES = {
-    # cargo-free-checks
-    "model-checking": MAIN,
-    "model-checking-trigger": UNPROVEN,
-    "model-checking-cache": UNPROVEN,
-    "model-checking-keystroke-rows": UNPROVEN,
-    "admission-sites-count": UNPROVEN,
-    "check-target-leftovers": UNPROVEN,
-    "admission-sites": UNPROVEN,
-    "regression-descriptions": UNPROVEN,
-    "timing-assertions": UNPROVEN,
-    "timing-split": UNPROVEN,
-    "timing-gate-verdict": UNPROVEN,
-    "timeout-margins": UNPROVEN,
-    "timeout-margins-self-check": UNPROVEN,
-    "windowed-gate-proof": UNPROVEN,
-    "known-red-evidence": UNPROVEN,
-    "known-red-evidence-self-check": UNPROVEN,
-    "known-reds-fixture": UNPROVEN,
-    "known-reds-property-checks": UNPROVEN,
-    "known-reds-gating-seed": UNPROVEN,
-    "adr-net-names": UNPROVEN,
-    "adr-net-names-self-check": UNPROVEN,
-    "share-sink-docs": MAIN,
-    "red-logs": UNPROVEN,
-    "red-logs-self-check": UNPROVEN,
-    "compile-shape": UNPROVEN,
-    "nextest-no-tests": UNPROVEN,
-    "nextest-no-tests-reach": UNPROVEN,
-    "nextest-no-tests-cases": UNPROVEN,
-    "org-sync-series": UNPROVEN,
-    "count-hash-folders": UNPROVEN,
-    "integrate-track-walls": UNPROVEN,
-    "known-red-evidence-row-key": UNPROVEN,
-    "known-red-gate-load": UNPROVEN,
-    "known-red-sites": UNPROVEN,
-    "python311": UNPROVEN,
-    "archlint-baseline": UNPROVEN,
-    "archlint-test-modules": UNPROVEN,
-    "twin-own-red-names": UNPROVEN,
-    "planted-fault-verdict": UNPROVEN,
-    "featuremap": UNPROVEN,
-    "bugfunnel-pbt": UNPROVEN,
-    "wait-profile-pbt": UNPROVEN,
-    "just-calls-once": UNPROVEN,
-    "keep-check-results": UNPROVEN,
-    "lane-check-map": UNPROVEN,
-    "select-tests-fork-point": UNPROVEN,
-    "hickory-dnssec-off": UNPROVEN,
-    "hickory-dnssec-off-self-check": UNPROVEN,
-    "every-test-has-a-recipe": UNPROVEN,
-    "gate-run": UNPROVEN,
-    "gate-run-trouble": UNPROVEN,
-    "side-by-side": UNPROVEN,
-    "two-recipe-runs": UNPROVEN,
-    "android": UNPROVEN,
-    "arch-gaps-items": UNPROVEN,
-    "arch-gaps-errors": UNPROVEN,
-    "check-gate-attestations": UNPROVEN,
-    "copy-tree": UNPROVEN,
-    "merged-test-list": UNPROVEN,
-    "gate-keystone-tour": UNPROVEN,
-    "just-record-nested": UNPROVEN,
-    "target-gc": UNPROVEN,
-    "fmt-check": UNPROVEN,
-    # gate-arch
-    "gate-arch-verdicts": UNPROVEN,
-    "run-step-header": UNPROVEN,
-    "select-tests-registry-data": UNPROVEN,
-    "select-tests-dev-edges": UNPROVEN,
-    "light-paths-gate": UNPROVEN,
-    "release-shape-shipped-shapes": UNPROVEN,
-    "planted-faults-off": BUILD,
-    "gate-integrate-tmpdir": UNPROVEN,
-    "gate-integrate-reuse": UNPROVEN,
-    "windowed-gate-logs": UNPROVEN,
-    "windowed-gate-unit-logs": UNPROVEN,
-    "lane-nextest": UNPROVEN,
-    "select-tests-self-check": UNPROVEN,
-    "own-locks": UNPROVEN,
-    "owned-known-reds": UNPROVEN,
-    "tests-cover-diff": UNPROVEN,
-    "undeclared-test-files": UNPROVEN,
-    "select-tests-nextest-line": UNPROVEN,
-    "gate-extra-nextest": MAIN,
-    "gate-integrate-attestations": UNPROVEN,
-    "merged-binaries-one-process": BUILD,
-    "cargo-free-checks-recipe": UNPROVEN,
-    "known-reds-mutants": MAIN,
-    "known-reds-draw-floor": MAIN,
-    "test-input-key": MAIN,
-    "architecture_rules": BUILD,
-}
 
 
 def body_lines(recipe):
@@ -248,7 +294,7 @@ def own_and_rest(recipe, check):
 def recipe_inputs(check, names, dump):
     """The text of the check's line, of its recipe without the other checks, and of all that these and `names` reach."""
     found, recipes = {"just settings": json.dumps(dump["settings"])}, dump["recipes"]
-    todo = [("recipe", name) for name in names]
+    todo = [("variable" if name in dump["assignments"] else "recipe", name) for name in names]
     todo += [("host", name) for name in RECIPES if name in recipes and own_and_rest(recipes[name], check)[0]]
     while todo:
         kind, name = todo.pop()
@@ -275,19 +321,23 @@ def recipe_inputs(check, names, dump):
 
 def inputs(check, entry, tree, dump, outside):
     """Each input of the check with its value. `tree` maps a path to its mode and content id."""
-    globs = re.compile("|".join(glob_regex(g).pattern for g in (*entry.files, *RUNNER)))
-    listed = {f"names {g}": sorted(filter(glob_regex(g).match, tree)) for g in entry.names}
-    return {**{path: value for path, value in tree.items() if globs.match(path)}, **listed,
+    seen = matcher((*entry.files, *RUNNER))
+    listed = {f"names {g}": sorted(filter(matcher([g]), tree)) for g in entry.names}
+    return {**{path: value for path, value in tree.items() if seen(path)}, **listed,
             **recipe_inputs(check, entry.recipes, dump), **{key: outside.get(key) for key in ("entry", *entry.outside)}}
+
+
+def matcher(globs):
+    return re.compile("|".join(glob_regex(g).pattern for g in globs) or r"(?!)").match
 
 
 def unnamed(entry, tree, text):
     """The paths of the tree that the scripts of the entry write out and the entry does not name. `text` gives the text of a
     path. A path that a script puts together from parts is not found; the record of the opened files shows those."""
-    named = re.compile("|".join(glob_regex(g).pattern for g in (*entry.files, *entry.names)) or r"(?!)")
-    scripts = [path for path in tree if path.endswith((".py", ".sh")) and named.match(path)]
+    own, named = matcher(entry.files), matcher((*entry.files, *entry.names))
+    scripts = [path for path in tree if path.endswith((".py", ".sh")) and own(path)]
     words = {word for path in scripts for word in re.findall(r"[\w.-]+(?:/[\w.-]+)+", text(path))}
-    return sorted(w for w in words if any((p == w or p.startswith(f"{w}/")) and not named.match(p) for p in tree))
+    return sorted(w for w in words if any((p == w or p.startswith(f"{w}/")) and not named(p) for p in tree))
 
 
 def decide(entry, now, runs, clock):
