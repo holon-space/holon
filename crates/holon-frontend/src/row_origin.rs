@@ -17,6 +17,7 @@
 //! `Canonical`, so the refactor is behavior-preserving.
 
 use holon_api::EntityUri;
+use holon_api::entity_profile::VirtualChildConfig;
 // `Occurrence` / `OccurrenceId` live in `holon-api` because the
 // `ReactiveRowProvider` trait (there) keys its `keyed_rows_signal_vec` item by
 // them; a frontend-side definition would be a circular dependency. Re-exported
@@ -194,8 +195,9 @@ impl RowOrigin {
 /// be read back out of the rows.
 ///
 /// Two rowset shapes carry a creation slot:
-/// - **page** (a block and the lines below it): `container` itself is displayed
-///   → new items parent to it.
+/// - **page** (a block and the lines below it): `container` itself is a
+///   displayed root → new items parent to it. A query can find its own block
+///   below another one; then the roots decide.
 /// - **rooted tree** (focus root + descendants, e.g. the main panel's `MATCH
 ///   (fr:focus_root) … RETURN d`): exactly one row is the forest root (its
 ///   stated parent is not itself displayed) → new items parent to that root,
@@ -279,10 +281,7 @@ pub fn resolve_creation_parent(
         // root; compared as text
         .filter_map(|r| r.get("id").and_then(|v| v.as_string()).map(String::from))
         .collect();
-    if let Some(container) = container {
-        if ids.contains(container.as_str()) {
-            return Some(container.clone());
-        }
+    if let Some(container) = container.filter(|c| !ids.contains(c.as_str())) {
         if real
             .iter()
             .any(|r| data_row_parent_id(r).is_some_and(|p| p == *container))
@@ -301,6 +300,14 @@ pub fn resolve_creation_parent(
         })
         .copied()
         .collect();
+    if let Some(container) = container {
+        if roots
+            .iter()
+            .any(|r| holon_api::row_id_of(r).entity().as_ref() == Some(container))
+        {
+            return Some(container.clone());
+        }
+    }
     match roots.as_slice() {
         [single] => {
             // A forest root names no parent, and its own id may name no entity
@@ -377,17 +384,29 @@ pub fn resolve_creation_parent(
     }
 }
 
-/// The parent a creation slot is drawn under: [`resolve_creation_parent`],
-/// minus a parent the write tier refuses — a read-only page offers no slot.
-pub fn offered_creation_parent(
+/// The parent a creation slot is drawn under and the values its row starts
+/// with: [`resolve_creation_parent`], minus a parent the write tier refuses (a
+/// read-only page offers no slot) and minus an entity type that declares no
+/// new line. The type is that of the parent, or of the top-level rows that a
+/// new one joins.
+pub fn offered_creation_slot(
     rows: &[std::sync::Arc<holon_api::widget_spec::DataRow>],
     container: Option<&EntityUri>,
     allow_root_creation: bool,
     explicit_container: bool,
     services: &dyn crate::reactive::BuilderServices,
-) -> Option<EntityUri> {
-    resolve_creation_parent(rows, container, allow_root_creation, explicit_container)
-        .filter(|parent| services.write_tier_admits(parent))
+) -> Option<(EntityUri, VirtualChildConfig)> {
+    let parent = resolve_creation_parent(rows, container, allow_root_creation, explicit_container)
+        .filter(|parent| services.write_tier_admits(parent))?;
+    let entity = if parent == EntityUri::no_parent() {
+        rows.iter()
+            .find(|r| holon_api::widget_spec::data_row_parent_id(r).as_ref() == Some(&parent))
+            .and_then(|r| holon_api::row_id_of(r).entity())?
+    } else {
+        parent.clone()
+    };
+    let config = services.virtual_child_config(entity.scheme())?;
+    Some((parent, config))
 }
 
 #[cfg(test)]

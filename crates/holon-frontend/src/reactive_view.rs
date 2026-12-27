@@ -117,10 +117,9 @@ pub struct ReactiveView {
     pub(crate) probe: Arc<DriverProbe>,
 }
 
-/// Virtual child slot: entity profile defaults + parent context.
+/// Virtual child slot: the parent context. The rows give the entity type.
 #[derive(Clone, Debug)]
 pub struct VirtualChildSlot {
-    pub defaults: std::collections::HashMap<String, holon_api::Value>,
     /// The block that the collection renders; `None` in a view that names none.
     pub parent_id: Option<holon_api::EntityUri>,
     /// Opt-in (`creation_slot: true`) that permits the top-level "create a new
@@ -172,7 +171,6 @@ enum SuffixSource {
 }
 
 struct CreationSlotSuffix {
-    defaults: std::collections::HashMap<String, holon_api::Value>,
     container: Option<holon_api::EntityUri>,
     allow_root_creation: bool,
     /// Author explicitly named `container` via `virtual_parent` — the
@@ -188,14 +186,14 @@ impl CreationSlotSuffix {
         &self,
         rows: &[Arc<holon_api::widget_spec::DataRow>],
     ) -> Option<(holon_api::RowKey, Arc<holon_api::widget_spec::DataRow>)> {
-        crate::row_origin::offered_creation_parent(
+        crate::row_origin::offered_creation_slot(
             rows,
             self.container.as_ref(),
             self.allow_root_creation,
             self.parent_is_explicit,
             self.services.as_ref(),
         )
-        .map(|parent| creation_slot_keyed_row(&parent, &self.defaults))
+        .map(|(parent, config)| creation_slot_keyed_row(&parent, &config.defaults))
     }
 }
 
@@ -330,7 +328,6 @@ impl AppendedRowsProvider {
             inner: inner.clone(),
             suffix: SuffixSource::CreationSlot {
                 slot: Arc::new(CreationSlotSuffix {
-                    defaults: slot.defaults.clone(),
                     container: slot.parent_id.clone(),
                     allow_root_creation: slot.allow_root_creation,
                     parent_is_explicit: slot.parent_is_explicit,
@@ -3191,7 +3188,15 @@ mod tests {
     }
 
     fn stub_services() -> Arc<dyn crate::reactive::BuilderServices> {
-        Arc::new(StubBuilderServices::new())
+        Arc::new(block_services())
+    }
+
+    fn block_services() -> StubBuilderServices {
+        StubBuilderServices::new().with_block_virtual_child(
+            holon_api::entity_profile::VirtualChildConfig {
+                defaults: HashMap::new(),
+            },
+        )
     }
 
     fn appended_row_count(inner: Vec<Arc<DataRow>>, slot: &VirtualChildSlot) -> usize {
@@ -3241,7 +3246,6 @@ mod tests {
             row_with_parent("block:pageB", sentinel.as_str()),
         ];
         let slot = VirtualChildSlot {
-            defaults: HashMap::new(),
             parent_id: Some(holon_api::EntityUri::block("journals")),
             allow_root_creation: false,
             parent_is_explicit: false,
@@ -3265,7 +3269,6 @@ mod tests {
             row_with_parent("block:journal-2026-07-10", "block:journals"), // parent filtered out
         ];
         let slot = VirtualChildSlot {
-            defaults: HashMap::new(),
             parent_id: Some(holon_api::EntityUri::block("journals-sidebar")),
             allow_root_creation: false,
             parent_is_explicit: false,
@@ -3297,7 +3300,6 @@ mod tests {
             row_with_parent("block:c1", "block:page"),
         ];
         let slot = VirtualChildSlot {
-            defaults: HashMap::new(),
             parent_id: Some(holon_api::EntityUri::block("default-main-panel")),
             allow_root_creation: false,
             parent_is_explicit: false,
@@ -3328,7 +3330,6 @@ mod tests {
     fn a_read_only_focus_root_appends_no_creation_slot() {
         let page = holon_api::EntityUri::block("recipe-page");
         let slot = VirtualChildSlot {
-            defaults: HashMap::new(),
             parent_id: Some(holon_api::EntityUri::block("default-main-panel")),
             allow_root_creation: false,
             parent_is_explicit: false,
@@ -3339,7 +3340,7 @@ mod tests {
                 row_with_parent("block:step-1", "block:recipe-page"),
             ])),
             &slot,
-            Arc::new(StubBuilderServices::new().with_write_refused(page)),
+            Arc::new(block_services().with_write_refused(page)),
         );
         assert_eq!(
             provider.rows_snapshot().len(),
@@ -3359,7 +3360,6 @@ mod tests {
             row_with_parent("block:pageB", sentinel.as_str()),
         ];
         let slot = VirtualChildSlot {
-            defaults: HashMap::new(),
             parent_id: Some(holon_api::EntityUri::block("journals")),
             allow_root_creation: true,
             parent_is_explicit: false,
@@ -3416,7 +3416,6 @@ mod tests {
             // Pull the virtual row's sort_key from an ACTUAL constructed
             // provider so the test tracks the real production value.
             let slot = VirtualChildSlot {
-                defaults: HashMap::new(),
                 parent_id: Some(EntityUri::block("parent-under-test")),
                 allow_root_creation: false,
                 parent_is_explicit: false,

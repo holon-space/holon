@@ -37,9 +37,8 @@ impl ViewModel {
 /// when the collection does not ask for one with `creation_slot: true`.
 ///
 /// A row cannot name the block that the slot belongs to: a view can be built
-/// before its rows are there, and is not built again when they come. Without a
-/// surrounding block the rows give the entity type only, and
-/// `resolve_creation_parent` finds the parent in them.
+/// before its rows are there, and is not built again when they come. The rows
+/// give the parent and the entity type later (`offered_creation_slot`).
 pub(crate) fn virtual_child_slot_from_arg(
     ba: &BA<'_>,
 ) -> Result<Option<crate::reactive_view::VirtualChildSlot>, String> {
@@ -50,17 +49,7 @@ pub(crate) fn virtual_child_slot_from_arg(
     let container = crate::render_interpreter::collection_context_root_id(ba)
         .map(|id| crate::render_interpreter::render_spec_block_uri("virtual_parent", &id))
         .transpose()?;
-    let Some(typed) = container
-        .clone()
-        .or_else(|| holon_api::row_id_of(ba.ctx.row()).entity())
-    else {
-        return Ok(None);
-    };
-    let Some(config) = ba.services.virtual_child_config(typed.scheme()) else {
-        return Ok(None);
-    };
     Ok(Some(crate::reactive_view::VirtualChildSlot {
-        defaults: config.defaults,
         parent_id: container,
         allow_root_creation: creation_slot,
         parent_is_explicit: ba.args.get_string("virtual_parent").is_some(),
@@ -119,7 +108,7 @@ pub(crate) fn interpret_virtual_child(
     // Bug 2A: parent the creation slot at the query's focus root (resolved from
     // the rendered rows), not the static container `slot.parent_id`. `None`
     // (empty / not-yet-resolvable) → no slot rather than a silent mis-parent.
-    let Some(parent) = crate::row_origin::offered_creation_parent(
+    let Some((parent, config)) = crate::row_origin::offered_creation_slot(
         &ba.ctx.data_rows,
         slot.parent_id.as_ref(),
         slot.allow_root_creation,
@@ -128,7 +117,7 @@ pub(crate) fn interpret_virtual_child(
     ) else {
         return Ok(None);
     };
-    let row = virtual_child_row(&parent, &slot.defaults);
+    let row = virtual_child_row(&parent, &config.defaults);
     let affordance = crate::reactive_view::creation_affordance_template();
     let template = if crate::reactive_view::caret_is_on_row(&row, ba.services) {
         template

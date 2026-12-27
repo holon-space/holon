@@ -44,9 +44,9 @@ first row that the view knew.
   repair the view asks no row, so the order of the two steps has no effect.
 
 ## Remedy
-- The empty line belongs to the block that the view renders. The rows only say
-  if it shows: with the row of the page, and for a query that lists other blocks
-  as before.
+- The empty line belongs to the block that the view renders. The rows say if it
+  shows: with the row of the page, and for a query where its top blocks allow
+  it. A query over an entity type without an empty line shows none.
 - `reactive_view::tests::creation_slot_place` draws pages and query results with
   shuffled ids, rows that come after the view, and the row of the page as the
   last one. It checks the place and the level of the line after each step.
