@@ -861,11 +861,11 @@ pub enum ConditionKind {
         why: String,
         quarantined: Vec<QuarantinedTable>,
     },
-    /// A join gave type `subject` other fields. `rows` rows of this device
-    /// that only its database had are kept, unread, in stored `table`.
+    /// A join gave type `subject` other fields. The `rows` rows of the
+    /// type that its database had are kept, unread, in stored `table`.
     ///
     /// All-clear: none — a one-shot notice about what the join did.
-    TypeRowsSetAside { table: String, rows: usize },
+    TypeRowsSetAside { table: String, rows: u64 },
     /// Stored `table` (of the type or table `subject`) gained the `added`
     /// columns its declaration names; its `rows` read them as NULL or their
     /// default. `undeclared` stored columns are kept as they are.

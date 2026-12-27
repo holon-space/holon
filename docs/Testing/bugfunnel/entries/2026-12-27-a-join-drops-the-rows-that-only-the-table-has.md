@@ -34,7 +34,8 @@ document only. A row that was never in the document is not in it.
 
 ## Remedy
 
-A table with a row that the archive does not name is renamed, not dropped. One
+A table with rows is renamed, not dropped, also when the archive has each id: a
+value of the table can differ from the one in the document. One
 notice names the type, the number of rows and the table. The new table takes the
 rows of the joined store, and a second join does not touch the kept table. The
 test `a_join_loses_no_row_that_only_the_table_has` draws the types and their

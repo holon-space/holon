@@ -54,7 +54,6 @@ use holon_loro::loro_entity_operations::TypedReimport;
 use holon_profiles::TypeRegistry;
 use holon_turso::matview_manager::drop_dependent_views;
 use holon_turso::table_shape;
-use holon_turso::table_shape::TableShape;
 use holon_turso::turso_adapter::TursoAdapter;
 use holon_turso::turso_adapter::TursoArtifacts;
 
@@ -200,10 +199,10 @@ async fn declare_admitted(
 }
 
 /// Drops the tables of the types that a join gave another definition, with
-/// every view over them. The archive of the join has the rows that it names; a
-/// table with any other row is renamed instead, and a notice says so. Returns
-/// the SQL of each view that stood before, by name and in the order of
-/// creation, for [`remake_views`].
+/// every view over them. A table with rows is renamed instead, and a notice
+/// says so: the archive of the join has the document, which can lack a row or a
+/// value of the table. Returns the SQL of each view that stood before, by name
+/// and in the order of creation, for [`remake_views`].
 pub async fn drop_replaced_type_tables(
     joined: &TypedReimport,
     authority: &dyn holon_core::TypeWriteAuthority,
@@ -226,7 +225,7 @@ pub async fn drop_replaced_type_tables(
             prql_stdlib_entries: Vec::new(),
         };
         let replacing = |e| format!("replacing the table of '{}': {e}", type_def.name);
-        let rows = rows_only_in(db_handle, &artifacts.raw_table, &joined.kept_rows)
+        let rows = table_shape::rows_if_stored(db_handle, &artifacts.raw_table)
             .await
             .map_err(|e| replacing(e.to_string()))?;
         if rows > 0 {
@@ -264,28 +263,6 @@ pub async fn drop_replaced_type_tables(
             .map_err(|e| replacing(e.to_string()))?;
     }
     Ok(standing)
-}
-
-/// How many rows of the stored table `raw` have an id that is not in
-/// `archived`.
-async fn rows_only_in(
-    db_handle: &holon::storage::turso::DbHandle,
-    raw: &str,
-    archived: &[String],
-) -> Result<usize> {
-    let columns = TableShape::stored(db_handle, raw).await?.columns;
-    if columns.is_empty() {
-        return Ok(0);
-    }
-    let key = (columns.iter().find(|column| column.pk == 1))
-        .ok_or_else(|| format!("the table {raw} has no primary key"))?;
-    let sql = format!("SELECT \"{}\" AS id FROM \"{raw}\"", key.name);
-    let rows = db_handle.query(&sql, Default::default()).await?;
-    let is_archived = |row: &StorageEntity| {
-        (row.get("id").and_then(|id| id.as_string()))
-            .is_some_and(|id| archived.iter().any(|known| known == id))
-    };
-    Ok(rows.iter().filter(|row| !is_archived(row)).count())
 }
 
 async fn stored_views(

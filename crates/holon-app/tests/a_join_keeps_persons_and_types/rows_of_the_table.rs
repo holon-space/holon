@@ -1,5 +1,6 @@
 //! Rows of an own type that only the table has, from before the document held
-//! typed rows: a join shows them, or keeps them in a table that a notice names.
+//! typed rows, or with a value that only the table has: a join shows them, or
+//! keeps them in a table that a notice names.
 //! The type takes rows after it, and a second join leaves the kept table alone.
 //!
 //! @pbt kind harness
@@ -21,6 +22,9 @@ struct OwnType {
     in_table: usize,
     /// One more row in the table only, with the id of the owner's row.
     owners_id: bool,
+    /// The table has another title than the document for one row that both
+    /// have.
+    other_value: bool,
     /// The database holds the table that an earlier join would have left.
     left_before: bool,
 }
@@ -34,20 +38,32 @@ struct Case {
 }
 
 const LEFT_BEFORE: &str = "a row from before";
+const OTHER_VALUE: &str = "only in the table";
 
 fn own_type() -> impl Strategy<Value = OwnType> {
     let rows = || prop_oneof![1 => Just(0usize), 2 => 1..4usize];
     let flag = proptest::bool::ANY;
-    (proptest::bool::weighted(0.75), rows(), rows(), flag, flag).prop_map(
-        |(differs, in_document, in_table, owners_id, left_before)| OwnType {
-            differs,
-            in_document,
-            in_table,
-            // A type that stays takes the owner's row of one id.
-            owners_id: owners_id && differs,
-            left_before,
-        },
+    (
+        proptest::bool::weighted(0.75),
+        rows(),
+        rows(),
+        flag,
+        flag,
+        flag,
     )
+        .prop_map(
+            |(differs, in_document, in_table, owners_id, other_value, left_before)| OwnType {
+                differs,
+                in_document,
+                in_table,
+                // A type that stays takes the owner's row of one id.
+                owners_id: owners_id && differs,
+                // The start that joins writes the document's rows of such a
+                // type.
+                other_value: other_value && differs,
+                left_before,
+            },
+        )
 }
 
 fn case() -> impl Strategy<Value = Case> {
@@ -123,6 +139,8 @@ struct Expected<'a> {
     name: String,
     of: &'a OwnType,
     shown: BTreeMap<String, String>,
+    /// The rows of its table when the last join began.
+    at_join: BTreeMap<String, String>,
     /// The rows of each table that a join set aside, as first read.
     kept: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -206,12 +224,12 @@ async fn differences(case: &Case) -> Vec<String> {
         .map(|(n, of)| {
             let name = format!("gen_t{n}");
             let shown = of.in_document(&name);
-            let kept = BTreeMap::new();
             Expected {
                 name,
                 of,
                 shown,
-                kept,
+                at_join: BTreeMap::new(),
+                kept: BTreeMap::new(),
             }
         })
         .collect();
@@ -243,7 +261,11 @@ async fn differences(case: &Case) -> Vec<String> {
         let owner = boot(owner_dir.path()).await;
         owner.page(&format!("owner-page-{join}")).await;
         for Expected {
-            name, of, shown, ..
+            name,
+            of,
+            shown,
+            at_join,
+            ..
         } in &mut expected
         {
             let theirs: &[&str] = if of.differs {
@@ -263,6 +285,16 @@ async fn differences(case: &Case) -> Vec<String> {
                         "INSERT INTO {raw} (id, title) VALUES ('{id}', '{title}')"
                     ))
                     .await;
+            }
+            *at_join = shown.clone();
+            at_join.extend(of.only_in_table(name, join));
+            for id in shown.keys().take(usize::from(of.other_value)) {
+                joiner
+                    .sql(&format!(
+                        "UPDATE {raw} SET title = '{OTHER_VALUE}' WHERE id = '{id}'"
+                    ))
+                    .await;
+                at_join.insert(id.clone(), OTHER_VALUE.to_string());
             }
             if of.differs {
                 shown.clear();
@@ -294,7 +326,7 @@ async fn differences(case: &Case) -> Vec<String> {
             for of_type in &mut expected {
                 red.extend(
                     (of_type
-                        .differences(&joiner, join, n == 0 && !dies, &before, &tables)
+                        .differences(&joiner, n == 0 && !dies, &before, &tables)
                         .await)
                         .into_iter()
                         .map(|difference| format!("{at}: {difference}")),
@@ -318,7 +350,6 @@ impl Expected<'_> {
     async fn differences(
         &mut self,
         joiner: &Device,
-        join: usize,
         tells: bool,
         before: &[String],
         tables: &[String],
@@ -332,8 +363,7 @@ impl Expected<'_> {
         if indexes != 1 {
             red.push(format!("{raw} has {indexes} indexes, wanted 1"));
         }
-        let only_in_table = of.only_in_table(name, join);
-        let sets_aside = of.differs && !only_in_table.is_empty();
+        let sets_aside = of.differs && !self.at_join.is_empty();
         let new: Vec<&String> = (tables.iter())
             .filter(|table| table.starts_with(&raw) && !before.contains(table))
             .collect();
@@ -342,12 +372,12 @@ impl Expected<'_> {
             [] if !sets_aside => {}
             [place] if sets_aside => {
                 let held = joiner.titles(place).await;
-                if !(only_in_table.iter()).all(|(id, title)| held.get(id) == Some(title)) {
-                    red.push(format!("{place} holds {held:?}, not {only_in_table:?}"));
+                if held != self.at_join {
+                    red.push(format!("{place} holds {held:?}, not {:?}", self.at_join));
                 }
                 self.kept.entry(place.to_string()).or_insert(held);
                 if tells {
-                    let count = format!("{} row", only_in_table.len());
+                    let count = format!("{} rows", self.at_join.len());
                     let told =
                         |n: &String| [name.as_str(), &count, place].iter().all(|t| n.contains(t));
                     if !matches!(notices.as_slice(), [only] if told(only)) {
@@ -356,7 +386,8 @@ impl Expected<'_> {
                 }
             }
             new => red.push(format!(
-                "{only_in_table:?} of {name} are in no table that is shown; new tables {new:?}"
+                "{:?} of {name} are in no table that is shown; new tables {new:?}",
+                self.at_join
             )),
         }
         if !(tells && sets_aside) && !notices.is_empty() {
@@ -391,6 +422,7 @@ fn a_join_loses_no_row_that_only_the_table_has() {
         in_document,
         in_table,
         owners_id,
+        other_value: false,
         left_before,
     };
     let types = vec![
@@ -398,6 +430,11 @@ fn a_join_loses_no_row_that_only_the_table_has() {
         of(true, 0, 0, true, true),
         of(true, 2, 0, false, false),
         of(false, 1, 2, false, false),
+        OwnType {
+            other_value: true,
+            ..of(true, 1, 0, false, false)
+        },
+        of(true, 0, 0, false, false),
     ];
     let fixed = [false, CAN_DIE].map(|dies| Case {
         types: types.clone(),

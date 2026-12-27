@@ -418,6 +418,15 @@ pub async fn reconcile_table(db_handle: &DbHandle, create_sql: &str) -> Result<T
     }))
 }
 
+/// The rows of `table`, 0 when no such table is stored.
+pub async fn rows_if_stored(db_handle: &DbHandle, table: &str) -> Result<u64> {
+    if table_exists(db_handle, table).await? {
+        row_count(db_handle, table).await
+    } else {
+        Ok(0)
+    }
+}
+
 async fn row_count(db_handle: &DbHandle, table: &str) -> Result<u64> {
     let rows = db_handle
         .query(
