@@ -720,7 +720,7 @@ pub fn generate_org_file_content_with_keywords(
     // Tree view with virtual child — exercises the creation-slot path.
     // `creation_slot: true` triggers `interpret_virtual_child` (static /
     // snapshot path); `virtual_parent` is deliberately omitted — the builder
-    // falls back to `ba.ctx.row().get("id")` (the focused block's id).
+    // takes the surrounding entity (the focused block).
     let index_file_tree = "[A-Z][a-zA-Z0-9 ]{0,15}".prop_map(|headline| {
         let id = root_layout_bare_id();
         let (src, lang) = TestQuery::layout(QuerySource::DirectChildren {

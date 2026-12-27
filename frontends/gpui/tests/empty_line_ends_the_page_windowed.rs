@@ -25,8 +25,8 @@ use crate::pbt_harness::window::Booted;
 use crate::pbt_harness::window::Counts;
 use crate::pbt_harness::window::Win;
 use crate::pbt_harness::window::boot;
+use crate::pbt_harness::window::painted;
 use crate::pbt_harness::window::run_part;
-use crate::pbt_harness::window::text_box;
 
 const PHONE_W: f32 = 360.0;
 const DESKTOP_W: f32 = 1200.0;
@@ -37,11 +37,13 @@ const CASES: u32 = 12;
 
 /// `lines` hold the drawn part of each id and the pick of the parent among the
 /// page and the lines before. The rows reach the view in the order of the ids.
+/// `opened` picks what the panel shows: the page (0) or one of its lines.
 #[derive(Clone, Debug)]
 struct Page {
     phone: bool,
     id: u32,
     lines: Vec<(u32, usize)>,
+    opened: usize,
 }
 
 fn pages() -> impl Strategy<Value = Page> {
@@ -49,8 +51,14 @@ fn pages() -> impl Strategy<Value = Page> {
         any::<bool>(),
         any::<u32>(),
         proptest::collection::vec((any::<u32>(), 0..64usize), 0..7),
+        prop_oneof![Just(0), 1..64usize],
     )
-        .prop_map(|(phone, id, lines)| Page { phone, id, lines })
+        .prop_map(|(phone, id, lines, opened)| Page {
+            phone,
+            id,
+            lines,
+            opened,
+        })
 }
 
 /// `(id, parent)` of the page and its lines, in the order they are stored.
@@ -133,8 +141,7 @@ impl Pages<'_> {
 
     /// Waits for the bullets of the stored lines; the empty line has to be
     /// there with them.
-    fn read(&self, stored: &Stored) -> Result<Vec<RenderedElement>, TestCaseError> {
-        let page = &stored[0].0;
+    fn read(&self, stored: &Stored, page: &str) -> Result<Vec<RenderedElement>, TestCaseError> {
         let bullet = |id: &str| block_bullet_id_for(EntityUri::block(id).as_str());
         let mut wanted = Vec::new();
         listed(stored, page, &mut wanted);
@@ -183,28 +190,34 @@ impl Pages<'_> {
         self.win.blur();
         self.win.resize(width, WINDOW_H);
         let mut stored = self.store(page);
-        let root = stored[0].0.clone();
+        let root = stored[page.opened % stored.len()].0.clone();
+        let zoomed = root != stored[0].0;
         self.open(&root);
-        let elements = self.read(&stored)?;
+        let elements = self.read(&stored, &root)?;
 
+        // The empty line is an editor while the caret is in it, else a button.
         let empty = self.empty_line(&root);
-        let text = self.win.layout(
-            text_box(&elements, &empty).unwrap_or_else(|| panic!("{empty} paints no text box")),
-        );
+        let target = painted(&elements, &empty, "editable_text")
+            .or_else(|| painted(&elements, &empty, "selectable"))
+            .unwrap_or_else(|| panic!("{empty} paints nothing to click on"));
+        let place = self.win.layout(target);
         self.win
-            .click(text.x + text.width / 2.0, text.y + text.height / 2.0);
+            .click(place.x + place.width / 2.0, place.y + place.height / 2.0);
         self.press("n");
         let written = self
             .win
             .focused()
             .expect("the caret is in the line that was written");
-        stored.push((written.id().to_string(), root));
-        self.read(&stored)?;
+        stored.push((written.id().to_string(), root.clone()));
+        self.read(&stored, &root)?;
 
         self.counts
             .hit(if page.phone { "phone" } else { "desktop" });
         if page.lines.is_empty() {
             self.counts.hit("page without lines");
+        }
+        if zoomed {
+            self.counts.hit("zoomed line");
         }
         Ok(())
     }
@@ -220,7 +233,7 @@ fn the_empty_line_ends_each_page_and_takes_the_new_line() {
         window,
         bounds,
     } = boot("Holon-Empty-Line", true);
-    let counts = Counts::new(&["phone", "desktop", "page without lines"]);
+    let counts = Counts::new(&["phone", "desktop", "page without lines", "zoomed line"]);
     let pages_in_the_window = Pages {
         win: Win {
             app: RefCell::new(&mut app),
@@ -238,12 +251,20 @@ fn the_empty_line_ends_each_page_and_takes_the_new_line() {
                 phone,
                 id: 1,
                 lines: vec![],
+                opened: 0,
             },
             // The first row by id is a line that has a line below it.
             Page {
                 phone,
                 id: 9,
                 lines: vec![(1, 0), (5, 1), (6, 0)],
+                opened: 0,
+            },
+            Page {
+                phone,
+                id: 9,
+                lines: vec![(8, 0), (1, 1), (5, 2), (6, 1)],
+                opened: 1,
             },
         ]
     });

@@ -194,8 +194,8 @@ impl RowOrigin {
 /// be read back out of the rows.
 ///
 /// Two rowset shapes carry a creation slot:
-/// - **flat** (`from children` of a container): every displayed row is a direct
-///   child of the same `container` → new items parent to that `container`.
+/// - **page** (a block and the lines below it): `container` itself is displayed
+///   → new items parent to it.
 /// - **rooted tree** (focus root + descendants, e.g. the main panel's `MATCH
 ///   (fr:focus_root) … RETURN d`): exactly one row is the forest root (its
 ///   stated parent is not itself displayed) → new items parent to that root,
@@ -206,11 +206,14 @@ impl RowOrigin {
 /// (Martin, JRN-2): an EMPTY collection resolves to its named container (a
 /// fresh journal day / empty page becomes writable), and a NON-empty one
 /// resolves to `None` (no redundant trailing bullet — you add via the existing
-/// rows). The flat/rooted/multi-root shapes below are the DERIVED
-/// (non-explicit) policy, where `container` is used ONLY to recognise the flat
-/// shape and is NEVER returned blindly (bug 2A). Per the fail-loud contract, on
-/// the derived path:
+/// rows). The page/rooted/multi-root shapes below are the DERIVED
+/// (non-explicit) policy, where `container` is NEVER returned blindly (bug 2A)
+/// and is `None` when the view was built without a surrounding block.
+/// Per the fail-loud contract, on the derived path:
 /// - empty / not-yet-resolvable rowset → `None` (no silent mis-parent, bug 2A);
+/// - lines of `container` without `container` itself → `None`: its own row is
+///   still on the way, or a query picks among its lines and may not show a new
+///   one;
 /// - a single forest root → parent to that root;
 /// - a multi-root forest → gated by `allow_root_creation` (below).
 ///
@@ -238,11 +241,11 @@ impl RowOrigin {
 ///   boot-race streaming intermediate, legitimately reaches this shape and must
 ///   not crash (this fn runs on every signal tick).
 ///
-/// The single-root (main panel focus root) and flat-container shapes are
-/// unaffected — they never needed the opt-in.
+/// The page and single-root (main panel focus root) shapes are unaffected —
+/// they never needed the opt-in.
 pub fn resolve_creation_parent(
     rows: &[std::sync::Arc<holon_api::widget_spec::DataRow>],
-    container: &EntityUri,
+    container: Option<&EntityUri>,
     allow_root_creation: bool,
     explicit_container: bool,
 ) -> Option<EntityUri> {
@@ -262,7 +265,7 @@ pub fn resolve_creation_parent(
         // also what keeps the empty affordance off bug 2A's derived path: only
         // an author-named container resolves an empty collection, and it
         // resolves to nothing when non-empty.
-        return real.is_empty().then(|| container.clone());
+        return container.filter(|_| real.is_empty()).cloned();
     }
     if real.is_empty() {
         // Derived (non-explicit) empty collection: unresolvable — the parent is
@@ -270,24 +273,26 @@ pub fn resolve_creation_parent(
         return None;
     }
 
-    // Flat shape: a displayed row is a direct child of the container.
-    let container_str = container.as_str();
-    if real.iter().any(|r| {
-        data_row_parent_id(r)
-            .map(|p| p.as_str() == container_str)
-            .unwrap_or(false)
-    }) {
-        return Some(container.clone());
-    }
-
-    // Rooted-tree shape: the forest root is the row whose stated parent is not
-    // itself displayed.
     let ids: std::collections::HashSet<String> = real
         .iter()
         // ALLOW(raw_row_id_column): key — membership set deciding which displayed row is a forest
         // root; compared as text
         .filter_map(|r| r.get("id").and_then(|v| v.as_string()).map(String::from))
         .collect();
+    if let Some(container) = container {
+        if ids.contains(container.as_str()) {
+            return Some(container.clone());
+        }
+        if real
+            .iter()
+            .any(|r| data_row_parent_id(r).is_some_and(|p| p == *container))
+        {
+            return None;
+        }
+    }
+
+    // Rooted-tree shape: the forest root is the row whose stated parent is not
+    // itself displayed.
     let roots: Vec<&std::sync::Arc<holon_api::widget_spec::DataRow>> = real
         .iter()
         .filter(|r| match data_row_parent_id(r) {
@@ -376,7 +381,7 @@ pub fn resolve_creation_parent(
 /// minus a parent the write tier refuses — a read-only page offers no slot.
 pub fn offered_creation_parent(
     rows: &[std::sync::Arc<holon_api::widget_spec::DataRow>],
-    container: &EntityUri,
+    container: Option<&EntityUri>,
     allow_root_creation: bool,
     explicit_container: bool,
     services: &dyn crate::reactive::BuilderServices,
@@ -559,8 +564,9 @@ mod tests {
             row("block:c1", Some("block:page")),
             row("block:c2", Some("block:page")),
         ];
-        let parent = resolve_creation_parent(&rows, &uri("block:default-main-panel"), false, false)
-            .expect("resolvable");
+        let parent =
+            resolve_creation_parent(&rows, Some(&uri("block:default-main-panel")), false, false)
+                .expect("resolvable");
         assert_eq!(parent.as_str(), "block:page");
     }
 
@@ -569,32 +575,10 @@ mod tests {
     #[test]
     fn empty_focused_page_resolves_to_the_page() {
         let rows = vec![row("block:page", Some("block:root-layout"))];
-        let parent = resolve_creation_parent(&rows, &uri("block:default-main-panel"), false, false)
-            .expect("resolvable");
+        let parent =
+            resolve_creation_parent(&rows, Some(&uri("block:default-main-panel")), false, false)
+                .expect("resolvable");
         assert_eq!(parent.as_str(), "block:page");
-    }
-
-    /// Flat `from children` of a container: every row is a direct child of the
-    /// container → new items parent to the container.
-    #[test]
-    fn flat_children_resolve_to_container() {
-        let rows = vec![
-            row("block:a", Some("block:container")),
-            row("block:b", Some("block:container")),
-        ];
-        let parent = resolve_creation_parent(&rows, &uri("block:container"), false, false)
-            .expect("resolvable");
-        assert_eq!(parent.as_str(), "block:container");
-    }
-
-    /// Flat with a single child must still parent to the container, NOT the
-    /// lone child's own id.
-    #[test]
-    fn flat_single_child_resolves_to_container() {
-        let rows = vec![row("block:only", Some("block:container"))];
-        let parent = resolve_creation_parent(&rows, &uri("block:container"), false, false)
-            .expect("resolvable");
-        assert_eq!(parent.as_str(), "block:container");
     }
 
     /// An empty rowset with an IMPLICIT (derived-from-rows) container is not
@@ -602,7 +586,9 @@ mod tests {
     /// streaming path this shows no slot until data loads.
     #[test]
     fn empty_rowset_implicit_container_is_unresolvable() {
-        assert!(resolve_creation_parent(&[], &uri("block:container"), false, false).is_none());
+        assert!(
+            resolve_creation_parent(&[], Some(&uri("block:container")), false, false).is_none()
+        );
     }
 
     /// An empty rowset with an EXPLICIT container (`virtual_parent` named by
@@ -613,28 +599,28 @@ mod tests {
     #[test]
     fn empty_rowset_explicit_container_resolves_to_container() {
         assert_eq!(
-            resolve_creation_parent(&[], &uri("block:the-day"), true, true),
+            resolve_creation_parent(&[], Some(&uri("block:the-day")), true, true),
             Some(uri("block:the-day")),
         );
     }
 
     /// A NON-empty rowset with an EXPLICIT container gets NO slot (LogSeq-
     /// faithful, JRN-2: the trailing bullet appears only on an empty day). The
-    /// same rows with an IMPLICIT container still resolve (flat shape) — the
-    /// empty-only rule is scoped to author-named containers.
+    /// same rows with an IMPLICIT container still resolve — the empty-only rule
+    /// is scoped to author-named containers.
     #[test]
     fn nonempty_explicit_container_gets_no_slot() {
         let rows = vec![
+            row("block:the-day", Some("block:journals")),
             row("block:a", Some("block:the-day")),
-            row("block:b", Some("block:the-day")),
         ];
         assert!(
-            resolve_creation_parent(&rows, &uri("block:the-day"), true, true).is_none(),
+            resolve_creation_parent(&rows, Some(&uri("block:the-day")), true, true).is_none(),
             "explicit container + non-empty rowset → no trailing slot"
         );
         // Sanity: the derived (implicit) path over the same rows DOES resolve.
         assert_eq!(
-            resolve_creation_parent(&rows, &uri("block:the-day"), true, false),
+            resolve_creation_parent(&rows, Some(&uri("block:the-day")), true, false),
             Some(uri("block:the-day")),
         );
     }
@@ -646,8 +632,9 @@ mod tests {
             row("block:page", Some("block:root-layout")),
             row("block:__virtual:page", Some("block:page")),
         ];
-        let parent = resolve_creation_parent(&rows, &uri("block:default-main-panel"), false, false)
-            .expect("resolvable");
+        let parent =
+            resolve_creation_parent(&rows, Some(&uri("block:default-main-panel")), false, false)
+                .expect("resolvable");
         assert_eq!(parent.as_str(), "block:page");
     }
 
@@ -664,7 +651,9 @@ mod tests {
             row("block:pageB", Some(sentinel.as_str())),
             row("block:pageC", Some(sentinel.as_str())),
         ];
-        assert!(resolve_creation_parent(&rows, &uri("block:journals"), false, false).is_none());
+        assert!(
+            resolve_creation_parent(&rows, Some(&uri("block:journals")), false, false).is_none()
+        );
     }
 
     /// An editable top-level-pages list that DOES opt in
@@ -678,7 +667,7 @@ mod tests {
             row("block:pageB", Some(sentinel.as_str())),
             row("block:pageC", Some(sentinel.as_str())),
         ];
-        let parent = resolve_creation_parent(&rows, &uri("block:journals"), true, false)
+        let parent = resolve_creation_parent(&rows, Some(&uri("block:journals")), true, false)
             .expect("resolvable");
         assert_eq!(parent, sentinel);
     }
@@ -695,7 +684,7 @@ mod tests {
             row("block:p2", Some("block:outsideB")),
         ];
         assert!(
-            resolve_creation_parent(&rows, &uri("block:default-main-panel"), false, false)
+            resolve_creation_parent(&rows, Some(&uri("block:default-main-panel")), false, false)
                 .is_none()
         );
     }
@@ -715,7 +704,8 @@ mod tests {
             row("block:journal-2026-07-10", Some("block:journals")), // parent filtered out
         ];
         assert!(
-            resolve_creation_parent(&rows, &uri("block:journals-sidebar"), false, false).is_none()
+            resolve_creation_parent(&rows, Some(&uri("block:journals-sidebar")), false, false)
+                .is_none()
         );
     }
 
@@ -730,8 +720,9 @@ mod tests {
             row("block:pageA", Some(sentinel.as_str())),
             row("block:journal-2026-07-10", Some("block:journals")),
         ];
-        let parent = resolve_creation_parent(&rows, &uri("block:journals-sidebar"), true, false)
-            .expect("resolvable");
+        let parent =
+            resolve_creation_parent(&rows, Some(&uri("block:journals-sidebar")), true, false)
+                .expect("resolvable");
         assert_eq!(parent, sentinel);
     }
 
@@ -750,7 +741,8 @@ mod tests {
             row("block:p2", Some("block:outsideB")),
         ];
         assert!(
-            resolve_creation_parent(&rows, &uri("block:default-main-panel"), true, false).is_none()
+            resolve_creation_parent(&rows, Some(&uri("block:default-main-panel")), true, false)
+                .is_none()
         );
     }
 
@@ -780,7 +772,7 @@ mod tests {
             row("block:journals-day-other", Some("block:journals")),
         ];
         assert!(
-            resolve_creation_parent(&rows, &uri("block:journals::action::0"), true, false)
+            resolve_creation_parent(&rows, Some(&uri("block:journals::action::0")), true, false)
                 .is_none(),
             "a non-top-level creation-enabled multi-root forest offers no slot"
         );

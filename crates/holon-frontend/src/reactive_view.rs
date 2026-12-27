@@ -121,7 +121,8 @@ pub struct ReactiveView {
 #[derive(Clone, Debug)]
 pub struct VirtualChildSlot {
     pub defaults: std::collections::HashMap<String, holon_api::Value>,
-    pub parent_id: holon_api::EntityUri,
+    /// The block that the collection renders; `None` in a view that names none.
+    pub parent_id: Option<holon_api::EntityUri>,
     /// Opt-in (`creation_slot: true`) that permits the top-level "create a new
     /// root entity" slot for a flat forest parented to the `no_parent`
     /// sentinel. Read-only navigation lists (the Pages sidebar) leave this
@@ -172,7 +173,7 @@ enum SuffixSource {
 
 struct CreationSlotSuffix {
     defaults: std::collections::HashMap<String, holon_api::Value>,
-    container: holon_api::EntityUri,
+    container: Option<holon_api::EntityUri>,
     allow_root_creation: bool,
     /// Author explicitly named `container` via `virtual_parent` — the
     /// gate that lets an EMPTY collection still afford a creation slot
@@ -189,7 +190,7 @@ impl CreationSlotSuffix {
     ) -> Option<(holon_api::RowKey, Arc<holon_api::widget_spec::DataRow>)> {
         crate::row_origin::offered_creation_parent(
             rows,
-            &self.container,
+            self.container.as_ref(),
             self.allow_root_creation,
             self.parent_is_explicit,
             self.services.as_ref(),
@@ -317,8 +318,8 @@ impl AppendedRowsProvider {
     /// on first edit. The parent is resolved reactively from `inner`'s rows
     /// (`SuffixSource::CreationSlot`) — the query's focus root, NOT the static
     /// container id `slot.parent_id` (bug 2A). `slot.parent_id` is threaded on
-    /// only as the container hint used to recognise the flat `from children`
-    /// shape; the max-scalar `sort_key` that keeps the slot last is applied in
+    /// only to recognise the block's own row and its lines; the max-scalar
+    /// `sort_key` that keeps the slot last is applied in
     /// `creation_slot_keyed_row`.
     fn creation_slot(
         inner: Arc<dyn ReactiveRowProvider>,
@@ -3241,7 +3242,7 @@ mod tests {
         ];
         let slot = VirtualChildSlot {
             defaults: HashMap::new(),
-            parent_id: holon_api::EntityUri::block("journals"),
+            parent_id: Some(holon_api::EntityUri::block("journals")),
             allow_root_creation: false,
             parent_is_explicit: false,
         };
@@ -3265,7 +3266,7 @@ mod tests {
         ];
         let slot = VirtualChildSlot {
             defaults: HashMap::new(),
-            parent_id: holon_api::EntityUri::block("journals-sidebar"),
+            parent_id: Some(holon_api::EntityUri::block("journals-sidebar")),
             allow_root_creation: false,
             parent_is_explicit: false,
         };
@@ -3297,7 +3298,7 @@ mod tests {
         ];
         let slot = VirtualChildSlot {
             defaults: HashMap::new(),
-            parent_id: holon_api::EntityUri::block("default-main-panel"),
+            parent_id: Some(holon_api::EntityUri::block("default-main-panel")),
             allow_root_creation: false,
             parent_is_explicit: false,
         };
@@ -3328,7 +3329,7 @@ mod tests {
         let page = holon_api::EntityUri::block("recipe-page");
         let slot = VirtualChildSlot {
             defaults: HashMap::new(),
-            parent_id: holon_api::EntityUri::block("default-main-panel"),
+            parent_id: Some(holon_api::EntityUri::block("default-main-panel")),
             allow_root_creation: false,
             parent_is_explicit: false,
         };
@@ -3359,7 +3360,7 @@ mod tests {
         ];
         let slot = VirtualChildSlot {
             defaults: HashMap::new(),
-            parent_id: holon_api::EntityUri::block("journals"),
+            parent_id: Some(holon_api::EntityUri::block("journals")),
             allow_root_creation: true,
             parent_is_explicit: false,
         };
@@ -3416,22 +3417,16 @@ mod tests {
             // provider so the test tracks the real production value.
             let slot = VirtualChildSlot {
                 defaults: HashMap::new(),
-                parent_id: EntityUri::block("parent-under-test"),
+                parent_id: Some(EntityUri::block("parent-under-test")),
                 allow_root_creation: false,
                 parent_is_explicit: false,
             };
             // The creation slot resolves its parent from `inner`'s rows (bug 2A):
-            // seed one row that is a direct child of the container so the flat
-            // shape resolves and a slot row is produced. (An empty inner is
-            // not-yet-resolvable → no slot — see `row_origin` tests.)
-            let mut child = HashMap::new();
-            child.insert("id".to_string(), Value::String("block:seed".to_string()));
-            child.insert(
-                "parent_id".to_string(),
-                Value::String("block:parent-under-test".to_string()),
-            );
-            let inner: Arc<dyn ReactiveRowProvider> =
-                Arc::new(FixedRows(vec![Arc::new(child)]));
+            // seed the row of the block itself so a slot row is produced. (An
+            // empty inner is not-yet-resolvable → no slot — see `row_origin`
+            // tests.)
+            let page = row_with_parent("block:parent-under-test", "block:root-layout");
+            let inner: Arc<dyn ReactiveRowProvider> = Arc::new(FixedRows(vec![page]));
             let provider = AppendedRowsProvider::creation_slot(inner, &slot, stub_services());
             // The creation slot's row is appended after inner's rows; it is the
             // one whose id parses to a `CreationPlaceholder`.
@@ -5470,11 +5465,13 @@ mod tests {
         }
 
         /// The view is built when `rows_at_build` of the first rows are there.
+        /// `page_row_last` holds back the page's own row until the others show.
         #[derive(Clone, Debug)]
         struct Case {
             page: u32,
             lines: Vec<NewLine>,
             rows_at_build: usize,
+            page_row_last: bool,
             steps: Vec<Step>,
         }
 
@@ -5496,12 +5493,14 @@ mod tests {
                 any::<u32>(),
                 proptest::collection::vec(new_line(), 0..8),
                 0..64usize,
+                any::<bool>(),
                 proptest::collection::vec(step, 0..6),
             )
-                .prop_map(|(page, lines, rows_at_build, steps)| Case {
+                .prop_map(|(page, lines, rows_at_build, page_row_last, steps)| Case {
                     page,
                     lines,
                     rows_at_build,
+                    page_row_last,
                     steps,
                 })
         }
@@ -5560,6 +5559,7 @@ mod tests {
                     Panel::Query => vec![
                         NOT_SHOWN.to_string(),
                         EntityUri::no_parent().as_str().to_string(),
+                        self.container.clone(),
                     ],
                 }
             }
@@ -5618,11 +5618,16 @@ mod tests {
                 self.lines.iter().all(|other| other.id != line.parent)
             }
 
-            /// The block that a new line goes under.
+            /// The block that a new line goes under. The row of the page is
+            /// what tells a page from a query that lists the lines of its own
+            /// block: such a query may not show a new line.
             fn parent_of_the_empty_line(&self) -> Option<EntityUri> {
                 let uri = |id: &str| EntityUri::parse(id).expect("a drawn id is a URI");
-                if let Panel::Page = self.panel {
+                if self.lines.iter().any(|l| l.id == self.container) {
                     return Some(uri(&self.container));
+                }
+                if self.lines.iter().any(|l| l.parent == self.container) {
+                    return None;
                 }
                 let roots: Vec<&Line> = self.lines.iter().filter(|l| self.is_root(l)).collect();
                 let top = EntityUri::no_parent();
@@ -5673,20 +5678,24 @@ mod tests {
         }
 
         /// The live view reaches the rows of the model in the end; the static
-        /// one, which has no levels for the empty line, shows them at once.
+        /// one, which has no levels for the empty line, shows them at once. A
+        /// page looks the same in a static view that does not name it.
         async fn both_show(
             model: &Model,
             live: &ReactiveView,
-            static_view: impl Fn() -> Arc<ReactiveView>,
+            static_view: impl Fn(bool) -> Arc<ReactiveView>,
         ) -> Result<(), String> {
             let wanted = model.shown();
-            let drawn = on_screen(&static_view());
-            if ids(&drawn) != ids(&wanted) {
-                return Err(format!(
-                    "static view\n  wanted {wanted:?}\n  shown  {drawn:?}"
-                ));
+            let page = model.lines.iter().any(|l| l.id == model.container);
+            for named in [Some(true), page.then_some(false)].into_iter().flatten() {
+                let drawn = on_screen(&static_view(named));
+                if ids(&drawn) != ids(&wanted) {
+                    return Err(format!(
+                        "static view, block named: {named}\n  wanted {wanted:?}\n  shown  {drawn:?}"
+                    ));
+                }
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let drawn = on_screen(live);
                 if drawn == wanted {
@@ -5709,6 +5718,10 @@ mod tests {
             let services = services(None);
             let mut model = Model::new(panel, case);
             let container = model.container.clone();
+            let held = match panel {
+                Panel::Page if case.page_row_last => Some(model.lines.remove(0)),
+                Panel::Page | Panel::Query => None,
+            };
             let rows = Arc::new(ReactiveRowSet::new());
             let arrive = |lines: &[Line]| {
                 for line in lines {
@@ -5719,24 +5732,34 @@ mod tests {
                     rows.apply_change(created, 0);
                 }
             };
-            let context = || {
-                crate::RenderContext::default()
-                    .with_data_rows(rows.rows_snapshot())
-                    .with_context_entity(container.clone())
+            let context = |named: bool| {
+                let context = crate::RenderContext::default().with_data_rows(rows.rows_snapshot());
+                match named {
+                    true => context.with_context_entity(container.clone()),
+                    false => context,
+                }
             };
-            let static_view = || collection_of(&services.interpret(&expr, &context()));
+            let static_view =
+                |named: bool| collection_of(&services.interpret(&expr, &context(named)));
 
             let (early, late) = model
                 .lines
                 .split_at(case.rows_at_build % (model.lines.len() + 1));
             arrive(early);
-            let mut live = context();
+            let mut live = context(true);
             live.data_source = Some(rows.clone());
             let view = collection_of(&services.interpret(&expr, &live));
             view.start(services.clone(), &tokio::runtime::Handle::current());
             arrive(late);
 
             let mut outcome = both_show(&model, &view, &static_view).await;
+            if let Some(page_row) = held.filter(|_| outcome.is_ok()) {
+                model.lines.push(page_row);
+                arrive(&model.lines[model.lines.len() - 1..]);
+                outcome = both_show(&model, &view, &static_view)
+                    .await
+                    .map_err(|e| format!("after the row of the page: {e}"));
+            }
             for (at, step) in case.steps.iter().enumerate() {
                 if outcome.is_err() {
                     break;
@@ -5766,7 +5789,7 @@ mod tests {
             assert!(failures.is_empty(), "{}", failures.join("\n"));
             let config = Config {
                 cases: 96,
-                max_shrink_iters: 16,
+                max_shrink_iters: 8,
                 failure_persistence: None,
                 ..Config::default()
             };
@@ -5791,6 +5814,7 @@ mod tests {
                     })
                     .collect(),
                 rows_at_build,
+                page_row_last: false,
                 steps: Vec::new(),
             }
         }
@@ -5805,22 +5829,27 @@ mod tests {
                     at_start(1, &[], 0),
                     // The first row by id is a line that has a line below it.
                     at_start(9, &[(1, 0), (5, 2), (6, 0)], 4),
+                    Case {
+                        page_row_last: true,
+                        ..at_start(9, &[(1, 0), (5, 2)], 0)
+                    },
                 ],
             );
         }
 
-        /// Without a page, the blocks that the query finds say where a new line
-        /// goes: below the only root, else to the top level when one of the
-        /// roots is there, else nowhere.
+        /// The blocks that the query finds say where a new line goes: nowhere
+        /// when they are lines of the query's own block, else below the only
+        /// root, else to the top level when one of the roots is there.
         #[test]
         fn a_query_offers_the_empty_line_where_its_blocks_allow_it() {
             holds(
                 Panel::Query,
                 &[
                     at_start(0, &[], 0),
-                    at_start(0, &[(9, 0), (1, 2), (5, 2)], 3),
+                    at_start(0, &[(9, 0), (1, 3), (5, 3)], 3),
                     at_start(0, &[(1, 0), (2, 0)], 2),
                     at_start(0, &[(1, 0), (2, 1)], 2),
+                    at_start(0, &[(1, 2)], 1),
                 ],
             );
         }

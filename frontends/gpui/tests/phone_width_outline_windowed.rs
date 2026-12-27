@@ -12,9 +12,8 @@
 //!   [`DESKTOP_TEXT_OFFSET`] right of the main panel, and at 1200 px it is
 //!   [`DESKTOP_TEXT_START_AT_1200`].
 //! - Creation slot (every w): each painted creation slot leads with a bullet
-//!   box at the x and size of a block bullet of some depth. The journals path
-//!   must paint one: the feed holds an empty day. The main panel's slot comes
-//!   and goes across resizes, so this judges it only when it is painted.
+//!   box at the x and size of a block bullet of some depth. Both paths must
+//!   paint one: the feed holds an empty day, and the main panel shows a page.
 //!
 //! Each case checks every depth 0..=3 of a fixed tree instead of a generated
 //! depth: the tree is grafted once per boot, and checking all depths each case
@@ -148,7 +147,7 @@ impl Outline<'_> {
             if rows
                 .iter()
                 .all(|r| painted(&elements, r, "rendered_text").is_some())
-                && (path != "journals" || elements.iter().any(|e| e.el_id.starts_with(SLOT_BULLET)))
+                && elements.iter().any(|e| e.el_id.starts_with(SLOT_BULLET))
             {
                 break;
             }
@@ -200,9 +199,8 @@ impl Outline<'_> {
                 .filter(|e| e.el_id.starts_with(SLOT_BULLET))
                 .collect();
             proptest::prop_assert!(
-                path != "journals" || !slots.is_empty(),
-                "Slot bullet at {width}px: the empty journal day's creation slot paints no bullet; \
-                 painted slot \
+                !slots.is_empty(),
+                "Slot bullet at {width}px on {path}: no creation slot paints a bullet; painted slot \
                  elements: {:?}",
                 elements
                     .iter()

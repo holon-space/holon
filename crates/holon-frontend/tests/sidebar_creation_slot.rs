@@ -181,9 +181,8 @@ fn page(id: &str, parent: &str, content: &str) -> Arc<DataRow> {
     ]))
 }
 
-/// Martin's vault shape: top-level pages at the `no_parent` sentinel plus one
-/// NESTED page (a subdirectory page-file), which is what makes the tree's
-/// `virtual_parent` fallback resolve a page as the slot's parent.
+/// Top-level pages at the `no_parent` sentinel plus one NESTED page (a
+/// subdirectory page-file).
 fn sidebar_forest() -> Vec<Arc<DataRow>> {
     let sentinel = EntityUri::no_parent();
     vec![

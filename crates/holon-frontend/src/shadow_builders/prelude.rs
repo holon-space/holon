@@ -33,73 +33,37 @@ impl ViewModel {
     }
 }
 
-/// Compute the `VirtualChildSlot` from a `virtual_parent` arg string or
-/// context default — `None` for a collection that did not ask for a slot.
+/// The slot for the trailing "type here to create" row of a collection; `None`
+/// when the collection does not ask for one with `creation_slot: true`.
 ///
-/// The trailing "type here to create" slot is OPT-IN: a collection declares it
-/// with `creation_slot: true` (the `tree_view` variant of
-/// `assets/default/types/collection_profile.yaml`). Read-only navigation trees
-/// — the left sidebar's page list, the right sidebar's outline mirror — omit
-/// the flag and get no slot AT ALL. Gating here rather than inside
-/// `resolve_creation_parent` is what makes the omission mean something: the
-/// `virtual_parent` fallbacks below derive the container FROM the rendered
-/// rows, so the flat-shape test in `resolve_creation_parent` is satisfied by
-/// construction and every later gate is unreachable (that is how a
-/// `block:__virtual:<page>` phantom row reached Martin's sidebar, desyncing the
-/// tree provider from its `row_map` on each disclosure toggle).
-///
-/// When `virtual_parent` is an explicit string arg (resolved from the
-/// `Bool(true)` sentinel by `resolve_virtual_parent`), use it. Otherwise,
-/// fall back to the context row's `id` column — which is the surrounding
-/// entity when a tree collection is being built inside a `render_entity` or
-/// `live_block` render. This default lets the PBT's explicit render-source
-/// expressions (which have no sentinel resolution) still produce a slot.
+/// A row cannot name the block that the slot belongs to: a view can be built
+/// before its rows are there, and is not built again when they come. Without a
+/// surrounding block the rows give the entity type only, and
+/// `resolve_creation_parent` finds the parent in them.
 pub(crate) fn virtual_child_slot_from_arg(
     ba: &BA<'_>,
 ) -> Result<Option<crate::reactive_view::VirtualChildSlot>, String> {
-    // `creation_slot: true` ALSO gates the top-level "create a new root entity"
-    // slot for a flat `no_parent` forest (BugFunnel #61 / #67), which
-    // `resolve_creation_parent` reads as `allow_root_creation`.
     let creation_slot = ba.args.get_bool("creation_slot").unwrap_or(false);
     if !creation_slot {
         return Ok(None);
     }
-    // An EXPLICIT `virtual_parent` (the DSL author naming the container) is the
-    // only form allowed to afford a creation slot on an EMPTY collection — it
-    // is the author's assertion of where a first child belongs. The two
-    // fallbacks below derive the container from context and stay implicit.
-    let explicit = ba.args.get_string("virtual_parent").map(|s| s.to_string());
-    let Some(vp) = explicit
+    let container = crate::render_interpreter::collection_context_root_id(ba)
+        .map(|id| crate::render_interpreter::render_spec_block_uri("virtual_parent", &id))
+        .transpose()?;
+    let Some(typed) = container
         .clone()
-        // Streaming path: context row IS the parent block.
-        .or_else(|| {
-            holon_api::row_id_of(ba.ctx.row())
-                .entity()
-                .map(|uri| uri.as_str().to_string())
-        })
-        // Static/snapshot path: context rows are children; first
-        // row's parent_id is the common parent.
-        .or_else(|| {
-            ba.ctx
-                .data_rows
-                .first()
-                .and_then(|r| r.get("parent_id"))
-                .and_then(|v| v.as_string())
-                .map(|s| s.to_string())
-        })
+        .or_else(|| holon_api::row_id_of(ba.ctx.row()).entity())
     else {
         return Ok(None);
     };
-    let uri = crate::render_interpreter::render_spec_block_uri("virtual_parent", &vp)?;
-    let entity_name = uri.scheme().to_string();
-    let Some(config) = ba.services.virtual_child_config(&entity_name) else {
+    let Some(config) = ba.services.virtual_child_config(typed.scheme()) else {
         return Ok(None);
     };
     Ok(Some(crate::reactive_view::VirtualChildSlot {
         defaults: config.defaults,
-        parent_id: uri,
+        parent_id: container,
         allow_root_creation: creation_slot,
-        parent_is_explicit: explicit.is_some(),
+        parent_is_explicit: ba.args.get_string("virtual_parent").is_some(),
     }))
 }
 
@@ -157,7 +121,7 @@ pub(crate) fn interpret_virtual_child(
     // (empty / not-yet-resolvable) → no slot rather than a silent mis-parent.
     let Some(parent) = crate::row_origin::offered_creation_parent(
         &ba.ctx.data_rows,
-        &slot.parent_id,
+        slot.parent_id.as_ref(),
         slot.allow_root_creation,
         slot.parent_is_explicit,
         ba.services,

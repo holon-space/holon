@@ -86,8 +86,8 @@ pub fn valid_render_expressions() -> Vec<RenderExpr> {
         // tree(#{parent_id: col("parent_id"), sortkey: col("sequence"),
         //        item_template: render_entity(), creation_slot: true})
         // Exercises the virtual child / trailing slot path. `virtual_parent`
-        // is intentionally omitted — `virtual_child_slot_from_arg` falls
-        // back to the context row's `id` column (the focused block).
+        // is intentionally omitted — `virtual_child_slot_from_arg` takes
+        // the surrounding entity (the focused block).
         fc(
             "tree",
             vec![
