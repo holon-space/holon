@@ -326,15 +326,16 @@ pub(crate) fn mcp(
     answer(app, running, &what, response)
 }
 
-/// [`mcp`], but what `event` starts on tokio runs only after the window shows
+/// [`mcp`], but `peer`, another device, answers only after the window shows
 /// `shown`.
-pub(crate) fn mcp_before_tokio(
+pub(crate) fn mcp_before_the_peer(
     app: &mut TestApp,
     running: &RunningSession,
+    peer: &RunningSession,
     event: InteractionEvent,
     shown: impl Fn() -> bool,
 ) {
-    let held = hold_tokio_workers_until_released(&running.rt_handle);
+    let held = hold_tokio_workers_until_released(&peer.rt_handle);
     let (what, _response) = send(running, event);
     let met = poll_until(HANG_DEADLINE.at_most(WAIT), || {
         app.advance_clock(Duration::from_millis(200));
@@ -344,7 +345,7 @@ pub(crate) fn mcp_before_tokio(
     drop(held);
     assert!(
         met,
-        "not within {WAIT:?}, with tokio held: the effect of {what}"
+        "not within {WAIT:?}, with the peer held: the effect of {what}"
     );
 }
 

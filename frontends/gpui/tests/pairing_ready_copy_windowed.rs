@@ -35,7 +35,7 @@ use crate::window_joins_session_windowed_pbt::boot;
 use crate::window_joins_session_windowed_pbt::boot_in;
 use crate::window_joins_session_windowed_pbt::end;
 use crate::window_joins_session_windowed_pbt::mcp;
-use crate::window_joins_session_windowed_pbt::mcp_before_tokio;
+use crate::window_joins_session_windowed_pbt::mcp_before_the_peer;
 use crate::window_joins_session_windowed_pbt::open;
 use crate::window_joins_session_windowed_pbt::seed;
 use crate::window_joins_session_windowed_pbt::wait_for;
@@ -312,7 +312,7 @@ impl Screen<'_> {
                 self.paste_an_invite();
                 let confirm = self.click_on(CONFIRM_ADOPT);
                 let mut app = self.app.take().expect("a window is open");
-                mcp_before_tokio(&mut app, self.joiner, confirm, || {
+                mcp_before_the_peer(&mut app, self.joiner, self.owner, confirm, || {
                     self.element(COPYING).is_some()
                 });
                 self.app = Some(app);
