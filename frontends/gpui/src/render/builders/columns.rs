@@ -332,8 +332,8 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
     }
 
     // A dismiss target over the page still exposed beside an open overlay
-    // drawer. It stops the press so the row underneath does not also take the
-    // caret, and it is added before the drawers so they paint over it.
+    // drawer. No touch of its area reaches the page, and it is added before the
+    // drawers so they paint over it.
     let open_overlays: Vec<(bool, String, f32)> = overlay_elements
         .iter()
         .filter(|o| ctx.services.drawer_open(&o.block_id, DrawerMode::Overlay))
@@ -360,6 +360,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
             .h_full()
             .left(px(inset(false)))
             .right(px(inset(true)))
+            .occlude()
             .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
                 for block_id in &dismissed {
                     services.set_widget_open(block_id, false);
@@ -376,7 +377,13 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
     }
 
     for overlay in overlay_elements {
-        let wrapper = div().absolute().top_0().h_full();
+        let mut wrapper = div().absolute().top_0().h_full();
+        if ctx
+            .services
+            .drawer_open(&overlay.block_id, DrawerMode::Overlay)
+        {
+            wrapper = wrapper.occlude();
+        }
         let wrapper = if overlay.is_right {
             wrapper.right_0()
         } else {

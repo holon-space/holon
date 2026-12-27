@@ -805,6 +805,64 @@ pub const TITLE_BREADCRUMB_ID: &str = "title-breadcrumb";
 /// controls on a phone.
 pub const TITLE_OVERFLOW_ID: &str = "title-overflow";
 
+// ── Layers over the page ───────────────────────────────────────────────────
+
+/// Puts a layer, such as Settings or search, over the whole page. No touch,
+/// click or wheel of its area reaches what is behind it.
+fn over_page(layer: AnyElement) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .child(layer)
+}
+
+/// Where the focus goes when a layer comes over the page.
+enum LayerFocus {
+    Nowhere,
+    To(FocusHandle),
+    /// Search moves the focus before its first frame and gives it back itself.
+    Search,
+}
+
+/// Takes the cursor out of its line while a layer is over the page, and gives
+/// it back when the last layer is gone.
+fn keep_cursor_behind(layer: Option<LayerFocus>, window: &mut Window, cx: &mut App) {
+    let behind =
+        window.use_keyed_state(
+            "cursor-behind-layers",
+            cx,
+            |_, _| None::<Option<FocusHandle>>,
+        );
+    let covered = behind.read(cx).is_some();
+    match layer {
+        Some(layer) if !covered => {
+            let held = match layer {
+                LayerFocus::Search => None,
+                LayerFocus::Nowhere => {
+                    let held = window.focused(cx);
+                    window.blur(cx);
+                    held
+                }
+                LayerFocus::To(inside) => {
+                    let held = window.focused(cx);
+                    window.focus(&inside, cx);
+                    held
+                }
+            };
+            behind.update(cx, |behind, _| *behind = Some(held));
+        }
+        None if covered => {
+            if let Some(held) = behind.update(cx, |behind, _| behind.take()).flatten() {
+                window.focus(&held, cx);
+            }
+        }
+        _ => {}
+    }
+}
+
 // ── Modal overlay helpers ──────────────────────────────────────────────────
 
 fn interpret_and_render(
@@ -1762,7 +1820,7 @@ impl Render for HolonApp {
             self.bounds_registry.clone(),
             icon_button("settings-gear")
                 .child("⚙")
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                     let opened = settings_model.update(cx, |m, cx| {
                         m.show_settings = !m.show_settings;
                         m.settings_section = None;
@@ -1770,11 +1828,7 @@ impl Render for HolonApp {
                         m.show_settings
                     });
                     if opened {
-                        let focus = settings_pairing.update(cx, |s, cx| {
-                            s.look_for_ready_copy(cx);
-                            s.section_focus()
-                        });
-                        window.focus(&focus, cx);
+                        settings_pairing.update(cx, |s, cx| s.look_for_ready_copy(cx));
                     }
                 })
                 .into_any_element(),
@@ -2244,30 +2298,24 @@ impl Render for HolonApp {
             ));
         }
         page = page.child(content);
-        if let Some(menu) = title_menu {
-            page = page.child(menu);
-        }
-        if let Some(list) = tab_list {
-            page = page.child(list);
-        }
 
-        if let Some(overlay) = settings_overlay {
-            page = page.child(overlay);
-        }
-        if let Some(overlay) = gallery_overlay {
-            page = page.child(overlay);
-        }
-
+        // The layers over the page, the lowest first.
+        let mut layers: Vec<AnyElement> = Vec::new();
+        layers.extend(title_menu.map(IntoElement::into_any_element));
+        layers.extend(tab_list);
+        layers.extend(settings_overlay.map(IntoElement::into_any_element));
+        layers.extend(gallery_overlay.map(IntoElement::into_any_element));
         // User search modal (quick-open + full-text content), cmd-K / 🔎.
-        if let Some(overlay) = search_ui::render_search_overlay(
-            self.search_ui.read(cx),
-            self.search_ui.clone(),
-            services.clone(),
-            self.bounds_registry.clone(),
-            search_theme,
-        ) {
-            page = page.child(overlay);
-        }
+        layers.extend(
+            search_ui::render_search_overlay(
+                self.search_ui.read(cx),
+                self.search_ui.clone(),
+                services.clone(),
+                self.bounds_registry.clone(),
+                search_theme,
+            )
+            .map(IntoElement::into_any_element),
+        );
 
         // Share/accept/quarantine modals and toast stack. These live in a
         // separate Entity so async tokio events (degraded bus, ticket
@@ -2282,7 +2330,7 @@ impl Render for HolonApp {
                 .try_global::<share_ui::PendingWritesGlobal>()
                 .map(|g| g.0.clone());
             let share_state_read = self.share_ui.read(cx);
-            let overlays = share_ui::render_overlays(
+            let (panels, notices) = share_ui::render_overlays(
                 share_state_read,
                 share_state_entity,
                 self.session.clone(),
@@ -2296,9 +2344,20 @@ impl Render for HolonApp {
                 f32::from(window.viewport_size().width),
                 f32::from(window.viewport_size().height),
             );
-            for ov in overlays {
-                page = page.child(ov);
-            }
+            layers.extend(panels);
+            let layer_focus = (!layers.is_empty()).then(|| {
+                if self.search_ui.read(cx).open {
+                    LayerFocus::Search
+                } else if show_settings {
+                    LayerFocus::To(self.pairing_ui.read(cx).section_focus())
+                } else {
+                    LayerFocus::Nowhere
+                }
+            });
+            keep_cursor_behind(layer_focus, window, cx);
+            page = page
+                .children(layers.into_iter().map(over_page))
+                .children(notices);
         }
 
         // Full-window capture surface for an in-progress sidebar drag-resize.

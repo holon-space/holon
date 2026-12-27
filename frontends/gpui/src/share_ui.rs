@@ -1271,8 +1271,8 @@ pub struct OverlayTheme {
     pub muted_fg: Hsla,
 }
 
-/// Render every overlay (share/accept/quarantine modals + toast stack) for
-/// the current state. Caller stacks these on top of the main content.
+/// Render the share, accept and quarantine windows, which stand over the whole
+/// page, and the notices, which leave it usable, for the current state.
 #[allow(clippy::too_many_arguments)]
 pub fn render_overlays(
     state: &ShareUiState,
@@ -1291,8 +1291,9 @@ pub fn render_overlays(
     // overflows is the left of every line, headline first.
     viewport_width: f32,
     viewport_height: f32,
-) -> Vec<AnyElement> {
-    let mut overlays: Vec<AnyElement> = Vec::new();
+) -> (Vec<AnyElement>, Vec<AnyElement>) {
+    let mut panels: Vec<AnyElement> = Vec::new();
+    let mut notices: Vec<AnyElement> = Vec::new();
     let watermark = engine.ui_watermark().clone();
 
     // Pending connector-write approval panel (leases/read-write ruling, inc
@@ -1329,9 +1330,9 @@ pub fn render_overlays(
     });
 
     if let Some(ticket) = &state.share_modal {
-        overlays.push(render_share_modal(ticket, share_state.clone(), theme));
+        panels.push(render_share_modal(ticket, share_state.clone(), theme));
     } else if let Some(e) = &state.share_error {
-        overlays.push(render_error_modal(
+        panels.push(render_error_modal(
             "Share failed",
             e,
             share_state.clone(),
@@ -1341,7 +1342,7 @@ pub fn render_overlays(
     }
 
     if state.show_accept_modal {
-        overlays.push(render_accept_modal(
+        panels.push(render_accept_modal(
             state.accept_error.as_deref(),
             share_state.clone(),
             session.clone(),
@@ -1354,11 +1355,11 @@ pub fn render_overlays(
     }
 
     for (idx, q) in state.quarantines.iter().enumerate() {
-        overlays.push(render_quarantine_modal(idx, q, share_state.clone(), theme));
+        panels.push(render_quarantine_modal(idx, q, share_state.clone(), theme));
     }
 
     if let Some(panel) = pending_panel {
-        overlays.push(panel);
+        notices.push(panel);
     }
 
     // Last, so nothing paints over the previous-run toast: the window
@@ -1381,7 +1382,7 @@ pub fn render_overlays(
                     &async_cx,
                 );
             };
-        overlays.push(render_toast_stack(
+        notices.push(render_toast_stack(
             &state.toasts,
             share_state,
             state.previous_runs_shown_on.is_some(),
@@ -1393,7 +1394,7 @@ pub fn render_overlays(
         ));
     }
 
-    overlays
+    (panels, notices)
 }
 
 /// The sticky bar for blocks a pair could not re-import (D94.a), for the
