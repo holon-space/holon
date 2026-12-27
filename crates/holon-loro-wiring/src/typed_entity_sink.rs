@@ -117,7 +117,12 @@ fn unset_value(field: &FieldSchema) -> Option<Value> {
     if default.eq_ignore_ascii_case("null") {
         return Some(Value::Null);
     }
-    match (default.parse(), default.parse::<f64>()) {
+    match (default.parse::<i64>(), default.parse::<f64>()) {
+        // A formatted column holds text and takes no number.
+        (Ok(whole), _) if field.format.is_some() => Some(Value::String(whole.to_string())),
+        (_, Ok(real)) if real.is_finite() && field.format.is_some() => {
+            Some(Value::String(format!("{real:?}")))
+        }
         (Ok(whole), _) => Some(Value::Integer(whole)),
         (_, Ok(real)) if real.is_finite() => Some(Value::Float(real)),
         _ => None,

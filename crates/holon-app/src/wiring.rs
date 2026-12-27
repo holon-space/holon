@@ -704,18 +704,22 @@ impl FrontendInjectorExt for Injector {
                         .await;
                     let registry = resolver.resolve::<holon_profiles::TypeRegistry>();
                     let redeclared = async {
-                        let owing = match resolver
+                        let projection = match resolver
                             .try_resolve_async::<holon_loro::loro_sync_controller::LoroProjection>()
                             .await
                         {
-                            Ok(projection) => projection
-                                .typed_rows_owed()
-                                .map_err(|e| format!("{e:#}"))?
-                                .map(|joined| (projection, joined)),
+                            Ok(projection) => Some(projection),
                             Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => None,
                             Err(e) => return Err(e.to_string()),
                         };
-                        let views = match &owing {
+                        let owed = match &projection {
+                            Some(projection) => projection
+                                .typed_rows_owed()
+                                .map_err(|e| format!("{e:#}"))?
+                                .map(|joined| (projection, joined)),
+                            None => None,
+                        };
+                        let views = match &owed {
                             Some((projection, joined)) => {
                                 let ddl = engine.matview_manager().ddl_mutex();
                                 let _ddl = ddl.lock().await;
@@ -741,16 +745,16 @@ impl FrontendInjectorExt for Injector {
                             &engine.get_dispatcher(),
                         )
                         .await;
-                        let paid = match &owing {
-                            Some((projection, _)) => projection
-                                .pay_typed_rows()
+                        let filled = match &projection {
+                            Some(projection) => projection
+                                .fill_typed_rows()
                                 .await
                                 .map_err(|e| format!("filling the typed tables: {e:#}")),
                             None => Ok(()),
                         };
                         let remade =
                             crate::type_admission::remake_views(&views, engine.db_handle()).await;
-                        let failed: Vec<String> = [declared, paid, remade]
+                        let failed: Vec<String> = [declared, filled, remade]
                             .into_iter()
                             .filter_map(Result::err)
                             .collect();

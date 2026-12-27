@@ -72,8 +72,8 @@ use crate::loro_entity_operations::TypedReimport;
 /// `.loro` snapshot. One file per `LoroDocumentStore`.
 pub const SIDECAR_FILENAME: &str = "holon_tree.loro.sync";
 
-/// Its presence in the store folder says that the database owes the typed rows
-/// of the document. It names the types whose table has an older definition.
+/// A file of the store folder: the types whose table still has the definition
+/// from before a join.
 pub const TYPED_ROWS_OWED: &str = "join-typed-rows-owed";
 
 /// Process-global tally of `LoroProjection::project` passes that actually
@@ -1905,7 +1905,13 @@ impl LoroProjection {
         }
         let projected = match self.project_entity_rows(collab, &changed).await {
             Ok(left_out) if left_out.is_empty() => Ok(()),
-            Ok(left_out) => self.owe_typed_rows(&left_out),
+            Ok(left_out) => {
+                tracing::warn!(
+                    "[LoroProjection] rows of another device are stored and not shown, and the \
+                     next start tries again: {left_out:?}"
+                );
+                Ok(())
+            }
             Err(e) => Err(e),
         };
         if projected.is_err() {
@@ -1916,18 +1922,6 @@ impl LoroProjection {
 
     fn typed_rows_owed_path(&self) -> PathBuf {
         self.sidecar_path.with_file_name(TYPED_ROWS_OWED)
-    }
-
-    fn owe_typed_rows(&self, left_out: &[String]) -> Result<()> {
-        tracing::warn!(
-            "[LoroProjection] rows of another device are stored and not shown, and the next start \
-             tries again: {left_out:?}"
-        );
-        let path = self.typed_rows_owed_path();
-        if path.exists() {
-            return Ok(());
-        }
-        write_sidecar(&path, &serde_json::to_vec(&TypedReimport::default())?)
     }
 
     /// What the join did, when the database owes the typed rows of the Global
@@ -1954,9 +1948,10 @@ impl LoroProjection {
         )
     }
 
-    /// Writes every typed row of the Global doc into the database. A document
-    /// that is loaded raises no event, so no pass names its rows.
-    pub async fn pay_typed_rows(&self) -> Result<()> {
+    /// Writes every typed row of the Global doc into the database, which can be
+    /// new, or older than the document. A document that is loaded raises no
+    /// event, so no pass names its rows.
+    pub async fn fill_typed_rows(&self) -> Result<()> {
         let _guard = self.lock_passes().await;
         let (collab, _) = self.docs().await?;
         let held = collab.with_read(|doc| Ok(crate::loro_entity_operations::held_entities(doc)))?;
@@ -1971,7 +1966,12 @@ impl LoroProjection {
             left_out.join("; ")
         );
         let path = self.typed_rows_owed_path();
-        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", path.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Lands the rows of `changed`; returns why the others are left out.
