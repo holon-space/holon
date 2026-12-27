@@ -92,10 +92,16 @@ resource marker.
 ## Block: base table, junctions, and hydration matview
 
 `block_raw` is the structural base table. Writes always target it directly.
-Reads that need the edge-typed fields go through the `block` matview, which
-LEFT-JOINs one aggregate matview per junction table (`<junction>_agg`, a
-`json_group_array(...)` grouped by the source id) and defaults to `'[]'` when
-a block has no row in that junction. The view leaves out the
+Reads that need the edge-typed fields go through the `block` matview. Below it
+stand one aggregate matview per junction table (`<junction>_agg`, a
+`json_group_array(...)` grouped by the source id) and a chain of narrow
+matviews that hold only a block's id and its lists: `block_ids`, then one
+`block_ids_<field>` per edge field, each a LEFT JOIN of the one before with one
+aggregate, `'[]'` when a block has no row in that junction. `block` is one
+inner join of `block_raw` with the last of them. Each view below `block` has
+one LEFT JOIN at most and an index on `source_id`: the engine keeps the result
+of a join before another one without an index, so a second LEFT JOIN in the
+same view reads every block for one new edge. `block_ids` leaves out the
 `sentinel:no_parent` row, which exists in `block_raw` only as the foreign-key
 target of root blocks:
 
@@ -106,7 +112,7 @@ target of root blocks:
 | `block_requires` | `block_id`, `required_id` (PK on both, FK `block_id → block_raw(id)` cascade; `required_id` has no FK, because the target can be absent) | Junction table for the `requires` edge field. Owned by `BlockSchemaModule`. |
 | `advice_suppressed` | `anchor_id`, `lesson_id` (PK on both, FK `anchor_id → block_raw(id)` cascade) | Junction table for the `advice_suppressed` edge field. Owned by `BlockSchemaModule`. |
 | `block_contributes_to` | `block_id`, `target_id` (PK on both, FK `block_id → block_raw(id)` cascade) | Junction table for the `contributes_to` edge field. Owned by `BlockSchemaModule`. |
-| `block` (matview) | all `block_raw` columns + `tags`, `requires`, `advice_suppressed`, `contributes_to` (JSON arrays) | Hydrated read surface. Owned by `BlockMatviewSchemaModule`. GQL/PRQL queries, `block_with_path` and `block_requirement_edges` read from here. Readers that need no edge field can read `block_raw` directly, for example `backlinks` and `trust_proposals`. |
+| `block` (matview) | all `block_raw` columns + `tags`, `requires`, `advice_suppressed`, `contributes_to` (JSON arrays) | Hydrated read surface. Owned by `BlockMatviewSchemaModule`. GQL/PRQL queries and `block_requirement_edges` read from here. Readers that need no edge field read `block_raw` directly, for example `backlinks`, `trust_proposals` and `block_with_path`: over `block`, one new edge can compute the paths of all blocks below again. |
 | `block_requirement_edges` (matview) | `block_id`, `required_id`, `required_content` | `JOIN`s `block_requires` against the `block` matview (chained matview — the join target is itself a matview). Owned by `BlockRequirementEdgesSchemaModule`. |
 
 The junction tables hold **edge fields**: multi-valued fields that
