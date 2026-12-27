@@ -18,7 +18,7 @@ screen.
 
 ## Root cause
 The Android part of gpui-mobile keeps the copied text in a variable of the
-program (`src/android/platform.rs`, `AndroidClipboard`). It never calls
+program (`AndroidClipboard` in its Android platform code). It never calls
 Android's `ClipboardManager`.
 
 gpui's calls for the clipboard have no error: a refused copy returns nothing, a
