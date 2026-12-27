@@ -1407,6 +1407,73 @@ mod tests {
         }
     }
 
+    /// A person as one device holds it: whether it is live, its email, a
+    /// property, and the time of its stamp.
+    type HeldPerson = (bool, Option<u8>, Option<u8>, Option<u8>);
+
+    fn hold(doc: &LoroDocument, persons: &[Option<HeldPerson>]) {
+        doc.with_write(WriteOrigin::BlockOps, |txn| {
+            let store = txn.get_map("entity:person");
+            for (n, person) in persons.iter().enumerate() {
+                let Some((live, email, nickname, at)) = person else {
+                    continue;
+                };
+                let row = crate::mergeable_child::ensure_map(&store, &format!("p{n}"))?;
+                let bag = crate::mergeable_child::ensure_map(&row, WriteSchema::OVERFLOW_COLUMN)?;
+                row.insert("role", "Painter")?;
+                if let Some(email) = email {
+                    row.insert("email", format!("{email}@example.org"))?;
+                }
+                if let Some(nickname) = nickname {
+                    bag.insert("nickname", format!("\"{nickname}\""))?;
+                }
+                if let Some(at) = at {
+                    let stamp = format!("{{\"at\":{at}}}");
+                    bag.insert(holon_api::provenance::PROVENANCE_PROPERTY, stamp)?;
+                }
+                if !live {
+                    row.insert(TOMBSTONE_KEY, "gone")?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    proptest::proptest! {
+        /// A person reads "not added" only when the owner's version shows
+        /// something else; the stamp is not shown.
+        #[test]
+        fn a_join_names_the_rows_that_look_different(
+            persons in proptest::collection::vec(
+                {
+                    let cell = || proptest::option::of(0..2u8);
+                    let held = move || {
+                        let live = proptest::bool::weighted(0.8);
+                        proptest::option::weighted(0.8, (live, cell(), cell(), cell()))
+                    };
+                    (held(), held())
+                },
+                0..6,
+            ),
+        ) {
+            let (own, theirs): (Vec<_>, Vec<_>) = persons.iter().cloned().unzip();
+            let own_doc = LoroDocument::new("own".to_string()).unwrap();
+            let joined = LoroDocument::new("joined".to_string()).unwrap();
+            hold(&own_doc, &own);
+            hold(&joined, &theirs);
+            let taken = take_over_typed(&own_doc, &joined).unwrap();
+            let looks = |held: &Option<HeldPerson>| held.map(|(live, email, name, _)| (live, email, name));
+            let wanted: Vec<String> = (persons.iter().enumerate())
+                .filter(|(_, (own, theirs))| {
+                    own.is_some_and(|own| own.0) && theirs.is_some() && looks(own) != looks(theirs)
+                })
+                .map(|(n, _)| format!("person:p{n}"))
+                .collect();
+            proptest::prop_assert_eq!(taken.kept_rows, wanted);
+        }
+    }
+
     proptest::proptest! {
         // `tsl_count` reads every text, so any string is a quantity text.
         #[test]
