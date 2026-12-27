@@ -403,9 +403,20 @@ fn a_typed_text_sends_only_its_line() {
 }
 
 #[test]
+fn planted_no_wake_every_edit() {
+    // One process for each test: nothing else reads the variable.
+    unsafe { std::env::set_var("HOLON_PLANT_NO_WAKE", "1") };
+    after_every_edit_the_picture_is_that_of_a_fresh_watch();
+}
+
+#[test]
 fn after_every_edit_the_picture_is_that_of_a_fresh_watch() {
     let steps = proptest::collection::vec(proptest::collection::vec(edit(), 1..4), 1..8);
-    proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(32))
+    let config = ProptestConfig {
+        max_shrink_iters: 0,
+        ..ProptestConfig::with_cases(32)
+    };
+    proptest::test_runner::TestRunner::new(config)
         .run(&(0..12usize, steps), |(lines, steps)| {
             run(async {
                 let mut page = Page::with_lines(lines).await;
@@ -424,4 +435,150 @@ fn after_every_edit_the_picture_is_that_of_a_fresh_watch() {
             })
         })
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The watch does not come to `fresh` within 3 s.
+async fn is_stale(watch: &mut Watch, fresh: &Picture) -> bool {
+    let started = Instant::now();
+    while watch.picture() != *fresh && started.elapsed() < Duration::from_secs(3) {
+        if let Ok(event) = tokio::time::timeout(QUIET, watch.handle.recv()).await {
+            watch.ui.apply_event(event.expect("the watch goes on"));
+        }
+    }
+    watch.picture() != *fresh
+}
+
+/// For one kind of edit after a drawn setup: did a fresh picture change, did
+/// its drawing change, and is the watch that was open still wrong after 3 s.
+async fn one_edit(lines: usize, setup: Vec<Edit>, edits: Vec<Edit>) -> (bool, bool, bool) {
+    let mut page = Page::with_lines(lines).await;
+    for edit in &setup {
+        let statements = page.statements(edit);
+        page.write(statements).await;
+    }
+    let mut watch = page.watch().await;
+    let before = page.fresh_picture().await;
+    assert!(
+        !is_stale(&mut watch, &before).await,
+        "wrong before the edit"
+    );
+    for edit in &edits {
+        let statements = page.statements(edit);
+        page.write(statements).await;
+    }
+    let after = page.fresh_picture().await;
+    let stale = is_stale(&mut watch, &after).await;
+    (after != before, after.0 != before.0, stale)
+}
+
+fn table(name: &str, part: usize) {
+    use proptest::strategy::ValueTree;
+    const QUERY: Edit = Edit::Query(Some("SELECT * FROM block WHERE parent_id = 'block:page'"));
+    const OTHER: Edit = Edit::Query(Some(
+        "SELECT * FROM block WHERE parent_id = 'block:other-page'",
+    ));
+    const LIST: Edit = Edit::Render(Some("list(#{item_template: render_entity()})"));
+    const TEXT: Edit = Edit::Render(Some("text(col(\"content\"))"));
+    let line = |text: &str| vec![Edit::LineText(0, text.to_string())];
+    let own = |text: &str| vec![Edit::PageText(text.to_string())];
+    // Name, last edits of the setup, the edits.
+    let kinds: Vec<(&str, Vec<Edit>, Vec<Edit>)> = vec![
+        ("line: plain text", vec![], line("typed")),
+        ("line: task word in the text", vec![], line("TODO typed")),
+        ("line: tag in the text", vec![], line("typed #tag")),
+        ("line: link", vec![], line("see [[Other]] now")),
+        ("line: becomes a picture", vec![], line("![](other.png)")),
+        (
+            "line: task word",
+            vec![],
+            vec![Edit::TaskWord(0, Some("TODO"))],
+        ),
+        ("line: tag", vec![], vec![Edit::Tag(0)]),
+        ("line: new", vec![], vec![Edit::AddLine("new".to_string())]),
+        ("line: deleted", vec![], vec![Edit::DeleteLine(0)]),
+        ("line: moved out", vec![], vec![Edit::MoveOut(0)]),
+        ("line: moved in", vec![Edit::MoveOut(0)], vec![Edit::MoveIn]),
+        ("page: plain text", vec![], own("typed")),
+        ("page: becomes a picture", vec![], own("![](other.png)")),
+        ("query: comes", vec![Edit::Query(None)], vec![QUERY]),
+        ("query: changes", vec![QUERY], vec![OTHER]),
+        ("query: goes", vec![QUERY], vec![Edit::Query(None)]),
+        ("render: comes", vec![Edit::Render(None)], vec![LIST]),
+        ("render: changes", vec![LIST], vec![TEXT]),
+        ("render: goes", vec![LIST], vec![Edit::Render(None)]),
+        (
+            "render with query: comes",
+            vec![QUERY, Edit::Render(None)],
+            vec![LIST],
+        ),
+        ("render with query: changes", vec![QUERY, LIST], vec![TEXT]),
+        (
+            "focus: leaves",
+            vec![Edit::FocusPage(true)],
+            vec![Edit::FocusPage(false)],
+        ),
+        (
+            "focus: comes",
+            vec![Edit::FocusPage(false)],
+            vec![Edit::FocusPage(true)],
+        ),
+    ];
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let setups = proptest::collection::vec(edit(), 0..4);
+    run(async {
+        for (kind, last, edits) in kinds.into_iter().skip(part).step_by(2) {
+            let cases = (0..6).map(|i| {
+                let mut setup = if i == 0 {
+                    Vec::new()
+                } else {
+                    setups
+                        .new_tree(&mut runner)
+                        .expect("draw a setup")
+                        .current()
+                };
+                setup.extend(last.clone());
+                // The setup can delete three lines and move one out.
+                tokio::spawn(one_edit(6 + i, setup, edits.clone()))
+            });
+            let cases: Vec<_> = cases.collect();
+            let mut counts = [0; 3];
+            for case in cases {
+                let (picture, drawing, stale) = case.await.expect("a case ends");
+                for (count, hit) in counts.iter_mut().zip([picture, drawing, stale]) {
+                    *count += usize::from(hit);
+                }
+            }
+            println!(
+                "[wake]\t{name}\t{kind}\tcases 6\tpicture changed {}\tdrawing changed \
+                 {}\tstale {}",
+                counts[0], counts[1], counts[2]
+            );
+        }
+        Ok(())
+    })
+    .expect("the table is complete");
+}
+
+#[test]
+fn table_as_it_is_0() {
+    table("as it is", 0);
+}
+
+#[test]
+fn table_no_wake_0() {
+    // One process for each test: nothing else reads the variable.
+    unsafe { std::env::set_var("HOLON_PLANT_NO_WAKE", "1") };
+    table("no wake", 0);
+}
+
+#[test]
+fn table_as_it_is_1() {
+    table("as it is", 1);
+}
+
+#[test]
+fn table_no_wake_1() {
+    // One process for each test: nothing else reads the variable.
+    unsafe { std::env::set_var("HOLON_PLANT_NO_WAKE", "1") };
+    table("no wake", 1);
 }

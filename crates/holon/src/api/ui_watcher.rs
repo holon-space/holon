@@ -271,6 +271,9 @@ fn merge_triggers(
     let struct_handle = tokio::spawn(async move {
         tokio::pin!(struct_stream);
         while let Some(_batch) = struct_stream.next().await {
+            if std::env::var_os("HOLON_PLANT_NO_WAKE").is_some() {
+                continue;
+            }
             if tx_struct
                 .send(RenderTrigger::StructuralChange)
                 .await
