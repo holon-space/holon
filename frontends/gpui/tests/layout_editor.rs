@@ -338,26 +338,25 @@ mod windowed_caret {
         );
     }
 
-    /// Clicking past the end of the line (in the block's whitespace to the
-    /// right of the glyphs) is a disclosed degradation: `index_for_position`
-    /// returns `Err`, so we fall back to plain `set_focus` (caret defaults to
-    /// end-of-text on mount) rather than fabricating an offset.
+    /// A click behind the glyphs, in the block's whitespace to their right,
+    /// puts the caret at the end of that line.
     #[gpui::test]
-    fn click_past_line_end_falls_back_to_plain_focus(cx: &mut TestAppContext) {
+    fn click_past_line_end_seeds_the_end_of_the_line(cx: &mut TestAppContext) {
         let block = "block:caret-pastend";
-        let vm = rendered_text_vm(block, "hi", &[]);
+        let line = "hi";
+        let vm = rendered_text_vm(block, line, &[]);
         let (services, bounds, vcx) = mount(cx, vm);
 
         click(vcx, past_line_end(&bounds));
         assert_eq!(
             caret_offset(&services),
-            None,
-            "a click past the glyphs must NOT arm a caret seed (fall back to end-of-text)"
+            Some(line.len()),
+            "a click past the glyphs should seed the caret behind the last one"
         );
         assert_eq!(
             services.focused_block(),
             Some(EntityUri::from_raw(block)),
-            "the block should still take focus even when the caret defaults to end"
+            "the block should take the focus"
         );
     }
 
