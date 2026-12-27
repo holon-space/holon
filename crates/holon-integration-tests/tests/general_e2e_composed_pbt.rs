@@ -68,7 +68,7 @@ fn general_e2e_composed_pbt() {
 
     let mut config = proptest::test_runner::contextualize_config(Config {
         cases,
-        max_shrink_iters: 200,
+        max_shrink_iters: 0,
         failure_persistence: None,
         ..Config::default()
     });
@@ -83,6 +83,36 @@ fn general_e2e_composed_pbt() {
     config.rng_seed = RngSeed::Fixed(seed);
     eprintln!("keystone seed: {seed}");
 
+    if let Ok(only) = std::env::var("TRIAL_ONLY_EXAMPLE") {
+        let rounds: u32 = std::env::var("TRIAL_ROUNDS").unwrap().parse().unwrap();
+        let (mut green, mut red) = (0, 0);
+        for round in 1..=rounds {
+            for example in keystone_static_examples() {
+                if example.name != only {
+                    continue;
+                }
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    <ComposedSut<WideE2E> as StateMachineTest>::test_sequential(
+                        config.clone(),
+                        example.initial_state,
+                        example.transitions,
+                        None,
+                    )
+                }));
+                let word = if ran.is_ok() {
+                    green += 1;
+                    "green"
+                } else {
+                    red += 1;
+                    "red"
+                };
+                eprintln!("TRIAL round {round} {word}");
+            }
+        }
+        eprintln!("TRIAL TALLY green {green} red {red} of {rounds}");
+        guard.set_green();
+        return;
+    }
     for example in keystone_static_examples() {
         eprintln!("[static example] running {}", example.name);
         <ComposedSut<WideE2E> as StateMachineTest>::test_sequential(
@@ -100,6 +130,10 @@ fn general_e2e_composed_pbt() {
         &strategy,
         &known_reds,
         |(initial_state, transitions, seen_counter)| {
+            eprintln!(
+                "TRIAL DRAWN {}",
+                serde_json::to_string(&transitions).unwrap()
+            );
             <ComposedSut<WideE2E> as StateMachineTest>::test_sequential(
                 config.clone(),
                 initial_state,

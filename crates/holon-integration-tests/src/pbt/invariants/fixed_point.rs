@@ -105,16 +105,26 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = T>,
 {
-    let deadline = Instant::now() + guard;
+    let started = Instant::now();
+    let deadline = started + guard;
     let mut last = first;
+    let mut trace: Vec<String> = Vec::new();
     loop {
         engine_turn().await;
         let owed = owed_now().await;
         let next = sample().await;
+        trace.push(format!("{}ms {owed:?}", started.elapsed().as_millis()));
         if owed.is_empty() && next == last {
+            if started.elapsed() > Duration::from_secs(1) {
+                eprintln!("TRIAL SLOW {what} ok at {}ms, {} turns", started.elapsed().as_millis(), trace.len());
+            }
             return Ok(next);
         }
         if Instant::now() >= deadline {
+            eprintln!("TRIAL GAVE-UP {what} {} turns", trace.len());
+            for line in trace.iter().take(15).chain(trace.iter().rev().take(15).rev()) {
+                eprintln!("TRIAL TURN {line}");
+            }
             return Err(format!(
                 "[{what}] no fixed point within the {guard:?} hang guard: {}",
                 still_changing(&last, &next, &owed)
