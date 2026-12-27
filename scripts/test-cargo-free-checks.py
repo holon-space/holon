@@ -2,11 +2,12 @@
 """Property check of `just cargo-free-checks`, the gate checks that build nothing.
 
 Run: `scripts/python311 scripts/test-cargo-free-checks.py` (CASES=<n> draws n rows, default 2).
-It works in a copy of the files that the real checks below read (the rows COPY_ROWS of scripts/lane-check-map.py and
-the registry), a git repository without jj, whose `cargo` is a stub that records each call. In the copy every check
-of the recipe is a stand-in that prints its own last line, as the gate runs the real ones itself; each run keeps one
-real check, and the functions of the recipe, `check`, scripts/side-by-side.sh and the python picker stay real. A check
-line whose command names no file of the tree has no stand-in and fails this test. The other runs skip the checks that
+It works in a copy of the files that the recipe and the real checks below read (`listed`: the paths that their text
+names and the rows of scripts/lane-check-map.py of the real checks), a git repository without jj, whose `cargo` is a
+stub that records each call. In the copy every check of the recipe is a stand-in that prints its own last line, as the
+gate runs the real ones itself; each run keeps one real check, and the functions of the recipe, `check`,
+scripts/side-by-side.sh and the python picker stay real. A named path that is no file of the tree under test fails
+this test with its name, also in a check line that a stand-in replaces. The other runs skip the checks that
 their one changed thing does not reach, as `just lane-checks` does:
 - the unchanged tree passes the recipe with one PASS line per check but the skipped trigger tests, and calls no cargo
   subcommand but `fmt`; the real feature-map check passes on a made-up feature map world, rendered once in the copy;
@@ -43,8 +44,6 @@ REPO = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("lane_check_map", REPO / "scripts/lane-check-map.py")
 lane_check_map = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lane_check_map)
-# The real checks of the runs below read the files of these rows, and the feature-map check reads the registry.
-COPY_ROWS = ("model-checking-trigger", "archlint-baseline")
 REGISTRY = Path("docs/Testing/KeystoneKnownReds.md")
 COMPANIONS_HEADER = re.compile(r"^\| Key \|.*\| Companions \|$")
 DRIFT = "docs/Architecture/FeatureMap.md has drifted"
@@ -71,6 +70,9 @@ ALWAYS_SKIP = ("def touch_reason(changed_file: Path) -> str:\n",
 RUN_MAIN = 'if __name__ == "__main__":\n'
 DRIFT_PASSES = ("tlc_runner.java = tla_jar = lambda: None\ncheck_generator_inputs = lambda: []\n"
                 "generator = lambda out: None\ncheck_generated = lambda *args: []\n\n")
+# A relative path word of a recipe or script text; the recipe writes below OUTPUT.
+PATH_WORD = re.compile(r"(?<![\w/.$-])(?:\./)?([A-Za-z_][\w.-]*(?:/[\w.][\w.-]*)+)(?![\w/*.-])")
+OUTPUT = "target/"
 TRANSITIONS = "crates/holon-integration-tests/src/pbt/transitions/mod.rs"
 # A feature map world in the shapes that scripts/featuremap.py scans, beside the real registry.
 FEATURE_WORLD = {
@@ -107,9 +109,32 @@ sources_closing: End.
 }
 
 
+def named(text):
+    return {m.group(1) for m in PATH_WORD.finditer(text) if not m.group(1).startswith(OUTPUT)}
+
+
 def listed():
-    """The globs and paths of the files that the real checks of the runs read."""
-    return sorted({g for row in COPY_ROWS for g in lane_check_map.SCOPES[row]} | {str(REGISTRY)})
+    """The globs and paths of the files that the recipe and its real checks read: the paths that the recipe text names
+    outside the check lines that stand-ins replace, and that the scripts it sources and the real checks without a row
+    of scripts/lane-check-map.py name; and the globs of the rows of the real checks. The feature map world replaces
+    its own files."""
+    justfile = (REPO / "justfile").read_text()
+    recipe = subprocess.run(["just", "--show", RECIPE], cwd=REPO, check=True, capture_output=True, text=True).stdout
+    real = (TRIGGER_TESTS, PICKED_CHECK, DRIFT_SCRIPT)
+    checks = check_lines(justfile, recipe)
+    assert set(real) <= {c[1] for c in checks}, f"the real checks {real} are not all checks of the recipe"
+    stood = {name for _, name, _, command in checks if command is not None and name not in real}
+    kept = [line for line in recipe.splitlines() if (m := re.match(r" *check \w+ ([\w-]+) ", line)) is None or m[1] not in stood]
+    paths = {p: "the recipe" for p in named("\n".join(kept))}
+    scripts = re.findall(r"^ *source (\S+)$", recipe, re.M)
+    scripts += [p for _, name, _, command in checks if name in real and name not in lane_check_map.SCOPES for p in named(command)]
+    for script in scripts:
+        assert (REPO / script).is_file(), f"{script}, run by the recipe, is no file of the tree under test"
+        paths |= {p: script for p in named((REPO / script).read_text())}
+    for path, source in sorted(paths.items()):
+        assert (REPO / path).is_file(), f"{path}, named by {source}, is no file of the tree under test"
+    rows = {g for name in real for g in lane_check_map.SCOPES.get(name, ())}
+    return sorted((set(paths) | rows | {"justfile"}) - set(FEATURE_WORLD))
 
 
 def copy_tree(dest, globs):
@@ -191,7 +216,9 @@ def stand_ins(justfile, recipe, real=(), wrong=(), cargo=()):
         if name in real or command is None:
             continue
         paths = [w for w in command.split() if "/" in w and not w.startswith("/")]
-        assert paths and all((REPO / p).is_file() for p in paths), f"no stand-in for {name}: {command} names no file of the tree"
+        assert paths, f"no stand-in for {name}: {command} names no file of the tree"
+        for path in paths:
+            assert (REPO / path).is_file(), f"no stand-in for {name}: {path} is no file of the tree under test"
         stand_in = f"printf '%s\\n' {shlex.quote(WRONG_LAST_LINE if name in wrong else last.split('|')[0].replace('*', '1'))}"
         if name in cargo:
             stand_in = f"sh -c {shlex.quote(f'cargo build; {stand_in}')}"
