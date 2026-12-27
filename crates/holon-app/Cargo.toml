@@ -16,7 +16,7 @@ autotests = false
 # `kill_session`, the crash teardown the tests end a session with, and the
 # boot steps a test makes fail (`wiring::step_failure`). A release build has
 # none.
-crash-injection = ["holon-filesystem/crash-injection"]
+crash-injection = ["holon-filesystem/crash-injection", "holon-loro/crash-injection"]
 
 [dependencies]
 holon.workspace = true

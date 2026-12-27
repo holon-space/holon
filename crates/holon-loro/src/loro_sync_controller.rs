@@ -1984,6 +1984,10 @@ impl LoroProjection {
             if let Err(e) = sink.project(&entity, rows).await {
                 failed.push(format!("typed entity '{entity}': {e:#}"));
             }
+            #[cfg(feature = "crash-injection")]
+            if holon_filesystem::crash_injection::fires("typed_rows_written") {
+                std::process::abort();
+            }
         }
         anyhow::ensure!(
             failed.is_empty(),

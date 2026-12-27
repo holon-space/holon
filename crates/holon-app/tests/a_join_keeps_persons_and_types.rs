@@ -1,7 +1,8 @@
 //! What this device held before it joined another one is on both devices after
 //! it, or stands in the notice: persons, types declared at runtime, their rows.
 //!
-//! Fixed cases, because each boots four real sessions.
+//! The joins are fixed cases, because each boots four real sessions.
+//! `killed_sessions` draws what one device alone does over its sessions.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -543,4 +544,397 @@ fn a_property_removed_in_the_document_leaves_the_database() {
         }
         device.stop().await;
     });
+}
+
+/// One device: what a person changed in an entry stays, however each session
+/// ends. No session changes a line, so no pass over the lines saves the
+/// document.
+#[cfg(all(unix, feature = "crash-injection"))]
+mod killed_sessions {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Two columns and a property that the type does not declare.
+    const FIELDS: [&str; 3] = ["email", "role", "nickname"];
+
+    /// The folder and the edit of [`a_session_that_dies`].
+    const DYING: [&str; 5] = [
+        "HOLON_TEST_DYING_DIR",
+        "HOLON_TEST_DYING_OP",
+        "HOLON_TEST_DYING_ID",
+        "HOLON_TEST_DYING_FIELD",
+        "HOLON_TEST_DYING_TEXT",
+    ];
+    const ABORTED: i32 = 6;
+
+    type Row = BTreeMap<&'static str, String>;
+
+    /// A new text in one field. The first edit of a person creates the entry.
+    #[derive(Debug, Clone, Copy)]
+    struct Edit {
+        person: usize,
+        field: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        Stop,
+        Kill,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Sitting {
+        /// The document cannot be saved while the person makes this edit.
+        unsaved: Option<Edit>,
+        edits: Vec<Edit>,
+        end: End,
+        /// One more session makes this edit. Its process dies in the pass that
+        /// writes the edit to the table, as soon as the table has it.
+        dies_with: Option<Edit>,
+    }
+
+    fn edit() -> impl Strategy<Value = Edit> {
+        (0..2usize, 0..FIELDS.len()).prop_map(|(person, field)| Edit { person, field })
+    }
+
+    fn sittings() -> impl Strategy<Value = Vec<Sitting>> {
+        let end = prop_oneof![1 => Just(End::Stop), 2 => Just(End::Kill)];
+        let edits = proptest::collection::vec(edit(), 1..4);
+        let unsaved = proptest::option::weighted(0.25, edit());
+        let sitting = (unsaved, edits, end, proptest::option::of(edit())).prop_map(
+            |(unsaved, edits, end, dies_with)| Sitting {
+                unsaved,
+                edits,
+                end,
+                dies_with,
+            },
+        );
+        proptest::collection::vec(sitting, 1..4)
+    }
+
+    fn id(person: usize) -> String {
+        format!("person:p{person}")
+    }
+
+    /// The fields of a row that a person wrote, whether the properties are in
+    /// their column or beside the others.
+    fn written(row: &StorageEntity) -> Row {
+        let mut all: BTreeMap<String, String> = BTreeMap::new();
+        for (name, value) in row {
+            match value {
+                Value::Object(inner) if &**name == FieldSchema::OVERFLOW_PROPERTIES => {
+                    for (key, value) in inner {
+                        if let Value::String(text) = value {
+                            all.insert(key.to_string(), text.clone());
+                        }
+                    }
+                }
+                Value::String(json) if &**name == FieldSchema::OVERFLOW_PROPERTIES => {
+                    let inner: BTreeMap<String, serde_json::Value> =
+                        serde_json::from_str(json).expect("the properties are an object");
+                    for (key, value) in inner {
+                        if let Some(text) = value.as_str() {
+                            all.insert(key, text.to_string());
+                        }
+                    }
+                }
+                Value::String(text) => {
+                    all.insert(name.to_string(), text.clone());
+                }
+                _ => {}
+            }
+        }
+        (FIELDS.into_iter())
+            .filter_map(|field| all.remove(field).map(|text| (field, text)))
+            .collect()
+    }
+
+    impl Device {
+        async fn written_in(&self, table: &str) -> BTreeMap<String, Row> {
+            (self.engine.db_handle())
+                .query(&format!("SELECT * FROM {table}"), Default::default())
+                .await
+                .expect("the persons")
+                .iter()
+                .filter_map(|row| match row.get("id") {
+                    Some(Value::String(id)) if id.starts_with("person:p") => {
+                        Some((id.clone(), written(row)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        async fn written_in_the_document(&self) -> BTreeMap<String, Row> {
+            let authority = (self.injector)
+                .resolve_async::<dyn holon_core::TypeWriteAuthority>()
+                .await;
+            let types = (self.injector)
+                .resolve_async::<holon_profiles::TypeRegistry>()
+                .await;
+            let person = types.get("person").expect("the type person");
+            let mut all = BTreeMap::new();
+            for id in [id(0), id(1)] {
+                if let Some(row) = authority.read(&person, &id).await.expect("a read") {
+                    all.insert(id, written(&row));
+                }
+            }
+            all
+        }
+
+        /// The table, the rows of the screen and the document against `wanted`.
+        async fn compare(&self, at: &str, wanted: &BTreeMap<String, Row>, red: &mut Vec<String>) {
+            for table in ["person_raw", "person"] {
+                let mut held = self.written_in(table).await;
+                for _ in 0..100 {
+                    if held == *wanted {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    held = self.written_in(table).await;
+                }
+                if held != *wanted {
+                    red.push(format!("{at}: {table} holds {held:?}, wanted {wanted:?}"));
+                }
+            }
+            let held = self.written_in_the_document().await;
+            if held != *wanted {
+                red.push(format!(
+                    "{at}: the document holds {held:?}, wanted {wanted:?}"
+                ));
+            }
+        }
+
+        async fn write(
+            &self,
+            op: &str,
+            id: &str,
+            field: &str,
+            text: &str,
+        ) -> anyhow::Result<Option<Value>> {
+            let edit = [("field", field.into()), ("value", text.into())];
+            let new = [(field, text.into())];
+            let named = [("id", id.into())];
+            let rest = if op == "create" { &new[..] } else { &edit[..] };
+            self.run("person", op, &[&named, rest].concat()).await
+        }
+
+        async fn make(
+            &self,
+            at: &str,
+            edit: Edit,
+            wanted: &mut BTreeMap<String, Row>,
+            red: &mut Vec<String>,
+        ) {
+            let (id, field) = (id(edit.person), FIELDS[edit.field]);
+            let value = format!("{field} of {at}");
+            let done = self.write(op(wanted, &id), &id, field, &value).await;
+            if let Err(e) = done {
+                red.push(format!("{at}: {edit:?} is refused: {e:#}"));
+            }
+            wanted.entry(id).or_default().insert(field, value);
+        }
+
+        fn says_the_projection_failed(&self) -> bool {
+            (self.bus.current().iter())
+                .any(|c| matches!(c.reason, ConditionKind::SqlProjectionFailed(_)))
+        }
+
+        /// An edit while the document cannot be saved: a notice says so, and
+        /// the rows do not show what is not on disk.
+        async fn make_unsaved(
+            &self,
+            at: &str,
+            edit: Edit,
+            wanted: &mut BTreeMap<String, Row>,
+            red: &mut Vec<String>,
+        ) {
+            let before = wanted.clone();
+            let dir = self.store_dir();
+            let aside = dir.with_extension("aside");
+            std::fs::rename(&dir, &aside).expect("move the document folder away");
+            std::fs::write(&dir, "a file in the way").expect("block the document folder");
+            self.make(at, edit, wanted, red).await;
+            for _ in 0..100 {
+                if self.says_the_projection_failed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !self.says_the_projection_failed() {
+                red.push(format!(
+                    "{at}: no notice says that the document is not saved"
+                ));
+            }
+            let held = self.written_in("person_raw").await;
+            if held != before {
+                red.push(format!("{at}: person_raw shows the unsaved {held:?}"));
+            }
+            std::fs::remove_file(&dir).expect("free the document folder");
+            std::fs::rename(&aside, &dir).expect("move the document folder back");
+        }
+    }
+
+    fn op(wanted: &BTreeMap<String, Row>, id: &str) -> &'static str {
+        if wanted.contains_key(id) {
+            "set_field"
+        } else {
+            "create"
+        }
+    }
+
+    /// Not a check of its own: the session that dies, in its own process.
+    #[test]
+    fn a_session_that_dies() {
+        let Ok(dir) = std::env::var(DYING[0]) else {
+            return;
+        };
+        let [op, id, field, text] = [1, 2, 3, 4].map(|n| std::env::var(DYING[n]).unwrap());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let device = boot(Path::new(&dir)).await;
+            holon_filesystem::crash_injection::arm("typed_rows_written");
+            device
+                .write(&op, &id, &field, &text)
+                .await
+                .expect("a write");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+    }
+
+    fn die_with(dir: &Path, op: &str, id: &str, field: &str, text: &str) {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_join_keeps_persons_and_types::killed_sessions::a_session_that_dies",
+                "--nocapture",
+            ])
+            .env(DYING[0], dir)
+            .envs(DYING[1..].iter().zip([op, id, field, text]))
+            .output()
+            .expect("a process");
+        assert_eq!(
+            out.status.signal(),
+            Some(ABORTED),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Every difference between what the person wrote and what is there.
+    async fn differences(sittings: &[Sitting]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wanted = BTreeMap::new();
+        let mut red = Vec::new();
+        for (n, sitting) in sittings.iter().enumerate() {
+            let device = boot(dir.path()).await;
+            device
+                .compare(&format!("start {n}"), &wanted, &mut red)
+                .await;
+            let at = format!("session {n}");
+            if let Some(edit) = sitting.unsaved {
+                let at = format!("{at}, unsaved edit");
+                device.make_unsaved(&at, edit, &mut wanted, &mut red).await;
+            }
+            for (nth, edit) in sitting.edits.iter().enumerate() {
+                let at = format!("{at}, edit {nth}");
+                device.make(&at, *edit, &mut wanted, &mut red).await;
+            }
+            device.compare(&at, &wanted, &mut red).await;
+            match sitting.end {
+                End::Stop => device.stop().await,
+                End::Kill => {
+                    let killed = holon_app::kill_session(&device.injector).await;
+                    killed.expect("a kill");
+                    drop(device);
+                }
+            }
+            if let Some(edit) = sitting.dies_with {
+                let (id, field) = (id(edit.person), FIELDS[edit.field]);
+                let text = format!("{field} of the dead session {n}");
+                die_with(dir.path(), op(&wanted, &id), &id, field, &text);
+                wanted.entry(id).or_default().insert(field, text);
+            }
+        }
+        let device = boot(dir.path()).await;
+        device.compare("the last start", &wanted, &mut red).await;
+        device.stop().await;
+        red
+    }
+
+    fn sitting(person: usize, field: usize, end: End) -> Sitting {
+        Sitting {
+            unsaved: None,
+            edits: vec![Edit { person, field }],
+            end,
+            dies_with: None,
+        }
+    }
+
+    #[test]
+    fn a_changed_entry_outlives_a_killed_session() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fixed = [
+            // One field is changed before the kill and another one after it.
+            vec![
+                Sitting {
+                    dies_with: Some(Edit {
+                        person: 0,
+                        field: 1,
+                    }),
+                    ..sitting(0, 0, End::Stop)
+                },
+                sitting(0, 0, End::Stop),
+            ],
+            // A new entry and nothing else, and no edit after it.
+            vec![Sitting {
+                dies_with: Some(Edit {
+                    person: 1,
+                    field: 0,
+                }),
+                ..sitting(0, 0, End::Stop)
+            }],
+            // The same after a session that was killed, too.
+            vec![Sitting {
+                dies_with: Some(Edit {
+                    person: 1,
+                    field: 0,
+                }),
+                ..sitting(0, 0, End::Kill)
+            }],
+            // The save fails, and the next edit comes when it works again.
+            vec![Sitting {
+                unsaved: Some(Edit {
+                    person: 0,
+                    field: 0,
+                }),
+                ..sitting(1, 1, End::Kill)
+            }],
+        ];
+        let mut red = Vec::new();
+        for case in &fixed {
+            for difference in runtime.block_on(differences(case)) {
+                red.push(format!("{case:?}\n  {difference}"));
+            }
+        }
+        assert!(red.is_empty(), "{}", red.join("\n"));
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            max_shrink_iters: 8,
+            ..proptest::test_runner::Config::with_cases(8)
+        };
+        let result = proptest::test_runner::TestRunner::new(config).run(&sittings(), |sittings| {
+            let red = runtime.block_on(differences(&sittings));
+            prop_assert!(red.is_empty(), "{}", red.join("\n"));
+            Ok(())
+        });
+        if let Err(red) = result {
+            panic!("{red}");
+        }
+    }
 }
