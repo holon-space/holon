@@ -746,14 +746,19 @@ impl FrontendInjectorExt for Injector {
                             Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => None,
                             Err(e) => return Err(e.to_string()),
                         };
-                        if let Some((_, replaced)) = &owing {
-                            crate::type_admission::drop_replaced_type_tables(
-                                replaced,
-                                authority.as_ref(),
-                                engine.db_handle(),
-                            )
-                            .await?;
-                        }
+                        let views = match &owing {
+                            Some((_, replaced)) => {
+                                let ddl = engine.matview_manager().ddl_mutex();
+                                let _ddl = ddl.lock().await;
+                                crate::type_admission::drop_replaced_type_tables(
+                                    replaced,
+                                    authority.as_ref(),
+                                    engine.db_handle(),
+                                )
+                                .await?
+                            }
+                            None => Vec::new(),
+                        };
                         let declared = crate::type_admission::redeclare_stored_types(
                             &profiles,
                             authority.as_ref(),
@@ -769,9 +774,16 @@ impl FrontendInjectorExt for Injector {
                                 .map_err(|e| format!("filling the typed tables: {e:#}")),
                             None => Ok(()),
                         };
-                        match (declared, paid) {
-                            (Err(a), Err(b)) => Err(format!("{a}\n{b}")),
-                            (a, b) => a.and(b),
+                        let remade =
+                            crate::type_admission::remake_views(&views, engine.db_handle()).await;
+                        let failed: Vec<String> = [declared, paid, remade]
+                            .into_iter()
+                            .filter_map(Result::err)
+                            .collect();
+                        if failed.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(failed.join("\n"))
                         }
                     };
                     match redeclared.await {

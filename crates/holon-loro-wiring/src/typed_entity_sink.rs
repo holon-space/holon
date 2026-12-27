@@ -11,12 +11,16 @@ use async_trait::async_trait;
 use fluxdi::Shared;
 use holon::core::SqlOperationProvider;
 use holon::storage::turso::DbHandle;
+use holon_api::CHANGE_ORIGIN_COLUMN;
 use holon_api::EntityName;
+use holon_api::FieldSchema;
 use holon_api::StorageEntity;
+use holon_api::TypeDefinition;
 use holon_api::Value;
 use holon_core::BatchOp;
 use holon_core::EventOrigin;
 use holon_core::OriginTaggedWrites;
+use holon_core::type_write_rule::WriteSchema;
 use holon_loro::loro_entity_operations::TypedEntitySink;
 use holon_profiles::TypeRegistry;
 use holon_turso::turso_adapter::TursoAdapter;
@@ -40,11 +44,83 @@ impl SqlTypedEntitySink {
         }
     }
 
-    fn type_of(&self, entity: &EntityName) -> Option<holon_api::TypeDefinition> {
+    fn type_of(&self, entity: &EntityName) -> Option<TypeDefinition> {
         self.registry
             .all()
             .into_iter()
             .find(|t| &EntityName::new(t.name.as_str()) == entity)
+    }
+}
+
+/// Makes `fields` name everything the `held` row has beyond the document's row:
+/// an SQL `update` keeps each column and property that it does not name.
+fn clear_absent(
+    type_def: &TypeDefinition,
+    held: &StorageEntity,
+    fields: &mut StorageEntity,
+) -> Result<()> {
+    let stamped = WriteSchema::from_type_def(type_def)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .stamps_timestamps();
+    for field in type_def.persistent_fields() {
+        let name = field.name.as_str();
+        let of_the_database = field.primary_key
+            || name == CHANGE_ORIGIN_COLUMN
+            || name == FieldSchema::OVERFLOW_PROPERTIES
+            || name == FieldSchema::OVERFLOW_PROPERTY_KINDS
+            || (stamped && matches!(name, "created_at" | "updated_at"));
+        if of_the_database || fields.contains_key(name) {
+            continue;
+        }
+        match unset_value(field) {
+            Some(unset) => {
+                fields.insert(name.into(), unset);
+            }
+            None => tracing::warn!(
+                "[SqlTypedEntitySink] the document has no '{name}' for a row of '{}'; the \
+                 database keeps what it holds",
+                type_def.name
+            ),
+        }
+    }
+    let properties = match held.get(FieldSchema::OVERFLOW_PROPERTIES) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::String(json)) if json.is_empty() => return Ok(()),
+        Some(Value::String(json)) => {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
+                .context("the properties column is no JSON object")?
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        }
+        Some(Value::Object(properties)) => properties.keys().cloned().collect(),
+        Some(other) => anyhow::bail!("the properties column holds {other:?}"),
+    };
+    for key in properties {
+        fields.entry(key.into()).or_insert(Value::REMOVED);
+    }
+    Ok(())
+}
+
+/// What a new row has in a column that nobody wrote. `None` when only the
+/// database can tell (a computed default) or the column must have a value.
+fn unset_value(field: &FieldSchema) -> Option<Value> {
+    let Some(default) = field.default_value.as_deref().map(str::trim) else {
+        return field.nullable.then_some(Value::Null);
+    };
+    if let Some(text) = default
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        return Some(Value::String(text.replace("''", "'")));
+    }
+    if default.eq_ignore_ascii_case("null") {
+        return Some(Value::Null);
+    }
+    match (default.parse(), default.parse::<f64>()) {
+        (Ok(whole), _) => Some(Value::Integer(whole)),
+        (_, Ok(real)) if real.is_finite() => Some(Value::Float(real)),
+        _ => None,
     }
 }
 
@@ -65,29 +141,33 @@ impl TypedEntitySink for SqlTypedEntitySink {
         let provider =
             SqlOperationProvider::for_type(self.db.clone(), &type_def, self.clock.clone())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let exists_sql = format!(
-            "SELECT id FROM {} WHERE id = $id",
+        let held_sql = format!(
+            "SELECT * FROM {} WHERE id = $id",
             TursoAdapter::raw_table_name(&type_def)
         );
         let mut ops = Vec::with_capacity(rows.len());
         for (id, row) in rows {
-            let held = !self
+            let held = self
                 .db
                 .query(
-                    &exists_sql,
+                    &held_sql,
                     HashMap::from([("id".to_string(), Value::String(id.clone()))]),
                 )
                 .await
                 .with_context(|| format!("reading the Turso row of '{id}'"))?
-                .is_empty();
-            let (op, params) = match row {
-                Some(fields) if held => ("update", fields),
-                Some(fields) => ("create", fields),
-                None if held => (
+                .pop();
+            let (op, params) = match (row, held) {
+                (Some(mut fields), Some(held)) => {
+                    clear_absent(&type_def, &held, &mut fields)
+                        .with_context(|| format!("replacing the Turso row of '{id}'"))?;
+                    ("update", fields)
+                }
+                (Some(fields), None) => ("create", fields),
+                (None, Some(_)) => (
                     "purge",
                     StorageEntity::from([("id".into(), Value::String(id.clone()))]),
                 ),
-                None => continue,
+                (None, None) => continue,
             };
             ops.push(BatchOp::data(op, params));
         }

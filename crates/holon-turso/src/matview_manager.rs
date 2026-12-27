@@ -394,7 +394,7 @@ fn sql_references_identifier(sql: &str, name: &str) -> bool {
 /// must clear them first and let the owning schema modules rebuild them on
 /// their normal pass. See
 /// `schema_modules::migrate_junction_dropping_target_fk`.
-pub(crate) async fn drop_dependent_views(db_handle: &DbHandle, view_name: &str) -> Result<()> {
+pub async fn drop_dependent_views(db_handle: &DbHandle, view_name: &str) -> Result<()> {
     let rows = db_handle
         .query(
             "SELECT name, sql FROM sqlite_master WHERE type='view'",
@@ -417,7 +417,7 @@ pub(crate) async fn drop_dependent_views(db_handle: &DbHandle, view_name: &str) 
         );
         Box::pin(drop_dependent_views(db_handle, name)).await?;
         db_handle
-            .execute_ddl(&format!("DROP VIEW IF EXISTS {name}"))
+            .execute_ddl(&format!("DROP VIEW IF EXISTS \"{name}\""))
             .await?;
         cleanup_orphaned_dbsp_state(db_handle, name).await?;
     }

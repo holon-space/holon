@@ -894,7 +894,7 @@ pub fn take_over_typed(own: &LoroDocument, joined: &LoroDocument) -> anyhow::Res
                     taken.types.push(name);
                 }
                 Some(ValueOrContainer::Value(LoroValue::String(theirs)))
-                    if same_definition(&theirs, &json) => {}
+                    if same_definition(&name, &theirs, &json) => {}
                 Some(_) => taken.replaced_types.push(name),
             }
         }
@@ -940,13 +940,21 @@ fn declarations(doc: &LoroDoc) -> anyhow::Result<Vec<(String, String)>> {
     Ok(declared)
 }
 
-/// Another version of Holon can write the same definition as another text.
-fn same_definition(a: &str, b: &str) -> bool {
-    let normal = |json: &str| {
-        let definition: TypeDefinition = serde_json::from_str(json).ok()?;
-        serde_json::to_value(definition).ok()
-    };
-    a == b || normal(a).is_some_and(|a| Some(a) == normal(b))
+/// Another version of Holon can write the same definition as another text. A
+/// text that does not parse is another definition, and the log says why.
+fn same_definition(name: &str, a: &str, b: &str) -> bool {
+    let normal =
+        |json: &str| serde_json::from_str::<TypeDefinition>(json).and_then(serde_json::to_value);
+    if a == b {
+        return true;
+    }
+    match (normal(a), normal(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!("a stored definition of the type '{name}' does not parse: {e}");
+            false
+        }
+    }
 }
 
 fn stored_rows(doc: &LoroDoc) -> anyhow::Result<Vec<OwnRow>> {

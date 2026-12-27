@@ -48,6 +48,7 @@ use holon_core::Result;
 use holon_core::TypeWriteAuthority;
 use holon_core::storage::types::StorageEntity;
 use holon_profiles::TypeRegistry;
+use holon_turso::matview_manager::drop_dependent_views;
 use holon_turso::turso_adapter::TursoAdapter;
 use holon_turso::turso_adapter::TursoArtifacts;
 
@@ -193,15 +194,18 @@ async fn declare_admitted(
 }
 
 /// Drops the tables of the types in `replaced`, which a join gave another
-/// definition. Their rows are in the archive of the join.
+/// definition, with every view over them. Their rows are in the archive of the
+/// join. Returns the SQL of each view that stood before, by name and in the
+/// order of creation, for [`remake_views`].
 pub async fn drop_replaced_type_tables(
     replaced: &[String],
     authority: &dyn holon_core::TypeWriteAuthority,
     db_handle: &holon::storage::turso::DbHandle,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Vec<(String, String)>, String> {
     if replaced.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let standing = stored_views(db_handle).await?;
     let stored = authority
         .stored_definitions()
         .await
@@ -212,9 +216,53 @@ pub async fn drop_replaced_type_tables(
             matview: TursoAdapter::matview_name(type_def),
             prql_stdlib_entries: Vec::new(),
         };
+        let replacing = |e| format!("replacing the table of '{}': {e}", type_def.name);
+        drop_dependent_views(db_handle, &artifacts.raw_table)
+            .await
+            .map_err(|e| replacing(e.to_string()))?;
         TursoAdapter::teardown(&artifacts, db_handle)
             .await
-            .map_err(|e| format!("replacing the table of '{}': {e}", type_def.name))?;
+            .map_err(|e| replacing(e.to_string()))?;
+    }
+    Ok(standing)
+}
+
+async fn stored_views(
+    db_handle: &holon::storage::turso::DbHandle,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let sql = "SELECT name, sql FROM sqlite_master WHERE type = 'view' ORDER BY rowid";
+    let rows = db_handle
+        .query(sql, Default::default())
+        .await
+        .map_err(|e| format!("reading the stored views failed: {e}"))?;
+    let text = |row: &StorageEntity, column: &str| {
+        (row.get(column)
+            .and_then(|v| v.as_string())
+            .map(str::to_string))
+        .ok_or_else(|| format!("a stored view has no {column}"))
+    };
+    rows.iter()
+        .map(|row| Ok((text(row, "name")?, text(row, "sql")?)))
+        .collect()
+}
+
+/// Makes each view of `standing` again that is gone. One that does not fit the
+/// new definition of its type stays away: its query reports that when it opens.
+pub async fn remake_views(
+    standing: &[(String, String)],
+    db_handle: &holon::storage::turso::DbHandle,
+) -> std::result::Result<(), String> {
+    if standing.is_empty() {
+        return Ok(());
+    }
+    let held = stored_views(db_handle).await?;
+    for (name, sql) in standing {
+        if held.iter().any(|(standing, _)| standing == name) {
+            continue;
+        }
+        if let Err(e) = db_handle.execute_ddl(sql).await {
+            tracing::warn!("[remake_views] '{name}' does not fit the joined types: {e}");
+        }
     }
     Ok(())
 }
