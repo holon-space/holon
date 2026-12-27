@@ -1,3 +1,5 @@
+-- Reads block_raw and not `block`: a change of a list there can compute every line
+-- below again, though no list is a column here.
 WITH RECURSIVE paths AS (
     -- Base case: root blocks (those whose parent is the no-parent sentinel, not another block)
     SELECT
@@ -17,8 +19,9 @@ WITH RECURSIVE paths AS (
         write_seq,
         '/' || id as path,
         id as root_id
-    FROM block
+    FROM block_raw
     WHERE parent_id LIKE 'sentinel:%'
+      AND id != 'sentinel:no_parent'
 
     UNION ALL
 
@@ -40,7 +43,7 @@ WITH RECURSIVE paths AS (
         b.write_seq,
         p.path || '/' || b.id as path,
         p.root_id
-    FROM block b
+    FROM block_raw b
     INNER JOIN paths p ON b.parent_id = p.id
 )
 SELECT * FROM paths

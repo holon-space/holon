@@ -458,7 +458,7 @@ impl SchemaModule for BlockSchemaModule {
 }
 
 /// All columns of `block_raw`, projected verbatim into the `block` matview so
-/// downstream readers (block_with_path, block_requirement_edges, GQL/PRQL
+/// downstream readers (block_requirement_edges, GQL/PRQL
 /// watch_view_*) see the same row shape they always did.
 ///
 /// Derived from the ONE schema declaration (`holon_api::schema::BLOCK`); the
@@ -774,7 +774,7 @@ impl SchemaModule for BlockHierarchySchemaModule {
     }
 
     fn requires(&self) -> Vec<Resource> {
-        vec![Resource::schema("block")]
+        vec![Resource::schema("block_raw")]
     }
 
     async fn ensure_schema(&self, db_handle: &DbHandle) -> Result<Vec<TableChange>> {

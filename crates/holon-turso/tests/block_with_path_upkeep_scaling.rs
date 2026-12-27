@@ -1,6 +1,6 @@
-//! One block insert, maintained through the production chain `block_raw` ->
-//! the per-junction `*_agg` views -> `block` -> `block_with_path`, costs about
-//! the same in a vault eight times larger.
+//! One block insert, maintained through the views over `block_raw` (`block`
+//! with the views below it, and `block_with_path`), costs about the same in a
+//! vault eight times larger.
 //!
 //! The oracle is the engine's VM step count, maintenance of every view
 //! included. It is deterministic, so the property holds under any load and can
