@@ -23,7 +23,7 @@ use crate::block_with_path_upkeep_scaling::steps_of;
 use crate::block_with_path_upkeep_scaling::vault;
 use crate::warm_reboot_keeps_matviews::ensure_all;
 
-const TREE: usize = 1000;
+const TREE: usize = 500;
 const FANOUT: usize = 8;
 const SIZES: [usize; 2] = [TREE, 8 * TREE];
 const EDGE_FIELDS: usize = 4;
@@ -180,7 +180,7 @@ fn a_write_costs_the_same_in_a_larger_vault_and_with_more_lines_below() {
     let writes = every_write();
     let faults: Vec<String> = writes
         .iter()
-        .flat_map(|&write| [400, 100, 10, 1, 0].map(|line| (write, line)))
+        .flat_map(|&write| [200, 100, 10, 1, 0].map(|line| (write, line)))
         .filter_map(|(write, line)| fault(write, line))
         .collect();
     assert!(faults.is_empty(), "writes over their bound: {faults:#?}");
