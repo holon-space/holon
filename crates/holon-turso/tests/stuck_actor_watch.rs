@@ -343,7 +343,7 @@ fn a_view_build_past_the_bound_is_disclosed_and_named_with_its_age() {
             let bus = Arc::new(ConditionBus::new());
             let handle = open(&rt, &bus, Duration::from_millis(100));
             let create_late = "CREATE TABLE late (id TEXT PRIMARY KEY)";
-            let building = rt.block_on(async {
+            rt.block_on(async {
                 for sql in [
                     "CREATE TABLE seed (id TEXT PRIMARY KEY)",
                     "INSERT INTO seed VALUES ('row')",
@@ -353,21 +353,29 @@ fn a_view_build_past_the_bound_is_disclosed_and_named_with_its_age() {
                 if !waits_for_a_table {
                     handle.execute_ddl(create_late).await.expect("create late");
                 }
-                let building = tokio::spawn(create_view(
-                    handle.clone(),
-                    request,
-                    VIEW,
-                    "SELECT held_echo(id) AS id FROM seed UNION ALL SELECT id FROM late".into(),
-                ));
-                if waits_for_a_table {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    let provider = handle.clone();
-                    tokio::spawn(async move { provider.execute_ddl(create_late).await });
-                }
-                building
+                // Its report can still stand when the build begins.
+                run_until(&handle, || std::thread::sleep(Duration::from_millis(300))).await;
             });
+            let building = rt.spawn(create_view(
+                handle.clone(),
+                request,
+                VIEW,
+                "SELECT held_echo(id) AS id FROM seed UNION ALL SELECT id FROM late".into(),
+            ));
+            if waits_for_a_table {
+                std::thread::sleep(Duration::from_millis(100));
+                let provider = handle.clone();
+                rt.spawn(async move { provider.execute_ddl(create_late).await });
+            }
 
-            let report = wait_for_stuck(&bus, Duration::from_secs(10)).report;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let report = loop {
+                let report = wait_for_stuck(&bus, Duration::from_secs(10)).report;
+                if report.contains(VIEW) || Instant::now() >= deadline {
+                    break report;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
             std::thread::sleep(Duration::from_secs(1));
             let running = holon_turso::running_commands();
             RELEASED.store(true, Ordering::SeqCst);
