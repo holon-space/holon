@@ -125,7 +125,8 @@ pub enum Expect {
     Refused { foreign: PageStep, redo: bool },
     /// As [`Expect::ThereAndBack`] for the steps that write. A line is counted
     /// modulo the lines that are there; a refused step leaves the page as it is
-    /// and no undo step; a step that has no undo is not taken.
+    /// and no undo step; a step that has no undo is not taken. An outdent of a
+    /// page out of a line that is no page comes last: its undo is refused.
     WalksBack,
     /// As [`Expect::ThereAndBack`]; between the last step and its undo, a join
     /// of this line is refused with [`JoinRefused`], writes nothing and leaves
@@ -720,16 +721,50 @@ pub fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(
     }
 }
 
+/// The undo of an outdent that takes the page `line` out of a line that is no
+/// page is refused with this cause, because no move may put a page there. The
+/// page stays outdented.
+async fn outdent_of_a_page_stays(
+    engine: &BackendEngine,
+    page: &Page,
+    read: &impl AsyncFn() -> Page,
+    line: &EntityUri,
+) -> Result<(), TestCaseError> {
+    let at = page[0].iter().position(|other| other.id == *line);
+    let outdent = PageStep::Op {
+        line: at.expect("the page") - 1,
+        name: "outdent",
+    };
+    let taken = take(engine, page, &outdent, OpOrigin::User).await;
+    taken.unwrap_or_else(|e| panic!("the outdent of a page: {e:#}"));
+    let after = read().await;
+    prop_assert!(!differences(page, &after).is_empty(), "the outdent");
+    let outcome = engine.undo().await;
+    same(
+        &after,
+        &read().await,
+        format!("undo of the outdent of a page answered {outcome:?}"),
+    )?;
+    prop_assert!(
+        matches!(&outcome, Ok(UndoOutcome::StaleDropped { reason })
+            if reason.contains("refusing to reparent page block")),
+        "undo of the outdent of a page answered {outcome:?}"
+    );
+    Ok(())
+}
+
 /// Takes `steps` as [`Expect::WalksBack`] says. Gives the steps that wrote and
-/// adds the page after each to `pages`.
+/// the page whose outdent comes last, and adds the page after each step to
+/// `pages`.
 async fn walk(
     engine: &BackendEngine,
     pages: &mut Vec<Page>,
     read: &impl AsyncFn() -> Page,
     steps: &[PageStep],
     counts: &Counts,
-) -> Result<Vec<PageStep>, TestCaseError> {
+) -> Result<(Vec<PageStep>, Option<EntityUri>), TestCaseError> {
     let mut taken: Vec<PageStep> = Vec::new();
+    let mut outdented = None;
     let mut typed_in = None;
     for step in steps {
         let page = pages.last().expect("a page");
@@ -796,6 +831,16 @@ async fn walk(
             counts.add(makes_a_task(&step));
             continue;
         }
+        if name == "outdent" {
+            let [root, line] = [&page[0][0], &page[0][*step.line() + 1]];
+            // To the top no page can go: there the outdent itself is refused.
+            let goes = root.parent_id != EntityUri::no_parent();
+            if goes && line.is_page() && line.parent_id == root.id {
+                counts.add("outdent of a page out of a line: its undo is refused".into());
+                outdented = Some(line.id.clone());
+                continue;
+            }
+        }
         // Two texts written into one line in a row can be one undo step.
         let typed = (name == "content").then(|| line.clone());
         if typed.is_some() && typed == typed_in {
@@ -836,7 +881,7 @@ async fn walk(
         taken.push(step);
         pages.push(after);
     }
-    Ok(taken)
+    Ok((taken, outdented))
 }
 
 /// Runs `case` on a new page below `above`. `number` is new for each case of an
@@ -851,7 +896,7 @@ pub async fn undo_gives_the_page_back(
 ) -> Result<(), TestCaseError> {
     let root = EntityUri::block(&format!("page{number}"));
     let mut pages = vec![write_page(engine, above, &root, &case.lines, &read).await];
-    let steps = if let Expect::WalksBack = case.expect {
+    let (steps, outdented) = if let Expect::WalksBack = case.expect {
         walk(
             engine,
             &mut pages,
@@ -873,7 +918,7 @@ pub async fn undo_gives_the_page_back(
             wrote_the_texts(step, page, &after)?;
             pages.push(after);
         }
-        case.steps.clone()
+        (case.steps.clone(), None)
     };
     let last = pages.last().expect("a page");
     match &case.expect {
@@ -1012,7 +1057,13 @@ pub async fn undo_gives_the_page_back(
             count_step(counts, step, &pages[k][0], &pages[k + 1][0]);
         }
     }
-    undo_all("after the redo").await
+    undo_all("after the redo").await?;
+    match outdented {
+        Some(line) => {
+            outdent_of_a_page_stays(engine, &pages[0], &async || read(&root).await, &line).await
+        }
+        None => Ok(()),
+    }
 }
 
 fn agent() -> OpOrigin {
@@ -1349,7 +1400,18 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                 ..plain("print(1)")
             };
             let op = |line, name| PageStep::Op { line, name };
+            let [.., (_, a_page)] = other_kinds();
             vec![
+                case(
+                    "the outdent of a page out of a line, between two steps",
+                    vec![plain("one"), a_page],
+                    vec![
+                        write(0, "content", "typed".into()),
+                        op(1, "outdent"),
+                        op(0, "cycle_task_state"),
+                    ],
+                    WalksBack,
+                ),
                 case(
                     "a new line inside a line",
                     vec![plain("one")],
