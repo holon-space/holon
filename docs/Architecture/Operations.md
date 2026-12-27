@@ -382,7 +382,7 @@ emit:
 #+END_SRC
 ```
 
-This is a single-block `holon_rule`: it has no sibling query, and `holon_rule_watcher.rs` runs it. The watcher reads `today` from the `clock` table, at boot and at each day rollover. It checks that the page does not exist, then creates a page block named after the day under `block:journals`. The block id is derived from the page path (`PageId::for_path`), so a second firing or a firing on another replica gives the same block. The `BlockFeed` (`LiveData<Block>`) then notifies `FileSyncController`, which writes the page's org file.
+This is a single-block `holon_rule`: it has no sibling query, and `holon_rule_watcher.rs` runs it. The watcher reads `today` from the `clock` table, at boot and at each day rollover. It checks that the page does not exist, then creates a page block named after the day under `block:journals`. The block id is derived from the page path (`PageId::for_path`), so a second firing or a firing on another replica gives the same block. The view of the blocks reports the page, and [file sync](Sync.md#file-sync) writes its org file.
 
 #### Security & Sync Model
 

@@ -204,9 +204,15 @@ Org has no escape for any of these parts. When the renderer writes a headline
 that reads back with another keyword, cookie, title or tag set than the block
 holds (`TODO buy milk` stored as text with no task state, `[#A] plan` with no
 priority, a title `:t:` with no tags), the render records a loss, and
-write-back raises `WritebackLossy` for that file
+the file sync raises the notice `NotInFormat` for that page
 (`models.rs`, `check_block_reads_back`). The keywords are the ones the file
 declares in `#+TODO:`, else the defaults.
+
+A render loss names the block, the property or block field, the exact stored
+value and what the file does with it (`RenderLoss`, `LossKind` in
+`crates/holon-api/src/file_render.rs`). A write raises no `NotInFormat` for
+the kinds that `LossKind::told_by_a_write` answers with false, such as a
+number property. An edit through MCP passes such a loss too.
 
 ### Emphasis borders
 
@@ -340,12 +346,15 @@ Inline marks see the text as the file holds it: a mark (a link, bold) may span
 an escaped line and reads back with the same offsets and the same link target.
 
 The renderer compares what it wrote with what the parser reads back, content
-and inline marks included, and records a loss (`WritebackLossy`) for text the
+and inline marks included, and records a loss (`NotInFormat`) for text the
 file cannot hold: a title with leading or trailing blanks, a carriage return,
 blank lines at the start or end of the text, a trailing line break, a body
 line the parser takes as a child block (`[[file:x.png]]`), a mark org cannot
 place (a link across a list item line). A render the parser would refuse (a title that
 starts with `[#1]`) is not written at all, and the file keeps its old bytes.
+Spaces and tabs at the ends of the title line, and blank lines at the ends of
+the body, are no loss: the file is written without them, and the block keeps
+them.
 
 `:PROPERTIES:`, `:END:` and `-----` lines in block text read back as text, and
 the last line of a file keeps its trailing blanks.

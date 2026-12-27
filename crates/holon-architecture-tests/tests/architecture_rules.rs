@@ -129,8 +129,8 @@ fn petri_workflow_depends_on_no_holon_crate() {
 
 /// `holon-frontend` must never depend on `holon-loro` (D172.a, F1a layering).
 ///
-/// The read model's port lives in `holon-api`, which already owns `LiveData`,
-/// `group_by` and `home_by`; `holon-loro` implements it and `holon-app` wires
+/// The read model's port lives in `holon-api`, which already owns `LiveData`
+/// and `group_by`; `holon-loro` implements it and `holon-app` wires
 /// it. A frontend that reached for the producer directly would bind the UI to
 /// one storage backend and make the SqlOnly producer (F3) unimplementable —
 /// and it would do so invisibly, because the code would compile and work in
@@ -622,6 +622,27 @@ fn latency_target_is_suppressed_by_every_filter_builder() {
 /// Calls of `WriteTxn::doc()`, which runs under the held write guard. Pinned
 /// per file, so a `txn.doc()` anywhere else still counts as an escape.
 const WRITE_TXN_DOC_SITES: &[(&str, usize)] = &[
+    // The file sync hands the locked document to its reader.
+    ("crates/holon-file-sync-ports/src/loro_store/mod.rs", 1),
+    // A scratch document that proves a change.
+    ("crates/holon-file-sync-ports/src/loro_store/proof.rs", 1),
+    (
+        "crates/holon-file-sync-ports/tests/loro_store/a_line_moves_between_two_documents.rs",
+        12,
+    ),
+    (
+        "crates/holon-file-sync-ports/tests/loro_store/how_long_the_store_takes.rs",
+        1,
+    ),
+    ("crates/holon-file-sync-ports/tests/loro_store/setup.rs", 1),
+    (
+        "crates/holon-file-sync-ports/tests/loro_store/the_port_tells_only_what_the_store_holds.rs",
+        1,
+    ),
+    (
+        "crates/holon-file-sync-ports/tests/loro_store/two_devices_edit_one_store.rs",
+        2,
+    ),
     ("crates/holon-loro/src/loro_share_backend.rs", 5),
     // The batch that brings a share's lines home: the mount's place, and the
     // mount's delete.
@@ -659,6 +680,20 @@ const UNRELATED_DOC_ACCESSOR_SITES: &[(&str, usize, &str)] = &[
 
 /// The blessed `LoroDocument::doc()` escapes, per file.
 const DOC_ESCAPES: &[(&str, usize)] = &[
+    // Only the address is compared, to see that the share is still the loaded
+    // one.
+    ("crates/holon-file-sync-ports/src/loro_store/mod.rs", 1),
+    // Restarts: rehydrating the shares is async, so it cannot run inside a
+    // guarded read.
+    (
+        "crates/holon-file-sync-ports/tests/loro_store/a_line_moves_between_two_documents.rs",
+        1,
+    ),
+    ("crates/holon-file-sync-ports/tests/loro_store/setup.rs", 1),
+    (
+        "crates/holon-file-sync-ports/tests/loro_store/two_devices_edit_one_store.rs",
+        1,
+    ),
     // The commit-origin subscription the test registers, a blessed use.
     ("crates/holon-app/tests/loro_write_origins.rs", 1),
     (

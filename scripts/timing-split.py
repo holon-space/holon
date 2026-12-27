@@ -59,6 +59,7 @@ OWN_RECIPE_OWNERS = {
     "binary_id(holon-integration-tests::integration) & test(/^latency_slo_gate::/)": "just latency-slo-gate",
     "binary_id(holon-integration-tests::integration) & test(/^hand_authored_regressions::/)": "just hand-authored",
     "package(holon-gpui)": "just windowed-gate",
+    "package(holon-file-sync)": "just file-sync-core",
     "binary_id(holon-integration-tests::integration) & test(/^general_e2e_composed_pbt::/)": "just timing-gate",
 }
 OWN_RECIPE_BINARIES = " | ".join(OWN_RECIPE_OWNERS)
@@ -91,7 +92,7 @@ TIMING_OWNERS = {
     "binary_id(holon-integration-tests::integration) & test(=hop_step_cost::one_hop_cost_in_the_production_composition)": "just timing-gate",
     "binary_id(holon-integration-tests::integration) & test(=enabledness_query_production_cost::one_data_firing_with_the_holder_take_stays_under_a_millisecond)": "just timing-gate",
     "binary_id(holon-integration-tests::integration) & test(=single_large_document_scale::single_large_document_leaves_the_actor_responsive)": "just timing-gate",
-    "binary_id(holon-integration-tests) & test(=pbt::convergence::tests::a_stalled_ingest_fails_at_the_stall_bound)": "just timing-gate",
+    "binary_id(holon-integration-tests) & test(=pbt::convergence::tests::a_stalled_stage_fails_at_the_stall_bound)": "just timing-gate",
     "binary_id(holon-kitchen::shopping_mapping_cost) & test(=a_ten_thousand_item_list_maps_inside_the_slo)": "just timing-gate",
     "package(holon-plugin-host) & test(=vault_scan_latency::parsing_a_recipe_stays_within_the_scan_budget_in_every_build_profile)": "just timing-gate",
     "package(holon) & test(=stress_tests::test_high_frequency_updates)": "just timing-gate",

@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use anyhow::Result;
 use fluxdi::Injector;
 use fluxdi::Module;
@@ -49,6 +50,7 @@ use holon_loro_wiring::LoroModule;
 #[cfg(not(target_arch = "wasm32"))]
 use holon_loro_wiring::loro_module::JoinAtStart;
 
+use crate::file_sync::FileSyncStarted;
 use crate::mcp_integrations::IntegrationSupervisor;
 
 /// Configuration directory path, stored in DI.
@@ -143,17 +145,11 @@ impl FrontendInjectorExt for Injector {
             move |_| Shared::new(gate.clone())
         }));
 
-        // Write-back supervision disclosure. Registered UNCONDITIONALLY for the
-        // same reason as the bus itself: org write-back runs in every mode, so
-        // the one signal saying "your edits stopped reaching disk" must not be
-        // reachable only in Loro mode.
-        self.provide::<dyn holon_filesystem::WritebackDisclosure>(Provider::root(|resolver| {
-            let bus = resolver.resolve::<Arc<holon_conditions::ConditionBus>>();
-            Arc::new(crate::loro_seams::WritebackDegradedDisclosure {
-                bus: (*bus).clone(),
-            }) as Arc<dyn holon_filesystem::WritebackDisclosure>
+        self.provide::<holon_loro_wiring::ProjectionGate>(Provider::root(|_| {
+            Shared::new(holon_loro_wiring::ProjectionGate(
+                holon_core::SyncGate::new(),
+            ))
         }));
-        disclosure.performed(BootStep::WritebackDisclosure);
 
         for note in &session_config.boot_notes {
             self.resolve::<Arc<holon_conditions::ConditionBus>>()
@@ -363,8 +359,8 @@ impl FrontendInjectorExt for Injector {
             // app does NOT (D113.a) — neither at start-up nor on MCP reset — so
             // its keystrokes take the on-blur funnel.
 
-            // Loro-backed alias registrar (doc_id ↔ path). The file-sync
-            // controller resolves `dyn AliasRegistrar` from DI; in the Turso
+            // Loro-backed alias registrar (doc_id ↔ path). The file
+            // sync resolves `dyn AliasRegistrar` from DI; in the Turso
             // container the Loro module owns the doc store, so the registrar is
             // derived from `LoroBlockOperations` here at the composition root
             // (only the wiring crate may name a concrete backend) —
@@ -386,37 +382,6 @@ impl FrontendInjectorExt for Injector {
                 let ops = resolver.resolve::<LoroBlockOperations>();
                 Shared::new(CrudAuthority(ops as Arc<dyn OperationProvider>))
             }));
-
-            // Shared-subtree write-back disclosure (Inc 1). Forwards a
-            // not-yet-materialized shared edit to the `ConditionBus` (which
-            // the composition root provides in every mode) so the frontend
-            // banners it instead of the edit silently failing to reach disk.
-            // Only wired in Loro mode — shares don't exist in SqlOnly, so its
-            // absence there (di.rs WARN-logs) is correct.
-            self.provide::<dyn holon_filesystem::ShareWritebackDisclosure>(Provider::root(
-                |resolver| {
-                    let bus = resolver.resolve::<Arc<holon_conditions::ConditionBus>>();
-                    Arc::new(crate::loro_seams::SharedSubtreeNotMaterializedDisclosure {
-                        bus: (*bus).clone(),
-                    }) as Arc<dyn holon_filesystem::ShareWritebackDisclosure>
-                },
-            ));
-
-            // Authoritative mount registry (Inc 3): the org ingest guard skips
-            // a shared-subtree projection file ONLY when its page id is a real
-            // mount node in the global Loro tree — never on drawer content
-            // alone (which round-trips from any user file). Backed by
-            // LoroShareBackend (async-provided), so resolve async.
-            self.provide::<dyn holon_filesystem::MountRegistry>(Provider::root_async(
-                |resolver| async move {
-                    let backend = resolver
-                        .resolve_async::<Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
-                        .await;
-                    Arc::new(crate::loro_seams::LoroMountRegistry {
-                        backend: (*backend).clone(),
-                    }) as Arc<dyn holon_filesystem::MountRegistry>
-                },
-            ));
         }
 
         // wasm32 has no vault, hence no read-only document.
@@ -487,8 +452,8 @@ impl FrontendInjectorExt for Injector {
             );
             self.provide::<holon_core::FormatRegistry>(Provider::root(move |_| formats.clone()));
 
-            // Which documents the formats above refuse to write. The file-sync
-            // controller fills it as it records each document's home; the
+            // Which documents the formats above refuse to write. The file
+            // sync fills it as it records each document's home; the
             // operation dispatcher's write-tier gate reads it.
             self.provide::<Arc<holon_core::ReadOnlyDocuments>>(Provider::root(|_| {
                 Shared::new(Arc::new(holon_core::ReadOnlyDocuments::new()))
@@ -500,22 +465,6 @@ impl FrontendInjectorExt for Injector {
                     (*documents).clone(),
                     (*bus).clone(),
                 )) as Arc<dyn holon_core::WriteTierAuthority>
-            }));
-
-            // 3-way text merger for an outside edit of a block that Holon
-            // changed too (spec 0008 §3.1). It needs the `loro` crate, not a
-            // live doc, so every storage mode has it.
-            self.provide::<dyn holon_filesystem::ThreeWayTextMerge>(Provider::root(|_| {
-                Arc::new(holon_loro::TransientLoroTextMerge::default())
-                    as Arc<dyn holon_filesystem::ThreeWayTextMerge>
-            }));
-
-            // The session factory seeds the default layout; this gate runs that
-            // seed after the initial scan (D83.a). One gate, built here, so
-            // every resolve hands out the same channels.
-            let seed_gate = holon_orgmode::BootSeedGate::new();
-            self.provide::<holon_orgmode::BootSeedGate>(Provider::root(move |_| {
-                Shared::new(seed_gate.clone())
             }));
 
             OrgModeModule
@@ -657,10 +606,6 @@ impl FrontendInjectorExt for Injector {
                     tracing::info!("[FrontendSession] factory: text-undo delegate installed");
                 }
 
-                // Option B: dir/file caches are fed directly from the
-                // OrgModeSyncProvider broadcast in holon-orgmode's DI wiring —
-                // no EventBus subscription here anymore.
-
                 // Integrations connect in the background; each one installs its
                 // tables, hooks and operations into this engine when it
                 // connects.
@@ -702,17 +647,15 @@ impl FrontendInjectorExt for Injector {
                         }
                     };
                 #[cfg(not(target_arch = "wasm32"))]
-                let ready_signal: Option<
-                    tokio::sync::watch::Receiver<Option<Result<(), String>>>,
-                > = match resolver.try_resolve::<holon_orgmode::di::FileWatcherReadySignal>() {
-                    Ok(signal) => {
+                let file_sync = match resolver.try_resolve_async::<FileSyncStarted>().await {
+                    Ok(started) => {
                         disclosure.performed(BootStep::FileWatcherReadySignal);
-                        Some((*signal).clone().into_receiver())
+                        Some(started)
                     }
                     Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => {
                         disclosure.absent_by_config(
                             BootStep::FileWatcherReadySignal,
-                            "no org file watcher in this configuration",
+                            "no file sync in this configuration",
                         );
                         None
                     }
@@ -721,6 +664,10 @@ impl FrontendInjectorExt for Injector {
                         None
                     }
                 };
+                #[cfg(not(target_arch = "wasm32"))]
+                let (tell_ready, ready) = tokio::sync::watch::channel(None);
+                #[cfg(not(target_arch = "wasm32"))]
+                let ready_signal = file_sync.as_ref().map(|_| ready);
 
                 // Transition DB to ready
                 async {
@@ -908,7 +855,6 @@ impl FrontendInjectorExt for Injector {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let resolver_bg = resolver.clone();
-                    let ready_signal_bg = ready_signal.clone();
                     let engine_bg = engine.clone();
                     let seed_step = disclosure.in_background(BootStep::SeedDefaultLayout);
                     let post_ready_step = disclosure.in_background(BootStep::PostReady);
@@ -925,46 +871,28 @@ impl FrontendInjectorExt for Injector {
                                 starting.runs(StartStep::Joining);
                             }
                         };
-                        match boot_seed(&resolver_bg, &engine_bg, scanned)
-                            .instrument(tracing::info_span!(
-                                "di.factory.FrontendSession.seed_default_layout"
-                            ))
-                            .await
-                        {
+                        let mut failures: Vec<String> = Vec::new();
+                        // An edit in an everyday start does not wait for the
+                        // first looks at the files.
+                        let everyday = file_sync.as_ref().is_some_and(|sync| sync.everyday);
+                        if everyday {
+                            failures.extend(start_projection(&resolver_bg).await);
+                        }
+                        let seeded =
+                            boot_seed(&resolver_bg, &engine_bg, file_sync.as_deref(), scanned)
+                                .instrument(tracing::info_span!(
+                                    "di.factory.FrontendSession.seed_default_layout"
+                                ))
+                                .await;
+                        tell_ready.send_replace(Some(seeded.clone()));
+                        let has_seed = planted_faults::fault!(
+                            "holon-app::home-never-comes-after-the-seeding",
+                            seeded.is_ok(),
+                            false
+                        );
+                        match seeded {
                             Ok(()) => seed_step.performed(),
                             Err(why) => seed_step.failed(why),
-                        }
-                        drop(seed_running);
-                        if let Some(mut signal) = ready_signal_bg {
-                            // Copy the outcome out and drop the non-`Send`
-                            // `watch::Ref` BEFORE any `.await` below.
-                            let scan_error: Option<String> = {
-                                let result = signal.wait_for(|v| v.is_some()).await.expect(
-                                    "boot [component=org-sync stage=session-resolve]: \
-                                         FileWatcherReadySignal sender dropped unanswered, \
-                                         but the controller's Unanswered guard answers on \
-                                         every exit",
-                                );
-                                match result
-                                    .as_ref()
-                                    .expect("wait_for returned only once the outcome is Some")
-                                {
-                                    Ok(()) => None,
-                                    Err(msg) => Some(msg.clone()),
-                                }
-                            };
-                            if let Some(msg) = scan_error {
-                                // Do NOT panic this detached worker — that left
-                                // the window looking healthy with file sync
-                                // silently dead (dogfood 2026-07-10
-                                // ship-blocker). The controller discloses each
-                                // refused file, a failed start step, and a
-                                // controller that never started, through its
-                                // `WritebackDisclosure`.
-                                tracing::error!(
-                                    "OrgMode initial scan or controller start failed: {msg}"
-                                );
-                            }
                         }
                         // Org initial scan is done (success, degraded, or no
                         // org module at all) — the serialized DatabaseActor is
@@ -973,7 +901,6 @@ impl FrontendInjectorExt for Injector {
                         // actor. Opened on EVERY path so a deferred sync always
                         // eventually runs (fail-loud: never a silent
                         // never-sync).
-                        let mut failures: Vec<String> = Vec::new();
                         match resolver_bg.try_resolve::<holon_core::SyncGate>() {
                             Ok(gate) => {
                                 gate.open();
@@ -984,17 +911,15 @@ impl FrontendInjectorExt for Injector {
                                  to the 600s watchdog: {e}"
                             )),
                         }
-                        // Resolving starts the controller; a SqlOnly session
-                        // has none.
-                        match resolver_bg
-                            .try_resolve_async::<holon_loro::LoroSyncControllerHandle>()
-                            .await
-                        {
-                            Ok(_) => {}
-                            Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => {}
-                            Err(e) => failures
-                                .push(format!("the Loro sync controller did not start: {e}")),
+                        if !everyday {
+                            failures.extend(start_projection(&resolver_bg).await);
                         }
+                        // Last: nothing else waits while the layout comes.
+                        if has_seed {
+                            let home = boot_home(&resolver_bg, file_sync.as_deref()).await;
+                            failures.extend(home.err().map(|e| format!("{e:#}")));
+                        }
+                        drop(seed_running);
                         if failures.is_empty() {
                             post_ready_step.performed();
                         } else {
@@ -1009,8 +934,9 @@ impl FrontendInjectorExt for Injector {
                     if wait_for_ready {
                         post_ready_work.await;
                     } else {
-                        // Bounded, but it reads the store, so a shutdown during
-                        // boot must join it rather than race the actor close.
+                        // It reads the store, so a shutdown during boot must
+                        // join it rather than race the actor close. It ends at
+                        // the latest when the file sync does.
                         resolver
                             .resolve_async::<holon_api::lifecycle::SessionShutdown>()
                             .await
@@ -1172,57 +1098,50 @@ impl Module for HolonFrontendModule {
     }
 }
 
-/// The boot seed of the default layout, after the org initial scan when the
-/// container has a vault. Answers the [`holon_orgmode::BootSeedGate`], whose
-/// controller turns a failed or skipped seed into a boot failure; never seeds
-/// over a vault the scan could not run on.
+/// Lets the projection loop go, and says why it did not start. Resolving
+/// starts the controller; a SqlOnly session has none.
+#[cfg(not(target_arch = "wasm32"))]
+async fn start_projection(resolver: &Injector) -> Option<String> {
+    let gate = resolver.resolve::<holon_loro_wiring::ProjectionGate>();
+    gate.0.open();
+    let started = resolver.try_resolve_async::<holon_loro::LoroSyncControllerHandle>();
+    match started.await {
+        Ok(_) => None,
+        Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => None,
+        Err(e) => Some(format!("the Loro sync controller did not start: {e}")),
+    }
+}
+
+/// The boot seed of the default layout, after the first take-in when the
+/// container has a vault. Never seeds over a vault that nobody could read.
 #[cfg(not(target_arch = "wasm32"))]
 async fn boot_seed(
     resolver: &Injector,
     engine: &Arc<BackendEngine>,
+    file_sync: Option<&FileSyncStarted>,
     scanned: impl FnOnce(),
 ) -> Result<(), String> {
-    let seed = || async {
-        injected_step_failure(step_failure::SEED_DEFAULT_LAYOUT)?;
-        seed_and_project_default_layout(resolver, engine).await
-    };
-    let gate = match resolver
-        .try_resolve_async::<holon_orgmode::BootSeedGate>()
-        .await
-    {
-        Ok(gate) => gate,
-        Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => {
-            return seed()
-                .await
-                .map_err(|e| format!("seed_default_layout failed: {e:#}"));
-        }
-        Err(e) => {
-            return Err(format!(
-                "the default layout was not seeded, because its boot seed gate did not \
-                 resolve: {e}"
-            ));
-        }
-    };
-    let answer = gate.seed_answer();
-    let shutdown = resolver
-        .resolve_async::<holon_api::lifecycle::SessionShutdown>()
-        .await;
-    let outcome = match gate.wait_scanned(&shutdown).await {
-        Err(scan) => Err(format!(
-            "the default layout was not seeded, because the org initial scan could not run: \
-             {scan}"
-        )),
-        Ok(()) => {
+    let seeds = async {
+        if let Some(file_sync) = file_sync {
+            file_sync.ready().await.map_err(|e| {
+                format!("the default layout was not seeded, because no file was read: {e:#}")
+            })?;
             scanned();
-            seed()
-                .await
-                .map_err(|e| format!("seed_default_layout failed: {e:#}"))
         }
+        let seed = async {
+            injected_step_failure(step_failure::SEED_DEFAULT_LAYOUT)?;
+            seed_and_project_default_layout(resolver, engine, file_sync).await
+        };
+        let seeded = match file_sync {
+            Some(file_sync) => file_sync.seed(seed).await,
+            None => seed.await,
+        };
+        seeded.map_err(|e: anyhow::Error| format!("seed_default_layout failed: {e:#}"))
     };
+    let outcome: Result<(), String> = seeds.await;
     if let Err(msg) = &outcome {
         tracing::error!("boot [component=session stage=boot-seed]: {msg}");
     }
-    answer.send(outcome.clone());
     outcome
 }
 
@@ -1245,10 +1164,58 @@ fn injected_step_failure(point: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// A read that hangs must not keep Home away.
+#[cfg(not(target_arch = "wasm32"))]
+const LAYOUT_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The files that hold the root layout and whose text is not in the store. One
+/// that cannot be read now is none of them.
+#[cfg(not(target_arch = "wasm32"))]
+async fn layouts_not_in_the_store(
+    resolver: &Injector,
+    file_sync: Option<&FileSyncStarted>,
+) -> Vec<holon_file_sync::types::FileKey> {
+    let (Some(file_sync), Ok(cfg), Ok(fs)) = (
+        file_sync,
+        resolver.try_resolve::<holon_orgmode::di::OrgModeConfig>(),
+        resolver.try_resolve::<dyn holon_filesystem::FileSystem>(),
+    ) else {
+        return Vec::new();
+    };
+    let waiting = file_sync.handle.state().borrow().texts_waiting.clone();
+    let clock = resolver.resolve::<holon_api::InjectedClock>().0.clone();
+    let mut layouts = Vec::new();
+    for file in waiting {
+        let path = cfg.root_directory.join(file.as_str());
+        let read =
+            holon_api::ClockExt::timeout(&*clock, LAYOUT_READ_LIMIT, fs.read_to_string(&path));
+        match read.await {
+            Ok(Ok(content)) if holds_the_root_layout(&file, &content) => layouts.push(file),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("is {file:?} the layout? {e:#}"),
+            Err(e) => tracing::warn!("is {file:?} the layout? {e:#}"),
+        }
+    }
+    layouts
+}
+
+/// A page that only quotes the id does not hold the layout. A damaged text can.
+#[cfg(not(target_arch = "wasm32"))]
+fn holds_the_root_layout(file: &holon_file_sync::types::FileKey, text: &str) -> bool {
+    use holon_file_sync::format::Format as _;
+    let org = holon_file_sync_ports::adapters::org::OrgFormat::default();
+    let root = holon_api::root_layout_block_uri();
+    match org.parse(file, text) {
+        Ok(parsed) => parsed.blocks.iter().any(|line| line.block.id == root),
+        Err(_) => org.ids_in(text).contains(&root),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn seed_and_project_default_layout(
     resolver: &Injector,
     engine: &Arc<BackendEngine>,
+    file_sync: Option<&FileSyncStarted>,
 ) -> Result<()> {
     let ordering = resolver
         .resolve_async::<dyn holon_core::block_ordering::BlockOrdering>()
@@ -1257,22 +1224,34 @@ async fn seed_and_project_default_layout(
     // layout (the well-known `block:root-layout` contract) — suppress the
     // default seed. An index.org WITHOUT that id never takes the layout over,
     // so the default must still seed (otherwise there would be no layout at
-    // all). Checked through the FileSystem port (in-memory test FS included).
-    let user_index_org_exists = match (
+    // all). The same holds for each file whose text is not in the store yet,
+    // because the store cannot say that a layout stands there. Checked through
+    // the FileSystem port (in-memory test FS included).
+    let user_layout_file_exists = match (
         resolver.try_resolve::<holon_orgmode::di::OrgModeConfig>(),
         resolver.try_resolve::<dyn holon_filesystem::FileSystem>(),
     ) {
-        (Ok(cfg), Ok(fs)) => fs
-            .read_to_string(&cfg.root_directory.join("index.org"))
-            .await
-            .is_ok_and(|content| content.contains(":ID: root-layout")),
+        (Ok(cfg), Ok(fs)) => {
+            let by_name = fs
+                .read_to_string(&cfg.root_directory.join("index.org"))
+                .await
+                .is_ok_and(|content| content.contains(":ID: root-layout"));
+            by_name
+                || planted_faults::fault!(
+                    "holon-app::the-default-layout-comes-over-a-waiting-one",
+                    !layouts_not_in_the_store(resolver, file_sync)
+                        .await
+                        .is_empty(),
+                    false
+                )
+        }
         _ => false,
     };
     // Copy-on-write: a materialized `__default__.org` on disk is the durable
     // "user modified the seed layout" marker. When present, that file WINS —
     // the org scan owns `__default__` and `seed_default_layout` must NOT
-    // re-seed/replace it. When absent, the seed layout is virtual and re-seeds
-    // from the current bundled asset (auto-update).
+    // re-seed/replace it. When absent, the bundled layout is
+    // seeded unless the store holds a layout.
     let default_org_exists = match (
         resolver.try_resolve::<holon_orgmode::di::OrgModeConfig>(),
         resolver.try_resolve::<dyn holon_filesystem::FileSystem>(),
@@ -1283,39 +1262,118 @@ async fn seed_and_project_default_layout(
             .is_ok(),
         _ => false,
     };
-    crate::seed::seed_default_layout(engine, ordering, user_index_org_exists, default_org_exists)
-        .await?;
+    crate::seed::seed_default_layout(
+        engine,
+        ordering,
+        user_layout_file_exists,
+        default_org_exists,
+    )
+    .await?;
 
-    // Project the seeded layout into the SQL sink (`block_raw`) now, so the
-    // shell renders without waiting for the ready-gated projection run-loop.
-    // `seed_default_layout` writes the layout into Loro (the authority) via
-    // `create_in_tree` but does not itself project to SQL. This flush uses the
-    // shared, *unarmed* projection (creates flow, deletes withheld) — the same
-    // instance the scan flushes and the controller later runs. A
-    // `DownstreamProjection` is only registered by `LoroModule`; SqlOnly has
-    // none and needs no flush.
+    // The shell renders the seeded layout without waiting for the gated
+    // projection loop.
+    flush_projection(resolver).await;
+    Ok(())
+}
+
+/// Projects what the Loro store holds into the SQL sink (`block_raw`). It uses
+/// the shared, *unarmed* projection (creates flow, deletes withheld), which the
+/// controller later runs. A SqlOnly session has none.
+#[cfg(not(target_arch = "wasm32"))]
+async fn flush_projection(resolver: &Injector) {
     if let Some(projection) = resolver
         .optional_resolve_async::<dyn holon_core::DownstreamProjection>()
         .await
     {
         match projection.flush().await {
             Err(e) => tracing::warn!(
-                "[FrontendSession] seed-layout projection flush failed (run-loop will \
+                "[FrontendSession] projection flush failed (run-loop will \
                  reconcile): {e:#}"
             ),
             Ok(pass) if pass.withheld() > 0 => tracing::warn!(
-                "[FrontendSession] seed-layout projection flush withheld {} FK-ungrounded op(s) \
+                "[FrontendSession] projection flush withheld {} FK-ungrounded op(s) \
                  (run-loop will reconcile)",
                 pass.withheld()
             ),
             Ok(_) => {}
         }
     }
-    resolver
+}
+
+/// Shows the Home page in a blank Main. The layout that names it can come from
+/// an `index.org`, whose blocks arrive after the first looks at the files: so
+/// this waits for Home, at most until the file sync rests or does not run.
+#[cfg(not(target_arch = "wasm32"))]
+async fn boot_home(resolver: &Injector, file_sync: Option<&FileSyncStarted>) -> Result<()> {
+    let main = holon_api::Region::Main;
+    let failed = |e| anyhow::anyhow!("boot Go Home: {e}");
+    let navigation = resolver
         .resolve_async::<holon::navigation::NavigationProvider>()
+        .await;
+    let mut layouts = Vec::new();
+    if let Some(file_sync) = file_sync {
+        if navigation.is_blank(main).await.map_err(failed)? {
+            layouts = layouts_not_in_the_store(resolver, Some(file_sync)).await;
+            let then = "Home comes when Holon can take it in";
+            tell_home_waits(resolver, &navigation, &layouts, then).await?;
+            let views = resolver.resolve::<holon::sync::MatviewManager>();
+            let mut delivered = views.delivery_changed();
+            let mut state = file_sync.handle.state();
+            loop {
+                delivered.borrow_and_update();
+                let no_more_comes = state.borrow_and_update().no_more_comes();
+                if no_more_comes {
+                    flush_projection(resolver).await;
+                }
+                if no_more_comes || navigation.home_page().await.map_err(failed)?.is_ok() {
+                    break;
+                }
+                tokio::select! {
+                    changed = delivered.changed() => changed.context("the router of the changes ended")?,
+                    changed = state.changed() => if changed.is_err() {
+                        break;
+                    },
+                }
+            }
+        }
+    }
+    navigation.go_home_if_blank(main).await.map_err(failed)?;
+    let then = "mend it, then start Holon again";
+    tell_home_waits(resolver, &navigation, &layouts, then).await
+}
+
+/// Names the files of the user that hold Home back.
+#[cfg(not(target_arch = "wasm32"))]
+async fn tell_home_waits(
+    resolver: &Injector,
+    navigation: &holon::navigation::NavigationProvider,
+    layouts: &[holon_file_sync::types::FileKey],
+    then: &str,
+) -> Result<()> {
+    if layouts.is_empty() {
+        return Ok(());
+    }
+    let bus = resolver.resolve::<Arc<holon_conditions::ConditionBus>>();
+    let subject = holon_conditions::condition_bus::HOME_SUBJECT.to_string();
+    let home = navigation
+        .home_page()
         .await
-        .go_home_if_blank(holon_api::Region::Main)
-        .await
-        .map_err(|e| anyhow::anyhow!("boot Go Home: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("look for Home: {e}"))?;
+    if home.is_ok() {
+        bus.clear(&holon_conditions::ConditionKey {
+            subject,
+            kind: holon_conditions::ConditionKind::HOME_NOT_SET,
+        });
+        return Ok(());
+    }
+    let files: Vec<&str> = layouts.iter().map(|file| file.as_str()).collect();
+    let cause = format!(
+        "Home waits for {}: the layout in it is not in Holon yet; {then}",
+        files.join(", ")
+    );
+    bus.emit(holon_conditions::Condition {
+        subject,
+        reason: holon_conditions::ConditionKind::HomeNotSet { cause },
+    });
     Ok(())
 }

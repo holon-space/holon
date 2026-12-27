@@ -100,9 +100,12 @@ fn a_refused_write_back_is_in_the_log_after_the_terminal_hung_up() {
         "a shutdown that left an edit out of its org file must exit non-zero; log:\n{text}"
     );
     assert!(
-        text.contains("refused the org write-back") && text.contains("locked.org"),
+        text.lines().any(|line| {
+            line.contains("the text of Holon is not in locked/locked.org")
+                && line.contains("Permission denied")
+        }),
         "the log, the only record once the terminal is gone, must name the document the \
-         shutdown did not write; log:\n{text}"
+         shutdown did not write, and why; log:\n{text}"
     );
 }
 

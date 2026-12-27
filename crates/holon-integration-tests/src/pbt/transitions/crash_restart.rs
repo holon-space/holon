@@ -7,6 +7,7 @@
 //!   what the store already holds
 
 use holon_api::EntityUri;
+use holon_conditions::FileSyncKind;
 use holon_pbt_core::TransitionFactory;
 use holon_pbt_core::TransitionRef;
 use holon_pbt_core::capabilities::RefApplyMutationMut;
@@ -28,11 +29,11 @@ use crate::pbt::transition_budgets::docs_tolerance;
 
 const CRASH_RESTORE_AMBIGUOUS: &str = "crash-restore-ambiguous";
 
-/// Crash-restart over a document whose file churns: when its write-back is
-/// owed, the store holds an edit and `doc`'s file does not (the churn stalled
-/// the write), and the process ends there. The churn dies with it, so the next
+/// Crash-restart over a document with a write fault: when its write-back is
+/// owed, the store holds an edit and `doc`'s file does not (the disk refused
+/// the write), and the process ends there. The fault dies with it, so the next
 /// boot meets a healthy file system and ONE divergence — a file behind its
-/// store. A held file owes nothing, and the crash must leave it as it is.
+/// store. A churned file owes nothing, and the crash must leave it as it is.
 ///
 /// The process dies by `holon_app::kill_session`: no wait for the write-back,
 /// no save. The harness checks first that the dying session's write-back owes
@@ -42,7 +43,7 @@ const CRASH_RESTORE_AMBIGUOUS: &str = "crash-restore-ambiguous";
 /// is a database, the write-back is not what commits it), the file keeps the
 /// bytes last written to it, and the boot must reconcile the two WITHOUT
 /// reverting the store — the file is older than the store, not newer. The model
-/// therefore only drops in-memory state and ends the churn; every block and
+/// therefore only drops in-memory state and ends the fault; every block and
 /// every field stays as the store had it.
 ///
 /// The one exception is a file that boots equal to its merge base while its
@@ -94,7 +95,7 @@ impl TransitionRef<ReferenceState> for CrashRestart {
             check(state.app_started(), Reason::AppNotStarted),
             check(!state.all_block_ids().is_empty(), Reason::BlockStateEmpty),
             check(
-                state.files.churning_docs().any(|doc| *doc == self.doc),
+                state.files.faulted_docs().any(|doc| *doc == self.doc),
                 Reason::NoDocumentsAvailable,
             ),
         ];
@@ -108,21 +109,30 @@ impl TransitionRef<ReferenceState> for CrashRestart {
         let file = crate::pbt::copies_model::file_name_of(state, &self.doc);
         let owed = state.write_back_owed(&self.doc);
         let boots_equal_to_base = self.retitle_while_down.is_none() && owed;
-        let base_texts: Vec<String> = state.files.merge_base[&self.doc]
-            .blocks
-            .iter()
-            .filter(|block| block.id != self.doc)
-            .map(|block| block.content.clone())
-            .collect();
+        let base_texts: Option<Vec<String>> = boots_equal_to_base.then(|| {
+            state.files.merge_base[&self.doc]
+                .blocks
+                .iter()
+                .filter(|block| block.id != self.doc)
+                .map(|block| block.content.clone())
+                .collect()
+        });
         state.reboot_drops_in_memory_state();
-        state.files.write_churn.remove(&self.doc);
+        state.files.end_write_fault(&self.doc);
         state.files.crash_owed_write_back = owed;
+        if owed {
+            state.files.told_by_right.insert(FileSyncKind::KeptCopy);
+        }
+        if owed && self.retitle_while_down.is_some() {
+            let of_two_edits = [FileSyncKind::PutBack, FileSyncKind::Overruled];
+            state.files.told_by_right.extend(of_two_edits);
+        }
         let copies = state
             .files
             .crash_restore_copies
             .entry(file.clone())
             .or_default();
-        if boots_equal_to_base {
+        if let Some(base_texts) = base_texts {
             copies.push(base_texts);
             state.conditions.raise(file, CRASH_RESTORE_AMBIGUOUS);
         } else if self.retitle_while_down.is_some() {

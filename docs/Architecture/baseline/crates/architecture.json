@@ -354,6 +354,9 @@
                     "name": "guard_bindings.rs"
                   },
                   {
+                    "name": "late_service.rs"
+                  },
+                  {
                     "name": "lifecycle.rs"
                   },
                   {
@@ -367,6 +370,9 @@
                   },
                   {
                     "name": "schema_providers.rs"
+                  },
+                  {
+                    "name": "session_database.rs"
                   },
                   {
                     "name": "test_helpers.rs"
@@ -489,6 +495,9 @@
                   },
                   {
                     "name": "mod.rs"
+                  },
+                  {
+                    "name": "person_undo.rs"
                   }
                 ]
               }
@@ -801,6 +810,9 @@
                 "name": "turso_block_query_source_round_trip_pbt.rs"
               },
               {
+                "name": "typed_write_error_mark.rs"
+              },
+              {
                 "name": "typing_channel_claims.rs"
               },
               {
@@ -832,6 +844,9 @@
               },
               {
                 "name": "undo_move_block_e2e.rs"
+              },
+              {
+                "name": "undo_takes_back_own_step.rs"
               },
               {
                 "name": "watch_context_membership_leak.rs"
@@ -923,6 +938,9 @@
               },
               {
                 "name": "reparent_overcount.rs"
+              },
+              {
+                "name": "rule_view.rs"
               }
             ]
           }
@@ -1050,8 +1068,8 @@
             "path": "holon-api/proptest-regressions",
             "dirs": [
               {
-                "name": "live_data",
-                "path": "holon-api/proptest-regressions/live_data"
+                "name": "latency_e2e",
+                "path": "holon-api/proptest-regressions/latency_e2e"
               }
             ]
           },
@@ -1367,24 +1385,6 @@
                         "name": "tests.rs"
                       }
                     ]
-                  },
-                  {
-                    "name": "home_by",
-                    "path": "holon-api/src/live_data/home_by",
-                    "files": [
-                      {
-                        "name": "tests.rs"
-                      }
-                    ]
-                  },
-                  {
-                    "name": "supervision",
-                    "path": "holon-api/src/live_data/supervision",
-                    "files": [
-                      {
-                        "name": "tests.rs"
-                      }
-                    ]
                   }
                 ],
                 "files": [
@@ -1393,9 +1393,6 @@
                   },
                   {
                     "name": "home_by.rs"
-                  },
-                  {
-                    "name": "supervision.rs"
                   },
                   {
                     "name": "tests.rs"
@@ -1462,6 +1459,9 @@
                 "files": [
                   {
                     "name": "mutation_gap_tests.rs"
+                  },
+                  {
+                    "name": "sort_key_tests.rs"
                   },
                   {
                     "name": "tests.rs"
@@ -1597,6 +1597,9 @@
                 "name": "block_write_field.rs"
               },
               {
+                "name": "bridge_thread.rs"
+              },
+              {
                 "name": "capability.rs"
               },
               {
@@ -1628,6 +1631,9 @@
               },
               {
                 "name": "delivery_ledger.rs"
+              },
+              {
+                "name": "device_joins.rs"
               },
               {
                 "name": "duration_budget.rs"
@@ -1756,7 +1762,13 @@
                 "name": "repository.rs"
               },
               {
+                "name": "requires_sql.rs"
+              },
+              {
                 "name": "row_source.rs"
+              },
+              {
+                "name": "secret.rs"
               },
               {
                 "name": "share_props.rs"
@@ -1876,7 +1888,7 @@
         "description": "DI assembly crate (composition root) — owns every wiring that names concrete backends: Turso/Loro/OrgMode modules, MCP integrations, and `FrontendSession`.",
         "pattern": "Composition Root",
         "pattern_status": "planned",
-        "content": "@c4 component\n@c4 layer Composition\nPattern: Composition Root\n@c4 uses holon \"core orchestration\" \"Rust\"\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-filesystem \"filesystem ports\" \"Rust\"\n@c4 uses holon-frontend \"frontend session abstraction\" \"Rust\"\n@c4 uses holon-mcp-client \"MCP client providers\" \"Rust\"\n@c4 uses holon-orgmode \"org-mode sync I/O\" \"Rust\"\n@c4 uses holon-loro \"Loro CRDT backend & P2P sync\" \"Rust\"\n@c4 uses holon-profiles \"entity profile resolution\" \"Rust\"\n@c4 uses holon-capability \"format capability profiles\" \"Rust\"\n@c4 uses holon-kitchen \"kitchen domain: recipes & shopping\" \"Rust\"\n@c4 uses holon-loro-wiring \"Loro-to-engine wiring\" \"Rust\"\n@c4 uses holon-turso \"Turso storage adapter\" \"Rust\"\n\nDI assembly crate (composition root) — owns every wiring that names concrete\nbackends: Turso/Loro/OrgMode modules, MCP integrations, and\n`FrontendSession`.\n\nOwns all DI assembly that names concrete backends: the Turso\n`BackendEngine` stack ([`wiring`]), the no-Turso Loro stack ([`no_turso`]),\nconfig-driven session construction ([`session`]) and default-layout seeding\n([`seed`]). `holon-frontend` (the shared ViewModel) and `holon-orgmode`\nstay storage-agnostic: they expose capability traits and\n`FrontendSession::from_parts`; this crate supplies the implementations.\n\nOnly frontends that assemble backends depend on this crate (gpui, tui,\nmcp, integration tests) — never the storage-agnostic layers, and never\nthe wasm frontends (which bring their own wiring).",
+        "content": "@c4 component\n@c4 layer Composition\nPattern: Composition Root\n@c4 uses holon \"core orchestration\" \"Rust\"\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-file-sync \"file sync core\" \"Rust\"\n@c4 uses holon-file-sync-ports \"disk, stores and records\" \"Rust\"\n@c4 uses holon-filesystem \"filesystem ports\" \"Rust\"\n@c4 uses holon-frontend \"frontend session abstraction\" \"Rust\"\n@c4 uses holon-mcp-client \"MCP client providers\" \"Rust\"\n@c4 uses holon-orgmode \"org-mode sync I/O\" \"Rust\"\n@c4 uses holon-loro \"Loro CRDT backend & P2P sync\" \"Rust\"\n@c4 uses holon-profiles \"entity profile resolution\" \"Rust\"\n@c4 uses holon-capability \"format capability profiles\" \"Rust\"\n@c4 uses holon-kitchen \"kitchen domain: recipes & shopping\" \"Rust\"\n@c4 uses holon-loro-wiring \"Loro-to-engine wiring\" \"Rust\"\n@c4 uses holon-turso \"Turso storage adapter\" \"Rust\"\n\nDI assembly crate (composition root) — owns every wiring that names concrete\nbackends: Turso/Loro/OrgMode modules, MCP integrations, and\n`FrontendSession`.\n\nOwns all DI assembly that names concrete backends: the Turso\n`BackendEngine` stack ([`wiring`]), the no-Turso Loro stack ([`no_turso`]),\nconfig-driven session construction ([`session`]) and default-layout seeding\n([`seed`]). `holon-frontend` (the shared ViewModel) and `holon-orgmode`\nstay storage-agnostic: they expose capability traits and\n`FrontendSession::from_parts`; this crate supplies the implementations.\n\nOnly frontends that assemble backends depend on this crate (gpui, tui,\nmcp, integration tests) — never the storage-agnostic layers, and never\nthe wasm frontends (which bring their own wiring).",
         "source_file": "holon-app/src/lib.rs",
         "layer": "Composition",
         "relationships": [
@@ -1893,6 +1905,16 @@
           {
             "target": "holon-core",
             "label": "core datasource traits",
+            "protocol": "Rust"
+          },
+          {
+            "target": "holon-file-sync",
+            "label": "file sync core",
+            "protocol": "Rust"
+          },
+          {
+            "target": "holon-file-sync-ports",
+            "label": "disk, stores and records",
             "protocol": "Rust"
           },
           {
@@ -1950,9 +1972,79 @@
           {
             "name": "src",
             "path": "holon-app/src",
+            "dirs": [
+              {
+                "name": "file_sync",
+                "path": "holon-app/src/file_sync",
+                "c4_level": "unknown",
+                "description": "The shell around `holon-file-sync`: one task owns the core, passes it what happened on the disk and in the store, and carries out what it asks for. It decides nothing about a page or a file.",
+                "pattern_status": "planned",
+                "content": "The shell around `holon-file-sync`: one task owns the core, passes it what\nhappened on the disk and in the store, and carries out what it asks for. It\ndecides nothing about a page or a file.",
+                "source_file": "holon-app/src/file_sync/mod.rs",
+                "parent": "holon-app",
+                "dirs": [
+                  {
+                    "name": "layers",
+                    "path": "holon-app/src/file_sync/layers",
+                    "files": [
+                      {
+                        "name": "tests.rs"
+                      }
+                    ]
+                  },
+                  {
+                    "name": "post_write_command",
+                    "path": "holon-app/src/file_sync/post_write_command",
+                    "files": [
+                      {
+                        "name": "tests.rs"
+                      }
+                    ]
+                  }
+                ],
+                "files": [
+                  {
+                    "name": "feed.rs"
+                  },
+                  {
+                    "name": "layers.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "post_write_command.rs"
+                  },
+                  {
+                    "name": "reports.rs"
+                  },
+                  {
+                    "name": "run.rs"
+                  },
+                  {
+                    "name": "watch.rs"
+                  },
+                  {
+                    "name": "wiring.rs"
+                  }
+                ]
+              },
+              {
+                "name": "writeback_remedy",
+                "path": "holon-app/src/writeback_remedy",
+                "files": [
+                  {
+                    "name": "tests.rs"
+                  }
+                ]
+              }
+            ],
             "files": [
               {
                 "name": "boot_error.rs"
+              },
+              {
+                "name": "boot_wait.rs"
               },
               {
                 "name": "consolidator_epoch.rs"
@@ -2024,7 +2116,13 @@
                 "name": "type_table_remedy.rs"
               },
               {
+                "name": "unsaved_text.rs"
+              },
+              {
                 "name": "vault_lock.rs"
+              },
+              {
+                "name": "waiting_notices.rs"
               },
               {
                 "name": "wiring.rs"
@@ -2038,6 +2136,48 @@
             "name": "tests",
             "path": "holon-app/tests",
             "dirs": [
+              {
+                "name": "a_join_keeps_persons_and_types",
+                "path": "holon-app/tests/a_join_keeps_persons_and_types",
+                "files": [
+                  {
+                    "name": "rows_of_the_table.rs"
+                  }
+                ]
+              },
+              {
+                "name": "file_sync_loop",
+                "path": "holon-app/tests/file_sync_loop",
+                "files": [
+                  {
+                    "name": "a_closed_folder.rs"
+                  },
+                  {
+                    "name": "a_line_comes_and_goes.rs"
+                  },
+                  {
+                    "name": "a_pasted_section_stays_whole.rs"
+                  },
+                  {
+                    "name": "a_quit_leaves_its_memory.rs"
+                  },
+                  {
+                    "name": "a_quit_while_old_versions_are_due.rs"
+                  },
+                  {
+                    "name": "a_shared_page_loses_its_file.rs"
+                  },
+                  {
+                    "name": "page_and_file_both_go.rs"
+                  },
+                  {
+                    "name": "proposals.rs"
+                  },
+                  {
+                    "name": "the_first_take_in_ends.rs"
+                  }
+                ]
+              },
               {
                 "name": "fixtures",
                 "path": "holon-app/tests/fixtures"
@@ -2063,6 +2203,12 @@
             ],
             "files": [
               {
+                "name": "a_join_keeps_persons_and_types.rs"
+              },
+              {
+                "name": "a_long_start_ends_ready.rs"
+              },
+              {
                 "name": "arc_affects_consistency.rs"
               },
               {
@@ -2070,6 +2216,9 @@
               },
               {
                 "name": "backlinks_section_seed.rs"
+              },
+              {
+                "name": "base_vault_boot_shows_home.rs"
               },
               {
                 "name": "boundary_behavior_correspondence.rs"
@@ -2087,10 +2236,19 @@
                 "name": "clock_seed_failure_boots_degraded.rs"
               },
               {
+                "name": "close_keeps_typed_text.rs"
+              },
+              {
                 "name": "computed_persisted_boot_column.rs"
               },
               {
+                "name": "condition_follower_pbt.rs"
+              },
+              {
                 "name": "core_schema_failure_boots_degraded.rs"
+              },
+              {
+                "name": "created_line_deleted_then_quit.rs"
               },
               {
                 "name": "dangling_config_link_boots_degraded.rs"
@@ -2111,10 +2269,10 @@
                 "name": "edge_field_duplicate_targets.rs"
               },
               {
-                "name": "file_row_document_id.rs"
+                "name": "file_sync_loop.rs"
               },
               {
-                "name": "file_sync_text_merge_keeps_deletes.rs"
+                "name": "first_start_shows_home.rs"
               },
               {
                 "name": "fresh_db_boot_seed_smoke.rs"
@@ -2127,9 +2285,6 @@
               },
               {
                 "name": "in_memory_secret_backend_boot.rs"
-              },
-              {
-                "name": "ingest_refusals_group_by_format.rs"
               },
               {
                 "name": "integration_open_default_view_op.rs"
@@ -2210,13 +2365,25 @@
                 "name": "page_slot_completes_a_placeholder.rs"
               },
               {
+                "name": "param_entry_catalog.rs"
+              },
+              {
                 "name": "platform_capabilities_disclosure.rs"
               },
               {
                 "name": "quick_open_search_at_vault_scale.rs"
               },
               {
+                "name": "quit_after_a_failed_task.rs"
+              },
+              {
+                "name": "quit_saves_before_it_looks_for_owners.rs"
+              },
+              {
                 "name": "real_db_shape_dryrun.rs"
+              },
+              {
+                "name": "real_new_start_reads_the_open_write.rs"
               },
               {
                 "name": "rebuild_views_discloses_while_it_runs.rs"
@@ -2243,6 +2410,9 @@
                 "name": "seed_copy_on_write.rs"
               },
               {
+                "name": "session_close_frees_the_store.rs"
+              },
+              {
                 "name": "session_shutdown_orphan_teeth.rs"
               },
               {
@@ -2253,6 +2423,9 @@
               },
               {
                 "name": "settings_shopping_list_url_credential.rs"
+              },
+              {
+                "name": "settings_without_secret_store.rs"
               },
               {
                 "name": "sharing_requires_crdt.rs"
@@ -2276,10 +2449,16 @@
                 "name": "sqlonly_database_survives_function_set_change.rs"
               },
               {
+                "name": "srcline1.rs"
+              },
+              {
                 "name": "stale_type_table_boots.rs"
               },
               {
                 "name": "text_undo_manager.rs"
+              },
+              {
+                "name": "the_vault_folder_changes.rs"
               },
               {
                 "name": "turso_block_round_trip_pbt.rs"
@@ -2300,10 +2479,16 @@
                 "name": "vault_file_delete_after_ingest.rs"
               },
               {
+                "name": "vault_folder_empty.rs"
+              },
+              {
                 "name": "vault_home_type_profile.rs"
               },
               {
                 "name": "vault_lock.rs"
+              },
+              {
+                "name": "waiting_notices_pbt.rs"
               }
             ]
           }
@@ -2340,6 +2525,9 @@
             "files": [
               {
                 "name": "architecture_rules.rs"
+              },
+              {
+                "name": "own_lockfiles.rs"
               }
             ]
           }
@@ -2527,10 +2715,16 @@
                 "name": "condition_detail.rs"
               },
               {
+                "name": "condition_follower.rs"
+              },
+              {
                 "name": "condition_profile.rs"
               },
               {
                 "name": "condition_source.rs"
+              },
+              {
+                "name": "file_sync_notice.rs"
               },
               {
                 "name": "lib.rs"
@@ -2552,6 +2746,12 @@
               },
               {
                 "name": "release_build_unwinds.rs"
+              },
+              {
+                "name": "sync_stopped_detail.rs"
+              },
+              {
+                "name": "ticket_enrollment_detail.rs"
               },
               {
                 "name": "vault_ingest_failed_detail.rs"
@@ -2786,6 +2986,9 @@
                   },
                   {
                     "name": "sim.rs"
+                  },
+                  {
+                    "name": "split_rule.rs"
                   }
                 ]
               },
@@ -2874,9 +3077,6 @@
                 "name": "operation_subset.rs"
               },
               {
-                "name": "operation_wrapper.rs"
-              },
-              {
                 "name": "publish_errors.rs"
               },
               {
@@ -2913,9 +3113,6 @@
                 "name": "undo.rs"
               },
               {
-                "name": "util.rs"
-              },
-              {
                 "name": "write_tier_gate.rs"
               }
             ]
@@ -2930,6 +3127,9 @@
                 "files": [
                   {
                     "name": "claims.rs"
+                  },
+                  {
+                    "name": "split_order.rs"
                   }
                 ]
               }
@@ -3056,6 +3256,9 @@
                 "name": "engine_semantics.rs"
               },
               {
+                "name": "main.rs"
+              },
+              {
                 "name": "pbt.rs"
               }
             ]
@@ -3095,13 +3298,843 @@
         ]
       },
       {
+        "name": "holon-file-sync",
+        "path": "holon-file-sync",
+        "c4_level": "unknown",
+        "description": "The file sync core: it decides what a page file and the store owe each other. It opens no file, no store and reads no clock; the shell carries out what it decides, through the ports declared here.",
+        "pattern_status": "planned",
+        "content": "The file sync core: it decides what a page file and the store owe each\nother. It opens no file, no store and reads no clock; the shell carries out\nwhat it decides, through the ports declared here.\n\n[`FileSync`] holds the net and says which [`Effect`]s are due.\n[`carry_out`] runs one effect against the ports. A shell does nothing but\npass events in, run effects and pass their ends back.",
+        "source_file": "holon-file-sync/src/lib.rs",
+        "dirs": [
+          {
+            "name": "spec",
+            "path": "holon-file-sync/spec",
+            "files": [
+              {
+                "name": "run.sh"
+              },
+              {
+                "name": "show.sh"
+              },
+              {
+                "name": "trace.py"
+              }
+            ]
+          },
+          {
+            "name": "src",
+            "path": "holon-file-sync/src",
+            "dirs": [
+              {
+                "name": "decide",
+                "path": "holon-file-sync/src/decide",
+                "files": [
+                  {
+                    "name": "folder.rs"
+                  },
+                  {
+                    "name": "hidden.rs"
+                  },
+                  {
+                    "name": "homes.rs"
+                  },
+                  {
+                    "name": "moved.rs"
+                  },
+                  {
+                    "name": "name.rs"
+                  },
+                  {
+                    "name": "second.rs"
+                  },
+                  {
+                    "name": "take.rs"
+                  },
+                  {
+                    "name": "words.rs"
+                  },
+                  {
+                    "name": "write.rs"
+                  }
+                ]
+              },
+              {
+                "name": "moves",
+                "path": "holon-file-sync/src/moves",
+                "files": [
+                  {
+                    "name": "property.rs"
+                  },
+                  {
+                    "name": "tests.rs"
+                  }
+                ]
+              },
+              {
+                "name": "net",
+                "path": "holon-file-sync/src/net",
+                "dirs": [
+                  {
+                    "name": "tests",
+                    "path": "holon-file-sync/src/net/tests",
+                    "dirs": [
+                      {
+                        "name": "queues",
+                        "path": "holon-file-sync/src/net/tests/queues",
+                        "files": [
+                          {
+                            "name": "echoes.rs"
+                          },
+                          {
+                            "name": "pairing.rs"
+                          }
+                        ]
+                      }
+                    ],
+                    "files": [
+                      {
+                        "name": "answers.rs"
+                      },
+                      {
+                        "name": "at_rest.rs"
+                      },
+                      {
+                        "name": "gone_slot.rs"
+                      },
+                      {
+                        "name": "hidden.rs"
+                      },
+                      {
+                        "name": "joined.rs"
+                      },
+                      {
+                        "name": "lost_id.rs"
+                      },
+                      {
+                        "name": "lost_rows.rs"
+                      },
+                      {
+                        "name": "moves.rs"
+                      },
+                      {
+                        "name": "not_read.rs"
+                      },
+                      {
+                        "name": "other_slots.rs"
+                      },
+                      {
+                        "name": "proof.rs"
+                      },
+                      {
+                        "name": "queues.rs"
+                      },
+                      {
+                        "name": "refused.rs"
+                      },
+                      {
+                        "name": "removal.rs"
+                      },
+                      {
+                        "name": "settles.rs"
+                      },
+                      {
+                        "name": "shipped.rs"
+                      },
+                      {
+                        "name": "told.rs"
+                      }
+                    ]
+                  }
+                ],
+                "files": [
+                  {
+                    "name": "def.rs"
+                  },
+                  {
+                    "name": "ends.rs"
+                  },
+                  {
+                    "name": "hang.rs"
+                  },
+                  {
+                    "name": "places.rs"
+                  },
+                  {
+                    "name": "rest.rs"
+                  },
+                  {
+                    "name": "waiting.rs"
+                  },
+                  {
+                    "name": "whereis.rs"
+                  }
+                ]
+              },
+              {
+                "name": "run",
+                "path": "holon-file-sync/src/run",
+                "dirs": [
+                  {
+                    "name": "tests",
+                    "path": "holon-file-sync/src/run/tests",
+                    "dirs": [
+                      {
+                        "name": "away",
+                        "path": "holon-file-sync/src/run/tests/away",
+                        "files": [
+                          {
+                            "name": "joined.rs"
+                          }
+                        ]
+                      }
+                    ],
+                    "files": [
+                      {
+                        "name": "away.rs"
+                      },
+                      {
+                        "name": "carried.rs"
+                      },
+                      {
+                        "name": "hidden.rs"
+                      },
+                      {
+                        "name": "homes.rs"
+                      },
+                      {
+                        "name": "lists.rs"
+                      },
+                      {
+                        "name": "moves.rs"
+                      },
+                      {
+                        "name": "old_mark.rs"
+                      },
+                      {
+                        "name": "removal.rs"
+                      },
+                      {
+                        "name": "second.rs"
+                      },
+                      {
+                        "name": "title.rs"
+                      },
+                      {
+                        "name": "twice.rs"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "files": [
+              {
+                "name": "decide.rs"
+              },
+              {
+                "name": "file_port.rs"
+              },
+              {
+                "name": "format.rs"
+              },
+              {
+                "name": "job.rs"
+              },
+              {
+                "name": "lib.rs"
+              },
+              {
+                "name": "lines.rs"
+              },
+              {
+                "name": "listing.rs"
+              },
+              {
+                "name": "moves.rs"
+              },
+              {
+                "name": "net.rs"
+              },
+              {
+                "name": "notice.rs"
+              },
+              {
+                "name": "record.rs"
+              },
+              {
+                "name": "run.rs"
+              },
+              {
+                "name": "store_port.rs"
+              },
+              {
+                "name": "types.rs"
+              }
+            ]
+          },
+          {
+            "name": "tests",
+            "path": "holon-file-sync/tests",
+            "dirs": [
+              {
+                "name": "world",
+                "path": "holon-file-sync/tests/world",
+                "c4_level": "unknown",
+                "description": "The simulated world of the file sync core: disk, store, records, editors, the driver of the real core, and the oracle.",
+                "pattern_status": "planned",
+                "content": "The simulated world of the file sync core: disk, store, records, editors,\nthe driver of the real core, and the oracle.",
+                "source_file": "holon-file-sync/tests/world/mod.rs",
+                "parent": "holon-file-sync",
+                "dirs": [
+                  {
+                    "name": "files",
+                    "path": "holon-file-sync/tests/world/files",
+                    "dirs": [
+                      {
+                        "name": "folders",
+                        "path": "holon-file-sync/tests/world/files/folders",
+                        "files": [
+                          {
+                            "name": "page_ids.rs"
+                          }
+                        ]
+                      }
+                    ],
+                    "files": [
+                      {
+                        "name": "answers.rs"
+                      },
+                      {
+                        "name": "beside.rs"
+                      },
+                      {
+                        "name": "between.rs"
+                      },
+                      {
+                        "name": "blocks.rs"
+                      },
+                      {
+                        "name": "called_lost.rs"
+                      },
+                      {
+                        "name": "cases.rs"
+                      },
+                      {
+                        "name": "check.rs"
+                      },
+                      {
+                        "name": "copies.rs"
+                      },
+                      {
+                        "name": "cut_later.rs"
+                      },
+                      {
+                        "name": "draw.rs"
+                      },
+                      {
+                        "name": "endless.rs"
+                      },
+                      {
+                        "name": "fields.rs"
+                      },
+                      {
+                        "name": "folders.rs"
+                      },
+                      {
+                        "name": "git_back.rs"
+                      },
+                      {
+                        "name": "gone.rs"
+                      },
+                      {
+                        "name": "half_saves.rs"
+                      },
+                      {
+                        "name": "harvest.rs"
+                      },
+                      {
+                        "name": "judge.rs"
+                      },
+                      {
+                        "name": "judged.rs"
+                      },
+                      {
+                        "name": "ledger.rs"
+                      },
+                      {
+                        "name": "names.rs"
+                      },
+                      {
+                        "name": "new_names.rs"
+                      },
+                      {
+                        "name": "new_share.rs"
+                      },
+                      {
+                        "name": "old_faults.rs"
+                      },
+                      {
+                        "name": "old_records.rs"
+                      },
+                      {
+                        "name": "ops_table.rs"
+                      },
+                      {
+                        "name": "orders.rs"
+                      },
+                      {
+                        "name": "other_ends.rs"
+                      },
+                      {
+                        "name": "own_write.rs"
+                      },
+                      {
+                        "name": "replay2.rs"
+                      },
+                      {
+                        "name": "seldom.rs"
+                      },
+                      {
+                        "name": "shared_pages.rs"
+                      },
+                      {
+                        "name": "slots.rs"
+                      },
+                      {
+                        "name": "still.rs"
+                      },
+                      {
+                        "name": "together.rs"
+                      },
+                      {
+                        "name": "two_documents.rs"
+                      },
+                      {
+                        "name": "undo.rs"
+                      },
+                      {
+                        "name": "written.rs"
+                      }
+                    ]
+                  }
+                ],
+                "files": [
+                  {
+                    "name": "bases.rs"
+                  },
+                  {
+                    "name": "block_cases.rs"
+                  },
+                  {
+                    "name": "calls.rs"
+                  },
+                  {
+                    "name": "came.rs"
+                  },
+                  {
+                    "name": "case.rs"
+                  },
+                  {
+                    "name": "char_merge.rs"
+                  },
+                  {
+                    "name": "contents.rs"
+                  },
+                  {
+                    "name": "cut_words.rs"
+                  },
+                  {
+                    "name": "disk.rs"
+                  },
+                  {
+                    "name": "drawn.rs"
+                  },
+                  {
+                    "name": "drawn_deletions.rs"
+                  },
+                  {
+                    "name": "driver.rs"
+                  },
+                  {
+                    "name": "editors.rs"
+                  },
+                  {
+                    "name": "endless.rs"
+                  },
+                  {
+                    "name": "ends.rs"
+                  },
+                  {
+                    "name": "examples.rs"
+                  },
+                  {
+                    "name": "excused.rs"
+                  },
+                  {
+                    "name": "fault_cases.rs"
+                  },
+                  {
+                    "name": "files.rs"
+                  },
+                  {
+                    "name": "format.rs"
+                  },
+                  {
+                    "name": "in_doubt.rs"
+                  },
+                  {
+                    "name": "kept_told.rs"
+                  },
+                  {
+                    "name": "last_save.rs"
+                  },
+                  {
+                    "name": "late_deletion.rs"
+                  },
+                  {
+                    "name": "lost_words.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "no_file.rs"
+                  },
+                  {
+                    "name": "notices.rs"
+                  },
+                  {
+                    "name": "oracle.rs"
+                  },
+                  {
+                    "name": "org.rs"
+                  },
+                  {
+                    "name": "overs.rs"
+                  },
+                  {
+                    "name": "page_deleted.rs"
+                  },
+                  {
+                    "name": "pasted.rs"
+                  },
+                  {
+                    "name": "places.rs"
+                  },
+                  {
+                    "name": "property.rs"
+                  },
+                  {
+                    "name": "quality.rs"
+                  },
+                  {
+                    "name": "rare.rs"
+                  },
+                  {
+                    "name": "records.rs"
+                  },
+                  {
+                    "name": "rest.rs"
+                  },
+                  {
+                    "name": "second.rs"
+                  },
+                  {
+                    "name": "sides.rs"
+                  },
+                  {
+                    "name": "stop_before_base.rs"
+                  },
+                  {
+                    "name": "store.rs"
+                  },
+                  {
+                    "name": "unknown_end.rs"
+                  },
+                  {
+                    "name": "unsaved.rs"
+                  },
+                  {
+                    "name": "words_back.rs"
+                  }
+                ]
+              }
+            ],
+            "files": [
+              {
+                "name": "build_checks.rs"
+              },
+              {
+                "name": "main.rs"
+              }
+            ]
+          }
+        ],
+        "files": [
+          {
+            "name": "Cargo.toml"
+          }
+        ]
+      },
+      {
+        "name": "holon-file-sync-ports",
+        "path": "holon-file-sync-ports",
+        "c4_level": "unknown",
+        "description": "The real stores and the real disk behind the ports of `holon-file-sync`.",
+        "pattern_status": "planned",
+        "content": "The real stores and the real disk behind the ports of `holon-file-sync`.",
+        "source_file": "holon-file-sync-ports/src/lib.rs",
+        "dirs": [
+          {
+            "name": "src",
+            "path": "holon-file-sync-ports/src",
+            "dirs": [
+              {
+                "name": "adapters",
+                "path": "holon-file-sync-ports/src/adapters",
+                "c4_level": "unknown",
+                "description": "What the core needs beside the disk and the stores: the org format, the text merge, and the work that follows from a text.",
+                "pattern_status": "planned",
+                "content": "What the core needs beside the disk and the stores: the org format, the\ntext merge, and the work that follows from a text.",
+                "source_file": "holon-file-sync-ports/src/adapters/mod.rs",
+                "parent": "holon-file-sync-ports",
+                "files": [
+                  {
+                    "name": "follow.rs"
+                  },
+                  {
+                    "name": "merge.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "org.rs"
+                  },
+                  {
+                    "name": "vault_format.rs"
+                  }
+                ]
+              },
+              {
+                "name": "loro_store",
+                "path": "holon-file-sync-ports/src/loro_store",
+                "c4_level": "unknown",
+                "description": "The store port over the Loro documents: the global document, the layout document and the document of each shared page.",
+                "pattern_status": "planned",
+                "content": "The store port over the Loro documents: the global document, the layout\ndocument and the document of each shared page.\n\nLock order: global, layout, then the shares by id. A call holds the lock of\nevery document it reads or writes until its one commit.",
+                "source_file": "holon-file-sync-ports/src/loro_store/mod.rs",
+                "parent": "holon-file-sync-ports",
+                "files": [
+                  {
+                    "name": "batch.rs"
+                  },
+                  {
+                    "name": "fields.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "old_lines.rs"
+                  },
+                  {
+                    "name": "proof.rs"
+                  },
+                  {
+                    "name": "reader.rs"
+                  },
+                  {
+                    "name": "rows.rs"
+                  },
+                  {
+                    "name": "version.rs"
+                  },
+                  {
+                    "name": "view.rs"
+                  }
+                ]
+              },
+              {
+                "name": "record_store",
+                "path": "holon-file-sync-ports/src/record_store",
+                "c4_level": "unknown",
+                "description": "[`RecordStore`]: the records of the file sync in SQL, their texts in `.holon/bases/`.",
+                "pattern_status": "planned",
+                "content": "[`RecordStore`]: the records of the file sync in SQL, their texts in\n`.holon/bases/`.\n\nA text is named in a row by its hash ([`BaseSidecars::hash`]), and counts\nonly when its bytes have that hash. A save writes each text of the changed\nrows before the transaction under a name made of its owner and its hash, so\nthat the rows before the save and the rows after it both find their texts.\nAfter the commit the base goes to `<key>` and the new text of an open write\nto `<key>.intent`, as before, and the copies that no row names are removed.\nWhile the base of an owner is not known, no text of it is removed.\n\nA `file_sync` row is a whole record. The `file` row beside it is a copy for\nother readers; one that says something else is from a version of Holon that\ndoes not know `file_sync`, and then only the `file` row counts. Which of two\nsuch files has a line as a copy tells the page of the line in `block_raw`.\n\nA load or a save takes its turn at its first poll and then runs to its end,\nalso when the caller drops its future. One that waits too long for its turn\nis an error and does nothing.\n\nThe notes live in `.loro/undone-deletions.json`, because the database is\nrebuilt from the files. The folder `.holon/` is the mark of the vault: only\na load makes it, and a save without it writes nothing.",
+                "source_file": "holon-file-sync-ports/src/record_store/mod.rs",
+                "parent": "holon-file-sync-ports",
+                "files": [
+                  {
+                    "name": "json.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  }
+                ]
+              },
+              {
+                "name": "sql_store",
+                "path": "holon-file-sync-ports/src/sql_store",
+                "c4_level": "unknown",
+                "description": "[`StorePort`] over the SQL block tables, for the mode without Loro: one document, and nothing in it is ever \"not loaded\".",
+                "pattern_status": "planned",
+                "content": "[`StorePort`] over the SQL block tables, for the mode without Loro: one\ndocument, and nothing in it is ever \"not loaded\".",
+                "source_file": "holon-file-sync-ports/src/sql_store/mod.rs",
+                "parent": "holon-file-sync-ports",
+                "files": [
+                  {
+                    "name": "fields.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "plan.rs"
+                  },
+                  {
+                    "name": "reads.rs"
+                  },
+                  {
+                    "name": "view.rs"
+                  }
+                ]
+              }
+            ],
+            "files": [
+              {
+                "name": "disk.rs"
+              },
+              {
+                "name": "lib.rs"
+              }
+            ]
+          },
+          {
+            "name": "tests",
+            "path": "holon-file-sync-ports/tests",
+            "dirs": [
+              {
+                "name": "adapters",
+                "path": "holon-file-sync-ports/tests/adapters",
+                "c4_level": "unknown",
+                "description": "The adapters that the core needs beside the disk and the stores.",
+                "pattern_status": "planned",
+                "content": "The adapters that the core needs beside the disk and the stores.",
+                "source_file": "holon-file-sync-ports/tests/adapters/mod.rs",
+                "parent": "holon-file-sync-ports",
+                "files": [
+                  {
+                    "name": "follow_images.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "org_round_trip.rs"
+                  },
+                  {
+                    "name": "recipes.rs"
+                  },
+                  {
+                    "name": "text_merge.rs"
+                  }
+                ]
+              },
+              {
+                "name": "loro_store",
+                "path": "holon-file-sync-ports/tests/loro_store",
+                "files": [
+                  {
+                    "name": "a_change_is_never_seen_in_half.rs"
+                  },
+                  {
+                    "name": "a_line_moves_between_two_documents.rs"
+                  },
+                  {
+                    "name": "how_long_the_store_takes.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "setup.rs"
+                  },
+                  {
+                    "name": "the_file_of_a_shared_page_goes.rs"
+                  },
+                  {
+                    "name": "the_lines_stand_in_the_order_of_a_file.rs"
+                  },
+                  {
+                    "name": "the_port_tells_only_what_the_store_holds.rs"
+                  },
+                  {
+                    "name": "two_devices_edit_one_store.rs"
+                  }
+                ]
+              },
+              {
+                "name": "sql_store",
+                "path": "holon-file-sync-ports/tests/sql_store",
+                "c4_level": "unknown",
+                "description": "`SqlStore` against the tree the test typed: changes beside a second writer, a write that fails in the middle, rows that nobody can read, and a new open of the file after each step.",
+                "pattern_status": "planned",
+                "content": "`SqlStore` against the tree the test typed: changes beside a second writer,\na write that fails in the middle, rows that nobody can read, and a new open\nof the file after each step.",
+                "source_file": "holon-file-sync-ports/tests/sql_store/mod.rs",
+                "parent": "holon-file-sync-ports",
+                "files": [
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "model.rs"
+                  }
+                ]
+              }
+            ],
+            "files": [
+              {
+                "name": "a_running_switch_is_seen.rs"
+              },
+              {
+                "name": "disks.sh"
+              },
+              {
+                "name": "exchange_probe.sh"
+              },
+              {
+                "name": "main.rs"
+              },
+              {
+                "name": "setup.rs"
+              },
+              {
+                "name": "the_disk_port.rs"
+              },
+              {
+                "name": "the_exchange_on_each_disk.rs"
+              },
+              {
+                "name": "the_records_come_back_whole.rs"
+              }
+            ]
+          }
+        ],
+        "files": [
+          {
+            "name": "Cargo.toml"
+          }
+        ]
+      },
+      {
         "name": "holon-filesystem",
         "path": "holon-filesystem",
         "c4_level": "component",
         "description": "FileSystem + FileChangeSource ports with in-memory and notify-based adapters (ADR 0011).",
         "pattern": "Adapter",
         "pattern_status": "planned",
-        "content": "@c4 component\n@c4 layer Core\nPattern: Adapter\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-macros \"entity/operation derive macros\" \"Rust\"\n\nFileSystem + FileChangeSource ports with in-memory and notify-based adapters\n(ADR 0011).\n\nThis crate provides the filesystem port traits and their adapters used by\nother Holon crates.",
+        "content": "@c4 component\n@c4 layer Core\nPattern: Adapter\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-macros \"entity/operation derive macros\" \"Rust\"\n@c4 uses planted-faults \"planted test faults\" \"Rust\"\n\nFileSystem + FileChangeSource ports with in-memory and notify-based adapters\n(ADR 0011).\n\nThis crate provides the filesystem port traits and their adapters used by\nother Holon crates.",
         "source_file": "holon-filesystem/src/lib.rs",
         "layer": "Core",
         "relationships": [
@@ -3119,6 +4152,11 @@
             "target": "holon-macros",
             "label": "entity/operation derive macros",
             "protocol": "Rust"
+          },
+          {
+            "target": "planted-faults",
+            "label": "planted test faults",
+            "protocol": "Rust"
           }
         ],
         "dirs": [
@@ -3129,9 +4167,10 @@
               {
                 "name": "file_sync_controller",
                 "path": "holon-filesystem/src/file_sync_controller",
-                "files": [
+                "dirs": [
                   {
-                    "name": "writeback.rs"
+                    "name": "writeback",
+                    "path": "holon-filesystem/src/file_sync_controller/writeback"
                   }
                 ]
               }
@@ -3147,37 +4186,25 @@
                 "name": "crash_injection.rs"
               },
               {
-                "name": "doc_homes.rs"
-              },
-              {
                 "name": "error.rs"
               },
               {
                 "name": "file.rs"
               },
               {
-                "name": "file_sync_controller.rs"
+                "name": "folder_id.rs"
               },
               {
                 "name": "fs_port.rs"
               },
               {
-                "name": "identity_transfer.rs"
-              },
-              {
-                "name": "identity_transfer_tests.rs"
-              },
-              {
                 "name": "in_memory.rs"
-              },
-              {
-                "name": "ingest_progress.rs"
               },
               {
                 "name": "lib.rs"
               },
               {
-                "name": "sync_base_store.rs"
+                "name": "state_dir.rs"
               },
               {
                 "name": "sync_conflict.rs"
@@ -3193,9 +4220,6 @@
               },
               {
                 "name": "vault_path.rs"
-              },
-              {
-                "name": "writeback_net.rs"
               },
               {
                 "name": "writeback_render.rs"
@@ -3214,17 +4238,41 @@
                     "name": "sync_base_legacy_sample.json"
                   }
                 ]
+              },
+              {
+                "name": "state_folder_support",
+                "path": "holon-filesystem/tests/state_folder_support",
+                "files": [
+                  {
+                    "name": "mod.rs"
+                  }
+                ]
               }
             ],
             "files": [
               {
-                "name": "find_foreign_blocks_cost.rs"
+                "name": "a_long_title_is_written.rs"
+              },
+              {
+                "name": "a_write_stages_only_where_nothing_is.rs"
               },
               {
                 "name": "nearest_page_ancestor_walk.rs"
               },
               {
                 "name": "path_collision_key_matches_the_host.rs"
+              },
+              {
+                "name": "staged_name_of_a_new_file.rs"
+              },
+              {
+                "name": "state_folder_bases.rs"
+              },
+              {
+                "name": "state_folder_staged_names.rs"
+              },
+              {
+                "name": "store_values_pbt.rs"
               }
             ]
           }
@@ -3242,7 +4290,7 @@
         "description": "Frontend session abstraction and the MVVM **ViewModel** layer — owns the reactive `ReactiveViewModel` tree that the GPUI and TUI Views observe.",
         "pattern": "MVVM ViewModel",
         "pattern_status": "planned",
-        "content": "@c4 component\n@c4 layer Core\nPattern: MVVM ViewModel\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-filesystem \"filesystem ports\" \"Rust\"\n@c4 uses holon-macros \"entity/operation derive macros\" \"Rust\"\n@c4 uses holon-advice \"runtime advice rules\" \"Rust\"\n@c4 uses holon-oracles \"live ref-less invariants\" \"Rust\"\n@c4 uses holon-org-format \"org parse/render\" \"Rust\"\n@c4 uses holon-pbt-core \"PBT transition traits\" \"Rust\"\n\nFrontend session abstraction and the MVVM **ViewModel** layer — owns the\nreactive `ReactiveViewModel` tree that the GPUI and TUI Views observe.\n\nUses `premortem` for layered config (Defaults → TOML → CLI/env) and `clap`\nfor CLI parsing. Configuration is defined once in [`config::HolonConfig`]\nand automatically gets CLI + env var + TOML file support.\n\n# Usage\n\n```rust,ignore\nuse holon_frontend::{FrontendSession, cli};\n\nlet (config, session_cfg, config_dir, locked) =\n    cli::build_session(widgets)?;\nlet session = FrontendSession::new_from_config(\n    config, session_cfg, config_dir, locked,\n).await?;\n```",
+        "content": "@c4 component\n@c4 layer Core\nPattern: MVVM ViewModel\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-filesystem \"filesystem ports\" \"Rust\"\n@c4 uses holon-macros \"entity/operation derive macros\" \"Rust\"\n@c4 uses holon-oracles \"live ref-less invariants\" \"Rust\"\n@c4 uses holon-org-format \"org parse/render\" \"Rust\"\n@c4 uses holon-pbt-core \"PBT transition traits\" \"Rust\"\n\nFrontend session abstraction and the MVVM **ViewModel** layer — owns the\nreactive `ReactiveViewModel` tree that the GPUI and TUI Views observe.\n\nUses `premortem` for layered config (Defaults → TOML → CLI/env) and `clap`\nfor CLI parsing. Configuration is defined once in [`config::HolonConfig`]\nand automatically gets CLI + env var + TOML file support.\n\n# Usage\n\n```rust,ignore\nuse holon_frontend::{FrontendSession, cli};\n\nlet (config, session_cfg, config_dir, locked) =\n    cli::build_session(widgets)?;\nlet session = FrontendSession::new_from_config(\n    config, session_cfg, config_dir, locked,\n).await?;\n```",
         "source_file": "holon-frontend/src/lib.rs",
         "layer": "Core",
         "relationships": [
@@ -3267,11 +4315,6 @@
             "protocol": "Rust"
           },
           {
-            "target": "holon-advice",
-            "label": "runtime advice rules",
-            "protocol": "Rust"
-          },
-          {
             "target": "holon-oracles",
             "label": "live ref-less invariants",
             "protocol": "Rust"
@@ -3289,8 +4332,8 @@
         ],
         "code_elements": [
           {
-            "name": "SendState",
-            "kind": "enum",
+            "name": "ComposedMessage",
+            "kind": "struct",
             "description": "The ViewModel of Holon's MVVM UI — a persistent reactive node."
           }
         ],
@@ -3427,6 +4470,9 @@
                     "name": "row.rs"
                   },
                   {
+                    "name": "row_notice.rs"
+                  },
+                  {
                     "name": "section.rs"
                   },
                   {
@@ -3458,6 +4504,18 @@
                   },
                   {
                     "name": "view_mode_switcher.rs"
+                  }
+                ]
+              },
+              {
+                "name": "typed_writes",
+                "path": "holon-frontend/src/typed_writes",
+                "files": [
+                  {
+                    "name": "queue.rs"
+                  },
+                  {
+                    "name": "tests.rs"
                   }
                 ]
               },
@@ -3501,9 +4559,6 @@
                 "name": "answer.rs"
               },
               {
-                "name": "bridge_thread.rs"
-              },
-              {
                 "name": "cdc.rs"
               },
               {
@@ -3526,6 +4581,9 @@
               },
               {
                 "name": "dispatch_journal.rs"
+              },
+              {
+                "name": "dispatch_task.rs"
               },
               {
                 "name": "echo.rs"
@@ -3559,6 +4617,9 @@
               },
               {
                 "name": "integration_vars.rs"
+              },
+              {
+                "name": "keyboard_nav.rs"
               },
               {
                 "name": "lane_filtered_provider.rs"
@@ -3606,6 +4667,9 @@
                 "name": "pbt_caps.rs"
               },
               {
+                "name": "pbt_edit_keys.rs"
+              },
+              {
                 "name": "platform.rs"
               },
               {
@@ -3642,6 +4706,9 @@
                 "name": "rich_text_selection.rs"
               },
               {
+                "name": "row_notices.rs"
+              },
+              {
                 "name": "row_origin.rs"
               },
               {
@@ -3649,6 +4716,12 @@
               },
               {
                 "name": "size_expectation.rs"
+              },
+              {
+                "name": "sort_notice.rs"
+              },
+              {
+                "name": "starting.rs"
               },
               {
                 "name": "sticky_accordion.rs"
@@ -3664,6 +4737,9 @@
               },
               {
                 "name": "tour.rs"
+              },
+              {
+                "name": "typed_writes.rs"
               },
               {
                 "name": "user_driver.rs"
@@ -3710,6 +4786,9 @@
                 "name": "authored_builder_input_draws_error.rs"
               },
               {
+                "name": "block_on_runtime_contract.rs"
+              },
+              {
                 "name": "bottom_dock.rs"
               },
               {
@@ -3734,16 +4813,28 @@
                 "name": "drawer_open_state.rs"
               },
               {
+                "name": "drawn_order_matches_store.rs"
+              },
+              {
                 "name": "driver_settle_schedule.rs"
               },
               {
                 "name": "every_builder_survives_authored_args.rs"
               },
               {
+                "name": "focus_chord_origin.rs"
+              },
+              {
                 "name": "inert_integration_disclosure.rs"
               },
               {
                 "name": "integration_secret_lookup.rs"
+              },
+              {
+                "name": "interpretation_cost.rs"
+              },
+              {
+                "name": "keystroke_conformance.rs"
               },
               {
                 "name": "list_wrap_keyword.rs"
@@ -3785,7 +4876,16 @@
                 "name": "row_id_boundary.rs"
               },
               {
+                "name": "row_notice.rs"
+              },
+              {
+                "name": "row_notices_follow_the_bus.rs"
+              },
+              {
                 "name": "secret_account_collisions.rs"
+              },
+              {
+                "name": "secret_custody_rows.rs"
               },
               {
                 "name": "secret_preference_storage.rs"
@@ -3806,16 +4906,25 @@
                 "name": "slot_reconcile.rs"
               },
               {
+                "name": "sort_key_order.rs"
+              },
+              {
                 "name": "state_toggle_bool_binding.rs"
               },
               {
                 "name": "stored_secret_row.rs"
               },
               {
+                "name": "sync_wait_frees_its_worker.rs"
+              },
+              {
                 "name": "text_color_token.rs"
               },
               {
                 "name": "text_style_kwarg.rs"
+              },
+              {
+                "name": "typed_writes_session.rs"
               },
               {
                 "name": "ui_watermark_schedule.rs"
@@ -3851,7 +4960,7 @@
         "description": "Shared test infrastructure for Holon integration tests",
         "pattern": "Test Harness",
         "pattern_status": "planned",
-        "content": "@c4 component\n@c4 layer Testing\nPattern: Test Harness\n@c4 uses holon \"core orchestration\" \"Rust\"\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-app \"DI composition root\" \"Rust\"\n@c4 uses holon-block-roundtrip-testing \"block round-trip generators\" \"Rust\"\n@c4 uses holon-filesystem \"filesystem ports\" \"Rust\"\n@c4 uses holon-frontend \"frontend session abstraction\" \"Rust\"\n@c4 uses holon-layout-testing \"layout PBT primitives\" \"Rust\"\n@c4 uses holon-mcp \"MCP frontend\" \"Rust\"\n@c4 uses holon-mcp-client \"MCP client providers\" \"Rust\"\n@c4 uses holon-orgmode \"org-mode sync I/O\" \"Rust\"\n@c4 uses holon-pbt-core \"PBT transition traits\" \"Rust\"\n@c4 uses holon-loro \"Loro CRDT backend & P2P sync\" \"Rust\"\n@c4 uses holon-profiles \"entity profile resolution\" \"Rust\"\n@c4 uses holon-advice \"runtime advice rules\" \"Rust\"\n@c4 uses holon-capability \"format capability profiles\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-connections \"remote-list sync round\" \"Rust\"\n@c4 uses holon-connections-testing \"in-process fixture peers\" \"Rust\"\n@c4 uses holon-kitchen \"kitchen domain: recipes & shopping\" \"Rust\"\n@c4 uses holon-loro-testing \"Loro subsystem PBT slice\" \"Rust\"\n@c4 uses holon-loro-wiring \"Loro-to-engine wiring\" \"Rust\"\n@c4 uses holon-macros \"entity/operation derive macros\" \"Rust\"\n@c4 uses holon-net \"derived Petri-net projection\" \"Rust\"\n@c4 uses holon-oracles \"live ref-less invariants\" \"Rust\"\n@c4 uses holon-org-format \"org parse/render\" \"Rust\"\n@c4 uses holon-sharing \"ADR 0028 policy overlay\" \"Rust\"\n@c4 uses holon-turso \"Turso storage adapter\" \"Rust\"\n@c4 uses holon-turso-testing \"Turso subsystem PBT slice\" \"Rust\"\n\nShared test infrastructure for Holon integration tests\n\nThis module provides reusable components for both property-based tests\nand Cucumber BDD tests.",
+        "content": "@c4 component\n@c4 layer Testing\nPattern: Test Harness\n@c4 uses holon \"core orchestration\" \"Rust\"\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-app \"DI composition root\" \"Rust\"\n@c4 uses holon-block-roundtrip-testing \"block round-trip generators\" \"Rust\"\n@c4 uses holon-filesystem \"filesystem ports\" \"Rust\"\n@c4 uses holon-frontend \"frontend session abstraction\" \"Rust\"\n@c4 uses holon-layout-testing \"layout PBT primitives\" \"Rust\"\n@c4 uses holon-mcp \"MCP frontend\" \"Rust\"\n@c4 uses holon-mcp-client \"MCP client providers\" \"Rust\"\n@c4 uses holon-orgmode \"org-mode sync I/O\" \"Rust\"\n@c4 uses holon-pbt-core \"PBT transition traits\" \"Rust\"\n@c4 uses holon-loro \"Loro CRDT backend & P2P sync\" \"Rust\"\n@c4 uses holon-profiles \"entity profile resolution\" \"Rust\"\n@c4 uses holon-advice \"runtime advice rules\" \"Rust\"\n@c4 uses holon-capability \"format capability profiles\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-connections \"remote-list sync round\" \"Rust\"\n@c4 uses holon-connections-testing \"in-process fixture peers\" \"Rust\"\n@c4 uses holon-kitchen \"kitchen domain: recipes & shopping\" \"Rust\"\n@c4 uses holon-loro-testing \"Loro subsystem PBT slice\" \"Rust\"\n@c4 uses holon-loro-wiring \"Loro-to-engine wiring\" \"Rust\"\n@c4 uses holon-macros \"entity/operation derive macros\" \"Rust\"\n@c4 uses holon-net \"derived Petri-net projection\" \"Rust\"\n@c4 uses holon-oracles \"live ref-less invariants\" \"Rust\"\n@c4 uses holon-org-format \"org parse/render\" \"Rust\"\n@c4 uses holon-sharing \"ADR 0028 policy overlay\" \"Rust\"\n@c4 uses holon-turso \"Turso storage adapter\" \"Rust\"\n@c4 uses holon-turso-testing \"Turso subsystem PBT slice\" \"Rust\"\n@c4 uses planted-faults \"switch one planted fault on\" \"Rust\"\n\nShared test infrastructure for Holon integration tests\n\nThis module provides reusable components for both property-based tests\nand Cucumber BDD tests.",
         "source_file": "holon-integration-tests/src/lib.rs",
         "layer": "Testing",
         "relationships": [
@@ -3993,6 +5102,11 @@
           {
             "target": "holon-turso-testing",
             "label": "Turso subsystem PBT slice",
+            "protocol": "Rust"
+          },
+          {
+            "target": "planted-faults",
+            "label": "switch one planted fault on",
             "protocol": "Rust"
           }
         ],
@@ -4153,6 +5267,9 @@
                             "name": "drawer_open_matches_ref.rs"
                           },
                           {
+                            "name": "drawn_sibling_order.rs"
+                          },
+                          {
                             "name": "editable_text_has_draggable.rs"
                           },
                           {
@@ -4225,6 +5342,9 @@
                             "name": "main_panel_rows_match_focus.rs"
                           },
                           {
+                            "name": "main_panel_shows_home.rs"
+                          },
+                          {
                             "name": "mark_bounds_within_content.rs"
                           },
                           {
@@ -4267,7 +5387,13 @@
                             "name": "paint_text_styling.rs"
                           },
                           {
+                            "name": "pair_settle_writes_nothing.rs"
+                          },
+                          {
                             "name": "read_only_home_refuses_writes.rs"
+                          },
+                          {
+                            "name": "receiver_org_render_fixed_point.rs"
                           },
                           {
                             "name": "remote_list_mirror_matches_ref.rs"
@@ -4310,6 +5436,15 @@
                           },
                           {
                             "name": "task_state_storage_coherence.rs"
+                          },
+                          {
+                            "name": "twin_children_reachable.rs"
+                          },
+                          {
+                            "name": "twin_key_fields_agree.rs"
+                          },
+                          {
+                            "name": "twin_key_one_sql_row.rs"
                           },
                           {
                             "name": "two_instance_convergence.rs"
@@ -4544,10 +5679,16 @@
                         "name": "integration_tests.rs"
                       },
                       {
+                        "name": "live_query_rows.rs"
+                      },
+                      {
                         "name": "navigation_pbt.rs"
                       },
                       {
                         "name": "peer_image_data.rs"
+                      },
+                      {
+                        "name": "restart_reads_file.rs"
                       },
                       {
                         "name": "structural_pbt.rs"
@@ -4617,6 +5758,9 @@
                             "name": "drawer_open_matches_ref.rs"
                           },
                           {
+                            "name": "drawn_sibling_order.rs"
+                          },
+                          {
                             "name": "editable_text_has_draggable.rs"
                           },
                           {
@@ -4683,6 +5827,9 @@
                             "name": "main_panel_rows_match_focus.rs"
                           },
                           {
+                            "name": "main_panel_shows_home.rs"
+                          },
+                          {
                             "name": "mark_bounds_within_content.rs"
                           },
                           {
@@ -4728,7 +5875,13 @@
                             "name": "paint_text_styling.rs"
                           },
                           {
+                            "name": "pair_settle_writes_nothing.rs"
+                          },
+                          {
                             "name": "read_only_home_refuses_writes.rs"
+                          },
+                          {
+                            "name": "receiver_org_render_fixed_point.rs"
                           },
                           {
                             "name": "remote_list_mirror_matches_ref.rs"
@@ -4774,6 +5927,15 @@
                           },
                           {
                             "name": "task_state_storage_coherence.rs"
+                          },
+                          {
+                            "name": "twin_children_reachable.rs"
+                          },
+                          {
+                            "name": "twin_key_fields_agree.rs"
+                          },
+                          {
+                            "name": "twin_key_one_sql_row.rs"
                           },
                           {
                             "name": "two_instance_convergence.rs"
@@ -4851,6 +6013,9 @@
                       }
                     ],
                     "files": [
+                      {
+                        "name": "fixed_point.rs"
+                      },
                       {
                         "name": "mod.rs"
                       },
@@ -5090,6 +6255,9 @@
                         "name": "create_document.rs"
                       },
                       {
+                        "name": "create_fixed_id_offline.rs"
+                      },
+                      {
                         "name": "create_page_at_freed_path.rs"
                       },
                       {
@@ -5112,6 +6280,9 @@
                       },
                       {
                         "name": "delete_line_from_file.rs"
+                      },
+                      {
+                        "name": "delete_page.rs"
                       },
                       {
                         "name": "delete_placed_root.rs"
@@ -5181,9 +6352,6 @@
                       },
                       {
                         "name": "focus_editable_text.rs"
-                      },
-                      {
-                        "name": "full_sync.rs"
                       },
                       {
                         "name": "git_init.rs"
@@ -5333,6 +6501,9 @@
                         "name": "set_edge_field.rs"
                       },
                       {
+                        "name": "set_home.rs"
+                      },
+                      {
                         "name": "set_typed_entity_field.rs"
                       },
                       {
@@ -5391,6 +6562,9 @@
                       },
                       {
                         "name": "unpin_block.rs"
+                      },
+                      {
+                        "name": "unshare_page.rs"
                       },
                       {
                         "name": "wheel_scroll.rs"
@@ -5601,6 +6775,15 @@
                     "name": "window_slice.rs"
                   }
                 ]
+              },
+              {
+                "name": "test_tracing",
+                "path": "holon-integration-tests/src/test_tracing",
+                "files": [
+                  {
+                    "name": "root_release_order_pbt.rs"
+                  }
+                ]
               }
             ],
             "files": [
@@ -5615,6 +6798,15 @@
               },
               {
                 "name": "faults.rs"
+              },
+              {
+                "name": "file_meter.rs"
+              },
+              {
+                "name": "held_watcher.rs"
+              },
+              {
+                "name": "kept_copies.rs"
               },
               {
                 "name": "lib.rs"
@@ -5641,6 +6833,9 @@
                 "name": "screenshot_overlay.rs"
               },
               {
+                "name": "sort_notice.rs"
+              },
+              {
                 "name": "template_fixture.rs"
               },
               {
@@ -5651,6 +6846,9 @@
               },
               {
                 "name": "ui_driver.rs"
+              },
+              {
+                "name": "vault_files.rs"
               },
               {
                 "name": "web_arm.rs"
@@ -5681,6 +6879,36 @@
                 "parent": "holon-integration-tests",
                 "files": [
                   {
+                    "name": "a_copy_only_for_text_that_only_holon_has.rs"
+                  },
+                  {
+                    "name": "a_file_moved_outside_loses_no_text.rs"
+                  },
+                  {
+                    "name": "a_file_on_the_recorded_path_is_the_pages.rs"
+                  },
+                  {
+                    "name": "a_file_that_is_not_taken_in_keeps_no_layout_away.rs"
+                  },
+                  {
+                    "name": "a_held_page_merges_like_a_free_one.rs"
+                  },
+                  {
+                    "name": "a_page_keeps_its_file_without_its_id_line.rs"
+                  },
+                  {
+                    "name": "a_pages_file_follows_its_page.rs"
+                  },
+                  {
+                    "name": "an_edit_during_an_everyday_start_shows_at_once.rs"
+                  },
+                  {
+                    "name": "an_edit_of_a_shared_block_in_its_file_arrives.rs"
+                  },
+                  {
+                    "name": "an_older_layout_gets_no_file.rs"
+                  },
+                  {
                     "name": "boot_projector_gated_on_scan.rs"
                   },
                   {
@@ -5691,6 +6919,9 @@
                   },
                   {
                     "name": "boot_step_fault_degrades.rs"
+                  },
+                  {
+                    "name": "closed_store.rs"
                   },
                   {
                     "name": "cold_boot_share_disclosure.rs"
@@ -5714,6 +6945,9 @@
                     "name": "junction_survives_reboot_repro.rs"
                   },
                   {
+                    "name": "kept_copies.rs"
+                  },
+                  {
                     "name": "marks_lengthening_batch_no_quarantine.rs"
                   },
                   {
@@ -5723,13 +6957,37 @@
                     "name": "mod.rs"
                   },
                   {
+                    "name": "new_file_under_a_moved_pages_name.rs"
+                  },
+                  {
                     "name": "pairing_deferred_reimport_boots.rs"
                   },
                   {
                     "name": "phantom_loro_exists_repro.rs"
                   },
                   {
+                    "name": "refused_file_keeps_its_text.rs"
+                  },
+                  {
+                    "name": "several_files_with_one_pages_name.rs"
+                  },
+                  {
+                    "name": "share_boot_fixtures.rs"
+                  },
+                  {
+                    "name": "share_mount_boot_writeback.rs"
+                  },
+                  {
+                    "name": "share_mount_row_tree.rs"
+                  },
+                  {
                     "name": "stop_writes_late_delivered_edits.rs"
+                  },
+                  {
+                    "name": "todays_file_while_holon_runs.rs"
+                  },
+                  {
+                    "name": "two_files_with_one_page_id.rs"
                   },
                   {
                     "name": "watch_context_boot_purge.rs"
@@ -5846,6 +7104,9 @@
                     "name": "multiline_property_write_boundary.rs"
                   },
                   {
+                    "name": "outside_write_while_keys_wait.rs"
+                  },
+                  {
                     "name": "schedule_boundary_observables.rs"
                   },
                   {
@@ -5859,6 +7120,9 @@
                   },
                   {
                     "name": "undo_prod_session_wiring.rs"
+                  },
+                  {
+                    "name": "undo_takes_back_own_step.rs"
                   }
                 ]
               },
@@ -6073,6 +7337,9 @@
                     "name": "loro_projection_atomic_advance.rs"
                   },
                   {
+                    "name": "loro_projection_rows_follow_both_docs.rs"
+                  },
+                  {
                     "name": "loro_projection_settle.rs"
                   },
                   {
@@ -6106,6 +7373,9 @@
                     "name": "loro_typed_writer_census.rs"
                   },
                   {
+                    "name": "loro_typing_on_two_devices.rs"
+                  },
+                  {
                     "name": "loro_unseeded_vault_split.rs"
                   },
                   {
@@ -6125,6 +7395,9 @@
                   },
                   {
                     "name": "template_instantiation_stored_columns.rs"
+                  },
+                  {
+                    "name": "undo_of_typing_restores_every_step.rs"
                   }
                 ]
               },
@@ -6138,6 +7411,12 @@
                 "source_file": "holon-integration-tests/tests/org_suite/mod.rs",
                 "parent": "holon-integration-tests",
                 "files": [
+                  {
+                    "name": "a_copied_block_below_another_heading.rs"
+                  },
+                  {
+                    "name": "a_deleted_line_stays_away.rs"
+                  },
                   {
                     "name": "bidirectional_sync.rs"
                   },
@@ -6158,6 +7437,9 @@
                   },
                   {
                     "name": "idless_external_reedit_dup.rs"
+                  },
+                  {
+                    "name": "indented_source_block_keeps_its_first_line.rs"
                   },
                   {
                     "name": "journals_folder_is_the_seeded_page.rs"
@@ -6187,6 +7469,9 @@
                     "name": "org_serializer_prod_content_parity.rs"
                   },
                   {
+                    "name": "outside_edit_keeps_unsaved_edit.rs"
+                  },
+                  {
                     "name": "probe_link_marks_roundtrip.rs"
                   },
                   {
@@ -6194,6 +7479,9 @@
                   },
                   {
                     "name": "settle_reaches_write_targets.rs"
+                  },
+                  {
+                    "name": "turn_into_page_keeps_the_page.rs"
                   },
                   {
                     "name": "writeback_stale_cross_doc_prune.rs"
@@ -6209,7 +7497,60 @@
                 "content": "Tests that read back ERROR events and background-worker panics through\n`test_tracing::SpanCollector`.\n\n`SpanCollector::global()` installs the process-global subscriber carrying\n`ErrorCaptureLayer` and PANICS if anything else claimed the global default\nfirst. So no member of this suite may install a subscriber of its own, and\nno test that installs one (see `boot_suite`) may move in here. What the\ncollector CAPTURES is per-`TestScope`, not global, so these tests still run\nin parallel in one process.",
                 "source_file": "holon-integration-tests/tests/span_capture_suite/mod.rs",
                 "parent": "holon-integration-tests",
+                "dirs": [
+                  {
+                    "name": "ordinary_uses",
+                    "path": "holon-integration-tests/tests/span_capture_suite/ordinary_uses",
+                    "files": [
+                      {
+                        "name": "at_rest.rs"
+                      },
+                      {
+                        "name": "both_sides.rs"
+                      },
+                      {
+                        "name": "lost_records.rs"
+                      },
+                      {
+                        "name": "names.rs"
+                      },
+                      {
+                        "name": "new_title.rs"
+                      },
+                      {
+                        "name": "old_leftovers.rs"
+                      },
+                      {
+                        "name": "old_reader.rs"
+                      },
+                      {
+                        "name": "old_recipes.rs"
+                      },
+                      {
+                        "name": "pairing.rs"
+                      },
+                      {
+                        "name": "program_saves.rs"
+                      },
+                      {
+                        "name": "quit_at_once.rs"
+                      },
+                      {
+                        "name": "share_lost_record.rs"
+                      },
+                      {
+                        "name": "share_mark.rs"
+                      }
+                    ]
+                  }
+                ],
                 "files": [
+                  {
+                    "name": "a_page_keeps_its_blocks_and_its_own_lines.rs"
+                  },
+                  {
+                    "name": "cell_edit_trace.rs"
+                  },
                   {
                     "name": "declared_column_parity.rs"
                   },
@@ -6220,10 +7561,22 @@
                     "name": "host_page_with_inline_subpages_ingest.rs"
                   },
                   {
+                    "name": "interaction_sequence_trace.rs"
+                  },
+                  {
                     "name": "interaction_trace_connectivity.rs"
                   },
                   {
+                    "name": "key_event_trace.rs"
+                  },
+                  {
+                    "name": "late_page_file.rs"
+                  },
+                  {
                     "name": "mod.rs"
+                  },
+                  {
+                    "name": "ordinary_uses.rs"
                   },
                   {
                     "name": "periodic_reads_outside_budget.rs"
@@ -6236,6 +7589,9 @@
                   },
                   {
                     "name": "split_doc_root_idless_duplicates.rs"
+                  },
+                  {
+                    "name": "statement_window_membership.rs"
                   },
                   {
                     "name": "substrate_corruption_faults.rs"
@@ -6298,9 +7654,21 @@
                     "name": "watch_ui.rs"
                   }
                 ]
+              },
+              {
+                "name": "two_instance_composed_pbt",
+                "path": "holon-integration-tests/tests/two_instance_composed_pbt",
+                "files": [
+                  {
+                    "name": "vault_replication.rs"
+                  }
+                ]
               }
             ],
             "files": [
+              {
+                "name": "a_join_blocks_no_action.rs"
+              },
               {
                 "name": "advice_live_mcp_gate.rs"
               },
@@ -6455,9 +7823,6 @@
                 "name": "structural_burst_under_lag.rs"
               },
               {
-                "name": "subtree_of_bfs_cost_turso.rs"
-              },
-              {
                 "name": "task_keyword_under_lag.rs"
               },
               {
@@ -6467,10 +7832,16 @@
                 "name": "timing_assertion_scanner_pbt.rs"
               },
               {
+                "name": "turn_into_page_under_lag.rs"
+              },
+              {
                 "name": "two_instance_composed_pbt.rs"
               },
               {
                 "name": "undo_redo_reference_heal.rs"
+              },
+              {
+                "name": "undo_under_lag.rs"
               },
               {
                 "name": "vault_scale_interaction_latency.rs"
@@ -6770,6 +8141,9 @@
                 "name": "examples.rs"
               },
               {
+                "name": "main.rs"
+              },
+              {
                 "name": "props.rs"
               }
             ]
@@ -7001,6 +8375,55 @@
             "path": "holon-loro/src",
             "dirs": [
               {
+                "name": "iroh_sync_adapter",
+                "path": "holon-loro/src/iroh_sync_adapter",
+                "dirs": [
+                  {
+                    "name": "adapter",
+                    "path": "holon-loro/src/iroh_sync_adapter/adapter",
+                    "files": [
+                      {
+                        "name": "exchange_pbt.rs"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "name": "loro_share_backend",
+                "path": "holon-loro/src/loro_share_backend",
+                "dirs": [
+                  {
+                    "name": "tests",
+                    "path": "holon-loro/src/loro_share_backend/tests",
+                    "dirs": [
+                      {
+                        "name": "owner_keeps_page",
+                        "path": "holon-loro/src/loro_share_backend/tests/owner_keeps_page",
+                        "files": [
+                          {
+                            "name": "at_each_step.rs"
+                          },
+                          {
+                            "name": "beside_the_owners_end.rs"
+                          }
+                        ]
+                      }
+                    ],
+                    "files": [
+                      {
+                        "name": "owner_keeps_page.rs"
+                      }
+                    ]
+                  }
+                ],
+                "files": [
+                  {
+                    "name": "owner_unshare.rs"
+                  }
+                ]
+              },
+              {
                 "name": "owner_identity",
                 "path": "holon-loro/src/owner_identity",
                 "c4_level": "unknown",
@@ -7045,6 +8468,9 @@
                 "name": "deleted_container_purge.rs"
               },
               {
+                "name": "device_endpoint_pbt.rs"
+              },
+              {
                 "name": "device_key_custody.rs"
               },
               {
@@ -7076,6 +8502,9 @@
               },
               {
                 "name": "iroh_sync_adapter.rs"
+              },
+              {
+                "name": "join_at_start.rs"
               },
               {
                 "name": "keystroke_lock_wait_probe.rs"
@@ -7126,6 +8555,9 @@
                 "name": "mergeable_child.rs"
               },
               {
+                "name": "mount_index_pbt.rs"
+              },
+              {
                 "name": "multi_peer.rs"
               },
               {
@@ -7168,6 +8600,9 @@
                 "name": "stored_iroh_formats.rs"
               },
               {
+                "name": "subtree_copy.rs"
+              },
+              {
                 "name": "sync_transport.rs"
               },
               {
@@ -7184,6 +8619,9 @@
               },
               {
                 "name": "tree_watch.rs"
+              },
+              {
+                "name": "typed_splice.rs"
               },
               {
                 "name": "update_log.rs"
@@ -7215,6 +8653,12 @@
             ],
             "files": [
               {
+                "name": "a_join_is_finished_at_the_start.rs"
+              },
+              {
+                "name": "a_listener_joins_during_an_event.rs"
+              },
+              {
                 "name": "batch_rollback_guard.rs"
               },
               {
@@ -7224,7 +8668,16 @@
                 "name": "compacted_peer_receives_concurrent_edits.rs"
               },
               {
+                "name": "device_key_account_pbt.rs"
+              },
+              {
+                "name": "ending_a_share_is_warned_of.rs"
+              },
+              {
                 "name": "field_write_cost.rs"
+              },
+              {
+                "name": "incremental_reader_agrees_pbt.rs"
               },
               {
                 "name": "layout_create_idempotence.rs"
@@ -7239,7 +8692,7 @@
                 "name": "pairing_boot_degraded.rs"
               },
               {
-                "name": "pairing_refuses_trimmed_owner.rs"
+                "name": "pairing_refuses_own_invite.rs"
               },
               {
                 "name": "persisted_read_is_consistent.rs"
@@ -7275,6 +8728,9 @@
                 "name": "transient_text_merge_pbt.rs"
               },
               {
+                "name": "trim_keeps_history_peers_need_pbt.rs"
+              },
+              {
                 "name": "typed_entity_block_projection.rs"
               },
               {
@@ -7299,6 +8755,9 @@
                 "name": "undo_history_trim_probe.rs"
               },
               {
+                "name": "unreached_pairing_parts.rs"
+              },
+              {
                 "name": "update_log_cost.rs"
               },
               {
@@ -7306,6 +8765,9 @@
               },
               {
                 "name": "with_write_is_isolation_not_rollback.rs"
+              },
+              {
+                "name": "write_below_deleted_page.rs"
               }
             ]
           }
@@ -7448,6 +8910,9 @@
             "path": "holon-loro-testing/tests",
             "files": [
               {
+                "name": "main.rs"
+              },
+              {
                 "name": "move_storm_convergence.rs"
               },
               {
@@ -7530,6 +8995,9 @@
             "path": "holon-loro-wiring/src",
             "files": [
               {
+                "name": "device_joins.rs"
+              },
+              {
                 "name": "device_key_net.rs"
               },
               {
@@ -7537,6 +9005,12 @@
               },
               {
                 "name": "focus_roots_feed.rs"
+              },
+              {
+                "name": "join_net.rs"
+              },
+              {
+                "name": "join_net_pbt.rs"
               },
               {
                 "name": "lib.rs"
@@ -7558,6 +9032,12 @@
               },
               {
                 "name": "pbt_infrastructure.rs"
+              },
+              {
+                "name": "share_credential_net.rs"
+              },
+              {
+                "name": "share_rehydration_hold.rs"
               },
               {
                 "name": "typed_entity_sink.rs"
@@ -7806,6 +9286,9 @@
               }
             ],
             "files": [
+              {
+                "name": "authored_text_survives.rs"
+              },
               {
                 "name": "documents.rs"
               },
@@ -8087,6 +9570,9 @@
               },
               {
                 "name": "http_bounds.rs"
+              },
+              {
+                "name": "ics_series.rs"
               },
               {
                 "name": "inbound_bounds.rs"
@@ -8468,6 +9954,12 @@
                     "name": "model.rs"
                   },
                   {
+                    "name": "names.rs"
+                  },
+                  {
+                    "name": "tally.rs"
+                  },
+                  {
                     "name": "twin_names.rs"
                   },
                   {
@@ -8524,10 +10016,19 @@
                 "name": "enabledness.rs"
               },
               {
+                "name": "error_texts.rs"
+              },
+              {
                 "name": "exec_answer.rs"
               },
               {
                 "name": "exec_cas.rs"
+              },
+              {
+                "name": "exec_isolation.rs"
+              },
+              {
+                "name": "exec_manual_clear.rs"
               },
               {
                 "name": "exec_marks.rs"
@@ -8545,6 +10046,12 @@
                 "name": "exec_redecide.rs"
               },
               {
+                "name": "exec_retention.rs"
+              },
+              {
+                "name": "exec_stale_done.rs"
+              },
+              {
                 "name": "exec_timers.rs"
               },
               {
@@ -8552,6 +10059,9 @@
               },
               {
                 "name": "exec_unknown.rs"
+              },
+              {
+                "name": "exec_write_cost.rs"
               },
               {
                 "name": "guard_classifier_pbt.rs"
@@ -8603,6 +10113,9 @@
               },
               {
                 "name": "refinement_agreement.rs"
+              },
+              {
+                "name": "rounds_interleaving.rs"
               },
               {
                 "name": "transition_key.rs"
@@ -8680,6 +10193,9 @@
               },
               {
                 "name": "layout.rs"
+              },
+              {
+                "name": "main.rs"
               },
               {
                 "name": "svg.rs"
@@ -8764,6 +10280,12 @@
               }
             ],
             "files": [
+              {
+                "name": "due.rs"
+              },
+              {
+                "name": "due_out_of_rounds.rs"
+              },
               {
                 "name": "leaderless_group_identity.rs"
               },
@@ -8926,7 +10448,7 @@
         "description": "Org-mode format: pure parsing and rendering.",
         "pattern": "Adapter",
         "pattern_status": "planned",
-        "content": "@c4 component\n@c4 layer Adapters\nPattern: Adapter\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n\nOrg-mode format: pure parsing and rendering.\n\nThis crate contains the format-level concerns for org-mode files:\n- **Parsing**: `parse_org_file` converts `&str` content into typed `Block`\n  entities.\n- **Rendering**: `OrgRenderer` serializes `Block` entities back to org text.\n\nNo disk I/O, no file watching, no DI wiring. Depends only on `holon-api`\ntypes and pure format libraries (`orgize`, `sha2`, `hex`, `chrono`, `uuid`).\n\nThe disk I/O and sync layer lives in `holon-orgmode`, which re-exports //\nALLOW(compatibility): see holon-orgmode crate header everything from this\ncrate so older import paths keep resolving.",
+        "content": "@c4 component\n@c4 layer Adapters\nPattern: Adapter\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n\nOrg-mode format: pure parsing and rendering.\n\nThis crate contains the format-level concerns for org-mode files:\n- **Parsing**: `parse_org_file` converts `&str` content into typed `Block`\n  entities.\n- **Rendering**: `OrgRenderer` serializes `Block` entities back to org text.\n\nNo disk I/O, no file watching, no DI wiring. Depends only on `holon-api`\ntypes and pure format libraries (`orgize`, `chrono`, `uuid`).\n\nThe disk I/O and sync layer lives in `holon-orgmode`, which re-exports //\nALLOW(compatibility): see holon-orgmode crate header everything from this\ncrate so older import paths keep resolving.",
         "source_file": "holon-org-format/src/lib.rs",
         "layer": "Adapters",
         "relationships": [
@@ -9008,6 +10530,9 @@
             ],
             "files": [
               {
+                "name": "a_source_block_beside_a_list.rs"
+              },
+              {
                 "name": "compass_property_key_probe.rs"
               },
               {
@@ -9038,6 +10563,9 @@
                 "name": "drawer_value_codec_pbt.rs"
               },
               {
+                "name": "each_value_is_written_or_lost.rs"
+              },
+              {
                 "name": "feed_value_drops_resolved_link_form.rs"
               },
               {
@@ -9065,6 +10593,9 @@
                 "name": "org_id_contract.rs"
               },
               {
+                "name": "org_lines_keep_ids_as_written.rs"
+              },
+              {
                 "name": "org_reads_as_emacs_reads.rs"
               },
               {
@@ -9084,6 +10615,9 @@
               },
               {
                 "name": "question_keyword.rs"
+              },
+              {
+                "name": "render_loss_names_the_value.rs"
               },
               {
                 "name": "render_lossless_shapes.rs"
@@ -9134,10 +10668,10 @@
         "name": "holon-orgmode",
         "path": "holon-orgmode",
         "c4_level": "component",
-        "description": "Org-mode disk I/O and sync layer.",
+        "description": "Org-mode disk I/O.",
         "pattern": "Adapter",
         "pattern_status": "planned",
-        "content": "@c4 component\n@c4 layer Adapters\nPattern: Adapter\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-filesystem \"filesystem ports\" \"Rust\"\n@c4 uses holon-org-format \"org parse/render\" \"Rust\"\n\nOrg-mode disk I/O and sync layer.\n\nThis crate handles file watching, bidirectional sync between org files and\nthe block store, and DI wiring. Format-level concerns (parsing, rendering,\ndiffing) live in `holon-org-format` and are re-exported here so external //\nALLOW(compatibility): re-export bridge during the org-format split\ncallers keep working through the crate split.\n\n# Type System\n\nThis crate uses the generic `Block` type from the core holon crate,\nwith org-specific fields stored in the `properties` JSON field. Extension\ntraits (`OrgDocumentExt`, `OrgBlockExt`) provide accessors for these\norg-specific fields.\n\n- `Block` (with `name` set) + `OrgDocumentExt`: Represents an org file\n- `Block` + `OrgBlockExt`: Represents an org headline",
+        "content": "@c4 component\n@c4 layer Adapters\nPattern: Adapter\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-filesystem \"filesystem ports\" \"Rust\"\n@c4 uses holon-org-format \"org parse/render\" \"Rust\"\n\nOrg-mode disk I/O.\n\nThis crate holds the org file format, the seed of the default pages, the\nhome of a block and DI wiring. Format-level concerns (parsing, rendering,\ndiffing) live in `holon-org-format` and are re-exported here so external //\nALLOW(compatibility): re-export bridge during the org-format split\ncallers keep working through the crate split.\n\n# Type System\n\nThis crate uses the generic `Block` type from the core holon crate,\nwith org-specific fields stored in the `properties` JSON field. Extension\ntraits (`OrgDocumentExt`, `OrgBlockExt`) provide accessors for these\norg-specific fields.\n\n- `Block` (with `name` set) + `OrgDocumentExt`: Represents an org file\n- `Block` + `OrgBlockExt`: Represents an org headline",
         "source_file": "holon-orgmode/src/lib.rs",
         "layer": "Adapters",
         "relationships": [
@@ -9180,19 +10714,10 @@
                 "name": "file_io.rs"
               },
               {
-                "name": "file_sync_controller.rs"
-              },
-              {
-                "name": "file_watcher.rs"
-              },
-              {
                 "name": "home_authority.rs"
               },
               {
                 "name": "lib.rs"
-              },
-              {
-                "name": "orgmode_sync_provider.rs"
               },
               {
                 "name": "writeback_guard.rs"
@@ -9202,149 +10727,27 @@
           {
             "name": "tests",
             "path": "holon-orgmode/tests",
-            "dirs": [
-              {
-                "name": "org_vault_double",
-                "path": "holon-orgmode/tests/org_vault_double",
-                "c4_level": "unknown",
-                "description": "An org vault of one document on a real directory, driven through the real `FileSyncController`, with store doubles that apply every write.",
-                "pattern_status": "planned",
-                "content": "An org vault of one document on a real directory, driven through the real\n`FileSyncController`, with store doubles that apply every write.",
-                "source_file": "holon-orgmode/tests/org_vault_double/mod.rs",
-                "parent": "holon-orgmode",
-                "files": [
-                  {
-                    "name": "mod.rs"
-                  }
-                ]
-              }
-            ],
             "files": [
               {
-                "name": "a_deleted_page_leaves_no_file.rs"
-              },
-              {
-                "name": "a_lagging_page_registry_keeps_the_page_header.rs"
-              },
-              {
-                "name": "a_retracted_page_root_keeps_the_page_header.rs"
-              },
-              {
-                "name": "a_vanished_file_asks_no_bulk_pass.rs"
-              },
-              {
                 "name": "asset_seed_header_pass_cost.rs"
-              },
-              {
-                "name": "delete_during_first_ingest.rs"
-              },
-              {
-                "name": "deleted_page_is_not_rewritten_from_a_stale_page_mirror.rs"
-              },
-              {
-                "name": "directory_companion_adoption.rs"
-              },
-              {
-                "name": "dotted_page_title_writeback.rs"
-              },
-              {
-                "name": "empty_file_is_not_a_document.rs"
-              },
-              {
-                "name": "file_level_drawer_seam.rs"
               },
               {
                 "name": "home_authority_ancestor_walk_cost.rs"
               },
               {
-                "name": "idonly_title_heal.rs"
-              },
-              {
-                "name": "incremental_org_writeback_smoke.rs"
-              },
-              {
-                "name": "ingest_contract.rs"
-              },
-              {
-                "name": "ingest_data_loss_guard.rs"
-              },
-              {
-                "name": "initial_scan_cost.rs"
-              },
-              {
                 "name": "main.rs"
-              },
-              {
-                "name": "name_chain_error_propagation.rs"
               },
               {
                 "name": "org_block_round_trip_pbt.rs"
               },
               {
-                "name": "overruled_edit_compares_in_file_terms.rs"
-              },
-              {
-                "name": "page_id_with_a_scheme_is_refused.rs"
-              },
-              {
-                "name": "page_rename_retires_old_file.rs"
-              },
-              {
-                "name": "poll_new_files_containment.rs"
-              },
-              {
-                "name": "prev_sibling_reads_sibling_order_once_per_parent.rs"
-              },
-              {
-                "name": "proposal_writes_do_not_amplify.rs"
-              },
-              {
-                "name": "refused_writeback_is_disclosed.rs"
-              },
-              {
-                "name": "reingest_task_promotion_idempotent.rs"
-              },
-              {
-                "name": "reingest_writes_only_changed_blocks.rs"
-              },
-              {
-                "name": "render_refusal_is_per_file.rs"
-              },
-              {
                 "name": "round_trip_pbt.rs"
-              },
-              {
-                "name": "routing_applicability.rs"
-              },
-              {
-                "name": "shared_projection_ingest_guard.rs"
-              },
-              {
-                "name": "sync_controller_mutation_pbt.rs"
               },
               {
                 "name": "template_block_roundtrip.rs"
               },
               {
                 "name": "the_seed_keeps_a_users_file.rs"
-              },
-              {
-                "name": "vault_file_emptied_disclosure.rs"
-              },
-              {
-                "name": "vault_path_escape.rs"
-              },
-              {
-                "name": "writeback_compare_and_rename.rs"
-              },
-              {
-                "name": "writeback_emits_authored_link_bytes.rs"
-              },
-              {
-                "name": "writeback_readonly_skip.rs"
-              },
-              {
-                "name": "written_hash_stamp_without_a_file_table.rs"
               }
             ]
           }
@@ -9587,6 +10990,9 @@
                 "name": "panic_filter.rs"
               },
               {
+                "name": "part_runner.rs"
+              },
+              {
                 "name": "retry.rs"
               },
               {
@@ -9644,18 +11050,13 @@
         "description": "Materialization layer: Holon task blocks → Petri Net for WSJF ranking.",
         "pattern": "Adapter",
         "pattern_status": "planned",
-        "content": "@c4 component\n@c4 layer Engine\nPattern: Adapter\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n@c4 uses holon-engine \"Petri-net engine\" \"Rust\"\n@c4 uses holon-expr \"compiled Rhai expressions\" \"Rust\"\n\nMaterialization layer: Holon task blocks → Petri Net for WSJF ranking.\n\nReads task blocks from the database and constructs a Petri Net where:\n- Tokens represent entities (the user, referenced people/documents)\n- Transitions represent tasks (with dependency ordering via completion\n  tokens)\n- The objective function scores tasks via prototypal inheritance with `=`\n  computed properties\n\nPrototype blocks define both literal defaults and `=`-prefixed Rhai computed\nattributes. Instance (task) blocks inherit from and override prototype\nproperties.\n\nContent prefix parsing order (each strips its marker):\n1. `>` — sequential dependency on previous sibling\n2. `@[[Person]]:` — delegation to another person\n3. `?` — question producing a knowledge token\n\nThe engine then ranks enabled transitions by WSJF (Δobj / duration).",
+        "content": "@c4 component\n@c4 layer Engine\nPattern: Adapter\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-engine \"Petri-net engine\" \"Rust\"\n@c4 uses holon-expr \"compiled Rhai expressions\" \"Rust\"\n\nMaterialization layer: Holon task blocks → Petri Net for WSJF ranking.\n\nReads task blocks from the database and constructs a Petri Net where:\n- Tokens represent entities (the user, referenced people/documents)\n- Transitions represent tasks (with dependency ordering via completion\n  tokens)\n- The objective function scores tasks via prototypal inheritance with `=`\n  computed properties\n\nPrototype blocks define both literal defaults and `=`-prefixed Rhai computed\nattributes. Instance (task) blocks inherit from and override prototype\nproperties.\n\nContent prefix parsing order (each strips its marker):\n1. `>` — sequential dependency on previous sibling\n2. `@[[Person]]:` — delegation to another person\n3. `?` — question producing a knowledge token\n\nThe engine then ranks enabled transitions by WSJF (Δobj / duration).",
         "source_file": "holon-petri/src/lib.rs",
         "layer": "Engine",
         "relationships": [
           {
             "target": "holon-api",
             "label": "shared value & operation types",
-            "protocol": "Rust"
-          },
-          {
-            "target": "holon-core",
-            "label": "core datasource traits",
             "protocol": "Rust"
           },
           {
@@ -9679,6 +11080,9 @@
               },
               {
                 "name": "parser.rs"
+              },
+              {
+                "name": "waiting.rs"
               }
             ]
           },
@@ -9830,7 +11234,7 @@
         "description": "EntityProfile system: per-entity, per-row render + operation resolution.",
         "pattern": "Strategy",
         "pattern_status": "planned",
-        "content": "@c4 component\n@c4 layer Core\nPattern: Strategy\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-core \"core datasource traits\" \"Rust\"\n\nEntityProfile system: per-entity, per-row render + operation resolution.\n\nEach entity (e.g., \"block\") can have a profile that defines:\n- Computed fields (Rhai expressions evaluated from row data)\n- A default render expression + operations\n- Conditional variants that override rendering based on row data\n\nProfile blocks are org blocks with an `entity_profile_for` property.\nBlock content is YAML using the `= ` prefix convention from petri.rs\nfor Rhai expressions.\n\nNOTE: Rhai ASTs are !Send+!Sync, so EntityProfile stores source strings\nand compiles on-demand during resolution. Compilation is fast for small\nexpressions (<1µs each).",
+        "content": "@c4 component\n@c4 layer Core\nPattern: Strategy\n@c4 uses holon-api \"shared value & operation types\" \"Rust\"\n@c4 uses holon-expr \"compiled Rhai expressions\" \"Rust\"\n\nEntityProfile system: per-entity, per-row render + operation resolution.\n\nEach entity (e.g., \"block\") can have a profile that defines:\n- Computed fields (Rhai expressions evaluated from row data)\n- A default render expression + operations\n- Conditional variants that override rendering based on row data\n\nProfile blocks are org blocks with an `entity_profile_for` property.\nBlock content is YAML using the `= ` prefix convention from petri.rs\nfor Rhai expressions.\n\nNOTE: Rhai ASTs are !Send+!Sync, so EntityProfile stores source strings\nand compiles on-demand during resolution. Compilation is fast for small\nexpressions (<1µs each).",
         "source_file": "holon-profiles/src/lib.rs",
         "layer": "Core",
         "relationships": [
@@ -9840,8 +11244,8 @@
             "protocol": "Rust"
           },
           {
-            "target": "holon-core",
-            "label": "core datasource traits",
+            "target": "holon-expr",
+            "label": "compiled Rhai expressions",
             "protocol": "Rust"
           }
         ],
@@ -9892,6 +11296,9 @@
             ],
             "files": [
               {
+                "name": "computed_field_cycle_refusal.rs"
+              },
+              {
                 "name": "computed_null_round_trip.rs"
               },
               {
@@ -9908,6 +11315,9 @@
               },
               {
                 "name": "malformed_type_profile_refusal.rs"
+              },
+              {
+                "name": "profile_is_refused_or_renders_every_row.rs"
               },
               {
                 "name": "profile_scope_refusal.rs"
@@ -10065,6 +11475,9 @@
               }
             ],
             "files": [
+              {
+                "name": "keyring_mapping.rs"
+              },
               {
                 "name": "lib.rs"
               },
@@ -10494,6 +11907,9 @@
                 "name": "matview_manager.rs"
               },
               {
+                "name": "planned_transaction.rs"
+              },
+              {
                 "name": "scalar_fns.rs"
               },
               {
@@ -10545,6 +11961,15 @@
             ],
             "files": [
               {
+                "name": "a_decided_transaction_reads_and_writes_in_one_piece.rs"
+              },
+              {
+                "name": "actor_end.rs"
+              },
+              {
+                "name": "actor_shutdown.rs"
+              },
+              {
                 "name": "agg_subquery_matview_spike.rs"
               },
               {
@@ -10581,7 +12006,7 @@
                 "name": "db_open_keeps_a_usable_file.rs"
               },
               {
-                "name": "ddl_hang_guard.rs"
+                "name": "ddl_dependency_wait.rs"
               },
               {
                 "name": "declared_table_shape_self_consistent.rs"
@@ -10644,6 +12069,9 @@
                 "name": "navigation_schema_errors.rs"
               },
               {
+                "name": "no_told_write_goes_with_a_failed_rollback.rs"
+              },
+              {
                 "name": "non_finite_float_read.rs"
               },
               {
@@ -10666,6 +12094,9 @@
               },
               {
                 "name": "replace_into_matview_base.rs"
+              },
+              {
+                "name": "requirement_targets_watch_pbt.rs"
               },
               {
                 "name": "schema_catalog_boot.rs"
@@ -10883,6 +12314,9 @@
                 "parent": "petri-net",
                 "files": [
                   {
+                    "name": "agenda_laws.rs"
+                  },
+                  {
                     "name": "laws.rs"
                   },
                   {
@@ -10892,12 +12326,18 @@
                     "name": "nets.rs"
                   },
                   {
+                    "name": "plan_laws.rs"
+                  },
+                  {
                     "name": "store_laws.rs"
                   }
                 ]
               }
             ],
             "files": [
+              {
+                "name": "agenda.rs"
+              },
               {
                 "name": "bound.rs"
               },
@@ -10909,6 +12349,9 @@
               },
               {
                 "name": "net.rs"
+              },
+              {
+                "name": "plan.rs"
               },
               {
                 "name": "store.rs"
@@ -10923,7 +12366,16 @@
             "path": "petri-net/tests",
             "files": [
               {
+                "name": "agenda_laws.rs"
+              },
+              {
+                "name": "main.rs"
+              },
+              {
                 "name": "net_laws.rs"
+              },
+              {
+                "name": "plan_laws.rs"
               },
               {
                 "name": "scenarios.rs"
@@ -10952,8 +12404,40 @@
         "layer": "Engine",
         "dirs": [
           {
+            "name": "examples",
+            "path": "petri-workflow/examples",
+            "dirs": [
+              {
+                "name": "net_to_tla",
+                "path": "petri-workflow/examples/net_to_tla",
+                "files": [
+                  {
+                    "name": "generate.rs"
+                  },
+                  {
+                    "name": "main.rs"
+                  }
+                ]
+              }
+            ]
+          },
+          {
             "name": "src",
             "path": "petri-workflow/src",
+            "dirs": [
+              {
+                "name": "exec",
+                "path": "petri-workflow/src/exec",
+                "files": [
+                  {
+                    "name": "in_flight_since_check.rs"
+                  },
+                  {
+                    "name": "tokens_facade_pbt.rs"
+                  }
+                ]
+              }
+            ],
             "files": [
               {
                 "name": "exec.rs"
@@ -10972,6 +12456,44 @@
               },
               {
                 "name": "probe.rs"
+              }
+            ]
+          },
+          {
+            "name": "tests",
+            "path": "petri-workflow/tests",
+            "dirs": [
+              {
+                "name": "drawn_net",
+                "path": "petri-workflow/tests/drawn_net",
+                "c4_level": "unknown",
+                "description": "The drawn-net generator: net files of every place capacity, arc kind, trigger, receiver, timer and probe, with refused names among them.",
+                "pattern_status": "planned",
+                "content": "The drawn-net generator: net files of every place capacity, arc kind,\ntrigger, receiver, timer and probe, with refused names among them.",
+                "source_file": "petri-workflow/tests/drawn_net/mod.rs",
+                "parent": "petri-workflow",
+                "files": [
+                  {
+                    "name": "mod.rs"
+                  }
+                ]
+              }
+            ],
+            "files": [
+              {
+                "name": "conformance.rs"
+              },
+              {
+                "name": "fifo-reader.yaml"
+              },
+              {
+                "name": "handoff-timeout-read.yaml"
+              },
+              {
+                "name": "handoff-timeout.yaml"
+              },
+              {
+                "name": "net_to_tla.rs"
               }
             ]
           }

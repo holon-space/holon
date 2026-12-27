@@ -5,10 +5,9 @@
 //! @pbt rung external
 //!   rewrites the target page file through the in-memory vault and lets the
 //!   production FileSyncController ingest it.
-//! @pbt covers move-block-between-files — the invariants run while both files
-//!   hold the block: both copies stay on disk, Holon's edits reach both files,
-//!   and a condition names the block, its owner's file and the file with the
-//!   copy (D229.b)
+//! @pbt covers move-block-between-files — a heading pasted with its id, whose
+//!   original stays, becomes a heading of its own with new ids, and Holon says
+//!   nothing
 
 use std::collections::HashSet;
 
@@ -26,7 +25,6 @@ use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 use validated::Validated;
 
-use super::move_block_between_files::another_copy_candidates;
 use super::move_block_between_files::candidates;
 use super::move_block_between_files::preconditions_of_a_cut;
 use crate::pbt::reference_state::ReferenceState;
@@ -34,6 +32,15 @@ use crate::pbt::reference_state::ReferenceState;
 use crate::pbt::transition_budgets::ExpectedSql;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::cdc_tolerance;
+
+/// Each copied line with the document its copy still is in.
+fn standing_pastes(state: &ReferenceState) -> HashSet<(EntityUri, EntityUri)> {
+    state
+        .standing_copies()
+        .into_iter()
+        .map(|pair| (pair.original, pair.copy_doc))
+        .collect()
+}
 
 /// The target of a cut & paste is saved and ingested while the source on disk
 /// still holds the block.
@@ -62,8 +69,9 @@ impl TransitionFactory<ReferenceState> for PasteBlockCopy {
     type Reason = Reason;
 
     fn weighted_generator(state: &ReferenceState) -> Validated<(u32, BoxedStrategy<Self>), Reason> {
+        let standing = standing_pastes(state);
         let mut candidates = candidates(state);
-        candidates.extend(another_copy_candidates(state));
+        candidates.retain(|(id, _, target)| !standing.contains(&(id.clone(), target.clone())));
         vec![
             check(state.app_started(), Reason::AppNotStarted),
             check(!candidates.is_empty(), Reason::PreconditionFailed),
@@ -116,15 +124,8 @@ impl TransitionRef<ReferenceState> for PasteBlockCopy {
     type Reason = Reason;
 
     fn preconditions(&self, state: &ReferenceState) -> Validated<(), Reason> {
-        if state.files.copies.contains_key(&self.block_id) {
-            return check(
-                another_copy_candidates(state).contains(&(
-                    self.block_id.clone(),
-                    self.source_doc.clone(),
-                    self.target_doc.clone(),
-                )),
-                Reason::PreconditionFailed,
-            );
+        if standing_pastes(state).contains(&(self.block_id.clone(), self.target_doc.clone())) {
+            return check(false, Reason::PreconditionFailed);
         }
         preconditions_of_a_cut(state, &self.block_id, &self.source_doc, &self.target_doc)
     }

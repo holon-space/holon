@@ -37,7 +37,7 @@ impl TransitionFactory<ReferenceState> for DisarmWriteChurn {
         if !writeback_faults_enabled() {
             return Validated::fail(Reason::HandAuthoredOnly);
         }
-        let docs: Vec<EntityUri> = state.files.churning_docs().cloned().collect();
+        let docs: Vec<EntityUri> = state.files.faulted_docs().cloned().collect();
         check(!docs.is_empty(), Reason::NoDocumentsAvailable).map(|_| {
             (
                 8,
@@ -54,13 +54,13 @@ impl TransitionRef<ReferenceState> for DisarmWriteChurn {
 
     fn preconditions(&self, state: &ReferenceState) -> Validated<(), Reason> {
         check(
-            state.files.churning_docs().any(|doc| *doc == self.doc),
+            state.files.faulted_docs().any(|doc| *doc == self.doc),
             Reason::NoDocumentsAvailable,
         )
     }
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
-        state.files.write_churn.remove(&self.doc);
+        state.files.end_write_fault(&self.doc);
     }
 }
 

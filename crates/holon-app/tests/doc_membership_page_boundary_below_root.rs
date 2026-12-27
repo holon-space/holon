@@ -1,7 +1,7 @@
 //! The document membership walk must exclude a `Page` block wherever it sits,
 //! including BELOW the document's direct children.
 //!
-//! `CacheBlockReader::get_blocks` and `doc_block_topology` share one recursive
+//! `CacheBlockReader::get_blocks` reads a recursive
 //! CTE whose recursive arm excludes blocks tagged `Page` — the sub-document
 //! boundary. The exclusion has to test the CHILD the arm is about to admit
 //! (`b.id`), not the CTE row it descends from (`d.id`): a row already in
@@ -163,22 +163,6 @@ fn membership_walk_excludes_a_page_nested_below_the_documents_direct_children() 
             "get_blocks must stop at every `Page`, including `{nested_page}` at depth 1. Admitting \
              it means the recursive arm keys its exclusion on the CTE row it descends from instead \
              of the child it is about to admit."
-        );
-
-        // The write-back shape gate reads the same membership through a second
-        // query. It has to agree block-for-block, or the gate passes on a
-        // document whose contents were rendered from a different set.
-        let mut shape: Vec<String> = reader
-            .doc_block_topology(&doc_id)
-            .await
-            .expect("doc_block_topology")
-            .iter()
-            .map(|(id, _parent)| id.to_string())
-            .collect();
-        shape.sort();
-        assert_eq!(
-            shape, expected,
-            "doc_block_topology must report the same membership as get_blocks"
         );
     });
 }

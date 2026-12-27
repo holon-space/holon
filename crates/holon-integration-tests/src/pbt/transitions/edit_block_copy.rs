@@ -12,12 +12,14 @@ use holon_api::EntityUri;
 use holon_orgmode::OrgDocumentExt;
 use holon_pbt_core::TransitionFactory;
 use holon_pbt_core::TransitionRef;
+use holon_pbt_core::capabilities::RefApplyMutationMut;
 use holon_pbt_core::capabilities::RefBlockTree;
 use holon_pbt_core::capabilities::RefDocuments;
 use holon_pbt_core::capabilities::RefLifecycle;
 use holon_pbt_core::capabilities::RefTaskState;
 use holon_pbt_core::capabilities::SutSeamMutate;
 use holon_pbt_core::types::CycleTarget;
+use holon_pbt_core::types::Mutation;
 use holon_pbt_core::validation::Reason;
 use holon_pbt_core::validation::check;
 use proptest::prelude::*;
@@ -45,26 +47,24 @@ pub struct EditBlockCopy {
 /// keyword the copy does not carry yet.
 fn candidates(state: &ReferenceState) -> Vec<EditBlockCopy> {
     let mut out = Vec::new();
-    for (id, copy) in &state.files.copies {
-        for (doc, on_disk) in &copy.files {
-            let default_keywords = state
-                .domain
-                .block_state
-                .blocks
-                .get(doc)
-                .is_some_and(|page| page.todo_keywords().is_none());
-            if !default_keywords {
-                continue;
-            }
-            let current = on_disk.disk_task_state.clone().unwrap_or_default();
-            for target in CycleTarget::ALL {
-                if target.keyword() != current {
-                    out.push(EditBlockCopy {
-                        block_id: id.clone(),
-                        copy_doc: doc.clone(),
-                        state: target,
-                    });
-                }
+    for pair in state.standing_copies() {
+        let default_keywords = state
+            .domain
+            .block_state
+            .blocks
+            .get(&pair.copy_doc)
+            .is_some_and(|page| page.todo_keywords().is_none());
+        if !default_keywords {
+            continue;
+        }
+        let current = state.task_state_of(&pair.copy).unwrap_or_default();
+        for target in CycleTarget::ALL {
+            if target.keyword() != current {
+                out.push(EditBlockCopy {
+                    block_id: pair.original.clone(),
+                    copy_doc: pair.copy_doc.clone(),
+                    state: target,
+                });
             }
         }
     }
@@ -82,18 +82,6 @@ impl TransitionFactory<ReferenceState> for EditBlockCopy {
         let candidates = candidates(state);
         if candidates.is_empty() {
             return Validated::fail(Reason::NoCopyStands);
-        }
-        let edited_in_holon = state.copies_edited_in_holon();
-        let ripe: Vec<EditBlockCopy> = candidates
-            .iter()
-            .filter(|c| {
-                edited_in_holon.contains(&c.block_id)
-                    && c.state.keyword() != state.task_state_of(&c.block_id).unwrap_or_default()
-            })
-            .cloned()
-            .collect();
-        if !ripe.is_empty() {
-            return Validated::Good((150, prop::sample::select(ripe).boxed()));
         }
         Validated::Good((60, prop::sample::select(candidates).boxed()))
     }
@@ -113,23 +101,27 @@ impl TransitionRef<ReferenceState> for EditBlockCopy {
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
         let keyword = self.state.keyword();
-        state
-            .files
-            .copies
-            .get_mut(&self.block_id)
-            .expect("precondition: the copy stands")
-            .files
-            .get_mut(&self.copy_doc)
-            .expect("precondition: this file holds the copy")
-            .disk_task_state = (!keyword.is_empty()).then(|| keyword.to_string());
+        let value = if keyword.is_empty() {
+            holon_api::Value::REMOVED
+        } else {
+            holon_api::Value::String(keyword.to_string())
+        };
+        state.apply_content_mutation(
+            &Mutation::Update {
+                id: state.line_in_file(&self.block_id, &self.copy_doc),
+                fields: [("task_state".to_string(), value)].into(),
+            },
+            true,
+        );
     }
 }
 
 crate::cap_transition! {
     EditBlockCopy: SutSeamMutate,
     where R: [ RefLifecycle + RefBlockTree + RefDocuments ],
-    |me, _state, sut| {
-        sut.edit_block_copy(&me.block_id, &me.copy_doc, me.state).await;
+    |me, state, sut| {
+        let copy = state.line_in_file(&me.block_id, &me.copy_doc);
+        sut.edit_block_copy(&copy, &me.copy_doc, me.state).await;
     }
     sql_budget: |_me, state| {
         let blocks = state.block_count();

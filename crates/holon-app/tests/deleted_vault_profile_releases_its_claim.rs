@@ -284,7 +284,7 @@ const DUPLICATE_INVARIANT_ORG: &str = "\
 :PROPERTIES:
 :ID: pa
 :END:
-#+begin_src holon_entity_profile_yaml
+#+begin_src holon_entity_profile_yaml :id pa-src
 entity_name: block
 invariants:
   inv_y:
@@ -295,7 +295,7 @@ invariants:
 :PROPERTIES:
 :ID: pb
 :END:
-#+begin_src holon_entity_profile_yaml
+#+begin_src holon_entity_profile_yaml :id pb-src
 entity_name: block
 invariants:
   inv_y:
@@ -344,11 +344,11 @@ fn the_loser_of_a_duplicate_invariant_loads_once_the_winner_is_deleted() {
         };
         std::fs::write(booted.profile_file(), DUPLICATE_INVARIANT_ORG).expect("write the vault");
         wait_for(
-            (vec!["inv_y".into()], vec!["block:pb::src::0".into()]),
+            (vec!["inv_y".into()], vec!["block:pb-src".into()]),
             "pa wins the duplicate",
         )
         .await;
-        user_op(&booted, "delete", &[("id", "block:pa::src::0")]).await;
+        user_op(&booted, "delete", &[("id", "block:pa-src")]).await;
         wait_for(
             (vec!["inv_y".into()], vec![]),
             "pb loads once pa is deleted",

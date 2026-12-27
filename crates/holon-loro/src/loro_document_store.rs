@@ -101,6 +101,30 @@ pub struct LoroDocumentStore {
     /// only below it. Loaded on first use.
     #[cfg(not(target_arch = "wasm32"))]
     peer_versions: Arc<std::sync::OnceLock<Arc<crate::peer_versions::PeerVersions>>>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    save_hold: SaveHold,
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+type Hold = Box<dyn FnOnce() + Send>;
+
+/// Runs in the next save, one time, between its export and its write.
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Clone, Default)]
+pub(crate) struct SaveHold(Arc<std::sync::Mutex<Option<Hold>>>);
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl SaveHold {
+    pub(crate) fn set(&self, hold: impl FnOnce() + Send + 'static) {
+        *self.0.lock().expect("save hold poisoned") = Some(Box::new(hold));
+    }
+
+    pub(crate) fn run(&self) {
+        let hold = self.0.lock().expect("save hold poisoned").take();
+        if let Some(hold) = hold {
+            hold();
+        }
+    }
 }
 
 /// What one doc's snapshot plus update log hold on disk.
@@ -137,7 +161,15 @@ impl LoroDocumentStore {
             text_undo: Arc::new(std::sync::OnceLock::new()),
             #[cfg(not(target_arch = "wasm32"))]
             peer_versions: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(any(test, feature = "test-helpers"))]
+            save_hold: SaveHold::default(),
         }
+    }
+
+    /// `hold` runs in the next save, between its export and its write.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn hold_next_save(&self, hold: impl FnOnce() + Send + 'static) {
+        self.save_hold.set(hold);
     }
 
     /// The version map of the global doc's paired devices, stored beside its
@@ -392,7 +424,12 @@ impl LoroDocumentStore {
     /// never behind what the rest of the system already reflects.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn save_all(&self) -> Result<()> {
-        let mut saved = self.saved.lock().await;
+        let order = planted_faults::fault!(
+            "holon-loro::global-saves-side-by-side",
+            self.saved.clone(),
+            Arc::default()
+        );
+        let mut saved = order.lock().await;
         for (scope, doc) in self.loaded_docs().await {
             let frontiers = doc.with_read(|d| Ok(d.oplog_frontiers()))?;
             if saved.get(scope.doc_id()).map(|p| &p.frontiers) != Some(&frontiers) {
@@ -469,6 +506,8 @@ impl LoroDocumentStore {
             && !snapshot
         {
             let delta = doc.export_for_save(SaveExport::UpdatesSince(&on_disk.vv))?;
+            #[cfg(any(test, feature = "test-helpers"))]
+            self.save_hold.run();
             let record = update_log::RECORD_HEADER + delta.bytes.len() as u64;
             if on_disk.log_bytes + record <= on_disk.snapshot_bytes {
                 let acked_len = update_log::MAGIC.len() as u64 + on_disk.log_bytes;
@@ -507,6 +546,8 @@ impl LoroDocumentStore {
             (true, DocScope::Global, Some(floor)) => SaveExport::CompactSnapshotBelow(floor),
             _ => SaveExport::Snapshot,
         })?;
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.save_hold.run();
         std::fs::create_dir_all(&self.storage_dir)
             .with_context(|| format!("create the Loro dir {}", self.storage_dir.display()))?;
         holon_filesystem::fs_port::write_durable_blocking(&path, &full.bytes)

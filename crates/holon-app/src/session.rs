@@ -7,8 +7,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use holon::api::BackendEngine;
-use holon_api::delivery_ledger::SettleVerdict;
-use holon_api::delivery_ledger::settle_verdict;
 use holon_frontend::FrontendSession;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
@@ -148,16 +146,16 @@ pub async fn shutdown_session(injector: &fluxdi::Injector) -> Result<()> {
     // edit that deletes it. A write-back that does not settle does not stop
     // the shutdown; its error is returned once the rest has run.
     #[cfg(not(target_arch = "wasm32"))]
-    let settled = match &*session_vault(injector)? {
+    let (settled, files) = match &*session_vault(injector)? {
         crate::vault_lock::SessionVault::Held(_) => {
-            wait_for_writeback(injector, WRITEBACK_SETTLE_BUDGET).await
+            settle_files(injector, WRITEBACK_SETTLE_BUDGET).await
         }
-        crate::vault_lock::SessionVault::Absent => Ok(()),
+        crate::vault_lock::SessionVault::Absent => (Ok(()), Files::Still),
     };
     #[cfg(target_arch = "wasm32")]
-    let settled: Result<()> = Ok(());
+    let (settled, files): (Result<()>, Files) = (Ok(()), Files::Still);
 
-    let stopped = stop_session(injector, Teardown::Quit).await;
+    let stopped = stop_session(injector, Teardown::Quit, files).await;
     first_then(typed, first_then(settled, stopped))
 }
 
@@ -258,7 +256,15 @@ pub async fn quit_session(mut app: fluxdi::Application) -> Result<()> {
 /// write left them. What survives is the next boot's to find.
 #[cfg(all(feature = "crash-injection", not(target_arch = "wasm32")))]
 pub async fn kill_session(injector: &fluxdi::Injector) -> Result<()> {
-    stop_session(injector, Teardown::Kill).await
+    stop_session(injector, Teardown::Kill, Files::Still).await
+}
+
+/// Whether the file sync can still write a file of the vault.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Files {
+    Still,
+    #[cfg(not(target_arch = "wasm32"))]
+    CanChange,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,7 +311,8 @@ fn built<T: Send + Sync + 'static>(
 /// step runs whatever the ones before it returned, because only the
 /// checkpoint saves an edit that no projection pass has read; the error names
 /// every step that failed.
-async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result<()> {
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown, files: Files) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     let vault = session_vault(injector)?;
 
@@ -331,6 +338,10 @@ async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result
     // names as stuck can still write it until the process ends.
     #[cfg(not(target_arch = "wasm32"))]
     let stopped = match &*vault {
+        crate::vault_lock::SessionVault::Held(_) if files == Files::CanChange => {
+            tracing::error!("the vault stays locked until the process ends");
+            stopped
+        }
         crate::vault_lock::SessionVault::Held(lock) => and_step(stopped, lock.release()),
         crate::vault_lock::SessionVault::Absent => stopped,
     };
@@ -348,15 +359,8 @@ async fn finish_post_write_command(
     if matches!(vault, crate::vault_lock::SessionVault::Absent) {
         return Ok(());
     }
-    let idle = injector
-        .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-        .map_err(|e| {
-            anyhow::anyhow!("shutdown: the org write-back idle signal does not resolve: {e}")
-        })?;
-    if let Some(command) = idle.post_write_command() {
-        command
-            .finish(holon_filesystem::post_write_command::QUIT_WAITS)
-            .await;
+    if let Some(sync) = built::<crate::file_sync::FileSyncStarted>(injector, "file sync")? {
+        sync.finish_command().await;
     }
     Ok(())
 }
@@ -437,6 +441,103 @@ pub fn first_then(first: Result<()>, then: Result<()>) -> Result<()> {
     }
 }
 
+/// How long a shutdown waits for the org write-back to write what it owes.
+pub const WRITEBACK_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Ends the sync of the files after it heard and wrote every edit.
+#[cfg(not(target_arch = "wasm32"))]
+async fn settle_files(
+    injector: &fluxdi::Injector,
+    budget: std::time::Duration,
+) -> (Result<()>, Files) {
+    use crate::file_sync::StopError;
+    let sync = match built::<crate::file_sync::FileSyncStarted>(injector, "file sync") {
+        Ok(Some(sync)) => sync,
+        // It starts with the session, so there was none.
+        Ok(None) => return (Ok(()), Files::Still),
+        Err(e) => return (Err(e), Files::CanChange),
+    };
+    let clock = injector.resolve::<holon_api::InjectedClock>();
+    let began = clock.0.now().since_origin();
+    // Half, so that the stop has time for its writes.
+    let heard = hear_every_edit(injector, &sync, budget / 2).await;
+    let took = clock.0.now().since_origin() - began;
+    let stopped = sync.stop(budget.saturating_sub(took)).await;
+    let (stopped, files) = match stopped {
+        Ok(()) => (Ok(()), Files::Still),
+        // Its loop ended, so nothing writes any more.
+        Err(e @ StopError::NotWritten { .. }) => (
+            Err(anyhow::Error::from(e).context("shutdown")),
+            Files::Still,
+        ),
+        Err(e @ StopError::NotEnded(_)) => {
+            let what =
+                "shutdown: the file sync did not end, so edits may be missing from the files";
+            (Err(anyhow::Error::from(e).context(what)), Files::CanChange)
+        }
+    };
+    (first_then(heard, stopped), files)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn hear_every_edit(
+    injector: &fluxdi::Injector,
+    sync: &crate::file_sync::FileSyncStarted,
+    budget: std::time::Duration,
+) -> Result<()> {
+    let loro_sync = loro_sync(injector).await?;
+    let engine = injector.resolve::<BackendEngine>();
+    let projected = std::sync::atomic::AtomicBool::new(false);
+    let hears = async {
+        if let Some(loro_sync) = &loro_sync {
+            loro_sync
+                .wait_settled()
+                .await
+                .map_err(|e| e.context("shutdown: waiting for the Loro projection"))?;
+        }
+        projected.store(true, std::sync::atomic::Ordering::Relaxed);
+        let emitted = engine.db_handle().cdc_emitted_watermark();
+        sync.hear_through(engine.matview_manager(), emitted).await
+    };
+    let clock = injector.resolve::<holon_api::InjectedClock>();
+    match holon_api::ClockExt::timeout(&*clock.0, budget, hears).await {
+        Ok(heard) => heard,
+        Err(_elapsed) if !projected.load(std::sync::atomic::Ordering::Relaxed) => {
+            tracing::warn!(
+                "shutdown: the read model is still behind the document after {budget:?}; the Loro \
+                 checkpoint keeps every edit, and the next start writes it to its file"
+            );
+            Ok(())
+        }
+        Err(_elapsed) => Err(anyhow::anyhow!(
+            "shutdown: the file sync did not hear every change of the store within {budget:?}, so \
+             edits may be missing from the files"
+        )),
+    }
+}
+
+/// `None` without a CRDT.
+async fn loro_sync(
+    injector: &fluxdi::Injector,
+) -> Result<Option<fluxdi::Shared<holon_loro::LoroSyncControllerHandle>>> {
+    if injector
+        .try_resolve::<holon_loro_wiring::LoroConfig>()
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let handle = injector
+        .try_resolve_async::<holon_loro::LoroSyncControllerHandle>()
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "shutdown: a CRDT session must resolve its Loro sync controller to wait for the \
+                 projection, but resolution failed: {e}"
+            )
+        })?;
+    Ok(Some(handle))
+}
+
 #[cfg(test)]
 mod first_then_tests {
     use super::*;
@@ -457,238 +558,6 @@ mod first_then_tests {
         for (first, then, expected) in cases {
             let exit = first_then(first, then).map_err(|e| format!("{e:#}"));
             assert_eq!(exit.err().as_deref(), expected);
-        }
-    }
-}
-
-/// How long a shutdown waits for the org write-back to write what it owes.
-pub const WRITEBACK_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// Wait until every change the store holds has reached its org file. The
-/// backlog import is sealed first: while it runs, every file it imports moves
-/// the Loro document. Then the Loro projection catches up with the document,
-/// the block feed's write-back consumer applies every CDC batch emitted up to
-/// that point, and the write-back owes nothing. Each wait wakes on the event
-/// that can end it; `budget` is only the hang guard.
-async fn wait_for_writeback(
-    injector: &fluxdi::Injector,
-    budget: std::time::Duration,
-) -> Result<()> {
-    let idle = injector
-        .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "shutdown: a session with a vault must resolve its org write-back idle signal, \
-                 but resolution failed: {e}"
-            )
-        })?;
-    let loro_sync = if injector
-        .try_resolve::<holon_loro_wiring::LoroConfig>()
-        .is_ok()
-    {
-        Some(
-            injector
-                .try_resolve_async::<holon_loro::LoroSyncControllerHandle>()
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "shutdown: a CRDT session must resolve its Loro sync controller to wait \
-                         for the projection, but resolution failed: {e}"
-                    )
-                })?,
-        )
-    } else {
-        None
-    };
-    let engine = match *injector.resolve::<holon::di::StorageSelector>() {
-        holon::di::StorageSelector::LoroMemory => None,
-        holon::di::StorageSelector::Turso => Some(injector.resolve::<BackendEngine>()),
-    };
-
-    let clock = injector.resolve::<holon_api::InjectedClock>();
-    let stage = std::sync::Mutex::new(Stage::SealingBacklog);
-    let settled = holon_api::ClockExt::timeout(
-        &*clock.0,
-        budget,
-        writeback_settles(&idle, loro_sync.as_deref(), engine.as_deref(), &stage),
-    )
-    .await;
-    let settled = match settled {
-        Ok(settled) => settled,
-        Err(_elapsed) => {
-            let stage = *stage.lock().expect("stage mutex");
-            budget_spent(
-                budget,
-                stage,
-                idle.writeback_owes_handed_over(),
-                idle.queued_renders().documents(),
-            )
-        }
-    };
-    let refused = idle
-        .writeback_net()
-        .read(holon_filesystem::writeback_net::failed_writebacks);
-    if refused.is_empty() {
-        return settled;
-    }
-    let refusal = format!(
-        "shutdown: the file system refused the org write-back, so edits are in the store but \
-         not in these files: {}",
-        refused.join("; ")
-    );
-    Err(match settled {
-        Ok(()) => anyhow::anyhow!(refusal),
-        Err(e) => e.context(refusal),
-    })
-}
-
-/// How far [`writeback_settles`] got.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    SealingBacklog,
-    /// The Loro projection has not caught up with the document. The Loro
-    /// checkpoint keeps every edit, so this alone loses nothing.
-    ReadModelBehind,
-    /// The block feed's write-back consumer has not applied through this CDC
-    /// sequence.
-    FeedBehind(u64),
-    WritebackOwes,
-}
-
-async fn writeback_settles(
-    idle: &holon_orgmode::OrgSyncIdleSignal,
-    loro_sync: Option<&holon_loro::LoroSyncControllerHandle>,
-    engine: Option<&BackendEngine>,
-    stage: &std::sync::Mutex<Stage>,
-) -> Result<()> {
-    let set = |s: Stage| *stage.lock().expect("stage mutex") = s;
-    // Queued file changes are not imported: the files on disk keep them, and
-    // the next boot imports them.
-    idle.seal_backlog().await;
-
-    if let Some(sync) = loro_sync {
-        set(Stage::ReadModelBehind);
-        sync.wait_settled()
-            .await
-            .map_err(|e| e.context("shutdown: waiting for the Loro projection"))?;
-    }
-
-    let feed = idle.writeback_feed();
-    let mut delivered = engine.map(|e| e.matview_manager().delivery_changed());
-    let start = engine.map(|e| e.db_handle().cdc_emitted_watermark());
-    let mut net = idle.writeback_net().subscribe();
-    loop {
-        let progressed = idle.progressed();
-        if let Some(delivered) = delivered.as_mut() {
-            delivered.borrow_and_update();
-        }
-        net.borrow_and_update();
-        let verdict = settle_verdict(
-            feed,
-            start,
-            || {
-                engine
-                    .expect("a settle start is read from an engine")
-                    .matview_manager()
-                    .delivery_ledger()
-                    .routed_through()
-            },
-            || idle.writeback_owes_handed_over().is_empty(),
-        );
-        match verdict {
-            SettleVerdict::Settled => return Ok(()),
-            SettleVerdict::FeedBehind(start) => set(Stage::FeedBehind(start)),
-            SettleVerdict::WritebackOwes => set(Stage::WritebackOwes),
-        }
-        let delivery = async {
-            match delivered.as_mut() {
-                Some(d) => d.changed().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            () = progressed => {}
-            changed = delivery => changed
-                .map_err(|_| anyhow::anyhow!("shutdown: the CDC router ended"))?,
-            changed = net.changed() => changed
-                .map_err(|_| anyhow::anyhow!("shutdown: the write-back net ended"))?,
-        }
-    }
-}
-
-/// The verdict once the hang guard fires: an error naming what was not
-/// written, unless only the read model is behind, which is logged.
-fn budget_spent(
-    budget: std::time::Duration,
-    stage: Stage,
-    busy: Vec<&'static str>,
-    unwritten: Vec<String>,
-) -> Result<()> {
-    if stage == Stage::ReadModelBehind && busy.is_empty() && unwritten.is_empty() {
-        tracing::warn!(
-            "shutdown: the read model is still behind the document after {budget:?}; every \
-             document is written and the Loro checkpoint keeps every edit"
-        );
-        return Ok(());
-    }
-    Err(anyhow::anyhow!(
-        "shutdown: the org write-back did not settle within {budget:?}, so edits may be missing \
-         from disk. Waiting at: {stage:?}. Documents not written: {unwritten:?}. Still running: \
-         {busy:?}"
-    ))
-}
-
-#[cfg(test)]
-mod settle_tests {
-    use super::*;
-
-    const STAGES: [Stage; 4] = [
-        Stage::SealingBacklog,
-        Stage::ReadModelBehind,
-        Stage::FeedBehind(7),
-        Stage::WritebackOwes,
-    ];
-
-    /// Every verdict shape at the budget: only a lagging read model, with
-    /// nothing running and nothing unwritten, may end the shutdown Ok; every
-    /// error names the stage, the unwritten documents and what still runs.
-    #[test]
-    fn only_a_lagging_read_model_is_ok_at_the_budget() {
-        for stage in STAGES {
-            for (busy, unwritten) in [(false, false), (true, false), (false, true), (true, true)] {
-                let busy = if busy {
-                    vec!["document re-renders are queued"]
-                } else {
-                    Vec::new()
-                };
-                let unwritten = if unwritten {
-                    vec!["doc:page.org".to_string()]
-                } else {
-                    Vec::new()
-                };
-                let ok = stage == Stage::ReadModelBehind && busy.is_empty() && unwritten.is_empty();
-                let got = budget_spent(
-                    std::time::Duration::from_secs(1),
-                    stage,
-                    busy.clone(),
-                    unwritten.clone(),
-                );
-                match got {
-                    Ok(()) => assert!(ok, "{stage:?} {busy:?} {unwritten:?} must be an error"),
-                    Err(e) => {
-                        assert!(!ok, "{stage:?} with nothing owed must be Ok: {e:#}");
-                        let msg = e.to_string();
-                        for named in busy
-                            .iter()
-                            .copied()
-                            .chain(unwritten.iter().map(String::as_str))
-                        {
-                            assert!(msg.contains(named), "the error must name {named}: {msg}");
-                        }
-                        assert!(msg.contains(&format!("{stage:?}")), "{msg}");
-                    }
-                }
-            }
         }
     }
 }

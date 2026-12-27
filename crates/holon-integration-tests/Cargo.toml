@@ -51,6 +51,8 @@ test-infra = [
     "dep:holon-profiles",
     "dep:holon-turso",
     "dep:holon-filesystem",
+    "dep:holon-file-sync",
+    "dep:holon-file-sync-ports",
     "dep:holon-kitchen",
     "dep:holon-loro",
     "dep:holon-views",
@@ -141,6 +143,8 @@ holon-core = { workspace = true, optional = true }
 holon-profiles = { workspace = true, optional = true }
 holon-turso = { workspace = true, optional = true }
 holon-filesystem = { workspace = true, optional = true }
+holon-file-sync = { workspace = true, optional = true }
+holon-file-sync-ports = { workspace = true, optional = true }
 planted-faults.workspace = true
 holon-kitchen = { workspace = true, optional = true }
 holon-loro = { workspace = true, optional = true }

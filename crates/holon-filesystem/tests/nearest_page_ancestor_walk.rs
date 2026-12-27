@@ -76,18 +76,9 @@ impl BlockReader for RecordingReader {
     async fn get_blocks(&self, _: &EntityUri) -> anyhow::Result<Vec<Block>> {
         unimplemented!("not exercised by the walk")
     }
-    async fn doc_block_topology(
-        &self,
-        _: &EntityUri,
-    ) -> anyhow::Result<Vec<(EntityUri, EntityUri)>> {
-        unimplemented!("not exercised by the walk")
-    }
     async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
         self.reads.lock().unwrap().push(id.as_str().to_string());
         Ok(self.blocks.get(id).cloned())
-    }
-    async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
-        unimplemented!("not exercised by the walk")
     }
 }
 
@@ -141,8 +132,7 @@ async fn a_cycle_answers_none_loudly_instead_of_spinning() {
     assert_eq!(
         found,
         PageAncestor::Broken(PageWalkBreak::ParentCycle),
-        "a cyclic chain owns no page — and must not be an Err, which `home_by` would treat as \
-         stream-fatal and use to kill write-back for the whole vault"
+        "a cyclic chain owns no page — and must not be an Err: the read did not fail"
     );
     assert!(
         no_id_read_twice(&reader.reads()),

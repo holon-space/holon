@@ -3,7 +3,7 @@ id: 2026-07-26-renaming-page-orphans-old-org-file
 date: 2026-07-26
 gap: COVERAGE
 secondary: null
-status: OPEN
+status: FIXED
 summary: >-
   Renaming a PAGE orphans its old org file — the page ends up DOUBLE-HOMED
   across two files (identity audit; surfaced by PR #99's new keystone rename
@@ -72,6 +72,9 @@ because it reds one tick BEFORE the collision, on this independent defect.
 
 ## Remedy
 
-OPEN — red detection EXISTS (parked keystone case, red-for-the-right-reason
-at transition 5/6), prod fix PENDING = the writeback must delete the old org
-file when a page is renamed (or refuse to leave two `#+ID:` roots).
+- Done in lane #1987: the new file sync (`crates/holon-file-sync`) replaces the write-back. The file
+  of a page with a new title gets the new name, and no file stays at the old one.
+- Found now by `an_edit_before_the_first_look_arrives_after_the_next_start_sql` and `..._loro`
+  (`crates/holon-app/tests/file_sync_loop.rs`, green in run u6778). They rename a page with
+  `set_field` and compare all org files of the vault folder with the pages of the store, so an old
+  file that stays is red. They cover a rename just before Holon ends.

@@ -31,6 +31,29 @@ fn injected_task_panic_site(panic_now: bool) -> String {
     format!("{}:{}:{}", site.file(), site.line(), site.column())
 }
 
+/// The page Holon makes of an `index.org` without an id line.
+pub fn index_org_page() -> holon_api::EntityUri {
+    holon_api::EntityUri::block("aaa6dc8a-2732-8ce8-cb8f-c0d7a46c2774")
+}
+
+/// Each session syncs its vault, also one whose draw has no org storage. The
+/// app's vault step puts the shipped `index.org` into an empty vault, so
+/// that file owns the layout and the boot seeds no `__default__` page.
+fn put_layout_into_index_org(state: &mut ReferenceState) {
+    let tree = &mut state.domain.block_state;
+    let seeded = holon_api::default_doc_block_uri();
+    let document = (tree.block_documents.remove(&seeded)).expect("the model seeds the layout");
+    tree.blocks.remove(&seeded).expect("the layout's page");
+    let mut page = holon_api::block::Block::new_text(
+        index_org_page(),
+        holon_api::EntityUri::no_parent(),
+        "index",
+    );
+    page.set_page(true);
+    tree.block_documents.insert(page.id.clone(), document);
+    tree.blocks.insert(page.id.clone(), page);
+}
+
 /// The model of `fault` at boot: the case starts with these disclosures.
 pub fn model_boot_fault(state: &mut ReferenceState, fault: BootFault) {
     match &fault {
@@ -43,7 +66,7 @@ pub fn model_boot_fault(state: &mut ReferenceState, fault: BootFault) {
             location: injected_task_panic(false),
             message: TASK_PANIC_MESSAGE.to_string(),
         }),
-        BootFault::MissingVaultDir => {}
+        BootFault::MissingVaultDir => put_layout_into_index_org(state),
     }
     state.boot_fault = fault;
 }
@@ -123,6 +146,7 @@ const INJECTED_WATCH_ERROR: &str = "[crash-injection] arming the watcher fails";
 pub fn arm_boot_step_fault(fault: holon_pbt_core::BootStepFault, injector: &fluxdi::Injector) {
     use holon_app::wiring::step_failure;
     use holon_filesystem::crash_injection::arm;
+    use holon_filesystem::crash_injection::arm_and_hold;
     use holon_pbt_core::BootStepFault;
     match fault {
         BootStepFault::IntegrationProjection => arm(step_failure::INTEGRATION_STATE_PROJECTION),
@@ -146,7 +170,7 @@ pub fn arm_boot_step_fault(fault: holon_pbt_core::BootStepFault, injector: &flux
                 }),
             );
         }
-        BootStepFault::VaultWatcher => arm("build_watcher"),
-        BootStepFault::VaultWatchRegistration => arm("arm_watcher"),
+        BootStepFault::VaultWatcher => arm_and_hold("build_watcher"),
+        BootStepFault::VaultWatchRegistration => arm_and_hold("arm_watcher"),
     }
 }

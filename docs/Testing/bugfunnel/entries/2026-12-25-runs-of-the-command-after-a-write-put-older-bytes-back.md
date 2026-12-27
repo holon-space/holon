@@ -35,8 +35,8 @@ Model: no spec names this function. A spec does not pay off: the hand-over is
 one transition with two inputs, and the drawn test covers its orders.
 
 ## Remedy
-`PostWriteCommand` (`crates/holon-filesystem/src/post_write_command.rs`): one
+`PostWriteCommand` (`crates/holon-app/src/file_sync/post_write_command.rs`): one
 run at a time, one more run after writes during a run, and a notice for a failed
 or very long run. Tests in
-`crates/holon-filesystem/src/file_sync_controller/post_write_command_tests.rs`:
+`crates/holon-app/src/file_sync/post_write_command/tests.rs`:
 the drawn test with an example command, and one with real `jj`.

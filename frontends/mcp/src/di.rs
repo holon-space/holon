@@ -79,9 +79,11 @@ pub async fn debug_handles(
         .try_resolve_async::<holon_loro::LoroSyncControllerHandle>()
         .await
         .ok();
-    let org_idle_signal = injector
-        .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-        .ok();
+    let file_sync = holon_core::resolve_if_bound_async::<holon_app::file_sync::FileSyncStarted>(
+        injector,
+        "[debug handles] file sync",
+    )
+    .await;
     let loro_doc_store = injector
         .try_resolve::<holon_loro::LoroBlockOperations>()
         .ok()
@@ -96,7 +98,7 @@ pub async fn debug_handles(
         .map(|config| config.root_directory.clone());
     crate::server::DebugHandlesCell {
         loro_sync_handle,
-        org_idle_signal,
+        file_sync,
         // `BlockQuerySource` is not a DI key; the session accessor is the only
         // handle.
         block_query_source: Some(session.block_query().clone()),

@@ -4,8 +4,8 @@
 //! the Loro tree no longer does. The vault must converge: the edit reaches the
 //! store, the Holon change stands, and the write-back carries it to disk.
 //! When the editor also changed the block Holon deleted — its text or only a
-//! property — the block's file text it loses is disclosed as a condition
-//! naming it. An edit of a block Holon moved lands at the block's new place.
+//! property — the block lives on with the editor's change, and a notice names
+//! its page. An edit of a block Holon moved lands at the block's new place.
 //!
 //! @pbt kind harness
 //! @pbt covers delete-races-file-edit — a Holon delete or move racing an
@@ -16,7 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use holon_api::Value;
+use holon_conditions::FileSyncKind;
+use holon_conditions::FileSyncNotice;
 use holon_integration_tests::TestEnvironment;
+
+use crate::boot_suite::kept_copies;
+use crate::boot_suite::kept_copies::names_page;
 
 const VAULT: &str = "* Alpha
 :PROPERTIES:
@@ -82,48 +87,28 @@ async fn row(env: &TestEnvironment, id: &str) -> Option<(String, String)> {
     })
 }
 
-/// The file text a `FileEditOverruled` condition on `id` discloses.
-fn overruled_text(env: &TestEnvironment, id: &str) -> Option<String> {
-    env.injector()
-        .expect("injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .current()
-        .into_iter()
-        .find_map(|c| match c.reason {
-            holon_conditions::ConditionKind::FileEditOverruled { file_text, .. }
-                if c.subject == id =>
-            {
-                Some(file_text)
-            }
-            _ => None,
-        })
-}
-
-/// Every conflict copy in the vault, with its text.
-async fn conflict_copies(env: &TestEnvironment) -> Vec<(std::path::PathBuf, String)> {
-    let scanned = holon_filesystem::FileSystem::scan_directory(env.org_fs.as_ref(), env.org_root())
-        .await
-        .expect("scan the vault");
-    let mut copies = Vec::new();
-    for path in scanned.files {
-        if holon_core::conflict_copy::is_conflict_copy(&path) {
-            let text = disk(env, &path).await;
-            copies.push((path, text));
-        }
+async fn properties(env: &TestEnvironment, id: &str) -> HashMap<String, Value> {
+    let sql = format!("SELECT properties FROM block_raw WHERE id = '{id}'");
+    let rows = env.query_sql(&sql).await.expect("query block_raw");
+    match rows.first().and_then(|row| row.get("properties")) {
+        Some(Value::Object(bag)) => bag.clone().into_iter().collect(),
+        None | Some(Value::Null) => HashMap::new(),
+        other => panic!("`properties` is not an object: {other:?}"),
     }
-    copies.sort();
-    copies
 }
 
-/// The `Debug` text of every current condition.
-fn conditions(env: &TestEnvironment) -> Vec<String> {
-    env.injector()
-        .expect("injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .current()
-        .into_iter()
-        .map(|c| format!("{c:?}"))
-        .collect()
+/// Whether the store holds the owner that the editor gave Beta, and only then.
+/// A key keeps the case of the file.
+fn owner_right(properties: &HashMap<String, Value>, beta_edit: BetaEdit) -> bool {
+    let owner = properties.get("OWNER").and_then(|v| v.as_string());
+    owner == (beta_edit == BetaEdit::PropertyOnly).then_some("editor")
+}
+
+/// The notices that Holon chose between two changes on the page of vault.org.
+fn told_overruled(env: &TestEnvironment) -> Vec<FileSyncNotice> {
+    let mut notices = kept_copies::file_sync_notices(env);
+    notices.retain(|n| n.kind == FileSyncKind::Overruled && names_page(n, "vault"));
+    notices
 }
 
 async fn disk(env: &TestEnvironment, path: &std::path::Path) -> String {
@@ -258,15 +243,15 @@ async fn holon_change_races_edit(
     if let Some(marker) = beta_marker {
         assert!(edited.contains(marker), "the editor must edit Beta");
     }
-    // A move and an edit of the moved block are two fields; a delete overrules
-    // the edit.
-    let lost_marker = match change {
-        HolonChange::DeleteBeta => beta_marker,
-        HolonChange::IndentBetaUnderAlpha => None,
+    let beta_text = match beta_edit {
+        BetaEdit::Content => "Beta edited outside",
+        BetaEdit::Untouched | BetaEdit::PropertyOnly => "Beta",
     };
-    let beta_text = match (change, beta_edit) {
-        (HolonChange::IndentBetaUnderAlpha, BetaEdit::Content) => "Beta edited outside",
-        _ => "Beta",
+    // The file's words on a line that Holon deleted win over the deletion.
+    let lives_on = matches!(change, HolonChange::DeleteBeta) && beta_marker.is_some();
+    let stars = match change {
+        HolonChange::DeleteBeta => "*",
+        HolonChange::IndentBetaUnderAlpha => "**",
     };
     env.write_org_file("vault.org", &edited)
         .await
@@ -279,93 +264,61 @@ async fn holon_change_races_edit(
         let on_disk = disk(&env, &path).await;
         let edit_landed = alpha.as_ref().map(|(c, _)| c.as_str()) == Some("Alpha edited outside")
             && on_disk.contains("* Alpha edited outside");
+        let on_the_page = beta.as_ref().is_some_and(|(content, parent)| {
+            let below_alpha = parent == "block:d91-alpha";
+            content == beta_text && below_alpha == (stars == "**")
+        }) && on_disk.contains(&format!("\n{stars} {beta_text}\n"))
+            && beta_marker.is_none_or(|marker| on_disk.contains(marker));
+        let beta_bag = properties(&env, "block:d91-beta").await;
         let change_stands = match change {
-            HolonChange::DeleteBeta => beta.is_none() && !on_disk.contains("d91-beta"),
-            HolonChange::IndentBetaUnderAlpha => {
-                beta.as_ref().map(|(c, p)| (c.as_str(), p.as_str()))
-                    == Some((beta_text, "block:d91-alpha"))
-                    && on_disk.contains(&format!("\n** {beta_text}\n"))
-                    && beta_marker.is_none_or(|marker| on_disk.contains(marker))
+            HolonChange::DeleteBeta if !lives_on => beta.is_none() && !on_disk.contains("d91-beta"),
+            HolonChange::DeleteBeta | HolonChange::IndentBetaUnderAlpha => {
+                on_the_page && owner_right(&beta_bag, beta_edit)
             }
         };
-        let disclosed = overruled_text(&env, "block:d91-beta");
-        let disclosure_right = match (lost_marker, &disclosed) {
-            (Some(marker), Some(text)) => {
-                let text = text.to_lowercase();
-                text.contains(&marker.to_lowercase()) && text.contains("d91-beta")
-            }
-            (None, None) => true,
-            _ => false,
-        };
+        let told = told_overruled(&env);
+        let disclosure_right = told.is_empty() != lives_on;
         if edit_landed && change_stands && disclosure_right {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
             "the vault did not converge after the race with a {change:?}: Alpha in the store \
-             {alpha:?} (want the editor's text), Beta in the store {beta:?}, Beta's overruled \
-             file text disclosed {disclosed:?} (want {}), vault.org on disk:\n{on_disk}",
-            match lost_marker {
-                Some(marker) => format!("Beta's org text holding {marker:?}"),
-                None => "none".to_string(),
-            }
+             {alpha:?} (want the editor's text), Beta in the store {beta:?} with the properties \
+             {beta_bag:?} (want it back: {lives_on}), the notices about it {told:?}, vault.org on \
+             disk:\n{on_disk}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let copies = conflict_copies(&env).await;
-    if lost_marker.is_none() {
-        assert!(
-            copies.is_empty(),
-            "an editor change Holon did not overrule left conflict copies: {copies:?}"
-        );
+    let copies = kept_copies::copies(&env);
+    assert!(
+        copies.is_empty(),
+        "all of the editor's words are on the page, and copies are there: {copies:?}"
+    );
+    if !lives_on {
         return;
     }
-    let [(copy, copy_text)] = copies.as_slice() else {
-        panic!(
-            "the overruling write-back must leave exactly one conflict copy of the editor's \
-             save, found {copies:?}"
-        );
-    };
-    assert_eq!(
-        copy_text, &edited,
-        "the conflict copy must hold the editor's save byte-equal"
-    );
-    let named = conditions(&env);
-    assert!(
-        named
-            .iter()
-            .any(|c| c.contains("FileEditOverruled") && c.contains(&copy.display().to_string())),
-        "the overruled-edit condition must name the conflict copy {}: {named:?}",
-        copy.display()
-    );
-
     env.settle().await;
+    let before = disk(&env, &path).await;
     env.stop_app().await.expect("stop_app");
     env.start_app(true).await.expect("restart");
     env.settle().await;
-    let after_restart = conflict_copies(&env).await;
-    assert_eq!(
-        after_restart, copies,
-        "the conflict copy must survive a restart unchanged"
-    );
     let beta = row(&env, "block:d91-beta").await;
-    let stands = match change {
-        HolonChange::DeleteBeta => beta.is_none(),
-        HolonChange::IndentBetaUnderAlpha => {
-            beta.as_ref().map(|(c, p)| (c.as_str(), p.as_str()))
-                == Some((beta_text, "block:d91-alpha"))
-        }
-    };
-    assert!(
-        stands,
-        "after a restart Holon's {change:?} must still stand and the conflict copy must not be \
-         ingested: Beta in the store {beta:?}"
+    assert_eq!(
+        beta.map(|(content, _)| content).as_deref(),
+        Some(beta_text),
+        "Beta must live on after a restart"
     );
-    let named = conditions(&env);
+    let beta_bag = properties(&env, "block:d91-beta").await;
     assert!(
-        !named.iter().any(|c| c.contains(".conflict-")),
-        "after a restart no condition may come from ingesting the conflict copy: {named:?}"
+        owner_right(&beta_bag, beta_edit),
+        "the owner that the editor gave Beta must stay after a restart: {beta_bag:?}"
+    );
+    assert_eq!(
+        disk(&env, &path).await,
+        before,
+        "a restart changed vault.org"
     );
 }
 

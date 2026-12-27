@@ -1,0 +1,391 @@
+# Red cases that the drawn tests of world/files/draw.rs excuse, for the seed 1 only.
+# A line = one case: the draw, its runner or share, the number of the case there, the class of the red, the title of its card.
+# The number "-" = a weak draw: a step that is mostly idle, or "F of A" cases compared at once, where fewer than F is red.
+# A line comes in from the "RED LINE" output of a run, never by hand. A new fault gets its card first, then its line.
+# A line goes when its case is green: the test then fails and names the line. A repair takes its lines out.
+draw	runner or share	number	class	card
+long page	0	-	mostly nothing to do: Closed	Make the random tests of the file sync red only for a real fault
+long page	2	0	RULES {7, 10}	Make no kept copy when no word goes
+long page	12	0	RULES {7, 10}	Make no kept copy when no word goes
+long page	28	0	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	0	-	few cases at once are compared: 31 of 112	Make the random tests of the file sync red only for a real fault
+nine rules	0	-	mostly nothing to do: Lose	Make the random tests of the file sync red only for a real fault
+nine rules	0	-	mostly nothing to do: PageLast	Make the random tests of the file sync red only for a real fault
+nine rules	0	-	mostly nothing to do: Under	Make the random tests of the file sync red only for a real fault
+nine rules	0	5	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+nine rules	1	5	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	1	11	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	2	0	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	2	8	RULES {17}	Do not say "no page showed this text" when a page shows it
+nine rules	3	9	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	3	11	RULES {8}	Make the random tests of the file sync red only for a real fault
+nine rules	3	12	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	3	14	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+nine rules	4	7	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	4	12	RULES {17}	Do not say "no page showed this text" when a page shows it
+nine rules	5	4	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	6	2	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	6	6	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	7	4	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	7	6	RULES {10}	Make no kept copy when no word goes
+nine rules	7	12	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	7	13	RULES {6}	Tell it when something that you deleted comes back
+nine rules	8	7	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+nine rules	8	13	RULES {2}	Repair single rare cases in which no text goes
+nine rules	9	14	RULES {2}	Repair single rare cases in which no text goes
+nine rules	10	10	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	11	0	RULES {10}	Make no kept copy when no word goes
+nine rules	11	1	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	11	3	RULES {10}	Make no kept copy when no word goes
+nine rules	11	9	RULES {11}	Make the random tests of the file sync red only for a real fault
+nine rules	12	0	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	12	4	RULES {3, 7, 10}	Keep the newest state after a git switch away and back
+nine rules	12	6	RULES {7}	Make no kept copy when no word goes
+nine rules	12	9	RULES {6}	Tell it when something that you deleted comes back
+nine rules	12	12	RULES {6}	Tell it when something that you deleted comes back
+nine rules	12	15	RULES {8}	Make the random tests of the file sync red only for a real fault
+nine rules	13	4	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	13	9	RULES {1, 2, 17}	Make the random tests of the file sync red only for a real fault
+nine rules	14	9	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	14	11	RULES {1}	Make the random tests of the file sync red only for a real fault
+nine rules	14	13	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+nine rules	14	14	RULES {3, 4}	Keep the newest state after a git switch away and back
+nine rules	15	1	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	15	11	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	15	12	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	15	13	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	16	1	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	16	3	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	16	11	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	17	11	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	17	15	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	18	0	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	18	4	RULES {7}	Make no kept copy when no word goes
+nine rules	19	11	RULES {16}	Make the random tests of the file sync red only for a real fault
+nine rules	19	14	RULES {11}	Make the random tests of the file sync red only for a real fault
+nine rules	20	4	RULES {3, 6}	Keep the newest state after a git switch away and back
+nine rules	20	5	RULES {10}	Make no kept copy when no word goes
+nine rules	21	0	RULES {2, 3, 7, 10}	Keep the newest state after a git switch away and back
+nine rules	22	5	PANIC at crates/holon-file-sync/tests/world/files.rs::	Make the random tests of the file sync red only for a real fault
+nine rules	22	7	RULES {1}	Make the random tests of the file sync red only for a real fault
+nine rules	22	10	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+nine rules	22	15	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	23	1	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	25	5	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	25	9	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	26	7	RULES {6, 7}	Tell it when something that you deleted comes back
+nine rules	26	9	RULES {6}	Tell it when something that you deleted comes back
+nine rules	26	10	RULES {5}	Repair single rare cases in which no text goes
+nine rules	26	12	RULES {2, 6, 7}	Tell it when something that you deleted comes back
+nine rules	26	14	RULES {4}	Repair single rare cases in which no text goes
+nine rules	27	3	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	27	8	KNOWN: ORDER	Make the random tests of the file sync red only for a real fault
+nine rules	28	10	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	28	15	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	29	0	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	29	1	RULES {2}	Repair single rare cases in which no text goes
+nine rules	29	4	RULES {17}	Do not say "no page showed this text" when a page shows it
+nine rules	29	7	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	29	14	PANIC at crates/holon-file-sync/tests/world/files.rs::	Make the random tests of the file sync red only for a real fault
+nine rules	30	1	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	30	3	RULES {7, 10}	Make no kept copy when no word goes
+nine rules	30	5	RULES {2}	Repair single rare cases in which no text goes
+nine rules	31	1	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	31	5	RULES {3}	Keep the newest state after a git switch away and back
+nine rules	31	10	RULES {3, 4, 6}	Keep the newest state after a git switch away and back
+quiet	3	163	RULES {7, 10}	Make the random tests of the file sync red only for a real fault
+quiet	5	5	RULES {10}	Make the random tests of the file sync red only for a real fault
+quiet	5	95	NEWS KeptCopy	Make the random tests of the file sync red only for a real fault
+quiet	6	206	NEWS Refused(PathTaken	Give a folder and its file one page
+repaired file	0	-	few cases at once are compared: 0 of 3	Make the random tests of the file sync red only for a real fault
+repaired file	0	-	mostly nothing to do: CopyFile	Make the random tests of the file sync red only for a real fault
+repaired file	0	-	mostly nothing to do: ToLine	Make the random tests of the file sync red only for a real fault
+repaired file	0	-	mostly nothing to do: Under	Make the random tests of the file sync red only for a real fault
+repaired file	0	1	RULES {6}	Tell it when something that you deleted comes back
+repaired file	0	2	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	0	3	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	0	5	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	0	6	RULES {1, 2}	Make the random tests of the file sync red only for a real fault
+repaired file	0	8	RULES {2}	Repair single rare cases in which no text goes
+repaired file	0	9	RULES {6}	Tell it when something that you deleted comes back
+repaired file	0	11	RULES {7}	Make no kept copy when no word goes
+repaired file	0	12	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	0	13	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	0	15	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	1	5	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	1	8	RULES {2}	Repair single rare cases in which no text goes
+repaired file	1	12	RULES {7, 12}	Make no kept copy when no word goes
+repaired file	2	0	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	2	1	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	2	7	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	2	12	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	3	2	RULES {6}	Tell it when something that you deleted comes back
+repaired file	3	4	RULES {4}	Repair single rare cases in which no text goes
+repaired file	3	7	RULES {1, 5}	Make the random tests of the file sync red only for a real fault
+repaired file	3	9	RULES {3, 7, 10}	Keep the newest state after a git switch away and back
+repaired file	3	11	RULES {10}	Make no kept copy when no word goes
+repaired file	3	15	RULES {2, 5}	Repair single rare cases in which no text goes
+repaired file	4	2	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	5	6	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	5	7	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	5	9	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	5	11	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	5	13	RULES {3, 6}	Keep the newest state after a git switch away and back
+repaired file	6	3	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	6	11	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	7	3	RULES {2}	Repair single rare cases in which no text goes
+repaired file	7	4	RULES {16}	Make the random tests of the file sync red only for a real fault
+repaired file	7	15	RULES {5}	Repair single rare cases in which no text goes
+repaired file	8	-	few cases at once are compared: 1 of 4	Make the random tests of the file sync red only for a real fault
+repaired file	8	-	mostly nothing to do: CopyFile	Make the random tests of the file sync red only for a real fault
+repaired file	8	-	mostly nothing to do: Lose	Make the random tests of the file sync red only for a real fault
+repaired file	8	2	RULES {2}	Repair single rare cases in which no text goes
+repaired file	8	8	RULES {6}	Tell it when something that you deleted comes back
+repaired file	8	9	RULES {10}	Make no kept copy when no word goes
+repaired file	8	10	RULES {2}	Repair single rare cases in which no text goes
+repaired file	8	14	RULES {1, 5}	Make the random tests of the file sync red only for a real fault
+repaired file	8	15	PANIC at crates/holon-file-sync/tests/world/files.rs::	Make the random tests of the file sync red only for a real fault
+repaired file	9	6	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	9	8	RULES {17}	Do not say "no page showed this text" when a page shows it
+repaired file	9	9	PANIC at crates/holon-file-sync/tests/world/files.rs::	Make the random tests of the file sync red only for a real fault
+repaired file	9	11	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	9	12	RULES {3, 6}	Keep the newest state after a git switch away and back
+repaired file	10	3	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	10	4	RULES {10}	Make no kept copy when no word goes
+repaired file	10	6	RULES {7}	Make no kept copy when no word goes
+repaired file	10	8	RULES {5}	Repair single rare cases in which no text goes
+repaired file	10	9	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	10	10	RULES {2}	Repair single rare cases in which no text goes
+repaired file	10	12	RULES {6}	Tell it when something that you deleted comes back
+repaired file	10	14	RULES {3, 6, 7, 10}	Keep the newest state after a git switch away and back
+repaired file	11	0	RULES {3, 10}	Keep the newest state after a git switch away and back
+repaired file	11	1	RULES {10}	Make no kept copy when no word goes
+repaired file	11	6	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	11	12	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	11	13	RULES {5}	Repair single rare cases in which no text goes
+repaired file	12	0	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	12	1	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	12	2	RULES {2, 3, 7, 10}	Keep the newest state after a git switch away and back
+repaired file	12	3	RULES {4}	Repair single rare cases in which no text goes
+repaired file	12	9	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	12	10	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	12	14	RULES {2, 6}	Tell it when something that you deleted comes back
+repaired file	13	1	RULES {17}	Do not say "no page showed this text" when a page shows it
+repaired file	13	6	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	13	9	RULES {2}	Repair single rare cases in which no text goes
+repaired file	13	11	RULES {6}	Tell it when something that you deleted comes back
+repaired file	13	14	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	14	6	RULES {2, 5}	Repair single rare cases in which no text goes
+repaired file	14	7	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	14	8	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	14	15	RULES {2}	Repair single rare cases in which no text goes
+repaired file	15	1	RULES {17}	Do not say "no page showed this text" when a page shows it
+repaired file	15	2	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	15	7	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	15	11	RULES {6}	Tell it when something that you deleted comes back
+repaired file	16	-	mostly nothing to do: CopyFile	Make the random tests of the file sync red only for a real fault
+repaired file	16	-	mostly nothing to do: ToLine	Make the random tests of the file sync red only for a real fault
+repaired file	16	-	mostly nothing to do: Under	Make the random tests of the file sync red only for a real fault
+repaired file	16	1	RULES {2, 6}	Tell it when something that you deleted comes back
+repaired file	16	3	RULES {10}	Make no kept copy when no word goes
+repaired file	16	9	RULES {1}	Make the random tests of the file sync red only for a real fault
+repaired file	16	11	RULES {6}	Tell it when something that you deleted comes back
+repaired file	16	13	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	17	0	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	17	2	RULES {2, 5}	Repair single rare cases in which no text goes
+repaired file	17	6	RULES {5}	Repair single rare cases in which no text goes
+repaired file	17	8	RULES {5}	Repair single rare cases in which no text goes
+repaired file	18	3	RULES {10}	Make no kept copy when no word goes
+repaired file	18	6	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	18	9	RULES {17}	Do not say "no page showed this text" when a page shows it
+repaired file	18	10	RULES {2}	Repair single rare cases in which no text goes
+repaired file	19	0	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	19	1	RULES {5}	Repair single rare cases in which no text goes
+repaired file	19	2	RULES {6}	Tell it when something that you deleted comes back
+repaired file	20	0	RULES {3, 4}	Keep the newest state after a git switch away and back
+repaired file	20	11	RULES {3, 6}	Keep the newest state after a git switch away and back
+repaired file	20	12	RULES {2}	Repair single rare cases in which no text goes
+repaired file	20	15	RULES {1}	Make the random tests of the file sync red only for a real fault
+repaired file	21	0	RULES {2, 3, 7, 10}	Keep the newest state after a git switch away and back
+repaired file	21	3	RULES {17}	Do not say "no page showed this text" when a page shows it
+repaired file	21	8	RULES {2}	Repair single rare cases in which no text goes
+repaired file	21	11	RULES {3, 7, 10}	Keep the newest state after a git switch away and back
+repaired file	21	12	RULES {10}	Make no kept copy when no word goes
+repaired file	22	3	RULES {7}	Make no kept copy when no word goes
+repaired file	22	5	RULES {12}	Make the random tests of the file sync red only for a real fault
+repaired file	22	9	RULES {2, 16}	Repair single rare cases in which no text goes
+repaired file	22	14	RULES {2, 5}	Repair single rare cases in which no text goes
+repaired file	22	15	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	23	4	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	23	5	RULES {7}	Make no kept copy when no word goes
+repaired file	23	7	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	23	15	RULES {10}	Make no kept copy when no word goes
+repaired file	24	-	few cases at once are compared: 0 of 6	Make the random tests of the file sync red only for a real fault
+repaired file	24	-	mostly nothing to do: CopyFile	Make the random tests of the file sync red only for a real fault
+repaired file	24	-	mostly nothing to do: Lose	Make the random tests of the file sync red only for a real fault
+repaired file	24	-	mostly nothing to do: ToLine	Make the random tests of the file sync red only for a real fault
+repaired file	24	2	RULES {5}	Repair single rare cases in which no text goes
+repaired file	24	6	RULES {1, 17}	Make the random tests of the file sync red only for a real fault
+repaired file	24	9	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	24	12	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	24	15	RULES {5}	Repair single rare cases in which no text goes
+repaired file	25	1	RULES {10}	Make no kept copy when no word goes
+repaired file	25	3	RULES {2, 16}	Repair single rare cases in which no text goes
+repaired file	25	4	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	25	6	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	25	9	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	26	0	RULES {1, 2}	Make the random tests of the file sync red only for a real fault
+repaired file	26	4	RULES {10}	Make no kept copy when no word goes
+repaired file	26	6	RULES {3, 7, 10, 11}	Keep the newest state after a git switch away and back
+repaired file	26	7	RULES {2, 6}	Tell it when something that you deleted comes back
+repaired file	26	8	RULES {17}	Do not say "no page showed this text" when a page shows it
+repaired file	26	9	RULES {7, 10, 11}	Make no kept copy when no word goes
+repaired file	26	13	RULES {10}	Make no kept copy when no word goes
+repaired file	26	14	RULES {2}	Repair single rare cases in which no text goes
+repaired file	26	15	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	27	6	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	27	7	RULES {10}	Make no kept copy when no word goes
+repaired file	27	8	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	27	12	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	27	13	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	27	14	RULES {8}	Make the random tests of the file sync red only for a real fault
+repaired file	28	6	RULES {7}	Make no kept copy when no word goes
+repaired file	28	12	RULES {7}	Make no kept copy when no word goes
+repaired file	28	13	RULES {7}	Make no kept copy when no word goes
+repaired file	29	0	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	29	2	RULES {6, 10}	Tell it when something that you deleted comes back
+repaired file	29	4	RULES {2}	Repair single rare cases in which no text goes
+repaired file	29	5	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	29	8	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	29	11	RULES {3, 6}	Keep the newest state after a git switch away and back
+repaired file	29	12	RULES {2}	Repair single rare cases in which no text goes
+repaired file	30	5	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	30	8	RULES {2}	Repair single rare cases in which no text goes
+repaired file	30	9	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+repaired file	30	12	RULES {7, 10}	Make no kept copy when no word goes
+repaired file	31	2	RULES {2, 5}	Repair single rare cases in which no text goes
+repaired file	31	3	RULES {2}	Repair single rare cases in which no text goes
+repaired file	31	7	RULES {2, 5}	Repair single rare cases in which no text goes
+repaired file	31	9	RULES {3}	Keep the newest state after a git switch away and back
+repaired file	31	12	RULES {5}	Repair single rare cases in which no text goes
+special names	0	-	few cases at once are compared: 12 of 104	Make the random tests of the file sync red only for a real fault
+special names	0	-	mostly nothing to do: Lose	Make the random tests of the file sync red only for a real fault
+special names	0	-	mostly nothing to do: ToLine	Make the random tests of the file sync red only for a real fault
+special names	0	-	mostly nothing to do: Under	Make the random tests of the file sync red only for a real fault
+special names	0	10	RULES {3}	Keep the newest state after a git switch away and back
+special names	1	2	RULES {3}	Keep the newest state after a git switch away and back
+special names	1	10	RULES {7, 10}	Make no kept copy when no word goes
+special names	1	15	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+special names	2	0	RULES {7, 10}	Make no kept copy when no word goes
+special names	2	6	RULES {6}	Tell it when something that you deleted comes back
+special names	3	0	RULES {7}	Make no kept copy when no word goes
+special names	3	2	RULES {8}	Make the random tests of the file sync red only for a real fault
+special names	3	8	RULES {10}	Make no kept copy when no word goes
+special names	3	12	RULES {7}	Make no kept copy when no word goes
+special names	3	13	RULES {7, 10}	Make no kept copy when no word goes
+special names	4	4	RULES {6}	Tell it when something that you deleted comes back
+special names	4	7	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+special names	4	9	RULES {5}	Repair single rare cases in which no text goes
+special names	4	10	RULES {10}	Make no kept copy when no word goes
+special names	4	12	RULES {7, 10}	Make no kept copy when no word goes
+special names	4	13	RULES {7, 10}	Make no kept copy when no word goes
+special names	5	1	RULES {2, 6}	Tell it when something that you deleted comes back
+special names	5	3	RULES {3}	Keep the newest state after a git switch away and back
+special names	5	4	RULES {3}	Keep the newest state after a git switch away and back
+special names	5	7	RULES {10}	Make no kept copy when no word goes
+special names	5	9	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+special names	5	10	RULES {7, 10}	Make no kept copy when no word goes
+special names	5	15	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+special names	6	5	RULES {7, 10}	Make no kept copy when no word goes
+special names	7	7	RULES {3}	Keep the newest state after a git switch away and back
+special names	7	9	RULES {3}	Keep the newest state after a git switch away and back
+special names	7	10	RULES {3, 6}	Keep the newest state after a git switch away and back
+special names	8	1	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+special names	8	3	KNOWN: ORDER	Make the random tests of the file sync red only for a real fault
+special names	8	7	RULES {7, 10}	Make no kept copy when no word goes
+special names	8	11	RULES {7, 10}	Make no kept copy when no word goes
+special names	9	0	RULES {12}	Make the random tests of the file sync red only for a real fault
+special names	9	3	RULES {5, 10}	Repair single rare cases in which no text goes
+special names	9	4	RULES {3}	Keep the newest state after a git switch away and back
+special names	9	11	RULES {3}	Keep the newest state after a git switch away and back
+special names	9	12	RULES {3}	Keep the newest state after a git switch away and back
+special names	10	4	RULES {7, 10}	Make no kept copy when no word goes
+special names	10	15	RULES {17}	Do not say "no page showed this text" when a page shows it
+special names	11	8	RULES {3}	Keep the newest state after a git switch away and back
+special names	11	12	RULES {8}	Make the random tests of the file sync red only for a real fault
+special names	11	13	RULES {17}	Do not say "no page showed this text" when a page shows it
+special names	12	4	RULES {7, 10}	Make no kept copy when no word goes
+special names	12	5	RULES {1, 5}	Make the random tests of the file sync red only for a real fault
+special names	12	7	RULES {7, 10}	Make no kept copy when no word goes
+special names	12	13	RULES {3}	Keep the newest state after a git switch away and back
+special names	13	4	RULES {7, 10}	Make no kept copy when no word goes
+special names	13	9	RULES {7, 10}	Make no kept copy when no word goes
+special names	13	13	RULES {7, 10}	Make no kept copy when no word goes
+special names	14	1	RULES {4}	Repair single rare cases in which no text goes
+special names	14	3	RULES {7, 10}	Make no kept copy when no word goes
+special names	14	9	RULES {7, 10}	Make no kept copy when no word goes
+special names	14	11	RULES {1, 2, 17}	Make the random tests of the file sync red only for a real fault
+special names	14	13	RULES {7, 10}	Make no kept copy when no word goes
+special names	14	14	RULES {11}	Make the random tests of the file sync red only for a real fault
+special names	15	9	RULES {3}	Keep the newest state after a git switch away and back
+special names	15	11	RULES {3}	Keep the newest state after a git switch away and back
+special names	15	15	RULES {4}	Repair single rare cases in which no text goes
+special names	16	2	RULES {3}	Keep the newest state after a git switch away and back
+special names	16	4	RULES {10}	Make no kept copy when no word goes
+special names	16	5	RULES {17}	Do not say "no page showed this text" when a page shows it
+special names	16	6	RULES {11}	Make the random tests of the file sync red only for a real fault
+special names	16	12	RULES {7, 10}	Make no kept copy when no word goes
+special names	17	1	RULES {7, 10}	Make no kept copy when no word goes
+special names	17	8	RULES {11}	Make the random tests of the file sync red only for a real fault
+special names	17	12	RULES {7, 10}	Make no kept copy when no word goes
+special names	17	13	RULES {3}	Keep the newest state after a git switch away and back
+special names	17	15	RULES {11}	Make the random tests of the file sync red only for a real fault
+special names	18	2	RULES {3}	Keep the newest state after a git switch away and back
+special names	18	7	RULES {7, 10}	Make no kept copy when no word goes
+special names	18	8	RULES {3}	Keep the newest state after a git switch away and back
+special names	18	9	RULES {7, 10}	Make no kept copy when no word goes
+special names	18	12	RULES {6}	Tell it when something that you deleted comes back
+special names	19	0	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+special names	19	11	RULES {2, 7, 10}	Repair single rare cases in which no text goes
+special names	20	5	RULES {10}	Make no kept copy when no word goes
+special names	20	6	RULES {7, 10}	Make no kept copy when no word goes
+special names	20	11	RULES {17}	Do not say "no page showed this text" when a page shows it
+special names	21	0	RULES {2, 3, 7, 10}	Keep the newest state after a git switch away and back
+special names	21	2	RULES {6, 7}	Tell it when something that you deleted comes back
+special names	21	7	RULES {3}	Keep the newest state after a git switch away and back
+special names	21	12	RULES {7, 10}	Make no kept copy when no word goes
+special names	21	13	RULES {7, 10}	Make no kept copy when no word goes
+special names	22	0	RULES {3, 7, 10, 11, 16}	Keep the newest state after a git switch away and back
+special names	22	2	RULES {3, 7, 10}	Keep the newest state after a git switch away and back
+special names	22	5	RULES {8}	Make the random tests of the file sync red only for a real fault
+special names	22	6	RULES {7, 10}	Make no kept copy when no word goes
+special names	22	10	RULES {6}	Tell it when something that you deleted comes back
+special names	22	11	RULES {10}	Make no kept copy when no word goes
+special names	23	3	RULES {3}	Keep the newest state after a git switch away and back
+special names	23	8	RULES {7, 10}	Make no kept copy when no word goes
+special names	23	13	RULES {2, 3, 7, 10}	Keep the newest state after a git switch away and back
+special names	24	2	RULES {3}	Keep the newest state after a git switch away and back
+special names	24	12	RULES {11}	Make the random tests of the file sync red only for a real fault
+special names	24	13	RULES {3}	Keep the newest state after a git switch away and back
+special names	25	2	RULES {3}	Keep the newest state after a git switch away and back
+special names	26	7	RULES {3, 6}	Keep the newest state after a git switch away and back
+special names	26	10	RULES {3}	Keep the newest state after a git switch away and back
+special names	26	11	RULES {11}	Make the random tests of the file sync red only for a real fault
+special names	26	12	RULES {7, 10, 11}	Make no kept copy when no word goes
+special names	27	7	RULES {7, 10}	Make no kept copy when no word goes
+special names	27	8	RULES {7, 10}	Make no kept copy when no word goes
+special names	27	9	RULES {10}	Make no kept copy when no word goes
+special names	27	15	RULES {3, 6}	Keep the newest state after a git switch away and back
+special names	28	1	RULES {10}	Make no kept copy when no word goes
+special names	28	5	PANIC at crates/holon-file-sync/tests/world/files/folders.rs::	Make the random tests of the file sync red only for a real fault
+special names	28	8	RULES {7, 10}	Make no kept copy when no word goes
+special names	28	12	RULES {3, 7, 10}	Keep the newest state after a git switch away and back
+special names	29	0	RULES {3}	Keep the newest state after a git switch away and back
+special names	29	2	RULES {7, 10}	Make no kept copy when no word goes
+special names	29	14	RULES {3}	Keep the newest state after a git switch away and back
+special names	30	1	RULES {7, 10}	Make no kept copy when no word goes
+special names	30	5	RULES {6}	Tell it when something that you deleted comes back
+special names	30	7	RULES {6}	Tell it when something that you deleted comes back
+special names	30	10	RULES {6, 7, 10}	Tell it when something that you deleted comes back
+special names	31	8	RULES {7, 10}	Make no kept copy when no word goes
+special names	31	11	RULES {10}	Make no kept copy when no word goes

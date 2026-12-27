@@ -564,3 +564,433 @@ fn an_equal_second_update_writes_nothing() {
         );
     });
 }
+
+/// Two writers of the same blocks: whatever command of the first writer the
+/// second one comes after, the store ends as one of the two orders one after
+/// the other would leave it.
+mod two_writers {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::Poll;
+
+    use holon::api::AuthoredInput;
+    use holon::api::OperationDispatcher;
+    use holon_core::BatchOp;
+    use holon_core::EventOrigin;
+    use holon_core::OriginTaggedWrites;
+
+    use super::*;
+
+    const BLOCKS: [&str; 3] = ["block:a", "block:b", "block:c"];
+    const PAGES: [&str; 2] = ["Milk", "Bread"];
+
+    /// One thread: the store cannot run while a writer is polled, so
+    /// [`hold_first`] holds at the same command each time.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    }
+
+    #[derive(Clone, Debug)]
+    enum Write {
+        /// `None` removes the property.
+        Bag(BTreeMap<&'static str, Option<i64>>),
+        Property(&'static str, i64),
+        /// What a person types, through the dispatcher.
+        Typed(String),
+        /// A text with its marks as one update, as a file brings it.
+        TextUpdate(String),
+        /// A text with its marks as one value, as an undo brings it.
+        RichText(String),
+        Place {
+            under: &'static str,
+        },
+    }
+
+    #[derive(Clone, Debug)]
+    struct Act {
+        block: &'static str,
+        write: Write,
+        /// An update as a batch, as the projection of the CRDT writes it.
+        batched: bool,
+    }
+
+    fn marked(source: &str) -> (Value, Value) {
+        let (label, marks) = holon_org_format::extract_block_marks(source);
+        (s(&label), s(&holon_api::marks_to_json(&marks)))
+    }
+
+    fn source_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[a-z]{1,4}",
+            (
+                "[a-z]{0,6}",
+                proptest::sample::select(PAGES.to_vec()),
+                "[a-z]{0,3}"
+            )
+                .prop_map(|(before, page, after)| format!("{before} [[{page}]] {after}x")),
+        ]
+    }
+
+    fn act() -> impl Strategy<Value = Act> {
+        let block = || proptest::sample::select(BLOCKS.to_vec());
+        let key = || proptest::sample::select(vec!["p", "q", "r"]);
+        let write = prop_oneof![
+            3 => proptest::collection::btree_map(key(), proptest::option::of(0i64..4), 1..3)
+                .prop_map(Write::Bag),
+            2 => (key(), 0i64..4).prop_map(|(k, v)| Write::Property(k, v)),
+            2 => source_text().prop_map(Write::Typed),
+            1 => source_text().prop_map(Write::TextUpdate),
+            1 => source_text().prop_map(Write::RichText),
+            3 => block().prop_map(|under| Write::Place { under }),
+        ];
+        // Mostly one block: only writers of the same block meet.
+        (
+            prop_oneof![2 => Just(BLOCKS[0]), 1 => block()],
+            write,
+            any::<bool>(),
+        )
+            .prop_map(|(block, write, batched)| Act {
+                block,
+                write,
+                batched,
+            })
+    }
+
+    struct World {
+        _backend: TursoBackend,
+        db: DbHandle,
+        provider: Arc<SqlOperationProvider>,
+        dispatcher: OperationDispatcher,
+    }
+
+    async fn world() -> World {
+        let Store {
+            _backend,
+            db,
+            provider,
+        } = store().await;
+        let provider = Arc::new(provider);
+        for (i, name) in PAGES.iter().enumerate() {
+            provider
+                .execute_operation(
+                    &entity(),
+                    "create",
+                    params([
+                        ("id", s(&format!("block:page-{i}"))),
+                        ("parent_id", s(ROOT)),
+                        ("content", s(name)),
+                        ("tags", Value::Array(vec![s("Page")])),
+                    ]),
+                )
+                .await
+                .expect("seed page");
+        }
+        let (content, marks) = marked("see [[Milk]] now");
+        for id in BLOCKS {
+            provider
+                .execute_operation(
+                    &entity(),
+                    "create",
+                    params([
+                        ("id", s(id)),
+                        ("parent_id", s(ROOT)),
+                        ("content", content.clone()),
+                        ("marks", marks.clone()),
+                        ("p", Value::Integer(9)),
+                    ]),
+                )
+                .await
+                .expect("seed block");
+        }
+        let dispatcher =
+            OperationDispatcher::new(vec![provider.clone() as Arc<dyn OperationProvider>]);
+        World {
+            _backend,
+            db,
+            provider,
+            dispatcher,
+        }
+    }
+
+    impl World {
+        async fn update(&self, batched: bool, fields: StorageEntity) -> Result<(), String> {
+            let done = if batched {
+                self.provider
+                    .execute_batch_with_origin(
+                        &entity(),
+                        vec![BatchOp {
+                            op_name: "update".to_string(),
+                            params: fields,
+                            position: None,
+                        }],
+                        EventOrigin::Loro,
+                    )
+                    .await
+                    .map(drop)
+            } else {
+                self.provider
+                    .execute_operation(&entity(), "update", fields)
+                    .await
+                    .map(drop)
+            };
+            done.map_err(|e| e.to_string())
+        }
+
+        async fn run(&self, act: &Act) -> Result<(), String> {
+            let id = s(act.block);
+            let set_field = |field: &str, value: Value| {
+                params([("id", s(act.block)), ("field", s(field)), ("value", value)])
+            };
+            let done = match &act.write {
+                Write::Bag(bag) => {
+                    let mut fields = params([("id", id)]);
+                    for (key, value) in bag {
+                        let value = value.map_or(Value::REMOVED, Value::Integer);
+                        fields.insert((*key).into(), value);
+                    }
+                    return self.update(act.batched, fields).await;
+                }
+                Write::TextUpdate(source) => {
+                    let (content, marks) = marked(source);
+                    let fields = params([("id", id), ("content", content), ("marks", marks)]);
+                    return self.update(act.batched, fields).await;
+                }
+                Write::Property(key, value) => {
+                    self.provider
+                        .execute_operation(
+                            &entity(),
+                            "set_field",
+                            set_field(key, Value::Integer(*value)),
+                        )
+                        .await
+                }
+                Write::Typed(source) => {
+                    self.dispatcher
+                        .execute_operation_with_input(
+                            &entity(),
+                            "set_field",
+                            set_field("content", s(source)),
+                            AuthoredInput::Live,
+                        )
+                        .await
+                }
+                Write::RichText(source) => {
+                    let (text, marks) = marked(source);
+                    let rich =
+                        HashMap::from([("text".to_string(), text), ("marks".to_string(), marks)]);
+                    self.provider
+                        .execute_operation(
+                            &entity(),
+                            "set_field",
+                            set_field("content", Value::Object(rich)),
+                        )
+                        .await
+                }
+                Write::Place { under } => {
+                    self.provider
+                        .execute_operation(
+                            &entity(),
+                            "place",
+                            params([("id", id), ("parent_id", s(under)), ("sort_key", s("A5"))]),
+                        )
+                        .await
+                }
+            };
+            done.map(drop).map_err(|e| e.to_string())
+        }
+
+        /// The blocks and their links, without the times of the writes.
+        async fn seen(&self) -> Vec<String> {
+            let mut seen = Vec::new();
+            for sql in [
+                "SELECT id, parent_id, sort_key, content, marks, properties, property_kinds \
+                 FROM block_raw ORDER BY id",
+                "SELECT source_block_id, target, kind, resolved_id FROM block_links \
+                 ORDER BY source_block_id, target, kind",
+            ] {
+                for row in self.db.query(sql, HashMap::new()).await.expect("read back") {
+                    let row: BTreeMap<_, _> = row
+                        .into_iter()
+                        .map(|(k, v)| {
+                            // An object prints in hash order.
+                            let v = match v {
+                                Value::Object(map) => {
+                                    format!("{:?}", map.into_iter().collect::<BTreeMap<_, _>>())
+                                }
+                                v => format!("{v:?}"),
+                            };
+                            (k, v)
+                        })
+                        .collect();
+                    seen.push(format!("{row:?}"));
+                }
+            }
+            seen
+        }
+
+        async fn assert_no_circle(&self) -> Result<(), TestCaseError> {
+            let rows = self
+                .db
+                .query("SELECT id, parent_id FROM block_raw", HashMap::new())
+                .await
+                .expect("read the parents");
+            let text = |v: &Value| v.as_string().expect("an id").to_string();
+            let parents: HashMap<String, String> = rows
+                .iter()
+                .map(|r| (text(&r["id"]), text(&r["parent_id"])))
+                .collect();
+            for id in BLOCKS {
+                let mut at = id;
+                for _ in 0..=BLOCKS.len() {
+                    if at != ROOT {
+                        at = &parents[at];
+                    }
+                }
+                prop_assert_eq!(at, ROOT, "a circle of parents holds {}", id);
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs `first` until `after` of its commands are done, then `second` to
+    /// its end, then the rest of `first`. The last value tells if `first` was
+    /// still running.
+    async fn hold_first<A, B>(
+        db: &DbHandle,
+        first: impl Future<Output = A>,
+        after: usize,
+        second: impl Future<Output = B>,
+    ) -> (A, B, bool) {
+        let mut first = pin!(first);
+        for _ in 0..after {
+            if let Poll::Ready(a) = futures::poll!(first.as_mut()) {
+                return (a, second.await, false);
+            }
+            // The store works in order: with this answer the command of
+            // `first` is done, and `first` has not seen it yet.
+            db.query("SELECT 1 AS n", HashMap::new())
+                .await
+                .expect("a read behind the command");
+        }
+        let b = second.await;
+        (first.await, b, true)
+    }
+
+    type End = (bool, bool, Vec<String>);
+
+    async fn one_after_the_other(first: &Act, second: &Act) -> (bool, bool, Vec<String>) {
+        let w = world().await;
+        let a = w.run(first).await.is_ok();
+        let b = w.run(second).await.is_ok();
+        (a, b, w.seen().await)
+    }
+
+    async fn orders(a: &Act, b: &Act) -> [End; 2] {
+        let ab = one_after_the_other(a, b).await;
+        let (b_ok, a_ok, seen) = one_after_the_other(b, a).await;
+        [ab, (a_ok, b_ok, seen)]
+    }
+
+    /// Gives false when `a` had ended before `after` commands.
+    async fn held_case(
+        a: &Act,
+        b: &Act,
+        after: usize,
+        orders: &[End; 2],
+    ) -> Result<bool, TestCaseError> {
+        let w = world().await;
+        let (a_end, b_end, held) = hold_first(&w.db, w.run(a), after, w.run(b)).await;
+        w.assert_no_circle().await?;
+        let end = (a_end.is_ok(), b_end.is_ok(), w.seen().await);
+        prop_assert!(
+            orders.contains(&end),
+            "{b:?} after {after} command(s) of {a:?} gave neither order\nit gave {end:#?} \
+             ({a_end:?}, {b_end:?})\none order: {:#?}\nthe other: {:#?}",
+            orders[0],
+            orders[1]
+        );
+        Ok(held)
+    }
+
+    async fn every_hold(a: &Act, b: &Act) -> Result<usize, TestCaseError> {
+        let orders = orders(a, b).await;
+        let mut after = 0;
+        while held_case(a, b, after, &orders).await? {
+            after += 1;
+        }
+        Ok(after)
+    }
+
+    fn act_on(block: &'static str, write: Write, batched: bool) -> Act {
+        Act {
+            block,
+            write,
+            batched,
+        }
+    }
+
+    #[test]
+    fn two_writers_end_as_one_after_the_other() {
+        let bag = |batched| {
+            let bag = BTreeMap::from([("q", Some(1))]);
+            act_on("block:a", Write::Bag(bag), batched)
+        };
+        let property = act_on("block:a", Write::Property("p", 2), false);
+        let text = |t: &str| Write::TextUpdate(t.to_string());
+        let place = |block, under| act_on(block, Write::Place { under }, false);
+        let examples = [
+            (
+                "a property between read and write",
+                bag(false),
+                property.clone(),
+            ),
+            ("the same in a batch", bag(true), property),
+            (
+                "a text between a typed text and its marks",
+                act_on("block:a", Write::Typed("x [[Bread]]".to_string()), false),
+                act_on("block:a", text("a longer text with [[Milk]]"), false),
+            ),
+            (
+                "a text between a text and its links",
+                act_on("block:a", Write::RichText("x [[Bread]]".to_string()), false),
+                act_on("block:a", text("no link"), false),
+            ),
+            (
+                "a move that closes a circle",
+                place("block:a", "block:b"),
+                place("block:b", "block:a"),
+            ),
+        ];
+        let reds: Vec<String> = examples
+            .iter()
+            .filter_map(|(what, a, b)| {
+                let end = runtime().block_on(every_hold(a, b));
+                eprintln!(
+                    "EXAMPLE {what}: {}",
+                    if end.is_ok() { "green" } else { "RED" }
+                );
+                end.err().map(|e| format!("{what}: {e}"))
+            })
+            .collect();
+        assert!(reds.is_empty(), "{}", reds.join("\n\n"));
+
+        // Every write sends a command first, so a hold after one always holds.
+        for (after, all_held) in [(1usize..2, true), (1..8, false)] {
+            let held = AtomicUsize::new(0);
+            proptest!(cases(32), |(a in act(), b in act(), after in after)| {
+                let was_held = runtime().block_on(async {
+                    held_case(&a, &b, after, &orders(&a, &b).await).await
+                })?;
+                prop_assert!(was_held || !all_held, "{a:?} ended before {b:?} came");
+                held.fetch_add(usize::from(was_held), Ordering::Relaxed);
+            });
+            let held = held.into_inner();
+            eprintln!("COUNT cases with the first writer held: {held} of 32");
+        }
+    }
+}

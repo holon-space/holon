@@ -169,15 +169,11 @@ enum Host {
 }
 
 /// Bring the SUT to "an editor is open on a block we own" — the exact prefix
-/// the latency-ratchet corpus uses — plus the drain test's target rows when
-/// asked. Nothing here is measured.
+/// the latency-ratchet corpus uses — plus the fence report's target rows
+/// when asked. Nothing here is measured.
 fn setup_sequence(targets: DriveTargets) -> Vec<E2ETransition> {
     let names: Vec<String> = match targets {
-        DriveTargets::Skip => Vec::new(),
-        DriveTargets::Create { writes } => (0..writes)
-            .map(burst_target)
-            .chain(std::iter::once(warm_up_target()))
-            .collect(),
+        DriveTargets::Skip | DriveTargets::Create { .. } => Vec::new(),
         DriveTargets::Fence => [FENCE_TYPED, FENCE_SUBJECT, FENCE_AFTER]
             .map(String::from)
             .to_vec(),
@@ -238,7 +234,59 @@ fn boot(targets: DriveTargets, host: Host) -> (ComposedSut<WideE2E>, ReferenceSt
         ref_state = WideE2EMachine::apply(ref_state, &t);
         sut = <ComposedSut<WideE2E> as StateMachineTest>::apply(sut, &ref_state, t);
     }
+    if let DriveTargets::Create { writes } = targets {
+        create_burst_targets(&sut, writes);
+    }
     (sut, ref_state)
+}
+
+/// The drain test's rows, beside the host. Settled once, after the last one:
+/// the file sync spaces the writes of a page, so a settle per row would wait
+/// for each of them. The oracle does not learn of these rows.
+fn create_burst_targets(sut: &ComposedSut<WideE2E>, writes: usize) {
+    let engine = sut
+        .handle()
+        .reactive()
+        .expect("the full-headless draw boots a reactive engine");
+    let store = sut
+        .handle()
+        .engine()
+        .expect("the full-headless draw boots a Turso BackendEngine");
+    sut.runtime().block_on(async {
+        let host = store
+            .execute_query(
+                format!("SELECT parent_id FROM block_raw WHERE id = '{HOST_ID}'"),
+                HashMap::new(),
+                None,
+            )
+            .await
+            .expect("the store reads the host's row");
+        let parent = &host[0]["parent_id"];
+        for target in (0..writes)
+            .map(burst_target)
+            .chain(std::iter::once(warm_up_target()))
+        {
+            let params = HashMap::from([
+                (
+                    "content".to_string(),
+                    Value::String(format!("burst target {target}")),
+                ),
+                (
+                    "content_type".to_string(),
+                    Value::String("text".to_string()),
+                ),
+                ("id".to_string(), Value::String(target)),
+                ("parent_id".to_string(), parent.clone()),
+            ]);
+            dispatch_intent_through_armed_door(
+                &engine,
+                OperationIntent::new(EntityName::new("block"), "create".to_string(), params),
+            )
+            .await
+            .expect("the awaiting door lands the create of a burst target");
+        }
+    });
+    sut.settle_projections();
 }
 
 /// Refuse to score a run the host was too busy to judge.

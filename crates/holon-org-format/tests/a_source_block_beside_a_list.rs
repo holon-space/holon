@@ -14,6 +14,7 @@
 use std::path::Path;
 
 use holon_api::EntityUri;
+use holon_api::LossKind;
 use holon_api::block::Block;
 use holon_api::types::ContentType;
 use holon_org_format::OrgRenderer;
@@ -278,10 +279,12 @@ fn parse(text: &str) -> Result<(Block, Vec<Block>), String> {
 fn render(document: &Block, blocks: &[Block]) -> Result<(String, bool), String> {
     OrgRenderer::render_document(document, blocks, Path::new(FILE), &document.id)
         .map(|rendered| {
-            let told = rendered
-                .losses
-                .iter()
-                .any(|loss| loss.detail.contains(" stood "));
+            let told = rendered.losses.iter().any(|loss| {
+                matches!(
+                    loss.kind,
+                    LossKind::WrittenBeforeSource | LossKind::WrittenAfterSource
+                )
+            });
             (rendered.text, told)
         })
         .map_err(|e| format!("not written: {e:#}"))

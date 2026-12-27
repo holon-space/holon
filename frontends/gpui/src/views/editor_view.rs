@@ -259,6 +259,7 @@ impl EditorView {
                                         detail: format!("Copied block ID {bare_for_copy}").into(),
                                         condition: None,
                                         refusals: None,
+                                        question: None,
                                     },
                                     cx,
                                 );
@@ -1829,6 +1830,7 @@ impl Render for EditorView {
                                             detail: detail.into(),
                                             condition: None,
                                             refusals: None,
+                                            question: None,
                                         },
                                         cx,
                                     );
@@ -2276,6 +2278,7 @@ fn apply_popup_action(
                                     detail: detail.into(),
                                     condition: None,
                                     refusals: None,
+                                    question: None,
                                 },
                                 cx,
                             );
@@ -2325,6 +2328,7 @@ fn apply_popup_action(
                     detail: message.into(),
                     condition: None,
                     refusals: None,
+                    question: None,
                 },
                 cx,
             );

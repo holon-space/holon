@@ -17,13 +17,8 @@ use std::sync::atomic::Ordering;
 
 use holon_api::Value;
 use holon_filesystem::FileSystem as _;
-use holon_filesystem::TextMergeOutcome;
-use holon_filesystem::ThreeWayTextMerge as _;
-use holon_filesystem::writeback_net;
-use holon_filesystem::writeback_net::NotConverged;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
-use holon_loro::TransientLoroTextMerge;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
@@ -486,6 +481,12 @@ fn fixed_cases(loro: bool) -> Vec<Case> {
             vec![Step::MoveOut(2)],
             End::Correct,
         ),
+        case(
+            Refusal::PriorityTwice,
+            true,
+            vec![Step::MoveOut(0)],
+            End::CorrectAndRetitle(ByHand::Appended),
+        ),
     ]
 }
 
@@ -501,7 +502,7 @@ struct Run {
     env: TestEnvironment,
     loro: bool,
     /// The page's file, as the user knows it when the refused text is saved.
-    file: &'static str,
+    file: String,
     /// The page's name in Holon, once the user changed it.
     name: Option<String>,
     /// The titles the notes have in the user's corrected file.
@@ -530,7 +531,7 @@ impl Run {
         Self {
             env,
             loro,
-            file,
+            file: file.to_string(),
             name: None,
             saved: BTreeMap::new(),
             deleted: Vec::new(),
@@ -606,11 +607,7 @@ impl Run {
 
     /// The refused files of the vault, by the notices the user sees.
     fn refused(&self) -> Vec<String> {
-        self.env
-            .injector()
-            .expect("a booted app has an injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>()
-            .refused_files("org")
+        super::kept_copies::refused_files(&self.env)
             .iter()
             .map(|f| f.path.to_string())
             .collect()
@@ -620,7 +617,7 @@ impl Run {
     /// page.
     async fn check_untouched(&self, at: &str) -> Result<(), TestCaseError> {
         let (file, text) = self.page_file().await;
-        prop_assert_eq!(&file, self.file, "{}: the refused file moved", at);
+        prop_assert_eq!(&file, &self.file, "{}: the refused file moved", at);
         prop_assert_eq!(&text, &self.bad, "{}: the refused file changed", at);
         Ok(())
     }
@@ -638,13 +635,13 @@ impl Run {
         SECOND_FILES.fetch_add(1, Ordering::Relaxed);
         prop_assert_eq!(files.len(), 2, "the files of the page: {:#?}", files);
         prop_assert!(
-            files.contains(&(self.file.to_string(), self.bad.clone())),
+            files.contains(&(self.file.clone(), self.bad.clone())),
             "the refused file changed: {:#?}",
             files
         );
         prop_assert_eq!(
             self.refused(),
-            vec![self.env.org_file_path(self.file).display().to_string()],
+            vec![self.env.org_file_path(&self.file).display().to_string()],
             "the notice beside a second file"
         );
         Ok(true)
@@ -762,7 +759,7 @@ impl Run {
                 self.renamed = true;
             }
             Step::RenameParent => {
-                if self.file == NESTED {
+                if self.file.contains('/') {
                     self.rest().await;
                     let name = format!("Folder {}", self.mint());
                     self.env
@@ -770,6 +767,7 @@ impl Run {
                         .await
                         .expect("rename the parent page");
                     self.renamed = true;
+                    self.goes_with_its_folder(&name).await?;
                 }
             }
             Step::Rest => self.rest().await,
@@ -780,6 +778,31 @@ impl Run {
                 self.restarted = true;
             }
         }
+        Ok(())
+    }
+
+    /// The refused file moves with the folder of its renamed parent page.
+    async fn goes_with_its_folder(&mut self, folder: &str) -> Result<(), TestCaseError> {
+        self.file = format!("{folder}/My notes.org");
+        let moved = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            // Only the names: a listed file can move before a read.
+            let root = self.env.org_root();
+            let at = root.join(&self.file);
+            loop {
+                let listed = self.env.org_fs.scan_directory(root).await;
+                if listed.expect("list the vault").files.contains(&at) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        prop_assert!(
+            moved.is_ok(),
+            "the refused file is not at {:?}: {:#?}",
+            self.file,
+            self.files().await
+        );
         Ok(())
     }
 
@@ -794,38 +817,6 @@ impl Run {
         self.booted_at = self.env.org_fs.last_change_seq();
     }
 
-    /// A refused file holds up no stop, and is not called equal to its store.
-    fn check_waits(&self) -> Result<(), TestCaseError> {
-        let doc = format!("block:{PAGE_ID}");
-        let idle = self
-            .env
-            .injector()
-            .expect("a booted app has an injector")
-            .resolve::<holon_orgmode::OrgSyncIdleSignal>();
-        let (converged, unsettled, stop) = idle.writeback_net().read(|exec| {
-            (
-                writeback_net::converged(exec, &doc),
-                writeback_net::unsettled(exec),
-                writeback_net::stop_waits_for(exec),
-            )
-        });
-        println!(
-            "waits: converged {converged:?}, unsettled {unsettled:?}, stop waits for {stop:?}"
-        );
-        // A restart replays the edit whose write the refusal stops, so its
-        // token stays away.
-        prop_assert!(
-            matches!(
-                converged,
-                Err(NotConverged::Behind | NotConverged::TokensMissing)
-            ),
-            "the refused file is called {converged:?}"
-        );
-        prop_assert!(!unsettled.contains(&doc), "unsettled: {unsettled:?}");
-        prop_assert!(!stop.contains(&doc), "a stop waits for: {stop:?}");
-        Ok(())
-    }
-
     async fn stop(&mut self) -> Result<(), TestCaseError> {
         // A stop that waited for a write until its time was over is an error.
         let stopped = self.env.stop_app().await;
@@ -834,7 +825,7 @@ impl Run {
     }
 
     async fn save(&self, text: &str) {
-        self.save_to(self.file, text).await;
+        self.save_to(&self.file, text).await;
     }
 
     async fn save_to(&self, file: &str, text: &str) {
@@ -1012,34 +1003,45 @@ impl Run {
             })
             .map(|(name, _)| name)
             .collect();
+        let store = self.store_titles(PAGE_ID).await;
+        let files = self.files().await;
         prop_assert!(
             matches!(copies.as_slice(), [copy] if notices.contains(copy.as_str())),
             "{version:?} must be in one conflict copy that a notice names; the copies \
-             {copies:?}, the notices {notices}"
+             {copies:?}, the notices {notices}; the store {store:?}, the files {files:#?}"
         );
         Ok(())
     }
 
-    /// Each version of a note is in the page's file and the store, or in a
-    /// conflict copy that a notice names.
+    /// Each version of a note is in the file of a page and on that page in the
+    /// store, or in a conflict copy that a notice names.
     async fn check_versions(&self, versions: &[&String]) -> Result<(), TestCaseError> {
-        let store = self.store_titles(PAGE_ID).await;
         let files = self.files().await;
         let notices = self.notices();
         for version in versions {
-            let holds = |text: &str| text.contains(&format!("* {version}\n"));
-            let kept = files.iter().any(|(name, text)| {
-                holds(text)
-                    && if holon_core::conflict_copy::is_conflict_copy(name.as_ref()) {
-                        notices.contains(name.as_str())
-                    } else {
-                        store.contains(version)
-                    }
-            });
+            let mut stores = Vec::new();
+            let mut kept = false;
+            for (name, text) in &files {
+                if !text.contains(&format!("* {version}\n")) {
+                    continue;
+                }
+                if holon_core::conflict_copy::is_conflict_copy(name.as_ref()) {
+                    kept |= notices.contains(name.as_str());
+                    continue;
+                }
+                let page = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("#+ID: "))
+                    .expect("the file of a page names its page");
+                let titles = self.store_titles(page).await;
+                kept |= titles.contains(version);
+                stores.push((page, titles));
+            }
+            let own = self.store_titles(PAGE_ID).await;
             prop_assert!(
                 kept,
-                "{version:?} is lost; the store holds {store:?}, the files {files:#?}, the \
-                 notices {notices}"
+                "{version:?} is lost; the store holds {own:?}, and on the pages whose file has \
+                 the line {stores:?}; the files {files:#?}, the notices {notices}"
             );
         }
         Ok(())
@@ -1059,6 +1061,30 @@ impl Run {
                 )
             })
     }
+}
+
+/// `title` holds the words that each side added, in the order of that side, and
+/// beside them only words that neither side took out.
+fn holds_both_edits(title: &str, base: &str, by_hand: &str, in_holon: &str) -> bool {
+    let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_string).collect() };
+    let (title, base) = (words(title), words(base));
+    let (by_hand, in_holon) = (words(by_hand), words(in_holon));
+    let holds_added = |side: &[String]| {
+        let mut rest = title.iter();
+        side.iter()
+            .filter(|word| !base.contains(word))
+            .all(|word| rest.any(|w| w == word))
+    };
+    holds_added(&by_hand)
+        && holds_added(&in_holon)
+        && title.iter().all(|word| {
+            let (hand, holon) = (by_hand.contains(word), in_holon.contains(word));
+            if base.contains(word) {
+                hand && holon
+            } else {
+                hand || holon
+            }
+        })
 }
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
@@ -1122,7 +1148,7 @@ fn check(case: &Case, edited: &AtomicUsize) -> Result<(), TestCaseError> {
                     &run.env.org_file_path(RENAMED),
                 )
                 .expect("rename the page's file");
-            run.file = RENAMED;
+            run.file = RENAMED.to_string();
             run.save(&run.bad).await;
             let title = run.mint();
             let edit = run.env.update_block_content(&notes[0].0, &title).await;
@@ -1153,10 +1179,9 @@ fn check(case: &Case, edited: &AtomicUsize) -> Result<(), TestCaseError> {
         }
         prop_assert_eq!(
             run.refused(),
-            vec![run.env.org_file_path(run.file).display().to_string()],
+            vec![run.env.org_file_path(&run.file).display().to_string()],
             "the notice while the file waits"
         );
-        run.check_waits()?;
         let mut expected: Vec<String> = run.store.values().cloned().collect();
         expected.sort();
         let titles = run.store_titles(PAGE_ID).await;
@@ -1191,7 +1216,7 @@ fn check(case: &Case, edited: &AtomicUsize) -> Result<(), TestCaseError> {
                 } else {
                     run.env
                         .org_fs
-                        .lose_next_change(&run.env.org_file_path(file));
+                        .lose_next_change(&run.env.org_file_path(&run.file));
                 }
                 run.save(&if as_rendered {
                     format!("{good}{FILE_LINE}")
@@ -1256,21 +1281,16 @@ fn check(case: &Case, edited: &AtomicUsize) -> Result<(), TestCaseError> {
                 let title = if in_holon == notes[0].1 {
                     by_hand.clone()
                 } else {
-                    match TransientLoroTextMerge::default()
-                        .merge_text(&notes[0].1, by_hand, &in_holon)
-                        .expect("merge two titles")
-                    {
-                        TextMergeOutcome::Merged(title) => {
-                            println!("[title] {by_hand:?} and {in_holon:?}: merged {title:?}");
-                            title
-                        }
-                        TextMergeOutcome::Conflict => {
-                            println!("[title] {by_hand:?} and {in_holon:?}: conflict");
-                            run.check_disclosed_once(by_hand).await?;
-                            run.page_copies = 1;
-                            in_holon
-                        }
-                        TextMergeOutcome::TooLarge => panic!("a title is small"),
+                    run.rest().await;
+                    let title = run.title_of(&notes[0].0).await;
+                    if holds_both_edits(&title, &notes[0].1, by_hand, &in_holon) {
+                        println!("[title] {by_hand:?} and {in_holon:?}: merged {title:?}");
+                        title
+                    } else {
+                        println!("[title] {by_hand:?} and {in_holon:?}: conflict, {title:?}");
+                        run.check_disclosed_once(by_hand).await?;
+                        run.page_copies = 1;
+                        in_holon
                     }
                 };
                 run.store.insert(notes[0].0.clone(), title);
@@ -1283,7 +1303,7 @@ fn check(case: &Case, edited: &AtomicUsize) -> Result<(), TestCaseError> {
             End::Remove => {
                 run.env
                     .org_fs
-                    .remove(&run.env.org_file_path(file))
+                    .remove(&run.env.org_file_path(&run.file))
                     .await
                     .expect("delete the page's file");
                 run.rest().await;
@@ -1459,22 +1479,22 @@ fn check_copied_file(loro: bool) {
         run.retitle(&note_id(0), "Holon A").await;
         titles.push("Holon A");
         run.check_nothing_lost("an edit", &titles, COPY).await;
-        let own = run.text_of(PAGE).await;
+        let copy = run.text_of(COPY).await;
 
         run.restart().await;
-        run.check_nothing_lost("a restart", &titles, PAGE).await;
-        assert_eq!(run.text_of(PAGE).await, own, "the refused file changed");
+        run.check_nothing_lost("a restart", &titles, COPY).await;
+        assert_eq!(run.text_of(COPY).await, copy, "the refused file changed");
         run.retitle(&note_id(1), "Holon B").await;
         titles.push("Holon B");
-        run.check_nothing_lost("a later edit", &titles, PAGE).await;
-        assert_eq!(run.text_of(PAGE).await, own, "the refused file changed");
-        let copy = run.text_of(COPY).await;
-        assert!(copy.contains("* Holon B\n"), "the page's file:\n{copy}");
+        run.check_nothing_lost("a later edit", &titles, COPY).await;
+        assert_eq!(run.text_of(COPY).await, copy, "the refused file changed");
+        let own = run.text_of(PAGE).await;
+        assert!(own.contains("* Holon B\n"), "the page's file:\n{own}");
 
         run.restart().await;
-        run.check_nothing_lost("one more restart", &titles, PAGE)
+        run.check_nothing_lost("one more restart", &titles, COPY)
             .await;
-        assert_eq!(run.text_of(PAGE).await, own, "the refused file changed");
+        assert_eq!(run.text_of(COPY).await, copy, "the refused file changed");
     });
 }
 
@@ -1484,6 +1504,32 @@ fn a_refused_file_keeps_its_text_beside_a_copy() {
         println!("loro {loro}");
         check_copied_file(loro);
     }
+}
+
+/// `check_versions` takes a line that stands on another page, and refuses a
+/// line that stands nowhere or only in a file. Not a random draw: these are the
+/// three places that the judge tells apart.
+#[test]
+fn the_judge_of_a_kept_line_sees_a_loss() {
+    let rt = runtime();
+    rt.clone().block_on(async {
+        let (run, _) = two_pages(&rt, true, OTHER).await;
+        run.check_versions(&[&"Guest".to_string()])
+            .await
+            .expect("a line of the other page is kept");
+        let line = "Only in the file".to_string();
+        run.check_versions(&[&line])
+            .await
+            .expect_err("a line that stands nowhere is lost");
+        run.env
+            .org_fs
+            .lose_next_change(&run.env.org_file_path(OTHER));
+        run.save_to(OTHER, &format!("{}* {line}\n", other_page()))
+            .await;
+        run.check_versions(&[&line])
+            .await
+            .expect_err("a line that the store does not have is lost");
+    });
 }
 
 /// The refused file names a second page that has its own file. That page keeps

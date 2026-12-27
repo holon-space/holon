@@ -87,6 +87,10 @@ impl ActorSender {
             .map_err(|e| mpsc::error::SendError(e.0.cmd))
     }
 
+    pub(crate) async fn closed(&self) {
+        self.0.closed().await
+    }
+
     pub(crate) fn try_send(
         &self,
         cmd: DbCommand,

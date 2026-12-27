@@ -1,10 +1,9 @@
 //! A person indents the source blocks of a page in its org file. After
 //! Holon's next write to that file each first line still has its indentation.
 //!
-//! With the Loro store, a store whose SQL copy (and so its file) lost those
-//! spaces gets them back from the document at the next start. An edit made
-//! outside before that start is merged; where it gave the block another
-//! indentation, the file with the edit is kept as a conflict copy.
+//! With the Loro store, an SQL copy that lost those spaces does not reach the
+//! file, and gets them back from the document at the next start. An edit made
+//! outside before that start is taken in, another indentation too.
 //!
 //! @pbt kind harness
 //! @pbt covers source-indent-roundtrip — file -> store -> file keeps the
@@ -12,16 +11,19 @@
 
 use std::sync::Arc;
 
+use holon_api::EntityUri;
 use holon_api::QueryLanguage;
 use holon_filesystem::FileSystem;
+use holon_filesystem::base_sidecar::BaseSidecars;
 use holon_integration_tests::TestEnvironment;
+use holon_turso::turso::ConnectOpts;
+use holon_turso::turso::TursoBackend;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
-use super::conflict_copy_on_adoption::conditions;
-use super::conflict_copy_on_adoption::conflict_copies;
+use crate::boot_suite::kept_copies;
 
 const PAGE: &str = "Code.org";
 const OTHER: &str = "Other.org";
@@ -113,6 +115,22 @@ async fn check_bodies(
     Ok(())
 }
 
+async fn lose_spaces_in_sql(env: &TestEnvironment, bodies: &[String]) {
+    for (i, body) in bodies.iter().enumerate() {
+        env.test_ctx()
+            .query(
+                format!(
+                    "UPDATE block_raw SET content = '{}' WHERE id = 'block:sb-q{i}'",
+                    body.trim_start()
+                ),
+                QueryLanguage::HolonSql,
+                Default::default(),
+            )
+            .await
+            .expect("the SQL copy loses the spaces");
+    }
+}
+
 async fn run_case(
     rt: Arc<tokio::runtime::Runtime>,
     case: &Case,
@@ -142,69 +160,36 @@ async fn run_case(
         return Ok(());
     }
 
-    for (i, body) in bodies.iter().enumerate() {
-        env.test_ctx()
-            .query(
-                format!(
-                    "UPDATE block_raw SET content = '{}' WHERE id = 'block:sb-q{i}'",
-                    body.trim_start()
-                ),
-                QueryLanguage::HolonSql,
-                Default::default(),
-            )
-            .await
-            .expect("the SQL copy loses the spaces");
-    }
+    lose_spaces_in_sql(&env, &bodies).await;
     env.settle().await;
     let text = file(&env, PAGE).await;
     for (i, body) in bodies.iter().enumerate() {
-        assert!(
-            text.contains(&source_block(i, body.trim_start())),
-            "the file did not follow the SQL copy:\n{text}"
+        assert_eq!(stored(&env, i).await, body.trim_start(), "the SQL copy");
+        prop_assert!(
+            text.contains(&source_block(i, body)),
+            "the file followed the damaged SQL copy:\n{text}"
         );
     }
     let other = file(&env, OTHER).await;
 
     env.stop_app().await.expect("stop");
-    let mut overruled = None;
     if let Some(kind) = case.edit_while_stopped {
-        let on_disk = bodies[0].trim_start().to_string();
         let edit = |text: &str| match kind {
             Edit::WordOfFirstLine => text.replace("if x", "if edited"),
             Edit::WordOfLastLine => text.replace('y', "edited"),
             Edit::Indentation => body(7, "edited"),
         };
-        let edited = source_block(0, &edit(&on_disk));
-        let text = text.replacen(&source_block(0, &on_disk), &edited, 1);
+        let edited = edit(&bodies[0]);
+        let text = text.replacen(&source_block(0, &bodies[0]), &source_block(0, &edited), 1);
         env.write_org_file(PAGE, &text).await.expect("edit outside");
-        if matches!(kind, Edit::Indentation) && on_disk != bodies[0] {
-            overruled = Some(edited);
-        } else {
-            bodies[0] = edit(&bodies[0]);
-        }
+        bodies[0] = edited;
     }
     env.start_app(true).await.expect("start again");
     env.settle().await;
     check_bodies(&env, "after the start", &bodies).await?;
     prop_assert_eq!(file(&env, OTHER).await, other);
-    let copies = conflict_copies(&env).await;
-    match overruled {
-        Some(edited) => {
-            prop_assert!(
-                matches!(&copies[..], [(_, text)] if text.contains(&edited)),
-                "the outside edit is in no conflict copy: {copies:?}"
-            );
-            let copy = copies[0].0.display().to_string();
-            let named = conditions(&env);
-            prop_assert!(
-                named
-                    .iter()
-                    .any(|c| c.contains("FileEditOverruled") && c.contains(&copy)),
-                "no notice names the conflict copy {copy}: {named:?}"
-            );
-        }
-        None => prop_assert!(copies.is_empty(), "nothing was in conflict: {copies:?}"),
-    }
+    let copies = kept_copies::copies(&env);
+    prop_assert!(copies.is_empty(), "nothing was in conflict: {copies:?}");
     Ok(())
 }
 
@@ -245,4 +230,227 @@ fn an_indented_source_block_keeps_its_first_line_with_loro() {
 #[test]
 fn an_indented_source_block_keeps_its_first_line_without_loro() {
     keeps_the_indentation(false);
+}
+
+/// What the version before `file_sync` had saved of the last sync of the page.
+#[derive(Debug, Clone, Copy)]
+enum OldRecord {
+    /// The file as it is, so without the spaces.
+    FileAsItIs,
+    /// The row of the file, and no text.
+    NoText,
+    Nothing,
+}
+
+const OLD_RECORDS: [OldRecord; 3] = [OldRecord::FileAsItIs, OldRecord::NoText, OldRecord::Nothing];
+
+/// Leaves the closed vault as the version before `file_sync` does.
+async fn save_as_old_program(env: &TestEnvironment, old: OldRecord) {
+    let bases = BaseSidecars::new(env.org_root(), env.org_fs.clone());
+    let db = TursoBackend::open_database(env.temp_path().join("test.db")).expect("open the store");
+    let store = db.connect(ConnectOpts::new()).expect("connect");
+    let run = |sql: String| {
+        store
+            .execute(&sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    };
+    for table in [
+        "file_sync",
+        "file_slot",
+        "file_no_file",
+        "file_hidden",
+        "file_kept",
+        "file_gone_together",
+    ] {
+        run(format!("DROP TABLE {table}"));
+    }
+    for name in [PAGE, OTHER] {
+        let row = EntityUri::file(name);
+        let hash = bases
+            .put(&row, &file(env, name).await)
+            .await
+            .expect("save the text of the last sync");
+        run(format!(
+            "UPDATE file SET base_hash = '{hash}' WHERE id = '{row}'"
+        ));
+    }
+    let row = EntityUri::file(PAGE);
+    match old {
+        OldRecord::FileAsItIs => {}
+        OldRecord::NoText => run(format!("UPDATE file SET base_hash = '' WHERE id = '{row}'")),
+        OldRecord::Nothing => run(format!("DELETE FROM file WHERE id = '{row}'")),
+    }
+}
+
+/// The version before lost the spaces of the file, and with Loro those of the
+/// SQL copy. What a person wrote is in the document, or in the row without
+/// Loro.
+async fn first_start(
+    rt: Arc<tokio::runtime::Runtime>,
+    indents: &[usize],
+    old: OldRecord,
+    loro: bool,
+) -> Result<(), TestCaseError> {
+    let mut env = TestEnvironment::new(rt).expect("the rig");
+    env.set_enable_loro(loro);
+    let bodies: Vec<String> = indents.iter().map(|n| body(*n, "x")).collect();
+    env.write_org_file(PAGE, &page(&bodies))
+        .await
+        .expect("write");
+    env.write_org_file(OTHER, OTHER_TEXT).await.expect("write");
+    env.start_app(true).await.expect("start");
+    env.settle().await;
+    check_bodies(&env, "before the loss", &bodies).await?;
+    if loro {
+        lose_spaces_in_sql(&env, &bodies).await;
+        env.settle().await;
+    }
+    env.stop_app().await.expect("stop");
+
+    let mut text = file(&env, PAGE).await;
+    for (i, body) in bodies.iter().enumerate() {
+        let flat = source_block(i, body.trim_start());
+        text = text.replacen(&source_block(i, body), &flat, 1);
+        assert!(text.contains(&flat), "the file lost no spaces:\n{text}");
+    }
+    env.write_org_file(PAGE, &text)
+        .await
+        .expect("the file loses the spaces");
+    let flat_file = text;
+    save_as_old_program(&env, old).await;
+
+    env.start_app(true).await.expect("first start of this sync");
+    env.settle().await;
+    let text = file(&env, PAGE).await;
+    let copies = kept_copies::copies(&env);
+    let notices = kept_copies::file_sync_notices(&env);
+    println!("loro={loro}, {old:?}, {indents:?}: copies {copies:#?}\nnotices {notices:#?}");
+    let mut now = Vec::new();
+    for i in 0..bodies.len() {
+        now.push(stored(&env, i).await);
+    }
+    let end = format!("stored {now:?}\nfile:\n{text}\ncopies: {copies:?}\nnotices: {notices:?}");
+    let in_file = |bodies: &[String]| {
+        (bodies.iter().enumerate()).all(|(i, body)| text.contains(&source_block(i, body)))
+    };
+    if now == bodies {
+        prop_assert!(in_file(&bodies), "only the store has the spaces: {end}");
+        // The version before saved no time of the file, so its text can be a
+        // later save of an older one. Holon keeps it.
+        let replaced = matches!(old, OldRecord::FileAsItIs);
+        let expected = replaced.then_some(&flat_file);
+        prop_assert!(copies.len() <= 1, "{end}");
+        for copy in &copies {
+            prop_assert_eq!(Some(&copy.text), expected, "nothing else went: {}", end);
+            let told = (notices.iter()).filter(|notice| kept_copies::says_kept(notice, &copy.name));
+            prop_assert_eq!(told.count(), 1, "notices of the copy: {}", end);
+        }
+        return Ok(());
+    }
+    prop_assert!(
+        !matches!(old, OldRecord::FileAsItIs),
+        "only Holon changed the page since the last sync: {end}"
+    );
+    let flat = Vec::from_iter(bodies.iter().map(|body| body.trim_start().to_string()));
+    prop_assert_eq!(&now, &flat, "{}", end);
+    prop_assert!(in_file(&flat), "the file is not what the store has: {end}");
+    let [copy] = &copies[..] else {
+        return Err(TestCaseError::fail(format!("not one copy: {end}")));
+    };
+    for (i, body) in bodies.iter().enumerate() {
+        let whole = source_block(i, body);
+        prop_assert!(copy.text.contains(&whole), "the copy lacks {body:?}: {end}");
+    }
+    let told = (notices.iter()).filter(|notice| kept_copies::says_kept(notice, &copy.name));
+    prop_assert_eq!(told.count(), 1, "notices of the copy: {}", end);
+    Ok(())
+}
+
+/// Lines that Holon writes in another form than the person did.
+const OWN_FORM: &str = "* Two  blanks  here   \n:PROPERTIES:\n:ID: sb-form\n:END:\n\
+    A body  with blanks   \n\n\n  an indented line  \n\ta tab\n\
+    * TODO [#A]   A task   :tag:  \n:PROPERTIES:\n:ID: sb-task\n:END:\n";
+
+async fn contents(env: &TestEnvironment) -> Vec<String> {
+    let sql = "SELECT id || '=' || coalesce(content, '') AS found FROM block_raw ORDER BY id";
+    let rows = env.query_sql(sql).await.expect("read the store");
+    rows.iter()
+        .map(|row| row["found"].as_string().expect("text").to_string())
+        .collect()
+}
+
+/// The first start of this sync over a page without a record: nobody changed
+/// the file or the page.
+async fn nothing_changed(
+    rt: Arc<tokio::runtime::Runtime>,
+    old: OldRecord,
+    loro: bool,
+) -> Result<(), TestCaseError> {
+    let mut env = TestEnvironment::new(rt).expect("the rig");
+    env.set_enable_loro(loro);
+    let text = format!("{}{OWN_FORM}", page(&[body(2, "x"), body(1, "x")]));
+    env.write_org_file(PAGE, &text).await.expect("write");
+    env.write_org_file(OTHER, OTHER_TEXT).await.expect("write");
+    env.start_app(true).await.expect("start");
+    env.settle().await;
+    let before = (contents(&env).await, file(&env, PAGE).await);
+    env.stop_app().await.expect("stop");
+    save_as_old_program(&env, old).await;
+    env.start_app(true).await.expect("first start of this sync");
+    env.settle().await;
+    let copies = kept_copies::copies(&env);
+    let notices = kept_copies::file_sync_notices(&env);
+    prop_assert!(
+        copies.is_empty() && notices.is_empty(),
+        "{copies:?}\n{notices:?}"
+    );
+    prop_assert_eq!((contents(&env).await, file(&env, PAGE).await), before);
+    Ok(())
+}
+
+fn keeps_the_spaces(loro: bool) {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("runtime"),
+    );
+    let failed: Vec<String> = OLD_RECORDS
+        .into_iter()
+        .filter_map(|old| {
+            let end = rt.block_on(first_start(rt.clone(), &[2, 1], old, loro));
+            end.err().map(|e| format!("loro={loro}, {old:?}: {e}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+    for old in [OldRecord::NoText, OldRecord::Nothing] {
+        rt.block_on(nothing_changed(rt.clone(), old, loro))
+            .unwrap_or_else(|e| panic!("loro={loro}, {old:?}, nothing changed: {e}"));
+    }
+    let mut runner = TestRunner::new(Config {
+        cases: 3,
+        max_shrink_iters: 4,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let drawn = (
+        prop::collection::vec(1..5usize, 1..4),
+        prop::sample::select(&OLD_RECORDS[..]),
+    );
+    if let Err(e) = runner.run(&drawn, |(indents, old)| {
+        rt.block_on(first_start(rt.clone(), &indents, old, loro))
+    }) {
+        panic!("loro={loro}: {e}");
+    }
+}
+
+#[test]
+fn a_first_start_keeps_the_spaces_that_the_file_lost_with_loro() {
+    keeps_the_spaces(true);
+}
+
+#[test]
+fn a_first_start_keeps_the_spaces_that_the_file_lost_without_loro() {
+    keeps_the_spaces(false);
 }

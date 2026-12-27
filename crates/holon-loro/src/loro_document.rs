@@ -242,6 +242,12 @@ impl LoroDocument {
         self.lock.set_after_read_hook(hook);
     }
 
+    /// Runs on a thread that finds the doc locked, before it waits.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_before_park_hook(&self, hook: Option<crate::doc_lock::AfterReadHook>) {
+        self.lock.set_before_park_hook(hook);
+    }
+
     /// A private copy of the doc's last commit-boundary state.
     ///
     /// Forking commits the doc's pending transaction, so it is refused while

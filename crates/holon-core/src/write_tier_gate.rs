@@ -46,20 +46,6 @@ pub enum EditRefused {
 pub struct ReadOnlyMembers(Vec<EntityUri>);
 
 impl ReadOnlyMembers {
-    /// The blocks the parse that just read the file produced — its document
-    /// entity, the root the parse named, and every block under it.
-    pub fn from_parse(
-        document_uri: &EntityUri,
-        parsed: &crate::file_format::FileFormatParseResult,
-    ) -> Self {
-        Self(
-            std::iter::once(document_uri.clone())
-                .chain(std::iter::once(parsed.document.id.clone()))
-                .chain(parsed.blocks.iter().map(|b| b.id.clone()))
-                .collect(),
-        )
-    }
-
     /// The same set as a previous parse stamped it into the `file` row, for a
     /// boot whose byte-identity skip never parses the file.
     ///
@@ -101,11 +87,37 @@ struct Registry {
     /// document. The index that makes the tier decision a hash lookup instead
     /// of a parent walk.
     member_of: HashMap<EntityUri, EntityUri>,
+    /// The id of each file whose lines are named by it, as
+    /// `<id of the file>::<key>`, to the document that has the file.
+    files: HashMap<String, EntityUri>,
+    /// The keys of `files` that each document has.
+    files_of: HashMap<EntityUri, Vec<String>>,
     /// Blocks a peer's import placed UNDER one of those documents. Held apart
     /// from `member_of` because the file never declares them: a re-ingest
     /// re-derives `member_of` from the file and would drop these, leaving a
     /// block that can never be written to disk editable.
     adopted: HashMap<EntityUri, EntityUri>,
+}
+
+impl Registry {
+    fn forget_files(&mut self, doc_id: &EntityUri) {
+        for file in self.files_of.remove(doc_id).into_iter().flatten() {
+            // Another document can have the file by now.
+            if self.files.get(&file) == Some(doc_id) {
+                self.files.remove(&file);
+            }
+        }
+    }
+
+    /// The document that holds `block_id`, by the file or by an adoption.
+    fn owner(&self, block_id: &EntityUri) -> Option<&EntityUri> {
+        let id = block_id.as_str();
+        let file = id.split_once("::").map_or(id, |(file, _)| file);
+        (self.member_of.get(block_id))
+            .or_else(|| self.docs.get_key_value(block_id).map(|(doc_id, _)| doc_id))
+            .or_else(|| self.files.get(file))
+            .or_else(|| self.adopted.get(block_id))
+    }
 }
 
 /// The documents whose backing file's format refuses write-back, and the
@@ -159,6 +171,30 @@ impl ReadOnlyDocuments {
         );
     }
 
+    /// Record `doc_id`'s home in a file that a plugin reads. Each line of it is
+    /// named `<file_id>::<key>`, so nobody has to read the file. A renamed file
+    /// has two ids until its lines have the new one.
+    pub fn record_file(
+        &self,
+        doc_id: &EntityUri,
+        format: &str,
+        path: &Path,
+        file_ids: &[EntityUri],
+    ) {
+        let mut inner = self.inner.write().expect("ReadOnlyDocuments lock");
+        let home = ReadOnlyHome {
+            format: format.to_string(),
+            path: path.to_path_buf(),
+        };
+        inner.docs.insert(doc_id.clone(), home);
+        inner.forget_files(doc_id);
+        let ids = Vec::from_iter(file_ids.iter().map(EntityUri::to_string));
+        for id in &ids {
+            inner.files.insert(id.clone(), doc_id.clone());
+        }
+        inner.files_of.insert(doc_id.clone(), ids);
+    }
+
     /// Re-point `doc_id`'s home after its file moved, keeping its members.
     ///
     /// Errs when the document has no entry: a caller that only knows the new
@@ -188,6 +224,7 @@ impl ReadOnlyDocuments {
         let mut inner = self.inner.write().expect("ReadOnlyDocuments lock");
         if inner.docs.remove(doc_id).is_some() {
             inner.member_of.retain(|_, owner| owner != doc_id);
+            inner.forget_files(doc_id);
             inner.adopted.retain(|_, owner| owner != doc_id);
         }
     }
@@ -210,12 +247,7 @@ impl ReadOnlyDocuments {
     /// itself, and only a re-ingest or [`Self::forget`] may end that.
     pub fn adopt(&self, parent_id: &EntityUri, block_id: &EntityUri) -> bool {
         let mut inner = self.inner.write().expect("ReadOnlyDocuments lock");
-        let Some(doc_id) = inner
-            .member_of
-            .get(parent_id)
-            .or_else(|| inner.adopted.get(parent_id))
-            .cloned()
-        else {
+        let Some(doc_id) = inner.owner(parent_id).cloned() else {
             inner.adopted.remove(block_id);
             return false;
         };
@@ -242,14 +274,10 @@ impl ReadOnlyDocuments {
     }
 
     /// The refusal a write NAMING `block_id` earns — the whole tier decision,
-    /// as two hash lookups.
+    /// as hash lookups.
     pub fn refusal_for_block(&self, block_id: &EntityUri) -> Option<EditRefused> {
         let inner = self.inner.read().expect("ReadOnlyDocuments lock");
-        let doc_id = inner
-            .member_of
-            .get(block_id)
-            .or_else(|| inner.adopted.get(block_id))?;
-        let home = inner.docs.get(doc_id)?;
+        let home = inner.docs.get(inner.owner(block_id)?)?;
         Some(EditRefused::ReadOnlyFormat {
             format: home.format.clone(),
             path: home.path.clone(),
@@ -322,6 +350,8 @@ impl WriteTierAuthority for NoReadOnlyDocuments {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn doc() -> EntityUri {
@@ -496,5 +526,87 @@ mod tests {
             docs.refusal_for_block(&step(0)).is_some(),
             "only a re-ingest or `forget` may end a file-declared membership"
         );
+    }
+
+    /// `Some`: the document stands in the first file now, and its lines can
+    /// have the id of the second one, its old path. `None`: it ends.
+    type Step = (usize, Option<(usize, Option<usize>)>);
+
+    const FILES: usize = 3;
+
+    fn file(n: usize) -> (PathBuf, EntityUri) {
+        let name = format!("Food {n}.cook");
+        let id = EntityUri::from_segments::<_, &str>("block", &["My recipes", &name], &[]);
+        (Path::new("/vault/My recipes").join(name), id)
+    }
+
+    /// Nobody told which lines a file has. A block that a peer put below a line
+    /// is refused as long as the document of that line has a file.
+    fn judge(steps: &[Step]) -> Result<(), TestCaseError> {
+        let docs = ReadOnlyDocuments::new();
+        let doc = |n: usize| EntityUri::block(&format!("page-{n}"));
+        let added = |n: usize| EntityUri::block(&format!("peer-added-{n}"));
+        let line = |file: usize| EntityUri::parse(&format!("{}::b::4", self::file(file).1));
+        let mut homes = [None; FILES];
+        // The document of each file id, and of each block of a peer.
+        let mut owners = [None; FILES];
+        let mut peers = [None; FILES];
+        for (n, home) in steps {
+            for owner in &mut owners {
+                *owner = owner.filter(|owner| owner != n);
+            }
+            homes[*n] = home.map(|(at, _)| at);
+            match home {
+                Some((at, old)) => {
+                    let ids: Vec<_> = [*at].iter().chain(old).map(|f| file(*f).1).collect();
+                    docs.record_file(&doc(*n), "cooklang", &file(*at).0, &ids);
+                    owners[*at] = Some(*n);
+                    if let Some(old) = old {
+                        owners[*old] = Some(*n);
+                    }
+                    prop_assert!(docs.adopt(&line(*at).unwrap(), &added(*n)));
+                    peers[*n] = Some(*n);
+                }
+                None => {
+                    docs.forget(&doc(*n));
+                    peers[*n] = None;
+                }
+            }
+            let at = |id: &EntityUri| {
+                let refusal = docs.refusal_for_block(id);
+                refusal.map(|refusal| match refusal {
+                    EditRefused::ReadOnlyFormat { path, .. } => path,
+                    EditRefused::ReadOnlyMirror { .. } => panic!("not a file: {refusal}"),
+                })
+            };
+            for n in 0..FILES {
+                let home = |doc: Option<usize>| Some(file(homes[doc?]?).0);
+                prop_assert_eq!(at(&doc(n)), home(Some(n)), "page {}", n);
+                prop_assert_eq!(at(&added(n)), home(peers[n]), "block of a peer {}", n);
+                prop_assert_eq!(at(&file(n).1), home(owners[n]), "file {}", n);
+                prop_assert_eq!(at(&line(n).unwrap()), home(owners[n]), "line of file {}", n);
+                let name = format!("Food {n}.cook notes.org");
+                for parts in [&[][..], &["b", "4"]] {
+                    let other = EntityUri::from_segments("block", &["My recipes", &name], parts);
+                    prop_assert_eq!(at(&other), None, "{} is of another file", other);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn each_line_of_a_recorded_file_earns_the_refusal(
+            steps in proptest::collection::vec(
+                (
+                    0..FILES,
+                    proptest::option::of((0..FILES, proptest::option::of(0..FILES))),
+                ),
+                1..12,
+            ),
+        ) {
+            judge(&steps)?;
+        }
     }
 }

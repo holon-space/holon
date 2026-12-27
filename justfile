@@ -242,6 +242,16 @@ loro-suite:
         --test integration -E 'test(/^loro_suite::/)' --no-fail-fast --no-tests=fail 2>&1 | tee "$L"; then exit 0; fi
     bash scripts/keystone-known-reds.sh "$L"
 
+# The tests of the file sync core, which take about four times longer unoptimized. The options stand here and
+# not in Cargo.toml, so no other build changes. `-p`: with the canonical shape they would build Holon a second time.
+file-sync-core:
+    cargo nextest run -p holon-file-sync --profile load-tolerant --ignore-default-filter --no-fail-fast --no-tests=fail \
+        --config profile.dev.package.holon-api.opt-level=2 \
+        --config profile.dev.package.holon-file-sync.opt-level=2 \
+        --config profile.dev.package.holon-net.opt-level=2 \
+        --config profile.dev.package.holon-org-format.opt-level=2 \
+        --config profile.dev.package.petri-net.opt-level=2
+
 # LogSeq-DB write gate: the two round-trip legs that judge Holon's bytes with
 # LOGSEQ'S OWN validator and graph diff. They are `#[ignore]`d so a plain
 # `cargo test` can never report them as passing when the oracle is absent, and
@@ -846,51 +856,6 @@ owning-page-cost *FLAGS:
         -- --ignored --nocapture {{FLAGS}} 2>&1 | tee "$L"
     grep -q 'test result: ok. 1 passed' "$L" \
         || { echo "owning-page-cost: the walk did not run"; exit 1; }
-
-# Compare the drawn org sync cases of this tree with the ones of `base`: a commit, or a folder with its tree on a
-# machine without the repository. Both sides run at the same time, so that they bear the same load. The rule of the
-# verdict stands in scripts/org-sync-series.py. A base without the test gets this tree's holon-orgmode tests; when
-# they do not compile there, the recipe names the errors and stops.
-org-sync-series base cases='640':
-    #!/usr/bin/env bash
-    set -euo pipefail
-    [ $(({{cases}} % 8)) = 0 ] && [ {{cases}} -gt 0 ] || { echo "org-sync-series: cases must be a multiple of 8"; exit 2; }
-    tests=crates/holon-orgmode/tests
-    name=drawn_steps_leave_only_orders_the_store_had
-    out=$PWD/target/org-sync-series
-    mkdir -p "$out/base"
-    rm -rf "$out/base/tree" "$out/base/logs" "$out/lane"
-    mkdir -p "$out/base/tree" "$out/base/logs" "$out/lane/logs"
-    if [ -d "{{base}}" ]; then
-        tar -C "{{base}}" --exclude ./target --exclude ./.git --exclude ./.jj -cf - . | tar -C "$out/base/tree" -xmf -
-    else
-        git archive "{{base}}" | tar -C "$out/base/tree" -xmf -
-    fi
-    if grep -rq "fn $name" "$out/base/tree/$tests"; then
-        echo "org-sync-series: the base runs its own test"
-    else
-        echo "org-sync-series: the base lacks the test and runs the tests of this tree"
-        rm -r "$out/base/tree/$tests"
-        cp -R "$tests" "$out/base/tree/$tests"
-    fi
-    build() {
-        local side=$1 tree=$2
-        if ! (cd "$tree" && CARGO_TARGET_DIR="$out/target-$side" cargo test -p holon-orgmode --features di,crash-injection \
-            --test main --no-run --message-format=json-render-diagnostics) >"$out/$side/build.json" 2>"$out/$side/build.log"; then
-            echo "org-sync-series: the tests do not compile on the $side:"
-            grep -A6 '^error' "$out/$side/build.log" || tail -40 "$out/$side/build.log"
-            exit 2
-        fi
-        jq -r 'select(.target.name == "main" and .executable != null) | .executable' "$out/$side/build.json" >"$out/$side/binary"
-        [ -x "$(cat "$out/$side/binary")" ] || { echo "org-sync-series: no test binary for the $side"; exit 2; }
-    }
-    build lane "$PWD"
-    build base "$out/base/tree"
-    export out name PROPTEST_CASES=$(({{cases}} / 8))
-    # A run with a red case exits 101; the script counts the cases that ran.
-    printf '%s\n' {1..8}' '{lane,base} | xargs -P 8 -L 1 bash -c '"$(cat "$out/$2/binary")" --ignored --nocapture "$name" \
-        >"$out/$2/logs/$1.log" 2>&1 || echo "exit $?" >>"$out/$2/logs/$1.log"' _
-    ./scripts/org-sync-series.py {{cases}} "$out/lane/logs" "$out/base/logs" 2>&1 | tee "$out/verdict.log"
 
 # Scale-soak: drive the REAL pipeline against a seeded 5–10k-block vault WITH CRDT on,
 # measuring per-action latency vs the p95<200ms SLO plus RSS growth. Boots the keystone
@@ -1652,7 +1617,6 @@ cargo-free-checks *skip:
     check tree nextest-no-tests target/gate-logs/gate-arch-nextest-no-tests.log 'check-nextest-no-tests: *, 0 failure(s)' ./scripts/check-nextest-no-tests.py
     check tree nextest-no-tests-reach target/gate-logs/gate-arch-nextest-no-tests-reach.log 'ok' ./scripts/test-no-tests-check-reach.py
     check script nextest-no-tests-cases target/gate-logs/gate-arch-nextest-no-tests-cases.log 'ok: *' ./scripts/test-check-nextest-no-tests.py
-    check tree org-sync-series target/gate-logs/gate-arch-org-sync-series.log 'org-sync-series: self-check ok' ./scripts/org-sync-series.py --self-check
     check script count-hash-folders target/gate-logs/gate-arch-count-hash-folders.log 'test-count-hash-folders: * ok' ./scripts/test-count-hash-folders.py
     check script integrate-track-walls target/gate-logs/gate-arch-integrate-track-walls.log 'ok: *' ./scripts/test-integrate-track-walls.py
     check script known-red-evidence-row-key target/gate-logs/gate-arch-known-red-evidence-row-key.log 'test-known-red-evidence-row-key: 0 failure(s)' ./scripts/test-known-red-evidence-row-key.py

@@ -49,7 +49,9 @@ EXCEPTED = [("app and tool launches", ["run", "-p", "holon-gpui", "--features", 
             ("out-of-workspace manifests", ["build", "--manifest-path", "frontends/holon-worker/Cargo.toml", "--release"]),
             ("release shape", ["check", "--workspace", "--lib", "--bins"]),
             ("capability certificate", ["test", "--workspace", "--features", "holon/test-helpers", "--test", "capability_cert"]),
-            ("planted faults off", ["test", "-p", "planted-faults", "--no-default-features"])]
+            ("planted faults off", ["test", "-p", "planted-faults", "--no-default-features"]),
+            ("file sync core", ["nextest", "run", "--no-tests=fail", "-p", "holon-file-sync",
+                                "--config", "profile.dev.package.petri-net.opt-level=2"])]
 
 
 def load_check():
@@ -410,7 +412,7 @@ def check_properties(check, rng, cases, tests):
         sub, args = check.subcommand(argv)
         got = check.exception(sub, check.reduce(sub, args), args)
         assert got == name, "cargo %s is excepted as %r, not %r" % (shlex.join(argv), got, name)
-        fails = verdict(check, want, [call(argv[:1], [*canon, "--no-run"]), call(argv[:1], argv[1:])])
+        fails = verdict(check, want, [call(["test"], [*canon, "--no-run"]), call(argv[:1], argv[1:])])
         assert not fails, "excepted call refused: cargo %s\n%s" % (shlex.join(argv), fails)
     for argv in planted_near_misses(rng, cases):
         sub, args = check.subcommand(argv)

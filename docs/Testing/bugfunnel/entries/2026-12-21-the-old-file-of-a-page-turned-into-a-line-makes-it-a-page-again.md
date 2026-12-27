@@ -4,7 +4,7 @@ date: 2026-12-21
 gap: COVERAGE
 secondary: null
 model: UNMODELLED  # spec card #2070
-status: OPEN
+status: FIXED
 summary: >-
   The user turned a page into a line in Holon while its file still existed. The
   next ingest of that file made the line a page again, so Holon's change was
@@ -47,12 +47,10 @@ three answers of the store instead.
 
 ## Remedy
 
-`ingest_file` asks the store for the block when no page has the id. When the
-store holds it as a line, Holon's change stands: the whole file goes into a
-conflict copy, a notice names the block, and no page is made. An earlier copy
-with the same text is used again. The PBT is
-`crates/holon-orgmode/tests/a_file_naming_a_stored_block_makes_no_page.rs`; its
-near misses are an id the store does not hold and an id it holds as a page.
-
-The old file itself stays on disk; card #2078 removes it. Status OPEN until the
-red and green jobs of lane #1796 run.
+- Done in lane #1987: the new file sync (`crates/holon-file-sync`) replaces `ingest_file`. A save
+  into the old file of the line goes to the line and to the lines below it, and no page is made.
+- Found now by `a_save_into_the_old_file_of_a_line_goes_to_the_line`
+  (`crates/holon-file-sync/src/run/tests/away.rs`, green in run u6682). It compares the exact writes
+  to the store for an unchanged file, a changed line, a new line, a deleted line and a moved line.
+- The old file goes when the other file has each of its lines
+  (`the_old_file_of_a_line_goes_only_when_the_other_file_has_each_of_its_lines`, same file and run).

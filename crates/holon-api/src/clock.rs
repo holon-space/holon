@@ -287,6 +287,7 @@ impl Clock for SystemClock {
 pub struct TestClock {
     millis: Arc<AtomicI64>,
     utc_offset_seconds: i32,
+    jumped: tokio::sync::watch::Sender<Duration>,
 }
 
 impl TestClock {
@@ -303,6 +304,7 @@ impl TestClock {
         Self {
             millis: Arc::new(AtomicI64::new(start_millis)),
             utc_offset_seconds,
+            jumped: tokio::sync::watch::Sender::new(Duration::ZERO),
         }
     }
     pub fn set(&self, millis: i64) {
@@ -312,6 +314,11 @@ impl TestClock {
     pub fn advance(&self, delta_millis: i64) -> i64 {
         self.millis.fetch_add(delta_millis, Ordering::SeqCst) + delta_millis
     }
+    /// Move [`Clock::now`] ahead by `by` and wake every sleep that is due then.
+    /// The wall time stays.
+    pub fn jump(&self, by: Duration) {
+        self.jumped.send_modify(|jumped| *jumped += by);
+    }
 }
 
 impl Clock for TestClock {
@@ -320,11 +327,20 @@ impl Clock for TestClock {
     }
 
     fn now(&self) -> Mono {
-        real_now()
+        real_now() + *self.jumped.borrow()
     }
 
     fn sleep_until(&self, deadline: Mono) -> BoxFuture<'static, ()> {
-        real_sleep_until(deadline)
+        let mut jumped = self.jumped.subscribe();
+        Box::pin(async move {
+            loop {
+                let left = deadline.0.saturating_sub(*jumped.borrow_and_update());
+                tokio::select! {
+                    () = real_sleep_until(Mono(left)) => return,
+                    Ok(()) = jumped.changed() => {}
+                }
+            }
+        })
     }
 
     fn sleep_blocking(&self, d: Duration) {

@@ -44,8 +44,8 @@ lpg.ST.load_metadata = lambda: META
 # The changed files of a merged PR that changed a crate's tests, a manifest and a gate script.
 CRATE_TEST_PR = [
     "Cargo.lock",
-    "crates/holon-orgmode/tests/empty_file_is_not_a_document.rs",
-    "crates/holon-orgmode/tests/vault_file_emptied_disclosure.rs",
+    "crates/holon-orgmode/tests/template_block_roundtrip.rs",
+    "crates/holon-orgmode/tests/the_seed_keeps_a_users_file.rs",
     "deny.toml",
     "scripts/keystone-known-reds.sh",
 ]
@@ -357,7 +357,7 @@ def main():
         if (verdict(sets)[0] != 0) != refuses:
             failures.append(f"fixed case {sets}: expected refuse={refuses}")
     code, err = verdict([CRATE_TEST_PR])
-    if "crates/holon-orgmode/tests/vault_file_emptied_disclosure.rs" not in err:
+    if "crates/holon-orgmode/tests/the_seed_keeps_a_users_file.rs" not in err:
         failures.append(f"the crate-test PR refusal does not name its test path: {err!r}")
     failures += missing_input_problems([DOC])
     failures += runnable_problems()

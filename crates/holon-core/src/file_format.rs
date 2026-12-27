@@ -228,13 +228,6 @@ pub trait FileFormatAdapter: Send + Sync {
         DocumentIdentity::Embedded
     }
 
-    /// The property keys a parse derives from a block's position in the file
-    /// (org: `sequence`, `level`). They describe where the block is, not an
-    /// edit to it.
-    fn positional_property_keys(&self) -> &'static [&'static str] {
-        &[]
-    }
-
     /// Insert into `rendered` each subtree `disk` holds for an id in
     /// `bare_ids`, at the position `disk` gives it, so a render from the store
     /// keeps a block the store routes to another file. Only a format whose

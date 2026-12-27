@@ -1051,9 +1051,9 @@ impl NavigationProvider {
         }
     }
 
-    /// Go Home in `region` when its cursor targets no block: the boot of a
-    /// fresh vault, or of one whose cursor row is NULL.
-    pub async fn go_home_if_blank(&self, region: Region) -> Result<()> {
+    /// The cursor of `region` targets no block: the boot of a fresh vault, or
+    /// of one whose cursor row is NULL.
+    pub async fn is_blank(&self, region: Region) -> Result<bool> {
         let mut params = HashMap::new();
         params.insert("region".to_string(), Value::from(region));
         self.get_current_history_id(&mut params).await?;
@@ -1068,7 +1068,12 @@ impl NavigationProvider {
             .first()
             .and_then(|row| row.get("block_id"))
             .is_some_and(|v| !matches!(v, Value::Null));
-        if !focused {
+        Ok(!focused)
+    }
+
+    /// Go Home in `region` when it [is blank](Self::is_blank).
+    pub async fn go_home_if_blank(&self, region: Region) -> Result<()> {
+        if self.is_blank(region).await? {
             self.go_home(region).await?;
         }
         Ok(())

@@ -28,6 +28,7 @@ pub mod engine_functions;
 pub mod graph_schema;
 pub mod matview_lease;
 pub mod matview_manager;
+pub mod planned_transaction;
 pub mod scalar_fns;
 pub mod schema_catalog;
 pub mod schema_module;

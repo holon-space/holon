@@ -22,8 +22,6 @@ serde.workspace = true
 # inherited from workspace-hack's feature unification, which a hakari regen
 # could withdraw — alphabetizing every drawer in the vault on the next write.
 serde_json = { workspace = true, features = ["preserve_order"] }
-sha2.workspace = true
-hex.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 holon-api.workspace = true
