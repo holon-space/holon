@@ -219,9 +219,12 @@ arch-gaps-errors	scripts/flow-checks/arch_gaps_model.py
 arch-gaps-errors	scripts/flow-checks/test-arch-gaps-errors.py
 check-gate-attestations	scripts/check-gate-attestations.py
 check-gate-attestations	scripts/test-check-gate-attestations.py
-copy-tree	scripts/jj_read.py
-copy-tree	scripts/known-reds-property-checks.py
+copy-tree	docs/Testing/ModelChecking/
+copy-tree	justfile
+copy-tree	scripts/featuremap.py
+copy-tree	scripts/lane-check-map.py
 copy-tree	scripts/python_stubs.py
+copy-tree	scripts/side-by-side.sh
 copy-tree	scripts/test-cargo-free-checks.py
 copy-tree	scripts/test-copy-tree-tracks-tree-under-test.py
 merged-test-list	scripts/check-merged-test-list.py

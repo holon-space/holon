@@ -198,7 +198,7 @@ def in_scope(check, path):
     if check == "compile-shape":
         return path == "Cargo.toml" or path.startswith(".cargo/") or (
             len(parts) == 4 and (parts[0], parts[2]) == ("crates", "tests") and path.endswith(".rs"))
-    if path.startswith(SPECS + "/") and check in (TRIGGER, CACHE, "model-checking-keystroke-rows", "lane-check-map"):
+    if path.startswith(SPECS + "/") and check in (TRIGGER, CACHE, "model-checking-keystroke-rows", "lane-check-map", "copy-tree"):
         return True
     return check == TRIGGER and (
         path.startswith(("crates/holon-net/nets/", "crates/petri-workflow/", "crates/petri-net/", ".cargo/"))

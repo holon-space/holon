@@ -202,8 +202,12 @@ ENTRIES = {
     "arch-gaps-errors": python("flow-checks/arch-gaps.py", "flow-checks/arch_gaps_harness.py", "flow-checks/arch_gaps_model.py",
                                "flow-checks/test-arch-gaps-errors.py", files=UV_FILES, lane=SCRIPTS),
     "check-gate-attestations": skippable(python("check-gate-attestations.py", "test-check-gate-attestations.py")),
-    "copy-tree": skippable(python("jj_read.py", "known-reds-property-checks.py", "python_stubs.py", "test-cargo-free-checks.py",
-                                  "test-copy-tree-tracks-tree-under-test.py")),
+    # It asks which paths the recipe and its real checks name, so the paths themselves count only as names.
+    "copy-tree": skippable(python(
+        "featuremap.py", "lane-check-map.py", "python_stubs.py", "side-by-side.sh", "test-cargo-free-checks.py",
+        "test-copy-tree-tracks-tree-under-test.py", files=("justfile", f"{SPECS}/**"), names=(
+            "scripts/**", "docs/Architecture/FeatureMap.md", "docs/Architecture/featuremap.yaml", "docs/Testing/KeystoneKnownReds.md",
+            "crates/holon-integration-tests/src/pbt/transitions/mod.rs"))),
     "merged-test-list": skippable(python("check-merged-test-list.py")),
     "gate-keystone-tour": skippable(python("check-target-leftovers.sh", "gate-failed-ids.py", "test-gate-keystone-tour.py",
                                            "gate-integrate-steps.sh", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS)),
@@ -252,7 +256,7 @@ ENTRIES = {
     "gate-integrate-attestations": python(*GATE_SCRIPTS, "test-gate-integrate-attestations.py", files=("justfile", "rust-toolchain*"),
                                   outside=SLOT),
     "merged-binaries-one-process": Entry(always=BUILD),
-    "cargo-free-checks-recipe": Entry(always="it runs the whole recipe on a copy of the tree"),
+    "cargo-free-checks-recipe": Entry(always="it takes all of scripts/ as input and ends in about a minute, so a list would keep little"),
     "known-reds-mutants": Entry(always=MAIN),
     "known-reds-draw-floor": Entry(always=MAIN),
     "test-input-key": Entry(always=MAIN),

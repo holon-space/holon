@@ -5,40 +5,40 @@ archlint/archlint.py	only comments say them
 	crates/holon-orgmode/src/di.rs	archlint-baseline archlint-test-modules lane-check-map python311
 	frontends/holon-worker	archlint-baseline archlint-test-modules python311
 docs/Testing/ModelChecking/run.py	the files of its run on the real tree, which these checks do not start
-	.cargo/config.toml	featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-net/nets	featuremap model-checking-cache model-checking-keystroke-rows
-	crates/holon-net/nets/work-runtime-replay.yaml	featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-net/nets/work-runtime.yaml	featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow	featuremap model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/Cargo.toml	featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/examples/net_to_tla	model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/src	model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/tests/drawn_net	model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/tests/net_to_tla.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
+	.cargo/config.toml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-net/nets	copy-tree featuremap model-checking-cache model-checking-keystroke-rows
+	crates/holon-net/nets/work-runtime-replay.yaml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-net/nets/work-runtime.yaml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow	copy-tree featuremap model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/Cargo.toml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/examples/net_to_tla	copy-tree model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/src	copy-tree model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/tests/drawn_net	copy-tree model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/tests/net_to_tla.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
 docs/Testing/ModelChecking/test_run_exit_codes.py	its made-up trees, and the files of its own check, which is another one
-	.cargo/config.toml	featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
-	.cargo/mutants.toml	featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-api/src/live_data.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-api/src/live_data/home_by.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-filesystem/src/file_sync_controller/writeback.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-frontend/src/editor_view_model.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-frontend/src/reactive.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-loro/src/doc_lock.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-net/nets/work-runtime.yaml	featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-orgmode/src/di.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/holon-turso	featuremap model-checking-cache model-checking-keystroke-rows model-checking-trigger
-	crates/holon/src/api/ui_watcher.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow	featuremap model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/Cargo.toml	featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/examples/net_to_tla/generate.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/src/exec.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/src/file.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/src/lib.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/src/load.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	crates/petri-workflow/tests/net_to_tla.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	frontends/gpui/src/views/editor_view.rs	lane-check-map model-checking-cache model-checking-keystroke-rows
-	scripts/measure_latency.py	featuremap model-checking-cache model-checking-keystroke-rows model-checking-trigger
-	scripts/select-tests.py	featuremap model-checking-cache model-checking-keystroke-rows
+	.cargo/config.toml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
+	.cargo/mutants.toml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-api/src/live_data.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-api/src/live_data/home_by.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-filesystem/src/file_sync_controller/writeback.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-frontend/src/editor_view_model.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-frontend/src/reactive.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-loro/src/doc_lock.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-net/nets/work-runtime.yaml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-orgmode/src/di.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/holon-turso	copy-tree featuremap model-checking-cache model-checking-keystroke-rows model-checking-trigger
+	crates/holon/src/api/ui_watcher.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow	copy-tree featuremap model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/Cargo.toml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/examples/net_to_tla/generate.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/src/exec.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/src/file.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/src/lib.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/src/load.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	crates/petri-workflow/tests/net_to_tla.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	frontends/gpui/src/views/editor_view.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows
+	scripts/measure_latency.py	copy-tree featuremap model-checking-cache model-checking-keystroke-rows model-checking-trigger
+	scripts/select-tests.py	copy-tree featuremap model-checking-cache model-checking-keystroke-rows
 scripts/android/github_cases.py	only comments say them
 	.github/workflows/android-window-cases.yml	android every-test-has-a-recipe lane-check-map
 scripts/bugfunnel-migrate.py	the files of its run on the real tree, which these checks do not start
@@ -114,10 +114,10 @@ scripts/export-app-icon.sh	the files of its run on the real tree, which these ch
 	assets/icons	every-test-has-a-recipe lane-check-map
 	assets/icons/.gitignore	every-test-has-a-recipe lane-check-map
 scripts/featuremap.py	the files of its run on the real tree, which these checks do not start
-	crates/holon-integration-tests/src/pbt/transitions/mod.rs	every-test-has-a-recipe lane-check-map
-	docs/Architecture/FeatureMap.md	every-test-has-a-recipe lane-check-map
-	docs/Architecture/featuremap.yaml	every-test-has-a-recipe lane-check-map
-	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
+	crates/holon-integration-tests/src/pbt/transitions/mod.rs	copy-tree every-test-has-a-recipe lane-check-map
+	docs/Architecture/FeatureMap.md	copy-tree every-test-has-a-recipe lane-check-map
+	docs/Architecture/featuremap.yaml	copy-tree every-test-has-a-recipe lane-check-map
+	docs/Testing/KeystoneKnownReds.md	copy-tree every-test-has-a-recipe lane-check-map
 scripts/flow-checks/arch-gaps.py	the files of its run on the real tree, which these checks do not start
 	docs/Architecture/gaps.yaml	arch-gaps-errors arch-gaps-items every-test-has-a-recipe lane-check-map
 scripts/flow-checks/arch_gaps_harness.py	names in its made-up trees and logs
@@ -205,7 +205,7 @@ scripts/known-red-gate-load.py	the files of its run on the real tree, which thes
 	scripts/integrate-track-walls.py	known-red-gate-load
 	scripts/keystone-known-reds.sh	known-red-gate-load
 scripts/known-reds-property-checks.py	only comments say them
-	scripts/known-reds-replay.bash	copy-tree known-reds-gating-seed
+	scripts/known-reds-replay.bash	known-reds-gating-seed
 scripts/known-reds-site-anchors.py	the files of its run on the real tree, which these checks do not start
 	crates/holon-integration-tests/tests/editing_suite/undo_prod_session_wiring.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
@@ -224,34 +224,37 @@ scripts/known_reds_logs.py	names in its made-up trees and logs
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 	docs/Testing/known-red-evidence	every-test-has-a-recipe lane-nextest select-tests-nextest-line
 scripts/lane-check-map.py	the globs of its table, and comments
-	.claude/skills	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
-	.config/nextest.toml	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
-	crates/holon-integration-tests/hand-authored-regressions	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
-	crates/holon-net/nets	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	crates/holon-transition-contract	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	crates/petri-net	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	crates/petri-workflow	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	.claude/skills	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	.config/nextest.toml	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	crates/holon-integration-tests/hand-authored-regressions	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	crates/holon-integration-tests/src/pbt/transitions/mod.rs	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	crates/holon-net/nets	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/holon-transition-contract	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/petri-net	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/petri-workflow	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	docs/Architecture/FeatureMap.md	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	docs/Architecture/featuremap.yaml	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	docs/Testing/KeystoneKnownReds.md	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
 	docs/Testing/ModelChecking	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	docs/Testing/TimingCritical.md	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
-	docs/Testing/known-red-evidence	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	docs/Testing/red-logs	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
-	docs/adr	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
-	frontends/blit/linuxfb	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	frontends/gpui/Cargo.toml	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
-	orchestrator/scripts	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
-	scripts/cargo-shape-env.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	scripts/check-admission-sites.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	scripts/check-target-leftovers.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	scripts/check-timing-gate-verdict.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	docs/Testing/TimingCritical.md	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	docs/Testing/known-red-evidence	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	docs/Testing/red-logs	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	docs/adr	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	frontends/blit/linuxfb	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	frontends/gpui/Cargo.toml	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	orchestrator/scripts	copy-tree every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	scripts/cargo-shape-env.sh	copy-tree gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/check-admission-sites.sh	copy-tree gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/check-target-leftovers.sh	copy-tree gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/check-timing-gate-verdict.sh	copy-tree gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
 	scripts/flow-checks	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	scripts/python311	side-by-side two-recipe-runs
-	scripts/select-tests.py	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/python311	copy-tree side-by-side two-recipe-runs
+	scripts/select-tests.py	copy-tree gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
 	scripts/shims	gate-arch-verdicts side-by-side two-recipe-runs
-	scripts/test-admission-sites-count.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	scripts/test-check-target-leftovers.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
-	scripts/timing-gate-steps.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/test-admission-sites-count.sh	copy-tree gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/test-check-target-leftovers.sh	copy-tree gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/timing-gate-steps.sh	copy-tree gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
 scripts/lane-nextest.py	only comments say them
 	scripts/cargo-shape-env.sh	known-reds-property-checks
 	scripts/keystone-known-reds.sh	run-step-header
@@ -306,10 +309,12 @@ scripts/test-archlint-baseline.py	its made-up trees, and the files of its own ch
 scripts/test-archlint-test-modules.py	its made-up trees, and the files of its own check, which is another one
 	archlint/archlint.py	every-test-has-a-recipe
 scripts/test-cargo-free-checks.py	its made-up trees, and the files of its own check, which is another one
+	crates/holon-integration-tests/src/pbt/transitions/mod.rs	copy-tree every-test-has-a-recipe lane-check-map
 	crates/petri-workflow	copy-tree every-test-has-a-recipe
 	docs/Architecture/FeatureMap.md	copy-tree every-test-has-a-recipe lane-check-map
+	docs/Architecture/featuremap.yaml	copy-tree every-test-has-a-recipe lane-check-map
 	docs/Testing/KeystoneKnownReds.md	copy-tree every-test-has-a-recipe lane-check-map
-	docs/Testing/ModelChecking/run.py	copy-tree every-test-has-a-recipe
+	docs/Testing/ModelChecking/run.py	every-test-has-a-recipe
 	scripts/python311	copy-tree
 	scripts/test-gate-arch-verdicts.py	copy-tree
 scripts/test-check-compile-shape.py	names in its made-up trees and logs
