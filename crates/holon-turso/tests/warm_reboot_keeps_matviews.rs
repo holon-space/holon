@@ -161,6 +161,14 @@ pub(crate) async fn ensure_all(handle: &DbHandle) {
     }
 }
 
+/// A database path in `dir` that links to a file in `real`. A start never
+/// replaces such a file, so the schema step makes changed views in it.
+fn linked(dir: &Path, real: &Path) -> std::path::PathBuf {
+    let path = dir.join("linked.db");
+    std::os::unix::fs::symlink(real.join("linked.db"), &path).expect("link the database");
+    path
+}
+
 async fn open(path: &Path) -> (TursoBackend, DbHandle) {
     let db = TursoBackend::open_database(path).expect("open db file");
     TursoBackend::new(db, broadcast::channel(64).0).expect("backend")
@@ -261,7 +269,11 @@ fn warm_reboot_rebuilds_no_matview_and_a_changed_base_rebuilds_its_dependents() 
         .enable_all()
         .build()
         .expect("test runtime")
-        .block_on(warm_reboot_on_own_workers());
+        .block_on(async {
+            for in_place in [true, false] {
+                warm_reboot_on_own_workers(in_place).await;
+            }
+        });
 }
 
 /// The definition of `block` that joins every list in one view, and
@@ -356,7 +368,8 @@ fn an_upgrade_stopped_after_any_statement_is_finished_by_the_next_start() {
         .expect("test runtime")
         .block_on(async {
             let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("wide.db");
+            let real = tempfile::tempdir().expect("tempdir");
+            let path = linked(dir.path(), real.path());
             let (backend, handle) = open(&path).await;
             ensure_all(&handle).await;
             seed(&handle).await;
@@ -413,10 +426,12 @@ fn an_upgrade_stopped_after_any_statement_is_finished_by_the_next_start() {
             let mut red = Vec::new();
             for (at, (target, files)) in places.iter().enumerate() {
                 let dir = tempfile::tempdir().expect("tempdir");
+                let real = tempfile::tempdir().expect("tempdir");
+                let path = linked(dir.path(), real.path());
                 for (name, bytes) in files {
                     std::fs::write(dir.path().join(name), bytes).expect("write a database file");
                 }
-                let (backend, handle) = open(&dir.path().join("wide.db")).await;
+                let (backend, handle) = open(&path).await;
                 ensure_all(&handle).await;
                 for (held, expected) in store(&handle).await.iter().zip(&current) {
                     if held != expected {
@@ -436,12 +451,18 @@ fn an_upgrade_stopped_after_any_statement_is_finished_by_the_next_start() {
         });
 }
 
-async fn warm_reboot_on_own_workers() {
+/// `in_place`: the file cannot be replaced, so the schema step makes the
+/// changed views. Otherwise the start puts a new file in its place.
+async fn warm_reboot_on_own_workers(in_place: bool) {
     let ddl = DdlTargets::default();
     let _recorder = crate::scoped_tracing::Scope::new("trace", ddl.clone());
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("warm.db");
+    let real = tempfile::tempdir().expect("tempdir");
+    let path = match in_place {
+        true => linked(dir.path(), real.path()),
+        false => dir.path().join("warm.db"),
+    };
 
     let (_, cold_views, _) = boot(&path, &ddl).await;
     assert!(
@@ -507,10 +528,11 @@ async fn warm_reboot_on_own_workers() {
     }
     let (upgrade_ddl, upgrade_views, upgrade_paths) = boot(&path, &ddl).await;
     for view in ["block", "journal_day_pages", "block_with_path"] {
-        assert!(
+        assert_eq!(
             upgrade_ddl.iter().any(|n| n == view),
-            "a changed `block` definition must rebuild {view} on the boot that sees it; DDL \
-             ran: {upgrade_ddl:?}"
+            in_place,
+            "the schema step rebuilds {view} over a changed `block` exactly when no new file \
+             brought it; DDL ran: {upgrade_ddl:?}"
         );
     }
     assert_eq!(
