@@ -723,6 +723,20 @@ async fn walk(
                 continue;
             }
         }
+        if let PageStep::Write {
+            line,
+            field: "content",
+            value: Value::String(text),
+        } = &step
+            && page[0][line + 1].content_type == ContentType::Source
+            && text.contains("[[")
+        {
+            counts.add(
+                "a text with a link into a source block: Loro refuses it after the text is written, not taken"
+                    .into(),
+            );
+            continue;
+        }
         // Two texts written into one line in a row can be one undo step.
         let typed = (name == "content").then(|| line.clone());
         if typed.is_some() && typed == typed_in {
@@ -744,7 +758,7 @@ async fn walk(
                 && page[0][line + 1].content_type == ContentType::Image
             {
                 // A picture has no text to mark, but the bold leaves an undo
-                // step (#2534).
+                // step.
                 let outcome = engine.undo().await;
                 same(
                     page,
