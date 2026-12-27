@@ -187,6 +187,8 @@ FIXED = {
     "the newest result is lost": [("gate", 0, False, "green"), ("gate", 1, True, "green"), ("lose", 0, False, ""), ("gate", 1, False, "green")],
     # Each script reads FREE[0], which no row names, and commit 1 changes it.
     "a read that no row names": [("unnamed", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
+    # The same read, and commit 1 deletes the file, so only the search in commit 0 can name it.
+    "a read that no row names, of a deleted file": [("unnamed", 0, True, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
     # Each check runs the recipe `one`. Commit 1 changes the recipe that `one` calls, commit 2 a variable of that recipe.
     "a change behind a recipe": [("recipes", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green"), ("gate", 2, False, "green")],
     # `age` puts the next gate at 24 hours and that many seconds after the newest run of each check.
@@ -206,6 +208,8 @@ def play(lcm, rng, folder, stats, script=()):
             tree = {**tree, **{path: ("100644", f"m1 0 {FREE[0]}") for path in SCRIPTS}}
         path = NEW[0] if script[0][0] == "new" else FREE[0]
         worlds = [({**tree, path: ("100644", f"m1 {n}")}, just) for n in (1, 2)]
+        if script[0][0] == "unnamed" and script[0][2]:
+            worlds[0][0].pop(path)
         if script[0][0] == "recipes":
             worlds = [(tree, {**just, name: 1}) for name in ("two", "V")]
         commits = [(None, (tree, just)), *((0, world) for world in worlds)]
@@ -306,7 +310,8 @@ def play(lcm, rng, folder, stats, script=()):
                           "it is too old": not 0 <= clock - run["ended"] <= DAY, "its tip is no ancestor": run["at"] not in line,
                           "the check saw something else": run["sees"] != sees, "its entry was another": run["entry"] != entry,
                           "a newer run is not green": any(other["ended"] > run["ended"] and other["verdict"] != "green" for other in ran[check])}
-                if faults["the check saw something else"] and lcm.unnamed(entry, world[0], lambda path: world[0][path][1]):
+                if faults["the check saw something else"] and any(
+                        lcm.unnamed(entry, tree, lambda path: tree[path][1]) for tree in (run["world"][0], world[0])):
                     stats["kept wrongly, and the search names the unnamed file"] += 1
                     faults["the check saw something else"] = False
                 if any(faults.values()):
