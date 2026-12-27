@@ -570,26 +570,139 @@ fn block_matview_select_with_computed(
     )
 }
 
-/// Index a materialized view on each of `columns`, one plain single-column
-/// index per entry.
-///
-/// Plain only: the fork refuses UNIQUE, partial, expression and `USING`
-/// indexes on a view, and an ORDER BY (index-organized) view cannot carry one
-/// at all. Callers emit this right after their `reconcile_named_view`, because
-/// the index lives and dies with the view it indexes.
-async fn create_matview_indexes(db_handle: &DbHandle, view: &str, columns: &[&str]) -> Result<()> {
-    for column in columns {
-        db_handle
-            .execute_ddl(&format!(
-                "CREATE INDEX IF NOT EXISTS idx_{view}_{column} ON {view}({column})"
-            ))
+/// A materialized view whose text this build fixes.
+pub struct FixedView {
+    /// Name of the schema module that owns it.
+    module: &'static str,
+    pub name: String,
+    pub select: String,
+    /// Each gets a plain single-column index: the engine refuses UNIQUE,
+    /// partial, expression and `USING` indexes on a view.
+    pub indexed: &'static [&'static str],
+}
+
+impl FixedView {
+    /// The statements that index the view. DROP VIEW takes the indexes along.
+    pub fn index_statements(&self) -> impl Iterator<Item = String> {
+        self.indexed.iter().map(|column| {
+            format!(
+                "CREATE INDEX IF NOT EXISTS idx_{view}_{column} ON {view}({column})",
+                view = self.name
+            )
+        })
+    }
+}
+
+/// Every fixed view, each after the views it reads.
+pub fn fixed_views() -> Vec<FixedView> {
+    let edges = block_edge_fields();
+    assert!(
+        !edges.is_empty(),
+        "block edge-field registry must not be empty"
+    );
+    // Unindexed on `source_id`, every write makes the next view's join scan
+    // the whole view.
+    let below_block = edges
+        .iter()
+        .map(|d| (edge_agg_view_name(d), edge_agg_view_select(d)))
+        .chain(edge_list_views(&edges))
+        .map(|(name, select)| FixedView {
+            module: BlockMatviewSchemaModule.name(),
+            name,
+            select,
+            indexed: &["source_id"],
+        });
+    let mut views: Vec<FixedView> = below_block.collect();
+    let mut add = |module: &'static str, name: &str, select: &str, indexed| {
+        views.push(FixedView {
+            module,
+            name: name.to_string(),
+            select: select.to_string(),
+            indexed,
+        });
+    };
+    // Without its indexes a point read on `block` scans the whole hydrated
+    // relation.
+    add(
+        BlockMatviewSchemaModule.name(),
+        "block",
+        &block_matview_select(&edges),
+        &["id", "parent_id"],
+    );
+    add(
+        BlockRequirementEdgesSchemaModule.name(),
+        "block_requirement_edges",
+        include_str!("../sql/schema/block_requirement_edges_matview.sql"),
+        &[],
+    );
+    add(
+        TrustProposalsSchemaModule.name(),
+        "trust_proposals",
+        include_str!("../sql/schema/trust_proposals_matview.sql"),
+        &[],
+    );
+    add(
+        BlockHierarchySchemaModule.name(),
+        "block_with_path",
+        include_str!("../sql/schema/blocks_with_paths.sql"),
+        &["id"],
+    );
+    add(
+        NavigationSchemaModule.name(),
+        "current_focus",
+        include_str!("../sql/schema/matview_current_focus.sql"),
+        &[],
+    );
+    add(
+        NavigationSchemaModule.name(),
+        "focus_roots",
+        include_str!("../sql/schema/matview_focus_roots.sql"),
+        &[],
+    );
+    add(
+        AutomationsJournalSchemaModule.name(),
+        "automations_journal",
+        include_str!("../sql/schema/automations_journal_matview.sql"),
+        &[],
+    );
+    add(
+        JournalDayPagesSchemaModule.name(),
+        "journal_day_pages",
+        include_str!("../sql/schema/journal_day_pages_matview.sql"),
+        &[],
+    );
+    add(
+        JournalFeedSchemaModule.name(),
+        "journal_feed",
+        include_str!("../sql/schema/journal_feed_matview.sql"),
+        &[],
+    );
+    add(
+        LinkSchemaModule.name(),
+        "backlinks",
+        &backlinks_view_select(),
+        &[],
+    );
+    views
+}
+
+/// Brings the stored views of `module` to their [`fixed_views`] text.
+async fn reconcile_fixed_views(db_handle: &DbHandle, module: &str) -> Result<()> {
+    for view in fixed_views().iter().filter(|v| v.module == module) {
+        reconcile_named_view(db_handle, &view.name, &view.select)
             .await
-            .map_err(|e| {
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        // Also for an unchanged view: a database written before the index
+        // existed gets it here.
+        for index in view.index_statements() {
+            db_handle.execute_ddl(&index).await.map_err(|e| {
                 StorageError::DatabaseError(format!(
-                    "indexing matview '{view}' on '{column}' failed, so every point read on it \
-                     would stay a full scan: {e}"
+                    "indexing matview '{}' failed, so every point read on it would stay a full \
+                     scan: {index}: {e}",
+                    view.name
                 ))
             })?;
+        }
     }
     Ok(())
 }
@@ -635,39 +748,7 @@ impl SchemaModule for BlockMatviewSchemaModule {
 
     async fn ensure_schema(&self, db_handle: &DbHandle) -> Result<Vec<TableChange>> {
         tracing::info!("[BlockMatviewSchemaModule] Reconciling block matview chain");
-        let descriptors = block_edge_fields();
-        assert!(
-            !descriptors.is_empty(),
-            "block edge-field registry must not be empty"
-        );
-        let below_block = descriptors
-            .iter()
-            .map(|d| (edge_agg_view_name(d), edge_agg_view_select(d)))
-            .chain(edge_list_views(&descriptors));
-        for (name, select) in below_block {
-            reconcile_named_view(db_handle, &name, &select)
-                .await
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            // The next view joins on `source_id`; unindexed, every write makes
-            // that join scan the whole view.
-            create_matview_indexes(db_handle, &name, &["source_id"]).await?;
-        }
-        let created = reconcile_named_view(db_handle, "block", &block_matview_select(&descriptors))
-            .await
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        // `block` is a join matview, so a point read on it is a full scan of
-        // the whole hydrated relation unless it is indexed — 4.8 ms per lookup
-        // at 3200 blocks against 12 µs indexed, on every read in
-        // `block_domain` and every `id = ? OR parent_id = ?` watch population.
-        // Emitted unconditionally, not only on the `created` branch: DROP VIEW
-        // takes the view's indexes with it, and a database written before the
-        // index existed must get it on the next boot.
-        create_matview_indexes(db_handle, "block", &["id", "parent_id"]).await?;
-        if created {
-            tracing::info!("[BlockMatviewSchemaModule] block matview created/updated");
-        } else {
-            tracing::info!("[BlockMatviewSchemaModule] block matview unchanged");
-        }
+        reconcile_fixed_views(db_handle, self.name()).await?;
         Ok(Vec::new())
     }
 }
@@ -700,13 +781,7 @@ impl SchemaModule for BlockRequirementEdgesSchemaModule {
         tracing::info!(
             "[BlockRequirementEdgesSchemaModule] Reconciling block_requirement_edges matview"
         );
-        reconcile_named_view(
-            db_handle,
-            "block_requirement_edges",
-            include_str!("../sql/schema/block_requirement_edges_matview.sql"),
-        )
-        .await
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        reconcile_fixed_views(db_handle, self.name()).await?;
         tracing::debug!(
             "[BlockRequirementEdgesSchemaModule] block_requirement_edges matview reconciled"
         );
@@ -745,13 +820,7 @@ impl SchemaModule for TrustProposalsSchemaModule {
 
     async fn ensure_schema(&self, db_handle: &DbHandle) -> Result<Vec<TableChange>> {
         tracing::info!("[TrustProposalsSchemaModule] Reconciling trust_proposals matview");
-        reconcile_named_view(
-            db_handle,
-            "trust_proposals",
-            include_str!("../sql/schema/trust_proposals_matview.sql"),
-        )
-        .await
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        reconcile_fixed_views(db_handle, self.name()).await?;
         Ok(Vec::new())
     }
 }
@@ -779,19 +848,7 @@ impl SchemaModule for BlockHierarchySchemaModule {
 
     async fn ensure_schema(&self, db_handle: &DbHandle) -> Result<Vec<TableChange>> {
         tracing::info!("[BlockHierarchySchemaModule] Reconciling block_with_path view");
-        let created = reconcile_named_view(
-            db_handle,
-            "block_with_path",
-            include_str!("../sql/schema/blocks_with_paths.sql"),
-        )
-        .await
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        create_matview_indexes(db_handle, "block_with_path", &["id"]).await?;
-        if created {
-            tracing::info!("[BlockHierarchySchemaModule] block_with_path view created/updated");
-        } else {
-            tracing::info!("[BlockHierarchySchemaModule] block_with_path view unchanged");
-        }
+        reconcile_fixed_views(db_handle, self.name()).await?;
         Ok(Vec::new())
     }
 }
@@ -838,21 +895,7 @@ impl SchemaModule for NavigationSchemaModule {
             .await?;
 
         tracing::info!("[NavigationSchemaModule] Reconciling navigation matviews");
-        let views: &[(&str, &str)] = &[
-            (
-                "current_focus",
-                include_str!("../sql/schema/matview_current_focus.sql"),
-            ),
-            (
-                "focus_roots",
-                include_str!("../sql/schema/matview_focus_roots.sql"),
-            ),
-        ];
-        for (name, select_sql) in views {
-            reconcile_named_view(db_handle, name, select_sql)
-                .await
-                .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-        }
+        reconcile_fixed_views(db_handle, self.name()).await?;
 
         tracing::info!("[NavigationSchemaModule] Navigation schema ready");
         Ok(changes)
@@ -1159,13 +1202,7 @@ impl SchemaModule for AutomationsJournalSchemaModule {
 
     async fn ensure_schema(&self, db_handle: &DbHandle) -> Result<Vec<TableChange>> {
         tracing::info!("[AutomationsJournalSchemaModule] Reconciling automations_journal matview");
-        reconcile_named_view(
-            db_handle,
-            "automations_journal",
-            include_str!("../sql/schema/automations_journal_matview.sql"),
-        )
-        .await
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        reconcile_fixed_views(db_handle, self.name()).await?;
         Ok(Vec::new())
     }
 }
@@ -1194,13 +1231,7 @@ impl SchemaModule for JournalDayPagesSchemaModule {
 
     async fn ensure_schema(&self, db_handle: &DbHandle) -> Result<Vec<TableChange>> {
         tracing::info!("[JournalDayPagesSchemaModule] Reconciling journal_day_pages matview");
-        reconcile_named_view(
-            db_handle,
-            "journal_day_pages",
-            include_str!("../sql/schema/journal_day_pages_matview.sql"),
-        )
-        .await
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        reconcile_fixed_views(db_handle, self.name()).await?;
         Ok(Vec::new())
     }
 }
@@ -1228,13 +1259,7 @@ impl SchemaModule for JournalFeedSchemaModule {
 
     async fn ensure_schema(&self, db_handle: &DbHandle) -> Result<Vec<TableChange>> {
         tracing::info!("[JournalFeedSchemaModule] Reconciling journal_feed matview");
-        reconcile_named_view(
-            db_handle,
-            "journal_feed",
-            include_str!("../sql/schema/journal_feed_matview.sql"),
-        )
-        .await
-        .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        reconcile_fixed_views(db_handle, self.name()).await?;
         Ok(Vec::new())
     }
 }
@@ -1309,9 +1334,7 @@ impl SchemaModule for LinkSchemaModule {
         changes.extend(
             ensure_schema_sql(db_handle, include_str!("../sql/schema/block_redirects.sql")).await?,
         );
-        reconcile_named_view(db_handle, "backlinks", &backlinks_view_select())
-            .await
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        reconcile_fixed_views(db_handle, self.name()).await?;
         tracing::info!("[LinkSchemaModule] block_links + block_redirects + backlinks ready");
         Ok(changes)
     }
