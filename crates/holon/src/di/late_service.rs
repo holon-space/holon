@@ -7,9 +7,8 @@ use anyhow::Context as _;
 use anyhow::Result;
 use tokio::sync::watch;
 
-/// It only tells a service that nobody builds from one that is slow to build.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-const BUILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+const SAY_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The place a container keeps for `T` until `T`'s factory ends. A part of `T`
 /// takes a [`LateRef`] from it, because the finished `T` cannot exist when the
@@ -48,21 +47,30 @@ impl<T: ?Sized> Clone for LateRef<T> {
 }
 
 impl<T: ?Sized> LateRef<T> {
-    /// The service, after a wait for its factory when that still runs. `user`
-    /// names the operation in the error of a service that is gone or that
-    /// nobody builds.
+    /// The service, after a wait for its factory, however long that takes: the
+    /// factory can build every view of a big database. The log says what waits.
+    /// `user` names the operation there and in the error of a service that is
+    /// gone.
     pub async fn get(&self, user: &str) -> Result<Arc<T>> {
         let name = std::any::type_name::<T>();
         let mut place = self.0.clone();
-        let filled = place.wait_for(Option::is_some);
+        let mut filled = std::pin::pin!(place.wait_for(Option::is_some));
         // The browser's main thread has no tokio timer.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        // ALLOW(physical_time): a hang guard; a test clock may stand still
-        let filled = tokio::time::timeout(BUILD_LIMIT, filled)
-            .await
-            .with_context(|| {
-                format!("{user}: nothing built {name} in this container within {BUILD_LIMIT:?}")
-            })?;
+        let filled = {
+            let mut waited = std::time::Duration::ZERO;
+            loop {
+                // ALLOW(physical_time): a log interval; a test clock may stand
+                // still
+                match tokio::time::timeout(SAY_EVERY, &mut filled).await {
+                    Ok(filled) => break filled,
+                    Err(_) => {
+                        waited += SAY_EVERY;
+                        tracing::warn!("{user} waits for {name} to be built, since {waited:?}");
+                    }
+                }
+            }
+        };
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let filled = filled.await;
         let service = filled
@@ -103,6 +111,29 @@ mod tests {
         drop(service);
         let gone = early.get("move_block").await.unwrap_err().to_string();
         assert!(gone.starts_with("move_block: "), "{gone}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_build_is_waited_for_and_the_log_says_who_waits_for_what() {
+        let (log, _scope) = crate::core::operation_log::tests::secret_params::capture_logs();
+        let place = LateService::<str>::new();
+        let reference = place.reference();
+        let service: Arc<str> = Arc::from("built");
+        let build = async {
+            tokio::time::sleep(std::time::Duration::from_secs(615)).await;
+            place.fill(&service);
+        };
+        let (answer, ()) = tokio::join!(reference.get("move_block"), build);
+
+        assert_eq!(&*answer.unwrap(), "built");
+        let text = log.text();
+        let ages: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.split_once("move_block waits for str to be built, since "))
+            .map(|(_, age)| age)
+            .collect();
+        let expected: Vec<String> = (1..=20).map(|n| format!("{}s", n * 30)).collect();
+        assert_eq!(ages, expected, "{text}");
     }
 
     #[tokio::test]

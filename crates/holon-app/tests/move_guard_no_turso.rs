@@ -309,18 +309,18 @@ async fn an_unseen_block_is_confirmed_without_turso() {
     }
 }
 
-/// Not property-based: the one input is a place that nobody fills. The paused
-/// clock passes the limit at once.
-#[tokio::test(start_paused = true)]
+/// Not property-based: the one input is a place whose container ended unfilled.
+#[tokio::test]
 async fn a_guard_without_an_engine_names_the_service_it_waited_for() {
     let unfilled = Arc::new(LateService::new());
     let guard = guard_over(unfilled.clone()).await;
+    drop(unfilled);
     let Err(error) = check(&guard, "block:trigger", "block:page-b", None).await else {
         panic!("the guard reached a verdict without profiles");
     };
     let text = error.to_string();
     assert!(
-        text.starts_with("move_block: nothing built") && text.contains("ProfileResolving"),
+        text.starts_with("move_block: the container ended") && text.contains("ProfileResolving"),
         "{text}"
     );
 }
