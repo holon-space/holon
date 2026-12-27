@@ -5473,6 +5473,17 @@ mod tests {
             rows_at_build: usize,
             page_row_last: bool,
             steps: Vec<Step>,
+            found: Found,
+        }
+
+        /// What a query finds besides blocks of other pages.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Found {
+            Blocks,
+            /// The query's own block stands below one of the found blocks.
+            OwnBlockNested,
+            /// Rows of an entity type that declares no empty line.
+            OtherEntity,
         }
 
         fn new_line() -> impl Strategy<Value = NewLine> {
@@ -5483,7 +5494,7 @@ mod tests {
             })
         }
 
-        fn cases() -> impl Strategy<Value = Case> {
+        fn cases(found: Found) -> impl Strategy<Value = Case> {
             let step = prop_oneof![
                 new_line().prop_map(Step::Add),
                 (0..64usize).prop_map(Step::RemoveLeaf),
@@ -5496,12 +5507,15 @@ mod tests {
                 any::<bool>(),
                 proptest::collection::vec(step, 0..6),
             )
-                .prop_map(|(page, lines, rows_at_build, page_row_last, steps)| Case {
-                    page,
-                    lines,
-                    rows_at_build,
-                    page_row_last,
-                    steps,
+                .prop_map(move |(page, lines, rows_at_build, page_row_last, steps)| {
+                    Case {
+                        found,
+                        page,
+                        lines,
+                        rows_at_build,
+                        page_row_last,
+                        steps,
+                    }
                 })
         }
 
@@ -5523,6 +5537,7 @@ mod tests {
             container: String,
             lines: Vec<Line>,
             minted: usize,
+            found: Found,
         }
 
         impl Model {
@@ -5532,7 +5547,21 @@ mod tests {
                     container: QUERY_PANEL.to_string(),
                     lines: Vec::new(),
                     minted: 0,
+                    found: case.found,
                 };
+                if case.found == Found::OwnBlockNested {
+                    let root = Line {
+                        id: model.mint(case.page),
+                        parent: NOT_SHOWN.to_string(),
+                        key: String::new(),
+                    };
+                    let own = Line {
+                        id: QUERY_PANEL.to_string(),
+                        parent: root.id.clone(),
+                        key: "0".to_string(),
+                    };
+                    model.lines.extend([root, own]);
+                }
                 if let Panel::Page = panel {
                     let page = Line {
                         id: model.mint(case.page),
@@ -5550,12 +5579,20 @@ mod tests {
 
             fn mint(&mut self, drawn: u32) -> String {
                 self.minted += 1;
-                format!("block:{drawn:08x}-{}", self.minted)
+                let entity = match self.found {
+                    Found::OtherEntity => "person",
+                    Found::Blocks | Found::OwnBlockNested => "block",
+                };
+                format!("{entity}:{drawn:08x}-{}", self.minted)
             }
 
             fn first_level(&self) -> Vec<String> {
                 match self.panel {
                     Panel::Page => vec![self.container.clone()],
+                    Panel::Query if self.found == Found::OwnBlockNested => vec![
+                        NOT_SHOWN.to_string(),
+                        EntityUri::no_parent().as_str().to_string(),
+                    ],
                     Panel::Query => vec![
                         NOT_SHOWN.to_string(),
                         EntityUri::no_parent().as_str().to_string(),
@@ -5623,10 +5660,14 @@ mod tests {
             /// block: such a query may not show a new line.
             fn parent_of_the_empty_line(&self) -> Option<EntityUri> {
                 let uri = |id: &str| EntityUri::parse(id).expect("a drawn id is a URI");
-                if self.lines.iter().any(|l| l.id == self.container) {
+                let own_row = self.lines.iter().any(|l| l.id == self.container);
+                if self.found == Found::OtherEntity {
+                    return None;
+                }
+                if own_row && matches!(self.panel, Panel::Page) {
                     return Some(uri(&self.container));
                 }
-                if self.lines.iter().any(|l| l.parent == self.container) {
+                if !own_row && self.lines.iter().any(|l| l.parent == self.container) {
                     return None;
                 }
                 let roots: Vec<&Line> = self.lines.iter().filter(|l| self.is_root(l)).collect();
@@ -5778,6 +5819,10 @@ mod tests {
 
         /// The fixed cases go first, through the check of the drawn ones.
         fn holds(panel: Panel, fixed: &[Case]) {
+            holds_for(panel, Found::Blocks, fixed);
+        }
+
+        fn holds_for(panel: Panel, found: Found, fixed: &[Case]) {
             let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
             let failures: Vec<String> = fixed
                 .iter()
@@ -5794,7 +5839,7 @@ mod tests {
                 ..Config::default()
             };
             TestRunner::new(config)
-                .run(&cases(), |case| {
+                .run(&cases(found), |case| {
                     runtime
                         .block_on(check(panel, &case))
                         .map_err(TestCaseError::fail)
@@ -5816,6 +5861,7 @@ mod tests {
                 rows_at_build,
                 page_row_last: false,
                 steps: Vec::new(),
+                found: Found::Blocks,
             }
         }
 
@@ -5851,6 +5897,34 @@ mod tests {
                     at_start(0, &[(1, 0), (2, 1)], 2),
                     at_start(0, &[(1, 2)], 1),
                 ],
+            );
+        }
+
+        /// A query that finds its own block below another one still follows the
+        /// top blocks.
+        #[test]
+        fn a_query_that_finds_its_own_block_follows_the_top_blocks() {
+            holds_for(
+                Panel::Query,
+                Found::OwnBlockNested,
+                &[Case {
+                    found: Found::OwnBlockNested,
+                    ..at_start(0, &[], 2)
+                }],
+            );
+        }
+
+        /// Rows of an entity type without an empty line get none, whatever the
+        /// surrounding block is.
+        #[test]
+        fn a_query_over_another_entity_offers_no_empty_line() {
+            holds_for(
+                Panel::Query,
+                Found::OtherEntity,
+                &[Case {
+                    found: Found::OtherEntity,
+                    ..at_start(0, &[(1, 0)], 1)
+                }],
             );
         }
     }
