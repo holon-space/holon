@@ -751,7 +751,12 @@ impl FrontendInjectorExt for Injector {
                         holon_filesystem::crash_injection::place();
                         let filled = match &projection {
                             Some(projection) => projection
-                                .fill_typed_rows()
+                                .fill_typed_rows(
+                                    &holon::core::type_declaration::types_in_the_document(
+                                        &registry,
+                                        &engine.get_dispatcher(),
+                                    ),
+                                )
                                 .await
                                 .map_err(|e| format!("filling the typed tables: {e:#}")),
                             None => Ok(()),

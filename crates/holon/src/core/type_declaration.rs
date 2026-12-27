@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use holon_api::ColumnValueKind;
 use holon_api::TypeDefinition;
+use holon_api::entity::TypeSource;
 use holon_core::OperationProvider;
 use holon_core::Result;
 use holon_core::StoredDefinitions;
@@ -162,6 +163,26 @@ pub fn derived_write_authority(
     }
     require_declarable(type_def)?;
     Ok(Some(authority.for_type(type_def)?))
+}
+
+/// The served types whose rows the document holds. The rows of the others come
+/// from an integration, or from the module that a type hard-coded in Rust has.
+pub fn types_in_the_document(
+    registry: &TypeRegistry,
+    dispatcher: &OperationDispatcher,
+) -> Vec<holon_api::EntityName> {
+    (registry.all().iter())
+        .filter(|type_def| {
+            crate::di::schema_providers::is_free_standing(type_def)
+                && type_def.owning_integration().is_none()
+                && matches!(
+                    type_def.source,
+                    TypeSource::PreConfigured | TypeSource::UserDefined
+                )
+                && dispatcher.has_provider(&type_def.name)
+        })
+        .map(|type_def| holon_api::EntityName::new(type_def.name.as_str()))
+        .collect()
 }
 
 /// Give an already-serialized type its write authority.

@@ -79,11 +79,12 @@ pub const TYPED_ROWS_OWED: &str = "join-typed-rows-owed";
 
 /// How a pass over typed rows reads the tables.
 #[derive(Debug, Clone, Copy)]
-enum Read {
+enum Read<'a> {
     /// The named rows, one by one.
     Rows,
-    /// Each table once. The pass names every row that the document has.
-    Tables,
+    /// Each table once, and those of the given types even without a named row.
+    /// The pass names every row that the document has.
+    Tables(&'a [holon_api::EntityName]),
 }
 
 /// What [`LoroProjection::rebuild_typed_rows`] found in the document.
@@ -1955,7 +1956,7 @@ impl LoroProjection {
         let left_out = if of_the_type.is_empty() {
             Vec::new()
         } else {
-            self.project_entity_rows(&collab, &of_the_type, Read::Tables)
+            self.project_entity_rows(&collab, &of_the_type, Read::Tables(&[]))
                 .await?
         };
         let held = (of_the_type.into_iter())
@@ -1994,17 +1995,15 @@ impl LoroProjection {
 
     /// Writes every typed row of the Global doc into the database, which can be
     /// new, or older than the document. A document that is loaded raises no
-    /// event, so no pass names its rows.
-    pub async fn fill_typed_rows(&self) -> Result<()> {
+    /// event, so no pass names its rows. The document holds the rows of
+    /// `types`, so a row that only a table of these has is in the notice.
+    pub async fn fill_typed_rows(&self, types: &[holon_api::EntityName]) -> Result<()> {
         let _guard = self.lock_passes().await;
         let (collab, _) = self.docs().await?;
         let held = collab.with_read(|doc| Ok(crate::loro_entity_operations::held_entities(doc)))?;
-        let left_out = if held.is_empty() {
-            Vec::new()
-        } else {
-            self.project_entity_rows(&collab, &held, Read::Tables)
-                .await?
-        };
+        let left_out = self
+            .project_entity_rows(&collab, &held, Read::Tables(types))
+            .await?;
         anyhow::ensure!(
             left_out.is_empty(),
             "stored rows that the database does not show: {}",
@@ -2047,7 +2046,7 @@ impl LoroProjection {
         &self,
         collab: &LoroDocument,
         changed: &std::collections::BTreeSet<(String, String)>,
-        read: Read,
+        read: Read<'_>,
     ) -> Result<Vec<String>> {
         let sink = self.entity_sink.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -2055,7 +2054,7 @@ impl LoroProjection {
                  projection has no typed-entity sink"
             )
         })?;
-        let (rows, mut left_out) = collab.with_read(|doc| {
+        let (mut rows, mut left_out) = collab.with_read(|doc| {
             Ok(crate::loro_entity_operations::read_changed_rows(
                 doc, changed,
             ))
@@ -2072,8 +2071,15 @@ impl LoroProjection {
         if holon_filesystem::crash_injection::fires("typed_rows_saved") {
             std::process::abort();
         }
+        if let Read::Tables(types) = read {
+            for entity in types {
+                rows.entry(entity.clone()).or_default();
+            }
+        }
         let (mut failed, mut only_in_database) = (Vec::new(), Vec::new());
         for (entity, rows) in rows {
+            #[cfg(feature = "crash-injection")]
+            let writes = !rows.is_empty();
             if !sink.has_table(&entity).await? {
                 left_out.push(format!("the type '{entity}' has no table in this session"));
                 continue;
@@ -2083,7 +2089,7 @@ impl LoroProjection {
                     refused,
                     unnamed: Vec::new(),
                 }),
-                Read::Tables => sink.fill(&entity, rows).await,
+                Read::Tables(_) => sink.fill(&entity, rows).await,
             };
             match filled {
                 Ok(Filled { refused, unnamed }) => {
@@ -2095,11 +2101,12 @@ impl LoroProjection {
                 Err(e) => failed.push(format!("typed entity '{entity}': {e:#}")),
             }
             #[cfg(feature = "crash-injection")]
-            if holon_filesystem::crash_injection::fires("typed_rows_written") {
-                std::process::abort();
+            if writes {
+                if holon_filesystem::crash_injection::fires("typed_rows_written") {
+                    std::process::abort();
+                }
+                holon_filesystem::crash_injection::place();
             }
-            #[cfg(feature = "crash-injection")]
-            holon_filesystem::crash_injection::place();
         }
         let known = (changed.iter())
             .map(|(root, key)| {
