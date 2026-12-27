@@ -680,6 +680,12 @@ pub enum ConditionKind {
     /// All-clear:
     /// [`WrittenHashRecord`](crate::condition_profile::ClearingEvent).
     WrittenFilesUnrecorded { files: Vec<String>, cause: String },
+    /// The database shows the entries `ids`, and the document, which is what
+    /// other devices get, has never had them. They can be the only copy, so
+    /// the start leaves them. One condition for all of them.
+    ///
+    /// All-clear: the document has every one of them, live or deleted.
+    EntriesOnlyInDatabase { ids: Vec<String> },
     /// `subject`, a Loro update log, ended in a record a crash cut short
     /// (`reason`); its last `bytes` were dropped at load. That record was
     /// never reported saved, so neither SQL nor the org files reflect it.
@@ -923,6 +929,9 @@ pub const WATCH_VIEWS_SUBJECT: &str = "watch-views";
 /// Subject of [`ConditionKind::PanicConditionsUnavailable`].
 pub const PANIC_CONDITIONS_SUBJECT: &str = "panic-conditions";
 
+/// Subject of [`ConditionKind::EntriesOnlyInDatabase`].
+pub const TYPED_ENTRIES_SUBJECT: &str = "typed-entries";
+
 /// Subject of [`ConditionKind::ClockNotRunning`].
 pub const CLOCK_SUBJECT: &str = "clock";
 
@@ -1020,6 +1029,7 @@ impl ConditionKind {
     pub const VAULT_STATE_UNREADABLE: &'static str = "vault-state-unreadable";
     pub const VAULT_START_INCOMPLETE: &'static str = "vault-start-incomplete";
     pub const WRITTEN_FILES_UNRECORDED: &'static str = "written-files-unrecorded";
+    pub const ENTRIES_ONLY_IN_DATABASE: &'static str = "entries-only-in-database";
     pub const LORO_UPDATE_LOG_TAIL_DROPPED: &'static str = "loro-update-log-tail-dropped";
     pub const LORO_SNAPSHOT_SET_ASIDE: &'static str = "loro-snapshot-set-aside";
     pub const VIEW_ENGINE_STOPPED: &'static str = "view-engine-stopped";
@@ -1134,6 +1144,7 @@ impl ConditionKind {
             Self::VaultStateUnreadable { .. } => Self::VAULT_STATE_UNREADABLE,
             Self::VaultStartIncomplete { .. } => Self::VAULT_START_INCOMPLETE,
             Self::WrittenFilesUnrecorded { .. } => Self::WRITTEN_FILES_UNRECORDED,
+            Self::EntriesOnlyInDatabase { .. } => Self::ENTRIES_ONLY_IN_DATABASE,
             Self::LoroUpdateLogTailDropped { .. } => Self::LORO_UPDATE_LOG_TAIL_DROPPED,
             Self::LoroSnapshotSetAside { .. } => Self::LORO_SNAPSHOT_SET_ASIDE,
             Self::ViewEngineStopped(_) => Self::VIEW_ENGINE_STOPPED,

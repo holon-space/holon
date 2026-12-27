@@ -133,6 +133,7 @@ pub enum ClearingEvent {
     PairReimport,
     ProfileLoad,
     WrittenHashRecord,
+    EntriesMadeAgain,
     DerivedFieldEval,
     AcceptRemoval,
     RewriteFromStore,
@@ -931,6 +932,15 @@ const WRITTEN_FILES_UNRECORDED: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const ENTRIES_ONLY_IN_DATABASE: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Some entries are only on this device",
+    icons::WARN,
+    ConditionPlacement::Banner,
+    AllClear::NextSuccessOf(ClearingEvent::EntriesMadeAgain),
+    &[],
+);
+
 const LORO_UPDATE_LOG_TAIL_DROPPED: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "A save cut short by a crash was dropped",
@@ -1294,6 +1304,7 @@ impl ConditionKind {
             Self::VaultStateUnreadable { .. } => VAULT_STATE_UNREADABLE,
             Self::VaultStartIncomplete { .. } => VAULT_START_INCOMPLETE,
             Self::WrittenFilesUnrecorded { .. } => WRITTEN_FILES_UNRECORDED,
+            Self::EntriesOnlyInDatabase { .. } => ENTRIES_ONLY_IN_DATABASE,
             Self::LoroUpdateLogTailDropped { .. } => LORO_UPDATE_LOG_TAIL_DROPPED,
             Self::LoroSnapshotSetAside { .. } => LORO_SNAPSHOT_SET_ASIDE,
             Self::ViewEngineStopped(_) => VIEW_ENGINE_STOPPED,

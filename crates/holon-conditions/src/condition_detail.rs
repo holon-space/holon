@@ -750,6 +750,12 @@ impl ConditionKind {
                 files.clone(),
             ),
 
+            Self::EntriesOnlyInDatabase { ids } => ConditionDetail::with_body(
+                "Your other devices do not get these entries, and an edit of them is refused. \
+                 Make each entry again to keep it.",
+                ids.clone(),
+            ),
+
             Self::LoroUpdateLogTailDropped { bytes, reason } => ConditionDetail::prose(format!(
                 "Holon dropped the last {bytes} bytes of {subject} at start, a save a crash cut \
                  short ({reason}). Edits made just before the crash may be missing."

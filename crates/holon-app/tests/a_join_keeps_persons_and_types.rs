@@ -1101,6 +1101,8 @@ enum Later {
 #[derive(Debug, Clone)]
 struct OwnType {
     columns: Vec<Column>,
+    /// The type has the column in which the storage stamps each write.
+    is_stamped: bool,
     rows: Vec<(Written, Later)>,
 }
 
@@ -1162,8 +1164,13 @@ enum Alter {
     Cell(usize),
     Property,
     Gone,
+    /// A row that the person deleted stands in its table again.
+    IsBack,
     /// One more row, which the document has never known.
-    TooMany,
+    TooMany {
+        /// The person makes this entry again after the start.
+        made_again: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1191,9 +1198,13 @@ fn life() -> impl Strategy<Value = Life> {
                 2 => written(columns.len()).prop_map(Later::IsMadeAgain),
             ];
             let rows = proptest::collection::vec((written(columns.len()), later), 0..4);
-            (Just(columns), rows)
+            (Just(columns), any::<bool>(), rows)
         })
-        .prop_map(|(columns, rows)| OwnType { columns, rows });
+        .prop_map(|(columns, is_stamped, rows)| OwnType {
+            columns,
+            is_stamped,
+            rows,
+        });
     let database = prop_oneof![
         3 => Just(Database::Kept),
         2 => Just(Database::Lost),
@@ -1203,7 +1214,8 @@ fn life() -> impl Strategy<Value = Life> {
         4 => (0..4usize).prop_map(Alter::Cell),
         1 => Just(Alter::Property),
         1 => Just(Alter::Gone),
-        1 => Just(Alter::TooMany),
+        2 => Just(Alter::IsBack),
+        2 => any::<bool>().prop_map(|made_again| Alter::TooMany { made_again }),
     ];
     (
         proptest::collection::vec(own_type, 0..3),
@@ -1220,10 +1232,34 @@ fn life() -> impl Strategy<Value = Life> {
 }
 
 impl Life {
-    fn tables(&self) -> Vec<String> {
-        let own = (0..self.types.len()).map(|of| format!("gen_{of}_raw"));
-        own.chain(["person_raw".to_string()]).collect()
+    fn stamped_tables(&self) -> Vec<String> {
+        let types = self.types.iter().enumerate();
+        types
+            .filter(|(_, own)| own.is_stamped)
+            .map(|(of, _)| format!("gen_{of}_raw"))
+            .collect()
     }
+
+    /// The rows of own types that the person deleted.
+    fn deleted(&self) -> Vec<(usize, usize)> {
+        let rows = (self.types.iter().enumerate()).flat_map(|(of, own)| {
+            own.rows
+                .iter()
+                .enumerate()
+                .map(move |(n, row)| (of, n, row))
+        });
+        rows.filter(|(_, _, (_, later))| matches!(later, Later::Goes))
+            .map(|(of, n, _)| (of, n))
+            .collect()
+    }
+}
+
+/// A row that only a table has.
+struct OnlyHere {
+    id: String,
+    /// The own type and the number of the row in it, or a person.
+    own: Option<(usize, usize)>,
+    made_again: bool,
 }
 
 const MARK: &str = "marked-by-the-test";
@@ -1285,11 +1321,12 @@ impl Device {
         done.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
     }
 
-    /// Alters the tables behind the document's back and marks every row, so
-    /// that a later write shows. Returns the rows that differ now, and the ids
-    /// that only a table has.
-    async fn alter(&self, life: &Life, wanted: &Shown) -> (HashSet<String>, HashSet<String>) {
-        let (mut differ, mut too_many) = (HashSet::new(), HashSet::new());
+    /// Alters the tables behind the document's back and marks every row of the
+    /// stamped types, so that a later write shows. Returns the rows of these
+    /// types that differ now, and all rows that only a table has.
+    async fn alter(&self, life: &Life, wanted: &Shown) -> (HashSet<String>, Vec<OnlyHere>) {
+        let (mut differ, mut too_many) = (HashSet::new(), Vec::new());
+        let (deleted, mut back) = (life.deleted(), HashSet::new());
         let ids: Vec<&String> = wanted.keys().collect();
         for (n, (row, alter)) in life.altered.iter().enumerate() {
             let id = ids[row % ids.len()];
@@ -1297,6 +1334,7 @@ impl Device {
                 .strip_prefix("gen-")
                 .map(|rest| rest.split_once(':').unwrap().0.parse().unwrap());
             let table = of.map_or("person_raw".into(), |of| format!("gen_{of}_raw"));
+            let is_stamped = of.is_some_and(|of| life.types[of].is_stamped);
             let change = match (alter, of) {
                 (Alter::Cell(c), Some(of)) => {
                     let columns = &life.types[of].columns;
@@ -1310,28 +1348,41 @@ impl Device {
                 (Alter::Gone, _) => {
                     self.sql(&format!("DELETE FROM {table} WHERE id = '{id}'"))
                         .await;
-                    differ.insert(id.clone());
+                    differ.extend(is_stamped.then(|| id.clone()));
                     continue;
                 }
-                (Alter::TooMany, _) => {
-                    let id = format!("person:too-many-{n}");
-                    self.sql(&format!(
-                        "INSERT INTO person_raw (id, email) VALUES ('{id}', 'only here')"
-                    ))
-                    .await;
-                    too_many.insert(id);
+                (Alter::IsBack, _) => {
+                    let row = deleted.get(row % deleted.len().max(1));
+                    if let Some((of, n)) = row.filter(|row| back.insert(**row)) {
+                        self.sql(&format!(
+                            "INSERT INTO gen_{of}_raw (id) VALUES ('gen-{of}:{n}')"
+                        ))
+                        .await;
+                    }
+                    continue;
+                }
+                (Alter::TooMany { made_again }, of) => {
+                    let own = of.map(|of| (of, 100 + n));
+                    let id = own.map_or(format!("person:{n}"), |(of, n)| format!("gen-{of}:{n}"));
+                    self.sql(&format!("INSERT INTO {table} (id) VALUES ('{id}')"))
+                        .await;
+                    too_many.push(OnlyHere {
+                        id,
+                        own,
+                        made_again: *made_again,
+                    });
                     continue;
                 }
             };
             self.sql(&format!("UPDATE {table} SET {change} WHERE id = '{id}'"))
                 .await;
-            differ.insert(id.clone());
+            differ.extend(is_stamped.then(|| id.clone()));
         }
         let mark = holon_api::ChangeOrigin::Local {
             operation_id: Some(MARK.into()),
             trace_id: None,
         };
-        for table in life.tables() {
+        for table in life.stamped_tables() {
             self.sql(&format!(
                 "UPDATE {table} SET _change_origin = '{}'",
                 mark.to_json()
@@ -1344,7 +1395,7 @@ impl Device {
     /// The rows written since [`Device::alter`].
     async fn written_since(&self, life: &Life) -> HashSet<String> {
         let mut written = HashSet::new();
-        for table in life.tables() {
+        for table in life.stamped_tables() {
             let sql = format!("SELECT id FROM {table} WHERE _change_origin NOT LIKE '%{MARK}%'");
             let rows = self.engine.db_handle().query(&sql, Default::default());
             written.extend(
@@ -1371,6 +1422,46 @@ impl Device {
             self.session.boot_report().failed()
         );
     }
+
+    /// The entries that each notice about rows of this device alone lists.
+    fn noticed(&self) -> Vec<Vec<String>> {
+        let conditions = self.bus.current().into_iter();
+        conditions
+            .filter_map(|c| match c.reason {
+                ConditionKind::EntriesOnlyInDatabase { ids } => Some(ids),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn comes_to_notice(&self, at: &str, only_here: &[&OnlyHere]) {
+        let mut ids: Vec<String> = only_here.iter().map(|row| row.id.clone()).collect();
+        ids.sort();
+        let wanted = Vec::from_iter((!ids.is_empty()).then_some(ids));
+        for _ in 0..50 {
+            if self.noticed() == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "{at}: the notices list {:?}, wanted {wanted:?}",
+            self.noticed()
+        );
+    }
+
+    /// The start names the entry of another version, once, and nothing else.
+    fn failed_only_at(&self, foreign: Foreign) {
+        let failed = format!("{:?}", self.session.boot_report().failed());
+        match foreign.named_as() {
+            Some(name) => assert_eq!(
+                failed.matches(name).count(),
+                1,
+                "the start names the entry that it does not show, once: {failed}"
+            ),
+            None => assert_eq!(failed, "[]"),
+        }
+    }
 }
 
 fn database_files(dir: &Path) -> Vec<PathBuf> {
@@ -1395,6 +1486,8 @@ async fn first_session(dir: &Path, life: &Life) -> (Device, Shown) {
         let columns = own.columns.iter().enumerate();
         def.fields
             .extend(columns.map(|(c, column)| column.schema(&format!("c{c}"))));
+        let stamp = FieldSchema::new(holon_api::CHANGE_ORIGIN_COLUMN, "TEXT").nullable();
+        def.fields.extend(own.is_stamped.then_some(stamp));
         let def = serde_json::to_string(&def).expect("serializes");
         device
             .run(
@@ -1477,34 +1570,59 @@ async fn check_life(life: Life) {
     }
 
     let device = boot(dir.path()).await;
-    let mut named = Vec::from_iter(life.foreign.named_as().map(String::from));
-    if let Some((_, too_many)) = &altered {
-        for id in too_many {
-            wanted.insert(id.clone(), vec!["only here".into()]);
-            named.push(id.clone());
-        }
+    let (differ, only_here) = altered.unzip();
+    let only_here = only_here.unwrap_or_default();
+    for row in &only_here {
+        let cells = match row.own {
+            Some((of, _)) => {
+                let columns = &life.types[of].columns;
+                row_shown(columns, &(vec![false; columns.len()], false))
+            }
+            None => vec![shown(&Value::Null)],
+        };
+        wanted.insert(row.id.clone(), cells);
     }
     device.comes_to_show("the last start", &life, &wanted).await;
-    if let Some((differ, _)) = altered {
+    if let Some(differ) = differ {
         assert_eq!(
             device.written_since(&life).await,
             differ,
             "the start writes the rows that differ and no other"
         );
     }
-    let failed = format!("{:?}", device.session.boot_report().failed());
-    for name in &named {
-        assert_eq!(
-            failed.matches(name.as_str()).count(),
-            1,
-            "the start names the entry that is not in both, once: {failed}"
-        );
+    device.failed_only_at(life.foreign);
+    let mut left: Vec<&OnlyHere> = only_here.iter().collect();
+    device.comes_to_notice("the last start", &left).await;
+    for row in only_here.iter().filter(|row| row.made_again) {
+        let cells = match row.own {
+            Some((of, n)) => {
+                let columns = &life.types[of].columns;
+                let written = (vec![true; columns.len()], true);
+                device.typed_row(of, n, columns, &written).await;
+                row_shown(columns, &written)
+            }
+            None => {
+                device.person(&row.id, "again@example.org").await;
+                vec!["again@example.org".into()]
+            }
+        };
+        wanted.insert(row.id.clone(), cells);
+        left.retain(|other| other.id != row.id);
+        device.comes_to_notice("an entry made again", &left).await;
     }
-    if named.is_empty() {
-        assert_eq!(failed, "[]");
-    }
+    device
+        .comes_to_show("the entries made again", &life, &wanted)
+        .await;
     device.shows_page("after-the-rows").await;
     device.stop().await;
+
+    if !only_here.is_empty() {
+        let device = boot(dir.path()).await;
+        device.comes_to_show("one more start", &life, &wanted).await;
+        device.failed_only_at(life.foreign);
+        device.comes_to_notice("one more start", &left).await;
+        device.stop().await;
+    }
 }
 
 /// The person made a row again with less, and the database is from before that.
@@ -1515,6 +1633,7 @@ fn a_row_made_again_with_less(foreign: Foreign) -> Life {
     Life {
         types: vec![OwnType {
             columns,
+            is_stamped: false,
             rows: vec![((all, true), Later::IsMadeAgain((none, false)))],
         }],
         altered: Vec::new(),
@@ -1523,22 +1642,33 @@ fn a_row_made_again_with_less(foreign: Foreign) -> Life {
     }
 }
 
-/// One row for each column that is altered in the table, one for the property,
-/// one that is gone, one that nobody touched, and one too many.
+/// In one table: a row for each column that is altered, one for the property,
+/// one that is gone, one that nobody touched, a deleted one that is back, and
+/// two that the document has never known. One more of these is a person.
 fn each_kind_of_alteration() -> Life {
     let columns = Column::ALL.to_vec();
     let kinds: Vec<Alter> = (0..columns.len())
         .map(Alter::Cell)
         .chain([Alter::Property, Alter::Gone])
         .collect();
-    let row = ((vec![true; columns.len()], true), Later::Stays);
+    let written = (vec![true; columns.len()], true);
+    let untouched = kinds.len();
+    let mut rows = vec![(written.clone(), Later::Stays); untouched + 1];
+    rows.push((written, Later::Goes));
+    let first_person = untouched + 1;
     Life {
         types: vec![OwnType {
             columns,
-            rows: vec![row; kinds.len() + 1],
+            is_stamped: true,
+            rows,
         }],
-        altered: (kinds.into_iter().chain([Alter::TooMany]))
-            .enumerate()
+        altered: (kinds.into_iter().enumerate())
+            .chain([
+                (0, Alter::IsBack),
+                (untouched, Alter::TooMany { made_again: false }),
+                (untouched, Alter::TooMany { made_again: true }),
+                (first_person, Alter::TooMany { made_again: true }),
+            ])
             .collect(),
         database: Database::Kept,
         foreign: Foreign::NoRow,
