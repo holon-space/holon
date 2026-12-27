@@ -146,13 +146,6 @@ struct Expected<'a> {
 }
 
 impl Device {
-    async fn sql(&self, sql: &str) {
-        let db = self.engine.db_handle();
-        db.execute(sql, vec![])
-            .await
-            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-    }
-
     async fn titles(&self, table: &str) -> BTreeMap<String, String> {
         let sql = format!("SELECT id, title FROM \"{table}\"");
         let rows = (self.engine.db_handle())

@@ -572,12 +572,13 @@ mod killed_sessions {
     const FIELDS: [&str; 3] = ["email", "role", "nickname"];
 
     /// The folder and the edit of [`a_session_that_dies`].
-    const DYING: [&str; 5] = [
+    const DYING: [&str; 6] = [
         "HOLON_TEST_DYING_DIR",
         "HOLON_TEST_DYING_OP",
         "HOLON_TEST_DYING_ID",
         "HOLON_TEST_DYING_FIELD",
         "HOLON_TEST_DYING_TEXT",
+        "HOLON_TEST_DYING_POINT",
     ];
     const ABORTED: i32 = 6;
 
@@ -596,6 +597,24 @@ mod killed_sessions {
         Kill,
     }
 
+    #[derive(Debug, Clone, Copy)]
+    enum Death {
+        /// The document is saved, and the table does not have the edit.
+        BeforeTheTable,
+        AfterTheTable,
+    }
+
+    impl Death {
+        const ALL: [Death; 2] = [Death::BeforeTheTable, Death::AfterTheTable];
+
+        fn point(self) -> &'static str {
+            match self {
+                Death::BeforeTheTable => "typed_rows_saved",
+                Death::AfterTheTable => "typed_rows_written",
+            }
+        }
+    }
+
     #[derive(Debug, Clone)]
     struct Sitting {
         /// The document cannot be saved while the person makes this edit.
@@ -603,8 +622,8 @@ mod killed_sessions {
         edits: Vec<Edit>,
         end: End,
         /// One more session makes this edit. Its process dies in the pass that
-        /// writes the edit to the table, as soon as the table has it.
-        dies_with: Option<Edit>,
+        /// writes the edit to the table.
+        dies_with: Option<(Edit, Death)>,
     }
 
     fn edit() -> impl Strategy<Value = Edit> {
@@ -615,14 +634,15 @@ mod killed_sessions {
         let end = prop_oneof![1 => Just(End::Stop), 2 => Just(End::Kill)];
         let edits = proptest::collection::vec(edit(), 1..4);
         let unsaved = proptest::option::weighted(0.25, edit());
-        let sitting = (unsaved, edits, end, proptest::option::of(edit())).prop_map(
-            |(unsaved, edits, end, dies_with)| Sitting {
+        let death = proptest::sample::select(Death::ALL.to_vec());
+        let dies_with = proptest::option::of((edit(), death));
+        let sitting =
+            (unsaved, edits, end, dies_with).prop_map(|(unsaved, edits, end, dies_with)| Sitting {
                 unsaved,
                 edits,
                 end,
                 dies_with,
-            },
-        );
+            });
         proptest::collection::vec(sitting, 1..4)
     }
 
@@ -803,11 +823,13 @@ mod killed_sessions {
         let Ok(dir) = std::env::var(DYING[0]) else {
             return;
         };
-        let [op, id, field, text] = [1, 2, 3, 4].map(|n| std::env::var(DYING[n]).unwrap());
+        let [op, id, field, text, point] =
+            [1, 2, 3, 4, 5].map(|n| std::env::var(DYING[n]).unwrap());
+        let death = (Death::ALL.into_iter()).find(|death| death.point() == point);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let device = boot(Path::new(&dir)).await;
-            holon_filesystem::crash_injection::arm("typed_rows_written");
+            holon_filesystem::crash_injection::arm(death.expect("a point").point());
             device
                 .write(&op, &id, &field, &text)
                 .await
@@ -816,7 +838,7 @@ mod killed_sessions {
         });
     }
 
-    fn die_with(dir: &Path, op: &str, id: &str, field: &str, text: &str) {
+    fn die_with(dir: &Path, edit: [&str; 4], death: Death) {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -824,7 +846,8 @@ mod killed_sessions {
                 "--nocapture",
             ])
             .env(DYING[0], dir)
-            .envs(DYING[1..].iter().zip([op, id, field, text]))
+            .envs(DYING[1..].iter().zip(edit))
+            .env(DYING[5], death.point())
             .output()
             .expect("a process");
         assert_eq!(
@@ -864,10 +887,10 @@ mod killed_sessions {
                     drop(device);
                 }
             }
-            if let Some(edit) = sitting.dies_with {
+            if let Some((edit, death)) = sitting.dies_with {
                 let (id, field) = (id(edit.person), FIELDS[edit.field]);
                 let text = format!("{field} of the dead session {n}");
-                die_with(dir.path(), op(&wanted, &id), &id, field, &text);
+                die_with(dir.path(), [op(&wanted, &id), &id, field, &text], death);
                 wanted.entry(id).or_default().insert(field, text);
             }
         }
@@ -890,31 +913,63 @@ mod killed_sessions {
     fn a_changed_entry_outlives_a_killed_session() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixed = [
+            // The document has a change and a new entry, the table has neither.
+            vec![
+                Sitting {
+                    dies_with: Some((
+                        Edit {
+                            person: 0,
+                            field: 1,
+                        },
+                        Death::BeforeTheTable,
+                    )),
+                    ..sitting(0, 0, End::Stop)
+                },
+                Sitting {
+                    dies_with: Some((
+                        Edit {
+                            person: 1,
+                            field: 0,
+                        },
+                        Death::BeforeTheTable,
+                    )),
+                    ..sitting(0, 2, End::Stop)
+                },
+            ],
             // One field is changed before the kill and another one after it.
             vec![
                 Sitting {
-                    dies_with: Some(Edit {
-                        person: 0,
-                        field: 1,
-                    }),
+                    dies_with: Some((
+                        Edit {
+                            person: 0,
+                            field: 1,
+                        },
+                        Death::AfterTheTable,
+                    )),
                     ..sitting(0, 0, End::Stop)
                 },
                 sitting(0, 0, End::Stop),
             ],
             // A new entry and nothing else, and no edit after it.
             vec![Sitting {
-                dies_with: Some(Edit {
-                    person: 1,
-                    field: 0,
-                }),
+                dies_with: Some((
+                    Edit {
+                        person: 1,
+                        field: 0,
+                    },
+                    Death::AfterTheTable,
+                )),
                 ..sitting(0, 0, End::Stop)
             }],
             // The same after a session that was killed, too.
             vec![Sitting {
-                dies_with: Some(Edit {
-                    person: 1,
-                    field: 0,
-                }),
+                dies_with: Some((
+                    Edit {
+                        person: 1,
+                        field: 0,
+                    },
+                    Death::AfterTheTable,
+                )),
                 ..sitting(0, 0, End::Kill)
             }],
             // The save fails, and the next edit comes when it works again.
@@ -994,6 +1049,16 @@ impl Column {
             Column::WholeWithDefault => Value::Integer(3),
             Column::RealWithDefault => Value::Float(2.25),
             Column::Count | Column::CountWithDefault => "3".into(),
+        }
+    }
+
+    /// The SQL of a value that no row of the document has.
+    fn altered(self) -> &'static str {
+        match self {
+            Column::Text | Column::TextWithDefault => "'altered'",
+            Column::WholeWithDefault => "11",
+            Column::RealWithDefault => "0.75",
+            Column::Count | Column::CountWithDefault => "'11'",
         }
     }
 
@@ -1091,9 +1156,22 @@ impl Foreign {
     }
 }
 
+/// What somebody else did to one row of a table that the last start finds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Alter {
+    Cell(usize),
+    Property,
+    Gone,
+    /// One more row, which the document has never known.
+    TooMany,
+}
+
 #[derive(Debug, Clone)]
 struct Life {
     types: Vec<OwnType>,
+    /// With [`Database::Kept`]: the row, counted over all of them, and what
+    /// happens to it.
+    altered: Vec<(usize, Alter)>,
     database: Database,
     foreign: Foreign,
 }
@@ -1117,21 +1195,38 @@ fn life() -> impl Strategy<Value = Life> {
         })
         .prop_map(|(columns, rows)| OwnType { columns, rows });
     let database = prop_oneof![
-        1 => Just(Database::Kept),
+        3 => Just(Database::Kept),
         2 => Just(Database::Lost),
         2 => Just(Database::Older),
     ];
+    let alter = prop_oneof![
+        4 => (0..4usize).prop_map(Alter::Cell),
+        1 => Just(Alter::Property),
+        1 => Just(Alter::Gone),
+        1 => Just(Alter::TooMany),
+    ];
     (
         proptest::collection::vec(own_type, 0..3),
+        proptest::collection::vec((0..8usize, alter), 0..5),
         database,
         proptest::sample::select(Foreign::ALL.to_vec()),
     )
-        .prop_map(|(types, database, foreign)| Life {
+        .prop_map(|(types, altered, database, foreign)| Life {
             types,
+            altered,
             database,
             foreign,
         })
 }
+
+impl Life {
+    fn tables(&self) -> Vec<String> {
+        let own = (0..self.types.len()).map(|of| format!("gen_{of}_raw"));
+        own.chain(["person_raw".to_string()]).collect()
+    }
+}
+
+const MARK: &str = "marked-by-the-test";
 
 type Shown = BTreeMap<String, Vec<String>>;
 
@@ -1183,6 +1278,83 @@ impl Device {
             }
         }
         all
+    }
+
+    async fn sql(&self, sql: &str) {
+        let done = self.engine.db_handle().execute(sql, vec![]).await;
+        done.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    }
+
+    /// Alters the tables behind the document's back and marks every row, so
+    /// that a later write shows. Returns the rows that differ now, and the ids
+    /// that only a table has.
+    async fn alter(&self, life: &Life, wanted: &Shown) -> (HashSet<String>, HashSet<String>) {
+        let (mut differ, mut too_many) = (HashSet::new(), HashSet::new());
+        let ids: Vec<&String> = wanted.keys().collect();
+        for (n, (row, alter)) in life.altered.iter().enumerate() {
+            let id = ids[row % ids.len()];
+            let of: Option<usize> = id
+                .strip_prefix("gen-")
+                .map(|rest| rest.split_once(':').unwrap().0.parse().unwrap());
+            let table = of.map_or("person_raw".into(), |of| format!("gen_{of}_raw"));
+            let change = match (alter, of) {
+                (Alter::Cell(c), Some(of)) => {
+                    let columns = &life.types[of].columns;
+                    let c = c % columns.len();
+                    format!("c{c} = {}", columns[c].altered())
+                }
+                (Alter::Cell(_) | Alter::Property, None) => "email = 'altered'".into(),
+                (Alter::Property, Some(_)) => {
+                    r#"properties = '{"nickname":"altered"}'"#.to_string()
+                }
+                (Alter::Gone, _) => {
+                    self.sql(&format!("DELETE FROM {table} WHERE id = '{id}'"))
+                        .await;
+                    differ.insert(id.clone());
+                    continue;
+                }
+                (Alter::TooMany, _) => {
+                    let id = format!("person:too-many-{n}");
+                    self.sql(&format!(
+                        "INSERT INTO person_raw (id, email) VALUES ('{id}', 'only here')"
+                    ))
+                    .await;
+                    too_many.insert(id);
+                    continue;
+                }
+            };
+            self.sql(&format!("UPDATE {table} SET {change} WHERE id = '{id}'"))
+                .await;
+            differ.insert(id.clone());
+        }
+        let mark = holon_api::ChangeOrigin::Local {
+            operation_id: Some(MARK.into()),
+            trace_id: None,
+        };
+        for table in life.tables() {
+            self.sql(&format!(
+                "UPDATE {table} SET _change_origin = '{}'",
+                mark.to_json()
+            ))
+            .await;
+        }
+        (differ, too_many)
+    }
+
+    /// The rows written since [`Device::alter`].
+    async fn written_since(&self, life: &Life) -> HashSet<String> {
+        let mut written = HashSet::new();
+        for table in life.tables() {
+            let sql = format!("SELECT id FROM {table} WHERE _change_origin NOT LIKE '%{MARK}%'");
+            let rows = self.engine.db_handle().query(&sql, Default::default());
+            written.extend(
+                rows.await
+                    .expect("the rows")
+                    .iter()
+                    .map(|r| shown(&r["id"])),
+            );
+        }
+        written
     }
 
     async fn comes_to_show(&self, at: &str, life: &Life, wanted: &Shown) {
@@ -1287,6 +1459,10 @@ async fn check_life(life: Life) {
         .await;
     device.page("after-the-rows").await;
     device.shows_page("after-the-rows").await;
+    let altered = match life.database {
+        Database::Kept => Some(device.alter(&life, &wanted).await),
+        Database::Lost | Database::Older => None,
+    };
     device.stop().await;
 
     if life.database != Database::Kept {
@@ -1301,15 +1477,31 @@ async fn check_life(life: Life) {
     }
 
     let device = boot(dir.path()).await;
+    let mut named = Vec::from_iter(life.foreign.named_as().map(String::from));
+    if let Some((_, too_many)) = &altered {
+        for id in too_many {
+            wanted.insert(id.clone(), vec!["only here".into()]);
+            named.push(id.clone());
+        }
+    }
     device.comes_to_show("the last start", &life, &wanted).await;
+    if let Some((differ, _)) = altered {
+        assert_eq!(
+            device.written_since(&life).await,
+            differ,
+            "the start writes the rows that differ and no other"
+        );
+    }
     let failed = format!("{:?}", device.session.boot_report().failed());
-    match life.foreign.named_as() {
-        Some(name) => assert_eq!(
-            failed.matches(name).count(),
+    for name in &named {
+        assert_eq!(
+            failed.matches(name.as_str()).count(),
             1,
-            "the start names the entry that it does not show, once: {failed}"
-        ),
-        None => assert_eq!(failed, "[]"),
+            "the start names the entry that is not in both, once: {failed}"
+        );
+    }
+    if named.is_empty() {
+        assert_eq!(failed, "[]");
     }
     device.shows_page("after-the-rows").await;
     device.stop().await;
@@ -1325,8 +1517,31 @@ fn a_row_made_again_with_less(foreign: Foreign) -> Life {
             columns,
             rows: vec![((all, true), Later::IsMadeAgain((none, false)))],
         }],
+        altered: Vec::new(),
         database: Database::Older,
         foreign,
+    }
+}
+
+/// One row for each column that is altered in the table, one for the property,
+/// one that is gone, one that nobody touched, and one too many.
+fn each_kind_of_alteration() -> Life {
+    let columns = Column::ALL.to_vec();
+    let kinds: Vec<Alter> = (0..columns.len())
+        .map(Alter::Cell)
+        .chain([Alter::Property, Alter::Gone])
+        .collect();
+    let row = ((vec![true; columns.len()], true), Later::Stays);
+    Life {
+        types: vec![OwnType {
+            columns,
+            rows: vec![row; kinds.len() + 1],
+        }],
+        altered: (kinds.into_iter().chain([Alter::TooMany]))
+            .enumerate()
+            .collect(),
+        database: Database::Kept,
+        foreign: Foreign::NoRow,
     }
 }
 
@@ -1344,6 +1559,11 @@ fn each_start_shows_the_typed_rows_of_the_document() {
     for foreign in Foreign::ALL {
         runtime.block_on(check_life(a_row_made_again_with_less(foreign)));
     }
+    runtime.block_on(check_life(each_kind_of_alteration()));
+    runtime.block_on(check_life(Life {
+        altered: Vec::new(),
+        ..each_kind_of_alteration()
+    }));
     let result = proptest::test_runner::TestRunner::new(config).run(&life(), |life| {
         runtime.block_on(check_life(life));
         Ok(())

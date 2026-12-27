@@ -2028,6 +2028,10 @@ impl LoroProjection {
             .save_all()
             .await
             .context("save the Loro document before the database shows its typed rows")?;
+        #[cfg(feature = "crash-injection")]
+        if holon_filesystem::crash_injection::fires("typed_rows_saved") {
+            std::process::abort();
+        }
         let mut failed = Vec::new();
         for (entity, rows) in rows {
             if !sink.has_table(&entity).await? {
