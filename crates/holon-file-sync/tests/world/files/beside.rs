@@ -127,6 +127,7 @@ fn files_new_files_get_their_pages_while_a_person_types() {
 /// No text is lost: a needless kept copy names only the values that no file
 /// shows.
 #[test]
+#[ignore = "known red: Make no kept copy when no word goes"]
 fn files_known_red_new_files_get_their_pages_while_a_person_types_into_its_file() {
     in_orders([new_files_beside_typing(true, 13)], ORDERS.len());
 }

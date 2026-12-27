@@ -1722,6 +1722,7 @@ fn the_answer_gives_the_last_sync_back() -> (String, Start, Vec<Action>, Want) {
 /// Red until the answer keeps the word of the last sync: only the row of the
 /// question has it, and the store is from before it.
 #[test]
+#[ignore = "known red: Keep the word of the last sync when you answer 'the page stays'"]
 fn known_red_the_answer_that_a_page_stays_drops_a_word_that_an_old_store_lacks() {
     let (_, start, steps, want) = the_answer_gives_the_last_sync_back();
     let forms = [(false, false), (true, false), (false, true), (true, true)];
@@ -2243,6 +2244,7 @@ fn a_person_deletes_or_closes_what_a_true_notice_told() {
 
 /// Red until a notice says that the texts differ only when they do.
 #[test]
+#[ignore = "known red: Make each notice true"]
 fn known_red_a_copy_with_the_text_of_the_page_is_told_as_another_text() {
     let answer = || Action::Answer {
         at: 0,

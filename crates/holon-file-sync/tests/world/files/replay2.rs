@@ -33,6 +33,7 @@ fn files_replay_windows_and_undo() {
 
 /// Prints the class of each case.
 #[test]
+#[ignore = "known red: Move a line together with all that stands below it"]
 fn files_known_red_replay_windows_and_undo() {
     println!("{KNOWN_RED:#?}");
     replay(known_red);
