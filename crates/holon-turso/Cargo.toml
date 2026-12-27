@@ -48,6 +48,9 @@ tokio = { workspace = true, default-features = false, features = ["sync", "macro
 wasm-bindgen-futures = "0.4"
 web-time = "1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [features]
 # Opens `DbHandle::execute_unguarded` so a test can still drive the engine
 # defects the write guards exist for. Never enable outside tests: it is the one

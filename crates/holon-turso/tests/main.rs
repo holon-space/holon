@@ -35,6 +35,7 @@ mod matview_point_read_index;
 mod matview_version_skew_boot;
 mod missing_deps_error_stays_typed;
 mod navigation_schema_errors;
+mod next_file_holds_every_row;
 mod no_told_write_goes_with_a_failed_rollback;
 mod non_finite_float_read;
 mod previous_engine_database_boots;

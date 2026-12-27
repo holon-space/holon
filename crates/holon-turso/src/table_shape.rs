@@ -167,6 +167,19 @@ impl DeclaredTable {
             columns: self.columns.iter().map(|c| c.shape.clone()).collect(),
         }
     }
+
+    /// Adds `added`, a column of this declaration, to the stored table.
+    pub(crate) fn add_column_sql(&self, added: &ColumnShape) -> String {
+        let column = self
+            .columns
+            .iter()
+            .find(|c| c.shape.name == added.name)
+            .expect("an added column comes from the declaration");
+        format!(
+            "ALTER TABLE \"{}\" ADD COLUMN {}",
+            self.table, column.definition
+        )
+    }
 }
 
 /// A table's columns, declared or stored.
@@ -391,17 +404,8 @@ pub async fn reconcile_table(db_handle: &DbHandle, create_sql: &str) -> Result<T
             })?;
     }
     for added in &diff.added {
-        let column = declared
-            .columns
-            .iter()
-            .find(|c| c.shape.name == added.name)
-            .expect("an added column comes from the declaration");
         db_handle
-            .execute_ddl(&format!(
-                "ALTER TABLE \"{}\" ADD COLUMN {}",
-                declared.table(),
-                column.definition
-            ))
+            .execute_ddl(&declared.add_column_sql(added))
             .await
             .map_err(|e| {
                 StorageError::SchemaError(format!(
@@ -466,7 +470,7 @@ fn code_words(statement: &str) -> impl Iterator<Item = &str> {
         .flat_map(str::split_whitespace)
 }
 
-fn is_create_table(statement: &str) -> bool {
+pub(crate) fn is_create_table(statement: &str) -> bool {
     let words: Vec<String> = code_words(statement)
         .take(2)
         .map(str::to_ascii_uppercase)

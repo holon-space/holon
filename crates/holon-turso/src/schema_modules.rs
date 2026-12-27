@@ -155,6 +155,46 @@ async fn ensure_block_raw(db_handle: &DbHandle) -> Result<Vec<TableChange>> {
     Ok(changes)
 }
 
+/// A junction table whose older declaration has a FOREIGN KEY on its target.
+struct TargetFkJunction {
+    table: &'static str,
+    target_fk_column: &'static str,
+    index_name: &'static str,
+    columns: &'static str,
+    create_sql: &'static str,
+}
+
+const TARGET_FK_JUNCTIONS: [TargetFkJunction; 2] = [
+    TargetFkJunction {
+        table: "block_requires",
+        target_fk_column: "required_id",
+        index_name: "idx_block_requires_required",
+        columns: "block_id, required_id",
+        create_sql: include_str!("../sql/schema/block_requires.sql"),
+    },
+    TargetFkJunction {
+        table: "advice_suppressed",
+        target_fk_column: "lesson_id",
+        index_name: "idx_advice_suppressed_lesson",
+        columns: "anchor_id, lesson_id",
+        create_sql: include_str!("../sql/schema/advice_suppressed.sql"),
+    },
+];
+
+/// The present CREATE TABLE of `table` when `ddl`, its stored declaration, has
+/// the FOREIGN KEY on the target. Comments of the present shape name the target
+/// column, but not the clause.
+pub(crate) fn declaration_without_target_fk(table: &str, ddl: &str) -> Option<&'static str> {
+    let junction = TARGET_FK_JUNCTIONS.iter().find(|j| j.table == table)?;
+    let clause = format!("FOREIGN KEY ({})", junction.target_fk_column);
+    let ddl = ddl.split_whitespace().collect::<Vec<_>>().join(" ");
+    ddl.contains(&clause).then(|| {
+        sql_statements(junction.create_sql)
+            .find(|statement| crate::table_shape::is_create_table(statement))
+            .expect("a junction's schema file creates its table")
+    })
+}
+
 /// Migrate one junction table off the pre-2026-07-22 shape that carried a
 /// FOREIGN KEY on its TARGET column, PRESERVING its rows.
 ///
@@ -173,11 +213,15 @@ async fn ensure_block_raw(db_handle: &DbHandle) -> Result<Vec<TableChange>> {
 /// A no-op on a current-shape database (one `sqlite_master` read).
 async fn migrate_junction_dropping_target_fk(
     db_handle: &DbHandle,
-    table: &str,
-    target_fk_column: &str,
-    index_name: &str,
-    columns: &str,
+    junction: &TargetFkJunction,
 ) -> Result<()> {
+    let TargetFkJunction {
+        table,
+        target_fk_column,
+        index_name,
+        columns,
+        create_sql,
+    } = *junction;
     let stored = db_handle
         .query_positional(
             &format!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{table}'"),
@@ -195,14 +239,7 @@ async fn migrate_junction_dropping_target_fk(
                     )));
                 }
             };
-            // The current shape names the target column only inside prose
-            // comments explaining why it is NOT constrained; the
-            // `FOREIGN KEY (<col>)` clause itself appears in the old shape
-            // alone.
-            ddl.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .contains(&format!("FOREIGN KEY ({target_fk_column})"))
+            declaration_without_target_fk(table, &ddl).is_some()
         }
     };
 
@@ -231,16 +268,6 @@ async fn migrate_junction_dropping_target_fk(
              this refuses to guess which is authoritative."
         )));
     }
-
-    let create_sql = match table {
-        "block_requires" => include_str!("../sql/schema/block_requires.sql"),
-        "advice_suppressed" => include_str!("../sql/schema/advice_suppressed.sql"),
-        other => {
-            return Err(StorageError::SchemaError(format!(
-                "migrate_junction_dropping_target_fk: no schema file bound for `{other}`"
-            )));
-        }
-    };
 
     if old_shape {
         tracing::warn!(
@@ -374,22 +401,9 @@ impl SchemaModule for BlockSchemaModule {
         // junction TARGET column. Until now the unconditional drop above
         // reshaped them by destroying them; with the drop gone this is the only
         // path that reshapes them, so it must migrate rather than assume.
-        migrate_junction_dropping_target_fk(
-            db_handle,
-            "block_requires",
-            "required_id",
-            "idx_block_requires_required",
-            "block_id, required_id",
-        )
-        .await?;
-        migrate_junction_dropping_target_fk(
-            db_handle,
-            "advice_suppressed",
-            "lesson_id",
-            "idx_advice_suppressed_lesson",
-            "anchor_id, lesson_id",
-        )
-        .await?;
+        for junction in &TARGET_FK_JUNCTIONS {
+            migrate_junction_dropping_target_fk(db_handle, junction).await?;
+        }
 
         changes.extend(
             ensure_schema_sql(db_handle, include_str!("../sql/schema/block_requires.sql")).await?,
@@ -684,6 +698,22 @@ pub fn fixed_views() -> Vec<FixedView> {
         &[],
     );
     views
+}
+
+/// The schema files of the tables the [`fixed_views`] read.
+#[cfg(target_family = "unix")]
+pub(crate) fn fixed_view_tables_sql() -> impl Iterator<Item = &'static str> {
+    [
+        block_raw_schema_sql(),
+        include_str!("../sql/schema/block_requires.sql"),
+        include_str!("../sql/schema/block_tags.sql"),
+        include_str!("../sql/schema/advice_suppressed.sql"),
+        include_str!("../sql/schema/block_contributes_to.sql"),
+        include_str!("../sql/schema/block_links.sql"),
+        include_str!("../sql/schema/navigation.sql"),
+        include_str!("../sql/schema/history.sql"),
+    ]
+    .into_iter()
 }
 
 /// Brings the stored views of `module` to their [`fixed_views`] text.

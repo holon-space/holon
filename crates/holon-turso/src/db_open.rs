@@ -41,6 +41,9 @@ use crate::durable_state::TursoDurableState;
 use crate::scalar_fns;
 use crate::scalar_fns::ScalarFn;
 
+#[cfg(target_family = "unix")]
+pub mod next_file;
+
 /// What an open did to the database files, in the order it did it. Empty when
 /// it kept them as they were.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -949,18 +952,20 @@ fn rebuild(path: &str, fns: &[ScalarFn]) -> Step<Rebuilt> {
     let kept = kept
         .into_iter()
         .map(|table| {
-            let sql = format!("SELECT count(*) FROM \"{table}\"");
-            match rows(&conn, &sql)?.as_slice() {
-                [row] => match row.as_slice() {
-                    [Value::Numeric(turso_core::Numeric::Integer(n))] => Ok((table, *n as u64)),
-                    other => Err(invalid(format!("{sql} gave {other:?}"))),
-                },
-                other => Err(invalid(format!("{sql} gave {other:?}"))),
-            }
+            let kept = count(&conn, &table)?;
+            Ok((table, kept))
         })
         .collect::<Step<Vec<_>>>()?;
     drop(conn);
     Ok(Rebuilt { db, kept, cleared })
+}
+
+fn count(conn: &Arc<Connection>, table: &str) -> Step<u64> {
+    let sql = format!("SELECT count(*) FROM \"{table}\"");
+    match rows(conn, &sql)?.concat().as_slice() {
+        [Value::Numeric(turso_core::Numeric::Integer(n))] => Ok(*n as u64),
+        other => Err(invalid(format!("{sql} gave {other:?}"))),
+    }
 }
 
 /// The tables of the schema, without the engine's own.
