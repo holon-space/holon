@@ -1445,11 +1445,9 @@ fn half_copied(owner: &Device, joiner: &Device) -> (Link, JoinHandle<anyhow::Res
     let document = owner.document().with_read(|d| Ok(d.export(all)?.len()));
     let half = document.expect("the owner's document") / 2;
     let (invite, link) = owner.run(held_invite(&owner.side));
-    let join = joiner.run(async {
-        let join = joiner.side.join(&invite);
-        link.carry(half).await;
-        join
-    });
+    let _in_runtime = joiner.runtime.enter();
+    let join = joiner.side.join(&invite);
+    joiner.run(link.carry(half));
     assert_eq!(joiner.side.copies().len(), 1, "no copy runs");
     assert!(!joiner.side.ready() && !join.is_finished(), "not held");
     (link, join)
