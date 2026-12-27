@@ -1583,14 +1583,43 @@ impl SqlOperationProvider {
 
     /// Build SQL for an update operation without executing.
     /// Returns None if there are no fields to update.
-    ///
-    /// Async because it reads the existing row to merge `properties` JSON and
-    /// to run the per-column diff guard that suppresses no-op UPDATEs.
     async fn prepare_update(&self, params: &StorageEntity) -> Result<Option<PreparedOp>> {
-        let id = params
+        let id = Self::updated_id(params);
+        let sql = format!(
+            "SELECT * FROM {} WHERE id = '{}'",
+            self.table_name,
+            id.replace('\'', "''")
+        );
+        let held = self
+            .read(&sql, HashMap::new())
+            .await
+            .map_err(|e| format!("prepare_update: reading {id}: {e}"))?
+            .pop();
+        self.prepare_update_of(params, held.as_ref())
+    }
+
+    fn updated_id(params: &StorageEntity) -> &str {
+        params
             .get("id")
             .and_then(|v| v.as_string())
-            .expect("SqlOperationProvider::prepare_update: missing 'id' parameter");
+            .expect("SqlOperationProvider::prepare_update: missing 'id' parameter")
+    }
+
+    /// Whether an `update` with `params` writes anything over `held`, the whole
+    /// stored row.
+    pub fn update_changes(&self, params: &StorageEntity, held: &StorageEntity) -> Result<bool> {
+        Ok(self.prepare_update_of(params, Some(held))?.is_some())
+    }
+
+    /// [`Self::prepare_update`] over the stored row, which it merges
+    /// `properties` with and compares each column with, so that an update that
+    /// changes nothing is no statement.
+    fn prepare_update_of(
+        &self,
+        params: &StorageEntity,
+        held: Option<&StorageEntity>,
+    ) -> Result<Option<PreparedOp>> {
+        let id = Self::updated_id(params);
 
         // Phase 2 authority flip: ALL `_expected_*` watermark guards are
         // gone. `SqlBlockOperations::set_field` routes block field writes
@@ -1607,7 +1636,7 @@ impl SqlOperationProvider {
             None if self.entity_name == holon_api::schema::block::RELATION
                 && params.contains_key("content") =>
             {
-                self.read_field_old_value(id, "content_type").await?
+                (held.and_then(|row| row.get("content_type")).cloned()).unwrap_or(Value::Null)
             }
             None => Value::Null,
         };
@@ -1651,30 +1680,17 @@ impl SqlOperationProvider {
             .collect();
 
         if !extra_props.is_empty() {
-            // Read existing properties from DB and merge in Rust, then write
-            // the full JSON string back. Turso IVM can't track json_set()
-            // changes — it fires CDC with the OLD column value. Full
-            // replacement ensures IVM sees the actual new value.
-            let select_props_sql = format!(
-                "SELECT properties, property_kinds FROM {} WHERE id = '{}'",
-                self.table_name,
-                id.replace('\'', "''")
-            );
-            let rows = self
-                .read(&select_props_sql, HashMap::new())
-                .await
-                .map_err(|e| {
-                    format!("prepare_update: read existing properties for {}: {}", id, e)
-                })?;
-            let existing_row = rows.into_iter().next();
+            // Merge with the stored properties in Rust, then write the full
+            // JSON string back. Turso IVM can't track json_set() changes — it
+            // fires CDC with the OLD column value. Full replacement ensures IVM
+            // sees the actual new value.
             // The kinds already on the row: an update names only the keys it
             // touches, so the untouched keys keep the kinds they were stored
             // with.
-            let held_kinds = PropertyKinds::parse_column(
-                existing_row.as_ref().and_then(|r| r.get("property_kinds")),
-            )
-            .map_err(|e| format!("prepare_update: property_kinds for {}: {}", id, e))?;
-            let mut existing: serde_json::Map<String, serde_json::Value> = match &existing_row {
+            let held_kinds =
+                PropertyKinds::parse_column(held.and_then(|r| r.get("property_kinds")))
+                    .map_err(|e| format!("prepare_update: property_kinds for {}: {}", id, e))?;
+            let mut existing: serde_json::Map<String, serde_json::Value> = match held {
                 None => serde_json::Map::new(),
                 Some(row) => match row.get("properties").cloned() {
                     None | Some(Value::Null) => serde_json::Map::new(),
@@ -1733,9 +1749,9 @@ impl SqlOperationProvider {
             return Ok(None);
         }
 
-        // Rust per-column diff: read the OLD row once and drop pairs whose
-        // value hasn't changed. This replaces the SQL `IS NOT` chain which
-        // still fired an application-level Event even when 0 rows were touched.
+        // Rust per-column diff: drop pairs whose value hasn't changed. This
+        // replaces the SQL `IS NOT` chain which still fired an
+        // application-level Event even when 0 rows were touched.
         //
         // DIFF_GUARD_SKIP columns are regenerated on every write — the
         // timestamps to `now`, `_change_origin` to the calling span's trace
@@ -1746,31 +1762,14 @@ impl SqlOperationProvider {
         // would make EVERY update meaningful, since its value never repeats.
         const DIFF_GUARD_SKIP: &[&str] = &["updated_at", "created_at", "_change_origin"];
         if !update_pairs.is_empty() {
-            let col_names: Vec<String> = update_pairs
-                .iter()
-                .filter(|(k, _)| !DIFF_GUARD_SKIP.contains(&k.as_str()))
-                .map(|(k, _)| Self::quote_identifier(k))
-                .collect();
-            if !col_names.is_empty() {
-                let select_sql = format!(
-                    "SELECT {} FROM {} WHERE id = '{}'",
-                    col_names.join(", "),
-                    self.table_name,
-                    id.replace('\'', "''")
-                );
-                let rows = self
-                    .read(&select_sql, HashMap::new())
-                    .await
-                    .map_err(|e| format!("prepare_update: diff read for {}: {}", id, e))?;
-                if let Some(old_row) = rows.into_iter().next() {
-                    update_pairs.retain(|(k, new_sql_literal)| {
-                        if DIFF_GUARD_SKIP.contains(&k.as_str()) {
-                            return true; // keep timestamps — pruned later if nothing else changed
-                        }
-                        let old_val = old_row.get(k.as_str());
-                        !sql_literal_equals_value(k, new_sql_literal, old_val)
-                    });
-                }
+            if let Some(old_row) = held {
+                update_pairs.retain(|(k, new_sql_literal)| {
+                    if DIFF_GUARD_SKIP.contains(&k.as_str()) {
+                        return true; // keep timestamps — pruned later if nothing else changed
+                    }
+                    let old_val = old_row.get(k.as_str());
+                    !sql_literal_equals_value(k, new_sql_literal, old_val)
+                });
             }
             // After equality-dropping: if only skip-list columns remain AND
             // there are no edge-field changes, the operation is a no-op.

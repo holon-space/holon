@@ -1098,6 +1098,23 @@ pub trait TypedEntitySink: Send + Sync {
         entity: &EntityName,
         rows: Vec<(String, Option<StorageEntity>)>,
     ) -> anyhow::Result<Vec<String>>;
+
+    /// [`Self::project`] for all `rows` that the document has of `entity`: one
+    /// read of the table, and a write for each row that differs.
+    async fn fill(
+        &self,
+        entity: &EntityName,
+        rows: Vec<(String, Option<StorageEntity>)>,
+    ) -> anyhow::Result<Filled>;
+}
+
+/// What [`TypedEntitySink::fill`] leaves as it is.
+#[derive(Debug, Default)]
+pub struct Filled {
+    /// The ids of the rows that the table refuses.
+    pub refused: Vec<String>,
+    /// The ids that the table has and `rows` does not name.
+    pub unnamed: Vec<String>,
 }
 
 #[cfg(test)]

@@ -66,6 +66,7 @@ use crate::LoroDocument;
 use crate::LoroDocumentStore;
 use crate::loro_backend::SnapshotBlock;
 use crate::loro_document_store::DocScope;
+use crate::loro_entity_operations::Filled;
 use crate::loro_entity_operations::TypedReimport;
 
 /// Filename of the sidecar file that persists the sync watermark next to the
@@ -75,6 +76,15 @@ pub const SIDECAR_FILENAME: &str = "holon_tree.loro.sync";
 /// A file of the store folder: the types whose table still has the definition
 /// from before a join.
 pub const TYPED_ROWS_OWED: &str = "join-typed-rows-owed";
+
+/// How a pass over typed rows reads the tables.
+#[derive(Debug, Clone, Copy)]
+enum Read {
+    /// The named rows, one by one.
+    Rows,
+    /// Each table once. The pass names every row that the document has.
+    Tables,
+}
 
 /// What [`LoroProjection::rebuild_typed_rows`] found in the document.
 #[derive(Debug, Default)]
@@ -1912,7 +1922,7 @@ impl LoroProjection {
         if changed.is_empty() {
             return Ok(());
         }
-        let projected = match self.project_entity_rows(collab, &changed).await {
+        let projected = match self.project_entity_rows(collab, &changed, Read::Rows).await {
             Ok(left_out) if left_out.is_empty() => Ok(()),
             Ok(left_out) => {
                 tracing::warn!(
@@ -1941,7 +1951,8 @@ impl LoroProjection {
         let left_out = if of_the_type.is_empty() {
             Vec::new()
         } else {
-            self.project_entity_rows(&collab, &of_the_type).await?
+            self.project_entity_rows(&collab, &of_the_type, Read::Tables)
+                .await?
         };
         let held = (of_the_type.into_iter())
             .map(|(_, key)| format!("{}:{key}", entity.as_str()))
@@ -1987,11 +1998,12 @@ impl LoroProjection {
         let left_out = if held.is_empty() {
             Vec::new()
         } else {
-            self.project_entity_rows(&collab, &held).await?
+            self.project_entity_rows(&collab, &held, Read::Tables)
+                .await?
         };
         anyhow::ensure!(
             left_out.is_empty(),
-            "stored rows that the database does not show: {}",
+            "typed rows that the document and the database do not share: {}",
             left_out.join("; ")
         );
         let path = self.typed_rows_owed_path();
@@ -2003,11 +2015,13 @@ impl LoroProjection {
         }
     }
 
-    /// Lands the rows of `changed`; returns why the others are left out.
+    /// Lands the rows of `changed`; returns what differs after it: why a row is
+    /// left out, and with [`Read::Tables`] each row that only the table has.
     async fn project_entity_rows(
         &self,
         collab: &LoroDocument,
         changed: &std::collections::BTreeSet<(String, String)>,
+        read: Read,
     ) -> Result<Vec<String>> {
         let sink = self.entity_sink.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -2038,10 +2052,28 @@ impl LoroProjection {
                 left_out.push(format!("the type '{entity}' has no table in this session"));
                 continue;
             }
-            match sink.project(&entity, rows).await {
-                Ok(refused) => left_out.extend(
-                    (refused.iter()).map(|id| format!("the database refuses the row '{id}'")),
-                ),
+            let filled = match read {
+                Read::Rows => (sink.project(&entity, rows).await).map(|refused| Filled {
+                    refused,
+                    unnamed: Vec::new(),
+                }),
+                Read::Tables => sink.fill(&entity, rows).await,
+            };
+            match filled {
+                Ok(Filled { refused, unnamed }) => {
+                    left_out.extend(
+                        (refused.iter()).map(|id| format!("the database refuses the row '{id}'")),
+                    );
+                    let root = crate::loro_entity_operations::entity_root_name(&entity);
+                    let is_known = |id: &str| {
+                        let key = id.split_once(':').map_or(id, |(_, key)| key);
+                        changed.contains(&(root.clone(), key.to_string()))
+                    };
+                    // It can be the only copy of an entry, so it stays.
+                    left_out.extend((unnamed.iter()).filter(|id| !is_known(id)).map(|id| {
+                        format!("the row '{id}' is only in the database, no other device gets it")
+                    }));
+                }
                 Err(e) => failed.push(format!("typed entity '{entity}': {e:#}")),
             }
             #[cfg(feature = "crash-injection")]

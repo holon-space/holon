@@ -5,6 +5,7 @@
 //! nothing echoes it back.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -23,6 +24,7 @@ use holon_core::BatchOp;
 use holon_core::EventOrigin;
 use holon_core::OriginTaggedWrites;
 use holon_core::type_write_rule::WriteSchema;
+use holon_loro::loro_entity_operations::Filled;
 use holon_loro::loro_entity_operations::TypedEntitySink;
 use holon_profiles::TypeRegistry;
 use holon_turso::turso_adapter::TursoAdapter;
@@ -54,6 +56,72 @@ impl SqlTypedEntitySink {
             .all()
             .into_iter()
             .find(|t| &EntityName::new(t.name.as_str()) == entity)
+    }
+
+    fn declared(&self, entity: &EntityName) -> Result<TypeDefinition> {
+        self.type_of(entity)
+            .with_context(|| format!("no type is declared for the typed entity '{entity}'"))
+    }
+
+    /// Writes each of `rows` that differs from its row in `held`. Returns the
+    /// ids that the table refuses.
+    async fn write_differing(
+        &self,
+        entity: &EntityName,
+        type_def: &TypeDefinition,
+        rows: Vec<(String, Option<StorageEntity>)>,
+        held: &HashMap<String, StorageEntity>,
+    ) -> Result<Vec<String>> {
+        let provider =
+            SqlOperationProvider::for_type(self.db.clone(), type_def, self.clock.clone())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut writes = Vec::new();
+        for (id, row) in rows {
+            let (op, params) = match (row, held.get(&id)) {
+                (Some(mut fields), Some(held)) => {
+                    clear_absent(type_def, held, &mut fields)
+                        .with_context(|| format!("replacing the Turso row of '{id}'"))?;
+                    // A row that cannot be compared goes to the write, which
+                    // refuses that row alone.
+                    if let Ok(false) = provider.update_changes(&fields, held) {
+                        continue;
+                    }
+                    ("update", fields)
+                }
+                (Some(fields), None) => ("create", fields),
+                (None, Some(_)) => (
+                    "purge",
+                    StorageEntity::from([("id".into(), Value::String(id.clone()))]),
+                ),
+                (None, None) => continue,
+            };
+            writes.push((id, op, params));
+        }
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch = (writes.iter())
+            .map(|(_, op, params)| BatchOp::data(*op, params.clone()))
+            .collect();
+        let Err(e) = provider
+            .execute_batch_with_origin(entity, batch, EventOrigin::Loro)
+            .await
+        else {
+            return Ok(Vec::new());
+        };
+        tracing::warn!("[SqlTypedEntitySink] writing the rows of '{entity}' one by one: {e}");
+        let mut refused = Vec::new();
+        for (id, op, params) in writes {
+            let alone = vec![BatchOp::data(op, params)];
+            if let Err(e) = provider
+                .execute_batch_with_origin(entity, alone, EventOrigin::Loro)
+                .await
+            {
+                tracing::warn!("[SqlTypedEntitySink] the table refuses '{id}': {e}");
+                refused.push(id);
+            }
+        }
+        Ok(refused)
     }
 }
 
@@ -152,63 +220,46 @@ impl TypedEntitySink for SqlTypedEntitySink {
         entity: &EntityName,
         rows: Vec<(String, Option<StorageEntity>)>,
     ) -> Result<Vec<String>> {
-        let type_def = self
-            .type_of(entity)
-            .with_context(|| format!("no type is declared for the typed entity '{entity}'"))?;
-        let provider =
-            SqlOperationProvider::for_type(self.db.clone(), &type_def, self.clock.clone())
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let type_def = self.declared(entity)?;
         let held_sql = format!(
             "SELECT * FROM {} WHERE id = $id",
             TursoAdapter::raw_table_name(&type_def)
         );
-        let mut writes = Vec::with_capacity(rows.len());
-        for (id, row) in rows {
-            let held = self
-                .db
-                .query(
-                    &held_sql,
-                    HashMap::from([("id".to_string(), Value::String(id.clone()))]),
-                )
-                .await
+        let mut held = HashMap::new();
+        for (id, _) in &rows {
+            let named = HashMap::from([("id".to_string(), Value::String(id.clone()))]);
+            let row = (self.db.query(&held_sql, named).await)
                 .with_context(|| format!("reading the Turso row of '{id}'"))?
                 .pop();
-            let (op, params) = match (row, held) {
-                (Some(mut fields), Some(held)) => {
-                    clear_absent(&type_def, &held, &mut fields)
-                        .with_context(|| format!("replacing the Turso row of '{id}'"))?;
-                    ("update", fields)
-                }
-                (Some(fields), None) => ("create", fields),
-                (None, Some(_)) => (
-                    "purge",
-                    StorageEntity::from([("id".into(), Value::String(id.clone()))]),
-                ),
-                (None, None) => continue,
-            };
-            writes.push((id, op, params));
+            held.extend(row.map(|row| (id.clone(), row)));
         }
-        let batch = (writes.iter())
-            .map(|(_, op, params)| BatchOp::data(*op, params.clone()))
-            .collect();
-        let Err(e) = provider
-            .execute_batch_with_origin(entity, batch, EventOrigin::Loro)
+        self.write_differing(entity, &type_def, rows, &held).await
+    }
+
+    async fn fill(
+        &self,
+        entity: &EntityName,
+        rows: Vec<(String, Option<StorageEntity>)>,
+    ) -> Result<Filled> {
+        let type_def = self.declared(entity)?;
+        let table = TursoAdapter::raw_table_name(&type_def);
+        let stored = (self.db)
+            .query(&format!("SELECT * FROM {table}"), HashMap::new())
             .await
-        else {
-            return Ok(Vec::new());
-        };
-        tracing::warn!("[SqlTypedEntitySink] writing the rows of '{entity}' one by one: {e}");
-        let mut refused = Vec::new();
-        for (id, op, params) in writes {
-            let alone = vec![BatchOp::data(op, params)];
-            if let Err(e) = provider
-                .execute_batch_with_origin(entity, alone, EventOrigin::Loro)
-                .await
-            {
-                tracing::warn!("[SqlTypedEntitySink] the table refuses '{id}': {e}");
-                refused.push(id);
-            }
+            .with_context(|| format!("reading the Turso rows of '{entity}'"))?;
+        let mut held = HashMap::with_capacity(stored.len());
+        for row in stored {
+            let id = row.get("id").and_then(|id| id.as_string());
+            let id = id.with_context(|| format!("a row of {table} has no id"))?;
+            held.insert(id.to_string(), row);
         }
-        Ok(refused)
+        let named: HashSet<&String> = rows.iter().map(|(id, _)| id).collect();
+        let unnamed = (held.keys())
+            // The document is no authority over what an integration mirrors.
+            .filter(|id| type_def.owning_integration().is_none() && !named.contains(id))
+            .cloned()
+            .collect();
+        let refused = self.write_differing(entity, &type_def, rows, &held).await?;
+        Ok(Filled { refused, unnamed })
     }
 }
