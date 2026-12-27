@@ -279,9 +279,9 @@ def cli(check, paths):
 
 
 STUB_BODY = {
-    ".py": "#!/usr/bin/env python3\nimport json, os, sys\nstart = ' '.join([{rel!r}, *sys.argv[1:]])\nopen(os.environ['RAN'], 'a').write(start + '\\n')\nprint({own!r} if sys.argv[1:] == ['--self-check'] else {last!r})\n"
-           "sys.exit(json.loads(os.environ['RED']).get(start, 0))\n",
-    ".sh": "#!/bin/sh\nstart=\"{rel}${{*:+ $*}}\"\necho \"$start\" >>\"$RAN\"\necho {quoted}\ncase $RED in *'\"'\"$start\"'\": '*) exit 3 ;; esac\n",
+    ".py": "#!/usr/bin/env python3\nimport json, os, sys\nstart = ' '.join([{rel!r}, *sys.argv[1:]])\nopen({ran!r}, 'a').write(start + '\\n')\nprint({own!r} if sys.argv[1:] == ['--self-check'] else {last!r})\n"
+           "sys.exit(json.load(open({red!r})).get(start, 0))\n",
+    ".sh": "#!/bin/sh\nstart=\"{rel}${{*:+ $*}}\"\necho \"$start\" >>'{ran}'\necho {quoted}\ncase $(cat '{red}') in *'\"'\"$start\"'\": '*) exit 3 ;; esac\n",
 }
 LIVE_SCRIPTS = ("scripts/lane-check-map.py", "scripts/select-tests.py", "scripts/jj_read.py", "scripts/side-by-side.sh",
                 "scripts/side-by-side.py")
@@ -292,10 +292,10 @@ DATA_FILES = [HOME_BY, BOOT_FAULT, CORPUS, REGISTRY, "Cargo.toml", "crates/a/src
 
 class ScratchRepo:
     """A jj repo with this tree's justfile, specs, lane-check-map.py and select-tests.py. Every other script is a stub
-    that records its start and exits RED_EXIT when the case makes it red; `cargo`, `uv` and the other recipes are stubs too."""
+    that records its start and exits RED_EXIT when the case makes it red, both by files, because the runner gives a check few variables; `cargo`, `uv` and the other recipes are stubs too."""
 
     def __init__(self, root):
-        self.repo, self.bin, self.ran = root / "repo", root / "bin", root / "ran"
+        self.repo, self.bin, self.ran, self.red = root / "repo", root / "bin", root / "ran", root / "red"
         # The gate's recording shim runs the next `just` on PATH: below, that is this repo's own one, which would run the shim again.
         self.just = shutil.which("just", path=os.pathsep.join(
             d for d in os.environ["PATH"].split(os.pathsep) if Path(d).resolve() != REPO / "scripts/shims"))
@@ -306,7 +306,7 @@ class ScratchRepo:
         for path in scripts:
             rel = path.relative_to(REPO).as_posix()
             text = path.read_text() if rel in LIVE_SCRIPTS else STUB_BODY[path.suffix].format(
-                rel=rel, last=green_line(rel), own=green_line(rel, True), quoted=shlex.quote(green_line(rel)))
+                rel=rel, ran=str(self.ran), red=str(self.red), last=green_line(rel), own=green_line(rel, True), quoted=shlex.quote(green_line(rel)))
             self.write(rel, text, 0o755)
         for rel in DATA_FILES:
             self.write(rel, f"{rel}\n" * 8)
@@ -317,7 +317,7 @@ class ScratchRepo:
         self.tool("uv", 'while [ "$1" != python ]; do shift; done\nshift\nexec python3 "$@"')
         last = " ".join(f"{recipe}) echo {shlex.quote(line)} ;;" for recipe, (_, line) in CALLED.items())
         self.tool("just", f'case $1 in cargo-free-checks|lane-checks|--show) exec "{self.just}" "$@" ;; esac\n'
-                  'echo "just $*" >>"$RAN"\n'
+                  f"""echo "just $*" >>'{self.ran}'\nRED=$(cat '{self.red}')\n"""
                   """case $RED in *'"quiet '"$1"'": '*) exit 0 ;; *'"just '"$1"'": '*) rc=3 ;; *) rc=0 ;; esac\n"""
                   f'case $1 in {last} *) ;; esac\nexit $rc')
         self.jj("git", "init", ".")
@@ -361,8 +361,9 @@ class ScratchRepo:
     def run(self, *argv, red=()):
         """(exit code, output lines, the scripts that started) of a command in the repo."""
         self.ran.write_text("")
+        self.red.write_text(json.dumps({r: RED_EXIT for r in red}))
         child = {k: v for k, v in os.environ.items() if not k.startswith(("MODEL_CHECK_", "HOLON_JUST_", "LANE_REPO"))}
-        child |= {"PATH": f"{self.bin}:{child['PATH']}", "RAN": str(self.ran), "RED": json.dumps({r: RED_EXIT for r in red})}
+        child |= {"PATH": f"{self.bin}:{child['PATH']}", "RAN": str(self.ran)}
         r = subprocess.run(argv, cwd=self.repo, env=child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         return r.returncode, r.stdout.splitlines(), self.ran.read_text().splitlines()
 
@@ -395,8 +396,11 @@ MAP_FILES = ["justfile", MAP, "scripts/test-lane-check-map.py", "scripts/fixture
 ASKED = "the map was asked"
 SKIPS_ALL = f"""#!/usr/bin/env python3
 import os, sys
-open(os.environ["RAN"], "a").write("{ASKED}\\n")
-print(sys.argv[1], "skipped: diff touches none of a")
+ENTRIES = {{}}
+environment = lambda entry, variables: dict(variables)
+if __name__ == "__main__":
+    open(os.environ["RAN"], "a").write("{ASKED}\\n")
+    print(sys.argv[1], "skipped: diff touches none of a")
 """
 
 
