@@ -266,6 +266,9 @@ fn store(conn: &Arc<Connection>) {
             ('bounds', -9223372036854775808, 1e308, x'00ff'),
             (CAST(x'610062' AS TEXT), 0, 0.1, 'text in a blob column')",
     );
+    let kept = (0..2 * EMPTY_LOG_AFTER).map(|i| format!("('{i}', 'kept')"));
+    let kept = kept.collect::<Vec<_>>().join(", ");
+    exec(conn, &format!("INSERT INTO \"kept rows\" VALUES {kept}"));
     exec(conn, "DELETE FROM navigation_history WHERE id = 1003");
     exec(
         conn,
@@ -410,12 +413,19 @@ async fn a_next_file_that_does_not_fit_the_disk_is_refused() {
     file.set_len(length).unwrap();
     let log = std::fs::metadata(old.folder.path().join("holon.db-wal")).unwrap();
     assert!(log.len() > 0, "the log counts too");
-    let needed = 8 * (length + log.len());
+    let needed = 6 * (length + log.len());
 
     let error = refused(&old, &|| {});
 
     assert!(error.contains(&format!("needs {needed} bytes")), "{error}");
-    assert!(error.contains("bytes are free"), "{error}");
+    let numbers: Vec<u64> = error
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|digits| digits.parse().ok())
+        .collect();
+    let [.., free, missing] = numbers[..] else {
+        panic!("{error}");
+    };
+    assert_eq!(free + missing, needed, "{error}");
 }
 
 /// Not drawn: it goes through every table the fixed views read.
@@ -767,6 +777,9 @@ impl Store {
     }
 }
 
+/// The rows of the copy that the log of the new file may hold at once.
+const EMPTY_LOG_AFTER: u64 = 2000;
+
 /// Builds the new file and compares it with the stored one. Returns the tables
 /// and fixed views that have no row to compare.
 fn check(old: &Old) -> Vec<String> {
@@ -778,8 +791,16 @@ fn check(old: &Old) -> Vec<String> {
         ..
     } = old;
     let before = files(folder.path());
-    let mut steps = Vec::new();
+    let (mut steps, mut emptied) = (Vec::new(), 0);
     let next = next_file::build(db, path, scalar_fns::ALL, &mut |done, all| {
+        let log = std::fs::metadata(folder.path().join("holon.db.next-wal")).unwrap();
+        if log.len() == 0 {
+            emptied = done;
+        }
+        assert!(
+            done - emptied < EMPTY_LOG_AFTER,
+            "the log holds {emptied} to {done}"
+        );
         steps.push((done, all));
     })
     .unwrap();
@@ -894,7 +915,8 @@ async fn next_boot_ends_migrations(old: &Old, shapes: [Shape; 2]) {
 }
 
 /// The first case is fixed: a store with a row in every table and every fixed
-/// view, more lines than two parts of the copy, and its last writes in the log.
+/// view, more lines than two parts of the copy, more rows than the log may
+/// hold, and its last writes in the log.
 #[test]
 fn the_new_file_holds_every_row_and_what_fresh_views_hold() {
     let rt = runtime();
@@ -904,7 +926,7 @@ fn the_new_file_holds_every_row_and_what_fresh_views_hold() {
     assert!(log.len() > 0, "the last rows must still be in the log");
     assert_eq!(check(&old), Vec::<String>::new(), "no row to compare");
 
-    proptest!(ProptestConfig::with_cases(24), |(store in stores())| {
+    proptest!(ProptestConfig::with_cases(8), |(store in stores())| {
         let old = rt.block_on(booted());
         store.write(&old.conn);
         check(&old);

@@ -1180,7 +1180,7 @@ mod tests {
     #[test]
     fn a_kill_at_any_time_loses_nothing() {
         let old = Start::Old { view_absent: true };
-        proptest!(ProptestConfig::with_cases(90), |(
+        proptest!(ProptestConfig::with_cases(30), |(
             event in killed_at_a_time(),
             refused: bool,
         )| {

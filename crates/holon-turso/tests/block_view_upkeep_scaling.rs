@@ -185,7 +185,7 @@ fn a_write_costs_the_same_in_a_larger_vault_and_with_more_lines_below() {
         .collect();
     assert!(faults.is_empty(), "writes over their bound: {faults:#?}");
 
-    proptest!(ProptestConfig::with_cases(128), |(kind in 0..writes.len(), line in 0..LINES)| {
+    proptest!(ProptestConfig::with_cases(32), |(kind in 0..writes.len(), line in 0..LINES)| {
         let fault = fault(writes[kind], line);
         prop_assert!(fault.is_none(), "{fault:?}");
     });

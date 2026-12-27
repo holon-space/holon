@@ -21,6 +21,11 @@ use crate::table_shape::ShapeDiff;
 /// up to date over all its rows.
 const PART: usize = 200;
 
+/// Rows after which the log is emptied into the new file. In one transaction
+/// the log grows to several times the file; emptied after each part, the copy
+/// takes twice as long.
+const EMPTY_LOG_AFTER: u64 = 2000;
+
 /// The engine's record of the ids AUTOINCREMENT has given.
 const SEQUENCE: &str = "sqlite_sequence";
 
@@ -46,10 +51,8 @@ pub fn build(
 }
 
 /// The most the new file and its log take together, as a multiple of the stored
-/// file: all rows and views go through the log in one transaction.
-// shortcut: the multiple grows with the store (5.4 at 16,000 lines), copy in
-// several transactions when stores pass 60,000.
-const PEAK: u64 = 8;
+/// file and its log.
+const PEAK: u64 = 6;
 
 fn enough_space(db_path: &Path) -> Step<()> {
     let mut needed = 0;
@@ -73,8 +76,10 @@ fn enough_space(db_path: &Path) -> Step<()> {
     let free = disk.f_bavail * disk.f_frsize;
     if free < needed {
         return Err(invalid(format!(
-            "a new database file needs {needed} bytes in {}, and {free} bytes are free",
-            folder.display()
+            "a new database file needs {needed} bytes in {}; {free} bytes are free and {} are \
+             missing",
+            folder.display(),
+            needed - free
         )));
     }
     Ok(())
@@ -91,6 +96,8 @@ fn fill(
     let new = connect(&db)?;
     let run = |sql: &str| new.execute(sql).map_err(engine(sql));
     run("PRAGMA foreign_keys = OFF")?;
+    // Nothing reads this file before the swap has synced it.
+    run("PRAGMA synchronous = OFF")?;
 
     let mut tables = user_tables(&old)?;
     tables.retain(|table| table != FN_SET_TABLE);
@@ -116,20 +123,27 @@ fn fill(
                 run(&index)?;
             }
         }
-        let mut done = 0;
-        for table in &copied {
-            if table == SEQUENCE {
-                // The copied rows have written their own ids here.
-                run(&format!("DELETE FROM {SEQUENCE}"))?;
-            }
-            copy_rows(&old, &new, table, &mut |rows| {
-                done += rows;
-                progress(done, all);
-            })?;
-        }
-        write_signature(&new, fns)
+        Ok(())
     })?;
-    rows(&new, "PRAGMA wal_checkpoint(TRUNCATE)")?;
+    let empty_log = || rows(&new, "PRAGMA wal_checkpoint(TRUNCATE)");
+    let (mut done, mut emptied) = (0, 0);
+    for table in &copied {
+        if table == SEQUENCE {
+            // The copied rows have written their own ids here.
+            run(&format!("DELETE FROM {SEQUENCE}"))?;
+        }
+        copy_rows(&old, &new, table, &mut |rows| {
+            done += rows;
+            if done - emptied >= EMPTY_LOG_AFTER {
+                empty_log()?;
+                emptied = done;
+            }
+            progress(done, all);
+            Ok(())
+        })?;
+    }
+    in_write_tx(&new, || write_signature(&new, fns))?;
+    empty_log()?;
 
     for table in &copied {
         let columns = columns(&old, table)?;
@@ -216,7 +230,7 @@ fn copy_rows(
     old: &Arc<Connection>,
     new: &Arc<Connection>,
     table: &str,
-    copied: &mut dyn FnMut(u64),
+    copied: &mut dyn FnMut(u64) -> Step<()>,
 ) -> Step<()> {
     let columns = columns(old, table)?;
     let list = columns.join(", ");
@@ -249,7 +263,7 @@ fn copy_rows(
         }
         stmt.run_ignore_rows()
             .map_err(engine(format!("copy {table}")))?;
-        copied(full as u64);
+        copied(full as u64)?;
         if full < PART {
             return Ok(());
         }
