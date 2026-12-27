@@ -2,7 +2,7 @@
 //!
 //! Each core schema group is represented as a phantom-typed `DbReady<R>` marker
 //! registered as an async DI provider. Dependencies between schemas (e.g.,
-//! `block_with_path` depends on `block`) are expressed via `with_dependency`
+//! `journal_day_pages` depends on `block`) are expressed via `with_dependency`
 //! hints, letting FluxDI's `resolve_all_eager()` determine the correct
 //! topological order and maximize parallelism.
 //!
@@ -86,7 +86,7 @@ impl DbResource for CoreTables {}
 pub struct BlockMatviewView;
 impl DbResource for BlockMatviewView {}
 
-/// `block_with_path` materialized view (depends on the `block` matview).
+/// `block_with_path` materialized view (reads `block_raw`).
 pub struct BlockHierarchyView;
 impl DbResource for BlockHierarchyView {}
 
@@ -220,8 +220,9 @@ pub fn register_schema_providers(injector: &Injector) {
         .with_dependency::<DbReady<BlockTables>>(),
     );
 
-    // -- BlockHierarchyView (block_with_path: FROM block — chained on the
-    // matview) --
+    // -- BlockHierarchyView (block_with_path: FROM block_raw). It waits for the
+    // `block` matview: in a store where it still stands over `block`, a rebuild
+    // of `block` drops it. --
     injector.provide::<DbReady<BlockHierarchyView>>(
         Provider::root_async(|inj| async move {
             let _bm = inj.resolve_async::<DbReady<BlockMatviewView>>().await;

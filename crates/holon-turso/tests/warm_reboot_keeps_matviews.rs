@@ -56,20 +56,55 @@ impl Visit for LatencyFields {
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 }
 
+/// The object of the DDL statement whose end this event tells.
+fn ddl_target(event: &tracing::Event<'_>) -> Option<String> {
+    if event.metadata().target() != "holon_latency"
+        || std::thread::current().name() != Some(OWN_WORKERS)
+    {
+        return None;
+    }
+    let mut fields = LatencyFields::default();
+    event.record(&mut fields);
+    (fields.stage.as_deref() == Some("matview_ddl"))
+        .then(|| fields.view.expect("matview_ddl event names its object"))
+}
+
 impl<S: tracing::Subscriber> Layer<S> for DdlTargets {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        if event.metadata().target() != "holon_latency"
-            || std::thread::current().name() != Some(OWN_WORKERS)
-        {
-            return;
+        if let Some(target) = ddl_target(event) {
+            self.0.lock().unwrap().push(target);
         }
-        let mut fields = LatencyFields::default();
-        event.record(&mut fields);
-        if fields.stage.as_deref() == Some("matview_ddl") {
-            self.0
-                .lock()
-                .unwrap()
-                .push(fields.view.expect("matview_ddl event names its object"));
+    }
+}
+
+/// Name and bytes of each file of a database.
+type Files = Vec<(std::ffi::OsString, Vec<u8>)>;
+
+/// The files of the database in `dir` after each DDL statement that changed
+/// them: what a process killed there leaves behind.
+#[derive(Clone)]
+struct Stops {
+    dir: std::path::PathBuf,
+    places: Arc<Mutex<Vec<(String, Files)>>>,
+}
+
+impl<S: tracing::Subscriber> Layer<S> for Stops {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let Some(target) = ddl_target(event) else {
+            return;
+        };
+        let mut files: Files = std::fs::read_dir(&self.dir)
+            .expect("read the database folder")
+            .map(|entry| {
+                let entry = entry.expect("entry of the database folder");
+                let bytes = std::fs::read(entry.path()).expect("read a database file");
+                (entry.file_name(), bytes)
+            })
+            .collect();
+        files.sort();
+        let mut places = self.places.lock().unwrap();
+        if places.last().is_none_or(|(_, last)| *last != files) {
+            places.push((target, files));
         }
     }
 }
@@ -229,6 +264,178 @@ fn warm_reboot_rebuilds_no_matview_and_a_changed_base_rebuilds_its_dependents() 
         .block_on(warm_reboot_on_own_workers());
 }
 
+/// The definition of `block` that joins every list in one view, and
+/// `block_with_path` over it, as the stores of earlier releases hold them.
+async fn plant_views_of_the_wide_block(handle: &DbHandle) {
+    let fields = BlockSchemaModule.edge_fields();
+    let columns: Vec<String> = holon_api::schema::BLOCK
+        .columns()
+        .iter()
+        .map(|c| format!("b.{c}"))
+        .chain(fields.iter().map(|d| {
+            let agg = format!("{}_agg", d.join_table);
+            format!("COALESCE({agg}.vals, '[]') AS {}", d.field.column())
+        }))
+        .collect();
+    let joins: String = fields
+        .iter()
+        .map(|d| {
+            format!(
+                " LEFT OUTER JOIN {0}_agg ON {0}_agg.source_id = b.id",
+                d.join_table
+            )
+        })
+        .collect();
+    let wide = format!(
+        "SELECT {} FROM block_raw b{joins} WHERE b.id != 'sentinel:no_parent'",
+        columns.join(", ")
+    );
+    reconcile_named_view(handle, "block", &wide)
+        .await
+        .expect("plant the wide block");
+    // From the last to the first: each stands over the one before.
+    for d in fields.iter().rev() {
+        handle
+            .execute_ddl(&format!("DROP VIEW block_ids_{}", d.field.column()))
+            .await
+            .expect("drop a view of the lists");
+    }
+    handle
+        .execute_ddl("DROP VIEW block_ids")
+        .await
+        .expect("drop the view of the ids");
+    let over_block =
+        include_str!("../sql/schema/blocks_with_paths.sql").replace("FROM block_raw", "FROM block");
+    for (view, select) in [
+        ("block_with_path", over_block.as_str()),
+        (
+            "journal_day_pages",
+            include_str!("../sql/schema/journal_day_pages_matview.sql"),
+        ),
+    ] {
+        reconcile_named_view(handle, view, select)
+            .await
+            .unwrap_or_else(|e| panic!("plant {view} over the wide block: {e}"));
+    }
+}
+
+/// Every view and index with its SQL, and the rows of the lines and of the
+/// views over them.
+async fn store(handle: &DbHandle) -> Vec<(String, Vec<String>)> {
+    let mut held = Vec::new();
+    for sql in [
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('view', 'index') ORDER BY name",
+        "SELECT * FROM block_raw ORDER BY id",
+        "SELECT * FROM block ORDER BY id",
+        "SELECT * FROM block_with_path ORDER BY id",
+        "SELECT * FROM journal_day_pages ORDER BY id",
+    ] {
+        let rows = handle
+            .query(sql, HashMap::new())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .into_iter()
+            .map(|row| {
+                let row: std::collections::BTreeMap<_, _> = row.into_iter().collect();
+                format!("{row:?}")
+            })
+            .collect();
+        held.push((sql.to_string(), rows));
+    }
+    held
+}
+
+/// Not drawn: every place at which the upgrade can stop between two statements
+/// is run.
+#[test]
+fn an_upgrade_stopped_after_any_statement_is_finished_by_the_next_start() {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_name(OWN_WORKERS)
+        .enable_all()
+        .build()
+        .expect("test runtime")
+        .block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("wide.db");
+            let (backend, handle) = open(&path).await;
+            ensure_all(&handle).await;
+            seed(&handle).await;
+            for (id, parent) in [("block:journals", "block:root"), ("block:day", "block:journals")] {
+                handle
+                    .execute(
+                        &format!("INSERT INTO block_raw (id, parent_id, content) VALUES ('{id}', '{parent}', 'x')"),
+                        vec![],
+                    )
+                    .await
+                    .expect("seed a journal page");
+            }
+            for d in BlockSchemaModule.edge_fields() {
+                for target in ["Page", "block:root"] {
+                    handle
+                        .execute(
+                            &format!(
+                                "INSERT INTO {} ({}, {}) VALUES ('block:day', '{target}')",
+                                d.join_table, d.source_col, d.target_col
+                            ),
+                            vec![],
+                        )
+                        .await
+                        .expect("seed an edge");
+                }
+            }
+            let current = store(&handle).await;
+            assert!(current.iter().all(|(_, rows)| !rows.is_empty()), "{current:#?}");
+            plant_views_of_the_wide_block(&handle).await;
+            assert_ne!(store(&handle).await, current, "the wide form is planted");
+            handle.shutdown().await.expect("shutdown the old release");
+            drop(backend);
+
+            let stops = Stops {
+                dir: dir.path().to_path_buf(),
+                places: Arc::default(),
+            };
+            {
+                let _recorder = crate::scoped_tracing::Scope::new("trace", stops.clone());
+                let (backend, handle) = open(&path).await;
+                ensure_all(&handle).await;
+                assert_eq!(store(&handle).await, current, "the upgrade without a stop");
+                handle.shutdown().await.expect("shutdown the upgrade");
+                drop(backend);
+            }
+
+            let places = std::mem::take(&mut *stops.places.lock().unwrap());
+            for view in ["block_ids", "block", "block_with_path", "journal_day_pages"] {
+                assert!(
+                    places.iter().any(|(target, _)| target == view),
+                    "no stop at {view}"
+                );
+            }
+            let mut red = Vec::new();
+            for (at, (target, files)) in places.iter().enumerate() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                for (name, bytes) in files {
+                    std::fs::write(dir.path().join(name), bytes).expect("write a database file");
+                }
+                let (backend, handle) = open(&dir.path().join("wide.db")).await;
+                ensure_all(&handle).await;
+                for (held, expected) in store(&handle).await.iter().zip(&current) {
+                    if held != expected {
+                        red.push(format!("place {at}, after {target}: {}", held.0));
+                    }
+                }
+                handle.shutdown().await.expect("shutdown the next start");
+                drop(backend);
+            }
+            assert!(
+                red.is_empty(),
+                "{} of {} places differ: {red:#?}",
+                red.len(),
+                places.len()
+            );
+            eprintln!("[stops] {} places", places.len());
+        });
+}
+
 async fn warm_reboot_on_own_workers() {
     let ddl = DdlTargets::default();
     let _recorder = crate::scoped_tracing::Scope::new("trace", ddl.clone());
@@ -268,20 +475,30 @@ async fn warm_reboot_on_own_workers() {
     assert_eq!(warm_paths, expected_paths(), "warm block_with_path rows");
 
     // A database written by a release whose `block` definition differed: the
-    // stale `block` carries a `block_with_path` built over it.
+    // stale `block` carries a `journal_day_pages` and a `block_with_path` built
+    // over it.
     {
         let (backend, handle) = open(&path).await;
         reconcile_named_view(
             &handle,
             "block",
-            "SELECT * FROM block_raw b WHERE b.id != 'sentinel:no_parent'",
+            "SELECT b.*, '[]' AS tags, '[]' AS requires, '[]' AS advice_suppressed \
+             FROM block_raw b WHERE b.id != 'sentinel:no_parent'",
         )
         .await
         .expect("plant a stale block definition");
         reconcile_named_view(
             &handle,
+            "journal_day_pages",
+            include_str!("../sql/schema/journal_day_pages_matview.sql"),
+        )
+        .await
+        .expect("build journal_day_pages over the stale block");
+        reconcile_named_view(
+            &handle,
             "block_with_path",
-            include_str!("../sql/schema/blocks_with_paths.sql"),
+            &include_str!("../sql/schema/blocks_with_paths.sql")
+                .replace("FROM block_raw", "FROM block"),
         )
         .await
         .expect("build block_with_path over the stale block");
@@ -289,7 +506,7 @@ async fn warm_reboot_on_own_workers() {
         drop(backend);
     }
     let (upgrade_ddl, upgrade_views, upgrade_paths) = boot(&path, &ddl).await;
-    for view in ["block", "block_with_path"] {
+    for view in ["block", "journal_day_pages", "block_with_path"] {
         assert!(
             upgrade_ddl.iter().any(|n| n == view),
             "a changed `block` definition must rebuild {view} on the boot that sees it; DDL \

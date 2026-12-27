@@ -1395,7 +1395,7 @@ mod tests {
         let module = BlockHierarchySchemaModule;
         let requires = module.requires();
 
-        assert!(requires.contains(&Resource::schema("block")));
+        assert!(requires.contains(&Resource::schema("block_raw")));
     }
 
     fn requires_descriptor() -> EdgeFieldDescriptor {
