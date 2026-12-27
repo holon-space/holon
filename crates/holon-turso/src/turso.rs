@@ -325,10 +325,15 @@ struct ActorState {
     /// What every relation created through this actor declares. Recorded from
     /// the DDL itself, so a column question never has to consult a list.
     schema_catalog: Arc<SchemaCatalog>,
+    watch: Arc<ActorWatch>,
 }
 
 impl ActorState {
-    fn new(matview_stats: Arc<MatviewStats>, schema_catalog: Arc<SchemaCatalog>) -> Self {
+    fn new(
+        matview_stats: Arc<MatviewStats>,
+        schema_catalog: Arc<SchemaCatalog>,
+        watch: Arc<ActorWatch>,
+    ) -> Self {
         Self {
             phase: DatabasePhase::SchemaInit,
             pending_ddl: VecDeque::new(),
@@ -339,6 +344,7 @@ impl ActorState {
             next_lease_id: 1,
             matview_stats,
             schema_catalog,
+            watch,
         }
     }
 
@@ -3033,7 +3039,7 @@ impl TursoBackend {
     ) {
         tracing::info!("[TursoBackend::Actor] Starting actor loop");
 
-        let mut state = ActorState::new(matview_stats, schema_catalog);
+        let mut state = ActorState::new(matview_stats, schema_catalog, watch.clone());
 
         // A database that already holds its schema runs no CREATE on this boot
         // — `CREATE TABLE IF NOT EXISTS` is a no-op and the view reconciler
@@ -3178,7 +3184,7 @@ impl TursoBackend {
             }
 
             DbCommand::ExecuteDdlUnscreened { sql, response } => {
-                let result = Self::handle_ddl(conn, &state.schema_catalog, &sql).await;
+                let result = Self::handle_ddl(conn, state, &sql).await;
                 let _ = response.send(result);
             }
 
@@ -3188,7 +3194,7 @@ impl TursoBackend {
                 // The actor's own reaps note theirs where they drop.
                 let result = match Self::screen_conflict_replace_ddl(&sql) {
                     Ok(()) => match Self::note_view_drop(conn, state, &sql).await {
-                        Ok(()) => Self::handle_ddl(conn, &state.schema_catalog, &sql).await,
+                        Ok(()) => Self::handle_ddl(conn, state, &sql).await,
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
@@ -3794,7 +3800,7 @@ impl TursoBackend {
 
     pub(crate) async fn handle_ddl(
         conn: &turso::Connection,
-        catalog: &SchemaCatalog,
+        state: &ActorState,
         sql: &str,
     ) -> Result<()> {
         trace_sql("actor_ddl", sql);
@@ -3806,45 +3812,12 @@ impl TursoBackend {
         // target="holon_latency".
         let t_ddl = std::time::Instant::now();
 
-        // The actor processes commands sequentially, so an unbounded DDL await
-        // parks the *entire* DB actor: every later query/exec queues behind it
-        // and never gets a response — the app freezes with no error. A
-        // `CREATE MATERIALIZED VIEW` that selects FROM another matview can hang
-        // forever in Turso IVM (matview-on-matview is unsupported — see
-        // .claude/skills/turso-chained-matview-hang/SKILL.md). Bounding the
-        // execution here lets the actor recover and surface a loud error
-        // instead. The caller-side DEPENDENCY_TIMEOUT (120s) does NOT help:
-        // it only abandons the caller's wait; the actor stays parked forever.
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            let timeout = Self::ddl_execution_timeout();
-            match tokio::time::timeout(timeout, conn.execute(sql, ())).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    return Err(StorageError::DatabaseError(format!(
-                        "Failed to execute DDL: {}",
-                        e
-                    )));
-                }
-                Err(_elapsed) => {
-                    let sql_preview: String = sql.chars().take(160).collect();
-                    return Err(StorageError::DatabaseError(format!(
-                        "DDL execution timed out after {:?} — actor would have hung. Suspected \
-                         Turso chained-matview (matview-on-matview) limitation: CREATE \
-                         MATERIALIZED VIEW selecting FROM another matview hangs indefinitely in \
-                         Turso IVM. See .claude/skills/turso-chained-matview-hang/SKILL.md. SQL: \
-                         {}...",
-                        timeout, sql_preview
-                    )));
-                }
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            conn.execute(sql, ()).await.map_err(|e| {
-                StorageError::DatabaseError(format!("Failed to execute DDL: {}", e))
-            })?;
-        }
+        // Without a limit: a view over a big table is built for minutes. The
+        // actor's watch discloses a statement that runs past its bound.
+        state.watch.building(Some(sql));
+        let executed = conn.execute(sql, ()).await;
+        state.watch.building(None);
+        executed.map_err(|e| StorageError::DatabaseError(format!("Failed to execute DDL: {e}")))?;
 
         tracing::info!(
             target: "holon_latency",
@@ -3854,11 +3827,13 @@ impl TursoBackend {
             "holon_latency",
         );
         tracing::debug!("[TursoBackend::Actor] DDL completed successfully");
-        Self::note_statement(conn, catalog, sql).await;
+        Self::note_statement(conn, &state.schema_catalog, sql).await;
 
         // A clock grain ticks while `clock_reader` names a view that reads it;
         // a dropped view must stop that, whoever dropped it.
-        if dropped_view_name(sql).is_some() && catalog.declares_column("clock_reader", "view") {
+        if dropped_view_name(sql).is_some()
+            && state.schema_catalog.declares_column("clock_reader", "view")
+        {
             let prune = "DELETE FROM clock_reader WHERE view NOT IN (SELECT name FROM \
                          sqlite_schema WHERE type = 'view')";
             conn.execute(prune, ()).await.map_err(|e| {
@@ -3869,24 +3844,6 @@ impl TursoBackend {
         }
 
         Ok(())
-    }
-
-    /// Upper bound on a single DDL statement's execution inside the actor.
-    ///
-    /// Kept well under the caller-side `DEPENDENCY_TIMEOUT` (120s) so a genuine
-    /// hang is caught here first (freeing the actor) rather than only
-    /// abandoning one caller's wait. Overridable via `HOLON_DDL_TIMEOUT_MS`
-    /// so tests can exercise the hang guard without a 30s wall.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    fn ddl_execution_timeout() -> std::time::Duration {
-        const DDL_EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-        match std::env::var("HOLON_DDL_TIMEOUT_MS") {
-            Ok(ms) => std::time::Duration::from_millis(
-                ms.parse()
-                    .expect("HOLON_DDL_TIMEOUT_MS must be a u64 millisecond count"),
-            ),
-            Err(_) => DDL_EXECUTION_TIMEOUT,
-        }
     }
 
     /// Handle a transaction command
@@ -4131,7 +4088,7 @@ impl TursoBackend {
             completion,
             ..
         } = op;
-        let result = Self::handle_ddl(conn, &state.schema_catalog, &sql).await;
+        let result = Self::handle_ddl(conn, state, &sql).await;
 
         if result.is_ok() {
             // Mark provided resources as available
@@ -4443,12 +4400,8 @@ impl TursoBackend {
         doomed.push(view_name.to_string());
         state.matview_stats.note_dropped(doomed.iter().cloned());
         for name in &doomed {
-            if let Err(e) = Self::handle_ddl(
-                conn,
-                &state.schema_catalog,
-                &format!("DROP VIEW IF EXISTS {name}"),
-            )
-            .await
+            if let Err(e) =
+                Self::handle_ddl(conn, state, &format!("DROP VIEW IF EXISTS {name}")).await
             {
                 tracing::error!(
                     view = %name,
@@ -4501,7 +4454,7 @@ impl TursoBackend {
         Self::note_view_drop(conn, state, &drop_sql)
             .await
             .map_err(|e| fail("noting its drop", &e))?;
-        Self::handle_ddl(conn, &state.schema_catalog, &drop_sql)
+        Self::handle_ddl(conn, state, &drop_sql)
             .await
             .map_err(|e| fail("dropping it", &e))?;
         let rebuilt: Result<ViewRebuild> = async {
@@ -4527,7 +4480,7 @@ impl TursoBackend {
                 "CREATE MATERIALIZED VIEW IF NOT EXISTS {name} AS {}",
                 crate::util::strip_order_by(&sql)
             );
-            Self::handle_ddl(conn, &state.schema_catalog, &create_sql)
+            Self::handle_ddl(conn, state, &create_sql)
                 .await
                 .map_err(|e| {
                     fail(
@@ -4617,7 +4570,7 @@ impl TursoBackend {
             };
             let drop_sql = format!("DROP VIEW IF EXISTS {name}");
             Self::note_view_drop(conn, state, &drop_sql).await?;
-            Self::handle_ddl(conn, &state.schema_catalog, &drop_sql).await?;
+            Self::handle_ddl(conn, state, &drop_sql).await?;
             crate::matview_manager::cleanup_orphaned_dbsp_state_on_conn(conn, name)
                 .await
                 .map_err(|e| {

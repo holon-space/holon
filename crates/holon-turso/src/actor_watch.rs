@@ -147,6 +147,14 @@ struct Running {
     caller: tracing::Span,
     enqueued: Instant,
     started: Instant,
+    building: Option<Building>,
+}
+
+/// The schema statement that the command runs now. Its text is not always in
+/// the command: a command can bring the table that other statements wait for.
+struct Building {
+    head: String,
+    started: Instant,
 }
 
 struct Finished {
@@ -307,6 +315,20 @@ impl ActorWatch {
             kind: crate::turso_actor_stats::cmd_fingerprint(&envelope.cmd).0,
             caller: envelope.caller.clone(),
             enqueued: envelope.enqueued,
+            started: Instant::now(),
+            building: None,
+        });
+    }
+
+    /// The running command begins to execute the schema statement `sql`, or
+    /// ended that.
+    pub(crate) fn building(&self, sql: Option<&str>) {
+        self.commands()
+            .running
+            .as_mut()
+            .expect("a statement runs only in a command")
+            .building = sql.map(|sql| Building {
+            head: sql[..floor_char_boundary(sql, COPIED_SQL_BYTES)].to_string(),
             started: Instant::now(),
         });
     }
@@ -512,13 +534,16 @@ impl ActorWatch {
             .queue
             .upgrade()
             .map(|tx| tx.max_capacity() - tx.capacity());
-        let (kind, waited, caller, statement_count, statements, recent) = {
+        let (kind, waited, caller, building, statement_count, statements, recent) = {
             let c = self.commands();
             let r = c.running.as_ref().filter(|r| r.seq == seq)?;
             (
                 r.kind,
                 r.started.duration_since(r.enqueued),
                 r.caller.clone(),
+                r.building
+                    .as_ref()
+                    .map(|b| (b.started.elapsed(), b.head.clone())),
                 c.statement_count,
                 c.statements[..c.statement_count.min(REPORTED_STATEMENTS)].to_vec(),
                 c.recent
@@ -538,6 +563,9 @@ impl ActorWatch {
                 |n| n.to_string()
             ),
         );
+        if let Some((age, sql)) = building {
+            let _ = writeln!(out, "Builds since {age:?}: {}", redact(&sql));
+        }
         let _ = writeln!(out, "Statements: {statement_count}");
         for (i, sql) in statements.iter().enumerate() {
             let copied = if sql.head.len() < sql.bytes {
@@ -560,8 +588,8 @@ impl ActorWatch {
     }
 }
 
-/// The command that each SQL actor of this process runs now: its kind, its age
-/// and the redacted start of its first statement.
+/// The command that each SQL actor of this process runs now: its kind, and the
+/// age and the redacted start of the statement in it.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn running_commands() -> Vec<String> {
     watchdog::live()
@@ -569,12 +597,14 @@ pub fn running_commands() -> Vec<String> {
         .filter_map(|watch| {
             let c = watch.commands();
             let r = c.running.as_ref()?;
-            let mut sql = String::new();
-            if c.statement_count > 0 {
-                sql = redact(&c.statements[0].head);
-                sql.truncate(floor_char_boundary(&sql, RECENT_HEAD_BYTES));
-            }
-            let age = r.started.elapsed().as_secs();
+            let (head, started) = match &r.building {
+                Some(b) => (b.head.as_str(), b.started),
+                None if c.statement_count > 0 => (c.statements[0].head.as_str(), r.started),
+                None => ("", r.started),
+            };
+            let mut sql = redact(head);
+            sql.truncate(floor_char_boundary(&sql, RECENT_HEAD_BYTES));
+            let age = started.elapsed().as_secs();
             Some(format!("`{}` since {age} s: {sql}", r.kind))
         })
         .collect()
