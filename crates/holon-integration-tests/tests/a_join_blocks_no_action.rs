@@ -884,6 +884,12 @@ impl Device {
             .expect("the global document")
     }
 
+    fn version(&self) -> loro::VersionVector {
+        self.document()
+            .with_read(|d| Ok(d.oplog_vv()))
+            .expect("the document")
+    }
+
     fn is_cut(&self) -> bool {
         self.document()
             .with_read(|d| Ok(d.is_shallow()))
@@ -1439,7 +1445,12 @@ fn filled_with_a_long_line() -> (Device, Device, Whole) {
     (owner, joiner, whole)
 }
 
-/// Two devices whose join has half of the owner's document and gets no more.
+/// How often a test cuts a copy again that was whole before the cut.
+const TRIES: usize = 5;
+
+/// Two devices whose join has half of the owner's document over the held link.
+/// iroh can open a direct path beside that link, and then the copy goes on:
+/// [`is_whole`] says so after the cut.
 fn half_copied(owner: &Device, joiner: &Device) -> (Link, JoinHandle<anyhow::Result<()>>) {
     let all = loro::ExportMode::all_updates();
     let document = owner.document().with_read(|d| Ok(d.export(all)?.len()));
@@ -1447,10 +1458,98 @@ fn half_copied(owner: &Device, joiner: &Device) -> (Link, JoinHandle<anyhow::Res
     let (invite, link) = owner.run(held_invite(&owner.side));
     let _in_runtime = joiner.runtime.enter();
     let join = joiner.side.join(&invite);
-    joiner.run(link.carry(half));
+    joiner.run(async {
+        tokio::select! {
+            () = link.carry(half) => {}
+            () = ended(&join) => {}
+        }
+    });
     assert_eq!(joiner.side.copies().len(), 1, "no copy runs");
-    assert!(!joiner.side.ready() && !join.is_finished(), "not held");
     (link, join)
+}
+
+async fn ended(join: &JoinHandle<anyhow::Result<()>>) {
+    while !join.is_finished() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Whether a copy in `store_dir` has all of the owner's document at `owner`.
+fn is_whole(store_dir: &Path, owner: &loro::VersionVector) -> bool {
+    // Before the look at the copy, which can become ready meanwhile.
+    let ready = pairing_swap::read_marker(store_dir).expect("the pairing marker");
+    let snapshots = copies_in(store_dir).into_iter();
+    let whole = snapshots
+        .map(|copy| pairing_swap::global_snapshot(&copy))
+        .filter(|snapshot| snapshot.exists())
+        .any(|snapshot| {
+            let copy = LoroDocument::load_from_file(&snapshot, "copy".to_string());
+            let copy = copy.expect("the copy's document");
+            let has = copy.with_read(|d| Ok(d.oplog_vv())).expect("its version");
+            has >= *owner
+        });
+    assert!(whole || ready.is_none(), "half a copy is called ready");
+    whole
+}
+
+/// Stops `joiner` in the middle of a copy and starts it again.
+fn stopped_in_a_copy(owner: &Device, mut joiner: Device) -> Device {
+    let version = owner.version();
+    for went_around in 0..TRIES {
+        let _held = half_copied(owner, &joiner);
+        let mut whole = false;
+        joiner = joiner.restart(|dir| {
+            assert_eq!(copies_in(&dir).len(), 1, "the stop left no copy");
+            whole = is_whole(&dir, &version);
+            if whole {
+                pairing_swap::remove_marker(&dir).expect("the marker is removed");
+                pairing_swap::remove_copies(&dir).expect("the copy is removed");
+            }
+            async {}
+        });
+        withdraw_offer(owner);
+        if !whole {
+            eprintln!("copies that went around the held link: {went_around}");
+            return joiner;
+        }
+    }
+    panic!("{TRIES} copies went around the held link");
+}
+
+/// Cancels a join of `joiner` in the middle of its copy.
+fn cancelled_in_a_copy(owner: &Device, joiner: &Device, whole: &Whole) {
+    let version = owner.version();
+    let store_dir = joiner.side.store.storage_dir();
+    let cancel = || joiner.run(joiner.side.run("device", "pair_cancel_join", &[]));
+    let mut unseen = false;
+    for went_around in 0..TRIES {
+        let (_link, join) = half_copied(owner, joiner);
+        if unseen {
+            let end = async { tokio::time::timeout(Duration::from_secs(5), ended(&join)).await };
+            eprintln!("a copy watched to its end: {:?}", joiner.run(end));
+        }
+        let was_whole = is_whole(store_dir, &version);
+        let cancelled = cancel();
+        let end = joiner.run(async { tokio::time::timeout(LIMIT, join).await });
+        let end = end.expect("the join ends").expect("the join's task");
+        if let Err(refused) = cancelled {
+            assert!(is_whole(store_dir, &version), "not cancelled: {refused:#}");
+            cancel().expect("the whole copy is taken back");
+        }
+        assert_not_joined(joiner, whole);
+        withdraw_offer(owner);
+        // The cancel removed a ready copy that no look saw, so the next one is
+        // watched: if half a copy becomes ready, it does so there too.
+        unseen = end.is_ok() && !was_whole;
+        if let Err(end) = end {
+            assert_eq!(end.to_string(), "Cancelled");
+            if !was_whole {
+                eprintln!("copies that went around the held link: {went_around}");
+                return;
+            }
+        }
+    }
+    panic!("{TRIES} copies went around the held link");
 }
 
 /// The device is as it was before the join.
@@ -1480,12 +1579,8 @@ fn withdraw_offer(owner: &Device) {
 #[test]
 fn a_stop_in_the_middle_of_a_copy_leaves_the_device_as_it_was() {
     let (owner, joiner, whole) = filled_with_a_long_line();
-    let _held = half_copied(&owner, &joiner);
-    let joiner = joiner.restart(|dir| async move {
-        assert_eq!(copies_in(&dir).len(), 1, "the stop left no copy");
-    });
+    let joiner = stopped_in_a_copy(&owner, joiner);
     assert_not_joined(&joiner, &whole);
-    withdraw_offer(&owner);
     joins_after_all(&owner, joiner, &whole);
 }
 
@@ -1495,16 +1590,7 @@ fn a_stop_in_the_middle_of_a_copy_leaves_the_device_as_it_was() {
 fn a_cancel_in_the_middle_of_a_copy_leaves_the_device_as_it_was() {
     let (owner, joiner, whole) = filled_with_a_long_line();
     for _ in 0..2 {
-        let (_link, join) = half_copied(&owner, &joiner);
-        let end = joiner.run(async {
-            let cancel = joiner.side.run("device", "pair_cancel_join", &[]).await;
-            cancel.expect("the cancel");
-            tokio::time::timeout(LIMIT, join).await
-        });
-        let end = end.expect("the join ends").expect("the join's task");
-        assert_eq!(end.expect_err("joined").to_string(), "Cancelled");
-        assert_not_joined(&joiner, &whole);
-        withdraw_offer(&owner);
+        cancelled_in_a_copy(&owner, &joiner, &whole);
     }
     let joiner = joiner.restart(|_| async {});
     assert_not_joined(&joiner, &whole);
