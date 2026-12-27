@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod a_join_keeps_persons_and_types;
 mod arc_affects_consistency;
 mod authority_place_reservation;
 mod backlinks_section_seed;
