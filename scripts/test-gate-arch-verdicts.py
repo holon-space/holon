@@ -57,7 +57,7 @@ CHECKS = [
 CONDITIONAL = {"known-reds-mutants": "scripts/known_reds_logs.py",
                "known-reds-draw-floor": "scripts/known_reds_logs.py", "test-input-key": "scripts/test-input-key.py"}
 LIST_FAILS = 9
-HELPERS = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
+HELPERS = ("scripts/side-by-side.sh", "scripts/side-by-side.py", "scripts/lane-check-map.py")
 NAMES = [name for name, _, _ in CHECKS]
 EXAMPLES = [
     set(),
@@ -97,6 +97,7 @@ def run(scratch, recipe, red, changed):
     last = last_lines(recipe)
     (scratch / "stubs").mkdir(exist_ok=True)
     (scratch / "scripts").mkdir(exist_ok=True)
+    (scratch / "docs/Testing/ModelChecking").mkdir(parents=True, exist_ok=True)  # the map lists it
     for helper in HELPERS:
         shutil.copy2(REPO / helper, scratch / helper)
     for name, replaces, _ in CHECKS:

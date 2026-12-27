@@ -201,21 +201,31 @@ scripts/known_reds_logs.py	names in its made-up trees and logs
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 	docs/Testing/known-red-evidence	every-test-has-a-recipe lane-nextest select-tests-nextest-line
 scripts/lane-check-map.py	the globs of its table, and comments
-	.claude/skills	every-test-has-a-recipe lane-check-map
-	.config/nextest.toml	every-test-has-a-recipe lane-check-map
-	crates/holon-integration-tests/hand-authored-regressions	every-test-has-a-recipe
-	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	every-test-has-a-recipe
-	crates/holon-net/nets	every-test-has-a-recipe
-	crates/holon-transition-contract	every-test-has-a-recipe
-	crates/petri-net	every-test-has-a-recipe
-	crates/petri-workflow	every-test-has-a-recipe
-	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
-	docs/Testing/ModelChecking	every-test-has-a-recipe
-	docs/Testing/TimingCritical.md	every-test-has-a-recipe lane-check-map
-	docs/Testing/known-red-evidence	every-test-has-a-recipe
-	docs/Testing/red-logs	every-test-has-a-recipe lane-check-map
-	docs/adr	every-test-has-a-recipe lane-check-map
-	frontends/blit/linuxfb	every-test-has-a-recipe
+	.claude/skills	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	.config/nextest.toml	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	crates/holon-integration-tests/hand-authored-regressions	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/holon-net/nets	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/holon-transition-contract	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/petri-net	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	crates/petri-workflow	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	docs/Testing/ModelChecking	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	docs/Testing/TimingCritical.md	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	docs/Testing/known-red-evidence	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	docs/Testing/red-logs	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	docs/adr	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	frontends/blit/linuxfb	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/cargo-shape-env.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/check-admission-sites.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/check-target-leftovers.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/check-timing-gate-verdict.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/flow-checks	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/python311	side-by-side two-recipe-runs
+	scripts/shims	gate-arch-verdicts side-by-side two-recipe-runs
+	scripts/test-admission-sites-count.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/test-check-target-leftovers.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	scripts/timing-gate-steps.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
 scripts/lane-nextest.py	only comments say them
 	scripts/cargo-shape-env.sh	known-reds-property-checks
 scripts/measure_latency.py	only comments say them
@@ -275,6 +285,8 @@ scripts/test-check-compile-shape.py	names in its made-up trees and logs
 	frontends/holon-worker/Cargo.toml	compile-shape every-test-has-a-recipe
 scripts/test-check-nextest-no-tests.py	names in its made-up trees and logs
 	.github/workflows/ci.yml	every-test-has-a-recipe lane-check-map nextest-no-tests-cases
+scripts/test-gate-arch-verdicts.py	an empty folder of its made-up tree
+	docs/Testing/ModelChecking	every-test-has-a-recipe gate-arch-verdicts just-record-nested
 scripts/test-gate-extra-nextest.py	names in its made-up trees and logs
 	.config/nextest.toml	every-test-has-a-recipe lane-check-map
 scripts/test-gate-integrate-reuse.py	its made-up trees, and the files of its own check, which is another one
@@ -289,6 +301,7 @@ scripts/test-gate-keystone-tour.py	its made-up trees, and the files of its own c
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 	docs/Testing/known-red-evidence	every-test-has-a-recipe
 scripts/test-keep-check-results.py	only comments say them
+	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 	docs/Testing/ModelChecking	every-test-has-a-recipe
 scripts/test-known-red-evidence-row-key.py	its made-up trees, and the files of its own check, which is another one
 	crates/holon-integration-tests/hand-authored-regressions	every-test-has-a-recipe known-red-evidence-row-key

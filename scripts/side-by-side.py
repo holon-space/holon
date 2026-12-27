@@ -14,8 +14,9 @@ HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
 HOLON_CHECK_STORE: a folder of results, which only a gate gives, with HOLON_CHECK_GIT (the git folder), HOLON_CHECK_TIP and
 HOLON_CHECK_JOB. The result of each check that ran goes there. With HOLON_CHECK_KEEP=1 a check whose green result still
 holds (scripts/lane-check-map.py) does not run: its old log is printed, then `KEPT <name> (...)`. HOLON_CHECK_KEPT names a
-file that then gets {name: job} of the kept checks. With a store, a check that can be kept gets only the variables that its
-row names.
+file that then gets {name: job} of the kept checks.
+With and without a store, a check that can be kept gets only the variables that its row names, so a name that the row
+lacks shows in `just lane-checks` too. SEED and CASES do not reach such a check: run its script alone to replay a seed.
 INT, TERM and HUP end every check with all processes below it.
 """
 import importlib.util
@@ -46,10 +47,8 @@ class Check:
 class Store:
     """The results of earlier gates, and the place for those of this run."""
 
-    def __init__(self, env):
-        spec = importlib.util.spec_from_file_location("lane_check_map", Path(__file__).resolve().with_name("lane-check-map.py"))
-        self.map = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.map)
+    def __init__(self, table, env):
+        self.map = table
         self.place, self.git, self.tip, self.job = (env[f"HOLON_CHECK_{key}"] for key in ("STORE", "GIT", "TIP", "JOB"))
         self.keep, self.kept_file, self.outside = env.get("HOLON_CHECK_KEEP") == "1", env.get("HOLON_CHECK_KEPT"), {}
 
@@ -61,7 +60,6 @@ class Store:
             entry = self.map.ENTRIES.get(check.name)
             # Read before the check runs: a skill script that changes while it runs must count as a change.
             self.outside[check.name] = self.map.outside_values(entry, self.git)
-            check.env = self.map.environment(entry, os.environ)
             if not self.keep:
                 continue
             run, why = self.map.judge(self.place, self.git, self.tip, check.name, entry, self.outside[check.name], time.time())
@@ -80,6 +78,13 @@ class Store:
 
     def write(self, check, verdict):
         self.map.write_result(self.place, check.name, self.tip, self.job, verdict, time.time(), self.outside[check.name], check.log)
+
+
+def load_map():
+    spec = importlib.util.spec_from_file_location("lane_check_map", Path(__file__).resolve().with_name("lane-check-map.py"))
+    table = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(table)
+    return table
 
 
 def parse(args):
@@ -262,10 +267,13 @@ def main():
         sys.exit(f"{recipe}: a row names no check: {' '.join(unknown)}")
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda got, _: stopped_by.append(got))
-    store = Store(os.environ) if "HOLON_CHECK_STORE" in os.environ else None
+    table = load_map()
+    store = Store(table, os.environ) if "HOLON_CHECK_STORE" in os.environ else None
     # A check that starts gates or recipes of its own must not write into the store of this gate.
     for name in [name for name in os.environ if name.startswith("HOLON_CHECK_")]:
         del os.environ[name]
+    for check in checks:
+        check.env = table.environment(table.ENTRIES.get(check.name), os.environ)
     os.makedirs(RUNS, exist_ok=True)
     folder = tempfile.mkdtemp(prefix=time.strftime(f"{recipe}-%Y%m%dT%H%M%SZ-", time.gmtime()), dir=RUNS)
     if store:

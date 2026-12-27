@@ -186,8 +186,8 @@ ENTRIES = {
     "every-test-has-a-recipe": python("**", files=("justfile",)),
     "gate-run": skippable(python("gate-run.py", "test-gate-run.py")),
     "gate-run-trouble": skippable(python("gate-run.py", "test-gate-run.py", "test-gate-run-trouble.py")),
-    "side-by-side": skippable(python("side-by-side.py", "side-by-side.sh", "test-side-by-side.py", recipes=RECIPES, outside=JUST)),
-    "two-recipe-runs": skippable(python("side-by-side.py", "side-by-side.sh", "test-two-recipe-runs.py")),
+    "side-by-side": skippable(python("lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-side-by-side.py", recipes=RECIPES, outside=JUST)),
+    "two-recipe-runs": skippable(python("lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-two-recipe-runs.py")),
     "android": Entry(always=UV, lane=SCRIPTS),
     "arch-gaps-items": Entry(always=UV, lane=SCRIPTS),
     "arch-gaps-errors": Entry(always=UV, lane=SCRIPTS),
@@ -198,7 +198,7 @@ ENTRIES = {
     "gate-keystone-tour": skippable(python("check-target-leftovers.sh", "gate-failed-ids.py", "test-gate-keystone-tour.py",
                                            "gate-integrate-steps.sh", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS)),
     "just-record-nested": skippable(python311(
-        "check-just-calls-once.py", "side-by-side.py", "side-by-side.sh", "test-gate-arch-verdicts.py", "test-just-record-nested.py",
+        "check-just-calls-once.py", "lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-gate-arch-verdicts.py", "test-just-record-nested.py",
         "test-known-reds-mutants.py", "shims/*", recipes=(*RECIPES, "arch-validate"), outside=JUST)),
     # It runs the armv7 test script on a copy of the crate.
     "target-gc": skippable(python("check-compile-shape.py", "compile-shape-baseline.txt", "count-hash-folders.py", "target-gc.py",
@@ -206,7 +206,7 @@ ENTRIES = {
                                   outside=JUST)),
     "fmt-check": Entry((*RUST, "guests/**/*.rs", *MANIFESTS, "**/rustfmt.toml", "**/.rustfmt.toml"), TARGETS, outside=CARGO),
     # gate-arch
-    "gate-arch-verdicts": python311("side-by-side.py", "side-by-side.sh", "test-gate-arch-verdicts.py", "test-known-reds-mutants.py",
+    "gate-arch-verdicts": python311("lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-gate-arch-verdicts.py", "test-known-reds-mutants.py",
                                     recipes=("gate-arch",), outside=JUST),
     "run-step-header": Entry(always="no record shows yet what it reads"),
     "select-tests-registry-data": Entry(always=WHOLE),
