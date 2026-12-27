@@ -36,7 +36,7 @@ const TARGETS: [&str; 5] = ["zebra", "apple", "man\"go", "Ärger", "block:b1"];
 const TEXTS: [&str; 5] = ["", "x", "it''s", "{\"a\": 1}", "12"];
 
 #[derive(Debug, Clone)]
-struct Vault {
+pub(crate) struct Vault {
     /// Per line and column, which of the column's values it holds.
     lines: Vec<[usize; COLUMNS]>,
     /// (line, edge field, target), in the order of their writes.
@@ -95,7 +95,7 @@ fn steps() -> impl Strategy<Value = Step> {
     ]
 }
 
-fn vaults() -> impl Strategy<Value = Vault> {
+pub(crate) fn vaults() -> impl Strategy<Value = Vault> {
     prop::collection::vec(prop::array::uniform17(0usize..6), 1..MOST_LINES)
         .prop_flat_map(|lines| {
             let n = lines.len();
@@ -152,6 +152,17 @@ fn every_field_with_three_targets() -> Vault {
                 Step::Undelete,
             ])
             .collect(),
+    }
+}
+
+/// The parent of the line that comes back is gone.
+fn a_line_comes_back_below_a_missing_parent() -> Vault {
+    Vault {
+        lines: vec![[0; COLUMNS], [0; COLUMNS], [1; COLUMNS]],
+        edges: vec![(2, 0, 0)],
+        lines_before: 3,
+        edges_before: 1,
+        steps: vec![Step::DeleteAlone(1), Step::Delete(1), Step::Undelete],
     }
 }
 
@@ -289,7 +300,10 @@ fn apply(
             lines: back,
             inserts,
         } = std::mem::take(gone);
+        // Its parent can be gone, as after `DeleteAlone`.
+        conn.set_foreign_keys_enabled(false);
         in_one_transaction(conn, inserts);
+        conn.set_foreign_keys_enabled(true);
         lines.extend(back);
         lines.sort_unstable();
         return;
@@ -512,6 +526,27 @@ fn expected_paths(conn: &Arc<Connection>, columns: &[(String, String)]) -> Vec<V
         .collect()
 }
 
+/// Writes `vault` into a database that has the block tables, with no look at
+/// the views between its writes. Leaves foreign keys off.
+pub(crate) fn write(conn: &Arc<Connection>, vault: &Vault) {
+    let fields = BlockSchemaModule.edge_fields();
+    let raw = columns(conn, "block_raw");
+    conn.set_foreign_keys_enabled(true);
+    let mut lines = Vec::new();
+    for (line, picks) in vault.lines.iter().enumerate() {
+        insert_line(conn, &raw, &lines, line, picks);
+        lines.push(line);
+    }
+    for edge in &vault.edges {
+        insert_edge(conn, &fields, edge);
+    }
+    let mut gone = Gone::default();
+    for (new_line, step) in (vault.lines.len()..).zip(&vault.steps) {
+        apply(conn, &raw, &fields, &mut lines, &mut gone, new_line, step);
+    }
+    conn.set_foreign_keys_enabled(false);
+}
+
 async fn check(vault: Vault) -> Result<(), TestCaseError> {
     let dir = tempfile::tempdir().expect("tempdir");
     let (_db, backend, handle, conn) = open(&dir.path().join("vault.db"));
@@ -621,8 +656,12 @@ async fn check(vault: Vault) -> Result<(), TestCaseError> {
 #[test]
 fn block_shows_every_line_with_its_columns_types_and_sorted_lists() {
     let rt = runtime();
-    rt.block_on(check(every_field_with_three_targets()))
-        .unwrap_or_else(|e| panic!("{e}"));
+    for vault in [
+        every_field_with_three_targets(),
+        a_line_comes_back_below_a_missing_parent(),
+    ] {
+        rt.block_on(check(vault)).unwrap_or_else(|e| panic!("{e}"));
+    }
     proptest!(ProptestConfig::with_cases(24), |(vault in vaults())| {
         rt.block_on(check(vault))?;
     });
