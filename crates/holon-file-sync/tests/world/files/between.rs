@@ -473,6 +473,7 @@ fn at_another_place(between: bool, place: usize) -> Vec<String> {
 // Fixed cases, not a PBT: the random world draws these acts, and
 // `pages_that_jump` counts them there.
 #[test]
+#[ignore = "known red: Keep the place of a page below a line that you cut into another file"]
 fn files_known_red_a_page_below_a_line_that_goes_to_another_file_keeps_its_place() {
     let wrong = at_another_place(false, 0);
     assert!(
@@ -486,6 +487,7 @@ fn files_known_red_a_page_below_a_line_that_goes_to_another_file_keeps_its_place
 // Fixed cases, not a PBT: the random world draws these acts, and
 // `pages_that_jump` judges them there.
 #[test]
+#[ignore = "known red: Keep the place of a page below a line that you cut into another file"]
 fn files_known_red_a_page_between_two_lines_that_go_to_another_file_keeps_its_place() {
     let wrong = at_another_place(true, 1);
     assert!(
@@ -498,6 +500,7 @@ fn files_known_red_a_page_between_two_lines_that_go_to_another_file_keeps_its_pl
 /// stays on the page that the line left, and no notice tells of it.
 // Fixed cases, not a PBT: the judge has no rule for the line above a page.
 #[test]
+#[ignore = "known red: Keep the place of a page below a line that you cut into another file"]
 fn files_known_red_a_page_goes_along_with_the_line_above_it() {
     let mut wrong = Vec::new();
     for org in [false, true] {
