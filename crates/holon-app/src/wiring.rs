@@ -737,6 +737,8 @@ impl FrontendInjectorExt for Injector {
                             }
                             None => Vec::new(),
                         };
+                        #[cfg(feature = "crash-injection")]
+                        holon_filesystem::crash_injection::place();
                         let declared = crate::type_admission::redeclare_stored_types(
                             &profiles,
                             authority.as_ref(),
@@ -745,6 +747,8 @@ impl FrontendInjectorExt for Injector {
                             &engine.get_dispatcher(),
                         )
                         .await;
+                        #[cfg(feature = "crash-injection")]
+                        holon_filesystem::crash_injection::place();
                         let filled = match &projection {
                             Some(projection) => projection
                                 .fill_typed_rows()
@@ -752,8 +756,12 @@ impl FrontendInjectorExt for Injector {
                                 .map_err(|e| format!("filling the typed tables: {e:#}")),
                             None => Ok(()),
                         };
+                        #[cfg(feature = "crash-injection")]
+                        holon_filesystem::crash_injection::place();
                         let remade =
                             crate::type_admission::remake_views(&views, engine.db_handle()).await;
+                        #[cfg(feature = "crash-injection")]
+                        holon_filesystem::crash_injection::place();
                         let failed: Vec<String> = [declared, filled, remade]
                             .into_iter()
                             .filter_map(Result::err)

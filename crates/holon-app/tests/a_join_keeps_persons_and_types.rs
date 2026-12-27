@@ -1168,7 +1168,8 @@ impl Device {
         let mut all = Shown::new();
         let persons = db.query("SELECT id, email FROM person", Default::default());
         for row in persons.await.expect("the persons") {
-            all.insert(shown(&row["id"]), vec![shown(&row["email"])]);
+            let twice = all.insert(shown(&row["id"]), vec![shown(&row["email"])]);
+            assert_eq!(twice, None, "a person is shown twice");
         }
         for (of, own) in life.types.iter().enumerate() {
             let sql = format!("SELECT * FROM gen_{of}");
@@ -1177,7 +1178,8 @@ impl Device {
                 let properties = format!("{:?}", row.get("properties"));
                 let property = if properties.contains("Bo") { "Bo" } else { "" };
                 let cells = cells.chain([property.to_string()]).collect();
-                all.insert(shown(&row["id"]), cells);
+                let twice = all.insert(shown(&row["id"]), cells);
+                assert_eq!(twice, None, "a row is shown twice");
             }
         }
         all
@@ -1210,9 +1212,9 @@ fn database_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-async fn check_life(life: Life) {
-    let (dir, aside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let device = boot(dir.path()).await;
+/// The session in which the person declares the types and writes the rows.
+async fn first_session(dir: &Path, life: &Life) -> (Device, Shown) {
+    let device = boot(dir).await;
     let mut wanted = Shown::new();
     device.person("person:first", "first@example.org").await;
     wanted.insert("person:first".into(), vec!["first@example.org".into()]);
@@ -1236,8 +1238,14 @@ async fn check_life(life: Life) {
         }
     }
     device
-        .comes_to_show("the first session", &life, &wanted)
+        .comes_to_show("the first session", life, &wanted)
         .await;
+    (device, wanted)
+}
+
+async fn check_life(life: Life) {
+    let (dir, aside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (device, mut wanted) = first_session(dir.path(), &life).await;
     device.stop().await;
     for file in database_files(dir.path()) {
         std::fs::copy(&file, aside.path().join(file.file_name().unwrap())).expect("a copy");
@@ -1342,5 +1350,167 @@ fn each_start_shows_the_typed_rows_of_the_document() {
     });
     if let Err(red) = result {
         panic!("{red}");
+    }
+}
+
+/// Starts that a kill ends, each in a process of its own.
+#[cfg(all(unix, feature = "crash-injection"))]
+mod killed_starts {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    use super::*;
+
+    const DIR: &str = "HOLON_TEST_KILLED_START_DIR";
+    const PLACES: &str = "HOLON_TEST_KILLED_START_PLACES";
+    const AT_THE_WRITE: &str = "at the write";
+    const ABORTED: i32 = 6;
+
+    #[derive(Debug, Clone)]
+    struct Kills {
+        life: Life,
+        /// A session before them is killed as soon as the database has the
+        /// person that it adds.
+        session: bool,
+        /// A join replaced the own types, so the start step makes their tables
+        /// again.
+        replaced: bool,
+        /// How many places of the start step each killed start passes.
+        starts: Vec<usize>,
+    }
+
+    fn kills() -> impl Strategy<Value = Kills> {
+        let starts = proptest::collection::vec(0..8usize, 0..3);
+        (life(), any::<bool>(), any::<bool>(), starts).prop_map(
+            |(life, session, replaced, starts)| Kills {
+                life: Life {
+                    foreign: Foreign::NoRow,
+                    ..life
+                },
+                session,
+                replaced,
+                starts,
+            },
+        )
+    }
+
+    /// Not a check of its own: the session that dies, in a process of its own.
+    #[test]
+    fn a_session_that_dies() {
+        let Ok(dir) = std::env::var(DIR) else {
+            return;
+        };
+        let places = std::env::var(PLACES).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            if places != AT_THE_WRITE {
+                holon_filesystem::crash_injection::die_after(places.parse().unwrap());
+            }
+            let device = boot(Path::new(&dir)).await;
+            if places == AT_THE_WRITE {
+                holon_filesystem::crash_injection::die_after(0);
+                device.person("person:last", "last@example.org").await;
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            device.stop().await;
+        });
+    }
+
+    /// Whether the session died.
+    fn session_that_dies(dir: &Path, places: &str) -> bool {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_join_keeps_persons_and_types::killed_starts::a_session_that_dies",
+                "--nocapture",
+            ])
+            .env(DIR, dir)
+            .env(PLACES, places)
+            .output()
+            .expect("a process");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let ended = out.status.success() && text.contains("1 passed");
+        assert!(
+            ended || out.status.signal() == Some(ABORTED),
+            "{places}: {:?}\n{text}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        !ended
+    }
+
+    /// Returns how many starts died.
+    async fn check(kills: &Kills) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, mut wanted) = first_session(dir.path(), &kills.life).await;
+        let owed = device
+            .store_dir()
+            .join(holon_loro::loro_sync_controller::TYPED_ROWS_OWED);
+        device.stop().await;
+        if kills.session {
+            assert!(session_that_dies(dir.path(), AT_THE_WRITE));
+            wanted.insert("person:last".into(), vec!["last@example.org".into()]);
+        }
+        if kills.life.database != Database::Kept {
+            for file in database_files(dir.path()) {
+                std::fs::remove_file(file).expect("the database goes");
+            }
+        }
+        if kills.replaced {
+            let types: Vec<_> = (0..kills.life.types.len())
+                .map(|of| format!("gen_{of}"))
+                .collect();
+            let joined = holon_loro::loro_entity_operations::TypedReimport {
+                replaced_types: types,
+                ..Default::default()
+            };
+            std::fs::write(owed, serde_json::to_vec(&joined).unwrap()).expect("the types");
+        }
+        let mut died = 0;
+        for places in &kills.starts {
+            died += usize::from(session_that_dies(dir.path(), &places.to_string()));
+        }
+        let device = boot(dir.path()).await;
+        let at = "the start after the kills";
+        device.comes_to_show(at, &kills.life, &wanted).await;
+        assert_eq!(format!("{:?}", device.session.boot_report().failed()), "[]");
+        device.page("after-the-kills").await;
+        device.shows_page("after-the-kills").await;
+        device.stop().await;
+        died
+    }
+
+    fn fixed(database: Database, session: bool, starts: Vec<usize>) -> Kills {
+        Kills {
+            life: Life {
+                database,
+                ..a_row_made_again_with_less(Foreign::NoRow)
+            },
+            session,
+            replaced: true,
+            starts,
+        }
+    }
+
+    #[test]
+    fn a_start_after_a_kill_shows_every_typed_row_once() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(check(&fixed(Database::Lost, true, vec![])));
+        for database in [Database::Kept, Database::Lost] {
+            let died = runtime.block_on(check(&fixed(database, false, (0..6).collect())));
+            assert_eq!(died, 6, "the start step has six places with one own type");
+        }
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            max_shrink_iters: 8,
+            ..proptest::test_runner::Config::with_cases(8)
+        };
+        let result = proptest::test_runner::TestRunner::new(config).run(&kills(), |kills| {
+            runtime.block_on(check(&kills));
+            Ok(())
+        });
+        if let Err(red) = result {
+            panic!("{red}");
+        }
     }
 }

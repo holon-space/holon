@@ -2044,6 +2044,8 @@ impl LoroProjection {
             if holon_filesystem::crash_injection::fires("typed_rows_written") {
                 std::process::abort();
             }
+            #[cfg(feature = "crash-injection")]
+            holon_filesystem::crash_injection::place();
         }
         anyhow::ensure!(
             failed.is_empty(),

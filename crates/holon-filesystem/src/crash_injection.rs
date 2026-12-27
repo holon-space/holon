@@ -46,6 +46,24 @@ pub fn fires(point: &'static str) -> bool {
     *HELD.lock().expect("crash-injection lock") == Some(point)
 }
 
+static PLACES_LEFT: Mutex<Option<usize>> = Mutex::new(None);
+
+/// The process dies, as a killed one does, when it has passed `places` calls
+/// of [`place`] and comes to the next.
+pub fn die_after(places: usize) {
+    *PLACES_LEFT.lock().expect("crash-injection lock") = Some(places);
+}
+
+/// A place where [`die_after`] can end the process.
+pub fn place() {
+    let mut left = PLACES_LEFT.lock().expect("crash-injection lock");
+    match left.as_mut() {
+        Some(0) => std::process::abort(),
+        Some(places) => *places -= 1,
+        None => {}
+    }
+}
+
 enum RenderHold {
     Off,
     Armed(PathBuf),
