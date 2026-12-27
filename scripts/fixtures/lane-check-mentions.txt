@@ -392,6 +392,7 @@ scripts/test-select-tests-registry-data.py	its made-up trees, and the files of i
 	frontends/blit/linuxfb	every-test-has-a-recipe
 	frontends/blit/src/lib.rs	every-test-has-a-recipe
 scripts/test-side-by-side.py	names in its made-up trees and logs
+	docs/Testing/ModelChecking	every-test-has-a-recipe side-by-side
 	docs/Testing/ModelChecking/run.py	every-test-has-a-recipe side-by-side
 scripts/test-target-gc.py	its made-up trees, and the files of its own check, which is another one
 	assets/fonts/DejaVuSans.ttf	every-test-has-a-recipe lane-check-map target-gc

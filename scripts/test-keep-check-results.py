@@ -444,8 +444,8 @@ def run_gates(runner, rng, folder, stats):
 
 # (name, text of the runner, its replacement). Each one must turn a law of `run_gates` red.
 RUNNER_FAULTS = [
-    ("a check gets each variable of the gate", "check.env = table.environment(table.ENTRIES.get(check.name), os.environ)", "check.env = None"),
-    ("a lane check gets each variable", "    for check in checks:\n        check.env = ", "    for check in checks if store else ():\n        check.env = "),
+    ("a check gets each variable of the gate", "check.env = table.environment(table.ENTRIES.get(check.name), os.environ)", "check.env = dict(os.environ)"),
+    ("a lane check gets each variable", "    for check in checks:\n        check.env = ", "    for check in checks:\n        check.env = dict(os.environ) if not store else "),
     ("a changed variable is not seen", "self.outside[check.name] = self.map.outside_values(entry, self.git)",
      "self.outside[check.name] = {**self.map.outside_values(entry, self.git), 'env:SHARE': ''}"),
     ("a stopped check is stored as green", 'store.write(check, "stopped")', 'store.write(check, "green")'),

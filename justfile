@@ -1583,7 +1583,8 @@ check-web-arm:
 # The gate's checks that read the tree and build nothing: the integrate gate's
 # feature-map step, landing-gate and prepush run them, each once. The only
 # cargo command allowed here is `cargo fmt` (it reads the tree and builds
-# nothing): any other fails scripts/test-cargo-free-checks.py.
+# nothing): scripts/shims/fmt-only/cargo refuses any other. Only model-checking
+# gets the real cargo: it builds the generator of a net that the diff touches.
 # The checks run side by side (scripts/side-by-side.sh). Every one runs, has its own log and prints one `PASS <name>` or
 # `FAIL <name> (exit N)` line, in the order of the list.
 # `skip` names steps that the caller's diff cannot turn red: only `lane-checks` gives it, a gate never does.
@@ -1598,11 +1599,13 @@ cargo-free-checks *skip:
         grep -qE "^ *check (scoped|script) $step target/" <<<"$steps" \
             || { echo "cargo-free-checks: $step is no step that a caller may skip"; exit 1; }
     done
+    export PATH="$PWD/scripts/shims/fmt-only:$PATH"
     fmt_check() { cargo fmt --all -- --check && echo "fmt-check: PASS"; }
     # Runs the TLA+ configs that the diff reaches (run.py `select`), else logs the skip.
     # MODEL_CHECK_CHANGED names a file of changed paths; without it they are the diff from the fork point of
     # MODEL_CHECK_BASE (default main).
     model_checking() {
+        local -x PATH=${PATH#"$PWD/scripts/shims/fmt-only:"}
         local changed=${MODEL_CHECK_CHANGED:-target/gate-logs/model-checking-changed.txt}
         [ -n "${MODEL_CHECK_CHANGED:-}" ] || python3 scripts/select-tests.py --changed-paths "${MODEL_CHECK_BASE:-main}" >"$changed" || return
         python3 docs/Testing/ModelChecking/run.py --out target/model-checking/logs --if-touched "$changed"

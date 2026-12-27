@@ -9,7 +9,8 @@ The logs are printed in list order, each with `PASS <name>` or `FAIL <name> (exi
 it; a check without words is a skipped one, whose log holds its skip line. One line at the end gives the seconds of each
 check, the longest first. A check is red when its exit is not 0, when it
 passes the time limit (exit 124), or when the last line of its output is not <last line>,
-where `*` stands for any text and `|` divides two forms.
+where `*` stands for any text and `|` divides two forms, or when it has written into $HOLON_CARGO_REFUSED
+(scripts/shims/fmt-only/cargo does that).
 HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
 HOLON_CHECK_STORE: a folder of results, which only a gate gives, with HOLON_CHECK_GIT (the git folder), HOLON_CHECK_TIP and
 HOLON_CHECK_JOB. The result of each check that ran goes there. With HOLON_CHECK_KEEP=1 a check whose green result still
@@ -175,7 +176,7 @@ def start(check, folder, seconds):
         replace_link(check.log, link)
         check.process = subprocess.Popen(["bash", "-uo", "pipefail", "-c", '"$@"', "bash", *check.words],
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                         env=check.env)
+                                         env={**check.env, "HOLON_CARGO_REFUSED": os.path.abspath(f"{check.log}.refused")})
     check.started = time.monotonic()
     check.deadline = check.started + seconds
 
@@ -198,6 +199,9 @@ def settle(check, recipe, seconds, over_time):
         reason = f"passed its time limit of {seconds} s"
     elif code == 0 and not ends_green(check):
         reason = f"exits 0, but its last line is not {check.last!r}"
+    refused = Path(f"{check.log}.refused")
+    if refused.exists():
+        reason = f"calls {', '.join(line.strip() for line in refused.read_text().splitlines())}"
     check.verdict = f"FAIL {check.name} (exit {code})" if reason or code else f"PASS {check.name}"
     with open(check.log, "rb+") as f:
         if f.seek(0, os.SEEK_END):

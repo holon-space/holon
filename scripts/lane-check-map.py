@@ -41,7 +41,7 @@ def spec_sources():
 
 SCRIPTS = ("scripts/**", "justfile")
 RECIPES = ("cargo-free-checks", "gate-arch")
-RUNNER = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
+RUNNER = ("scripts/side-by-side.sh", "scripts/side-by-side.py", "scripts/shims/fmt-only/cargo")
 MAX_AGE_S = 24 * 3600
 MENTIONS = Path(__file__).resolve().parent / "fixtures/lane-check-mentions.txt"
 MENTIONS_HEAD = """\
@@ -350,7 +350,7 @@ def matcher(globs):
 def unnamed(entry, tree, text):
     """(script, path) for each path of the tree that a script of the entry writes out and the entry does not name. `text`
     gives the text of a path. A path that a script puts together from parts is not found; the record of the opened files shows those."""
-    own, named = matcher(entry.files), matcher((*entry.files, *entry.names))
+    own, named = matcher(entry.files), matcher((*entry.files, *entry.names, *RUNNER))
     scripts = [path for path in tree if path.endswith((".py", ".sh")) and own(path)]
     words = {(path, word) for path in scripts for word in re.findall(r"[\w.-]+(?:/[\w.-]+)+", text(path))}
     missing = {str(place) for path in tree if not named(path) for place in (path, *Path(path).parents)}

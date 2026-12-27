@@ -1,0 +1,11 @@
+#!/bin/sh
+# First on PATH for the checks of `just cargo-free-checks`: runs the next `cargo` for `fmt` and refuses each other call.
+# side-by-side.py makes a check red that has written into $HOLON_CARGO_REFUSED, also when the check drops the exit code.
+here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = fmt ]; then
+    PATH=$(printf %s "$PATH" | tr : '\n' | grep -vxF "$here" | paste -sd : -)
+    exec cargo "$@"
+fi
+echo "refused, because this check must build nothing: cargo $*" >&2
+echo "cargo $*" >>"$HOLON_CARGO_REFUSED"
+exit 97

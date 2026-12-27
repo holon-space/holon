@@ -14,6 +14,8 @@ limit 1 and with a limit from 2 to 4. For each run:
 - at most `limit` checks run at the same time, and never two of one row.
 EXAMPLES holds one case per behaviour, two checks that need each other to run, two red checks, and the check lines that
 bash can lose.
+A check of cargo-free-checks that calls any cargo subcommand but `fmt` is red and its log names the call, also when the
+check drops the failure; `fmt`, the function model_checking and the checks of gate-arch reach the cargo behind it.
 A recipe that gets INT, TERM or HUP ends red, and no process of its checks is left; so also when `ps` fails then, or when
 the output has no reader.
 """
@@ -330,6 +332,43 @@ def long_check_problems(scratch, seconds):
     return []
 
 
+def cargo_problems(scratch, recipe, words, drops, model_checking):
+    """One check that calls `cargo <words>` between two green ones, or model_checking whose run.py does it."""
+    with tempfile.TemporaryDirectory(dir=scratch) as folder:
+        folder = Path(folder)
+        (folder / "bin").mkdir()
+        (folder / "docs/Testing/ModelChecking").mkdir(parents=True)
+        (folder / "scripts").symlink_to(REPO / "scripts")
+        call = f"nice cargo {words}" + (" || true" if drops else " || exit 1")
+        files = {"bin/cargo": f"echo \"cargo $*\" >>'{folder}/reached'", "ash": "echo 'ash all good'", "birch": f"{call}\necho 'birch all good'",
+                 "cedar": "echo 'cedar all good'"}
+        for name, text in files.items():
+            (folder / name).write_text(f"#!/bin/bash\n{text}\n")
+            (folder / name).chmod(0o755)
+        (folder / "docs/Testing/ModelChecking/run.py").write_text(
+            f"import subprocess\nsubprocess.run({['nice', 'cargo', *words.split()]}, check=True)\nprint('birch all good')\n")
+        lines = [check_line(name) for name in ("ash", "birch", "cedar")]
+        if model_checking:
+            lines[1] = lines[1].replace("./birch", "model_checking")
+        (folder / "justfile").write_text(recipe_text(recipe, lines, RUN_SECONDS))
+        env = {**os.environ, "PATH": f"{folder / 'bin'}:{os.environ['PATH']}", "MODEL_CHECK_CHANGED": "/dev/null"}
+        done = subprocess.run(["just", recipe], cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True)
+        reached = (folder / "reached").read_text().splitlines() if (folder / "reached").exists() else []
+        log = (folder / "target/gate-logs/birch.log").read_text()
+    call = f"cargo {words}".strip()
+    refused = recipe == "cargo-free-checks" and words.split()[:1] != ["fmt"] and not model_checking
+    verdicts = [line for line in done.stdout.splitlines() if VERDICT.fullmatch(line)]
+    bad = []
+    if len(verdicts) != 3 or [v.startswith("PASS") for v in verdicts] != [True, not refused, True] or (done.returncode != 0) != refused:
+        bad.append(f"exit {done.returncode}, verdicts {verdicts}, want birch {'red' if refused else 'green'}:\n{done.stdout[-1500:]}")
+    if [line.strip() for line in reached] != ([] if refused else [call]):
+        bad.append(f"the cargo behind it got {reached}")
+    if refused and not re.search(rf"^{recipe}: birch calls {re.escape(call)}$", log, re.M):
+        bad.append(f"the log of birch does not name the call: {log}")
+    return bad
+
+
 def draw(rng):
     kinds = [b for b in BEHAVIOURS if b != "hangs"]
     count = rng.randrange(1, 7)
@@ -371,6 +410,13 @@ def main():
         for ps_works, reader in PS_FAILS:
             report(f"gate-arch, TERM to just, `ps` fails after {ps_works} calls, {'a' if reader else 'no'} reader of the output",
                    stop_problems(scratch, "gate-arch", "TERM to just", 3, ps_works, reader))
+        calls = [("build", False), ("metadata --no-deps", False), ("metadata --no-deps", True), ("", True), ("fmt --all", False)]
+        calls += [(" ".join(rng.sample(["fmt", "build", "metadata", "test", "+nightly", "--locked", "fmtx"], rng.randint(1, 3))), rng.random() < 0.5)
+                  for _ in range(4)]
+        for words, drops in calls:
+            for recipe, model_checking in (("cargo-free-checks", False), ("cargo-free-checks", True), ("gate-arch", False)):
+                report(f"{recipe}, {'model_checking' if model_checking else 'a check'} calls `cargo {words}`{', drops its failure' * drops}",
+                       cargo_problems(scratch, recipe, words, drops, model_checking))
         for seconds in [LONGEST_MODEL_CHECK, 1] + [draw_model_check_seconds(rng) for _ in range(4)]:
             report(f"model checks that take {seconds} s", long_check_problems(scratch, seconds))
         for _ in range(int(os.environ.get("CASES", "12"))):
