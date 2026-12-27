@@ -1,0 +1,106 @@
+test	card	first line of the red
+cook_vault_ingest::known_red_a_recipe_page_waiting_in_the_backlog_gets_no_org_twin	Make no second file beside a recipe that Holon cannot read	a page file was written beside the recipe that waits in the backlog: Ok("#+ID: aed77992-d7d1-3745-4464-e8cd8ce0aff7\n#+TITLE: R0000\n* Stir with salt.\n:PROPERT
+cook_vault_ingest::known_red_a_refused_recipe_beside_an_org_file_is_reported_once	Make no second file beside a recipe that Holon cannot read	assertion `left == right` failed: Pasta.org was changed
+cook_vault_ingest::known_red_an_org_file_read_before_its_recipe_after_a_lost_database_is_a_page_of_its_own	Make no second file beside a recipe that Holon cannot read	assertion `left == right` failed: Pasta.org was changed
+moves::property::a_line_in_more_than_one_file_is_never_lost_or_doubled	Keep each text when copies of one line stand in several files	assertion `left == right` failed: the cases above are red
+run::tests::title::a_line_of_a_take_in_without_an_end_goes_with_the_newer_text	Keep a typed word when its file goes or hangs at once	assertion `left == right` failed: Some(0) alone true went true "one\ntwo\nnew\nmore"
+span_capture_suite::ordinary_uses::old_leftovers::row_1_an_old_held_page_keeps_both_texts_when_its_share_ends	Make no copy of an old held page when no word would be lost	A QUESTION STANDS after the first start: Condition { subject: "vault", reason: FileSync(FileSyncNotice { kind: KeptCopy, detail: ConditionDetail { headline: "Holon kept a copy of a text of “Shared page” that no page showed
+two_instance_composed_pbt::v_title_slash	Write a page whose title has a slash into the folder of its title	owner: [ "page `archive` is in the file `<temp>/holon-pkm/b.org`, but its titles name `<temp>/holon-pkm/Archive/b.org`"
+world::drawn::known_red_a_copy_with_the_text_of_the_page_is_told_as_another_text	Make each notice true	KEPTTOLD1987 side: FileKey(".holon/kept/page.kept-c9875dab.outline") has the words and the title of block:p1, whose name and title are Some(("page", "page")), a
+world::drawn::known_red_the_answer_that_a_page_stays_drops_a_word_that_an_old_store_lacks	Keep the word of the last sync when you answer 'the page stays'	org false, no_swap false: O1: w3 (Editor) is lost: in store false, in file false; typed over it and gone {}; notices [Notice { about: File(FileKey(".holon/kept/
+world::files::beside::files_known_red_new_files_get_their_pages_while_a_person_types_into_its_file	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::between::files_known_red_a_page_below_a_line_that_goes_to_another_file_keeps_its_place	Keep the place of a page below a line that you cut into another file	the page fell behind the line: [
+world::files::between::files_known_red_a_page_between_two_lines_that_go_to_another_file_keeps_its_place	Keep the place of a page below a line that you cut into another file	the page fell behind the lines: [
+world::files::between::files_known_red_a_page_goes_along_with_the_line_above_it	Keep the place of a page below a line that you cut into another file	the page stayed behind: [
+world::files::blocks::files_a_headline_is_pasted_into_a_page_whose_first_block_is_from_holon	Write the image of a pasted headline below its headline	48 wrong
+world::files::cases::files_a_carried_line_keeps_its_word_after_a_stop_on_another_branch	Keep the newest state after a git switch away and back	["RULES {3}"]
+world::files::cases::files_a_carried_line_with_a_word_is_told_when_it_stays_on_its_first_page	Keep the newest state after a git switch away and back	["RULES {3}"]
+world::files::cases::files_a_copied_line_stays_when_a_copy_of_its_new_file_gets_the_old_path	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_a_copy_of_a_new_name_that_only_a_look_read_can_be_the_page	Make no kept copy when no word goes	["RULES {7}"]
+world::files::cases::files_a_file_gets_the_path_at_which_a_job_of_another_page_hangs	Let a page without a file wait quietly, and name it	["RULES {17}"]
+world::files::cases::files_a_file_goes_over_one_that_holon_writes	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_a_file_that_nobody_can_read_comes_off_the_path_of_another_page	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_a_home_goes_while_a_job_takes_its_text_in	Make the random tests of the file sync red only for a real fault	assertion `left == right` failed
+world::files::cases::files_a_line_below_a_cut_one_is_deleted_around_a_stop	Keep each text when copies of one line stand in several files	["RULES {3, 7, 10}"]
+world::files::cases::files_a_line_goes_and_its_page_gets_another_path	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_a_line_goes_there_and_back_around_a_stop	Make no kept copy when no word goes	["RULES {7, 10, 17}", "RULES {7, 10}"]
+world::files::cases::files_a_line_is_copied_again_after_the_person_deleted_its_copy	Make the random tests of the file sync red only for a real fault	["RULES {6}"]
+world::files::cases::files_a_line_is_pasted_after_a_stop_in_the_take_in_of_its_older_text	Keep the newest state after a git switch away and back	["RULES {10}", "RULES {3, 10}"]
+world::files::cases::files_a_line_is_pasted_into_the_page_below_it	Move a line together with all that stands below it	["RULES {3, 4}"]
+world::files::cases::files_a_line_of_a_file_that_is_back_is_copied_while_holon_types_into_it	Make the random tests of the file sync red only for a real fault	no line was back in its file
+world::files::cases::files_a_line_that_holon_moved_is_deleted_in_a_file_with_a_new_name	Tell it when something that you deleted comes back	["RULES {6}"]
+world::files::cases::files_a_line_that_holon_typed_into_and_saved_is_pasted_after_a_stop	Keep the newest state after a git switch away and back	["RULES {7}"]
+world::files::cases::files_a_line_that_stands_beside_its_second_paste_has_one_notice	Make the random tests of the file sync red only for a real fault	no end has the line two times
+world::files::cases::files_a_line_that_the_view_was_not_asked_for_does_not_end_the_core	Move a line together with all that stands below it	["PANIC at crates/holon-file-sync/tests/world/files/written.rs:216:9"]
+world::files::cases::files_a_live_page_comes_to_the_path_of_a_page_that_holon_deletes	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_a_long_page_with_a_renamed_file_or_a_cut_line_keeps_the_rules	Tell it when something that you deleted comes back	["RULES {2, 6, 7}"]
+world::files::cases::files_a_moved_line_is_typed_over_in_its_old_file_beside_the_new_one	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_a_moved_line_keeps_its_word_when_a_git_switch_takes_the_file_of_its_page	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_a_new_file_is_saved_again_after_a_job_read_it	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_a_new_page_goes_with_its_file_and_a_stop_loses_both	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_a_removal_of_a_slot_hangs_while_its_page_gets_another_file	Make no kept copy when no word goes	540 red cases, the first:
+world::files::cases::files_a_restart_ends_the_wait_for_a_text_that_was_read	Keep a typed word when its file goes or hangs at once	org false, order [0], 2, DeleteFile("a.outline"), 0: [(1, "w7 was read, and the deleted page p1 lacks it")]
+world::files::cases::files_a_stop_before_the_new_file_of_a_page_keeps_its_hidden_value	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_a_stop_in_the_take_in_of_another_branch_takes_no_word_of_this_one	Keep the newest state after a git switch away and back	["RULES {3}"]
+world::files::cases::files_a_stopped_take_in_does_not_wait_for_a_file_that_nobody_can_read	Repair single rare cases in which no text goes (collecting card)	["RULES {3, 4}", "RULES {8}"]
+world::files::cases::files_a_text_of_another_branch_takes_no_line_away_when_all_files_went	Keep a typed word when its file goes or hangs at once	["RULES {1, 5}", "RULES {1}"]
+world::files::cases::files_a_text_that_was_read_stays_when_holon_writes_over_it	Do not say 'no page showed this text' when a page shows it	232 red: [
+world::files::cases::files_a_typed_word_comes_off_with_a_deleted_page_and_holon_stops	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_a_word_that_was_read_and_copied_is_not_kept_twice	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_a_word_that_was_read_ends_when_its_file_is_renamed_and_edited	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_a_word_that_was_read_stays_when_git_writes_the_last_sync_over_it	Keep the newest state after a git switch away and back	["RULES {8}"]
+world::files::cases::files_a_word_that_was_read_stays_when_only_an_older_copy_is_left	Make no kept copy when no word goes	assertion `left == right` failed
+world::files::cases::files_a_word_that_was_read_stays_when_the_end_of_a_put_back_hangs	Keep a typed word when its file goes or hangs at once	["RULES {1}"]
+world::files::cases::files_a_word_typed_in_holon_stays_when_the_take_in_of_the_cut_stops	Tell it when something that you deleted comes back	["RULES {6}", "RULES {7}"]
+world::files::cases::files_an_old_file_keeps_a_line_until_its_new_page_has_a_file	Make the random tests of the file sync red only for a real fault	assertion `left == right` failed: a.outline: Case { org: false, merges: true, orders: [[3], [7]], steps: [NewFile("+2", None), Edit("#0", Append, 7), Rest, Swit
+world::files::cases::files_another_file_takes_the_path_that_a_person_gave_a_page	Do not say 'no page showed this text' when a page shows it	Case { org: false, merges: true, orders: [[99]], steps: [DeletePage("p1"), Go(2), Rename("b.outline", "a.outline"), Go(0), NewFile("a.outline", Some("n1")), Res
+world::files::cases::files_cases_that_the_draw_found	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_drawn_a_line_of_an_unread_file_stays_when_its_new_page_goes	Repair single rare cases in which no text goes (collecting card)	["RULES {5}"]
+world::files::cases::files_drawn_a_replaced_page_has_a_file_again_without_a_notice	Tell it when something that you deleted comes back	["RULES {6}"]
+world::files::cases::files_drawn_an_undone_page_gives_its_words_back	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_known_red_a_page_waits_for_a_hang_at_a_path_of_long_ago	Let a page without a file wait quietly, and name it	["RULES {17}"]
+world::files::cases::files_known_red_a_paste_in_the_old_file_is_told_as_put_back_after_a_stop	Make each notice true	["RULES {10}"]
+world::files::cases::files_known_red_holon_writes_over_another_file_beside_a_refused_copy	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_known_red_two_names_are_exchanged_beside_a_new_title	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_the_file_of_another_page_goes_over_a_first_write_that_hangs	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_the_last_other_file_goes_while_holon_reads_what_it_took_off	Do not say 'no page showed this text' when a page shows it	Case { org: false, merges: true, orders: [[0, 99]], steps: [NewFile("c.outline", Some("n1")), Rest, DeletePage("p1"), Go(2), Rename("b.outline", "a.outline"), G
+world::files::cases::files_the_old_file_is_changed_while_a_line_turns_into_a_new_page	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::cases::files_the_old_file_of_a_line_has_a_line_that_no_other_file_shows	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_two_files_change_names_after_a_line_went_beside_an_older_store	Make the random tests of the file sync red only for a real fault	no older store undid the move
+world::files::cases::files_two_files_change_names_after_holon_took_a_word_away	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::cases::files_two_pages_and_their_files_exchange_names	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::draw::files_known_red_a_start_after_a_paste_tells_that_a_line_is_back	Make each notice true	Case { org: false, merges: true, orders: [[5, 99, 5, 99, 4]], steps: [Rename("#2", "+2"), Wait(14), Rest, Edit("#0", Append, 3), Rest, Switch, Go(3), Switch, Wa
+world::files::fields::files_holon_moves_a_line_with_fields_to_another_page	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::folders::page_ids::files_known_red_a_text_names_the_page_that_a_new_file_has	Wait for a file that Holon has not read yet	Test failed: assertion failed: `(left == right)`
+world::files::names::files_a_title_and_the_name_of_its_file_meet_in_random_cases	Keep the newest state after a git switch away and back	["RULES {3, 7, 10}"]
+world::files::new_names::files_a_page_gets_two_new_names_beside_a_take_in_that_hangs	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::new_names::files_a_text_that_was_read_waits_for_a_hang_with_a_notice_after_its_file_went	Keep a typed word when its file goes or hangs at once	["RULES {1}"]
+world::files::new_names::files_a_third_name_stands_unless_holon_stops_before_the_record	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::new_names::files_a_word_that_a_hanging_take_in_changed_goes_back_before_a_stop	Keep a typed word when its file goes or hangs at once	["END", "RULES {11}"]
+world::files::new_names::files_the_old_word_comes_back_under_a_new_name_after_the_records_went_back	Keep your last state when Holon starts with older records after a crash	["RULES {1, 17}"]
+world::files::new_names::files_what_a_hanging_take_in_brought_stays_when_the_next_text_went	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::orders::files_a_moved_line_goes_from_its_other_file_after_a_stop	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::orders::files_known_red_a_moved_line_leaves_a_copy_behind_a_rename_and_a_stop	Make no kept copy when no word goes	["RULES {7, 10, 17}", "RULES {7, 10}"]
+world::files::orders::files_the_path_of_a_renamed_file_is_taken_at_each_point	Do not say 'no page showed this text' when a page shows it	["RULES {17}"]
+world::files::own_write::files_a_word_that_was_read_stays_when_holon_writes_the_old_text	Do not say 'no page showed this text' when a page shows it	20 of 38 runs are red:
+world::files::replay2::files_known_red_replay_windows_and_undo	Move a line together with all that stands below it	[(12131, "RULES {3}"), (12194, "RULES {13}"), (262201, "RULES {3}")]
+world::files::seldom::files_known_red_the_number_of_a_file_that_is_gone_changes_no_end_and_no_notice	Repair single rare cases in which no text goes (collecting card)	128 of them:
+world::files::slots::files_a_text_without_an_id_is_saved_where_the_file_of_a_deleted_page_was	Make the random tests of the file sync red only for a real fault	org false, Empty, job of the slot None: the file stays
+world::files::together::files_another_branch_and_back	Make no kept copy when no word goes	["RULES {7, 10}"]
+world::files::two_documents::files_known_red_a_carry_into_an_unread_page_is_told_to_nobody	Treat a shared page that is not loaded as waiting, not as ended	6 of 6 red
+world::files::two_documents::files_known_red_a_carry_into_an_unread_page_starts_jobs_again	Treat a shared page that is not loaded as waiting, not as ended	4 of 4 red
+world::files::two_documents::files_known_red_a_carry_out_of_an_unread_page_ends_in_a_kept_copy	Treat a shared page that is not loaded as waiting, not as ended	1 of 1 red
+world::files::undo::files_a_block_pasted_beside_a_hanging_read_comes_in_after_a_stop	Keep each text when copies of one line stand in several files	["RULES {13}"]
+world::files::undo::files_a_deletion_with_no_undo_or_no_word_ends_well	Do not say 'no page showed this text' when a page shows it	10 red runs: org false, [0], [Edit("a.outline", Append, 0), Holon("p1", Delete, 0)], go 10, then [Rename("b.outline", "a.outline")]: [(17, "KEPTTOLD1987 side: N
+world::files::undo::files_a_line_stands_in_a_file_that_a_later_call_read_beside_a_hanging_one	Keep each text when copies of one line stand in several files	["RULES {13}"]
+world::files::undo::files_an_undo_beside_a_typed_word_keeps_the_word	Do not say 'no page showed this text' when a page shows it	54 red runs: org false, [0], [Holon("p1", Delete, 0), Go(6), Edit("a.outline", Replace, 0), Holon("p1", BringBack, 0)], go 0, then [Rename("b.outline", "a.outli
+world::files::undo::files_an_undo_keeps_a_word_of_holon_that_no_file_had	Do not say 'no page showed this text' when a page shows it	56 red runs: org false, [0], [Holon("p1", Append, 0), Holon("p1", Delete, 0), Go(0), Edit("a.outline", Replace, 0), Holon("p1", BringBack, 0)], go 10, then [Ren
+world::property::known_red_the_fixed_cases_with_a_known_fault	Keep a copy when an older window saves over newer words (#2082)	11 red:
+world::rare::known_red_a_crash_loses_the_value_of_a_line_that_was_cut_and_pasted	Keep your last state when Holon starts with older records after a crash	Some("rare: a crash loses the value of a line that was cut and pasted"): the value String("w21~more") of Holon at block:line-00a8b30c9078d1ef2f10431791884bd8 is
+world::rare::known_red_a_deleted_page_is_live_after_a_crash_with_old_records	Keep your last state when Holon starts with older records after a crash	Some("rare: a deleted page is live after a crash with old records"): a page that Holon deleted is live, and no notice says so: Permits { no_save: false, no_note
+world::rare::known_red_a_move_and_a_later_edit_in_holon_after_a_crash_lose_the_new_order	Keep your last state when Holon starts with older records after a crash	Some("rare: a move in Holon is undone after a crash with old records"): an edit in Holon did not arrive
+world::rare::known_red_a_move_in_holon_is_undone_after_a_crash_with_old_records	Keep your last state when Holon starts with older records after a crash	Some("rare: a move in Holon is undone after a crash with old records"): an edit in Holon did not arrive
+world::rare::known_red_a_move_under_a_line_and_a_return_of_the_page_after_a_crash_lose_the_new_place	Keep your last state when Holon starts with older records after a crash	Some("rare: a move in Holon is undone after a crash with old records"): an edit in Holon did not arrive
+world::rare::known_red_an_old_window_saves_an_older_word_and_a_line_that_another_program_deleted	Keep a copy when an older window saves over newer words (#2082)	Some("rare: an older word that an old window saved over a newer one is not told"): O1: w10 (Editor) is lost: in store false, in file false; typed over it and go
+world::rare::known_red_an_old_window_saves_an_older_word_over_a_newer_one_of_holon	Keep a copy when an older window saves over newer words (#2082)	Some("rare: an older word that an old window saved over a newer one is not told"): O1: w9 (Editor) is lost: in store false, in file false; typed over it and gon
+world::rare::known_red_two_windows_and_a_deleted_page_leave_a_word_two_times	Keep each text when copies of one line stand in several files	Some("rare: two windows and a deleted page leave a word two times"): O8: w4 stands 2 times in the file, and no notice names it: [Notice { about: Line(EntityUri(

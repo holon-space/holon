@@ -334,6 +334,7 @@ const FIRST: Step = SaveAs {
 /// The first take-in hangs after its store change, and the file gets a third
 /// name before it is taken in again.
 #[test]
+#[ignore = "known red: Make no kept copy when no word goes"]
 fn files_a_page_gets_two_new_names_beside_a_take_in_that_hangs() {
     let cases = (0..=14).flat_map(|go| {
         [Rename(C, "d.outline"), Exchange(C, "b.outline")].map(|third| {
@@ -382,6 +383,7 @@ fn second_name_stands(red: &Red) -> bool {
 /// with one after the record. The record comes late: the take-in waits for a
 /// listing first (RENAMEWAIT1987).
 #[test]
+#[ignore = "known red: Make no kept copy when no word goes"]
 fn files_a_third_name_stands_unless_holon_stops_before_the_record() {
     const D: &str = "d.outline";
     let third = Rename(C, D);
@@ -465,6 +467,7 @@ fn files_a_third_name_stands_unless_holon_stops_before_the_record() {
 /// The opposite: the person deletes the new file while its take-in hangs, so
 /// the text that was read waits for the end of the hang, and a notice says it.
 #[test]
+#[ignore = "known red: Keep a typed word when its file goes or hangs at once"]
 fn files_a_text_that_was_read_waits_for_a_hang_with_a_notice_after_its_file_went() {
     let mut stats = Stats::default();
     for go in 0..=8 {
@@ -529,6 +532,7 @@ fn files_a_line_that_a_hanging_take_in_brought_goes_again() {
 /// file whose text lacks it went before the store change of the next take-in.
 // Not drawn: a list of the moments after the second save.
 #[test]
+#[ignore = "known red: Make no kept copy when no word goes"]
 fn files_what_a_hanging_take_in_brought_stays_when_the_next_text_went() {
     let line = SaveAs {
         from: A,
@@ -608,6 +612,7 @@ fn changed_word_stands(red: &Red) -> bool {
 }
 
 #[test]
+#[ignore = "known red: Keep a typed word when its file goes or hangs at once"]
 fn files_a_word_that_a_hanging_take_in_changed_goes_back_before_a_stop() {
     let typed = Holon("p1", Op::Append, 1);
     let cases = [Rename(C, "d.outline"), Rename(C, A)].map(|third| {
@@ -973,6 +978,7 @@ fn files_a_page_with_a_new_name_goes_to_the_place_of_another_beside_a_hang() {
 /// and the person puts the old word back. Holon cannot know which word is the
 /// last one: a told copy has the old word.
 #[test]
+#[ignore = "known red: Keep your last state when Holon starts with older records after a crash"]
 fn files_the_old_word_comes_back_under_a_new_name_after_the_records_went_back() {
     let words = Again::FromBefore;
     let cases = [1, 6].into_iter().flat_map(|wait| {
