@@ -5955,6 +5955,7 @@ dependencies = [
  "holon-core",
  "holon-filesystem",
  "holon-macros",
+ "holon-pbt-core",
  "holon-secrets",
  "holon-views",
  "iroh",

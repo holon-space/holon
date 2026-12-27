@@ -30,6 +30,7 @@ use holon_loro::peer_versions::PeerVersions;
 use holon_loro::shared_tree::SharedTreeId;
 use holon_loro::shared_tree::create_mount_node;
 use holon_loro::update_log;
+use holon_pbt_core::part_runner::part_runner;
 use proptest::prelude::*;
 
 const OWNER: u64 = 7;
@@ -373,45 +374,107 @@ fn run(case: Case) {
     runtime().block_on(check(case));
 }
 
-/// Each step, once with a stop and once with an error, alone and after a stop
-/// at each other step.
-#[test]
-fn a_start_that_stops_or_fails_at_a_step_loses_nothing() {
-    let faults = || {
-        Step::ALL
-            .map(Fault::Stop)
-            .into_iter()
-            .chain(Step::ALL.map(Fault::Error))
-    };
-    for second in faults() {
-        for (files_unread, own_has_orphans) in [(false, false), (true, false), (false, true)] {
-            run(Case {
-                owner_is_cut: false,
-                own_is_empty: false,
-                own_has_orphans,
-                files_unread,
-                index: Index::Behind,
-                starts: vec![second],
-            });
-        }
-        for first in Step::ALL.map(Fault::Stop) {
-            run(Case {
-                owner_is_cut: true,
-                own_is_empty: true,
-                own_has_orphans: false,
-                files_unread: true,
-                index: Index::Ahead,
-                starts: vec![first, second],
-            });
-        }
+/// The fault at `second`, alone and after a stop at each step.
+fn check_last_fault(second: Fault) {
+    for (files_unread, own_has_orphans) in [(false, false), (true, false), (false, true)] {
+        run(Case {
+            owner_is_cut: false,
+            own_is_empty: false,
+            own_has_orphans,
+            files_unread,
+            index: Index::Behind,
+            starts: vec![second],
+        });
+    }
+    for first in Step::ALL.map(Fault::Stop) {
+        run(Case {
+            owner_is_cut: true,
+            own_is_empty: true,
+            own_has_orphans: false,
+            files_unread: true,
+            index: Index::Ahead,
+            starts: vec![first, second],
+        });
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(64) })]
-    #[test]
-    fn starts_that_stop_or_fail_lose_nothing(case in case()) {
+/// Each step, once with a stop and once with an error, alone and after a stop
+/// at each step. One test per fault, so that each stays far below the time
+/// limit of a test.
+mod a_start_that_stops_or_fails_at_a_step_loses_nothing {
+    use super::*;
+
+    macro_rules! last_fault_at {
+        ($($name:ident => $step:expr;)*) => {
+            const _: () = assert!([$($step),*].len() == Step::ALL.len());
+            $(
+                mod $name {
+                    use super::*;
+
+                    #[test]
+                    fn stops() {
+                        check_last_fault(Fault::Stop($step));
+                    }
+
+                    #[test]
+                    fn fails() {
+                        check_last_fault(Fault::Error($step));
+                    }
+                }
+            )*
+        };
+    }
+
+    last_fault_at! {
+        archived => Step::Archived;
+        built => Step::Built;
+        committed => Step::Committed;
+        placed_1 => Step::Placed(1);
+        placed_2 => Step::Placed(2);
+        placed_3 => Step::Placed(3);
+        placed_4 => Step::Placed(4);
+        placed_5 => Step::Placed(5);
+        placed_6 => Step::Placed(6);
+    }
+}
+
+fn check_drawn(part: usize) {
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(16)
+    };
+    let result = part_runner(config, part).run(&case(), |case| {
         run(case);
+        Ok(())
+    });
+    if let Err(red) = result {
+        panic!("{red}");
+    }
+}
+
+/// 64 drawn cases in four parts, so that each part stays far below the time
+/// limit of a test.
+mod starts_that_stop_or_fail_lose_nothing {
+    use super::*;
+
+    #[test]
+    fn drawn_1() {
+        check_drawn(0);
+    }
+
+    #[test]
+    fn drawn_2() {
+        check_drawn(1);
+    }
+
+    #[test]
+    fn drawn_3() {
+        check_drawn(2);
+    }
+
+    #[test]
+    fn drawn_4() {
+        check_drawn(3);
     }
 }
 
