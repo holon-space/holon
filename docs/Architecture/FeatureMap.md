@@ -374,6 +374,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `decision-plain-text-properties-line-unencodable`
 - `deletebackward-sql-reads-budget`
 - `deleted-file-recreated-by-stale-page-mirror`
+- `deleted-line-back-at-a-second-deletion`
 - `deleted-page-rewritten-from-stale-page-mirror-pin`
 - `dense-patch-cross-document-session-temp-dir-gone`
 - `dense-patch-cross-document-write-back-late-load`
@@ -477,6 +478,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `text-undo-manager-load`
 - `todo-typed-after-search-jump-task-state`
 - `toggle-state-sql-read-repeat-budget`
+- `tui-dead-terminal-draw-panic-skips-shutdown`
 - `tui-dead-terminal-shutdown-over-60s-load`
 - `tui-inline-row-mount-unsettled-frame`
 - `tui-refused-write-back-missing-from-log`
@@ -507,6 +509,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `windowed-entity-not-in-bounds-under-load`
 - `windowed-keyword-surface-stale-done-text`
 - `windowed-nested-page-no-chevron-under-load`
+- `windowed-page-empty-after-second-navigation`
 - `windowed-previous-run-toast-box-under-load`
 - `windowed-quick-open-enter-slot-pre-warm-timeout`
 - `windowed-quick-open-fresh-slot-first-key-lost`
