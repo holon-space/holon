@@ -41,6 +41,8 @@ TWIN_M = item("impl", "Im01", inside=["ALPHA"])
 TWIN = item("impl", "Im01")
 NEST = [["cfgtest", "tests"], ["inner", "w01"]]
 APPLIED = {"ALPHA": ("applied", None)}
+# enough unchanged text that jj shows the other file as a rename or a copy
+REST = [item("fn", f"fn_{n:02}") for n in range(10, 16)]
 
 
 @settings(max_examples=25, deadline=None, database=None,
@@ -84,6 +86,10 @@ APPLIED = {"ALPHA": ("applied", None)}
     [item("impl", "Im01", methods=[item("const", "K02", above=["ALPHA"])])])
 @ex(1, [item("fn", "fn_01", body=(1, 2))], [item("fn", "fn_01", above=["ALPHA"], body=(1,))])
 @ex(1, [item("fn", "fn_01")], [item("fn", "fn_01")], {"ZED-9": ("applied", None)})
+@ex(1, {M.LIB: [ALPHA_FN, *REST]}, {M.XRS: [item("fn", "fn_01"), *REST]})
+@ex(0, {M.LIB: [ALPHA_FN, *REST]}, {M.XRS: [item("fn", "fn_01"), *REST]}, APPLIED)
+@ex(1, {M.LIB: [IMPL, *REST]}, {M.XRS: [IMPL_CHG, *REST]}, APPLIED)
+@ex(1, {M.LIB: [ALPHA_FN, *REST]}, {M.LIB: REST, M.XRS: [item("fn", "fn_01"), *REST]})
 @given(M.cases())
 def test_items(case):
     exp = H.run_and_check(case)

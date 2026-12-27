@@ -184,24 +184,23 @@ def rendered(tree):
 
 
 def _touch(diff, base, head):
+    """Touched base records as (id, path that the change shows them under), touched head records as id."""
     tb, th = set(), set()
     old = new = None
     ro = rn = 0
     o = c = 0
 
-    def hit(tree, f, n, into):
-        for r in tree[f][1] if f in tree else ():
-            if r["span"][0] <= n <= r["span"][1]:
-                into.add(id(r))
+    def hit(tree, f, n):
+        return [id(r) for r in (tree[f][1] if f in tree else ()) if r["span"][0] <= n <= r["span"][1]]
 
     for ln in diff.splitlines():
         if (ro or rn) and ln[:1] in ("-", "+"):
             if ln[0] == "-":
-                hit(base, old, o, tb)
+                tb.update((i, new or old) for i in hit(base, old, o))
                 o, ro = o + 1, ro - 1
             else:
                 if not MARK_RE.match(ln[1:]):
-                    hit(head, new, c, th)
+                    th.update(hit(head, new, c))
                 c, rn = c + 1, rn - 1
             continue
         if ln.startswith("--- "):
@@ -277,13 +276,12 @@ def expect(case, diff):
         return sum(1 for r in tree[f][1] if r["label"] == label and gid in holds.get(id(r), ())) if f in tree else 0
 
     need = {}
-    for side, tree, holds, touched in (("b", base, hb, tb), ("h", head, hh, th)):
-        for f, (_, recs, _) in tree.items():
-            for r in recs:
-                if id(r) in touched:
-                    for gid in holds.get(id(r), ()):
-                        if gid in reg:
-                            need.setdefault(gid, []).append((side, f, r))
+    found = [(shown, f, r) for f, (_, recs, _) in base.items() for r in recs for i, shown in sorted(tb) if i == id(r)]
+    found += [(f, None, r) for f, (_, recs, _) in head.items() for r in recs if id(r) in th]
+    for shown, old, r in found:
+        for gid in (hh if old is None else hb).get(id(r), ()):
+            if gid in reg:
+                need.setdefault(gid, []).append((shown, old, r))
     lane = f"c{case['cards'][1:]}" if case["cards"] else "c7"
     for gid in case["status"]:
         if gid not in reg:
@@ -291,10 +289,10 @@ def expect(case, diff):
     for gid, holders in sorted(need.items()):
         st_, ruling = case["status"].get(gid, (None, None))
         if st_ is None:
-            causes.append({"alts": [(f, r["name"]) for _, f, r in holders], "id": gid, "line": None})
+            causes.append({"alts": [(shown, r["name"]) for shown, _, r in holders], "id": gid, "line": None})
         elif st_ == "applied":
-            alts = [(f, r["name"]) for side, f, r in holders if side == "h" or
-                    count(head, hh, f, r["label"], gid) >= count(base, hb, f, r["label"], gid)]
+            alts = [(shown, r["name"]) for shown, old, r in holders if old is None or
+                    count(head, hh, shown, r["label"], gid) >= count(base, hb, old, r["label"], gid)]
             if alts:
                 causes.append({"alts": alts, "id": gid, "line": None})
         else:
