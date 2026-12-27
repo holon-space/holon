@@ -32,6 +32,8 @@
 #![recursion_limit = "256"]
 
 pub mod boot_error;
+#[cfg(any(unix, windows))]
+pub mod boot_wait;
 pub mod consolidator_epoch;
 pub mod headless_builder_services;
 pub mod integration_projection;

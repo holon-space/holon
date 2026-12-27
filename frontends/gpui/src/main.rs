@@ -1,12 +1,12 @@
 #![recursion_limit = "256"]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use gpui::*;
-use holon_app::BootComponent;
 use holon_app::BootError;
-use holon_app::BootStage;
+use holon_app::boot_wait::finish_boot;
 use holon_frontend::FrontendSession;
 use holon_frontend::cli;
 use holon_frontend::reactive::ReactiveEngine;
@@ -61,19 +61,8 @@ fn main() -> Result<()> {
         tracing::info!("Starting GPUI frontend...");
 
         let mut app = fluxdi::Application::new(module);
-        let timeout = std::time::Duration::from_secs(180);
-        match tokio::time::timeout(timeout, app.bootstrap()).await {
-            Err(_) => Err(BootError::new(
-                BootComponent::Session,
-                BootStage::SessionResolve,
-                anyhow::anyhow!("Bootstrap timed out after {timeout:?}"),
-            )),
-            Ok(Err(e)) => Err(BootError::from_bootstrap_error(e)),
-            Ok(Ok(())) => {
-                tracing::info!("Session ready");
-                Ok(app)
-            }
-        }
+        finish_boot(Duration::from_secs(180), app.bootstrap()).await?;
+        Ok::<_, BootError>(app)
     });
 
     // Boot failed: emit a structured, component-attributed report (which
