@@ -425,6 +425,7 @@ fn toast(kind: LocalToastKind, detail: String, cx: &mut App) {
             detail: detail.into(),
             condition: None,
             refusals: None,
+            question: None,
         },
         cx,
     );

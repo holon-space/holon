@@ -1,21 +1,25 @@
 //! While Holon is closed the page's file gets another text without an id line,
-//! and other files without an id get the page's name. The recorded path says
-//! which of them is the page's: it is read in at once, the others are refused.
+//! and new files without an id get nearly the page's name. The file at the
+//! recorded path stays the page's, and each new file is a page of its own.
 //!
 //! Runs every case of its input space, so there is nothing to draw.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use holon_conditions::ConditionKind;
+use holon_conditions::FileSyncKind;
+use holon_conditions::FileSyncNotice;
 use holon_filesystem::FileSystem as _;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
 
 use super::closed_store::bases;
 use super::closed_store::keep_base;
+use super::kept_copies;
+use super::kept_copies::page_id;
 
 /// The first is the title of the page. The vault is read in the order of the
 /// names, so a home is drawn before and after the other files.
@@ -48,10 +52,16 @@ struct Case {
 #[derive(Debug)]
 struct Seen {
     files: BTreeMap<String, String>,
-    copies: Vec<String>,
-    copy_notices: usize,
+    copies: Vec<kept_copies::Copy>,
     lines: Vec<String>,
-    refused: Vec<(String, String)>,
+    /// The page of the line of each new file.
+    pages: BTreeMap<String, Vec<String>>,
+    refused: Vec<holon_conditions::RefusedFile>,
+    notices: Vec<FileSyncNotice>,
+}
+
+fn line_of(name: &str) -> String {
+    format!("In {name:?}")
 }
 
 async fn rows(app: &TestEnvironment, sql: &str) -> Vec<String> {
@@ -62,44 +72,31 @@ async fn rows(app: &TestEnvironment, sql: &str) -> Vec<String> {
         .collect()
 }
 
-async fn seen(app: &TestEnvironment) -> Seen {
+async fn seen(app: &TestEnvironment, others: &[&str]) -> Seen {
     let scanned = app.org_fs.scan_directory(app.org_root()).await;
-    let (mut files, mut copies) = (BTreeMap::new(), Vec::new());
+    let mut files = BTreeMap::new();
     for path in scanned.expect("scan the vault").files {
         let name = path.file_name().expect("a name").to_string_lossy();
-        if name.contains("notes") {
+        if name.contains("notes") && !holon_core::conflict_copy::is_conflict_copy(&path) {
             let text = app.org_fs.read_to_string(&path).await.expect("read");
-            match holon_core::conflict_copy::is_conflict_copy(&path) {
-                true => copies.push(text),
-                false => {
-                    files.insert(name.to_string(), text);
-                }
-            }
-        }
-    }
-    let bus = app.injector().expect("injector");
-    let bus = bus.resolve::<Arc<holon_conditions::ConditionBus>>();
-    let (mut copy_notices, mut refused) = (0, Vec::new());
-    for condition in bus.current() {
-        match condition.reason {
-            ConditionKind::HolonEditOverruled { .. } => copy_notices += 1,
-            ConditionKind::VaultIngestFailed(found) => {
-                refused.extend(found.examples().iter().map(|file| {
-                    let name = file.path.rsplit('/').next().expect("a name");
-                    (name.to_string(), file.reason.clone())
-                }));
-            }
-            _ => {}
+            files.insert(name.to_string(), text);
         }
     }
     let lines = "SELECT content AS found FROM block_raw \
                  WHERE parent_id = 'block:own-notes' ORDER BY content";
+    let mut pages = BTreeMap::new();
+    for name in others {
+        let line = line_of(name);
+        let page = format!("SELECT parent_id AS found FROM block_raw WHERE content = '{line}'");
+        pages.insert(name.to_string(), rows(app, &page).await);
+    }
     Seen {
         files,
-        copies,
-        copy_notices,
+        copies: kept_copies::copies(app),
         lines: rows(app, lines).await,
-        refused,
+        pages,
+        refused: kept_copies::refused_files(app),
+        notices: kept_copies::file_sync_notices(app),
     }
 }
 
@@ -211,61 +208,93 @@ async fn run(rt: &Arc<tokio::runtime::Runtime>, case: Case) -> Vec<String> {
     app.write_org_file(case.home, &format!("* {NEW_LINE}\n"))
         .await
         .expect("write the page's file anew");
-    let others: BTreeMap<String, String> = NAMES
-        .iter()
-        .filter(|name| **name != case.home)
-        .map(|name| (name.to_string(), format!("* In {name:?}\n")))
-        .collect();
-    for (name, text) in &others {
-        app.write_org_file(name, text).await.expect("write");
+    let others: Vec<&str> = NAMES.into_iter().filter(|n| *n != case.home).collect();
+    for name in &others {
+        app.write_org_file(name, &format!("* {}\n", line_of(name)))
+            .await
+            .expect("write");
     }
 
     let mut wrong = Vec::new();
+    let mut first_ids: Option<BTreeMap<String, Option<String>>> = None;
+    let mut stay_told = false;
     for moment in ["first start", "second start"] {
         start(&mut app).await;
-        let seen = seen(&app).await;
+        let seen = seen(&app, &others).await;
+        println!("[seen] {case:?} {moment}: {seen:#?}");
         let mut check = |holds: bool, what: &str| {
             if !holds {
                 wrong.push(format!("{moment}: {what}: {seen:#?}"));
             }
         };
+        let page_text = &seen.files[case.home];
+        check(
+            page_id(page_text) == Some("own-notes"),
+            "the file on the recorded path is not the page's",
+        );
         check(
             seen.lines.iter().any(|line| line == NEW_LINE),
             "the new text is not the page's",
         );
         check(
-            others
-                .iter()
-                .all(|(name, text)| seen.files.get(name) == Some(text)),
-            "another file changed",
+            seen.lines.iter().all(|line| page_text.contains(line)),
+            "a line of the page is not in its file",
         );
+        for name in &others {
+            let text = &seen.files[*name];
+            let page = page_id(text).map(|id| vec![format!("block:{id}")]);
+            check(
+                page_id(text) != Some("own-notes")
+                    && text.contains(&line_of(name))
+                    && page.as_ref() == Some(&seen.pages[*name]),
+                "a new file is not a page of its own with its line",
+            );
+        }
+        let ids: BTreeMap<String, Option<String>> = seen
+            .files
+            .iter()
+            .map(|(name, text)| (name.clone(), page_id(text).map(str::to_string)))
+            .collect();
+        let different: BTreeSet<_> = ids.values().collect();
+        check(different.len() == NAMES.len(), "two files have one page");
         check(
-            others.keys().all(|other| {
-                seen.refused
-                    .iter()
-                    .any(|(name, reason)| name == other && reason.contains(case.home))
-            }) && seen.refused.len() == others.len(),
-            "not each other file has a notice that names the page's file",
+            first_ids.get_or_insert_with(|| ids.clone()) == &ids,
+            "a file changed its page",
         );
+        check(seen.refused.is_empty(), "a file is refused");
+
         // The user took these out of the file.
         let taken_out = match case.only_in_holon {
             OnlyInHolon::Nothing => &["First note", "Last note"][..],
             _ => &["Last note"],
         };
+        let stays = seen.lines.iter().any(|line| taken_out.contains(&&**line));
+        stay_told |= seen
+            .notices
+            .iter()
+            .any(|n| n.kind == FileSyncKind::LinesStay);
         check(
-            !seen.lines.iter().any(|line| taken_out.contains(&&**line)),
+            !stays || !case.based,
             "a line that the user took out is in the page",
         );
-        let copied = seen.copies.iter().any(|text| text.contains(EDIT));
+        check(
+            !stays || stay_told,
+            "no notice says that lines that the user took out stay",
+        );
+        let copied = seen.copies.iter().any(|copy| copy.text.contains(EDIT));
         if case.only_in_holon != OnlyInHolon::Nothing {
             check(
                 copied || seen.lines.iter().any(|line| line == EDIT),
                 "the edit is lost",
             );
         }
-        let told = usize::from(copied && moment == "first start");
+        let told = seen.copies.iter().filter(|copy| copy.told).count();
         check(
-            (seen.copies.len(), seen.copy_notices) == (usize::from(copied), told),
+            (seen.copies.len(), told)
+                == (
+                    usize::from(copied),
+                    usize::from(copied && moment == "first start"),
+                ),
             "a copy without need, or not the notice of one",
         );
         stop(&mut app).await;

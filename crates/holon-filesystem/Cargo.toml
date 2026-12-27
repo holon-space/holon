@@ -11,7 +11,7 @@ publish = false
 ignored = ["workspace-hack"]
 
 [features]
-# Named points where a test makes the file-sync controller die (a crash or a
+# Named points where a test makes the file sync die (a crash or a
 # power loss) or wait. Off by default; the integration tests' `test-infra`
 # enables it.
 crash-injection = []
@@ -23,26 +23,19 @@ tracing.workspace = true
 async-trait.workspace = true
 sha2.workspace = true
 hex.workspace = true
-percent-encoding = "2.3"
 serde.workspace = true
-serde_json.workspace = true
 holon-core.workspace = true
 holon-macros.workspace = true
 holon-api.workspace = true
-holon-conditions.workspace = true
-planted-faults.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+planted-faults.workspace = true
 
 # Native-only adapters: RealFileSystem (tokio::fs + gitignore-aware scan),
-# NotifyWatcher (notify), the command after a file write (tokio::process).
-# tokio refuses fs/process on wasm targets; the wasm surface of this crate is
+# NotifyWatcher (notify). tokio refuses fs on wasm targets; the wasm surface of this crate is
 # the port traits + sync base store only (see lib.rs cfg gates).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["fs", "process", "rt", "sync", "time"] }
-holon-net.workspace = true
-holon-net-shell.workspace = true
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 ignore.workspace = true
-tempfile.workspace = true
 notify = "8.0"
 
 [target.'cfg(unix)'.dependencies]
@@ -50,5 +43,6 @@ libc = "0.2"
 
 [dev-dependencies]
 proptest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 tracing-subscriber.workspace = true

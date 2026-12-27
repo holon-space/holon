@@ -1,5 +1,7 @@
 # ADR 0030 — Birth atomicity: transitions fire in the authority; mirrors converge under their own contract
 
+**Superseded in part by [ADR 0038](0038-file-sync-core.md):** the file write-back named here is replaced; a page file is written by an exchange with a slot, not by a rename over it, and the records of the file sync say which file holds a page.
+
 Date: 2026-08-08. Status: accepted (Martin, after senior-review with codebase validation;
 amended same day per an independent second review that verified every cited mechanism
 against the code — amendments corrected claims of fact and scope, no Decision reversed).

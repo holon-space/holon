@@ -60,7 +60,7 @@ set -euo pipefail
 # gate's own slot. A step is <n>:<name>, its number in gate-steps.jsonl.
 TRACKS=(
   "13:hand-authored 17:timing-gate-build 7:gate-arch 14:projector-lag-lock 5:check-dioxus-web-wasm 6:check-worker-wasm 8:arch-validate 18:guests-verify"
-  "19:extra-nextest 15:windowed-gate"
+  "19:extra-nextest 25:file-sync-core 15:windowed-gate"
   "11:keystone-smoke 3:check-release-shape 4:check-frontend-wasm 12:loro-suite 10:analyze-arch 22:keystone-tour 24:test-blit-linuxfb-armv7 9:featuremap"
 )
 QUIET_TRACK=1
@@ -205,7 +205,7 @@ READS = {
     "check-dioxus-web-wasm": set(), "check-worker-wasm": set(), "arch-validate": set(), "featuremap": REGISTER,
     "guests-verify": set(), "extra-nextest": REGISTER, "windowed-gate": {LIST}, "keystone-smoke": {LIST},
     "check-release-shape": set(), "check-frontend-wasm": set(), "loro-suite": set(), "analyze-arch": set(),
-    "keystone-tour": {LIST}, "test-blit-linuxfb-armv7": set(),
+    "keystone-tour": {LIST}, "test-blit-linuxfb-armv7": set(), "file-sync-core": set(),
 }
 # The steps where the list only judges the reds after the run, except in these test modules.
 INTEGRATION = "holon-integration-tests::integration"

@@ -314,10 +314,18 @@ fn a_value_the_file_cannot_hold_is_a_render_loss() {
         &document.id,
     )
     .expect("org render");
-    let lost: Vec<&str> = rendered.losses.iter().map(|l| l.block.as_str()).collect();
+    let lost: Vec<(&str, &str)> = rendered
+        .losses
+        .iter()
+        .map(|l| (l.block.as_str(), l.field.as_str()))
+        .collect();
     assert_eq!(
         lost,
-        ["block:tagged", "block:keyed"],
+        [
+            ("block:tagged", "tags"),
+            ("block:tagged", "content"),
+            ("block:keyed", "a b")
+        ],
         "{:#?}",
         rendered.losses
     );

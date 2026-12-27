@@ -81,11 +81,11 @@ print("Model checking completed. No error has been found.")
 
 # (name, file, text, the planted text): each must turn a property red
 PLANTED = [
-    ("cache absent", "tlc.py", "stored = None if dump else read_entry(entry_path)", "stored = None"),
+    ("cache absent", "tlc.py", "stored = read_entry(entry_path)", "stored = None"),
     ("a module left out of the key, kept in the folder", "tlc.py",
      '"modules": sorted(modules.items()),', '"modules": sorted(modules.items())[1:],'),
     ("the config left out of the key", "tlc.py", '"cfg": cfg,', '"cfg": "",'),
-    ("a crash stored", "tlc.py", "if dump or found is None:", "if dump:"),
+    ("a crash stored", "tlc.py", "if found is None:", "if False:"),
     ("expected rows compared before the store", "run.py",
      """            if result != ("holds" if r.expected == "holds" else "violated"):""",
      """            body = "\\n".join(l for l in text.splitlines() if not l.startswith(("CMD:", "CACHED:")))

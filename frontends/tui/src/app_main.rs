@@ -236,43 +236,6 @@ impl App for AppMain {
                 return Ok(handle_edit_input(&mut global_data.state, input_event));
             }
 
-            // Handle Ctrl+R sync
-            if let InputEvent::Keyboard(KeyPress::WithModifiers {
-                key: Key::Character('r'),
-                mask,
-            }) = input_event
-            {
-                if mask.ctrl_key_state == r3bl_tui::KeyState::Pressed {
-                    match global_data.state.session.operation_engine() {
-                        Some(operation_engine) => {
-                            tracing::info!("[TUI] Sync triggered (Ctrl+r)");
-                            let sync = operation_engine.execute_operation(
-                                &EntityName::new("*"),
-                                "sync",
-                                std::collections::HashMap::new(),
-                                holon_api::OpOrigin::User,
-                            );
-                            tokio::spawn(async move {
-                                match sync.await {
-                                    Ok(_) => tracing::info!("[TUI] Sync completed"),
-                                    Err(e) => tracing::error!("[TUI] Sync failed: {}", e),
-                                }
-                            });
-                            global_data.state.status_message = "Syncing...".to_string();
-                        }
-                        None => {
-                            tracing::warn!(
-                                "[TUI] Sync unavailable: no operation engine wired (no-Turso \
-                                 session)"
-                            );
-                            global_data.state.status_message =
-                                "Sync unavailable (no-Turso session)".to_string();
-                        }
-                    }
-                    return Ok(EventPropagation::ConsumedRender);
-                }
-            }
-
             // Ctrl+T: cycle task state on the focused Block. Mirrors GPUI's
             // Cmd+Enter on a focused editor — picks the next state in the
             // configured cycle (TODO → DOING → DONE → unset, etc.). r3bl
@@ -1285,7 +1248,7 @@ fn render_status_bar(pipeline: &mut RenderPipeline, size: Size, status_msg: &str
     let color_fg = tui_color!(hex "#E9C940");
 
     let help_text = format!(
-        "^q Exit | ^r Sync | Space · leader (↑↓←→⏎ x) | ↑↓ Move | Tab Panel | Enter Edit | {}",
+        "^q Exit | Space · leader (↑↓←→⏎ x) | ↑↓ Move | Tab Panel | Enter Edit | {}",
         status_msg
     );
 

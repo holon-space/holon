@@ -1,12 +1,13 @@
 //! `FileChangeSource` port (ADR 0011): "how I learn a file changed".
 //!
-//! Sits *below* the org-side `VaultFileWatcher`: this port emits raw change
-//! events; content-hash gating / extension / gitignore filtering stay with the
-//! consumer so prod and tests share the same dedupe and echo-suppression path.
+//! This port gives raw change events. A consumer treats each one as a hint and
+//! reads the file: the event says nothing about the text.
 
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::mpsc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -59,6 +60,7 @@ pub struct FileChange {
 /// seconds (`notify::watch(_, Recursive)` takes 9+ s on macOS for populated
 /// trees) — call it from `spawn_blocking` after signalling readiness.
 /// Subscribers created before `arm` receive all events delivered after it.
+/// A second call watches the folder that is at `root` now, and ends the first.
 pub trait FileChangeSource: Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<FileChange>;
     fn arm(&self, root: &Path) -> std::io::Result<()>;
@@ -68,8 +70,7 @@ pub trait FileChangeSource: Send + Sync {
 /// pairing is abandoned and the `From` is disclosed as a plain `Remove`. macOS
 /// FSEvents delivers both sides of a `mv` in the same callback batch (adjacent
 /// events), so the partner — when there is one — arrives well within this
-/// window; a lone side (move in/out of the watched root) is flushed by the next
-/// event or repaired by the controller's poll backstops.
+/// window; a lone side (a move out of the watched root) is told when it ends.
 const RENAME_PAIR_WINDOW: Duration = Duration::from_millis(500);
 
 /// Pairs the two sides of a rename that a backend reports separately.
@@ -82,16 +83,14 @@ const RENAME_PAIR_WINDOW: Duration = Duration::from_millis(500);
 /// arrives within [`RENAME_PAIR_WINDOW`], emits a single atomic
 /// `Rename { from }`. `Both` (source+target in one event) needs no buffering.
 ///
-/// The buffer holds AT MOST one pending `From`. Any non-pairing event flushes a
-/// stale pending as a disclosed `Remove`, so an event is never held longer than
-/// until the next event — and any side that is nonetheless swallowed is
-/// repaired by `FileSyncController::poll_tracked_files` / `poll_new_files`.
+/// The buffer holds AT MOST one pending `From`, and never longer than
+/// [`RENAME_PAIR_WINDOW`]: then [`RenamePairing::time_passes`] tells it as a
+/// `Remove`.
 /// A backend-agnostic raw filesystem signal — ONE per path. `notify::Event`s
 /// map to a sequence of these ([`notify_event_to_signals`]); the pairing state
 /// machine ([`RenamePairing::classify`]) consumes them. Decoupling from
 /// `notify` lets the pairing be exercised deterministically (no fsevents) AND
-/// across crates (the org-side sync tests drive the pairing through the
-/// controller).
+/// across crates.
 ///
 /// macOS `Any` (which side is unknown) is resolved to `RenameFrom`/`RenameTo`
 /// at mapping time via on-disk existence, so `classify` never needs the fs.
@@ -218,12 +217,11 @@ fn notify_event_to_signals(
 ///     move-out whose `To` never came). A relevant event interposing WITHIN the
 ///     window leaves the pending intact — two unrelated org events can
 ///     legitimately interleave with a rename pair on fsevents.
-///   * **Pair at any age** — a `To` always pairs with a pending `From`
-///     regardless of age; the window only bounds the *unpaired* case.
+///   * **Pair at any age** — a `To` always pairs with a `From` that is still
+///     pending, also when a loaded machine hands it over late.
 ///
-/// The flushed `Remove` is additionally safety-netted at the controller
-/// (`on_file_deleted` id-based reunification), and any swallowed side is
-/// repaired by `poll_tracked_files` / `poll_new_files`.
+/// A flushed `Remove` is only a hint: the file sync takes a page away only
+/// after a listing that proves its file gone.
 ///
 /// ## Our own atomic write-backs are renames too
 ///
@@ -263,8 +261,8 @@ impl RenamePairing {
     }
 
     /// Flush the pending `From` ONLY if it has aged past the pairing window.
-    /// Called from plain (non-rename) relevant signals — never from irrelevant
-    /// ones, and never for a still-fresh pending.
+    /// Called when time passes and from plain (non-rename) relevant signals —
+    /// never from irrelevant ones, and never for a still-fresh pending.
     fn maybe_timeout_flush(
         pending: &mut Option<(PathBuf, Instant)>,
         now: Instant,
@@ -277,6 +275,19 @@ impl RenamePairing {
         if stale {
             Self::flush_pending(pending, out);
         }
+    }
+
+    /// How long the pending `From` still waits for its `To`.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        let (_, at) = self.pending_from.as_ref()?;
+        Some((*at + RENAME_PAIR_WINDOW).saturating_duration_since(now))
+    }
+
+    /// Tells a pending `From` whose window has ended.
+    pub fn time_passes(&mut self, now: Instant) -> Vec<(PathBuf, FileChangeKind)> {
+        let mut out = Vec::new();
+        Self::maybe_timeout_flush(&mut self.pending_from, now, &mut out);
+        out
     }
 
     /// Classify one [`RawFsSignal`] into zero or more `(path, kind)` emissions,
@@ -318,7 +329,7 @@ impl RenamePairing {
                 } else if is_relevant(p) {
                     // A new source side. Supersede any existing pending,
                     // flushing it as a Remove (a distinct file that moved and
-                    // never paired — safety-netted at the controller). Rare:
+                    // never paired). Rare:
                     // one `mv` yields exactly one source side.
                     Self::flush_pending(pending, &mut out);
                     *pending = Some((p.clone(), now));
@@ -327,12 +338,14 @@ impl RenamePairing {
                     // recognizing a replacement whose own `To` has already
                     // passed.
                     self_replacements.clear();
+                } else {
+                    // A folder, for example: told at once, `pending` stays.
+                    out.push((p.clone(), FileChangeKind::Remove));
                 }
-                // Irrelevant source side: ignore, do NOT touch pending.
             }
             RawFsSignal::RenameTo(p) => {
                 if !is_relevant(p) {
-                    // Irrelevant target side: ignore, do NOT touch pending.
+                    out.push((p.clone(), FileChangeKind::Create));
                 } else if self_replacements
                     .iter()
                     .any(|(temp, _)| crate::fs_port::is_atomic_temp_of(temp, p))
@@ -421,35 +434,53 @@ impl NotifyWatcher {
     }
 
     fn build_watcher(&self) -> notify::Result<RecommendedWatcher> {
-        let event_tx = self.tx.clone();
+        let changes = self.tx.clone();
         let extensions = self.extensions.clone();
-        let pairing = Mutex::new(RenamePairing::default());
-        notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| match res {
-            Ok(event) => {
-                let signals = notify_event_to_signals(&event, &|p: &Path| p.exists());
-                let now = Instant::now();
-                let mut pairing = pairing
-                    .lock()
-                    .expect("NotifyWatcher rename-pairing mutex poisoned");
-                for signal in &signals {
-                    // Cheap extension relevance here; the full
-                    // gitignore/VCS filter stays in the `VaultFileWatcher`
-                    // bridge. This is enough to keep a foreign interposer
-                    // (lock file, byte-syncer temp) from disturbing a
-                    // pending rename `From`.
-                    let emissions =
-                        pairing.classify(signal, now, &|p: &Path| has_vault_ext(p, &extensions));
-                    for (path, kind) in emissions {
-                        let seq = NOTIFY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        // send only errors with no subscribers — fine.
-                        let _ = event_tx.send(FileChange { path, kind, seq });
-                    }
-                }
-            }
-            Err(e) => {
+        let (events_tx, events) = mpsc::channel();
+        // The thread ends with the watcher, which owns `events_tx`.
+        std::thread::Builder::new()
+            .name("vault-watch".into())
+            .spawn(move || tell_changes(&events, &changes, &extensions))?;
+        notify::recommended_watcher(events_tx)
+    }
+}
+
+/// Hands on what the OS reports. An event that is here already goes before the
+/// end of the pairing window, so a late thread does not split a rename.
+fn tell_changes(
+    events: &mpsc::Receiver<notify::Result<notify::Event>>,
+    changes: &broadcast::Sender<FileChange>,
+    extensions: &[String],
+) {
+    // Cheap extension relevance here; the full gitignore/VCS filter stays in
+    // the `VaultFileWatcher` bridge.
+    let is_relevant = |p: &Path| has_vault_ext(p, extensions);
+    let mut pairing = RenamePairing::new();
+    loop {
+        // ALLOW(physical_time): `recv_timeout` waits in physical time, and the
+        // window goes with it
+        let event = match pairing.wait(Instant::now()) {
+            Some(wait) => events.recv_timeout(wait),
+            None => events.recv().map_err(RecvTimeoutError::from),
+        };
+        let now = Instant::now();
+        let told: Vec<_> = match event {
+            Ok(Ok(event)) => notify_event_to_signals(&event, &|p: &Path| p.exists())
+                .iter()
+                .flat_map(|signal| pairing.classify(signal, now, &is_relevant))
+                .collect(),
+            Ok(Err(e)) => {
                 tracing::error!("[NotifyWatcher] watcher error: {e}");
+                continue;
             }
-        })
+            Err(RecvTimeoutError::Timeout) => pairing.time_passes(now),
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        for (path, kind) in told {
+            let seq = NOTIFY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            // send only errors with no subscribers — fine.
+            let _ = changes.send(FileChange { path, kind, seq });
+        }
     }
 }
 
@@ -460,7 +491,7 @@ impl FileChangeSource for NotifyWatcher {
 
     fn arm(&self, root: &Path) -> std::io::Result<()> {
         let mut slot = self.watcher.lock().expect("NotifyWatcher mutex poisoned");
-        assert!(slot.is_none(), "NotifyWatcher armed twice");
+        *slot = None;
         #[cfg(feature = "crash-injection")]
         if crate::crash_injection::fires("build_watcher") {
             return Err(std::io::Error::other(
@@ -644,6 +675,42 @@ mod tests {
         }
     }
 
+    proptest! {
+        /// Folders beside a page rename: each folder half is told at once, and
+        /// what is told about the pages is the same as without the folders.
+        #[test]
+        fn a_folder_rename_is_told_and_leaves_the_pages_alone(
+            signals in prop::collection::vec(
+                ("/vault/[ab](\\.org)?", 0..4u8, 0..2 * RENAME_PAIR_WINDOW.as_millis() as u64),
+                1..12,
+            ),
+        ) {
+            let start = Instant::now();
+            let mut at = start;
+            let (mut mixed, mut alone) = (RenamePairing::new(), RenamePairing::new());
+            for (path, what, wait) in signals {
+                at += Duration::from_millis(wait);
+                let path = PathBuf::from(path);
+                let signal = match what {
+                    0 => RawFsSignal::RenameFrom(path.clone()),
+                    1 => RawFsSignal::RenameTo(path.clone()),
+                    2 => RawFsSignal::Create(path.clone()),
+                    _ => RawFsSignal::Remove(path.clone()),
+                };
+                let told = mixed.classify(&signal, at, &rel);
+                if rel(&path) {
+                    prop_assert_eq!(told, alone.classify(&signal, at, &rel));
+                } else {
+                    let kind = match what {
+                        0 | 3 => FileChangeKind::Remove,
+                        _ => FileChangeKind::Create,
+                    };
+                    prop_assert_eq!(told, vec![(path, kind)]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn irrelevant_interposer_must_not_flush_pending() {
         // REFUTATION RED->GREEN (verifier 2026-07-27): a byte-syncer /
@@ -737,6 +804,98 @@ mod tests {
             !out.iter().any(|(_, k)| *k == FileChangeKind::Remove),
             "an irrelevant event must never flush the pending From, even when stale"
         );
+    }
+
+    #[derive(Debug, Clone)]
+    enum Act {
+        MoveOut(PathBuf),
+        /// The `To` half comes `late` after the `From` half, `noise` between
+        /// them.
+        Rename {
+            from: PathBuf,
+            to: PathBuf,
+            late: Duration,
+            noise: Option<RawFsSignal>,
+        },
+        Noise(RawFsSignal),
+    }
+
+    /// Acts, each with its time after the act before it.
+    fn acts() -> impl Strategy<Value = Vec<(Duration, Act)>> {
+        let page = || (0..4usize).prop_map(|i| PathBuf::from(format!("/vault/{i}.org")));
+        let noise = || {
+            prop_oneof![
+                page().prop_map(RawFsSignal::Modify),
+                Just(RawFsSignal::Create("/vault/.syncthing.tmp".into())),
+            ]
+        };
+        let act = prop_oneof![
+            page().prop_map(Act::MoveOut),
+            (page(), page(), 0..500u64, prop::option::of(noise())).prop_map(
+                |(from, to, late, noise)| Act::Rename {
+                    from,
+                    to,
+                    late: Duration::from_millis(late),
+                    noise,
+                }
+            ),
+            noise().prop_map(Act::Noise),
+        ];
+        let gap = prop_oneof![Just(0u64), 1..500u64, 500..2000u64].prop_map(Duration::from_millis);
+        prop::collection::vec((gap, act), 1..12)
+    }
+
+    proptest! {
+        /// Each page that went is told once and in order: as one `Rename` when
+        /// its `To` comes, else as a `Remove` before the window has ended, also
+        /// when nothing more happens. The test drives the clock.
+        #[test]
+        fn a_page_that_went_is_told_within_the_window(acts in acts()) {
+            let mut now = Instant::now();
+            let (mut signals, mut want) = (Vec::new(), Vec::new());
+            for (gap, act) in acts {
+                now += gap;
+                match act {
+                    Act::MoveOut(page) => {
+                        signals.push((now, RawFsSignal::RenameFrom(page.clone())));
+                        want.push((now, now + RENAME_PAIR_WINDOW, page, FileChangeKind::Remove));
+                    }
+                    Act::Rename { from, to, late, noise } => {
+                        signals.push((now, RawFsSignal::RenameFrom(from.clone())));
+                        signals.extend(noise.map(|noise| (now + late / 2, noise)));
+                        now += late;
+                        signals.push((now, RawFsSignal::RenameTo(to.clone())));
+                        want.push((now, now, to, FileChangeKind::Rename { from }));
+                    }
+                    Act::Noise(noise) => signals.push((now, noise)),
+                }
+            }
+
+            let mut pairing = RenamePairing::new();
+            let mut told = Vec::new();
+            let mut clock = signals[0].0;
+            for (at, signal) in signals {
+                let end = pairing.wait(clock).map(|wait| clock + wait);
+                if let Some(end) = end.filter(|end| *end < at) {
+                    told.extend(pairing.time_passes(end).into_iter().map(|t| (end, t)));
+                }
+                told.extend(pairing.classify(&signal, at, &rel).into_iter().map(|t| (at, t)));
+                clock = at;
+            }
+            if let Some(wait) = pairing.wait(clock) {
+                let end = clock + wait;
+                told.extend(pairing.time_passes(end).into_iter().map(|t| (end, t)));
+            }
+            told.retain(|(_, (_, kind))| {
+                matches!(kind, FileChangeKind::Remove | FileChangeKind::Rename { .. })
+            });
+
+            prop_assert_eq!(told.len(), want.len(), "told {:?}, want {:?}", told, want);
+            for ((at, (path, kind)), (first, last, page, want)) in told.iter().zip(&want) {
+                prop_assert_eq!((path, kind), (page, want));
+                prop_assert!(first <= at && at <= last, "{:?} is told too late", page);
+            }
+        }
     }
 
     /// The raw-signal sequence the LIVE macOS watcher produces for one atomic
@@ -877,9 +1036,8 @@ mod tests {
 
     /// Collects changes until `done` holds or [`LIVE_BUDGET`] passes. After
     /// each quiet spell longer than [`RENAME_PAIR_WINDOW`] it rewrites
-    /// `nudge`: the pairing discloses an aged `From` only when a later relevant
-    /// event arrives. Panics when no nudge came back, so a stalled `fseventsd`
-    /// is not reported as a lost event.
+    /// `nudge`. Panics when no nudge came back, so a stalled `fseventsd` is
+    /// not reported as a lost event.
     async fn collect_until(
         rx: &mut broadcast::Receiver<FileChange>,
         nudge: &Path,
@@ -969,6 +1127,59 @@ mod tests {
         );
     }
 
+    /// A person moves a page out of the vault and does nothing more there. No
+    /// property test: each case waits for the watcher of the OS.
+    #[tokio::test]
+    async fn a_live_move_out_is_told_without_a_later_event() {
+        for was_back in [false, true] {
+            let outside = tempfile::tempdir().unwrap();
+            let (_dir, root, _watcher, mut rx) = armed_vault().await;
+            seed(&mut rx, &root, &["a.org"]).await;
+            let (page, aside) = (root.join("a.org"), outside.path().join("a.org"));
+            if was_back {
+                std::fs::rename(&page, &aside).unwrap();
+                std::fs::rename(&aside, &page).unwrap();
+                let back = async { while rx.recv().await.unwrap().path != page {} };
+                tokio::time::timeout(LIVE_BUDGET, back).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                while rx.try_recv().is_ok() {}
+            }
+            std::fs::rename(&page, &aside).unwrap();
+            let heard = async { while rx.recv().await.unwrap().path != page {} };
+            let heard = tokio::time::timeout(LIVE_BUDGET, heard).await;
+            assert!(
+                heard.is_ok(),
+                "nobody hears that a page went, was back: {was_back}"
+            );
+        }
+    }
+
+    /// The same for a folder with pages. The OS tells the folder and no page in
+    /// it.
+    #[tokio::test]
+    async fn a_live_folder_move_out_is_told_without_a_later_event() {
+        for was_back in [false, true] {
+            let outside = tempfile::tempdir().unwrap();
+            let (_dir, root, _watcher, mut rx) = armed_vault().await;
+            let (folder, aside) = (root.join("pages"), outside.path().join("pages"));
+            std::fs::create_dir(&folder).unwrap();
+            seed(&mut rx, &root, &["pages/a.org", "pages/b.org"]).await;
+            if was_back {
+                std::fs::rename(&folder, &aside).unwrap();
+                std::fs::rename(&aside, &folder).unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            while rx.try_recv().is_ok() {}
+            std::fs::rename(&folder, &aside).unwrap();
+            let heard = async { while rx.recv().await.unwrap().path != folder {} };
+            let heard = tokio::time::timeout(LIVE_BUDGET, heard).await;
+            assert!(
+                heard.is_ok(),
+                "nobody hears that a folder went, was back: {was_back}"
+            );
+        }
+    }
+
     /// The other half of the live guarantee: a genuine in-vault rename still
     /// arrives as ONE atomic `Rename`, so the recognition above cannot have
     /// bought its safety by suppressing real renames.
@@ -988,5 +1199,48 @@ mod tests {
             seen.iter().any(is_pair),
             "the in-vault rename lost its pairing: {seen:?}"
         );
+    }
+
+    /// An example, because only the OS decides how it reports a folder: one
+    /// rename, one move, one move out of the vault and one into it.
+    #[tokio::test]
+    async fn a_live_folder_rename_or_move_tells_both_paths() {
+        let outside = tempfile::tempdir().unwrap();
+        let (_dir, root, _watcher, mut rx) = armed_vault().await;
+        let away = outside.path().join("away");
+        for folder in ["old", "sub"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        seed(&mut rx, &root, &["old/page.org"]).await;
+
+        for (from, to) in [
+            (root.join("old"), root.join("new")),
+            (root.join("new"), root.join("sub/moved")),
+            (root.join("sub/moved"), away.clone()),
+            (away, root.join("back")),
+        ] {
+            std::fs::rename(&from, &to).unwrap();
+            let expected: Vec<String> = [&from, &to]
+                .into_iter()
+                .filter(|path| path.starts_with(&root))
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            let tells = |seen: &Seen, name: &String| {
+                seen.iter().any(|(n, kind)| {
+                    n == name
+                        || matches!(kind, FileChangeKind::Rename { from } if from.ends_with(name))
+                })
+            };
+            let seen = collect_until(&mut rx, &root.join("nudge.org"), |seen| {
+                expected.iter().all(|name| tells(seen, name))
+            })
+            .await;
+            for name in &expected {
+                assert!(
+                    tells(&seen, name),
+                    "{from:?} -> {to:?}: {name} was not told: {seen:?}"
+                );
+            }
+        }
     }
 }

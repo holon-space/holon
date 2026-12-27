@@ -4,8 +4,8 @@ This document explains how model checking, the Petri-net executor, the
 functional core and the tests fit together. It states the target, what each
 part proves, and which gaps the tests still close.
 
-Status: the method is in use for hand-written specs (`Writeback.tla`,
-`SettleWake.tla`, `HomeBySettle.tla`). Two parts are hypotheses that spikes
+Status: the method is in use for hand-written specs (the `File*.tla`
+specs, `SettleWake.tla`). Two parts are hypotheses that spikes
 test now:
 - A spec generated from a net file: `WorkRuntimeSpike.md`.
 - A hand-written spec of the executor's reader isolation (its spike report lands with that spec).
@@ -79,7 +79,7 @@ not state. For the work-runtime net (`WorkRuntimeNet.tla`) these are:
     reader: the spec does not model a held effect.
 
 For normal code this is not possible. A hand-written spec repeats the logic of
-the code (`HomeBySettle.tla` repeats the supervision of `home_by`), and the
+the code (`FileCrash.tla` repeats the take-in and the write of file sync), and the
 copy can drift. The check of the `Models:` anchors and the conformance PBTs
 keep a hand-written spec close to its code. They do not make the drift
 impossible.

@@ -103,7 +103,7 @@ pub(crate) fn lookup(doc: &LoroDoc, stable_id: &str) -> Option<TreeID> {
 
 /// Every live node that carries `stable_id` in `doc`, ascending, as of the
 /// doc's last commit.
-pub(crate) fn live_carriers(doc: &LoroDoc, stable_id: &str) -> Vec<TreeID> {
+pub fn live_carriers(doc: &LoroDoc, stable_id: &str) -> Vec<TreeID> {
     let index = index_of(doc);
     let mut index = index.lock().unwrap();
     let tree = doc.get_tree(TREE_NAME);

@@ -48,9 +48,9 @@ line of a shared block in its file. The notice in the condition list says
 - The desktop window cuts a notice after 320 characters. So the warning is a
   line of its own in `NestedShareLoaded` and `DuplicateMount`, and it stands
   before the reason or the list in the pairing refusal and in `mount_role`.
-- `an_edit_of_a_shared_blocks_place_says_what_to_do` reads the notice after an
-  edit of the file. The tests named `*_warns_before_unsharing` and the module
-  `ending_a_share_is_warned_of` read the others.
+- `an_edit_of_a_shared_block_in_its_file_arrives` expects that such an edit
+  arrives without a notice. The tests named `*_warns_before_unsharing` and the module
+  `ending_a_share_is_warned_of` read the notices.
 
 ## Search by meaning
 

@@ -1,15 +1,15 @@
 //! Transition: the user renames a recipe the cooklang adapter refuses.
 //!
 //! @pbt rung external
-//!   moves the `.cook` file in the watched in-memory vault in one atomic
+//!   moves the `.cook` file in the watched vault in one atomic
 //!   rename and lets the production FileSyncController ingest the move.
 //! @pbt covers ingest-refusals-group-by-format — a renamed refused file leaves
 //!   its format's group under the old path and stays in it under the new one,
 //!   whether or not it has a document (D71.b)
 //!
 //! A file saved broken has no document; the seeded recipe broken by
-//! `BreakIngestedRecipe` has one, which keeps its id and is retitled to the new
-//! file stem.
+//! `BreakIngestedRecipe` has one. A refused text names no page, so the page
+//! goes with the old file name, and the text stays in the renamed file.
 
 use holon_pbt_core::TransitionFactory;
 use holon_pbt_core::TransitionRef;
@@ -104,23 +104,7 @@ impl TransitionRef<ReferenceState> for RenameRefusedRecipe {
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
         if state.read_only_recipe_file() == Some(self.from.as_str()) {
-            // File-move spec: the page title follows the file name, refused
-            // bytes or not.
-            let page = crate::pbt::composed::wide_e2e::read_only_recipe_page();
-            let stem = std::path::Path::new(&self.to)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .expect("a rename target has a stem")
-                .to_string();
-            state.read_only.rename_file(&self.from, &self.to);
-            state
-                .domain
-                .block_state
-                .blocks
-                .get_mut(&page)
-                .expect("the seeded recipe's page is modeled")
-                .content = stem;
-            state.recanon_and_rebuild();
+            state.retire_read_only_file(&self.from);
         }
         state.refused_recipes.remove(&self.from);
         state.refused_recipes.insert(self.to.clone());
@@ -136,7 +120,7 @@ crate::cap_transition! {
     }
     sql_budget: |_me, _state| {
         // The refused destination writes nothing; a recipe with a document
-        // re-homes it and retitles its page.
+        // takes its page and steps out.
         ExpectedSql {
             reads: 8,
             writes: 4,

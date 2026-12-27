@@ -221,15 +221,15 @@ pub(crate) fn any_share_target() -> impl Strategy<Value = ShareTarget> {
 pub(crate) enum ReleasePoint {
     /// As soon as the boot reaches the rehydration.
     AtOnce,
-    /// Once the org-writeback stream has given up, or at once when the boot
-    /// reaches the rehydration before the stream was spawned.
-    AfterWritebackOutcome,
+    /// Once the file sync is at rest, or at once when it did not start before
+    /// the rehydration.
+    AfterFileSyncRests,
 }
 
 pub(crate) fn any_release_point() -> impl Strategy<Value = ReleasePoint> {
     prop_oneof![
         Just(ReleasePoint::AtOnce),
-        Just(ReleasePoint::AfterWritebackOutcome),
+        Just(ReleasePoint::AfterFileSyncRests),
     ]
 }
 
@@ -252,8 +252,36 @@ pub(crate) fn any_page_edit(pages: usize) -> impl Strategy<Value = PageEdit> {
     })
 }
 
+/// The text that a file has to have: Holon's own without the mark of the share,
+/// which no file shows. A shared text without the mark lost its share.
+fn file_text(in_holon: &str, shared: bool) -> Result<String, String> {
+    let mark = in_holon
+        .split_inclusive('\n')
+        .find(|line| line.starts_with(":shared-tree-id: "));
+    match (mark, shared) {
+        (Some(mark), true) => Ok(in_holon.replace(mark, "")),
+        (None, false) => Ok(in_holon.to_string()),
+        (None, true) => Err(format!("LOST ITS SHARE in Holon:\n{in_holon}")),
+        (Some(_), false) => Err(format!("is in a share that nobody made:\n{in_holon}")),
+    }
+}
+
+/// Fixed rows: the oracle itself has no input but its text.
+#[test]
+fn file_text_finds_a_lost_share() {
+    let marked = "* a\n:PROPERTIES:\n:ID: a\n:shared-tree-id: s1\n:END:\n";
+    let plain = "* a\n:PROPERTIES:\n:ID: a\n:END:\n";
+    assert_eq!(file_text(marked, true).as_deref(), Ok(plain));
+    assert_eq!(file_text(plain, false).as_deref(), Ok(plain));
+    assert!(file_text(plain, true).is_err(), "the share is lost");
+    assert!(file_text(marked, false).is_err(), "nobody shared it");
+    let of_two = format!("{marked}{}", marked.replace("s1", "s2"));
+    let of_two = file_text(&of_two, true).expect("it has a mark");
+    assert!(of_two.contains(":shared-tree-id: s2"), "{of_two}");
+}
+
 /// Each of `pages` has an org file equal to the write-back render of its
-/// document; `shared` labels the shared pages in the failure.
+/// document. `shared` names the pages that are shared as a whole.
 pub(crate) async fn files_match_store(
     env: &TestEnvironment,
     pages: impl IntoIterator<Item = usize>,
@@ -278,10 +306,10 @@ pub(crate) async fn files_match_store(
             .await
             .map_err(|e| format!("render {doc}: {e:#}"))?;
         let role = if shared(n) { " (shared)" } else { "" };
-        if rendered.text != disk {
+        let expected = file_text(&rendered.text, shared(n)).map_err(|e| format!("{file} {e}"))?;
+        if expected != disk {
             return Err(format!(
-                "{file}{role} differs from the store's render.\n--- disk\n{disk}\n--- store\n{}",
-                rendered.text
+                "{file}{role} differs from the store's render.\n--- disk\n{disk}\n--- store\n{expected}"
             ));
         }
     }
@@ -343,12 +371,13 @@ pub(crate) async fn vault_on_disk(
                     .render_document(&container, &path)
                     .await
                     .map_err(|e| format!("render {container}: {e:#}"))?;
-                if rendered.text != disk {
-                    problems.push(format!(
-                        "the container file {} differs from the store's render.\n--- disk\n{disk}\n--- store\n{}",
-                        path.display(),
-                        rendered.text
-                    ));
+                match file_text(&rendered.text, true) {
+                    Ok(expected) if expected == disk => {}
+                    Ok(expected) => problems.push(format!(
+                        "the container file {} differs from the store's render.\n--- disk\n{disk}\n--- store\n{expected}",
+                        path.display()
+                    )),
+                    Err(e) => problems.push(format!("the container file {} {e}", path.display())),
                 }
             }
         }
@@ -387,7 +416,9 @@ pub(crate) async fn vault_on_disk(
         }
     }
 
-    if let Err(e) = files_match_store(ctx, pages, |n| n == shared_page).await {
+    if let Err(e) =
+        files_match_store(ctx, pages, |n| n == shared_page && block_shares.is_empty()).await
+    {
         problems.push(e);
     }
     if problems.is_empty() {

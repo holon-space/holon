@@ -542,7 +542,6 @@ async fn compose_sut_seeded_impl(
         // production `quick_open_search` predicate needs the `block` matview
         // and the `block_tags` junction, which only this config has.
         caps.insert(comp.clone() as Arc<dyn holon_pbt_core::capabilities::SutSearch>);
-        caps.insert(comp.clone() as Arc<dyn holon_pbt_core::capabilities::SutFullSync>);
         // `SutRebuildViews`: `rebuild_views` rebuilds the Turso watch views
         // this arm's engine owns.
         caps.insert(comp.clone() as Arc<dyn holon_pbt_core::capabilities::SutRebuildViews>);
@@ -772,31 +771,11 @@ async fn compose_sut_seeded_impl(
         // wait). Validated by the A0 probe
         // `headless_loro_sync_controller_resolves_after_boot`.
         if has_editor {
-            // `post_ready_work` resolves the controller after the org boot
-            // (scan
-            // + boot seed), so the poll budget below starts when that boot
-            //   ends.
-            // Its outcome is not this step's concern: the controller resolves
-            // after a failed scan too.
-            let mut org_ready = (*comp
-                .injector()
-                .resolve::<holon_orgmode::FileWatcherReadySignal>())
-            .clone()
-            .into_receiver();
-            tokio::time::timeout(Duration::from_secs(60), org_ready.wait_for(Option::is_some))
-                .await
-                .expect("compose_sut full mode: the org boot did not end within 60s")
-                .expect("compose_sut full mode: FileWatcherReadySignal sender dropped");
-            // An adopted component's reboot decides whether its backlog is in
-            // (`RebootGap::BacklogHeld` keeps it out).
+            // The poll below starts when the file sync is at rest. An adopted
+            // component settled in its reboot, which can hold files back.
             if !adopted {
-                let drained = comp
-                    .injector()
-                    .resolve::<holon_orgmode::VaultBacklogDrained>();
-                tokio::time::timeout(Duration::from_secs(60), drained.wait_drained())
-                    .await
-                    .expect("compose_sut full mode: the read-only backlog did not end within 60s")
-                    .expect("compose_sut full mode: the read-only backlog failed");
+                comp.converge(Duration::from_secs(60), "compose_sut full mode")
+                    .await;
             }
             // Scale-soak: a 5-10k-block org ingest delays controller resolution
             // far past the 2s default; scale the poll budget with

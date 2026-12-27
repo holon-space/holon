@@ -180,7 +180,6 @@ impl holon_pbt_core::capabilities::RefReboot for ReferenceState {
         self.conditions
             .clear_kind(holon_conditions::ConditionKind::HOME_NOT_SET);
         self.conditions.restart();
-        self.restart_forgets_copy_state();
         // The new boot goes Home when Main is blank, like `boot_app`.
         if self.current_focus(Region::Main).is_none() {
             self.go_home_in_ref(Region::Main);

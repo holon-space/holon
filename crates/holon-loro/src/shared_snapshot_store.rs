@@ -43,6 +43,10 @@ use crate::shared_tree::SharedTreeId;
 pub struct SharedSnapshotStore {
     shares_dir: PathBuf,
     bus: Arc<ConditionBus>,
+    /// One per share: the saves of a live share export and publish in one
+    /// order, so the newest export is the one left on the disk.
+    save_order:
+        std::sync::Mutex<std::collections::HashMap<SharedTreeId, Arc<std::sync::Mutex<()>>>>,
     /// Test-only counter so `test_save_worker_burst_coalescing` can
     /// observe how many times the file was actually written.
     #[cfg(test)]
@@ -58,6 +62,8 @@ pub struct SharedSnapshotStore {
     /// the order of two concurrent peer writes.
     #[cfg(test)]
     peers_publish_stall_once: std::sync::Mutex<std::time::Duration>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    save_hold: crate::loro_document_store::SaveHold,
 }
 
 impl SharedSnapshotStore {
@@ -68,13 +74,23 @@ impl SharedSnapshotStore {
         Self {
             shares_dir: base_storage_dir.join("shares"),
             bus,
+            save_order: std::sync::Mutex::default(),
             #[cfg(test)]
             write_counter: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             publish_stall: std::sync::Mutex::new(std::time::Duration::ZERO),
             #[cfg(test)]
             peers_publish_stall_once: std::sync::Mutex::new(std::time::Duration::ZERO),
+            #[cfg(any(test, feature = "test-helpers"))]
+            save_hold: Default::default(),
         }
+    }
+
+    /// `hold` runs in the next [`Self::save_live`], between its export and its
+    /// write.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn hold_next_save(&self, hold: impl FnOnce() + Send + 'static) {
+        self.save_hold.set(hold);
     }
 
     /// Hold every subsequent publish open for `d` between the tmp write
@@ -157,8 +173,39 @@ impl SharedSnapshotStore {
         let bytes = doc
             .export(ExportMode::Snapshot)
             .context("export shared doc snapshot")?;
+        self.write_snapshot(shared_tree_id, &bytes)
+    }
+
+    /// [`Self::save`] for a share that others may write: the export runs under
+    /// the doc's read lock, so it never commits a write batch in two.
+    pub fn save_live(&self, shared_tree_id: &SharedTreeId, doc: &Arc<LoroDoc>) -> Result<()> {
+        let order = planted_faults::fault!(
+            "holon-loro::share-saves-side-by-side",
+            self.save_order
+                .lock()
+                .expect("save order poisoned")
+                .entry(shared_tree_id.clone())
+                .or_default()
+                .clone(),
+            Arc::default()
+        );
+        let _in_order = order.lock().expect("save order of a share poisoned");
+        let bytes = planted_faults::fault!(
+            "holon-loro::share-save-without-lock",
+            crate::LoroDocument::from_existing(doc.clone(), shared_tree_id.as_str())
+                .export_snapshot(),
+            doc.export(ExportMode::Snapshot)
+                .map_err(anyhow::Error::from)
+        )
+        .context("export shared doc snapshot")?;
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.save_hold.run();
+        self.write_snapshot(shared_tree_id, &bytes)
+    }
+
+    fn write_snapshot(&self, shared_tree_id: &SharedTreeId, bytes: &[u8]) -> Result<()> {
         let final_path = self.snapshot_path(shared_tree_id);
-        let tmp_path = self.stage_tmp(&final_path, &bytes)?;
+        let tmp_path = self.stage_tmp(&final_path, bytes)?;
 
         #[cfg(test)]
         {

@@ -17,6 +17,9 @@ use holon_integration_tests::TestEnvironmentBuilder;
 use holon_integration_tests::polling::Probe;
 use holon_integration_tests::polling::wait_until;
 
+/// A row that a Holon before the new file sync wrote has the hash of this
+/// version of its renderer and the text.
+const OLD_RENDERER_VERSION: &str = "2";
 const TITLE_FILE: &str = "My notes.org";
 const OTHER_FILE: &str = "My  notes.org";
 const PAGE_ID_LINE: &str = "#+ID: own-notes\n";
@@ -27,6 +30,9 @@ const EDIT: &str = "Edited in Holon";
 const ADDED: &str = "Added to the old file";
 const LATER: &str = "Added to the refused file";
 const HANG: Duration = Duration::from_secs(20);
+/// Holon waits 30 seconds for the cut of a copied line before the copy becomes
+/// a line of its own.
+const OWN_LINES: Duration = Duration::from_secs(60);
 
 /// The text of the file that Holon did not write last.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,9 +89,22 @@ async fn start(app: &mut TestEnvironment) {
 }
 
 async fn stop(app: &mut TestEnvironment) {
-    app.stop_app()
-        .await
-        .unwrap_or_else(|e| panic!("stop: {e:#}"));
+    let Err(e) = app.stop_app().await else {
+        return;
+    };
+    // The page keeps "My  notes.org" while the second file has its title's
+    // name.
+    let said = format!("{e:#}");
+    assert_eq!(
+        said,
+        "stop_app: shutdown: the text of Holon is not in My  notes.org \
+         (the page My notes has its file name)"
+    );
+    let home = &texts(app).await[OTHER_FILE];
+    assert!(
+        home.contains(EDIT),
+        "{said}, and the edit is not there: {home}"
+    );
 }
 
 async fn texts(app: &TestEnvironment) -> BTreeMap<String, String> {
@@ -144,19 +163,13 @@ fn reasons(app: &TestEnvironment) -> impl Iterator<Item = ConditionKind> {
 }
 
 fn refusals(app: &TestEnvironment) -> Vec<RefusedFile> {
-    reasons(app)
-        .filter_map(|reason| match reason {
-            ConditionKind::VaultIngestFailed(refused) => Some(refused),
-            _ => None,
-        })
-        .flat_map(|refused| refused.examples().to_vec())
-        .collect()
+    super::kept_copies::refused_files(app)
 }
 
 /// `None`: the notice does not say which of the two it is.
 fn calls_it_a_copy(notice: &str) -> Option<bool> {
     let copy = notice.contains("the same text");
-    (copy != notice.contains("compare the two files")).then_some(copy)
+    (copy != notice.contains("Compare the two before")).then_some(copy)
 }
 
 /// Write the row and the merge base of one file as Holon records them after
@@ -170,10 +183,7 @@ async fn record(app: &TestEnvironment, name: &str, text: &str, based: bool) {
             .expect("store the merge base"),
         false => String::new(),
     };
-    let hash = BaseSidecars::hash(&format!(
-        "{}\0Store\0{text}",
-        holon_filesystem::RENDERER_VERSION
-    ));
+    let hash = BaseSidecars::hash(&format!("{}\0Store\0{text}", OLD_RENDERER_VERSION));
     let sql = format!(
         "INSERT OR REPLACE INTO file \
          (id, name, parent_id, document_id, content_hash, base_hash) \
@@ -241,6 +251,26 @@ async fn resolve(
         app.write_org_file(refused, &own).await.expect("write");
     }
     app.settle().await;
+    if way_out == WayOut::PageIdOnly && !copy {
+        let own = "SELECT content AS found FROM block_raw WHERE parent_id = 'block:own-copy'";
+        let app: &TestEnvironment = app;
+        let shown = wait_until(
+            "the copied lines are in the own page",
+            OWN_LINES,
+            || async {
+                let own = column(app, own).await;
+                let mut lines = text.lines().filter_map(|line| line.strip_prefix("* "));
+                match lines.all(|line| own.iter().any(|content| content == line)) {
+                    true => Probe::Reached(()),
+                    false => Probe::NotYet(format!("{own:?}")),
+                }
+            },
+        );
+        if let Err(e) = shown.await {
+            broken.push(format!("{e}"));
+        }
+        app.settle().await;
+    }
     for moment in ["after the user's change", "after one more start"] {
         println!(
             "[{moment}] {:#?} {:?} {:?}",
@@ -343,9 +373,9 @@ async fn check(rt: &Arc<tokio::runtime::Runtime>, case: Case) -> Vec<String> {
     // The refused file, when its notice is right.
     let mut waiting = None;
     for moment in ["first start", "second start"] {
+        start(&mut app).await;
         let files = texts(&app).await;
         let copy = files[TITLE_FILE] == files[OTHER_FILE];
-        start(&mut app).await;
         let file = refused(&app);
         println!(
             "[{moment}] {:#?} {:?} {file:?}",
@@ -359,11 +389,10 @@ async fn check(rt: &Arc<tokio::runtime::Runtime>, case: Case) -> Vec<String> {
         waiting = None;
         match file {
             None => broken.push(format!("{moment}: no notice names the two files")),
-            Some(file) if calls_it_a_copy(&file.reason) != Some(copy) => broken.push(format!(
-                "{moment}: the same text {copy}, but: {}",
-                file.reason
-            )),
             Some(file) => {
+                if calls_it_a_copy(&file.reason) != Some(copy) {
+                    broken.push(format!("{moment}: the same text {copy}, not said"));
+                }
                 let name = [TITLE_FILE, OTHER_FILE]
                     .into_iter()
                     .find(|name| file.path.ends_with(name));
@@ -385,7 +414,7 @@ async fn check(rt: &Arc<tokio::runtime::Runtime>, case: Case) -> Vec<String> {
     broken
 }
 
-fn check_all(row: OldRow) {
+fn check_all(row: OldRow, files: &[&'static str], way_out: WayOut) {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -394,22 +423,20 @@ fn check_all(row: OldRow) {
             .expect("tokio runtime"),
     );
     let mut broken = Vec::new();
-    for newer in [TITLE_FILE, OTHER_FILE] {
+    for &newer in files {
         for text in [OldText::Older, OldText::OlderWithLine, OldText::Same] {
-            for way_out in [WayOut::AsTold, WayOut::PageIdOnly] {
-                if text == OldText::Same && way_out == WayOut::PageIdOnly {
-                    continue;
-                }
-                let case = Case {
-                    newer,
-                    text,
-                    row,
-                    way_out,
-                };
-                let found = rt.block_on(check(&rt, case));
-                println!("[case] {case:?} broken: {found:?}");
-                broken.extend(found.into_iter().map(|b| format!("{case:?}: {b}")));
+            if text == OldText::Same && way_out == WayOut::PageIdOnly {
+                continue;
             }
+            let case = Case {
+                newer,
+                text,
+                row,
+                way_out,
+            };
+            let found = rt.block_on(check(&rt, case));
+            println!("[case] {case:?} broken: {found:?}");
+            broken.extend(found.into_iter().map(|b| format!("{case:?}: {b}")));
         }
     }
     assert!(broken.is_empty(), "{broken:#?}");
@@ -417,15 +444,49 @@ fn check_all(row: OldRow) {
 
 #[test]
 fn two_files_with_one_page_id_lose_no_text() {
-    check_all(OldRow::Own);
+    check_all(OldRow::Own, &[TITLE_FILE, OTHER_FILE], WayOut::AsTold);
+}
+
+#[test]
+fn two_files_with_one_page_id_and_a_new_page_id_lose_no_text_title_newer() {
+    check_all(OldRow::Own, &[TITLE_FILE], WayOut::PageIdOnly);
+}
+
+#[test]
+fn two_files_with_one_page_id_and_a_new_page_id_lose_no_text_other_newer() {
+    check_all(OldRow::Own, &[OTHER_FILE], WayOut::PageIdOnly);
 }
 
 #[test]
 fn two_files_with_one_page_id_and_one_base_lose_no_text() {
-    check_all(OldRow::WithoutBase);
+    check_all(
+        OldRow::WithoutBase,
+        &[TITLE_FILE, OTHER_FILE],
+        WayOut::AsTold,
+    );
+}
+
+#[test]
+fn two_files_with_one_page_id_and_one_base_and_a_new_page_id_lose_no_text_title_newer() {
+    check_all(OldRow::WithoutBase, &[TITLE_FILE], WayOut::PageIdOnly);
+}
+
+#[test]
+fn two_files_with_one_page_id_and_one_base_and_a_new_page_id_lose_no_text_other_newer() {
+    check_all(OldRow::WithoutBase, &[OTHER_FILE], WayOut::PageIdOnly);
 }
 
 #[test]
 fn two_files_with_one_page_id_and_one_text_recorded_lose_no_text() {
-    check_all(OldRow::OfNewer);
+    check_all(OldRow::OfNewer, &[TITLE_FILE, OTHER_FILE], WayOut::AsTold);
+}
+
+#[test]
+fn two_files_with_one_page_id_and_one_text_recorded_and_a_new_page_id_lose_no_text_title_newer() {
+    check_all(OldRow::OfNewer, &[TITLE_FILE], WayOut::PageIdOnly);
+}
+
+#[test]
+fn two_files_with_one_page_id_and_one_text_recorded_and_a_new_page_id_lose_no_text_other_newer() {
+    check_all(OldRow::OfNewer, &[OTHER_FILE], WayOut::PageIdOnly);
 }

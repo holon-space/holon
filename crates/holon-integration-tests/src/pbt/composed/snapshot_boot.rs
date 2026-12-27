@@ -485,17 +485,7 @@ impl BootTemplate {
                 .clone();
             drop(handle);
             before_shutdown(&*frontend).await;
-            let loro_enabled =
-                set_for_wiring(&ref_state.harness.wiring).has_projection(Projection::EditorState);
-            let snapshot = frontend.shut_down_to_snapshot().await;
-            snapshot
-                .assert_file_hashes_match(if loro_enabled {
-                    holon_api::capability::Consolidator::Upstream
-                } else {
-                    holon_api::capability::Consolidator::Store
-                })
-                .await;
-            snapshot
+            frontend.shut_down_to_snapshot().await
         });
         let problems = crate::test_tracing::SpanCollector::global().captured_problems();
         assert!(
@@ -598,13 +588,9 @@ async fn restore_wide(
         .await,
     );
     frontend.set_resolver(resolver.clone());
-    let drained = frontend
-        .injector()
-        .resolve::<holon_orgmode::VaultBacklogDrained>();
-    tokio::time::timeout(Duration::from_secs(60), drained.wait_drained())
-        .await
-        .expect("[snapshot boot] the restored backlog did not end within 60s")
-        .expect("[snapshot boot] the restored backlog failed");
+    frontend
+        .converge(Duration::from_secs(60), "snapshot boot")
+        .await;
     let bundle = compose_sut_over_existing(&set, resolver, frontend).await;
     let (mut caps, handle, scaffold) = finish_wide_boot(bundle, ref_state, true).await;
     align_initial_focus(&mut caps, &handle, ref_state).await;

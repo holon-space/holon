@@ -16,7 +16,7 @@
 //! mount, the share rehydration released at a generated point of the boot,
 //! then edits under and outside the mount: every org file equals the store's
 //! render, the text of every accepted edit is a line of some org file, and
-//! org-writeback never gives up
+//! the file sync never stops
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone draws SharePage
 //! only through SutTwoInstance, and Reboot is off by default and replaces the
 //! whole CapMap, so it cannot draw a boot over a store with a mount
@@ -27,6 +27,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use holon_conditions::ConditionBus;
+use holon_conditions::FileSyncKind;
 use holon_conditions::condition_bus::ConditionKind;
 use holon_integration_tests::NextBoot;
 use holon_integration_tests::TestEnvironment;
@@ -34,9 +35,6 @@ use holon_integration_tests::TestEnvironmentBuilder;
 use holon_integration_tests::pbt::known_reds::KnownReds;
 use holon_integration_tests::pbt::known_reds::Sample;
 use holon_integration_tests::pbt::known_reds::draw_sample;
-use holon_integration_tests::polling::Probe;
-use holon_integration_tests::polling::bus_wake;
-use holon_integration_tests::polling::wait_woken;
 use holon_loro::loro_share_backend::LoroShareBackend;
 use holon_loro::loro_share_backend::SettleScope;
 use holon_loro::share_identity::IdentitySlot;
@@ -198,16 +196,8 @@ fn static_cases() -> Vec<Case> {
             },
             ..case(ShareTarget::Block, ReleasePoint::AtOnce, false)
         },
-        case(
-            ShareTarget::Block,
-            ReleasePoint::AfterWritebackOutcome,
-            false,
-        ),
-        case(
-            ShareTarget::Page,
-            ReleasePoint::AfterWritebackOutcome,
-            false,
-        ),
+        case(ShareTarget::Block, ReleasePoint::AfterFileSyncRests, false),
+        case(ShareTarget::Page, ReleasePoint::AfterFileSyncRests, false),
         case(ShareTarget::Block, ReleasePoint::AtOnce, false),
         case(ShareTarget::Page, ReleasePoint::AtOnce, false),
         case(ShareTarget::Block, ReleasePoint::AtOnce, true),
@@ -260,7 +250,7 @@ fn static_cases() -> Vec<Case> {
             edit_before_settle: false,
             boots: vec![
                 Boot {
-                    release: ReleasePoint::AfterWritebackOutcome,
+                    release: ReleasePoint::AfterFileSyncRests,
                     fail_load: false,
                     edits: vec![PageEdit::Content { page: 1 }, PageEdit::Content { page: 2 }],
                 },
@@ -290,19 +280,19 @@ fn static_cases() -> Vec<Case> {
             edit_before_settle: false,
             boots: vec![
                 Boot {
-                    release: ReleasePoint::AfterWritebackOutcome,
+                    release: ReleasePoint::AfterFileSyncRests,
                     fail_load: false,
                     edits: vec![PageEdit::Content { page: 1 }, PageEdit::Child { page: 2 }],
                 },
                 Boot {
-                    release: ReleasePoint::AfterWritebackOutcome,
+                    release: ReleasePoint::AfterFileSyncRests,
                     fail_load: true,
                     edits: vec![PageEdit::Content { page: 1 }, PageEdit::Child { page: 0 }],
                 },
             ],
         },
         // The same share failing at the 1st boot, released after the
-        // write-back outcome.
+        // file sync rests.
         Case {
             shared: 1,
             target: ShareTarget::Page,
@@ -316,7 +306,7 @@ fn static_cases() -> Vec<Case> {
             live_edit: Some(LiveEdit::Child),
             edit_before_settle: false,
             boots: vec![Boot {
-                release: ReleasePoint::AfterWritebackOutcome,
+                release: ReleasePoint::AfterFileSyncRests,
                 fail_load: true,
                 edits: vec![PageEdit::Content { page: 1 }, PageEdit::Child { page: 0 }],
             }],
@@ -366,9 +356,11 @@ fn corrupt_share_snapshots(snapshots: &SharedSnapshotStore) -> Result<(), String
     Ok(())
 }
 
-fn writeback_gave_up(bus: &ConditionBus) -> Option<String> {
+fn file_sync_stopped(bus: &ConditionBus) -> Option<String> {
     bus.current().into_iter().find_map(|c| match c.reason {
-        ConditionKind::WritebackDegraded(detail) if c.subject == "org-writeback" => Some(detail),
+        ConditionKind::FileSync(notice) if notice.kind == FileSyncKind::Stopped => {
+            Some(format!("{:?}", notice.detail))
+        }
         _ => None,
     })
 }
@@ -378,30 +370,23 @@ fn writeback_gave_up(bus: &ConditionBus) -> Option<String> {
 async fn release_at(
     point: ReleasePoint,
     hold: &ShareRehydrationHold,
-    bus: &ConditionBus,
     boot_injector: &OnceLock<fluxdi::Injector>,
 ) -> Result<(), String> {
     hold.reached().await;
     let waited = match point {
         ReleasePoint::AtOnce => Ok(()),
-        ReleasePoint::AfterWritebackOutcome => {
-            let spawned = boot_injector
+        ReleasePoint::AfterFileSyncRests => {
+            let sync = boot_injector
                 .get()
                 .expect("the boot's container exists before it reaches the rehydration")
-                .resolve::<holon_orgmode::OrgSyncIdleSignal>()
-                .writeback_spawned();
-            if spawned {
-                wait_woken("org-writeback gave up", HANG, bus_wake(bus), || async {
-                    match writeback_gave_up(bus) {
-                        Some(detail) => Probe::Reached(detail),
-                        None => Probe::NotYet("no WritebackDegraded condition".into()),
-                    }
-                })
-                .await
-                .map(|_| ())
-                .map_err(|hung| format!("release point after the outcome: {hung}"))
-            } else {
-                Ok(())
+                .try_resolve::<holon_app::file_sync::FileSyncStarted>();
+            match sync {
+                Ok(sync) => match tokio::time::timeout(HANG, sync.handle.wait_at_rest()).await {
+                    Ok(rests) => rests.map_err(|e| format!("release point: {e:#}")),
+                    Err(_) => Err("release point: the file sync does not rest".into()),
+                },
+                Err(e) if e.kind == fluxdi::ErrorKind::AsyncFactoryRequiresAsyncResolve => Ok(()),
+                Err(e) => Err(format!("release point: {e}")),
             }
         }
     };
@@ -514,7 +499,7 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
         });
         let (started, released) = tokio::join!(
             env.start_app(true),
-            release_at(boot.release, &hold, &bus, &boot_injector)
+            release_at(boot.release, &hold, &boot_injector)
         );
         started.map_err(|e| format!("boot {b}: {e:#}"))?;
         released?;
@@ -542,7 +527,7 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
                 }
             }
         }
-        if let Some(detail) = writeback_gave_up(&bus) {
+        if let Some(detail) = file_sync_stopped(&bus) {
             return Err(format!("boot {b}: Edits are not reaching disk — {detail}"));
         }
         env.settle().await;
@@ -557,7 +542,7 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
             None
         };
         files_match_store(&env, (0..PAGES).filter(|n| Some(*n) != skip), |n| {
-            n == case.shared
+            n == case.shared && case.target == ShareTarget::Page
         })
         .await
         .map_err(|e| format!("boot {b} ({:?}): {e}", boot.release))?;

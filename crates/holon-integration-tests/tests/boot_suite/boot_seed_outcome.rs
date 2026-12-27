@@ -1,15 +1,14 @@
-//! The boot seed of the default layout runs after the org initial scan
-//! (D83.a). Its outcome must reach the boot report, and a controller that
-//! dies before it reports the scan must not park the seed forever.
+//! The boot seed of the default layout waits for the first look at each file.
+//! Its outcome must reach the boot report, and a file sync that cannot start
+//! must not park the seed forever.
 //!
 //! @pbt kind harness
 //! @pbt covers boot-seed-outcome-disclosure — the boot report records the
 //! default-layout seed as performed only after it succeeded
-//! @pbt covers boot-seed-controller-death — a controller that dies during the
-//! initial scan discloses an incomplete start and reports the seed as failed
-//! instead of parking it
+//! @pbt covers boot-seed-without-file-sync — a file sync that cannot load its
+//! records reports the seed as failed, with the cause
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone asserts
-//! behaviour, never the boot-step ledger, and injects no controller death
+//! behaviour, never the boot-step ledger, and damages no table
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,36 +49,6 @@ const NOTES_ORG: &str = "\
 :ID: notes-1
 :END:
 ";
-
-/// A scan that could not run skips the seed, and the report must say so
-/// instead of claiming the seed was performed.
-#[test]
-fn a_skipped_seed_is_reported_as_failed_not_performed() {
-    let rt = runtime();
-    rt.clone().block_on(async {
-        holon_filesystem::crash_injection::arm("scan_vault_files");
-        let env = TestEnvironmentBuilder::new()
-            .with_org_file("notes.org", NOTES_ORG)
-            .build(rt.clone())
-            .await
-            .expect("a vault walk that fails is disclosed, not a boot failure");
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "premise: the boot never walked the vault"
-        );
-
-        let report = env.session().boot_report();
-        let failed: Vec<BootStep> = report.failed().into_iter().map(|(s, _)| s).collect();
-        assert!(
-            failed.contains(&BootStep::SeedDefaultLayout),
-            "the seed was skipped, so the report must record it as failed; failed={failed:?} \
-             skipped={:?} in_background={:?}",
-            report.skipped(),
-            report.in_background()
-        );
-    });
-}
 
 /// Production does not wait for the seed: the report closes while it runs and
 /// records it as performed once it succeeds.
@@ -128,51 +97,43 @@ fn a_background_seed_is_reported_as_performed_once_it_succeeds() {
     });
 }
 
-/// The controller panics inside the initial-scan ingest, before it reports the
-/// scan to the seed. The boot must end and report the seed as failed instead
-/// of parking it.
+/// The database refuses to read a table of the records, so no file gets its
+/// first look. The seed ends at once and the report names why. One state, so
+/// nothing to draw.
 #[test]
-fn a_controller_that_dies_during_the_scan_does_not_park_the_seed() {
+fn a_file_sync_that_cannot_start_reports_the_seed_as_failed() {
     let rt = runtime();
     rt.clone().block_on(async {
-        holon_filesystem::crash_injection::arm("initial_scan_ingest");
-        let rt_for_boot = rt.clone();
-        let boot = tokio::spawn(async move {
-            let env = TestEnvironmentBuilder::new()
-                .with_org_file("notes.org", NOTES_ORG)
-                .build(rt_for_boot)
-                .await
-                .expect("a dead controller is disclosed, not a boot failure");
-            (env.session().boot_report().failed(), start_incomplete(&env))
-        });
-        let (failed, incomplete) = tokio::time::timeout(Duration::from_secs(60), boot)
+        let mut env = TestEnvironmentBuilder::new()
+            .with_org_file("notes.org", NOTES_ORG)
+            .build(rt.clone())
             .await
-            .expect(
-                "the boot parked: the seed waits for a scan report a dead controller never sends",
-            )
-            .expect("boot task");
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "premise: the controller reached the initial-scan ingest"
-        );
-        let (_, why) = failed
-            .iter()
-            .find(|(step, _)| *step == BootStep::SeedDefaultLayout)
-            .unwrap_or_else(|| panic!("the seed must be reported as failed; failed={failed:?}"));
+            .expect("the first start");
+        env.settle().await;
+        env.query_sql("ALTER TABLE file_hidden RENAME COLUMN row TO other")
+            .await
+            .expect("rename a column of a table of the records");
+        env.stop_app().await.expect("stop");
+        env.start_app(false)
+            .await
+            .expect("records that cannot be read are told, not a boot failure");
+
+        let report = env.session().boot_report();
+        let ends = async {
+            while report
+                .in_background()
+                .contains(&BootStep::SeedDefaultLayout)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), ends)
+            .await
+            .expect("the seed waits for a file sync that does not run");
+        let failed = report.failed();
         assert!(
-            why.contains("ended before it reported the initial scan"),
-            "the failure must name the dead controller; got: {why}"
-        );
-        assert_eq!(
-            incomplete.len(),
-            1,
-            "the dead controller must stand as one incomplete start: {incomplete:?}"
-        );
-        assert!(
-            incomplete[0].contains("the file sync controller panicked"),
-            "the disclosed cause must name the panic; got: {}",
-            incomplete[0]
+            matches!(&failed[..], [(BootStep::SeedDefaultLayout, why)] if why.contains("CannotLoad")),
+            "the seed is the one failed step: {failed:?}"
         );
     });
 }

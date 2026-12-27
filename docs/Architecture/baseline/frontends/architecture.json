@@ -87,6 +87,9 @@
                   },
                   {
                     "name": "stage-grey-levels.sh"
+                  },
+                  {
+                    "name": "test-armv7.sh"
                   }
                 ]
               },
@@ -137,6 +140,12 @@
                 "files": [
                   {
                     "name": "backend_pbt.rs"
+                  },
+                  {
+                    "name": "main.rs"
+                  },
+                  {
+                    "name": "touch_pbt.rs"
                   }
                 ]
               }
@@ -231,6 +240,9 @@
                 "files": [
                   {
                     "name": "main.rs"
+                  },
+                  {
+                    "name": "sort_notice.rs"
                   },
                   {
                     "name": "terminal.rs"
@@ -669,6 +681,9 @@
                         "name": "columns.rs"
                       },
                       {
+                        "name": "contrast_tests.rs"
+                      },
+                      {
                         "name": "divider.rs"
                       },
                       {
@@ -866,6 +881,9 @@
                 "name": "oracles_ui.rs"
               },
               {
+                "name": "pairing_ui.rs"
+              },
+              {
                 "name": "prewarm_seam.rs"
               },
               {
@@ -875,6 +893,9 @@
                 "name": "reset.rs"
               },
               {
+                "name": "running_session.rs"
+              },
+              {
                 "name": "search_ui.rs"
               },
               {
@@ -882,6 +903,9 @@
               },
               {
                 "name": "soft_keyboard.rs"
+              },
+              {
+                "name": "start_view.rs"
               },
               {
                 "name": "state.rs"
@@ -943,6 +967,9 @@
                     "name": "touch.rs"
                   },
                   {
+                    "name": "window.rs"
+                  },
+                  {
                     "name": "windowed_wide.rs"
                   }
                 ]
@@ -963,6 +990,9 @@
                 "files": [
                   {
                     "name": "mod.rs"
+                  },
+                  {
+                    "name": "watchdog.rs"
                   }
                 ]
               },
@@ -1044,10 +1074,16 @@
                 "name": "deliver_block_content_windowed_pbt.rs"
               },
               {
+                "name": "drawn_sibling_order_windowed.rs"
+              },
+              {
                 "name": "editor_ime_commit_sequence.rs"
               },
               {
                 "name": "editor_ime_deferred_replay.rs"
+              },
+              {
+                "name": "editor_present_row_windowed.rs"
               },
               {
                 "name": "editor_task_keyword_promotion.rs"
@@ -1182,13 +1218,25 @@
                 "name": "nested_page_real_engine.rs"
               },
               {
+                "name": "outside_edit_paints_windowed.rs"
+              },
+              {
                 "name": "overlay_sidebar_dismisses_windowed.rs"
               },
               {
                 "name": "pairing_conflict_badge_windowed.rs"
               },
               {
+                "name": "pairing_copy_line_windowed.rs"
+              },
+              {
                 "name": "pairing_deferred_reimport_windowed.rs"
+              },
+              {
+                "name": "pairing_entry_windowed.rs"
+              },
+              {
+                "name": "pairing_ready_copy_windowed.rs"
               },
               {
                 "name": "pairing_toast_fits_the_window_windowed.rs"
@@ -1221,13 +1269,25 @@
                 "name": "reactive_vm_test.rs"
               },
               {
+                "name": "redo_draws_in_the_focused_row.rs"
+              },
+              {
                 "name": "refusal_toasts_reach_the_user_windowed.rs"
+              },
+              {
+                "name": "reload_keeps_focus_windowed_pbt.rs"
               },
               {
                 "name": "render_spec_row_id_windowed.rs"
               },
               {
                 "name": "row_id_boundary_windowed.rs"
+              },
+              {
+                "name": "row_notice_windowed.rs"
+              },
+              {
+                "name": "running_session_slot_pbt.rs"
               },
               {
                 "name": "screenshot_readback_windowed.rs"
@@ -1308,6 +1368,12 @@
                 "name": "soft_keyboard_survives_spurious_blur.rs"
               },
               {
+                "name": "sort_notice_windowed.rs"
+              },
+              {
+                "name": "start_picture_windowed.rs"
+              },
+              {
                 "name": "state_toggle_switch_windowed.rs"
               },
               {
@@ -1344,6 +1410,9 @@
                 "name": "toast_stack_order_windowed.rs"
               },
               {
+                "name": "touch_context_menu_windowed.rs"
+              },
+              {
                 "name": "touch_scroll_windowed.rs"
               },
               {
@@ -1362,10 +1431,19 @@
                 "name": "vault_loading_placeholder_windowed.rs"
               },
               {
+                "name": "watchdog_probe.rs"
+              },
+              {
                 "name": "window_chord_reentrant_dispatch.rs"
               },
               {
+                "name": "window_joins_session_windowed_pbt.rs"
+              },
+              {
                 "name": "window_key_bindings.rs"
+              },
+              {
+                "name": "window_state_pbt.rs"
               },
               {
                 "name": "windowed_log_capture.rs"
@@ -1743,6 +1821,9 @@
               },
               {
                 "name": "screenshot_painter.rs"
+              },
+              {
+                "name": "sort_notice.rs"
               },
               {
                 "name": "stderr_restore_keeps_the_panic_record.rs"

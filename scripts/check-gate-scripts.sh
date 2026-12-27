@@ -216,7 +216,7 @@ for l in open(sys.argv[1]):
     r = json.loads(l)
     if r["gate"] == sys.argv[2]: print(r["step"], r["name"], r.get("exit", "skipped"))' "$home/.cache/holon-build/gate-steps.jsonl" "$1" | sort -n
 }
-steps="1 20 23 2 13 17 7 14 5 6 8 18 19 15 11 3 4 12 10 22 24 9"
+steps="1 20 23 2 13 17 7 14 5 6 8 18 19 25 15 11 3 4 12 10 22 24 9"
 sorted_steps=$(tr ' ' '\n' <<<"$steps" | sort -n | tr '\n' ' ')
 # Without the caller's HOLON_PBT_TIMING, only the gate scripts can set it.
 # The real wrapper asks rustup for rustc; under the scratch HOME rustup would install a toolchain.
@@ -225,9 +225,9 @@ sorted_steps=$(tr ' ' '\n' <<<"$steps" | sort -n | tr '\n' ' ')
 job_prefix="check-gate-scripts.${root##*/}.$part" draws=0
 in_stubs() { env -u HOLON_PBT_TIMING REAL_JUST="$real_just" HOME="$home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" PATH="$stubs:$PATH" GATE_PROBE="$probe" "${own_slot[@]}" GATE_STEP_POLL_S=0.1 SETTLE_LOGS="$here/fixtures" FLOW_JOB_ID="$job_prefix.$BASHPID.$((++draws))" "$@"; }
 marker="$home/.cache/holon-build/quiet"
-# The probe lines of the steps that go red on a loaded host: the extra nextest
-# and the windowed gate.
-loaded_red='^(cargo nextest run --profile load-tolerant|just windowed-gate) '
+# The probe lines of the steps that go red on a loaded host: the extra nextest,
+# the file sync core and the windowed gate.
+loaded_red='^(cargo nextest run --profile load-tolerant|just file-sync-core|just windowed-gate) '
 # Whether every such line saw the hold of pid $1 and there is at least one.
 held_by() { grep -qE "$loaded_red" "$probe" && ! grep -E "$loaded_red" "$probe" | grep -qv " | quiet=$1\$"; }
 held_by_none_other() { ! grep -vE "$loaded_red" "$probe" | grep -qv ' | quiet=$'; }

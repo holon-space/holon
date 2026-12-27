@@ -61,6 +61,23 @@ fn expected_disclosure(fault: BootStepFault) -> Disclosure {
     }
 }
 
+/// The step and the cause of each notice of an incomplete start.
+fn start_incomplete(session: &TestEnvironment) -> Vec<(String, String)> {
+    session
+        .injector()
+        .expect("a built session has an injector")
+        .resolve::<Arc<holon_conditions::ConditionBus>>()
+        .current()
+        .into_iter()
+        .filter_map(|c| match c.reason {
+            holon_conditions::ConditionKind::VaultStartIncomplete { step, cause } => {
+                Some((step, cause))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn vault_not_watched_causes(session: &TestEnvironment) -> Vec<String> {
     session
         .injector()
@@ -69,7 +86,11 @@ fn vault_not_watched_causes(session: &TestEnvironment) -> Vec<String> {
         .current()
         .into_iter()
         .filter_map(|c| match c.reason {
-            holon_conditions::ConditionKind::VaultSyncNotStarted { cause } => Some(cause),
+            holon_conditions::ConditionKind::FileSync(notice)
+                if notice.kind == holon_conditions::FileSyncKind::NotWatched =>
+            {
+                Some(notice.detail.body.join("\n"))
+            }
             _ => None,
         })
         .collect()
@@ -153,10 +174,27 @@ async fn boot_and_use(
             }
         }
     }
+    let told = start_incomplete(&env);
+    let told_well = match told.as_slice() {
+        [] => fault != BootStepFault::LayoutSeed,
+        [(step, cause)] => {
+            fault == BootStepFault::LayoutSeed
+                && step == "seeding the default layout"
+                && cause.contains(&injected)
+        }
+        _ => false,
+    };
+    if !told_well {
+        return Err(format!(
+            "only a layout that was not seeded has a notice, and it names the step: {told:?}"
+        ));
+    }
     if let Some(point) = holon_filesystem::crash_injection::armed() {
         return Err(format!("premise: the boot never reached `{point}`"));
     }
 
+    let vault_syncs =
+        matches!(disclosure, Disclosure::VaultNotWatched) || fault == BootStepFault::LayoutSeed;
     match env.initial_widget().await {
         Ok(_) => {}
         Err(e) if fault == BootStepFault::LayoutSeed => {
@@ -164,7 +202,7 @@ async fn boot_and_use(
         }
         Err(e) => return Err(format!("rendering the root failed: {e:#}")),
     }
-    if let Disclosure::VaultNotWatched = disclosure {
+    if vault_syncs {
         let ingested = env
             .query_sql("SELECT id FROM block_raw WHERE id = 'block:notes-1'")
             .await
@@ -176,7 +214,7 @@ async fn boot_and_use(
     env.create_block("boot-fault-probe", "notes", "probe")
         .await
         .map_err(|e| format!("creating a block failed: {e:#}"))?;
-    if let Disclosure::VaultNotWatched = disclosure {
+    if vault_syncs {
         holon_integration_tests::polling::wait_for_file_condition(
             env.org_fs.as_ref(),
             &env.org_root().join("notes.org"),
@@ -216,8 +254,19 @@ fn check(fault: BootStepFault, loro: bool) -> Result<(), TestCaseError> {
 
 #[test]
 fn a_failed_boot_step_degrades_the_session_and_is_reported() {
+    each_fault_degrades(false);
+}
+
+#[test]
+fn a_vault_without_a_watcher_is_disclosed_and_syncs() {
+    each_fault_degrades(true);
+}
+
+fn each_fault_degrades(in_os_watcher: bool) {
+    let of_test = move |fault: &BootStepFault| fault.fires_in_os_watcher() == in_os_watcher;
     let mut failures: Vec<String> = BootStepFault::ALL
         .into_iter()
+        .filter(of_test)
         .flat_map(|fault| [(fault, true), (fault, with_loro(fault, false))])
         .filter_map(|(fault, loro)| {
             check(fault, loro)
@@ -230,9 +279,13 @@ fn a_failed_boot_step_degrades_the_session_and_is_reported() {
         failure_persistence: None,
         ..ProptestConfig::default()
     })
-    .run(&(any_boot_step_fault(), any::<bool>()), |(fault, loro)| {
-        check(fault, with_loro(fault, loro))
-    }) {
+    .run(
+        &(
+            any_boot_step_fault().prop_filter("a fault of this test", of_test),
+            any::<bool>(),
+        ),
+        |(fault, loro)| check(fault, with_loro(fault, loro)),
+    ) {
         failures.push(format!("generated: {e}"));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

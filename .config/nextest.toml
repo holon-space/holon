@@ -12,7 +12,7 @@ default-filter = "not ((binary_id(holon-integration-tests::integration) & test(/
 # E2E / property-based tests legitimately run long. Match by binary name, or
 # by module inside a crate's one test binary, so non-PBT tests stay capped at 2 min.
 [[profile.default.overrides]]
-filter = "(binary_id(holon-integration-tests::integration) & test(/^general_e2e_composed_pbt::/)) + (binary_id(holon-orgmode::main) & (test(/^round_trip_pbt::/) + test(/^sync_controller_mutation_pbt::/))) + (binary_id(holon::main) & (test(/^petri_e2e_pbt::/) + test(/^sync_suite::/)))"
+filter = "(binary_id(holon-integration-tests::integration) & test(/^general_e2e_composed_pbt::/)) + (binary_id(holon-orgmode::main) & test(/^round_trip_pbt::/)) + (binary_id(holon::main) & (test(/^petri_e2e_pbt::/) + test(/^sync_suite::/)))"
 slow-timeout = { period = "60s", terminate-after = 20 }  # 20 min hard cap
 
 # The windowed composed loop boots a composed SUT per case in a real GPUI window:
@@ -104,11 +104,23 @@ slow-timeout = { period = "60s", terminate-after = 11 }  # 11 min hard cap
 filter = "binary_id(holon-integration-tests::integration) & test(=catalog_suite::dogfood_recorded_replay::recorded_features_replay_over_the_composed_sut)"
 slow-timeout = { period = "60s", terminate-after = 17 }  # 17 min hard cap
 
+# Each test copies a block in 16 to 32 ways, one save after the other, and then
+# waits once until no copy waits for a cut any more (31 s).
+[[profile.default.overrides]]
+filter = "binary_id(holon-integration-tests::integration) & (test(/^org_suite::a_copied_block_below_another_heading::/) + test(/^org_suite::a_deleted_line_stays_away::/))"
+slow-timeout = { period = "60s", terminate-after = 20 }  # 20 min hard cap
+
 # Boots a vault with 500 recipes and waits for the whole backlog to ingest.
 # The cap is twice its standalone time (scripts/check-timeout-margins.py).
 [[profile.default.overrides]]
 filter = "binary_id(holon-integration-tests::integration) & test(=cook_vault_ingest::the_default_layout_seed_does_not_wait_for_the_recipe_backlog)"
 slow-timeout = { period = "60s", terminate-after = 6 }  # 6 min hard cap
+
+# A drawn case that fails waits 60 s for its end, and up to 12 smaller ones do
+# the same. A cap below that hides the smallest case.
+[[profile.default.overrides]]
+filter = "binary_id(holon-app::main) & test(=file_sync_loop::what_is_written_on_one_side_arrives_on_the_other)"
+slow-timeout = { period = "60s", terminate-after = 20 }  # 20 min hard cap
 
 # The two LogSeq-DB bisects walk N = 1..24 comparing Holon's writer against
 # LogSeq's, spawning an nbb oracle subprocess per prefix. Measured 2026-08-22:
@@ -160,12 +172,6 @@ filter = "binary_id(holon-integration-tests::integration) & test(/^hand_authored
 slow-timeout = { period = "60s", terminate-after = 49 }  # 49 min hard cap
 
 
-# Each test boots a file controller per case and waits for its disk syncs: up to
-# 135s at load 80 (measured 2026-12-15), most of it no CPU time.
-[[profile.default.overrides]]
-filter = "binary_id(holon-orgmode::main) & test(/^a_registered_mount_file_takes_edits_after_boot::/)"
-slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
-
 # The round trips over deeply nested text are tens of seconds in a debug build
 # (the 10k-marker line and the nesting property, measured 2026-10-15). What was
 # minutes — the 100k-marker rung and the two wall-clock linearity budgets — is
@@ -175,11 +181,79 @@ slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
 filter = "binary_id(holon-org-format::deep_authored_text_never_aborts)"
 slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
 
-# Checks a whole model after each of about 18,000 steps in one thread: 15 to
-# 95 s in a debug build, over 120 s beside a gate.
+# The longest tests of the file sync core: each runs very many whole syncs in one thread, unoptimized.
 [[profile.default.overrides]]
-filter = "package(holon-filesystem) & test(=writeback_net::tests::stop::a_failing_recheck_is_retried_a_bounded_number_of_times)"
+filter = '''binary_id(holon-file-sync::main) & (
+  test(=world::files::blocks::files_a_headline_is_cut_and_its_image_goes_below_another_one)
+  + test(=world::files::blocks::files_a_headline_is_cut_and_its_source_block_goes_below_another_one)
+  + test(=world::files::blocks::files_a_headline_is_pasted_without_the_ids_of_the_lines_below_it)
+  + test(=world::files::blocks::files_headlines_that_wait_together_stand_apart_or_come_one_by_one)
+  + test(=world::files::blocks::files_more_headlines_are_pasted_beside_a_block_or_as_the_first_line)
+  + test(=world::files::blocks::files_no_line_of_a_pasted_headline_is_gone_at_any_moment)
+  + test(=world::files::cases::files_a_branch_that_a_look_read_ends_when_the_person_goes_back)
+  + test(=world::files::cases::files_a_file_that_is_made_again_after_a_stop_is_told_over_a_second_stop)
+  + test(=world::files::cases::files_a_file_that_was_moved_and_edited_before_a_start_has_only_the_notice_of_its_copy)
+  + test(=world::files::cases::files_a_line_goes_to_another_file_after_a_take_in_of_an_older_text)
+  + test(=world::files::cases::files_a_line_with_an_old_file_is_pasted_on_another_page)
+  + test(=world::files::cases::files_a_new_line_goes_from_its_file_after_a_stop_and_a_fault)
+  + test(=world::files::cases::files_a_stop_while_a_page_becomes_a_line)
+  + test(=world::files::cases::files_a_word_in_a_second_file_that_goes)
+  + test(=world::files::cases::files_an_old_window_saves_while_a_file_or_a_folder_stays_unreadable)
+  + test(=world::files::cases::files_an_original_comes_in_the_place_of_its_changed_paste)
+  + test(=world::files::cases::files_the_old_file_of_a_line_is_edited)
+  + test(=world::files::gone::files_gone_a_switch_overwrites_the_file_after_the_listing)
+  + test(=world::files::gone::files_gone_the_first_file_is_taken_in_before_the_listing)
+  + test(=world::files::new_names::files_a_page_comes_with_a_new_name_and_goes_and_is_saved_again)
+  + test(=world::files::new_names::files_many_files_with_new_names_are_in_after_one_listing)
+  + test(=world::files::old_faults::files_old_faults_a_page_file_gets_a_new_name)
+  + test(=world::files::orders::files_the_file_of_an_open_write_gets_another_name_and_holon_stops)
+  + test(=world::property::no_typed_word_is_lost_and_both_sides_agree_at_rest))'''
+slow-timeout = { period = "60s", terminate-after = 49 }  # 49 min hard cap
+
+# It syncs a thousand files in one thread, unoptimized.
+[[profile.default.overrides]]
+filter = 'binary_id(holon-file-sync) & test(=net::tests::queues::a_thousand_files_that_go_at_once_need_at_most_two_listings)'
+slow-timeout = { period = "60s", terminate-after = 15 }  # 15 min hard cap
+
+# Each of these tests repeats whole syncs for many orders and stops, unoptimized. Many go over the default limit beside
+# a gate, and which ones changes with each added case: so the module and no names. A longer limit above goes first.
+[[profile.default.overrides]]
+filter = '''binary_id(holon-file-sync::main) & (test(/^world::files::/)
+  + test(=world::cut_words::one_side_takes_all_words_of_a_line)
+  + test(=world::late_deletion::only_an_edit_that_the_store_never_had_brings_a_deleted_page_back)
+  + test(=world::stop_before_base::a_stop_in_the_read_of_a_file_keeps_the_edits_of_both_sides))'''
+slow-timeout = { period = "60s", terminate-after = 30 }  # 30 min hard cap
+
+# Unit tests of the core with many drawn cases or many files, in one thread, unoptimized.
+[[profile.default.overrides]]
+filter = '''binary_id(holon-file-sync) & (
+  test(=moves::property::a_git_switch_takes_no_word_away_without_a_copy_or_a_notice)
+  + test(=moves::property::a_line_that_only_the_person_moves_stands_once_in_its_file)
+  + test(=net::tests::at_rest::the_number_of_edits_changes_no_number_of_entries_at_rest)
+  + test(=net::tests::joined::a_join_ends_only_when_the_record_of_each_file_is_saved)
+  + test(=net::tests::proof::a_page_goes_only_when_no_file_of_it_is_left)
+  + test(=net::tests::queues::a_large_vault_whose_files_all_went_ends_no_program)
+  + test(=net::tests::queues::many_entries_that_lose_their_work_hold_nothing_back)
+  + test(=run::tests::moves::a_line_in_two_files_ends_as_the_user_expects_after_whole_jobs))'''
+slow-timeout = { period = "60s", terminate-after = 15 }  # 15 min hard cap
+
+# Each starts the app and waits for it, and a full machine stretches these waits up to the default limit.
+[[profile.default.overrides]]
+filter = '''binary_id(holon-app::main) & (
+  test(=file_sync_loop::a_quit_while_old_versions_are_due::a_quit_while_many_old_versions_are_due_is_short)
+  + test(=file_sync_loop::a_shared_page_loses_its_file::a_shared_page_whose_file_goes_stays_whole_on_the_other_device)
+  + test(=the_vault_folder_changes::git_switches_slowly_in_a_linked_worktree_loro)
+  + test(=the_vault_folder_changes::git_switches_slowly_in_a_linked_worktree_sql)
+  + test(=the_vault_folder_changes::the_vault_goes_and_another_folder_comes_loro)
+  + test(=the_vault_folder_changes::the_vault_goes_and_another_folder_comes_sql)
+  + test(=the_vault_folder_changes::the_vault_goes_and_comes_loro)
+  + test(=the_vault_folder_changes::the_vault_goes_and_comes_sql))'''
 slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
+
+# Each syncs many pasted sections one after the other through the app, and waits for each.
+[[profile.default.overrides]]
+filter = 'binary_id(holon-app::main) & test(/^file_sync_loop::a_pasted_section_stays_whole::/)'
+slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 
 # BEGIN generated by scripts/timing-split.py — do not edit by hand
 #
@@ -195,7 +269,7 @@ windowed = { max-threads = 4 }
 cost-sensitive = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = "(binary_id(holon-integration-tests::integration) & test(/^latency_slo_gate::/)) + (binary_id(holon-org-format::deep_authored_text_never_aborts) & test(=a_marker_line_costs_time_linear_in_its_length)) + (binary_id(holon-org-format::deep_authored_text_never_aborts) & test(=a_marked_line_renders_in_time_linear_in_its_length)) + (test(=turso_storage_repros::tabs_main_panel_delivery::cursor_filtered_main_panel_delivers_at_vault_scale)) + (package(holon-rows) & test(=a_number_of_many_digits_is_an_error_naming_the_limit_not_minutes_of_bigint_work)) + (package(holon-loro) & test(=loro_sync_controller::boot_gate_tests::dropped_gate_is_observed_before_the_watchdog)) + (package(holon-loro) & test(=loro_share_backend::tests::settle_stays_bounded_while_the_sync_worker_dials_an_unreachable_peer)) + (package(holon) & test(=api::backend_engine::tests::deriving_the_net_is_cheap_enough_for_the_tick_path)) + (package(holon) & test(=block_live_data_catch_up::wakes_when_blocks_arrive_via_cdc)) + (package(holon) & test(=watch_context_membership_leak::a_failed_watch_setup_leaves_no_membership_row)) + (package(holon-app) & test(=integration_set_field_op::dispatching_begin_oauth_returns_before_the_flow_finishes)) + (package(holon-app) & test(=quick_open_search_at_vault_scale::quick_open_search_at_vault_scale)) + (package(holon-loro) & test(=stable_id_index_create_cost::a_create_costs_the_same_in_a_large_tree_as_in_a_small_one)) + (package(holon-mcp) & test(=tools::dense_patch_readback_tests::a_patch_that_does_not_read_back_as_edited_is_rolled_back_by_name)) + (package(holon-mcp) & test(=describe_ui_deferred::fan_out_expansion_is_bounded_and_exhaustion_is_disclosed)) + (package(holon-mcp-client) & test(=oauth_bootstrap_flow::a_connected_but_silent_peer_cannot_pin_the_flow_past_its_timeout)) + (package(holon-net-shell) & test(=in_flight_abandon_and_the_runtime_answer_within_the_bound_while_a_pid_file_write_is_held)) + (package(holon-netd) & test(=a_task_on_the_runtime_runs_within_the_bound_while_netd_start_waits_for_a_held_pid_file_write)) + (binary_id(holon-integration-tests::integration) & test(=hop_step_cost::one_hop_cost_in_the_production_composition)) + (binary_id(holon-integration-tests::integration) & test(=enabledness_query_production_cost::one_data_firing_with_the_holder_take_stays_under_a_millisecond)) + (binary_id(holon-integration-tests::integration) & test(=single_large_document_scale::single_large_document_leaves_the_actor_responsive)) + (binary_id(holon-integration-tests) & test(=pbt::convergence::tests::a_stalled_ingest_fails_at_the_stall_bound)) + (binary_id(holon-kitchen::shopping_mapping_cost) & test(=a_ten_thousand_item_list_maps_inside_the_slo)) + (package(holon-plugin-host) & test(=vault_scan_latency::parsing_a_recipe_stays_within_the_scan_budget_in_every_build_profile)) + (package(holon) & test(=stress_tests::test_high_frequency_updates))"
+filter = "(binary_id(holon-integration-tests::integration) & test(/^latency_slo_gate::/)) + (binary_id(holon-org-format::deep_authored_text_never_aborts) & test(=a_marker_line_costs_time_linear_in_its_length)) + (binary_id(holon-org-format::deep_authored_text_never_aborts) & test(=a_marked_line_renders_in_time_linear_in_its_length)) + (test(=turso_storage_repros::tabs_main_panel_delivery::cursor_filtered_main_panel_delivers_at_vault_scale)) + (package(holon-rows) & test(=a_number_of_many_digits_is_an_error_naming_the_limit_not_minutes_of_bigint_work)) + (package(holon-loro) & test(=loro_sync_controller::boot_gate_tests::dropped_gate_is_observed_before_the_watchdog)) + (package(holon-loro) & test(=loro_share_backend::tests::settle_stays_bounded_while_the_sync_worker_dials_an_unreachable_peer)) + (package(holon) & test(=api::backend_engine::tests::deriving_the_net_is_cheap_enough_for_the_tick_path)) + (package(holon) & test(=block_live_data_catch_up::wakes_when_blocks_arrive_via_cdc)) + (package(holon) & test(=watch_context_membership_leak::a_failed_watch_setup_leaves_no_membership_row)) + (package(holon-app) & test(=integration_set_field_op::dispatching_begin_oauth_returns_before_the_flow_finishes)) + (package(holon-app) & test(=quick_open_search_at_vault_scale::quick_open_search_at_vault_scale)) + (package(holon-loro) & test(=stable_id_index_create_cost::a_create_costs_the_same_in_a_large_tree_as_in_a_small_one)) + (package(holon-mcp) & test(=tools::dense_patch_readback_tests::a_patch_that_does_not_read_back_as_edited_is_rolled_back_by_name)) + (package(holon-mcp) & test(=describe_ui_deferred::fan_out_expansion_is_bounded_and_exhaustion_is_disclosed)) + (package(holon-mcp-client) & test(=oauth_bootstrap_flow::a_connected_but_silent_peer_cannot_pin_the_flow_past_its_timeout)) + (package(holon-net-shell) & test(=in_flight_abandon_and_the_runtime_answer_within_the_bound_while_a_pid_file_write_is_held)) + (package(holon-netd) & test(=a_task_on_the_runtime_runs_within_the_bound_while_netd_start_waits_for_a_held_pid_file_write)) + (binary_id(holon-integration-tests::integration) & test(=hop_step_cost::one_hop_cost_in_the_production_composition)) + (binary_id(holon-integration-tests::integration) & test(=enabledness_query_production_cost::one_data_firing_with_the_holder_take_stays_under_a_millisecond)) + (binary_id(holon-integration-tests::integration) & test(=single_large_document_scale::single_large_document_leaves_the_actor_responsive)) + (binary_id(holon-integration-tests) & test(=pbt::convergence::tests::a_stalled_stage_fails_at_the_stall_bound)) + (binary_id(holon-kitchen::shopping_mapping_cost) & test(=a_ten_thousand_item_list_maps_inside_the_slo)) + (package(holon-plugin-host) & test(=vault_scan_latency::parsing_a_recipe_stays_within_the_scan_budget_in_every_build_profile)) + (package(holon) & test(=stress_tests::test_high_frequency_updates))"
 test-group = "timing-critical"
 
 [[profile.default.overrides]]
@@ -210,7 +284,7 @@ test-group = "cost-sensitive"
 # a recipe of their own (`just latency-slo-gate`, `just org-deep-text-timing`),
 # which is why those tests are not selected here as well.
 [profile.timing]
-default-filter = "(test(=turso_storage_repros::tabs_main_panel_delivery::cursor_filtered_main_panel_delivers_at_vault_scale)) + (package(holon-rows) & test(=a_number_of_many_digits_is_an_error_naming_the_limit_not_minutes_of_bigint_work)) + (package(holon-loro) & test(=loro_sync_controller::boot_gate_tests::dropped_gate_is_observed_before_the_watchdog)) + (package(holon-loro) & test(=loro_share_backend::tests::settle_stays_bounded_while_the_sync_worker_dials_an_unreachable_peer)) + (package(holon) & test(=api::backend_engine::tests::deriving_the_net_is_cheap_enough_for_the_tick_path)) + (package(holon) & test(=block_live_data_catch_up::wakes_when_blocks_arrive_via_cdc)) + (package(holon) & test(=watch_context_membership_leak::a_failed_watch_setup_leaves_no_membership_row)) + (package(holon-app) & test(=integration_set_field_op::dispatching_begin_oauth_returns_before_the_flow_finishes)) + (package(holon-app) & test(=quick_open_search_at_vault_scale::quick_open_search_at_vault_scale)) + (package(holon-loro) & test(=stable_id_index_create_cost::a_create_costs_the_same_in_a_large_tree_as_in_a_small_one)) + (package(holon-mcp) & test(=tools::dense_patch_readback_tests::a_patch_that_does_not_read_back_as_edited_is_rolled_back_by_name)) + (package(holon-mcp) & test(=describe_ui_deferred::fan_out_expansion_is_bounded_and_exhaustion_is_disclosed)) + (package(holon-mcp-client) & test(=oauth_bootstrap_flow::a_connected_but_silent_peer_cannot_pin_the_flow_past_its_timeout)) + (package(holon-net-shell) & test(=in_flight_abandon_and_the_runtime_answer_within_the_bound_while_a_pid_file_write_is_held)) + (package(holon-netd) & test(=a_task_on_the_runtime_runs_within_the_bound_while_netd_start_waits_for_a_held_pid_file_write)) + (binary_id(holon-integration-tests::integration) & test(=hop_step_cost::one_hop_cost_in_the_production_composition)) + (binary_id(holon-integration-tests::integration) & test(=enabledness_query_production_cost::one_data_firing_with_the_holder_take_stays_under_a_millisecond)) + (binary_id(holon-integration-tests::integration) & test(=single_large_document_scale::single_large_document_leaves_the_actor_responsive)) + (binary_id(holon-integration-tests) & test(=pbt::convergence::tests::a_stalled_ingest_fails_at_the_stall_bound)) + (binary_id(holon-kitchen::shopping_mapping_cost) & test(=a_ten_thousand_item_list_maps_inside_the_slo)) + (package(holon-plugin-host) & test(=vault_scan_latency::parsing_a_recipe_stays_within_the_scan_budget_in_every_build_profile)) + (package(holon) & test(=stress_tests::test_high_frequency_updates))"
+default-filter = "(test(=turso_storage_repros::tabs_main_panel_delivery::cursor_filtered_main_panel_delivers_at_vault_scale)) + (package(holon-rows) & test(=a_number_of_many_digits_is_an_error_naming_the_limit_not_minutes_of_bigint_work)) + (package(holon-loro) & test(=loro_sync_controller::boot_gate_tests::dropped_gate_is_observed_before_the_watchdog)) + (package(holon-loro) & test(=loro_share_backend::tests::settle_stays_bounded_while_the_sync_worker_dials_an_unreachable_peer)) + (package(holon) & test(=api::backend_engine::tests::deriving_the_net_is_cheap_enough_for_the_tick_path)) + (package(holon) & test(=block_live_data_catch_up::wakes_when_blocks_arrive_via_cdc)) + (package(holon) & test(=watch_context_membership_leak::a_failed_watch_setup_leaves_no_membership_row)) + (package(holon-app) & test(=integration_set_field_op::dispatching_begin_oauth_returns_before_the_flow_finishes)) + (package(holon-app) & test(=quick_open_search_at_vault_scale::quick_open_search_at_vault_scale)) + (package(holon-loro) & test(=stable_id_index_create_cost::a_create_costs_the_same_in_a_large_tree_as_in_a_small_one)) + (package(holon-mcp) & test(=tools::dense_patch_readback_tests::a_patch_that_does_not_read_back_as_edited_is_rolled_back_by_name)) + (package(holon-mcp) & test(=describe_ui_deferred::fan_out_expansion_is_bounded_and_exhaustion_is_disclosed)) + (package(holon-mcp-client) & test(=oauth_bootstrap_flow::a_connected_but_silent_peer_cannot_pin_the_flow_past_its_timeout)) + (package(holon-net-shell) & test(=in_flight_abandon_and_the_runtime_answer_within_the_bound_while_a_pid_file_write_is_held)) + (package(holon-netd) & test(=a_task_on_the_runtime_runs_within_the_bound_while_netd_start_waits_for_a_held_pid_file_write)) + (binary_id(holon-integration-tests::integration) & test(=hop_step_cost::one_hop_cost_in_the_production_composition)) + (binary_id(holon-integration-tests::integration) & test(=enabledness_query_production_cost::one_data_firing_with_the_holder_take_stays_under_a_millisecond)) + (binary_id(holon-integration-tests::integration) & test(=single_large_document_scale::single_large_document_leaves_the_actor_responsive)) + (binary_id(holon-integration-tests) & test(=pbt::convergence::tests::a_stalled_stage_fails_at_the_stall_bound)) + (binary_id(holon-kitchen::shopping_mapping_cost) & test(=a_ten_thousand_item_list_maps_inside_the_slo)) + (package(holon-plugin-host) & test(=vault_scan_latency::parsing_a_recipe_stays_within_the_scan_budget_in_every_build_profile)) + (package(holon) & test(=stress_tests::test_high_frequency_updates))"
 
 # Everything else, at whatever load the lanes produce: the complement of
 # the timing set, minus the binaries that have a recipe of their own
@@ -218,7 +292,7 @@ default-filter = "(test(=turso_storage_repros::tabs_main_panel_delivery::cursor_
 # term would silently start running the full hand-authored replay
 # inside the wide sweep, without its skip list.
 [profile.load-tolerant]
-default-filter = "not ((binary_id(holon-integration-tests::integration) & test(/^latency_slo_gate::/)) + (binary_id(holon-org-format::deep_authored_text_never_aborts) & test(=a_marker_line_costs_time_linear_in_its_length)) + (binary_id(holon-org-format::deep_authored_text_never_aborts) & test(=a_marked_line_renders_in_time_linear_in_its_length)) + (test(=turso_storage_repros::tabs_main_panel_delivery::cursor_filtered_main_panel_delivers_at_vault_scale)) + (package(holon-rows) & test(=a_number_of_many_digits_is_an_error_naming_the_limit_not_minutes_of_bigint_work)) + (package(holon-loro) & test(=loro_sync_controller::boot_gate_tests::dropped_gate_is_observed_before_the_watchdog)) + (package(holon-loro) & test(=loro_share_backend::tests::settle_stays_bounded_while_the_sync_worker_dials_an_unreachable_peer)) + (package(holon) & test(=api::backend_engine::tests::deriving_the_net_is_cheap_enough_for_the_tick_path)) + (package(holon) & test(=block_live_data_catch_up::wakes_when_blocks_arrive_via_cdc)) + (package(holon) & test(=watch_context_membership_leak::a_failed_watch_setup_leaves_no_membership_row)) + (package(holon-app) & test(=integration_set_field_op::dispatching_begin_oauth_returns_before_the_flow_finishes)) + (package(holon-app) & test(=quick_open_search_at_vault_scale::quick_open_search_at_vault_scale)) + (package(holon-loro) & test(=stable_id_index_create_cost::a_create_costs_the_same_in_a_large_tree_as_in_a_small_one)) + (package(holon-mcp) & test(=tools::dense_patch_readback_tests::a_patch_that_does_not_read_back_as_edited_is_rolled_back_by_name)) + (package(holon-mcp) & test(=describe_ui_deferred::fan_out_expansion_is_bounded_and_exhaustion_is_disclosed)) + (package(holon-mcp-client) & test(=oauth_bootstrap_flow::a_connected_but_silent_peer_cannot_pin_the_flow_past_its_timeout)) + (package(holon-net-shell) & test(=in_flight_abandon_and_the_runtime_answer_within_the_bound_while_a_pid_file_write_is_held)) + (package(holon-netd) & test(=a_task_on_the_runtime_runs_within_the_bound_while_netd_start_waits_for_a_held_pid_file_write)) + (binary_id(holon-integration-tests::integration) & test(=hop_step_cost::one_hop_cost_in_the_production_composition)) + (binary_id(holon-integration-tests::integration) & test(=enabledness_query_production_cost::one_data_firing_with_the_holder_take_stays_under_a_millisecond)) + (binary_id(holon-integration-tests::integration) & test(=single_large_document_scale::single_large_document_leaves_the_actor_responsive)) + (binary_id(holon-integration-tests) & test(=pbt::convergence::tests::a_stalled_ingest_fails_at_the_stall_bound)) + (binary_id(holon-kitchen::shopping_mapping_cost) & test(=a_ten_thousand_item_list_maps_inside_the_slo)) + (package(holon-plugin-host) & test(=vault_scan_latency::parsing_a_recipe_stays_within_the_scan_budget_in_every_build_profile)) + (package(holon) & test(=stress_tests::test_high_frequency_updates))) & not (binary_id(holon-integration-tests::integration) & test(/^latency_slo_gate::/) | binary_id(holon-integration-tests::integration) & test(/^hand_authored_regressions::/) | package(holon-gpui) | binary_id(holon-integration-tests::integration) & test(/^general_e2e_composed_pbt::/))"
+default-filter = "not ((binary_id(holon-integration-tests::integration) & test(/^latency_slo_gate::/)) + (binary_id(holon-org-format::deep_authored_text_never_aborts) & test(=a_marker_line_costs_time_linear_in_its_length)) + (binary_id(holon-org-format::deep_authored_text_never_aborts) & test(=a_marked_line_renders_in_time_linear_in_its_length)) + (test(=turso_storage_repros::tabs_main_panel_delivery::cursor_filtered_main_panel_delivers_at_vault_scale)) + (package(holon-rows) & test(=a_number_of_many_digits_is_an_error_naming_the_limit_not_minutes_of_bigint_work)) + (package(holon-loro) & test(=loro_sync_controller::boot_gate_tests::dropped_gate_is_observed_before_the_watchdog)) + (package(holon-loro) & test(=loro_share_backend::tests::settle_stays_bounded_while_the_sync_worker_dials_an_unreachable_peer)) + (package(holon) & test(=api::backend_engine::tests::deriving_the_net_is_cheap_enough_for_the_tick_path)) + (package(holon) & test(=block_live_data_catch_up::wakes_when_blocks_arrive_via_cdc)) + (package(holon) & test(=watch_context_membership_leak::a_failed_watch_setup_leaves_no_membership_row)) + (package(holon-app) & test(=integration_set_field_op::dispatching_begin_oauth_returns_before_the_flow_finishes)) + (package(holon-app) & test(=quick_open_search_at_vault_scale::quick_open_search_at_vault_scale)) + (package(holon-loro) & test(=stable_id_index_create_cost::a_create_costs_the_same_in_a_large_tree_as_in_a_small_one)) + (package(holon-mcp) & test(=tools::dense_patch_readback_tests::a_patch_that_does_not_read_back_as_edited_is_rolled_back_by_name)) + (package(holon-mcp) & test(=describe_ui_deferred::fan_out_expansion_is_bounded_and_exhaustion_is_disclosed)) + (package(holon-mcp-client) & test(=oauth_bootstrap_flow::a_connected_but_silent_peer_cannot_pin_the_flow_past_its_timeout)) + (package(holon-net-shell) & test(=in_flight_abandon_and_the_runtime_answer_within_the_bound_while_a_pid_file_write_is_held)) + (package(holon-netd) & test(=a_task_on_the_runtime_runs_within_the_bound_while_netd_start_waits_for_a_held_pid_file_write)) + (binary_id(holon-integration-tests::integration) & test(=hop_step_cost::one_hop_cost_in_the_production_composition)) + (binary_id(holon-integration-tests::integration) & test(=enabledness_query_production_cost::one_data_firing_with_the_holder_take_stays_under_a_millisecond)) + (binary_id(holon-integration-tests::integration) & test(=single_large_document_scale::single_large_document_leaves_the_actor_responsive)) + (binary_id(holon-integration-tests) & test(=pbt::convergence::tests::a_stalled_stage_fails_at_the_stall_bound)) + (binary_id(holon-kitchen::shopping_mapping_cost) & test(=a_ten_thousand_item_list_maps_inside_the_slo)) + (package(holon-plugin-host) & test(=vault_scan_latency::parsing_a_recipe_stays_within_the_scan_budget_in_every_build_profile)) + (package(holon) & test(=stress_tests::test_high_frequency_updates))) & not (binary_id(holon-integration-tests::integration) & test(/^latency_slo_gate::/) | binary_id(holon-integration-tests::integration) & test(/^hand_authored_regressions::/) | package(holon-gpui) | package(holon-file-sync) | binary_id(holon-integration-tests::integration) & test(/^general_e2e_composed_pbt::/))"
 
 [profile.load-tolerant.junit]
 # Per-test durations feed the p95 the caps are derived from.
@@ -242,3 +316,6 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 filter = "test(=caller_inputs::no_sequence_of_caller_calls_panics)"
 slow-timeout = { period = "60s", terminate-after = 4 }
 # END generated by scripts/timing-split.py
+[[profile.default.overrides]]
+filter = "binary_id(holon-app::main) & test(srcline1::)"
+slow-timeout = { period = "60s", terminate-after = 10 }

@@ -36,7 +36,7 @@ The one-page answer to *"which features could this change impact?"*. Rows are us
 | **Ruled by** | An ADR under [`docs/adr/`](../adr/), or an invariant number from [Model.md](Model.md). |
 | **Mode axes** | Which of [Model.md](Model.md)'s four orthogonal axes the feature's behaviour varies on: **Storage** (Loro store on/off), **File adapter** (org/none), **Merge fidelity** (op-CRDT / base-3-way / LWW), **Transport** (iroh P2P on/off). `—` means the feature behaves the same everywhere. *Headless vs windowed* is a test-slice axis, not a product mode; it is called out in prose where it matters. |
 
-The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 132 transitions; the repo declares 108 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
+The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 131 transitions; the repo declares 108 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
 
 ---
 
@@ -130,9 +130,9 @@ Open reds here: `task-state-storage-coherence`, `state-toggle-row-absent`.
 | SqlOnly mode | Loro store off; Turso-LWW is the consolidator | *(whole keystone runs in both arms; SqlOnly deselects the Loro-cap invariants — disclosed, not faked)* | Model.md §Four orthogonal mode axes | Storage; Merge fidelity | `crates/holon/src/core/sql_operation_provider.rs` |
 | Consolidator epoch guard | A mode flip without a base re-seed is refused at startup | `EpochFlipRejected` | Model.md inv 10 | Storage | `crates/holon-app/src/consolidator_epoch.rs` |
 | Org file round-trip | Disk org → parse → blocks → render → byte-identical disk org | `WriteOrgFile`, `BulkExternalAdd`, `DenseProjectionEdit`; `inv-org-render-fixed-point`, `inv-blocks-match-ref/org` | [0014](../adr/0014-doc-scheme-retirement.md); [ORG_SYNTAX.md](../Reference/ORG_SYNTAX.md) | File adapter | `crates/holon-org-format/src/models.rs` |
-| 3-way diff ingest | Inbound intent is `diff(base, current)` per replica | `StaleExternalRewrite`, `ExternalWriteWhileFocused`, `ExternalWriteSameBlockFocused` | Model.md inv 1, 6 | File adapter; Merge fidelity | `crates/holon-orgmode/src/` |
+| 3-way diff ingest | Inbound intent is `diff(base, current)` per replica | `StaleExternalRewrite`, `ExternalWriteWhileFocused`, `ExternalWriteSameBlockFocused` | Model.md inv 1, 6 | File adapter; Merge fidelity | `crates/holon-file-sync/src/decide/take.rs` |
 | Page identity / name chains | A page's file path is its chain of **page** ancestors | `RenamePage`, `BlockToPage`, `CreatePageAtFreedPath`; `inv-no-page-under-non-page`, `inv-every-page-has-its-own-file`, `inv-companion-has-no-child-page-headings` | [Model.md §Page identity](Model.md) (Martin ruled Option A, keep-the-refusal) | File adapter | `crates/holon-filesystem/src/sync_ports.rs` |
-| Documents & directories | Creating, renaming, deleting docs and dirs on disk | `CreateDocument`, `RenameDocument`, `DeleteDocument`, `CreateDirectory`; `inv-no-write-outside-vault-root` | [0011](../adr/0011-filesystem-port-trait.md) | File adapter | `crates/holon-filesystem/src/` |
+| Documents & directories | Creating, renaming, deleting docs and dirs on disk | `CreateDocument`, `RenameDocument`, `DeleteDocument`, `CreateDirectory`; `inv-no-write-outside-vault-root` | [0011](../adr/0011-filesystem-port-trait.md); [0038](../adr/0038-file-sync-core.md) | File adapter | `crates/holon-file-sync/src/`, `crates/holon-file-sync-ports/src/disk.rs` |
 | Tombstones | A tombstone outlives every registered replica's base | *(no keystone invariant)* | Model.md inv 9 | Storage | [Replication.md](Replication.md) |
 | P2P sync | Iroh transport carrying Loro deltas between devices | `AddPeer`, `PeerEdit`, `PeerCharEdit`, `SyncWithPeer`, `MergeFromPeer`, `SyncNow` | [0001](../adr/0001-hybrid-sync-architecture.md); Model.md inv 11 | Transport | `crates/holon-loro/src/iroh_sync_adapter.rs`, `crates/holon-loro/src/iroh_advertiser.rs` |
 | Git / jj vault init | Initializing version control over the vault directory | `GitInit`, `JjGitInit` | — | File adapter | `crates/holon-filesystem/src/` |
@@ -186,7 +186,7 @@ Known hazards, not bugs to re-discover: `_`-prefixed property **keys** are erase
 | Settled pair is quiet | A settle of both devices writes no file and no op; the receiver's org render is a fixed point | `inv-pair-settle-writes-nothing`, `inv-receiver-org-render-fixed-point`; *two-instance slice only* | Model.md inv 11 | Transport; File adapter | `crates/holon-integration-tests/src/pbt/composed/two_instance.rs` |
 | Crossing log & arbitration | Owner-scoped totally-ordered log with deterministic conflict resolution | `tests/inc4_pbt.rs` (crate-local, not the keystone) | [0028](../adr/0028-sharing-policy-overlay.md) | — | `crates/holon-sharing/src/log.rs` |
 | Alias ledger | Owner-private old-id → new-id succession chains | `tests/inc56_pbt.rs` (crate-local) | [0028](../adr/0028-sharing-policy-overlay.md) | — | `crates/holon-sharing/src/alias_ledger.rs` |
-| Mount boundary | A writable shared page's org file takes outside edits; Holon writes it by swap against a persisted Base and holds it only at boot without a Base or for a foreign id | `crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs` (crate-local) | Model.md inv 11; [0037](../adr/0037-shared-page-file-takes-outside-edits.md) | Transport; File adapter | `crates/holon-filesystem/src/file_sync_controller.rs` |
+| Mount boundary | A writable shared page's org file takes outside edits by the rules of every page file; a store change writes to one document | `crates/holon-integration-tests/tests/boot_suite/an_edit_of_a_shared_block_in_its_file_arrives.rs` (boot suite) | Model.md inv 11; [0037](../adr/0037-shared-page-file-takes-outside-edits.md); [0038](../adr/0038-file-sync-core.md) | Transport; File adapter | `crates/holon-file-sync/src/lib.rs` |
 | Page-share placement | A shared page keeps its identity on every peer; where a peer hangs it is that peer's own placement record | `SharePage`, `MovePlacedRoot`; `inv-share-mount-carries-page-identity`, `inv-overlay-placement-local`; *two-instance slice only* | Model.md inv 11; [Overlay proposal](../Proposals/Overlay-2026-09-23.md) (D198.a, D201.a) | Transport | `crates/holon-loro/src/loro_share_backend.rs` |
 | Encrypted relay | Server-blind relay transport | *(design only)* | [EncryptedRelaySync.md](EncryptedRelaySync.md) — design discussion captured 2026-07-20 | Transport | *(not implemented)* |
 
@@ -248,9 +248,9 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 
 ### Transitions
 
-- `AcceptRemoval` — an accepted removal deletes the blocks only when the store did not change after the refusal; otherwise the store content goes back to the file
+- `AcceptRemoval` — an accepted removal deletes the blocks only when the store did not change after the user read the question; otherwise the blocks and the question stay. A block edited in Holon since the emptying stays, its file has it again, and a notice tells it
 - `ApplyMutation` — org vs Loro ingress the shrinker can localize
-- `ArmWriteChurn` — churn only delays a write-back; the end state after `DisarmWriteChurn` is the one without churn
+- `ArmWriteChurn` — each write-back lands in spite of the churn, so the file has the store's content at rest
 - `ArmWriteFailure` — a refused write only leaves the file BEHIND its store (the same end state a churn delays), never ahead of it
 - `AttemptIngestCompoundOnReadOnly` — a compound's constituents must be judged under the COMPOUND's provenance, not re-judged as a user's edit
 - `AttemptReadOnlyEdit` — the write the dispatcher must refuse, without which `inv-read-only-home-refuses-writes` can only prove that nothing tried
@@ -276,14 +276,13 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `EditDecisionSubtree` — a Holon-side write whose result the decision block adapter refuses must be refused before it lands, and a write whose result it accepts must land, even when only the whole gesture is legal
 - `ExternalLineEdit` — a line edited on disk keeps its block's id, a line deleted on disk leaves the store, and the later observed of a store edit and a disk edit of the same line wins; an edit of another line of the block keeps both
 - `FailNextDispatch` — the ops that depend on a failed op are cancelled with one disclosure
-- `FinishCutPaste` — the later save resolves a block held by two files: adopted and merged with Holon's edits, refused when both were edited apart (the next deletion decides), or left with its owner (D229.b)
-- `FullSync` — a full re-sync leaves every live watch rendering the synced state
+- `FinishCutPaste` — the original and its copy are separate: the deletion of one leaves the other as it is
 - `HoldDispatch` — an op that overlaps a held op waits for it instead of overtaking it
 - `JoinPlacedRoot` — a join that takes a placed page off the receiver without leaving its share, and an undo that brings the page back as a local block carrying the owner's id.
 - `JumpToSearchHit` — after a jump the caret is live INSIDE the new root: on the destination's first child, or on the destination's creation affordance when it has no children. Never on the destination itself, which renders through the editor-less `page_title` variant and leaves the keyboard dead (docs/Testing/bugfunnel/entries/ 2026-09-08-quick-open-enter-navigation-leaves-no-editable-focus.md).
 - `MoveBlockBetweenFiles` — no save order loses the block; a block held by two files at once stays in both, is disclosed naming both, and is resolved by the later save (D229.b)
 - `Nothing` — no-op interleaving for schedule diversity
-- `PasteBlockCopy` — the invariants run while both files hold the block: both copies stay on disk, Holon's edits reach both files, and a condition names the block, its owner's file and the file with the copy (D229.b)
+- `PasteBlockCopy` — a heading pasted with its id, whose original stays, becomes a heading of its own with new ids, and Holon says nothing
 - `PlaceUnderOwnDescendant` — a cyclic move is refused on the SQL placement path as on the Loro one, so no store holds a parent cycle
 - `PressKey` — raw key chord -> bubble_input resolution
 - `Reboot` — what survives a real restart
@@ -292,7 +291,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `RebootWithBacklogHeld` — the org files are ingested and the watch loop runs while the read-only backlog has not moved (D108.a)
 - `RebuildViews` — a watch opened before a `rebuild_views` keeps receiving changes after it and holds what its rebuilt view holds
 - `ReceiverCreateBlock` — a peer-authored block under an owner-authored parent, and its arrival on the owner after a reverse round.
-- `ReleaseBacklog` — the backlog the boot left behind is ingested by the watch loop once its files can be read
+- `ReleaseBacklog` — the backlog the boot left behind is taken in once its files can be read
 - `ReleaseDatabaseAndRestart` — the restart after the release opens the real database and the held condition ends
 - `ReleaseHeld` — see `HoldDispatch`
 - `RemoteListSync` — the round drives the REAL [`holon_connections::sync_once`] over a fixture peer and the real mirror table; the invariant then asserts the mirror equals the peer's list.
@@ -306,7 +305,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `StartApp` — application startup + seeded sidebar watch
 - `StructuralKeyBurst` — a structural op decides on the block and parent that earlier admitted keys produced, not on a projection that has not caught up with them
 - `TouchFile` — a new stamp without new bytes changes nothing in the store
-- `UnsharePage` — `unshare` on the owner: the page, its lines and its org file stay the owner's, the mark goes, and the receiver keeps the copy it has. The file is in step at the end, or carries an outside edit Holon has not read, or is held: then the end is refused until the user leaves the hold.
+- `UnsharePage` — `unshare` on the owner: the page, its lines and its org file stay the owner's, the mark goes, and the receiver keeps the copy it has. The file is in step at the end, or carries an outside edit or a pasted line Holon has not read, or cannot be read, or is saved while the share ends. None of these refuses the end.
 - `WritePrivateFieldGenerically` — `parent_id` and `sort_key` are written only by `move_block` and its family, so no generic write can store a parent cycle or a sibling-order break
 
 ### Invariant ids
@@ -316,7 +315,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `inv-block-ids-match-ref` — SQL projection block-id set vs ref non-seed block ids (coarse set equality)
 - `inv-boundary-respected` — a cross-instance sharpening of `inv-audience-never-over-approximates`: that one asserts alignment inside ONE model, this one asserts it across a real second SUT.
 - `inv-conditions-match-ref` — a transition that fails on purpose must leave a condition raised, not merely decline to write
-- `inv-copies-stay-on-disk` — the state between the two saves of a cut & paste, where both files hold the block, with Holon writing to both (D229.b)
+- `inv-copies-stay-on-disk` — both headings of a paste, with later edits and deletions of either
 - `inv-crash-history-matches-ref` — the records a prior crash or a task panic leave, before and after a restart moves this run's record among the unshown ones (D-crash-history.a)
 - `inv-crash-restore-copies-match-ref` — the store wins the restore, so the copy is the only place the file's version from before the save survives
 - `inv-decompiled-rows-rendered`
@@ -354,18 +353,15 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 ### Known reds
 
 - `accordion-backlink-rows-short-paint`
-- `adoption-missing-owner-disclosure-load`
 - `advice-dismiss-prod-session-row-missing`
 - `advice-gate-weave-row-missing`
 - `bad-render-quick-open`
 - `blur-rung-vacuous-no-cell-leg`
 - `boot-status-test-reaches-platform-store`
-- `broken-copies-page-gets-new-file-at-boot`
 - `bulk-add-sibling-order`
 - `catalog-advice-step6-weave-dismiss`
 - `cmd-click-open-tab-integration-state-write`
 - `concurrent-keystroke-undo-steps-load`
-- `cook-vault-rename-refusal-load-flake`
 - `cooklang-read-only-split-block-refusal`
 - `cooklang-read-only-write-refusal-any-op`
 - `crash-restore-window-not-disclosed`
@@ -373,9 +369,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `cut-paste-duplicate-block-id`
 - `decision-plain-text-properties-line-unencodable`
 - `deletebackward-sql-reads-budget`
-- `deleted-file-recreated-by-stale-page-mirror`
-- `deleted-line-back-at-a-second-deletion`
-- `deleted-page-rewritten-from-stale-page-mirror-pin`
 - `dense-patch-cross-document-session-temp-dir-gone`
 - `dense-patch-cross-document-write-back-late-load`
 - `dense-patch-org-file-misses-agent-text`
@@ -397,9 +390,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `fts-query-block-watch-view-create-fails`
 - `half-born-node-never-settles`
 - `hand-authored-renamed-recipe-refusal-not-disclosed-load`
-- `holon-move-lost-at-a-rename`
 - `holon-move-lost-at-a-rename-full-app`
-- `identity-transfer-in-place-edit-misbound-load`
 - `indent-writes-no-loro-op`
 - `integration-toggle-load`
 - `invite-refusal-unmapped-focus-root`
@@ -422,16 +413,12 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `metamorphic-undo-facet-unchanged`
 - `metamorphic-undo-snapshot-missing`
 - `mirror-two-projections-side-by-side`
-- `mount-retitled-in-hold-after-refused-write-stays`
-- `mount-save-after-exchange-loses-holon-change`
 - `multiline-property-create-block-missing-load`
 - `no-proptest-regressions-seed-file-under-load`
 - `open-tab-panel-keeps-empty-cursor-subtree`
 - `org-deep-text-ratio-under-load`
 - `org-render-not-fixed-point-rationale-read-back`
 - `org-render-not-fixed-point-rationale-read-back-timeout`
-- `org-writeback-stream-dies-at-delete-document`
-- `outside-save-replaced-by-page-write-back`
 - `outside-write-without-loro-replaces-typed-text`
 - `owner-heavy-indent-join-receiver-not-converged`
 - `pairing-conflict-badge-conflict-copy-content-unpainted`
@@ -520,8 +507,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `windowed-setfield-popup-pre-warm-timeout`
 - `windowed-shape-gate-split-anchor-not-simulated`
 - `windowed-splitblock-no-editable-surface`
-- `writeback-churning-file-stall-disclosed-twice`
-- `writeback-undone-deletion-prune-deadline-load-flake`
 - `writeorgfile-sql-reads-budget`
 
 ## Sources

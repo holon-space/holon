@@ -4,7 +4,7 @@ date: 2026-12-24
 gap: COVERAGE
 secondary: null
 model: SPEC-COVERAGE  # model work: holon-work#2245
-spec: docs/Testing/ModelChecking/RefusedFile.tla
+spec: docs/Testing/ModelChecking/FilePages.tla
 status: PARTIAL
 summary: >-
   When the old file of a page that is a line now is saved with text Holon

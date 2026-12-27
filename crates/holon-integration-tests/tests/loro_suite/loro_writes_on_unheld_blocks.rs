@@ -1,7 +1,7 @@
 //! In a Loro vault, Loro is the write authority for every block (D69.a): a
 //! write on a block only the SQL projection holds is refused by name and
-//! writes nothing. The minted `::src::` / `::render::` rows are ordinary
-//! blocks of that authority, not SQL-only rows.
+//! writes nothing. Source rows and minted `::render::` rows are ordinary blocks
+//! of that authority, not SQL-only rows.
 //!
 //! @pbt kind harness
 //! @pbt covers loro-unheld-block-writes — every write on a projection-only
@@ -80,23 +80,40 @@ async fn minted_rows(runtime: Arc<tokio::runtime::Runtime>) {
     )
     .await;
     let backend = authority(&env).await;
-    let rows = env
-        .query_sql("SELECT id FROM block_raw WHERE id LIKE '%::src::%' OR id LIKE '%::render::%'")
-        .await
-        .expect("query minted rows");
-    let ids: Vec<String> = rows
-        .iter()
-        .map(|r| {
-            r.get("id")
+    // The id of a source block whose file line has no `:id` is Holon's choice,
+    // so its content names it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let ids: Vec<String> = loop {
+        let rows = env
+            .query_sql(
+                "SELECT id, parent_id, content FROM block_raw WHERE content_type = 'source' OR id \
+                 LIKE '%::src::%' OR id LIKE '%::render::%'",
+            )
+            .await
+            .expect("query minted rows");
+        let column = |row: &holon_api::widget_spec::DataRow, name: &str| {
+            row.get(name)
                 .and_then(|v| v.as_string())
-                .expect("id column")
+                .unwrap_or_else(|| panic!("no {name}: {row:?}"))
                 .to_string()
-        })
-        .collect();
-    assert!(
-        ids.iter().any(|id| id == "block:d69-vault::src::0"),
-        "the vault file's source block must be projected: {ids:?}"
-    );
+        };
+        let of_the_file = rows
+            .iter()
+            .filter(|r| {
+                column(r, "parent_id") == "block:d69-vault"
+                    && column(r, "content").trim_end() == "from children"
+            })
+            .count();
+        if of_the_file == 1 {
+            break rows.iter().map(|r| column(r, "id")).collect();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the vault file's source block must be projected once, not {of_the_file} times: \
+             {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert!(
         ids.iter().any(|id| id.contains("::render::")),
         "the seeded layout must project a ::render:: row: {ids:?}"

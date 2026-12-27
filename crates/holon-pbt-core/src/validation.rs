@@ -156,9 +156,6 @@ pub enum Reason {
     VaultAlreadyShared,
 
     // ---------- external cut & paste ----------
-    /// A block is on disk in two files, and the model does not describe this
-    /// transition while one is (D229.b).
-    CopyStands,
     /// No block is on disk in two files.
     NoCopyStands,
 
@@ -281,7 +278,6 @@ impl Reason {
             | Reason::NoDrawerHandles
             | Reason::NoCollapsibleTargets
             | Reason::VaultAlreadyShared
-            | Reason::CopyStands
             | Reason::NoCopyStands
             | Reason::IntegrationPeerNotHeld
             | Reason::Unmigrated

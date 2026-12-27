@@ -4,7 +4,7 @@ date: 2026-12-16
 gap: COVERAGE
 secondary: null
 model: SPEC-COVERAGE
-spec: docs/Testing/ModelChecking/ShareBootWriteback.tla
+spec: docs/Testing/ModelChecking/FilePages.tla
 status: FIXED
 summary: >-
   Two files have one page id and different text. Without Loro, a restart gives

@@ -275,38 +275,38 @@ pub enum ExternalFileEdit {
 pub enum FileAtShareEnd {
     /// The file holds what the store holds.
     InStep,
-    /// An external editor has just retitled `block`'s headline `disk_text` to
-    /// `text`, and Holon has not read the file since. Unless `watcher_sees`,
-    /// the save reaches Holon without a watcher event, so the end always meets
-    /// it unread.
+    /// An external editor retitles `block`'s headline `disk_text` to `text`, at
+    /// the moment `when`.
     Edited {
         block: holon_api::EntityUri,
         disk_text: String,
         text: String,
-        watcher_sees: bool,
+        when: EditAtShareEnd,
     },
-    /// An external editor has pasted `foreign`, a block of another document,
-    /// into the file, so Holon holds the file. The end is refused until the
-    /// user leaves the hold by `exit`.
-    Held {
+    /// An external editor has just pasted `foreign`, a line of another page, as
+    /// the first line of the file, and Holon has not read it. With `cut` the
+    /// line is gone from the file of its page.
+    Pasted {
         foreign: holon_api::EntityUri,
-        exit: HeldFileExit,
+        cut: bool,
     },
 }
 
-/// The button by which the user leaves the hold of a shared page's file.
+/// The moment of an outside edit around the end of a share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum HeldFileExit {
-    /// The file goes back; a kept copy has the held text.
-    KeepCopy,
-    /// The file goes back; the held text is gone.
-    Discard,
-    /// The pasted block stays in the page as a new block under a fresh id.
-    PublishHere,
+pub enum EditAtShareEnd {
+    /// Just before the end, with a watcher event.
+    Seen,
+    /// Just before the end, without a watcher event, so the end always meets
+    /// it unread.
+    Unseen,
+    /// Before the end, in a file with a byte that is no text: Holon cannot read
+    /// it until the editor saves it again, after the end.
+    Unreadable,
+    /// While the share ends: its lines are in the main document again, and what
+    /// the device holds of the share is not deleted yet.
+    DuringEnd,
 }
-
-/// The headline an outside editor pastes for [`FileAtShareEnd::Held`].
-pub const PASTED_TITLE: &str = "pasted";
 
 /// What [`ExternalFileEdit::Empty`] with `whitespace` leaves in the file.
 pub const WHITESPACE_ONLY: &str = " \t\n  \n";

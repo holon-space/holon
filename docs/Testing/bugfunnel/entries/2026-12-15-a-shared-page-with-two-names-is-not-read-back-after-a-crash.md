@@ -4,7 +4,7 @@ date: 2026-12-15
 gap: COVERAGE
 secondary: ORACLE
 model: SPEC-COVERAGE
-spec: docs/Testing/ModelChecking/ShareFileBase.tla
+spec: docs/Testing/ModelChecking/FileSlot.tla
 status: FIXED
 summary: >-
   After a stop in the write of a shared page whose file has a second name, the

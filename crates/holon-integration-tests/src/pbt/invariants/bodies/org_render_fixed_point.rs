@@ -123,7 +123,46 @@ impl InvOrgRenderFixedPoint {
     /// if any.
     fn first_mismatch(pairs: &[(String, String, String)]) -> Option<(&str, &str, &str)> {
         pairs.iter().find_map(|(path, disk, rendered)| {
-            (disk != rendered).then_some((path.as_str(), disk.as_str(), rendered.as_str()))
+            let written = without_share_ids(rendered);
+            let same =
+                disk == rendered || *disk == written || without_empty_source_end(disk) == written;
+            (!same).then_some((path.as_str(), disk.as_str(), rendered.as_str()))
         })
+    }
+}
+
+/// An empty last line that a person types into a source block stays in the
+/// file. The render of the store does not show it. The other way round is a
+/// mismatch.
+fn without_empty_source_end(text: &str) -> String {
+    text.replace("\n\n#+END_SRC", "\n#+END_SRC")
+}
+
+/// The file sync does not write the id of a share into a file. The render of
+/// the store shows it.
+fn without_share_ids(rendered: &str) -> String {
+    let lines = rendered.split_inclusive('\n');
+    lines
+        .filter(|line| !line.starts_with(":shared-tree-id: "))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fixed inputs: the rule has one text and two directions.
+    #[test]
+    fn only_the_file_may_have_an_empty_last_source_line() {
+        let block = |end: &str| format!("* A\n#+BEGIN_SRC yaml\nk: 2\n{end}#+END_SRC\n");
+        let (with, without) = (block("\n"), block(""));
+        let differs = |disk: &String, rendered: &String| {
+            let pair = ("a.org".to_string(), disk.clone(), rendered.clone());
+            InvOrgRenderFixedPoint::first_mismatch(&[pair]).is_some()
+        };
+        assert!(!differs(&with, &without));
+        assert!(!differs(&with, &with));
+        assert!(differs(&without, &with));
+        assert!(differs(&with, &without.replace("k: 2", "k: 3")));
     }
 }

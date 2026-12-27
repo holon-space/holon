@@ -94,7 +94,7 @@ list(#{item_template: render_block()})
 
 ### Org-Mode as First-Class Data Source
 
-Org files are bidirectionally synced: edit in Emacs/Vim/any editor, changes appear in Holon; edit in Holon, changes are written back to disk. The `OrgSyncController` handles echo suppression to prevent sync loops.
+Org files are bidirectionally synced: edit in Emacs/Vim/any editor, changes appear in Holon; edit in Holon, changes are written back to disk. File sync compares both sides with the text of the last sync, so Holon does not read its own write as an edit.
 
 > **⚠️ Vault + file syncers:** see [Vault directory & third-party file sync](#vault-directory--third-party-file-sync-important).
 

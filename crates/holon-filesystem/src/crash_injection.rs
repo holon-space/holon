@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use tokio::sync::Notify;
 
 static ARMED: Mutex<Option<&'static str>> = Mutex::new(None);
+static HELD: Mutex<Option<&'static str>> = Mutex::new(None);
 
 /// The next time the file sync reaches `point`, it dies or fails there. One
 /// shot.
@@ -18,8 +19,15 @@ pub fn arm(point: &'static str) {
     *ARMED.lock().expect("crash-injection lock") = Some(point);
 }
 
-/// Forget an armed point the test never expected to be reached.
+/// As [`arm`], but `point` fails each time until [`disarm`].
+pub fn arm_and_hold(point: &'static str) {
+    arm(point);
+    *HELD.lock().expect("crash-injection lock") = Some(point);
+}
+
+/// Forget an armed point the test never expected to be reached, and a held one.
 pub fn disarm() {
+    *HELD.lock().expect("crash-injection lock") = None;
     *ARMED.lock().expect("crash-injection lock") = None;
 }
 
@@ -28,20 +36,14 @@ pub fn armed() -> Option<&'static str> {
     *ARMED.lock().expect("crash-injection lock")
 }
 
-/// Whether `point` is armed; reaching it disarms it.
+/// Whether `point` is armed or held; reaching it disarms it.
 pub fn fires(point: &'static str) -> bool {
     let mut armed = ARMED.lock().expect("crash-injection lock");
     if *armed == Some(point) {
         *armed = None;
         return true;
     }
-    false
-}
-
-pub(crate) fn reached(point: &'static str) {
-    if fires(point) {
-        panic!("[crash-injection] the file-sync controller dies at {point}");
-    }
+    *HELD.lock().expect("crash-injection lock") == Some(point)
 }
 
 enum RenderHold {
@@ -52,8 +54,9 @@ enum RenderHold {
 
 static RENDER_HOLD: Mutex<RenderHold> = Mutex::new(RenderHold::Off);
 
-/// The next block-change render of the file at `path` waits at its start
-/// until [`release_render`]. One shot. Keyed by path because the tests of one
+/// The next block-change render of the file at `path`, or the next write to it
+/// through a file port that asks [`render_reached`], waits at its start until
+/// [`release_render`]. One shot. Keyed by path because the tests of one
 /// binary share this process, so another session's render must pass.
 pub fn hold_next_render(path: PathBuf) {
     *RENDER_HOLD.lock().expect("render-hold lock") = RenderHold::Armed(path);
@@ -83,7 +86,7 @@ pub fn release_render() {
     }
 }
 
-pub(crate) async fn render_reached(path: &Path) {
+pub async fn render_reached(path: &Path) {
     let release = {
         let mut hold = RENDER_HOLD.lock().expect("render-hold lock");
         if !matches!(&*hold, RenderHold::Armed(armed) if armed == path) {
@@ -96,31 +99,39 @@ pub(crate) async fn render_reached(path: &Path) {
     release.notified().await;
 }
 
-static FAILING_INGESTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static FAILING_BLOCKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Every ingest of the file at `path` fails after its blocks are written,
-/// until [`stop_failing_ingests`]. Keyed by path because the tests of one
-/// binary share this process.
-pub fn fail_ingests_of(path: PathBuf) {
-    let mut failing = FAILING_INGESTS.lock().expect("failing-ingests lock");
-    if !failing.contains(&path) {
-        failing.push(path);
-    }
+/// Every change of the file sync that writes a block whose id starts with
+/// `ids` fails before the store has it, until [`stop_failing_changes`]. Keyed
+/// by id because the tests of one binary share this process.
+pub fn fail_changes_of(ids: &str) {
+    FAILING_BLOCKS
+        .lock()
+        .expect("failing-blocks lock")
+        .push(ids.to_string());
 }
 
-pub fn stop_failing_ingests(path: &Path) {
-    FAILING_INGESTS
+pub fn stop_failing_changes(ids: &str) {
+    FAILING_BLOCKS
         .lock()
-        .expect("failing-ingests lock")
-        .retain(|failing| failing != path);
+        .expect("failing-blocks lock")
+        .retain(|failing| failing != ids);
 }
 
-pub(crate) fn ingest_fails(path: &Path) -> bool {
-    FAILING_INGESTS
+/// Whether a test makes the changes of some block fail now.
+pub fn any_change_fails() -> bool {
+    !FAILING_BLOCKS
         .lock()
-        .expect("failing-ingests lock")
+        .expect("failing-blocks lock")
+        .is_empty()
+}
+
+pub fn change_fails(block: &str) -> bool {
+    FAILING_BLOCKS
+        .lock()
+        .expect("failing-blocks lock")
         .iter()
-        .any(|failing| failing == path)
+        .any(|ids| block.starts_with(ids))
 }
 
 /// What another program does with a path Holon is about to use.

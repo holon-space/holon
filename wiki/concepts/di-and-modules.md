@@ -51,7 +51,7 @@ These traits abstract over the concrete backend types for cross-crate DI.
    - `OperationsSchemaModule` → `operations`
 3. Register core services via `register_core_services(injector)`
 4. Start Loro sync controller (if enabled by config)
-5. Start `OrgSyncController` (if `root_dir` configured)
+5. Start file sync (`FileSyncStarted`, if a vault folder is configured)
 6. Preload startup views via `preload_startup_views(engine)`
 7. Return `Arc<BackendEngine>`
 

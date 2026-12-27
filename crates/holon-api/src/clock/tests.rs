@@ -250,3 +250,17 @@ async fn timeout_returns_the_value_or_elapsed() {
         Err(Elapsed)
     );
 }
+
+/// Example test: the one input is a jump that reaches the deadline or not.
+#[tokio::test]
+async fn a_jump_ends_the_sleeps_that_are_due_then() {
+    let clock = TestClock::new(0);
+    let before = clock.now();
+    let near = tokio::spawn(clock.sleep(Duration::from_secs(1_000)));
+    let far = tokio::spawn(clock.sleep(Duration::from_secs(9_000)));
+    tokio::task::yield_now().await;
+    clock.jump(Duration::from_secs(2_000));
+    near.await.expect("the sleep that is due ends");
+    assert!(!far.is_finished());
+    assert!(clock.now() - before >= Duration::from_secs(2_000));
+}

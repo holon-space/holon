@@ -2811,20 +2811,14 @@ dependencies = [
  "async-trait",
  "hex",
  "holon-api",
- "holon-conditions",
  "holon-core",
  "holon-macros",
- "holon-net",
- "holon-net-shell",
  "ignore",
  "libc",
  "notify 8.2.0",
- "percent-encoding",
  "planted-faults",
  "serde",
- "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
  "tracing",
  "workspace-hack",
@@ -2913,6 +2907,7 @@ dependencies = [
  "holon-views",
  "loro",
  "parking_lot",
+ "planted-faults",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -2992,20 +2987,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "holon-net-shell"
-version = "0.1.0"
-dependencies = [
- "holon-api",
- "holon-net",
- "libc",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "workspace-hack",
-]
-
-[[package]]
 name = "holon-oracles"
 version = "0.1.0"
 dependencies = [
@@ -3024,12 +3005,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
- "hex",
  "holon-api",
  "orgize",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tracing",
  "uuid",
  "workspace-hack",
@@ -3158,6 +3137,7 @@ dependencies = [
  "holon-api",
  "holon-conditions",
  "holon-core",
+ "planted-faults",
  "serde_json",
  "sqlparser 0.61.0",
  "thiserror 2.0.21",

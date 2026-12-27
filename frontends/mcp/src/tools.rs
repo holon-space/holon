@@ -1694,10 +1694,13 @@ fn held_mismatches(
     let mut out = Vec::new();
     for &row in rows {
         let (expected, id) = (&plan.expected[row], ids[row].as_str());
-        if let Some(loss) = losses.iter().find(|loss| loss.block.as_str() == id) {
+        // An edit passes a loss that a write is silent about: holon-work#2226.
+        if let Some(loss) =
+            (losses.iter()).find(|l| l.block.as_str() == id && l.kind.told_by_a_write())
+        {
             out.push(format!(
-                "{}: its org file leaves out {}",
-                expected.label, loss.detail
+                "{}: its org file leaves out a value: {loss}",
+                expected.label
             ));
             continue;
         }
@@ -4269,21 +4272,22 @@ impl HolonMcpServer {
     /// `converge_projections` combined-fixed-point settle. Waits — capped at
     /// `budget_ms` (default 30000) — until nothing is owed: every CDC change up
     /// to the emitted watermark is routed and applied, the Loro sync-controller
-    /// frontier has caught up with the authority oplog, and the org write-back
-    /// has written every change handed to it. The result names the reached CDC
+    /// frontier has caught up with the authority oplog, and the file sync is at
+    /// rest. The result names the reached CDC
     /// seq; budget exhaustion is an error with the owed list. Reads the
     /// swappable `live_debug` handles, so it follows a `reset_vault` onto the
     /// fresh session.
     #[tool(
         description = "TEST-ONLY: block until the live session owes nothing (CDC routed and \
-                       applied through the emitted seq, Loro frontier caught up, org write-back \
-                       idle), capped at budget_ms (default 30000). Returns the reached CDC seq \
+                       applied through the emitted seq, Loro frontier caught up, file sync at \
+                       rest), capped at budget_ms (default 30000). Returns the reached CDC seq \
                        as reached_seq; errors with the owed list if the budget is exhausted."
     )]
     async fn await_quiescence(
         &self,
         Parameters(params): Parameters<AwaitQuiescenceParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        use futures::FutureExt as _;
         use holon_api::QueryEngine as _;
 
         let budget = std::time::Duration::from_millis(params.budget_ms.unwrap_or(30_000));
@@ -4291,7 +4295,7 @@ impl HolonMcpServer {
         // Snapshot the swappable handles once: a concurrent `reset_vault` swaps
         // the cell, but a single quiescence wait converges the session that was
         // live when it began.
-        let (loro_sync, loro_store, org_idle) = {
+        let (loro_sync, loro_store, file_sync) = {
             let cell = self
                 .debug
                 .live_debug
@@ -4300,7 +4304,7 @@ impl HolonMcpServer {
             (
                 cell.loro_sync_handle.clone(),
                 cell.loro_doc_store.clone(),
-                cell.org_idle_signal.clone(),
+                cell.file_sync.clone(),
             )
         };
 
@@ -4322,8 +4326,8 @@ impl HolonMcpServer {
         if loro_sync.is_some() {
             signals.push("loro");
         }
-        if org_idle.is_some() {
-            signals.push("org");
+        if file_sync.is_some() {
+            signals.push("file-sync");
         }
 
         let internal = |what: &str, e: anyhow::Error| {
@@ -4333,16 +4337,13 @@ impl HolonMcpServer {
         let start = clock.now();
         let deadline = start + budget;
         let mut progress = engine.progress().subscribe();
-        let mut writeback = org_idle
-            .as_ref()
-            .map(|idle| idle.writeback_net().subscribe());
+        let mut sync_state = file_sync.as_ref().map(|sync| sync.handle.state());
 
         loop {
             progress.mark_unchanged();
-            if let Some(writeback) = &mut writeback {
-                writeback.mark_unchanged();
+            if let Some(state) = &mut sync_state {
+                state.mark_unchanged();
             }
-            let org_progressed = org_idle.as_ref().map(|idle| idle.progressed());
             let mut loro_owed = false;
             let target = engine
                 .emitted_through()
@@ -4366,12 +4367,13 @@ impl HolonMcpServer {
                     );
                 }
             }
-            if let Some(idle) = &org_idle {
-                owed.extend(
-                    idle.writeback_unsettled()
-                        .into_iter()
-                        .map(|b| format!("org: {b}")),
-                );
+            // Read after the owed deliveries: the file sync knows only what it
+            // heard, and its feed is one of them.
+            if let Some(sync) = &file_sync {
+                match sync.handle.wait_at_rest().now_or_never() {
+                    Some(rest) => rest.map_err(|e| internal("waiting for the file sync", e))?,
+                    None => owed.push(format!("file-sync: {:?}", *sync.handle.state().borrow())),
+                }
             }
 
             if owed.is_empty() {
@@ -4400,17 +4402,11 @@ impl HolonMcpServer {
                         }
                     } => settled.map_err(|e| internal("waiting for the Loro settle", e)),
                     () = async {
-                        match &mut writeback {
-                            Some(writeback) => writeback
+                        match &mut sync_state {
+                            Some(state) => state
                                 .changed()
                                 .await
-                                .expect("the write-back net outlives await_quiescence"),
-                            None => std::future::pending().await,
-                        }
-                    } => Ok(()),
-                    () = async {
-                        match org_progressed {
-                            Some(progressed) => progressed.await,
+                                .expect("the file sync outlives await_quiescence"),
                             None => std::future::pending().await,
                         }
                     } => Ok(()),
@@ -5771,9 +5767,9 @@ impl HolonMcpServer {
 
     #[tool(
         description = "List EVERY vault file one format's adapter refused to read, by path, with \
-                       the adapter's error. A `vault-ingest-failed` condition is one per format \
-                       and names only its first few files; this is the whole list behind it. \
-                       `format` is the condition's subject (`org`, `cooklang`, …). Read-only."
+                       the reason. A `file-sync-refused` or `vault-ingest-failed` condition \
+                       names only its first few files; this is the whole list behind it. \
+                       `format` is `org`, `cooklang`, …. Read-only."
     )]
     async fn refused_files(
         &self,
@@ -7742,9 +7738,6 @@ pub(crate) mod engine_harness {
                 holon_loro_wiring::LoroModule
                     .configure(injector)
                     .map_err(|e| anyhow::anyhow!("configure LoroModule: {e}"))?;
-                // Through `OperationWrapper`, as `turso_seams` registers the
-                // Loro CRUD authority, so the decorator's forwarding is on the
-                // path under test.
                 injector.provide_into_set::<dyn holon_core::OperationProvider>(Provider::root(
                     move |resolver| {
                         let loro = resolver.resolve::<holon_loro::LoroBlockOperations>();
@@ -7773,10 +7766,7 @@ pub(crate) mod engine_harness {
                             | Interference::RemotePeerOnMove
                             | Interference::DropMoveAnchor => loro,
                         };
-                        Arc::new(holon_core::OperationWrapper::<
-                            super::peer_interference::NoSync,
-                        >::without_sync(authority))
-                            as Arc<dyn holon_core::OperationProvider>
+                        authority
                     },
                 ));
                 Ok(())
@@ -8388,24 +8378,8 @@ mod render_org_doc_id_tests {
             })
         }
 
-        async fn doc_block_topology(
-            &self,
-            doc_id: &EntityUri,
-        ) -> anyhow::Result<Vec<(EntityUri, EntityUri)>> {
-            Ok(self
-                .get_blocks(doc_id)
-                .await?
-                .into_iter()
-                .map(|b| (b.id, b.parent_id))
-                .collect())
-        }
-
         async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
             Ok(self.blocks.iter().find(|b| b.id == *id).cloned())
-        }
-
-        async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
-            unimplemented!("render_org reads one document by id")
         }
     }
 
@@ -9911,24 +9885,6 @@ mod peer_interference {
         }
     }
 
-    /// Fills `OperationWrapper`'s sync slot so the harness can wrap the CRUD
-    /// authority the way `turso_seams` does without pulling in org sync.
-    pub(crate) struct NoSync;
-
-    #[async_trait]
-    impl holon_core::traits::SyncableProvider for NoSync {
-        fn provider_name(&self) -> &str {
-            "no-sync"
-        }
-
-        async fn sync(
-            &self,
-            position: holon_api::StreamPosition,
-        ) -> holon_core::Result<holon_api::StreamPosition> {
-            Ok(position)
-        }
-    }
-
     #[async_trait]
     impl OperationProvider for PeerWriteThenFail {
         fn operations(&self) -> Vec<OperationDescriptor> {
@@ -11291,22 +11247,25 @@ mod dense_patch_file_check_tests {
         let exact =
             held_mismatches(&plan, &ids, &[0], &written, &[], &stored, &resolve).expect("projects");
         assert!(exact.is_empty(), "the file holds the edit: {exact:?}");
-        let lossy = held_mismatches(
-            &plan,
-            &ids,
-            &[0],
-            &written,
-            &[holon_api::RenderLoss {
+        let with_loss = |kind| {
+            let loss = holon_api::RenderLoss {
                 block: EntityUri::block("plan"),
-                detail: "a property".to_string(),
-            }],
-            &stored,
-            &resolve,
-        )
-        .expect("projects");
+                field: "count".to_string(),
+                value: "42".to_string(),
+                kind,
+            };
+            held_mismatches(&plan, &ids, &[0], &written, &[loss], &stored, &resolve)
+                .expect("projects")
+        };
+        let lossy = with_loss(holon_api::LossKind::NoHeadlineDrawerKey);
         assert!(
-            lossy.len() == 1 && lossy[0].contains("leaves out a property"),
+            lossy.len() == 1 && lossy[0].contains("count \"42\""),
             "a render loss of the row is a mismatch: {lossy:?}"
+        );
+        let number = with_loss(holon_api::LossKind::NotText);
+        assert!(
+            number.is_empty(),
+            "an edit of a block with a number property goes through: {number:?}"
         );
     }
 
@@ -11341,18 +11300,7 @@ mod dense_patch_file_check_tests {
             unimplemented!("the check fails before it renders")
         }
 
-        async fn doc_block_topology(
-            &self,
-            _: &EntityUri,
-        ) -> anyhow::Result<Vec<(EntityUri, EntityUri)>> {
-            unimplemented!("the check fails before it renders")
-        }
-
         async fn get_block_authoritative(&self, _: &EntityUri) -> anyhow::Result<Option<Block>> {
-            unimplemented!("the check fails before it renders")
-        }
-
-        async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
             unimplemented!("the check fails before it renders")
         }
     }

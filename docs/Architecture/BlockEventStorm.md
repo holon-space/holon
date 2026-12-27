@@ -64,18 +64,19 @@ the wired DI graph* — see ✅ H10 (the two arms are now pinned equivalent).
 
 ## 2. The event timeline (the orange line)
 
-### Lane A — a user types in an `.org`/`.md` file on disk
+### Lane A — a user types in an `.org` file on disk
 ```
-🔵 FileSyncStarted (DI marker resolved)        🟡 FileSyncController
-   🟣 whenever a non-gitignored file of a registered format changes on disk…
-🟠 OrgFileChanged / MarkdownFileChanged         🟡 VaultFileWatcher (FileChangeSource port, ADR 0011)
-🔵 ParseFile(path, content)                      🟡 FileFormatAdapter  (LIVE: org and the bundled plugin formats; markdown impls the trait but is not wired)
-🟠 FileParsedIntoBlocks                          🟡 parser  (adds block:/file: schemes to bare ids)
-   🟢 old_blocks snapshot (read model for the diff)
-🔵 DiffBlocks(old, new)                           🟡 FileSyncController (by block id)
-🟠 BlockCreated/ContentChanged/Moved/Deleted
-🔵 create_in_tree_batch / apply_ingest_batch / delete_in_tree  🟡 BlockOrdering (SqlBlockOperations: to Loro through the cell registry, or to block_raw in SqlOnly mode)
+🔵 FileSyncStarted (DI marker resolved)          🟡 file sync shell (holon-app/src/file_sync)
+   🟣 whenever a file of a registered format changes on disk…
+🟠 FileChange                                    🟡 FileChangeSource port (ADR 0011)
+   🟢 the record of the file: page, base, store version
+🔵 Look (file, record, store)                    🟡 FileSync core (holon-file-sync), through FilePort, RecordStore, StorePort
+🔵 Parse                                         🟡 Format port over FileFormatAdapter  (LIVE: org and the bundled plugin formats; adds the block: scheme to bare ids)
+   🟣 compare the file and the store with the base, field by field
+🔵 StorePort::apply (whole or not at all)        🟡 LoroStore, or SqlStore in SqlOnly mode
+🟠 record saved                                  🟡 RecordStore
 ```
+[Sync.md, File sync](Sync.md#file-sync) has the rules.
 
 ### Lane B — the write lands in the CRDT of record
 ```
@@ -161,38 +162,16 @@ by-design constraint. The BlockEventStorm hotspot track (milestones M0–M7) is 
 No 🔴 open hotspots remain. The staleness protocol below still applies — statuses
 decay, so re-verify before acting on any single claim.
 
-**H1 — Lossy serde round-trip of edge fields through the projection sidecar.
-✅ FIXED — residue closed 2026-07-02.**
-Original bug: `Block`'s `tags`/`requires` were `#[serde(skip, default)]`, so
-`SnapshotBlock` (serde-persisted into the projection sidecar,
-`holon-filesystem/src/sync_base_store.rs`) round-tripped blocks with **empty edge
-fields**. On every cold boot the projection diffed a tagged block against an empty
-disk base and re-emitted a spurious tags/requires UPDATE → junction DELETE+INSERT
-→ matview CDC → first-paint churn proportional to page count (every page carries
-the `"Page"` tag). Self-healing and non-corrupting, but real write-amplification;
-confirmed firing 2026-06-28. Today `FileSyncController` keeps that store in memory only.
-
-**First fix (pre-dated this milestone):** `SnapshotBlock` (in `block.rs`, moved
-out of `loro_backend.rs`) routed through an explicit `SnapshotBlockWire` DTO that
-carried the edge fields as siblings — lossless for that one path, but the
-type-level weakness stayed: `Block: Deserialize` still silently yielded a
-half-built block on *every other* serde path (PBT fixtures dropped edge fields on
-replay).
-
-**Residue closed:** `Block` is now **fully serde-free** — the `Serialize`/
-`Deserialize` derives are gone (junction-derived fields are marked `#[edge_field]`
-so the `Entity` derive still excludes them from the column schema). Every wire
-path goes through a `BlockWire` DTO that carries `tags`/`requires` as real fields
-(`#[serde(default)]`, disclosed legacy allowance so pre-milestone fixtures /
-sidecars parse). Consumers: `SnapshotBlockWire` embeds `BlockWire` (+ a read-only
-legacy-sibling fallback for existing sidecars); the PBT transitions serialize
-`Vec<Block>` through the `block_wire_vec` adapter; MCP `inspect_loro_blocks` emits
-`BlockWire` and fails loud on error. Byte-compat for real vault data is pinned by
-`legacy_sidecar_sample_recovers_edge_fields`
-(`holon-filesystem`, checked-in pre-M3 sidecar sample) and by
-`snapshot_block_serde_round_trip_preserves_edge_fields`. Illegal half-built
-serde blocks are now unrepresentable. Anchors: `BlockWire`, `SnapshotBlockWire`,
-`block_wire_vec`.
+**H1 — Lossy serde round-trip of edge fields. ✅ FIXED.**
+The failure shape: a `#[serde(skip, default)]` field makes `Deserialize` yield a
+half-built block without an error, and the next diff against that block writes
+again what did not change. `Block` is therefore **serde-free**: its edge fields
+(`tags`, `requires`) are marked `#[edge_field]`, and every wire path goes through
+the `BlockWire` DTO, which carries them as real fields. `SnapshotBlockWire` embeds
+`BlockWire`, the PBT transitions serialize `Vec<Block>` through the `block_wire_vec`
+adapter, and MCP `inspect_loro_blocks` emits `BlockWire` and fails loud on error.
+Pinned by `snapshot_block_serde_round_trip_preserves_edge_fields`
+(`crates/holon-api/src/block/tests.rs`).
 
 **H2 — `ChangeOp` carries raw schemed-or-bare strings. ✅ FIXED (2026-07-02).**
 `Create.parent_id` is now `EntityUri` and `Relocate.parent` is
@@ -393,8 +372,8 @@ the live implementations, and markdown implements the *same* trait but is not wi
 into file-sync. The bare-id↔scheme
 translation is consistently applied at exactly one boundary. Echo
 suppression is local to each seam: an editor cell skips commits that carry its own
-`editor_echo_origin`, the file sync skips a file whose content is what it last
-projected, and a share's sync worker wakes only on local commits. No code decides on
+`editor_echo_origin`, file sync finds no work when the file, its record and the
+store agree, and a share's sync worker wakes only on local commits. No code decides on
 `EventOrigin`. `GpuiUserDriver` gives MCP the real input path of the window.
 This is an event-sourced reactive system that mostly already obeys DDD strategic
 design without having named it.

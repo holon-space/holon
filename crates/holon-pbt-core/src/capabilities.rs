@@ -325,9 +325,10 @@ pub trait RefBlockTree {
         false
     }
 
-    /// How many other files hold a copy of `id`.
-    fn copy_file_count(&self, _: &EntityUri) -> usize {
-        0
+    /// The line that `doc`'s file has for `id`: the copy, when an editor pasted
+    /// `id` into it, else `id` itself.
+    fn line_in_file(&self, id: &EntityUri, _: &EntityUri) -> EntityUri {
+        id.clone()
     }
 
     /// All block ids tracked by the reference model, EXCLUDING seed
@@ -1169,14 +1170,6 @@ pub trait SutViewControl {
 #[holon_macros::capmap_adapter]
 pub trait SutMcpEmit {
     async fn emit_mcp_data(&self);
-}
-
-/// SUT capability: run `*::full_sync` the way an agent does, through the MCP
-/// `execute_operation` tool. Drives the `FullSync` PBT transition; hosted only
-/// where a Turso engine is wired.
-#[holon_macros::capmap_adapter]
-pub trait SutFullSync {
-    async fn full_sync(&self);
 }
 
 /// SUT capability: run `*::rebuild_views` through the MCP `execute_operation`
@@ -2593,9 +2586,9 @@ pub trait SutEditorSaves {
     /// The file of document `doc` as it is on disk now; `None` when it is not
     /// on disk.
     async fn on_disk(&self, doc: &EntityUri) -> Option<String>;
-    /// The subtree of block `block_bare` as the external editor last wrote it
-    /// into the file of document `doc`; `None` when it wrote none there.
-    async fn pasted_copy(&self, doc: &EntityUri, block_bare: &str) -> Option<String>;
+    /// The ids Holon wrote for the lines of every pasted copy, in the order of
+    /// the pastes and of the lines in the file.
+    async fn ids_of_pasted_lines(&self) -> Vec<EntityUri>;
     /// Every conflict copy in the vault, by final path component, with its
     /// text.
     async fn conflict_copies(&self) -> Vec<(String, String)>;
@@ -2605,9 +2598,10 @@ pub trait SutEditorSaves {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModelCopy {
     pub block_bare: String,
-    /// The page that owns the block, and the final path component of its file.
-    pub owner_doc: EntityUri,
-    pub owner_file: String,
+    /// The final path component of the file that has the original, and its
+    /// page. `None` when the original is gone.
+    pub source: Option<(String, EntityUri)>,
+    pub copy_bare: String,
     /// The page whose file holds the copy, and that file's final path
     /// component.
     pub copy_doc: EntityUri,
@@ -3929,39 +3923,28 @@ pub trait SutSeamMutate {
         target_doc: &holon_api::EntityUri,
         order: crate::types::CutPasteSaveOrder,
     );
-    /// The first half of a cut & paste whose source is not saved yet: rewrite
-    /// `target_doc`'s file with a copy of `block_id`'s subtree as its last
-    /// top-level heading, and wait for its ingest. `source_doc`'s file still
-    /// holds the block.
+    /// Rewrite `target_doc`'s file with a copy of `block_id`'s subtree as its
+    /// first top-level heading, move the clock past the wait for a cut of the
+    /// original, and wait until the file has the new ids.
     async fn paste_block_copy(
         &self,
         block_id: &holon_api::EntityUri,
         source_doc: &holon_api::EntityUri,
         target_doc: &holon_api::EntityUri,
     );
-    /// The second half: save `source_doc`'s file without the block, or
-    /// delete the copy from `target_doc`'s file, and wait for the ingest.
-    async fn finish_cut_paste(
-        &self,
-        block_id: &holon_api::EntityUri,
-        source_doc: &holon_api::EntityUri,
-        target_doc: &holon_api::EntityUri,
-        finish: crate::types::CutPasteFinish,
-    );
-    /// The external editor sets the task keyword of the copy of `block_id`
-    /// that `copy_doc`'s file holds, saves it, and waits for the ingest.
+    /// The external editor writes the task keyword of the heading `block_id`
+    /// in `doc`'s file, saves it, and waits for the ingest.
     async fn edit_block_copy(
         &self,
         block_id: &holon_api::EntityUri,
-        copy_doc: &holon_api::EntityUri,
+        doc: &holon_api::EntityUri,
         state: CycleTarget,
     );
-    /// The external editor deletes `block_id`'s section, under the copied
-    /// heading `root`, from `doc`'s file, saves it, and waits for the ingest.
+    /// The external editor deletes `block_id`'s section from `doc`'s file,
+    /// saves it, and waits for the ingest.
     async fn delete_line_from_file(
         &self,
         block_id: &holon_api::EntityUri,
-        root: &holon_api::EntityUri,
         doc: &holon_api::EntityUri,
     );
     /// The external editor saves `content` as the vault file `name`, and the
@@ -3992,7 +3975,8 @@ pub trait SutWriteFaults {
     async fn touch_file(&self, doc: &holon_api::EntityUri);
     /// The user's `writeback.accept_removal` of `doc`'s emptied file, through
     /// the production operation dispatch; returns once its outcome settles.
-    async fn accept_removal(&self, doc: &holon_api::EntityUri);
+    /// `keeps_edit`: a line edited in Holon stays, and a notice must tell it.
+    async fn accept_removal(&self, doc: &holon_api::EntityUri, keeps_edit: bool);
     /// The user's `writeback.rewrite_from_store` of `doc`'s emptied file, like
     /// [`SutWriteFaults::accept_removal`].
     async fn rewrite_from_store(&self, doc: &holon_api::EntityUri);

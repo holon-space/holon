@@ -25,18 +25,13 @@ EXEMPT = {
     "join-then-stale-second-join": 'no evidence folder',
     "editor-text-mirror": 'no evidence folder',
     "bad-render-quick-open": 'no evidence folder',
-    "deleted-page-rewritten-from-stale-page-mirror-pin": 'no evidence folder',
     "cmd-click-open-tab-integration-state-write": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "hand-authored-renamed-recipe-refusal-not-disclosed-load": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "crash-restore-window-not-disclosed": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "iroh-proptest-fork-parent-aborted-before-first-case-load": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
-    "deleted-file-recreated-by-stale-page-mirror": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
-    "writeback-undone-deletion-prune-deadline-load-flake": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
-    "writeback-churning-file-stall-disclosed-twice": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "snapshot-boot-template-of-another-key-refusal": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "split-doc-root-setup-org-sync-under-load": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "split-overtakes-held-set-field": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
-    "org-writeback-stream-dies-at-delete-document": 'every red log predates its case naming the row, so the classifier binds no location',
 }
 # Rows that also pin one fixed target location, besides MOVED.
 STATIC = {

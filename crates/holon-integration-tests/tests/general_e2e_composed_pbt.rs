@@ -83,29 +83,43 @@ fn general_e2e_composed_pbt() {
     config.rng_seed = RngSeed::Fixed(seed);
     eprintln!("keystone seed: {seed}");
 
+    let mut red = Vec::new();
     for example in keystone_static_examples() {
         eprintln!("[static example] running {}", example.name);
-        <ComposedSut<WideE2E> as StateMachineTest>::test_sequential(
-            config.clone(),
-            example.initial_state,
-            example.transitions,
-            None,
-        );
+        let run = std::panic::AssertUnwindSafe(|| {
+            <ComposedSut<WideE2E> as StateMachineTest>::test_sequential(
+                config.clone(),
+                example.initial_state,
+                example.transitions,
+                None,
+            )
+        });
+        // Every fixed case runs, so one run names all the red ones.
+        let green = std::panic::catch_unwind(run).is_ok();
+        eprintln!("[static example] {} green: {green}", example.name);
+        if !green {
+            red.push(example.name);
+        }
     }
+    assert!(red.is_empty(), "red fixed cases: {red:?}");
 
     let strategy = <WideE2EMachine as ReferenceStateMachine>::sequential_strategy(1..40);
     let known_reds = KnownReds::load().expect("known-reds registry");
+    let drawn = std::sync::atomic::AtomicUsize::new(0);
     let sample = draw_sample(
         config.clone(),
         &strategy,
         &known_reds,
         |(initial_state, transitions, seen_counter)| {
+            let case = drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!("[drawn case] {case} running, {} steps", transitions.len());
             <ComposedSut<WideE2E> as StateMachineTest>::test_sequential(
                 config.clone(),
                 initial_state,
                 transitions,
                 seen_counter,
-            )
+            );
+            eprintln!("[drawn case] {case} green");
         },
     );
     let Sample {

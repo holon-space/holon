@@ -7,11 +7,13 @@
 //! pin a sequence the model once admitted wrongly, and stays a meaningful case
 //! once the model refuses it.
 
+use holon_pbt_core::BootFault;
 use holon_pbt_core::TransitionRef;
 use holon_pbt_core::capabilities::RefReadOnlyHomes;
 use holon_pbt_core::wiring::Wiring;
 use proptest_state_machine::ReferenceStateMachine;
 
+use crate::pbt::composed::boot_fault::model_boot_fault;
 use crate::pbt::composed::wide_e2e::WideE2EMachine;
 use crate::pbt::composed::wide_e2e::wide_e2e_ref_for;
 use crate::pbt::reference_state::ReferenceState;
@@ -133,6 +135,7 @@ pub fn keystone_static_examples() -> Vec<StaticExample> {
     examples.extend(outside_edit_of_another_line_of_an_unsaved_block());
     examples.extend(enter_on_every_read_only_step());
     examples.extend(instantiate_under_every_read_only_home());
+    examples.push(back_after_a_start_without_a_vault());
     examples
 }
 
@@ -270,8 +273,34 @@ fn instantiate_under_every_read_only_home() -> Vec<StaticExample> {
         .collect()
 }
 
+/// The layout of a new vault comes from its `index.org`, and Main shows Home
+/// all the same: "back" goes to it.
+fn back_after_a_start_without_a_vault() -> StaticExample {
+    let wiring: Wiring = serde_json::from_str(
+        r#"{"storage_adapters": ["Loro", "Org", "Turso"], "sync_adapters": [], "actors": ["MCPServer"]}"#,
+    )
+    .expect("a valid wiring manifest");
+    let mut state = wide_e2e_ref_for(&wiring);
+    model_boot_fault(&mut state, BootFault::MissingVaultDir);
+    let back = r#"{"NavigateBack": {"region": "main"}}"#;
+    let example = example_from(
+        "back-after-a-start-without-a-vault-shows-home",
+        state,
+        &[back],
+    );
+    assert_eq!(example.transitions.len(), 1, "the example has its step");
+    example
+}
+
 fn example(name: &'static str, wiring: &Wiring, transitions: &[&str]) -> StaticExample {
-    let initial_state = wide_e2e_ref_for(wiring);
+    example_from(name, wide_e2e_ref_for(wiring), transitions)
+}
+
+fn example_from(
+    name: &'static str,
+    initial_state: ReferenceState,
+    transitions: &[&str],
+) -> StaticExample {
     let mut state = initial_state.clone();
     let mut admitted = Vec::new();
     for json in transitions {

@@ -266,70 +266,28 @@ When modifying the library:
 
 ---
 
-# PBT Performance: Direct Content Injection
+# Outside edits of org files in the tests
 
-## Problem
+A test writes the file, as another editor does. No command goes around the file
+system. The vault of a test is in memory: the same object is the `FileSystem` and the
+`FileChangeSource`, so a change is heard without the delay of the operating system.
 
-External mutation transitions (simulating Emacs editing an org file) go through the
-full filesystem pipeline: write file to disk → macOS FSEvents notification (50-500ms) →
-file watcher → FileSyncController reads file back → parse → diff → execute batch →
-wait for CDC cache → re-render → test polls for block count + file stability.
-
-Each external mutation step burns 5-15 seconds in polling waits, making PBT runs
-with 8 cases x 10+ steps painfully slow.
-
-## Solution: `OrgSyncCommandSender`
-
-A command channel injected into FileSyncController's `tokio::select!` loop alongside
-the file watcher and the `LiveData<Block>` block-change receiver. Tests send org
-content directly to the controller via `OrgSyncCommand::ContentChanged`, bypassing
-the filesystem entirely.
-
-The controller's `on_content_changed(path, content)` method contains the core sync
-logic (parse, diff, batch execute, cache wait, re-render) extracted from
-`on_file_changed`. The oneshot completion signal means the caller awaits until
-blocks are committed and the cache is up-to-date.
-
-### Key components
-
-| Component | Location |
-| --- | --- |
-| `OrgSyncCommand` enum | `crates/holon-orgmode/src/di.rs` |
-| `OrgSyncCommandSender` | `crates/holon-orgmode/src/di.rs` |
-| `on_content_changed()` | `crates/holon-orgmode/src/file_sync_controller.rs` |
-| `apply_external_mutation_direct()` | `crates/holon-integration-tests/src/test_environment.rs` |
-| `ingest_org_content()` | `crates/holon-integration-tests/src/test_environment.rs` |
-
-### Pipeline comparison
-
-```
-Old (via filesystem):
-  serialize → fs::write → FSEvents(50-500ms) → file_rx → on_file_changed
-    → fs::read_to_string → parse → diff → execute_batch → CDC poll(10ms×N)
-    → re-render → fs::write
-  Test: poll block_count(50ms×N) + poll org_file_sync(10ms×N) + stability(50ms+)
-
-New (direct injection):
-  serialize → OrgSyncCommandSender::ingest_content → on_content_changed
-    → parse → diff → execute_batch → CDC poll(10ms×N) → re-render → fs::write
-    → oneshot completion
-  Test: block_count usually matches on first poll
-```
+The settle asks file sync itself. It waits until file sync heard the last change of a
+file and is at rest (`FileSyncHandle::wait_at_rest`, used in
+`crates/holon-integration-tests/src/pbt/convergence.rs`). It does not poll the text of
+the files. [Architecture/Sync.md, File sync](../Architecture/Sync.md#file-sync) says
+what file sync does with the edit.
 
 ## Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PBT_VIA_FS` | unset | Set to `1` to use the old filesystem path for external mutations. Useful for debugging file-watcher-specific issues. |
 | `PROPTEST_CASES` | 8 | Number of proptest cases per test function. |
 | `PROPTEST_MAX_SHRINK_ITERS` | 10 | Max shrink iterations on failure. |
 
 ```bash
-# Fast run (direct injection, default):
+# Default run:
 cargo test --test integration general_e2e_composed_pbt:: -- --nocapture
-
-# Debug file watcher issues (old path):
-PBT_VIA_FS=1 cargo test --test integration general_e2e_composed_pbt:: -- --nocapture
 
 # Minimal run for quick feedback:
 PROPTEST_CASES=2 cargo test --test integration general_e2e_composed_pbt:: -- --nocapture

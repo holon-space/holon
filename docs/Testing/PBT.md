@@ -297,8 +297,8 @@ universe has 22 valid raw grid points, collapsing to 20 distinct booted `Compone
 under `set_for_wiring` normalization.
 
 **Why the Turso share is a floor, not a taste.** The whole feed-driven org write-back
-path — `BlockFeed` → the `group_by`/`home_by` doc resolver → the `FileSyncController`
-delta drain — exists ONLY under a query-capable adapter, and `SutOrgRead` (hence
+path — the feed of file sync (`crates/holon-app/src/file_sync/feed.rs`) → its core —
+exists ONLY under a query-capable adapter, and `SutOrgRead` (hence
 `inv-blocks-match-ref/org`) is registered only on the frontend arm. A Turso-free draw
 therefore tests write-back NOWHERE, which is why the earlier "the bias does not need
 reweighting" reading was wrong: it asked whether a RUN sees Turso at all, not what

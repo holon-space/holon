@@ -1,5 +1,7 @@
 # ADR 0029: Entity identity has one minting authority per family, lint-enforced
 
+**Superseded in part by [ADR 0038](0038-file-sync-core.md):** the functions of `file_sync_controller.rs` named here are gone; `holon-file-sync` decides which id a line or page of a file gets. The principle of one authority stays.
+
 **Status:** **Principle accepted (2026-07-26); D1/D2 RATIFIED AS AMENDED
 2026-07-26 (Martin, live review).** Martin ruled the principle: *"entity identity
 must have a single authority, as an architectural concern. We had this issue

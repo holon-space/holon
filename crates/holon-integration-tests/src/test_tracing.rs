@@ -1126,9 +1126,6 @@ impl SpanCollector {
             .partition(|s| span_attr(s, HARNESS_PROBE_ATTR).is_some());
 
         let sql_read_count = spans.iter().filter(|s| s.name.as_ref() == "query").count();
-        let is_hash_stamp = |s: &&SpanData| {
-            sql_attr(s).is_some_and(|sql| sql.starts_with(holon_filesystem::RECORD_FILE_HASH_SQL))
-        };
         // The `execute` span records the statement with its literals erased.
         let integration_status_sql = holon_turso::turso::redact_sql_for_logs(
             holon_app::integration_projection::SET_INTEGRATION_STATUS_SQL,
@@ -1139,17 +1136,12 @@ impl SpanCollector {
         let writes = spans
             .iter()
             .filter(|s| s.name.as_ref() == "execute")
-            .filter(|s| !is_hash_stamp(s) && !is_integration_status(s))
+            .filter(|s| !is_integration_status(s))
             .map(|s| SqlWrite {
                 sql: sql_attr(s).expect("every `execute` span records its `sql` field"),
                 origin: origin_chain(s, &by_id),
             })
             .collect();
-        let hash_stamp_write_count = spans
-            .iter()
-            .filter(|s| s.name.as_ref() == "execute")
-            .filter(is_hash_stamp)
-            .count();
         let integration_status_write_count = spans
             .iter()
             .filter(|s| s.name.as_ref() == "execute")
@@ -1237,7 +1229,6 @@ impl SpanCollector {
         TransitionMetrics {
             sql_read_count,
             writes,
-            hash_stamp_write_count,
             integration_status_write_count,
             sql_ddl_count,
             max_query_duration,
@@ -1455,13 +1446,8 @@ pub struct TransitionMetrics {
     /// SQL SELECT queries (`"query"` spans from turso.rs)
     pub sql_read_count: usize,
     /// SQL INSERT/UPDATE/DELETE (`"execute"` spans from turso.rs), without
-    /// [`Self::hash_stamp_write_count`] and
     /// [`Self::integration_status_write_count`]
     pub writes: Vec<SqlWrite>,
-    /// Writes of [`holon_filesystem::RECORD_FILE_HASH_SQL`]: the org sync
-    /// records the hashes of earlier write-backs when it is idle, so these
-    /// belong to no interaction in the window.
-    pub hash_stamp_write_count: usize,
     /// Writes of `SET_INTEGRATION_STATUS_SQL`: an integration's connect and
     /// sync-health tasks record its status whenever they finish, so these
     /// belong to no interaction in the window.

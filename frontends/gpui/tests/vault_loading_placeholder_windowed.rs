@@ -38,8 +38,7 @@ use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 const LOADING: &str = "Loading vault…";
 const FAILED: &str = "The vault could not be loaded";
-const SCAN_CRASH: &str = "[crash-injection] walking the vault fails";
-const CONTROLLER_DEAD: &str = "ended before it reported the initial scan";
+const SEED_FAILS: &str = "boot step `seed_default_layout` fails";
 const MAIN_PANEL: &str = "block:default-main-panel";
 
 const NOTES_ORG: &str = "* A note\n:PROPERTIES:\n:ID: vault-loading-note\n:END:\n";
@@ -232,7 +231,7 @@ fn the_window_says_loading_until_the_layout_seed_lands() {
 fn the_window_says_the_vault_failed_when_the_seed_cannot_run() {
     let mut app = headless_app();
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    holon_filesystem::crash_injection::arm("scan_vault_files");
+    holon_filesystem::crash_injection::arm(holon_app::wiring::step_failure::SEED_DEFAULT_LAYOUT);
     let env = runtime
         .block_on(
             TestEnvironmentBuilder::new()
@@ -255,7 +254,7 @@ fn the_window_says_the_vault_failed_when_the_seed_cannot_run() {
         let painted = painted_text(b);
         painted
             .iter()
-            .any(|t| t.contains(FAILED) && t.contains(SCAN_CRASH))
+            .any(|t| t.contains(FAILED) && t.contains(SEED_FAILS))
             && !painted.iter().any(|t| t.contains(LOADING))
     });
     let failed = report.failed();
@@ -263,7 +262,7 @@ fn the_window_says_the_vault_failed_when_the_seed_cannot_run() {
     assert!(
         failed
             .iter()
-            .any(|(step, why)| *step == BootStep::SeedDefaultLayout && why.contains(SCAN_CRASH)),
+            .any(|(step, why)| *step == BootStep::SeedDefaultLayout && why.contains(SEED_FAILS)),
         "the window shows the ledger's failure, so the ledger must hold it: {failed:?}"
     );
 }
@@ -298,22 +297,22 @@ fn the_window_turns_from_loading_to_failed_when_the_seed_fails_after_launch() {
         painted_text(b).iter().any(|t| t.contains(LOADING))
     });
 
-    holon_filesystem::crash_injection::arm("initial_scan_ingest");
+    holon_filesystem::crash_injection::arm(holon_app::wiring::step_failure::SEED_DEFAULT_LAYOUT);
     env.org_fs.release_scans();
     pump_until(&mut app, &bounds, &runtime, FAILED, |b| {
         let painted = painted_text(b);
         painted
             .iter()
-            .any(|t| t.contains(FAILED) && t.contains(CONTROLLER_DEAD))
+            .any(|t| t.contains(FAILED) && t.contains(SEED_FAILS))
             && !painted.iter().any(|t| t.contains(LOADING))
     });
     let failed = report.failed();
     let painted_main = paints_main_panel(&bounds);
     shut_down(app, rebind);
     assert!(
-        failed.iter().any(
-            |(step, why)| *step == BootStep::SeedDefaultLayout && why.contains(CONTROLLER_DEAD)
-        ),
+        failed
+            .iter()
+            .any(|(step, why)| *step == BootStep::SeedDefaultLayout && why.contains(SEED_FAILS)),
         "the window shows the ledger's failure, so the ledger must hold it: {failed:?}"
     );
     assert!(

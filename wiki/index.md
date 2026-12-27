@@ -31,7 +31,7 @@ See [[schema]] for wiki conventions. See [[log]] for change history.
 | [[entities/holon-frontend]] | Platform-agnostic MVVM layer: ReactiveEngine, ReactiveView, shadow builders |
 | [[entities/gpui-frontend]] | Primary GPUI native frontend: AppModel, ReactiveShell, EditorView |
 | [[entities/mcp-frontend]] | MCP server frontend: AI tool access, execute_query, get_display_tree |
-| [[entities/holon-orgmode]] | Org-mode bidirectional sync: OrgSyncController, parser, renderer |
+| [[entities/holon-orgmode]] | Org-mode file format: adapter, parser, renderer |
 | [[entities/holon-engine]] | Standalone Petri-net engine: generic net execution, WSJF ranking, YAML CLI |
 | [[entities/holon-macros]] | Procedural macros: #[Entity] derive, #[operations_trait], builder_registry |
 | [[entities/holon-integration-tests]] | PBT infrastructure: state machine, ReferenceState, invariants, E2ETransition |
@@ -70,7 +70,7 @@ See [[schema]] for wiki conventions. See [[log]] for change history.
 | `crates/holon-api/src/render_types.rs` | `RenderExpr`, `RenderProfile`, `OperationDescriptor` |
 | `crates/holon-frontend/src/reactive.rs` | `ReactiveEngine`, `BuilderServices`, `ReactiveRenderedRows` |
 | `crates/holon-frontend/src/reactive_view.rs` | `ReactiveView` self-managing pipeline |
-| `crates/holon-orgmode/src/org_sync_controller.rs` | `OrgSyncController` with echo suppression |
+| `crates/holon-file-sync/src/lib.rs` | `FileSync`: decides what file sync does |
 | `crates/holon-orgmode/src/org_renderer.rs` | `OrgRenderer` — only path for org text generation |
 | `crates/holon-engine/src/engine.rs` | `Engine::rank()` — WSJF ranking |
 | `crates/holon-integration-tests/src/pbt/` | PBT state machine + invariants |
