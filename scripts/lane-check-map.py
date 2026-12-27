@@ -56,7 +56,7 @@ class Entry(NamedTuple):
     """What a check can see. files: globs over the tree, with each path that it only asks for. names: globs of files of
     which only the names count, for a folder that it lists. recipes: the recipes and variables of the justfile that it
     runs or reads; what they reach counts too. outside: `skill:<path below ~/.claude/skills>`, `program:<name>`,
-    `commit:<ref>`. always: why the gate runs the check each time all the same. lane: the globs of `just lane-checks`,
+    `commit:<ref>`, `env:<variable>`; the runner gives the check no other variable (`environment`). always: why the gate runs the check each time all the same. lane: the globs of `just lane-checks`,
     empty for a check that it always runs."""
     files: tuple = ()
     names: tuple = ()
@@ -81,6 +81,13 @@ def skippable(entry, *listed):
     go stale there. listed: the names that decide."""
     return entry._replace(names=(*entry.names, *listed), lane=(*listed, *(g for g in entry.files if g != "justfile" and not g.startswith("scripts/")), *SCRIPTS))
 
+
+# Each check gets these, and no value of them is an input: where programs, homes and folders are, the language, and the
+# files into which scripts/shims write each call.
+BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "CARGO_HOME", "RUSTUP_HOME",
+            "HOLON_CARGO_RECORD", "HOLON_JUST_RECORD", "HOLON_JUST_RECORD_ARMED")
+# scripts/cargo-shape-env.sh makes it the thread count of the tests, and with one thread libtest prints another text.
+CORES = ("env:FLOW_JOB_CORES",)
 
 # Why a check always runs.
 MAIN = "it judges the diff from main, which moves with each landing"
@@ -205,10 +212,7 @@ ENTRIES = {
     "select-tests-registry-data": Entry(always=WHOLE),
     "select-tests-dev-edges": python("select-tests.py", "test-select-tests-dev-edges.py", files=MANIFESTS, names=TARGETS, outside=CARGO),
     "light-paths-gate": Entry(always="it reads a file of gh-kanban that may not leave this machine, so it has no record"),
-    # It copies the tree, so it opens each file; `cargo metadata` and the workflows decide.
-    "release-shape-shipped-shapes": python(
-        "test-release-shape-shipped-shapes.py", files=(".github/workflows/release.yml", ".github/workflows/web.yml",
-                                                       "frontends/gpui/ios/project.yml", *MANIFESTS), names=TARGETS, outside=CARGO),
+    "release-shape-shipped-shapes": Entry(always="it copies the whole tree, so no record can confirm a list"),
     "planted-faults-off": Entry(always=BUILD),
     "gate-integrate-tmpdir": Entry(always="no record shows yet what it reads"),
     "gate-integrate-reuse": Entry(always="no record shows yet what it reads"),
@@ -217,7 +221,7 @@ ENTRIES = {
     "lane-nextest": python("cargo-shape-env.sh", "lane-nextest.py", "nextest_fixture.py", "test-lane-nextest.py", "flow-checks/run-step.sh",
                            "shims/*", *KNOWN_RED_SCRIPTS, files=(
                                "justfile", "docs/Testing/KeystoneKnownReds.md", "rust-toolchain*",
-                               "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=(*CARGO, *JUST, *JJ)),
+                               "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=(*CARGO, *JUST, *JJ, *CORES)),
     "select-tests-self-check": Entry(always=WHOLE),
     "own-locks": python("test_own_locks_resolve.py", files=("justfile", *MANIFESTS), names=TARGETS, outside=CARGO),
     "owned-known-reds": Entry(always="it reads old commits of the history"),
@@ -231,7 +235,7 @@ ENTRIES = {
         "cargo-shape-env.sh", "lane-nextest.py", "select-tests.py", "test-select-tests-nextest-line.py", "flow-checks/run-step.sh",
         "flow-checks/tests-cover-diff.py", "shims/*", *KNOWN_RED_SCRIPTS, files=(
             "justfile", "docs/Testing/KeystoneKnownReds.md", "rust-toolchain*",
-            "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=(*CARGO, *JUST, *JJ)),
+            "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=(*CARGO, *JUST, *JJ, *CORES)),
     "gate-extra-nextest": Entry(always=MAIN),
     "gate-integrate-attestations": Entry(always="no record shows yet what it reads"),
     "merged-binaries-one-process": Entry(always=BUILD),
@@ -457,9 +461,19 @@ def outside_values(entry, git_dir, skills=Path.home() / ".claude/skills"):
             values[key] = subprocess.run([name, "--version"], check=True, stdout=subprocess.PIPE).stdout.decode()
         elif kind == "commit":
             values[key] = git(git_dir, "rev-parse", "--verify", f"{name}^{{commit}}").stdout.decode().strip()
+        elif kind == "env":
+            values[key] = os.environ.get(name)
         else:
             raise ValueError(f"unknown input {key}")
     return values
+
+
+def environment(entry, env):
+    """The variables for a run of the check. A function that the recipe exports is text of the recipe, so an input."""
+    if not isinstance(entry, Entry) or entry.always:
+        return dict(env)
+    named = {*BASE_ENV, *(key[len("env:"):] for key in entry.outside if key.startswith("env:"))}
+    return {name: value for name, value in env.items() if name in named or name.startswith("BASH_FUNC_")}
 
 
 def write_result(store, check, tip, job, verdict, ended, outside, log):

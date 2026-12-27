@@ -203,8 +203,6 @@ scripts/known_reds_logs.py	names in its made-up trees and logs
 scripts/lane-check-map.py	the globs of its table, and comments
 	.claude/skills	every-test-has-a-recipe lane-check-map
 	.config/nextest.toml	every-test-has-a-recipe lane-check-map
-	.github/workflows/release.yml	every-test-has-a-recipe lane-check-map
-	.github/workflows/web.yml	every-test-has-a-recipe lane-check-map
 	crates/holon-integration-tests/hand-authored-regressions	every-test-has-a-recipe
 	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	every-test-has-a-recipe
 	crates/holon-net/nets	every-test-has-a-recipe
@@ -218,7 +216,6 @@ scripts/lane-check-map.py	the globs of its table, and comments
 	docs/Testing/red-logs	every-test-has-a-recipe lane-check-map
 	docs/adr	every-test-has-a-recipe lane-check-map
 	frontends/blit/linuxfb	every-test-has-a-recipe
-	frontends/gpui/ios/project.yml	every-test-has-a-recipe
 scripts/lane-nextest.py	only comments say them
 	scripts/cargo-shape-env.sh	known-reds-property-checks
 scripts/measure_latency.py	only comments say them

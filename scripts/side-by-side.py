@@ -14,7 +14,8 @@ HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
 HOLON_CHECK_STORE: a folder of results, which only a gate gives, with HOLON_CHECK_GIT (the git folder), HOLON_CHECK_TIP and
 HOLON_CHECK_JOB. The result of each check that ran goes there. With HOLON_CHECK_KEEP=1 a check whose green result still
 holds (scripts/lane-check-map.py) does not run: its old log is printed, then `KEPT <name> (...)`. HOLON_CHECK_KEPT names a
-file that then gets {name: job} of the kept checks.
+file that then gets {name: job} of the kept checks. With a store, a check that can be kept gets only the variables that its
+row names.
 INT, TERM and HUP end every check with all processes below it.
 """
 import importlib.util
@@ -39,7 +40,7 @@ class Check:
     def __init__(self, name, log, last, words):
         self.name, self.log, self.last, self.words = name, log, last, words
         self.verdict = None if words else "skip"
-        self.kept = None
+        self.kept = self.env = None
 
 
 class Store:
@@ -60,6 +61,7 @@ class Store:
             entry = self.map.ENTRIES.get(check.name)
             # Read before the check runs: a skill script that changes while it runs must count as a change.
             self.outside[check.name] = self.map.outside_values(entry, self.git)
+            check.env = self.map.environment(entry, os.environ)
             if not self.keep:
                 continue
             run, why = self.map.judge(self.place, self.git, self.tip, check.name, entry, self.outside[check.name], time.time())
@@ -167,7 +169,8 @@ def start(check, folder, seconds):
     with open(check.log, "xb") as log:
         replace_link(check.log, link)
         check.process = subprocess.Popen(["bash", "-uo", "pipefail", "-c", '"$@"', "bash", *check.words],
-                                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                         env=check.env)
     check.started = time.monotonic()
     check.deadline = check.started + seconds
 

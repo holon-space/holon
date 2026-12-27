@@ -232,7 +232,7 @@ loaded_red='^(cargo nextest run --profile load-tolerant|just windowed-gate) '
 held_by() { grep -qE "$loaded_red" "$probe" && ! grep -E "$loaded_red" "$probe" | grep -qv " | quiet=$1\$"; }
 held_by_none_other() { ! grep -vE "$loaded_red" "$probe" | grep -qv ' | quiet=$'; }
 # What the gate exports for a track of gate g4, whose pid is this shell's.
-g4=(GATE=g4 GATE_CARDS="1 2" GATE_PID=$$ GATE_RUN_DIR="$integ/target/gate-logs/runs/g4" GATE_ATTEST_ROOT="$integ/target/gate-logs/runs/g4/attest")
+g4=(GATE=g4 GATE_TIP="$tip" GATE_CARDS="1 2" GATE_PID=$$ GATE_RUN_DIR="$integ/target/gate-logs/runs/g4" GATE_ATTEST_ROOT="$integ/target/gate-logs/runs/g4/attest")
 mkdir -p "$integ/target/gate-logs/runs/g4"
 # Runs every track alone, in order.
 tracks_alone() {

@@ -17,7 +17,8 @@ The real table has one row for each check of the two recipes. A script of a row 
 unless scripts/fixtures/lane-check-mentions.txt accepts it.
 The runner, scripts/side-by-side.py, gets drawn lines of gates too, with real checks that end green or red or hang until the
 gate is stopped: it keeps a check exactly when its newest run was green on the same file, prints the log of that run, names
-its job, and stores each run once.
+its job, and stores each run once. Each check prints two variables that change from gate to gate: a changed value runs a
+check again when its row names the variable, and a check with a list never sees one that its row does not name.
 PBT fit: the input is a history, and the oracle is what the stand-in read, which the map never learns.
 """
 import collections
@@ -360,7 +361,7 @@ def run_gates(runner, rng, folder, stats):
         (tree / place).mkdir(parents=True)
     git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@t"]
     names = CHECKS[:3]
-    rows = "".join(f"{name!r}: Entry(files=('{name}.txt',)), " for name in names[:2])
+    rows = f"{names[0]!r}: Entry(files=('{names[0]}.txt',), outside=('env:SHARE',)), {names[1]!r}: Entry(files=('{names[1]}.txt',)), "
     (tree / "scripts/lane-check-map.py").write_text(f"{SOURCE}\nENTRIES = {{{rows}{names[2]!r}: 'it reads the date'}}\n")
     (tree / "scripts/side-by-side.py").write_text(runner)
     (tree / "justfile").write_text("cargo-free-checks:\n    #!/usr/bin/env bash\n" + "".join(f"    check tree {n} target/{n}.log ok cat\n" for n in names))
@@ -369,7 +370,7 @@ def run_gates(runner, rng, folder, stats):
         (tree / f"{name}.txt").write_text("green 0")
     subprocess.run([*git, "init", "-q"], check=True)
     last, count = {}, collections.Counter()  # check -> (verdict, text of its file, job) of its newest run; its runs
-    todo = 'read -r how n <"$1.txt"; echo "$how $n"; [ ! -e "target/hang-$1" ] || sleep 60; [ "$how" = green ] && echo ok'
+    todo = 'read -r how n <"$1.txt"; echo "$how $n ${SHARE-none} ${OTHER-none}"; [ ! -e "target/hang-$1" ] || sleep 60; [ "$how" = green ] && echo ok'
     args = [word for n in names for word in (n, f"target/{n}.log", "ok", "5", "bash", "-c", todo, "bash", n)]
     for step in range(rng.randint(3, 6)):
         job, how = f"job{step}", rng.choice(["keep", "keep", "keep", "full"])
@@ -379,16 +380,22 @@ def run_gates(runner, rng, folder, stats):
         if stop:  # the first check hangs, and has a new text so that it runs; the next gate finds that text again
             (tree / f"{names[0]}.txt").write_text(f"green stop{step}")
             (tree / f"target/hang-{names[0]}").touch()
-        texts = {name: (tree / f"{name}.txt").read_text() for name in names}
+        drawn = {key: value for key in ("SHARE", "OTHER") if (value := rng.choice([None, "1", "1", "2"]))}
+        share, other = (drawn.get(key, "none") for key in ("SHARE", "OTHER"))
+        sees = {names[0]: f"{share} none", names[1]: "none none", names[2]: f"{share} {other}"}
+        texts = {name: f"{(tree / f'{name}.txt').read_text()} {sees[name]}" for name in names}
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
         tip = subprocess.run([*git, "rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE).stdout.decode().strip()
         kept_file = folder / f"kept{step}"
-        env = {**os.environ, "HOLON_CHECKS_AT_ONCE": "3", "HOLON_CHECK_STORE": str(store), "HOLON_CHECK_GIT": str(tree / ".git"), "HOLON_CHECK_TIP": tip,
+        env = {**{key: value for key, value in os.environ.items() if key not in ("SHARE", "OTHER")}, **drawn, "HOLON_CHECKS_AT_ONCE": "3", "HOLON_CHECK_STORE": str(store), "HOLON_CHECK_GIT": str(tree / ".git"), "HOLON_CHECK_TIP": tip,
                "HOLON_CHECK_JOB": job, "HOLON_CHECK_KEEP": "1" if how == "keep" else "", "HOLON_CHECK_KEPT": str(kept_file)}
         with open(folder / "out", "wb") as out:
             gate = subprocess.Popen([sys.executable, "scripts/side-by-side.py", "cargo-free-checks", "red checks", "50", "", *args], cwd=tree, env=env,
                                     stdout=out, stderr=subprocess.STDOUT)
+        old = last.get(names[0], ("", "", ""))
+        stats["runner: runs again for its variable alone"] += (how == "keep" and old[0] == "green" and old[1] != texts[names[0]]
+                                                               and old[1].split()[:2] == texts[names[0]].split()[:2])
         kept = {n: last[n][2] for n in names[:2] if how == "keep" and last.get(n, ("",))[0] == "green" and last[n][1] == texts[n]}
         ran = [n for n in names if n not in kept]
         stored = lambda n: len([p for p in (store / n).iterdir() if not p.name.startswith(".")]) if (store / n).is_dir() else 0
@@ -424,6 +431,9 @@ def run_gates(runner, rng, folder, stats):
 
 # (name, text of the runner, its replacement). Each one must turn a law of `run_gates` red.
 RUNNER_FAULTS = [
+    ("a check gets each variable of the gate", "check.env = self.map.environment(entry, os.environ)", "check.env = None"),
+    ("a changed variable is not seen", "self.outside[check.name] = self.map.outside_values(entry, self.git)",
+     "self.outside[check.name] = {**self.map.outside_values(entry, self.git), 'env:SHARE': ''}"),
     ("a stopped check is stored as green", 'store.write(check, "stopped")', 'store.write(check, "green")'),
     ("a red check is stored as green", 'if check.verdict.startswith("PASS") else "red"', 'if check.verdict else "red"'),
     ("a full gate keeps", 'env.get("HOLON_CHECK_KEEP") == "1"', 'True'),
@@ -498,7 +508,8 @@ def main():
     runner = (REPO / "scripts/side-by-side.py").read_text()
     stats = collections.Counter()
     problem = runner_cases(runner, seed, max(4, count // 4), stats)
-    failures += [problem] if problem else [f"no case has: {name}" for name in ("runner: kept", "runner: a red check", "runner: a stopped gate") if not stats[name]]
+    failures += [problem] if problem else [f"no case has: {name}" for name in (
+        "runner: kept", "runner: a red check", "runner: a stopped gate", "runner: runs again for its variable alone") if not stats[name]]
     for name, number in sorted(stats.items()):
         print(f"{number:6} {name}")
     for name, old, new in RUNNER_FAULTS if not problem else ():
