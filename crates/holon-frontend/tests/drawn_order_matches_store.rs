@@ -36,11 +36,16 @@ use holon_frontend::reactive_view::ReactiveView;
 use holon_frontend::view_model::ViewKind;
 use holon_frontend::view_model::ViewModel;
 use holon_pbt_core::part_runner::part_runner;
+use holon_pbt_core::retry::retry_until_ok;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestRunner;
 
 const GUARD: Duration = Duration::from_secs(120);
+
+/// How long a page may be without a path. A drawn test waits this long for each
+/// smaller case, so there a miss ends at the time limit of the test.
+const PATH_GUARD: Duration = Duration::from_secs(60);
 
 /// How long a view that shows its lines may still owe its notice.
 const NOTICE_GUARD: Duration = Duration::from_secs(10);
@@ -286,6 +291,15 @@ impl Booted {
             .expect("read the block relation")
     }
 
+    /// The path of `page`, which its view gives some time after the create.
+    async fn path(&self, page: &EntityUri) -> anyhow::Result<String> {
+        let engine = self.engine.query_engine().expect("query engine");
+        retry_until_ok(PATH_GUARD, Duration::from_millis(20), async || {
+            engine.lookup_block_path(page).await
+        })
+        .await
+    }
+
     async fn content(&self, id: &str) -> String {
         let rows = self
             .select(format!("SELECT content FROM block WHERE id = '{id}'"))
@@ -510,11 +524,7 @@ async fn run(booted: &Booted, case: &Case, tally: &Tally) -> Result<(), TestCase
             ],
         )
         .await;
-    let query_engine = booted.engine.query_engine().expect("query engine");
-    let path = query_engine
-        .lookup_block_path(&uri)
-        .await
-        .expect("the page has a path");
+    let path = booted.path(&uri).await.expect("the page has a path");
     let services: Arc<dyn BuilderServices> = booted.engine.clone();
     let (_key, live) = booted.engine.watch_query_live(
         case.source.prql().to_string(),
@@ -1833,13 +1843,7 @@ fn a_shipped_query_gives_every_column_its_template_reads() {
                 .await;
         }
         let uri = EntityUri::parse(&page).expect("page id");
-        let path = booted
-            .engine
-            .query_engine()
-            .expect("query engine")
-            .lookup_block_path(&uri)
-            .await
-            .expect("the page has a path");
+        let path = booted.path(&uri).await.expect("the page has a path");
         let context = QueryContext::for_block_with_path(&uri, Some(uri.clone()), path);
 
         let mut missing = Vec::new();
