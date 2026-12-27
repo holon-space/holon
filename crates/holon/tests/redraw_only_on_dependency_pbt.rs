@@ -11,6 +11,7 @@ use std::time::Instant;
 use holon::api::backend_engine::BackendEngine;
 use holon::api::ui_watcher::watch_ui;
 use holon::di::test_helpers::create_test_engine;
+use holon::entity_profile::ProfileResolving;
 use holon_api::EntityUri;
 use holon_api::UiEvent;
 use holon_api::UiState;
@@ -274,7 +275,8 @@ async fn fresh_picture(engine: &Arc<BackendEngine>, block: &str) -> Picture {
     watch.picture()
 }
 
-/// The drawing and its rows, each row without the id of its place in a view.
+/// The drawing and its rows: the variants that its profile offers for each row,
+/// and the row without the id of its place in a view.
 type Picture = (RenderExpr, BTreeMap<String, String>);
 
 struct Watch {
@@ -283,6 +285,7 @@ struct Watch {
     ui: UiState,
     structures: usize,
     rows: usize,
+    profiles: Arc<dyn ProfileResolving>,
 }
 
 impl Watch {
@@ -301,6 +304,7 @@ impl Watch {
             }),
             structures: 0,
             rows: 0,
+            profiles: engine.profile_resolver().clone(),
         }
     }
 
@@ -344,8 +348,10 @@ impl Watch {
             .data()
             .iter()
             .map(|(id, row)| {
+                let profile = self.profiles.resolve_with_variants(row).0;
+                let variants: Vec<_> = profile.variants.iter().map(|v| &v.name).collect();
                 let row: BTreeMap<_, _> = row.iter().filter(|(k, _)| *k != "_rowid").collect();
-                (id.clone(), format!("{row:?}"))
+                (id.clone(), format!("{variants:?} {row:?}"))
             })
             .collect();
         (self.ui.render_expr(), rows)
@@ -459,12 +465,19 @@ fn source(id: &str, parent: &str, language: &str, content: &str) -> String {
 }
 
 /// `watched` stays the picture of a fresh watch while `write` switches one of
-/// its inputs; `write(false)` is the state of the setup.
-fn an_open_watch_follows(watched: &'static str, setup: Vec<String>, write: fn(bool) -> String) {
+/// its inputs; `write(false)` is the state of the setup. After `write(true)`
+/// the picture holds `sign`.
+fn an_open_watch_follows(
+    watched: &str,
+    setup: Vec<String>,
+    cases: u32,
+    sign: &str,
+    write: impl Fn(bool) -> String,
+) {
     let config = ProptestConfig {
         failure_persistence: None,
-        max_shrink_iters: 8,
-        ..ProptestConfig::with_cases(8)
+        max_shrink_iters: 4,
+        ..ProptestConfig::with_cases(cases)
     };
     let steps = proptest::collection::vec(any::<bool>(), 1..5);
     proptest::test_runner::TestRunner::new(config)
@@ -474,7 +487,7 @@ fn an_open_watch_follows(watched: &'static str, setup: Vec<String>, write: fn(bo
                 let db = engine.db_handle();
                 let setup = setup.iter().cloned().map(sql).collect();
                 db.transaction(setup).await.expect("write the setup");
-                // The profile of the setup reaches the resolver on its own.
+                // The profiles of the setup reach the resolver on their own.
                 let board = holon_api::EntityName::new("test_board");
                 let started = Instant::now();
                 while engine
@@ -487,23 +500,35 @@ fn an_open_watch_follows(watched: &'static str, setup: Vec<String>, write: fn(bo
                 }
 
                 let first = fresh_picture(&engine, watched).await;
+                prop_assert!(!format!("{first:?}").contains(sign), "{:?}", first);
                 db.transaction(vec![sql(write(true))]).await.expect("write");
-                let other = fresh_picture(&engine, watched).await;
-                prop_assert_ne!(&first, &other, "the input does not reach the picture");
+                let mut other = fresh_picture(&engine, watched).await;
+                let started = Instant::now();
+                while !format!("{other:?}").contains(sign) && started.elapsed() < HANG_GUARD {
+                    other = fresh_picture(&engine, watched).await;
+                }
+                prop_assert!(format!("{other:?}").contains(sign), "{:?}", other);
 
                 let mut watch = Watch::open(&engine, watched).await;
                 watch.comes_to(&other).await;
                 prop_assert_eq!(&watch.picture(), &other, "wrong before the first step");
                 for step in steps {
                     db.transaction(vec![sql(write(step))]).await.expect("write");
-                    let fresh = fresh_picture(&engine, watched).await;
+                    // A fresh watch can be ahead of the lookups of the
+                    // profiles.
+                    let mut fresh = fresh_picture(&engine, watched).await;
+                    let started = Instant::now();
+                    while format!("{fresh:?}").contains(sign) != step {
+                        prop_assert!(started.elapsed() < HANG_GUARD, "{:?}", fresh);
+                        fresh = fresh_picture(&engine, watched).await;
+                    }
                     watch.comes_to(&fresh).await;
                     prop_assert_eq!(watch.picture(), fresh, "after write({})", step);
                 }
                 Ok(())
             })
         })
-        .unwrap_or_else(|e| panic!("{e}"));
+        .unwrap_or_else(|e| panic!("{watched}, {sign}: {e}"));
 }
 
 /// Two perspectives, the profile that one of them names, and a page below
@@ -538,6 +563,7 @@ fn world() -> Vec<String> {
             QUERY,
         ),
         source("block:profile", NONE, "holon_entity_profile_yaml", profile),
+        block("block:nested", "block:line", "nested", "{}"),
         block(OTHER_PAGE, NONE, "other", "{}"),
         block("block:above", NONE, "above", "{}"),
         block(PAGE, "block:above", "page", "{}"),
@@ -553,7 +579,8 @@ fn world() -> Vec<String> {
 
 #[test]
 fn a_query_on_the_path_follows_a_moved_ancestor() {
-    an_open_watch_follows(PAGE, world(), |on| {
+    let sign = "/block:other-page/block:above/block:page";
+    an_open_watch_follows(PAGE, world(), 8, sign, |on| {
         let parent = if on { OTHER_PAGE } else { "sentinel:no_parent" };
         format!("UPDATE block_raw SET parent_id = '{parent}' WHERE id = 'block:above'")
     });
@@ -570,19 +597,102 @@ fn point_to_tasks(on: bool) -> String {
 
 #[test]
 fn a_panel_follows_the_active_perspective() {
-    an_open_watch_follows("block:tasks-panel", world(), point_to_tasks);
+    an_open_watch_follows("block:tasks-panel", world(), 8, "board", point_to_tasks);
 }
 
 #[test]
 fn the_root_follows_a_panel_of_the_active_perspective() {
     let mut setup = world();
     setup.push(point_to_tasks(true));
-    an_open_watch_follows("block:root-layout", setup, |on| {
+    an_open_watch_follows("block:root-layout", setup, 8, "drawer", |on| {
         let properties = if on {
             "{\"collapse_to\":\"drawer\"}"
         } else {
             "{}"
         };
         format!("UPDATE block_raw SET properties = '{properties}' WHERE id = 'block:tasks-panel'")
+    });
+}
+
+/// `PAGE` with a line and a block below the line, in focus and without a query.
+fn focused_page() -> Vec<String> {
+    let mut setup = world();
+    setup.push("DELETE FROM block_raw WHERE id = 'block:page::query'".to_string());
+    setup.push(format!(
+        "INSERT INTO navigation_history (id, region, block_id) VALUES (1, 'main', '{PAGE}')"
+    ));
+    setup.push(
+        "INSERT OR REPLACE INTO navigation_cursor (region, history_id) VALUES ('main', 1)"
+            .to_string(),
+    );
+    setup
+}
+
+#[test]
+fn a_page_follows_profiles_that_read_a_field_of_a_block() {
+    let variant = |name: &str, condition: &str| {
+        format!(
+            "  - name: {name}\n    priority: 9\n    condition: '{condition}'\n    render: \
+             'text(col(\"content\"))'\n"
+        )
+    };
+    let profile = [
+        "entity_name: block\ncomputed: {}\nvariants:\n".to_string(),
+        variant(
+            "by_tag",
+            r#"is_def_var("tags") && tags != () && tags.contains("drawn")"#,
+        ),
+        variant("by_property", r#"is_def_var("color") && color == "red""#),
+        variant(
+            "by_task",
+            r#"is_def_var("task_state") && task_state == "TODO""#,
+        ),
+    ]
+    .concat();
+    let mut setup = focused_page();
+    setup.push(source(
+        "block:block-profile",
+        "sentinel:no_parent",
+        "holon_entity_profile_yaml",
+        &profile,
+    ));
+    for id in [PAGE, "block:line", "block:nested"] {
+        let tag = |on: bool| {
+            if on {
+                format!("INSERT OR IGNORE INTO block_tags (block_id, tag) VALUES ('{id}', 'drawn')")
+            } else {
+                format!("DELETE FROM block_tags WHERE block_id = '{id}'")
+            }
+        };
+        let property = |json: &'static str| {
+            move |on: bool| {
+                let json = if on { json } else { "{}" };
+                format!("UPDATE block_raw SET properties = '{json}' WHERE id = '{id}'")
+            }
+        };
+        an_open_watch_follows(PAGE, setup.clone(), 3, "by_tag", tag);
+        let color = property("{\"color\":\"red\"}");
+        an_open_watch_follows(PAGE, setup.clone(), 3, "by_property", color);
+        let task = property("{\"task_state\":\"TODO\"}");
+        an_open_watch_follows(PAGE, setup.clone(), 3, "by_task", task);
+    }
+}
+
+/// The bundled profile draws a block with a query child in another way, but
+/// the row of the block does not change when the child comes.
+#[test]
+fn a_page_follows_the_query_child_of_a_line() {
+    an_open_watch_follows(PAGE, focused_page(), 8, "query_block", |on| {
+        if on {
+            source(
+                "block:line::query",
+                "block:line",
+                "holon_sql",
+                "SELECT * FROM block WHERE parent_id = 'block:other-page'",
+            )
+            .replace("INSERT INTO", "INSERT OR REPLACE INTO")
+        } else {
+            "DELETE FROM block_raw WHERE id = 'block:line::query'".to_string()
+        }
     });
 }
