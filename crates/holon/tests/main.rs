@@ -67,6 +67,8 @@ mod prod_db_skew_dryrun;
 mod promote_task_keyword_compound;
 #[cfg(feature = "test-helpers")]
 mod query_history_mcp;
+#[cfg(feature = "test-helpers")]
+mod redraw_only_on_dependency_pbt;
 mod reliability_tests;
 #[cfg(feature = "test-helpers")]
 mod schema_catalog_follows_service_ddl;
