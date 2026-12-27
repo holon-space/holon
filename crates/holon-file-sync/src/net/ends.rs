@@ -1235,7 +1235,19 @@ impl FileSync {
     /// read or a listing from after the notice finds it there.
     pub(super) fn refused_texts_told(&mut self) {
         let is_listed = (self.running.values()).any(|run| matches!(run.work, Work::Scan { .. }));
-        if self.texts_read.is_empty()
+        // Spares the walk over the texts while a job runs.
+        if self.texts_read.is_empty() || self.running.values().any(Running::keeps_from_rest) {
+            return;
+        }
+        // A row without a refusal spares the hash of each text.
+        let some_refused = self.texts_read.iter().any(|(file, texts)| {
+            self.text_of(RECORD, file.as_str(), "refused_saw")
+                .filter(|refused| !refused.is_empty())
+                .is_some_and(|refused| {
+                    (texts.iter()).any(|read| shows_refused(&refused, &read.seen()))
+                })
+        });
+        if !some_refused
             || !self.at_rest()
             || planted_faults::fault!(
                 "holon-file-sync::a-listing-from-before-a-notice-ends-a-refused-text",

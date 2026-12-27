@@ -109,11 +109,7 @@ impl FileSync {
         tell: &mut impl FnMut(String) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let stopping = self.field_of(PHASE, VAULT, "phase") == "stopping";
-        for run in self
-            .running
-            .values()
-            .filter(|r| !matches!(r.work, Work::Scan { .. } | Work::LookSlot { .. }))
-        {
+        for run in self.running.values().filter(|run| run.keeps_from_rest()) {
             let hangs = if run.hung { "hangs" } else { "runs" };
             tell(format!(
                 "{} of {} at {} {hangs}",
@@ -1142,7 +1138,7 @@ impl FileSync {
             );
         }
         // The first looks and the take-ins after them can still find its text.
-        let text_comes = planted_faults::fault!(
+        let text_comes = !self.told.lost_slots.is_empty() && planted_faults::fault!(
             "holon-file-sync::a-lost-slot-is-told-before-the-take-in-that-can-find-its-text",
             self.subjects(LISTED).iter().any(|file| {
                 let key = super::file_key(file);
