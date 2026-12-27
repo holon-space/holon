@@ -1145,6 +1145,12 @@ impl HeadlessFrontendComponent {
         component
     }
 
+    /// The files as they are on disk while the session runs: what a killed
+    /// process leaves. Take it while nothing writes.
+    pub fn killed_now(&self) -> StoreSnapshot {
+        Self::copy_store(&self.store)
+    }
+
     /// Shuts the session down cleanly and copies its store. The component must
     /// be the last holder of itself; it is gone afterwards.
     pub async fn shut_down_to_snapshot(self: Arc<Self>) -> StoreSnapshot {
@@ -1181,6 +1187,10 @@ impl HeadlessFrontendComponent {
             .await
             .unwrap_or_else(|e| panic!("[snapshot boot] {e:#}"));
 
+        Self::copy_store(store)
+    }
+
+    fn copy_store(store: &HeadlessStore) -> StoreSnapshot {
         let dir = TempDir::new().expect("snapshot temp dir");
         clone_dir(store.temp.path(), dir.path());
         let org_root = std::fs::canonicalize(dir.path()).expect("canonicalize snapshot dir");

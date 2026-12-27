@@ -562,7 +562,7 @@ impl ComposedSut<WideE2E> {
         sut
     }
 
-    fn boot_restored(
+    pub fn boot_restored(
         ref_state: &ReferenceState,
         snapshot: &StoreSnapshot,
         peer_ids: &BTreeSet<u64>,

@@ -108,6 +108,41 @@ impl Session {
     }
 }
 
+/// Each kill leaves the files of a session with one more page open.
+#[test]
+fn views_after_two_kills() {
+    let mut session = Session::boot();
+    let peers = session.sut.primary_peer_ids().clone();
+    println!("[page]\tcounts\tkill: start\t{}", session.counts());
+    let pages: Vec<EntityUri> = session
+        .state
+        .all_block_ids()
+        .into_iter()
+        .filter(|id| session.state.is_page_block(id))
+        .filter(|id| WideE2EMachine::preconditions(&session.state, &go_to(id)))
+        .take(3)
+        .collect();
+    for (i, page) in pages.iter().enumerate() {
+        session = session.step(&format!("kill: page {} open", i + 1), go_to(page));
+        session.sut.settle_projections();
+        let left = session
+            .sut
+            .handle()
+            .frontend()
+            .expect("a frontend")
+            .killed_now();
+        drop(session);
+        let state = wide_e2e_ref();
+        let sut = ComposedSut::<WideE2E>::boot_restored(&state, &left, &peers);
+        session = Session { sut, state };
+        println!(
+            "[page]\tcounts\tkill: start after kill {}\t{}",
+            i + 1,
+            session.counts()
+        );
+    }
+}
+
 #[test]
 fn page_changes_and_a_restart() {
     let mut session = Session::boot();
