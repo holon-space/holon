@@ -1642,6 +1642,10 @@ async fn check_life(life: Life) {
     let mut left: Vec<&OnlyHere> = only_here.iter().collect();
     device.comes_to_notice("the last start", &left).await;
     for name in OUTSIDE {
+        // Only the database defines a type that an integration writes.
+        if name == "gen_served" && life.database == Database::Lost {
+            continue;
+        }
         let (sql, holder) = (format!("SELECT id FROM {name}"), Holder::Outside(name));
         let held = device.engine.db_handle().query(&sql, Default::default());
         let held: HashSet<_> = (held.await.expect("the rows").iter())
@@ -1771,6 +1775,13 @@ fn each_start_shows_the_typed_rows_of_the_document() {
     }
     runtime.block_on(check_life(each_kind_of_alteration()));
     runtime.block_on(check_life(rows_from_before_the_document()));
+    runtime.block_on(check_life(Life {
+        persons: false,
+        types: Vec::new(),
+        altered: Vec::new(),
+        database: Database::Lost,
+        foreign: Foreign::NoRow,
+    }));
     runtime.block_on(check_life(Life {
         altered: Vec::new(),
         ..each_kind_of_alteration()
