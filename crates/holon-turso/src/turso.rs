@@ -979,6 +979,8 @@ pub struct DbHandle {
     /// The column vocabulary of every relation this handle's actor created.
     /// Shared with the actor, which records each executed DDL into it.
     schema_catalog: Arc<SchemaCatalog>,
+    /// See [`holon_api::Timings::ddl_dependency_wait`].
+    ddl_dependency_wait: std::time::Duration,
 }
 
 impl DbHandle {
@@ -1349,8 +1351,6 @@ impl DbHandle {
         requires: Vec<Resource>,
         priority: u32,
     ) -> Result<()> {
-        use std::time::Duration;
-
         let requires_for_error = requires.clone();
         let sql_preview: String = redact_sql_for_logs(sql).chars().take(80).collect();
 
@@ -1371,8 +1371,7 @@ impl DbHandle {
         // so tokio::time::timeout would panic — await directly there.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(120);
-            match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
+            match tokio::time::timeout(self.ddl_dependency_wait, response_rx).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
                     request: "ExecuteDdlWithDeps".to_string(),
@@ -1387,7 +1386,7 @@ impl DbHandle {
                         "DDL timed out after {:?} waiting for dependencies.\nSQL: \
                          {}...\nRequired: {:?}\n\nCall mark_available() for resources created \
                          outside the actor.",
-                        DEPENDENCY_TIMEOUT, sql_preview, missing_resources
+                        self.ddl_dependency_wait, sql_preview, missing_resources
                     )))
                 }
             }
@@ -1513,7 +1512,8 @@ impl DbHandle {
             view_name,
             response_rx,
         };
-        Self::await_view_response(&mut reply.response_rx, "acquire_view_lease", view_name).await
+        self.await_view_response(&mut reply.response_rx, "acquire_view_lease", view_name)
+            .await
     }
 
     /// Create the view if absent and hold it open for the life of the process.
@@ -1530,7 +1530,8 @@ impl DbHandle {
             })
             .await
             .map_err(|_| StorageError::ActorGone)?;
-        Self::await_view_response(response_rx, "ensure_pinned_view", view_name).await
+        self.await_view_response(response_rx, "ensure_pinned_view", view_name)
+            .await
     }
 
     /// Give back a lease. Fire-and-forget by design: the reap it may trigger
@@ -1641,20 +1642,21 @@ impl DbHandle {
     /// Await an actor reply that may be parked behind a `CREATE MATERIALIZED
     /// VIEW` waiting for its base tables — same bound as `execute_ddl_*`.
     async fn await_view_response<T>(
+        &self,
         response_rx: impl Future<Output = std::result::Result<Result<T>, oneshot::error::RecvError>>,
         op: &str,
         view_name: &str,
     ) -> Result<T> {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            const DEPENDENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-            match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
+            let limit = self.ddl_dependency_wait;
+            match tokio::time::timeout(limit, response_rx).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
                     request: format!("{op}('{view_name}')"),
                 }),
                 Err(_elapsed) => Err(StorageError::DatabaseError(format!(
-                    "{op}('{view_name}') timed out after {DEPENDENCY_TIMEOUT:?} — its CREATE is \
+                    "{op}('{view_name}') timed out after {limit:?} — its CREATE is \
                      still waiting for base tables. Call mark_available() for resources created \
                      outside the actor."
                 ))),
@@ -2341,6 +2343,8 @@ pub struct TursoBackend {
     /// What every relation created through this backend declares, handed to
     /// each `DbHandle` so a SQL rewriter can ask the schema.
     schema_catalog: Arc<SchemaCatalog>,
+    /// See [`holon_api::Timings::ddl_dependency_wait`].
+    ddl_dependency_wait: std::time::Duration,
 }
 
 impl std::fmt::Debug for TursoBackend {
@@ -2535,6 +2539,7 @@ impl TursoBackend {
             cdc_seq: cdc_seq.clone(),
             matview_stats: matview_stats.clone(),
             schema_catalog: schema_catalog.clone(),
+            ddl_dependency_wait: timings.ddl_dependency_wait,
         };
         let handle = DbHandle {
             tx,
@@ -2543,6 +2548,7 @@ impl TursoBackend {
             cdc_seq,
             matview_stats,
             schema_catalog,
+            ddl_dependency_wait: timings.ddl_dependency_wait,
         };
 
         Ok((backend, handle))
@@ -2563,11 +2569,12 @@ impl TursoBackend {
     #[cfg(any(test, feature = "unguarded-writes"))]
     pub async fn new_in_memory_with_scalar_fns(
         fns: &[crate::scalar_fns::ScalarFn],
+        timings: &holon_api::Timings,
     ) -> Result<(Self, DbHandle)> {
         let (db, _) =
             crate::db_open::open(Path::new(":memory:"), fns, crate::db_open::WhenHeld::Wait)?;
         let (cdc_tx, _cdc_rx) = broadcast::channel(1024);
-        Self::new(db, cdc_tx)
+        Self::new_with_timings(db, cdc_tx, timings)
     }
 
     /// Get a handle to send commands to the database actor.
@@ -2579,6 +2586,7 @@ impl TursoBackend {
             cdc_seq: self.cdc_seq.clone(),
             matview_stats: self.matview_stats.clone(),
             schema_catalog: self.schema_catalog.clone(),
+            ddl_dependency_wait: self.ddl_dependency_wait,
         }
     }
 

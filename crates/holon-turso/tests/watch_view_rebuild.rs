@@ -115,15 +115,17 @@ fn stale_tag(args: &[turso_core::Value]) -> Result<turso_core::Value, String> {
 
 #[tokio::test]
 async fn a_rebuild_leaves_each_subscriber_holding_exactly_its_rebuilt_view() {
-    let (backend, handle) =
-        TursoBackend::new_in_memory_with_scalar_fns(&[holon_turso::scalar_fns::ScalarFn {
+    let (backend, handle) = TursoBackend::new_in_memory_with_scalar_fns(
+        &[holon_turso::scalar_fns::ScalarFn {
             name: "stale_tag",
             arg_count: 1,
             version: 1,
             func: stale_tag,
-        }])
-        .await
-        .expect("in-memory db");
+        }],
+        &holon_api::Timings::default(),
+    )
+    .await
+    .expect("in-memory db");
     std::mem::forget(backend);
     handle
         .execute_ddl("CREATE TABLE t2 (id TEXT PRIMARY KEY, extra TEXT)")

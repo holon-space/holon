@@ -229,6 +229,8 @@ pub struct Timings {
     /// After this the Loro reconcile loop starts anyway, in disclosed
     /// degraded mode.
     pub boot_gate_watchdog: Duration,
+    /// A schema statement waits this long for a table or view that it needs.
+    pub ddl_dependency_wait: Duration,
 }
 
 impl Default for Timings {
@@ -238,6 +240,7 @@ impl Default for Timings {
             actor_first_warning: Duration::from_secs(5),
             boot_gate_warn_every: Duration::from_secs(60),
             boot_gate_watchdog: Duration::from_secs(600),
+            ddl_dependency_wait: Duration::from_secs(120),
         }
     }
 }

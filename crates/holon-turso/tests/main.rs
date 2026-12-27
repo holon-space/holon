@@ -12,6 +12,7 @@ mod column_added_under_dependent_matview;
 mod concat_isnull_matview_probe;
 mod create_table_keyword_columns;
 mod db_open_keeps_a_usable_file;
+mod ddl_dependency_wait;
 mod ddl_hang_guard;
 mod declared_table_shape_self_consistent;
 mod derived_field_eval_vs_sql;
