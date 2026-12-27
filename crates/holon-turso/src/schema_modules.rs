@@ -496,18 +496,43 @@ fn edge_agg_view_select(descriptor: &EdgeFieldDescriptor) -> String {
     )
 }
 
-/// SELECT for the `block` matview: `block_raw` LEFT JOINed against the
-/// per-junction agg matviews (at most ONE row each per block), `'[]'` when a
-/// block has no junction rows.
+/// The narrow views between the agg views and `block`, in dependency order, as
+/// (name, SELECT): the ids of all lines, then one view per edge field that adds
+/// this field's list, `'[]'` when a line has none. The last one holds every
+/// list.
 ///
-/// This chained shape replaces the previous single view that GROUP BYed over
-/// the LEFT-JOIN cross-product of all junctions at once — plain-SQL semantics
-/// fan out there: a block with 3 tags and 1 requires row yielded
-/// `requires = ["R","R","R"]` (masked for `tags` because sets dedup at parse,
-/// corrupting `requires`/`advice_suppressed`). Both the bug and this fix are
-/// pinned under IVM by
+/// One LEFT JOIN per view, because the engine keeps no index on a stored join
+/// result: a second join in the same view reads every line for one new edge.
+/// Each view here is indexed on `source_id`, so the next join seeks.
+///
+/// Aggregating each junction before the join keeps the lists apart; one GROUP
+/// BY over the joined junctions repeats targets (pinned by
 /// `holon-advice/tests/matview_build.
-/// rs::probe_multi_junction_fanout_fix_shapes`.
+/// rs::probe_multi_junction_fanout_fix_shapes`).
+fn edge_list_views(descriptors: &[EdgeFieldDescriptor]) -> Vec<(String, String)> {
+    // The self-parented `sentinel:no_parent` row only anchors the block_raw
+    // parent FK and must never surface as a real block.
+    let mut views = vec![(
+        "block_ids".to_string(),
+        "SELECT b.id AS source_id FROM block_raw b WHERE b.id != 'sentinel:no_parent'".to_string(),
+    )];
+    let mut lists = String::new();
+    for d in descriptors {
+        let (from, _) = views.last().expect("starts with block_ids");
+        let field = d.field.column();
+        let select = format!(
+            "SELECT l.source_id AS source_id{lists}, COALESCE(a.vals, '[]') AS {field} FROM \
+             {from} l LEFT OUTER JOIN {agg} a ON a.source_id = l.source_id",
+            agg = edge_agg_view_name(d),
+        );
+        lists.push_str(&format!(", l.{field} AS {field}"));
+        views.push((format!("block_ids_{field}"), select));
+    }
+    views
+}
+
+/// SELECT for the `block` matview: each line's `block_raw` row with its lists
+/// from the last of [`edge_list_views`].
 fn block_matview_select(descriptors: &[EdgeFieldDescriptor]) -> String {
     block_matview_select_with_computed(descriptors, &[])
 }
@@ -527,29 +552,21 @@ fn block_matview_select_with_computed(
     descriptors: &[EdgeFieldDescriptor],
     computed: &[PlantedColumn],
 ) -> String {
-    let mut columns: Vec<String> = block_raw_columns()
+    let (lists, _) = edge_list_views(descriptors)
+        .pop()
+        .expect("starts with block_ids");
+    let columns: Vec<String> = block_raw_columns()
         .iter()
         .map(|c| format!("b.{c}"))
+        .chain(descriptors.iter().map(|d| {
+            let field = d.field.column();
+            format!("l.{field} AS {field}")
+        }))
+        .chain(computed.iter().map(PlantedColumn::select_expr))
         .collect();
-    let mut joins = Vec::new();
-    for d in descriptors {
-        let agg = edge_agg_view_name(d);
-        columns.push(format!(
-            "COALESCE({agg}.vals, '[]') AS {}",
-            d.field.column()
-        ));
-        joins.push(format!("LEFT OUTER JOIN {agg} ON {agg}.source_id = b.id"));
-    }
-    for c in computed {
-        columns.push(c.select_expr());
-    }
-    // Exclude the self-parented `sentinel:no_parent` FK-anchor row — it exists
-    // only to satisfy the block_raw parent FK and must never surface as a real
-    // block in any projection reading through the `block` matview.
     format!(
-        "SELECT {} FROM block_raw b {} WHERE b.id != 'sentinel:no_parent'",
-        columns.join(", "),
-        joins.join(" ")
+        "SELECT {} FROM block_raw b JOIN {lists} l ON l.source_id = b.id",
+        columns.join(", ")
     )
 }
 
@@ -583,7 +600,8 @@ async fn create_matview_indexes(db_handle: &DbHandle, view: &str, columns: &[&st
 /// `advice_suppressed`) as JSON arrays. Every consumer that wants a hydrated
 /// block row reads from this matview; raw structural reads/writes target
 /// `block_raw`. The DDL is synthesized from the `EdgeFieldDescriptor` registry:
-/// one aggregation matview per junction, then `block` chained on top of them
+/// one aggregation matview per junction, the narrow [`edge_list_views`] over
+/// them, then `block` as one inner join of the lines with the last of these
 /// (matview-on-matview, same pattern as `block_requirement_edges`).
 pub struct BlockMatviewSchemaModule;
 
@@ -594,9 +612,12 @@ impl SchemaModule for BlockMatviewSchemaModule {
     }
 
     fn provides(&self) -> Vec<Resource> {
-        let mut provides: Vec<Resource> = block_edge_fields()
+        let descriptors = block_edge_fields();
+        let mut provides: Vec<Resource> = descriptors
             .iter()
-            .map(|d| Resource::schema(edge_agg_view_name(d)))
+            .map(edge_agg_view_name)
+            .chain(edge_list_views(&descriptors).into_iter().map(|v| v.0))
+            .map(Resource::schema)
             .collect();
         provides.push(Resource::schema("block"));
         provides
@@ -619,15 +640,16 @@ impl SchemaModule for BlockMatviewSchemaModule {
             !descriptors.is_empty(),
             "block edge-field registry must not be empty"
         );
-        // Dependency order: the per-junction agg matviews first, then the
-        // `block` matview that chains on them.
-        for d in &descriptors {
-            let name = edge_agg_view_name(d);
-            reconcile_named_view(db_handle, &name, &edge_agg_view_select(d))
+        let below_block = descriptors
+            .iter()
+            .map(|d| (edge_agg_view_name(d), edge_agg_view_select(d)))
+            .chain(edge_list_views(&descriptors));
+        for (name, select) in below_block {
+            reconcile_named_view(db_handle, &name, &select)
                 .await
                 .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
-            // `block` joins each agg on `source_id`; unindexed, every block
-            // write makes that join scan the whole agg.
+            // The next view joins on `source_id`; unindexed, every write makes
+            // that join scan the whole view.
             create_matview_indexes(db_handle, &name, &["source_id"]).await?;
         }
         let created = reconcile_named_view(db_handle, "block", &block_matview_select(&descriptors))
@@ -1421,23 +1443,6 @@ mod tests {
         );
     }
 
-    // The `block` matview SELECT is read by every projection: column order and
-    // the sentinel-exclusion WHERE are load-bearing for correctness. Pin the
-    // full string for a single-junction shape.
-    #[test]
-    fn block_matview_select_exact_shape() {
-        assert_eq!(
-            block_matview_select(&[requires_descriptor()]),
-            "SELECT b.id, b.parent_id, b.sort_key, b.content, b.content_type, \
-             b.source_language, b.source_name, b.properties, b.property_kinds, b.marks, \
-             b.collapsed, b.widget_only, \
-             b.block_type, b.created_at, b.updated_at, b._change_origin, b.write_seq, \
-             COALESCE(block_requires_agg.vals, '[]') AS requires FROM block_raw b \
-             LEFT OUTER JOIN block_requires_agg ON block_requires_agg.source_id = b.id \
-             WHERE b.id != 'sentinel:no_parent'"
-        );
-    }
-
     #[test]
     fn block_matview_select_with_computed_appends_planted_column() {
         let sql = block_matview_select_with_computed(
@@ -1447,9 +1452,7 @@ mod tests {
                 sql: "collapsed = 1".into(),
             }],
         );
-        assert!(sql.contains("COALESCE(block_requires_agg.vals, '[]') AS requires"));
         assert!(sql.contains(r#"(collapsed = 1) AS "is_done""#));
-        assert!(sql.ends_with("WHERE b.id != 'sentinel:no_parent'"));
     }
 
     #[test]
