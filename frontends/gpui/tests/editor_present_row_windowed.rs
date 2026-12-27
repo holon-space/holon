@@ -1126,7 +1126,7 @@ impl Probe<'_> {
                     keyword: new_keyword,
                     ..present.clone()
                 };
-                return self.split(id, &wanted, at, end_word(&case.start));
+                return self.split(id, &typed_row, &wanted, at, end_word(&case.start));
             }
             Action::Key(at)
             | Action::Erase(at)
@@ -1146,7 +1146,9 @@ impl Probe<'_> {
                     Moment::Open | Moment::BetweenKeys => &case.start,
                 };
                 match case.action {
-                    Action::Split(_) => return self.split(id, &present, at, end_word(at_caret)),
+                    Action::Split(_) => {
+                        return self.split(id, editor_row, &present, at, end_word(at_caret));
+                    }
                     Action::UndoSplit(_) => {
                         self.type_text("x");
                         self.settle_all();
@@ -1157,7 +1159,7 @@ impl Probe<'_> {
                         })?;
                         self.check_shown(id, &w_now, "after a letter and its undo")?;
                         self.caret_to(anchors(&w_now, &present, at, end_word(at_caret))[0]);
-                        return self.split(id, &present, at, end_word(at_caret));
+                        return self.split(id, &present, &present, at, end_word(at_caret));
                     }
                     Action::Redo(_) => return self.redo(id, &present, at, end_word(at_caret)),
                     Action::KeyThenLeave(_) => {}
@@ -1360,9 +1362,17 @@ impl Probe<'_> {
         self.leave_and_click_again(id)
     }
 
-    /// Enter: the row keeps the letters before the caret and its keyword, a new
-    /// row below gets the others.
-    fn split(&self, id: &str, wanted: &Row, at: At, end_word: &str) -> Result<(), TestCaseError> {
+    /// Enter in a line that shows `shown`, which is older than the stored row
+    /// only where [`Self::keeps_old_row`] allows it: the row keeps the letters
+    /// before the caret and its keyword, a new row below gets the others.
+    fn split(
+        &self,
+        id: &str,
+        shown: &Row,
+        wanted: &Row,
+        at: At,
+        end_word: &str,
+    ) -> Result<(), TestCaseError> {
         let before = self.siblings();
         self.key("enter");
         self.settle_all();
@@ -1372,17 +1382,29 @@ impl Probe<'_> {
             .filter(|row| before.iter().all(|old| old.get("id") != row.get("id")))
             .collect();
         let text = |row: &DataRow| stored_fields(row).0.unwrap_or_default();
-        let (content, place) = (wanted.plain(), content_place(wanted, at, end_word));
-        let (head, tail) = (content[..place].trim_end(), content[place..].trim_start());
+        let content = wanted.plain();
+        let cut = |place: usize| (content[..place].trim_end(), content[place..].trim_start());
+        let (mut head, mut tail) = cut(content_place(wanted, at, end_word));
         let stored = self.stored_row(id);
         let mut got: Vec<String> = std::iter::once(&stored).chain(&new).map(text).collect();
+        // Allowed gap: another device wrote in front of the caret and the line
+        // still shows the text without it, so the stored text is cut at the
+        // caret's byte in the shown one.
+        let old_place = content_place(shown, at, end_word);
+        if self.loro && content[..old_place] != shown.plain()[..old_place] {
+            let old = cut(old_place);
+            if got == [old.0, old.1] {
+                self.counts.hit(CUT_AT_THE_OLD_PLACE);
+                (head, tail) = old;
+            }
+        }
         let mut want = vec![head.to_string(), tail.to_string()];
         // At the start of the text either row may keep the id.
         if head.is_empty() {
             got.sort();
             want.sort();
         }
-        let shown = self.shown(id);
+        let now = self.shown(id);
         for row in &new {
             let new_id = row.get("id").and_then(|v| v.as_string()).expect("an id");
             let new_id = EntityUri::parse(new_id).expect("a block id");
@@ -1398,7 +1420,7 @@ impl Probe<'_> {
             &want,
             "Enter cut {:?} at another letter than the one at the caret (the editor shows {:?})",
             &content,
-            shown
+            now
         );
         if !head.is_empty() {
             let keyword = stored_fields(&stored).2.unwrap_or_default();
@@ -1808,7 +1830,7 @@ fn run_cases_with(
     loro: bool,
     fixed: Vec<Case>,
     drawn: impl Strategy<Value = Case>,
-    situations: &'static [&'static str],
+    situations: &[&'static str],
 ) {
     in_window(title, loro, situations, |probe, part| {
         run_part(part, fixed, drawn, CASES, &probe.counts, |c| {
@@ -1825,7 +1847,7 @@ fn run_cases_with(
 fn in_window(
     title: &'static str,
     loro: bool,
-    situations: &'static [&'static str],
+    situations: &[&'static str],
     body: impl FnOnce(&Probe<'_>, &str),
 ) {
     let started = std::time::Instant::now();
@@ -2017,6 +2039,8 @@ fn fixed_place_cases() -> Vec<Case> {
                 Split(At::InFirst),
             ),
             case(plain(""), Never, Slash, Open, Split(At::InRest)),
+            behind(case(plain(""), Typed, Slash, Open, Split(At::End))),
+            case(plain(""), Typed, Slash, Open, Split(At::InFirst)),
             // The click itself brings the sign: the closed line shows none.
             behind(case(
                 row("Journals", "beta", Mark::Link, ""),
@@ -2145,9 +2169,21 @@ const LINE_SITUATIONS: &[&str] = &[
     "keyword of another length",
 ];
 
+/// Counted, so that the repair of this gap turns the test red until the
+/// exemption in `Probe::split` is gone.
+const CUT_AT_THE_OLD_PLACE: &str = "gap of holon-work #2512: enter cuts at the old place";
+
 /// The steps that use a caret place: those that change `lines`, or those that
 /// change letters. One test for both comes close to the time limit of a test.
 fn run_places(title: &'static str, loro: bool, lines: bool) {
+    let mut situations = if lines {
+        LINE_SITUATIONS.to_vec()
+    } else {
+        LETTER_SITUATIONS.to_vec()
+    };
+    if loro && lines {
+        situations.push(CUT_AT_THE_OLD_PLACE);
+    }
     run_cases_with(
         false,
         title,
@@ -2157,11 +2193,7 @@ fn run_places(title: &'static str, loro: bool, lines: bool) {
             .filter(|case| case.action.changes_lines() == lines)
             .collect(),
         arb_place_case(lines),
-        if lines {
-            LINE_SITUATIONS
-        } else {
-            LETTER_SITUATIONS
-        },
+        &situations,
     );
 }
 
