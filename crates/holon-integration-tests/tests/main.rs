@@ -11,6 +11,7 @@ mod authority_owning_page_parity;
 mod bisection_pbt;
 mod boot_suite;
 mod breach_summary_pbt;
+mod c2564_measure;
 mod capability_hop_cost;
 mod catalog_analyzability_census;
 mod catalog_suite;

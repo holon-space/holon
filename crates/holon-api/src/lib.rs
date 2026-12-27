@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub mod c2564;
 pub mod action_dsl;
 pub mod admission;
 pub mod auth;

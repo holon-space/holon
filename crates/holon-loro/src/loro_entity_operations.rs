@@ -71,6 +71,11 @@ pub struct StoredEntity {
     pub fields: StorageEntity,
 }
 
+/// The keys each scope holds, by (type root, owner): the index the store lacks.
+pub static C2564_SCOPES: std::sync::Mutex<
+    std::collections::BTreeMap<(String, String), BTreeSet<String>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 impl LoroEntityOperations {
     /// Refuses a type this store cannot lower yet: one with edge fields
     /// (junction tables) or a hierarchical one (`id_references`).
@@ -300,13 +305,30 @@ impl LoroEntityOperations {
     fn replace_scope(&self, params: &StorageEntity) -> Result<OperationResult> {
         let scope = ScopeReplacement::parse(params)?;
         let root = self.store();
+        let mut c2564_read = 0u64;
+        let c2564_at = std::time::Instant::now();
         let live: HashMap<String, StorageEntity> =
             tracing::info_span!("loro.replace_scope.read_hold").in_scope(|| {
                 self.doc.with_read(|doc| {
                     let Some(store) = held_root(doc, &root) else {
                         return Ok(HashMap::new());
                     };
-                    let keys: Vec<String> = store.keys().map(|k| k.to_string()).collect();
+                    let keys: Vec<String> = if holon_api::c2564::fixed() {
+                        let mut near = C2564_SCOPES
+                            .lock()
+                            .unwrap()
+                            .get(&(root.clone(), scope.owner_value.clone()))
+                            .cloned()
+                            .unwrap_or_default();
+                        for row in &scope.rows {
+                            let id = ScopeReplacement::id_of(row).expect("parsed");
+                            near.insert(self.key_of("read", id).expect("parsed").to_string());
+                        }
+                        near.into_iter().filter(|k| store.get(k).is_some()).collect()
+                    } else {
+                        store.keys().map(|k| k.to_string()).collect()
+                    };
+                    c2564_read = keys.len() as u64;
                     Ok(keys
                         .into_iter()
                         .filter_map(|key| {
@@ -317,6 +339,17 @@ impl LoroEntityOperations {
                         .collect())
                 })
             })?;
+        let c2564_rec = |step: &str, read: u64, written: u64, ns: u128| {
+            holon_api::c2564::add(holon_api::c2564::Rec {
+                kind: "loro",
+                text: format!("loro store {}: {step}", self.entity),
+                rows_read: read,
+                rows_written: written,
+                ns: ns as u64,
+                ..Default::default()
+            })
+        };
+        c2564_rec("read before replace_scope", c2564_read, 0, c2564_at.elapsed().as_nanos());
         let mut writes = Vec::with_capacity(scope.rows.len());
         for row in &scope.rows {
             let id = ScopeReplacement::id_of(row)?;
@@ -334,6 +367,12 @@ impl LoroEntityOperations {
         if writes.is_empty() && stale.is_empty() {
             return Ok(OperationResult::irreversible(Vec::new()));
         }
+        C2564_SCOPES.lock().unwrap().insert(
+            (root.clone(), scope.owner_value.clone()),
+            writes.iter().map(|(k, _)| k.clone()).collect(),
+        );
+        let c2564_written = (writes.len() + stale.len()) as u64;
+        let c2564_at = std::time::Instant::now();
         let tombstone = self.schema.tombstone_column().unwrap_or(TOMBSTONE_KEY);
         let at = Value::String(chrono::Utc::now().to_rfc3339());
         self.doc
@@ -354,6 +393,7 @@ impl LoroEntityOperations {
                     self.entity, scope.owner_column, scope.owner_value
                 )
             })?;
+        c2564_rec("write of replace_scope", 0, c2564_written, c2564_at.elapsed().as_nanos());
         Ok(OperationResult::irreversible(Vec::new()))
     }
 

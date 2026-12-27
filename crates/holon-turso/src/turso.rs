@@ -144,6 +144,48 @@ enum DdlCompletion {
     ViewCreate { view_name: String },
 }
 
+static C2564_CORE: std::sync::Mutex<Option<Arc<turso_core::Connection>>> =
+    std::sync::Mutex::new(None);
+
+/// Records what the statement alive in its scope read, wrote and took. The
+/// maintenance of a materialized view is in the time, not in the counters.
+struct C2564 {
+    kind: &'static str,
+    sql: String,
+    before: [u64; 5],
+    at: std::time::Instant,
+}
+
+impl C2564 {
+    /// Rows read, rows written, full-scan steps, seeks, instructions.
+    fn now() -> [u64; 5] {
+        let core = C2564_CORE.lock().unwrap();
+        let all = core.as_ref().expect("the actor has a connection").metrics.read();
+        let m = &all.aggregate;
+        [m.rows_read, m.rows_written, m.fullscan_steps, m.btree_seeks, m.insn_executed]
+    }
+    fn start(kind: &'static str, sql: &str) -> Self {
+        Self { kind, sql: sql.to_string(), before: Self::now(), at: std::time::Instant::now() }
+    }
+}
+
+impl Drop for C2564 {
+    fn drop(&mut self) {
+        let ns = self.at.elapsed().as_nanos() as u64;
+        let (a, b) = (Self::now(), self.before);
+        holon_api::c2564::add(holon_api::c2564::Rec {
+            kind: self.kind,
+            text: std::mem::take(&mut self.sql),
+            rows_read: a[0] - b[0],
+            rows_written: a[1] - b[1],
+            fullscan: a[2] - b[2],
+            seeks: a[3] - b[3],
+            insns: a[4] - b[4],
+            ns,
+        });
+    }
+}
+
 /// Commands that can be sent to the database actor
 pub enum DbCommand {
     /// Execute a query (SELECT) with named parameters and return results
@@ -2423,6 +2465,7 @@ impl TursoBackend {
     ) -> Result<(Self, DbHandle)> {
         // Create connection for actor
         let (conn, core_conn) = Self::create_connection_internal(&db)?;
+        *C2564_CORE.lock().unwrap() = Some(core_conn.clone());
 
         // Process-monotonic CDC sequence shared with every cloned `DbHandle`.
         // Stamped onto the batch metadata before broadcast so subscribers can
@@ -3450,6 +3493,7 @@ impl TursoBackend {
         sql: &str,
         params: HashMap<String, Value>,
     ) -> Result<Vec<StorageEntity>> {
+        let _c2564 = C2564::start("read", sql);
         // Bind named parameters to positional placeholders
         let (sql_with_placeholders, param_values) = bind_parameters(sql, &params)?;
 
@@ -3528,6 +3572,7 @@ impl TursoBackend {
         sql: &str,
         params: Vec<turso::Value>,
     ) -> Result<Vec<StorageEntity>> {
+        let _c2564 = C2564::start("read", sql);
         let mut stmt = conn
             .prepare(sql)
             .await
@@ -3546,6 +3591,7 @@ impl TursoBackend {
         sql: &str,
         params: Vec<turso::Value>,
     ) -> Result<u64> {
+        let _c2564 = C2564::start("write", sql);
         let mut stmt = conn.prepare(sql).await.map_err(|e| {
             StorageError::DatabaseError(format!("Failed to prepare statement: {}", e))
         })?;
@@ -3937,6 +3983,7 @@ impl TursoBackend {
 
         // Commit transaction
         tracing::trace!("[TursoBackend] actor_tx_commit: COMMIT");
+        let _c2564 = C2564::start("commit", "COMMIT");
         if let Err(e) = conn.execute("COMMIT", ()).await {
             tracing::error!("[TursoBackend::Actor] Commit failed, rolling back: {}", e);
             if let Err(rollback_err) = conn.execute("ROLLBACK", ()).await {
@@ -3964,6 +4011,7 @@ impl TursoBackend {
         let mut changed = 0u64;
         for (sql, params) in statements {
             trace_sql_positional("transaction_stmt", &sql, &params);
+            let _c2564 = C2564::start("tx", &sql);
             let mut stmt = conn.prepare(&sql).await.map_err(|e| {
                 StorageError::DatabaseError(format!("Failed to prepare statement: {}", e))
             })?;

@@ -73,6 +73,7 @@ impl DispatchingTypedRowSink {
     async fn run(&self, entity: &EntityName, op: &str, params: StorageEntity) -> Result<()> {
         // `Ingest`, not `User`: the file stays authoritative and re-derives
         // these rows, so they carry no undo entry.
+        let c2564_at = std::time::Instant::now();
         self.dispatcher
             .get(op)
             .await?
@@ -85,6 +86,12 @@ impl DispatchingTypedRowSink {
             )
             .await
             .map_err(|e| anyhow::anyhow!("{} {op}: {e}", entity.as_str()))?;
+        holon_api::c2564::add(holon_api::c2564::Rec {
+            kind: "scope",
+            text: format!("replace_scope {entity}"),
+            ns: c2564_at.elapsed().as_nanos() as u64,
+            ..Default::default()
+        });
         Ok(())
     }
 }
