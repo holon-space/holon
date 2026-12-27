@@ -1667,6 +1667,7 @@ cargo-free-checks *skip:
     check script bugfunnel-pbt target/gate-logs/gate-arch-bugfunnel-pbt.log 'OK' uv run --no-project --with pyyaml --with hypothesis python scripts/test_bugfunnel.py
     check script wait-profile-pbt target/gate-logs/gate-arch-wait-profile-pbt.log 'OK' uv run --no-project --with hypothesis python scripts/test_wait_profile.py
     check script just-calls-once target/gate-logs/gate-arch-just-calls-once.log 'ok: *' ./scripts/test-just-calls-once.py
+    check tree keep-check-results target/gate-logs/gate-arch-keep-check-results.log 'test-keep-check-results: 0 failure(s)' ./scripts/test-keep-check-results.py
     check script lane-check-map target/gate-logs/gate-arch-lane-check-map.log 'test-lane-check-map: 0 failure(s) *' ./scripts/python311 scripts/test-lane-check-map.py
     # Tests the program that lists the changed paths, so that list must not decide whether it runs.
     check tree select-tests-fork-point target/gate-logs/gate-arch-select-tests-fork-point.log 'seed *; PASS' ./scripts/test-select-tests-fork-point.py
