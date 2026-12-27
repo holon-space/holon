@@ -77,6 +77,8 @@ fn swap(old: Arc<Database>, path: &str, next: &Path) -> Step<()> {
     };
     let checked = stamp()?;
     drop(old);
+    #[cfg(test)]
+    fault::at(fault::Cut::Released)?;
 
     // Another process that opens either file from here on finds it locked and
     // tries again, so none keeps writing to a file that left its place.
@@ -188,7 +190,7 @@ pub fn finish(path: &str) -> Step<Option<OpenChange>> {
         remove(&ready)?;
         return Ok(None);
     }
-    let moved = match db.exists() {
+    let moved = match database_files(db).iter().any(|file| file.exists()) {
         true => Some(move_database_aside(
             "another Holon created it while a new file was about to take this place".to_string(),
             db,
@@ -268,7 +270,7 @@ fn drop_empty_log(db: &Path) -> Step<()> {
 }
 
 /// Removes every file of the database at `db`.
-fn remove(db: &Path) -> Result<()> {
+pub(super) fn remove(db: &Path) -> Result<()> {
     for file in database_files(db) {
         remove_file(&file)?;
     }
@@ -334,9 +336,18 @@ fn file_error(doing: &str, file: impl AsRef<Path>, e: std::io::Error) -> Storage
 mod tests {
     use std::collections::BTreeMap;
     use std::collections::HashSet;
+    use std::io::BufRead;
+    use std::io::BufReader;
     use std::path::PathBuf;
+    use std::process::Child;
+    use std::process::ChildStdout;
+    use std::process::Command;
+    use std::process::Stdio;
     use std::sync::LazyLock;
+    use std::time::Duration;
+    use std::time::Instant;
 
+    use holon_core::replica_state::DurableReplicaState;
     use proptest::prelude::*;
     use tempfile::TempDir;
 
@@ -345,6 +356,7 @@ mod tests {
     use super::*;
     use crate::durable_state::BEFORE;
     use crate::durable_state::BEFORE_STARTED;
+    use crate::durable_state::TursoDurableState;
     use crate::schema_module::SchemaModule;
     use crate::schema_modules::*;
     use crate::turso::TursoBackend;
@@ -368,13 +380,55 @@ mod tests {
         /// An older version runs: it has another text of one view, or not that
         /// view, and writes a row.
         Old { view_absent: bool },
+        /// This version starts in a process of its own.
+        Process { event: Event, refused: bool },
     }
+
+    /// A step of a start at which its process halts.
+    #[derive(Debug, Clone, Copy)]
+    enum Place {
+        /// This many rows are copied.
+        Row(u64),
+        At(Cut),
+    }
+
+    /// What happens to a start in its own process.
+    #[derive(Debug, Clone, Copy)]
+    enum Event {
+        KilledAt(Place),
+        /// Killed after this many thousandths of the time a whole start takes.
+        KilledAfter(u32),
+        /// Killed this many microseconds after it goes on from a step.
+        KilledSoonAfter(Place, u32),
+        /// A second program opens the store and writes a row, if it can.
+        Meets {
+            place: Place,
+            second: Second,
+        },
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Second {
+        old_version: bool,
+        /// It writes one more row after the first program goes on.
+        stays: bool,
+    }
+
+    const SWAP_CUTS: [Cut; 6] = [
+        Cut::Built,
+        Cut::Released,
+        Cut::Closed,
+        Cut::Exchanged,
+        Cut::Readied,
+        Cut::Halfway,
+    ];
 
     #[derive(Debug, PartialEq)]
     enum Ended {
         Opened,
         Failed,
         Crashed,
+        Killed,
     }
 
     type Rows = BTreeMap<String, Vec<String>>;
@@ -421,6 +475,23 @@ mod tests {
             .collect()
     }
 
+    /// What the fixed views show.
+    fn views(db: &Arc<Database>) -> Rows {
+        let conn = connect(db).unwrap();
+        fixed_views()
+            .into_iter()
+            .map(|view| {
+                let mut shown: Vec<String> = rows(&conn, &format!("SELECT * FROM {}", view.name))
+                    .unwrap()
+                    .iter()
+                    .map(|row| format!("{row:?}"))
+                    .collect();
+                shown.sort();
+                (view.name, shown)
+            })
+            .collect()
+    }
+
     /// What the schema step of a boot leaves of the fixed views.
     fn make_views(db: &Arc<Database>) {
         let conn = connect(db).unwrap();
@@ -436,7 +507,7 @@ mod tests {
 
     /// The files of a store with every table a boot makes, each with rows, and
     /// the last of them only in the log.
-    static STORE: LazyLock<(TempDir, Rows)> = LazyLock::new(|| {
+    static STORE: LazyLock<(TempDir, Rows, Rows)> = LazyLock::new(|| {
         let made = tempfile::tempdir().unwrap();
         let path = made.path().join("holon.db");
         let db = TursoBackend::open_database(&path).unwrap();
@@ -501,6 +572,7 @@ mod tests {
             );
         }
         let held = dump(&db);
+        let shown = views(&db);
         assert!(held.contains_key("sqlite_sequence"));
         for (table, rows) in &held {
             assert!(!rows.is_empty(), "{table} has no row to lose");
@@ -512,7 +584,130 @@ mod tests {
         }
         let log = std::fs::metadata(copy.path().join("holon.db-wal")).unwrap();
         assert!(log.len() > 0, "the last rows must be in the log");
-        (copy, held)
+        (copy, held, shown)
+    });
+
+    /// Asks [`a_process_of_its_own`] for a start.
+    const ASKED: &str = "HOLON_TEST_START";
+
+    /// Not a test: the process [`Process::start`] starts.
+    #[test]
+    fn a_process_of_its_own() {
+        let Ok(asked) = std::env::var(ASKED) else {
+            return;
+        };
+        let [place, refused, path] = asked.splitn(3, ' ').collect::<Vec<_>>()[..] else {
+            panic!("{ASKED}={asked}");
+        };
+        fault::refuse_exchange(refused == "true");
+        let cut = SWAP_CUTS
+            .into_iter()
+            .find(|cut| format!("{cut:?}") == place);
+        let _planted = cut.map(|cut| fault::plant(cut, Fault::Halt));
+        let mut row: Option<u64> = place.parse().ok();
+        println!("\n@started");
+        let opened = open(
+            Path::new(path),
+            scalar_fns::ALL,
+            WhenHeld::Wait,
+            &mut |done, _| {
+                if row.is_some_and(|row| row <= done) {
+                    row = None;
+                    fault::halt();
+                }
+            },
+        );
+        match opened {
+            Ok((_, outcome)) => println!("@opened {outcome:?}"),
+            Err(failed) => println!("@failed {:?}", failed.to_string()),
+        }
+    }
+
+    struct Process {
+        child: Child,
+        said: BufReader<ChildStdout>,
+        last: Option<String>,
+    }
+
+    impl Process {
+        /// `file_limit` is the size, in blocks of 512 bytes, no file may grow
+        /// past: a write behind it fails.
+        fn start(path: &Path, refused: bool, place: &str, file_limit: Option<u64>) -> Self {
+            let program = std::env::current_exe().unwrap();
+            let mut command = match file_limit {
+                None => Command::new(program),
+                Some(blocks) => {
+                    let mut shell = Command::new("sh");
+                    let limited = "trap '' XFSZ; ulimit -f \"$0\" && exec \"$@\"";
+                    shell
+                        .args(["-c", limited, &blocks.to_string()])
+                        .arg(program);
+                    shell
+                }
+            };
+            let mut child = command
+                .args([
+                    "db_open::swap::tests::a_process_of_its_own",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(ASKED, format!("{place} {refused} {}", path.display()))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let said = BufReader::new(child.stdout.take().unwrap());
+            let mut process = Self {
+                child,
+                said,
+                last: None,
+            };
+            assert_eq!(process.hear().as_deref(), Some("started"));
+            process
+        }
+
+        /// What the process says next, or `None` after its end.
+        fn hear(&mut self) -> Option<String> {
+            loop {
+                let mut line = String::new();
+                if self.said.read_line(&mut line).unwrap() == 0 {
+                    return None;
+                }
+                if let Some(said) = line.trim_end().strip_prefix('@') {
+                    self.last = Some(said.to_string());
+                    return self.last.clone();
+                }
+            }
+        }
+
+        /// Kills the process; its last word, if its start had ended before.
+        fn kill(mut self) -> Option<String> {
+            self.child.kill().unwrap();
+            self.child.wait().unwrap();
+            while self.hear().is_some() {}
+            self.last
+                .filter(|last| last != "started" && last != "reached")
+        }
+
+        /// Waits for the end of the process, which goes on if it halts; its
+        /// last word.
+        fn go_on(mut self) -> String {
+            drop(self.child.stdin.take());
+            while self.hear().is_some() {}
+            assert!(self.child.wait().unwrap().success(), "{:?}", self.last);
+            self.last.expect("a last word")
+        }
+    }
+
+    /// How long a start takes that makes a new file.
+    static WHOLE_START: LazyLock<Duration> = LazyLock::new(|| {
+        let mut vault = Vault::new();
+        vault.run(Start::Old { view_absent: true });
+        let process = Process::start(&vault.path, false, "nowhere", None);
+        let begun = Instant::now();
+        let last = process.go_on();
+        assert_eq!(last, "opened OpenOutcome([])");
+        begun.elapsed()
     });
 
     /// One vault over several starts, and the rows it must hold.
@@ -555,7 +750,113 @@ mod tests {
                     self.old_version(view_absent);
                     Ended::Opened
                 }
+                Start::Process { event, refused } => self.process(event, refused),
             }
+        }
+
+        fn process(&mut self, event: Event, refused: bool) -> Ended {
+            let place = match event {
+                Event::KilledAt(place)
+                | Event::KilledSoonAfter(place, _)
+                | Event::Meets { place, .. } => match place {
+                    Place::Row(row) => row.to_string(),
+                    Place::At(cut) => format!("{cut:?}"),
+                },
+                Event::KilledAfter(_) => "nowhere".to_string(),
+            };
+            let whole = *WHOLE_START;
+            let mut process = Process::start(&self.path, refused, &place, None);
+            let last = match event {
+                Event::KilledAfter(thousandths) => {
+                    std::thread::sleep(whole * thousandths / 1000);
+                    process.kill()
+                }
+                Event::KilledAt(_) => match process.hear().unwrap() {
+                    reached if reached == "reached" => process.kill(),
+                    _ => Some(process.go_on()),
+                },
+                Event::KilledSoonAfter(_, micros) => match process.hear().unwrap() {
+                    reached if reached == "reached" => {
+                        drop(process.child.stdin.take());
+                        std::thread::sleep(Duration::from_micros(micros.into()));
+                        process.kill()
+                    }
+                    _ => Some(process.go_on()),
+                },
+                Event::Meets { second, .. } => match process.hear().unwrap() {
+                    reached if reached == "reached" => {
+                        let held = self.second_program(second.old_version);
+                        match held.filter(|_| second.stays) {
+                            None => Some(process.go_on()),
+                            Some(db) => {
+                                let first = std::thread::spawn(|| process.go_on());
+                                std::thread::sleep(Duration::from_millis(100));
+                                self.write(&db);
+                                drop(db);
+                                Some(first.join().unwrap())
+                            }
+                        }
+                    }
+                    _ => Some(process.go_on()),
+                },
+            };
+            match last {
+                Some(last)
+                    if last.starts_with("failed")
+                        && last.contains("ocked")
+                        && matches!(event, Event::Meets { second, .. } if second.stays) =>
+                {
+                    Ended::Failed
+                }
+                Some(last) => {
+                    assert!(last.starts_with("opened"), "{event:?}: {last}");
+                    self.made_empty = false;
+                    let db = open_file(self.path.to_str().unwrap(), scalar_fns::ALL).unwrap();
+                    self.stale = views_are_stale(&db).unwrap();
+                    Ended::Opened
+                }
+                None => {
+                    let place_is_taken = database_files(&self.path).iter().any(|f| f.exists());
+                    self.made_empty &= self.has(".ready") && place_is_taken;
+                    self.stale &= !self.has(BEFORE_STARTED);
+                    Ended::Killed
+                }
+            }
+        }
+
+        /// A second program opens the store while the first one halts: it is
+        /// refused, or it writes a row and still has the store open.
+        fn second_program(&mut self, old_version: bool) -> Option<Arc<Database>> {
+            let path = self.path.to_str().unwrap().to_string();
+            if lock(&self.path).is_err() {
+                let error = match old_version {
+                    true => open_file(&path, scalar_fns::ALL)
+                        .err()
+                        .map(|e| e.classify(&path)),
+                    false => open(&self.path, scalar_fns::ALL, WhenHeld::Fail, &mut |_, _| {})
+                        .err()
+                        .map(|failed| failed.error),
+                };
+                let error = error.expect("a locked file is refused").to_string();
+                assert!(error.contains("ocked"), "{error}");
+                return None;
+            }
+            self.run(match old_version {
+                true => Start::Old { view_absent: true },
+                false => CLEAN,
+            });
+            let db = open_file(&path, scalar_fns::ALL).unwrap();
+            self.write(&db);
+            Some(db)
+        }
+
+        fn write(&mut self, db: &Arc<Database>) {
+            if self.made_empty {
+                return;
+            }
+            self.written += 1;
+            insert(&connect(db).unwrap(), "undo_log", 100 + self.written);
+            self.rows = dump(db);
         }
 
         fn new_version(&mut self, stop: Option<Stop>, refused: bool) -> Ended {
@@ -593,6 +894,7 @@ mod tests {
                 "a file without this version's views is disclosed: {outcome:?}"
             );
             if stop.is_none() {
+                assert_eq!(views(&db), STORE.2, "the views show the rows");
                 assert_eq!(
                     outcome.0.len(),
                     usize::from(self.made_empty),
@@ -671,13 +973,7 @@ mod tests {
     }
 
     fn start() -> impl Strategy<Value = Start> {
-        let cut = prop_oneof![
-            Just(Cut::Built),
-            Just(Cut::Closed),
-            Just(Cut::Exchanged),
-            Just(Cut::Readied),
-            Just(Cut::Halfway),
-        ];
+        let cut = proptest::sample::select(SWAP_CUTS.to_vec());
         let fault = prop_oneof![Just(Fault::Error), Just(Fault::Crash)];
         let stop = prop_oneof![
             1 => Just(None),
@@ -687,6 +983,37 @@ mod tests {
         prop_oneof![
             3 => (stop, any::<bool>()).prop_map(|(stop, refused)| Start::New { stop, refused }),
             2 => any::<bool>().prop_map(|view_absent| Start::Old { view_absent }),
+            3 => (event(), any::<bool>())
+                .prop_map(|(event, refused)| Start::Process { event, refused }),
+        ]
+    }
+
+    fn killed_at_a_time() -> impl Strategy<Value = Event> {
+        let last_steps = proptest::sample::select(vec![
+            Place::Row(LINES as u64),
+            Place::At(Cut::Built),
+            Place::At(Cut::Closed),
+        ]);
+        prop_oneof![
+            1 => (0..1100u32).prop_map(Event::KilledAfter),
+            2 => (last_steps, 0..30_000u32)
+                .prop_map(|(place, micros)| Event::KilledSoonAfter(place, micros)),
+        ]
+    }
+
+    fn event() -> impl Strategy<Value = Event> {
+        let place = || {
+            prop_oneof![
+                1 => (1..LINES as u64).prop_map(Place::Row),
+                3 => proptest::sample::select(SWAP_CUTS.to_vec()).prop_map(Place::At),
+            ]
+        };
+        let second = (any::<bool>(), any::<bool>())
+            .prop_map(|(old_version, stays)| Second { old_version, stays });
+        prop_oneof![
+            1 => place().prop_map(Event::KilledAt),
+            1 => killed_at_a_time(),
+            1 => (place(), second).prop_map(|(place, second)| Event::Meets { place, second }),
         ]
     }
 
@@ -762,6 +1089,107 @@ mod tests {
                 assert_eq!(ended[1], expected, "{stop:?}");
             }
         }
+    }
+
+    /// The fixed cases with a second process: at every step the first one is
+    /// killed, or a second program of either version opens the store.
+    #[test]
+    fn a_kill_or_a_second_program_at_any_step_loses_nothing() {
+        let old = Start::Old { view_absent: true };
+        let cuts = SWAP_CUTS.map(Place::At);
+        for place in [Place::Row(1), Place::Row(LINES as u64)]
+            .into_iter()
+            .chain(cuts)
+        {
+            let refused = matches!(place, Place::At(Cut::Readied | Cut::Halfway));
+            let mut events = vec![(Event::KilledAt(place), Ended::Killed)];
+            for (old_version, stays) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let second = Second { old_version, stays };
+                events.push((Event::Meets { place, second }, Ended::Opened));
+            }
+            for (event, expected) in events {
+                let ended = no_start_loses_a_row(&[old, Start::Process { event, refused }]);
+                assert!(
+                    ended[1] == expected || ended[1] == Ended::Failed,
+                    "{event:?}: {ended:?}"
+                );
+            }
+        }
+    }
+
+    /// Example-based: one point in time, too short for a drawn kill to meet. A
+    /// start ends while it moves the files of a foreign database aside.
+    #[test]
+    fn a_stop_with_half_a_foreign_database_moved_loses_nothing() {
+        let mut vault = Vault::new();
+        let half = Start::New {
+            stop: Some(Stop::At(Cut::Halfway, Fault::Crash)),
+            refused: true,
+        };
+        for start in [
+            Start::Old { view_absent: true },
+            half,
+            Start::Old { view_absent: true },
+        ] {
+            vault.run(start);
+        }
+        assert!(vault.made_empty);
+        let log = std::fs::metadata(sidecar(vault.path.to_str().unwrap(), LOG_SUFFIX)).unwrap();
+        assert!(log.len() > 0);
+        std::fs::rename(&vault.path, vault.folder.path().join("aside")).unwrap();
+        assert_eq!(vault.run(CLEAN), Ended::Opened);
+    }
+
+    /// Kills at drawn times of a start that makes a new file, so also between
+    /// the steps that have a name.
+    #[test]
+    fn a_kill_at_any_time_loses_nothing() {
+        let old = Start::Old { view_absent: true };
+        proptest!(ProptestConfig::with_cases(90), |(
+            event in killed_at_a_time(),
+            refused: bool,
+        )| {
+            let mut vault = Vault::new();
+            vault.run(old);
+            let ended = vault.run(Start::Process { event, refused });
+            let left = [".next", ".next-wal", ".ready", BEFORE, BEFORE_STARTED].map(|end| vault.has(end));
+            println!("{event:?} {ended:?} {left:?}");
+            prop_assert_eq!(vault.run(CLEAN), Ended::Opened);
+        });
+    }
+
+    /// The new file grows until a write fails, at a drawn size: the stored file
+    /// stays, nothing of the new one is left, and the open says so.
+    #[test]
+    fn a_disk_that_fills_during_the_copy_leaves_the_stored_file() {
+        let fills = |percent: u64| {
+            let mut vault = Vault::new();
+            vault.run(Start::Old { view_absent: true });
+            let db = open_file(vault.path.to_str().unwrap(), scalar_fns::ALL).unwrap();
+            rows(&connect(&db).unwrap(), "PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            drop(db);
+            let stored = std::fs::metadata(&vault.path).unwrap().len();
+            let limit = stored / 512 * percent / 100;
+            let last = Process::start(&vault.path, false, "nowhere", Some(limit)).go_on();
+            assert!(last.starts_with("opened"), "{percent}: {last}");
+            let kept = last.contains("NotRenewed");
+            println!("{percent} % of {stored} bytes: {last}");
+            assert_eq!(kept, !vault.has(BEFORE), "{last}");
+            for end in [".next", ".next-wal", ".next-tshm", ".ready"] {
+                assert!(!vault.has(end), "{end} is left");
+            }
+            vault.stale = kept;
+            assert_eq!(vault.run(CLEAN), Ended::Opened);
+            kept
+        };
+        assert!(
+            fills(50),
+            "half the size of the stored file must be too small"
+        );
+        proptest!(ProptestConfig::with_cases(16), |(percent in 1..250u64)| {
+            fills(percent);
+        });
     }
 
     /// Example-based: one count of starts, over both ways to swap.

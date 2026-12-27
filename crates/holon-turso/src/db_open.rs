@@ -27,7 +27,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use holon_core::replica_state::DurableReplicaState;
 use holon_core::storage::types::DatabaseOpenFailure;
 use holon_core::storage::types::Result;
 use holon_core::storage::types::StorageError;
@@ -44,7 +43,6 @@ use turso_core::OpenFlags;
 use turso_core::OpenOptions;
 use turso_core::Value;
 
-use crate::durable_state::TursoDurableState;
 use crate::durable_state::database_files;
 use crate::scalar_fns;
 use crate::scalar_fns::ScalarFn;
@@ -1090,6 +1088,8 @@ mod fault {
         SignatureDeleted,
         /// The new file is built and checked, the stored one still open.
         Built,
+        /// The stored file is closed and not yet locked for the swap.
+        Released,
         /// Both files are closed, without a log.
         Closed,
         /// The files are exchanged; the replaced one has not got its name.
@@ -1104,6 +1104,16 @@ mod fault {
     pub enum Fault {
         Error,
         Crash,
+        /// Says so and waits, see [`halt`].
+        Halt,
+    }
+
+    /// Tells the process that started this one, and goes on when that process
+    /// says so.
+    pub fn halt() {
+        println!("@reached");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).expect("read stdin");
     }
 
     thread_local! {
@@ -1145,6 +1155,10 @@ mod fault {
                 Err(super::invalid(format!("injected failure after {cut:?}")))
             }
             Some((at, Fault::Crash)) if at == cut => panic!("injected crash after {cut:?}"),
+            Some((at, Fault::Halt)) if at == cut => {
+                halt();
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1973,6 +1987,7 @@ mod tests {
                     (_, Ok(Err(e))) => panic!("{case}: the open failed: {e}"),
                     (Fault::Error, Err(_)) => panic!("{case}: the open crashed"),
                     (Fault::Crash, Ok(Ok(_))) => panic!("{case}: the open did not crash"),
+                    (Fault::Halt, _) => unreachable!("{case}: no halt is drawn here"),
                 }
             }
         }

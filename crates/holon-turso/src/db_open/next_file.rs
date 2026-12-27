@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use turso_core::Numeric;
 
+use super::swap::remove;
 use super::*;
+use crate::durable_state::swap_files;
 use crate::schema_modules::declaration_without_target_fk;
 use crate::schema_modules::fixed_view_tables_sql;
 use crate::schema_modules::fixed_views;
@@ -33,7 +35,7 @@ pub fn build(
     fns: &[ScalarFn],
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf> {
-    let next = sidecar(&db_path.to_string_lossy(), ".next");
+    let [next, ..] = swap_files(db_path);
     let path = next.to_string_lossy().into_owned();
     remove(&next)?;
     if let Err(error) = enough_space(db_path).and_then(|()| fill(old, &path, fns, progress)) {
@@ -41,21 +43,6 @@ pub fn build(
         return Err(error.classify(&path));
     }
     Ok(next)
-}
-
-fn remove(next: &Path) -> Result<()> {
-    for file in TursoDurableState::new(next).durable_paths() {
-        match std::fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(StorageError::DatabaseError(format!(
-                    "remove {}: {e}",
-                    file.display()
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 fn enough_space(db_path: &Path) -> Step<()> {
