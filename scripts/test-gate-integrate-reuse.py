@@ -61,6 +61,7 @@ READER_MODULES = {
     "holon-integration-tests pbt::known_reds::": {LIST},
     f"{INTEGRATION} dense_patch_engine_exact::": {LIST},
     f"{INTEGRATION} slot_convergence_pbt::": {LIST},
+    f"{INTEGRATION} two_instance_composed_pbt::": {LIST},
     f"{INTEGRATION} boot_suite::share_mount_boot_writeback::": {LIST},
     f"{INTEGRATION} keystone_tour::": {LIST},
     f"{INTEGRATION} catalog_suite::invariant_doc_links::": REGISTER,
