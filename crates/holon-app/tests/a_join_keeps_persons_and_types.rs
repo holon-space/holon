@@ -239,7 +239,11 @@ impl Device {
     }
 
     async fn declare(&self, name: &str, fields: &[&str]) {
-        let def = serde_json::to_string(&runtime_type(name, fields)).expect("serializes");
+        self.declare_type(&runtime_type(name, fields)).await;
+    }
+
+    async fn declare_type(&self, def: &TypeDefinition) {
+        let def = serde_json::to_string(def).expect("serializes");
         self.run(
             holon_app::type_admission::TYPE_ENTITY,
             holon_app::type_admission::DECLARE_TYPE_OP,
@@ -1166,15 +1170,22 @@ enum Alter {
     Gone,
     /// A row that the person deleted stands in its table again.
     IsBack,
-    /// One more row, which the document has never known.
+    /// One more row, which the document has never known, in the table that the
+    /// number of the row names: of an own type, of the persons, or of
+    /// [`OUTSIDE`]. The document can be without any entry of that type.
     TooMany {
         /// The person makes this entry again after the start.
         made_again: bool,
     },
 }
 
+/// Types whose rows never go through the document.
+const OUTSIDE: [&str; 2] = ["gen_served", "gen_feed"];
+
 #[derive(Debug, Clone)]
 struct Life {
+    /// The sessions add persons.
+    persons: bool,
     types: Vec<OwnType>,
     /// With [`Database::Kept`]: the row, counted over all of them, and what
     /// happens to it.
@@ -1218,12 +1229,14 @@ fn life() -> impl Strategy<Value = Life> {
         2 => any::<bool>().prop_map(|made_again| Alter::TooMany { made_again }),
     ];
     (
+        any::<bool>(),
         proptest::collection::vec(own_type, 0..3),
         proptest::collection::vec((0..8usize, alter), 0..5),
         database,
         proptest::sample::select(Foreign::ALL.to_vec()),
     )
-        .prop_map(|(types, altered, database, foreign)| Life {
+        .prop_map(|(persons, types, altered, database, foreign)| Life {
+            persons,
             types,
             altered,
             database,
@@ -1254,11 +1267,18 @@ impl Life {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Holder {
+    /// The own type and the number of the row in it.
+    Own(usize, usize),
+    Person,
+    Outside(&'static str),
+}
+
 /// A row that only a table has.
 struct OnlyHere {
     id: String,
-    /// The own type and the number of the row in it, or a person.
-    own: Option<(usize, usize)>,
+    holder: Holder,
     made_again: bool,
 }
 
@@ -1329,6 +1349,32 @@ impl Device {
         let (deleted, mut back) = (life.deleted(), HashSet::new());
         let ids: Vec<&String> = wanted.keys().collect();
         for (n, (row, alter)) in life.altered.iter().enumerate() {
+            if let Alter::TooMany { made_again } = alter {
+                let of = row % (life.types.len() + 1 + OUTSIDE.len());
+                let (id, table, holder) = match of.checked_sub(life.types.len()) {
+                    None => {
+                        let id = format!("gen-{of}:{}", 100 + n);
+                        (id, format!("gen_{of}"), Holder::Own(of, 100 + n))
+                    }
+                    Some(0) => (format!("person:{n}"), "person".into(), Holder::Person),
+                    Some(outside) => {
+                        let name = OUTSIDE[outside - 1];
+                        let id = format!("{}:{n}", EntityName::new(name).as_str());
+                        (id, name.to_string(), Holder::Outside(name))
+                    }
+                };
+                self.sql(&format!("INSERT INTO {table}_raw (id) VALUES ('{id}')"))
+                    .await;
+                too_many.push(OnlyHere {
+                    id,
+                    holder,
+                    made_again: *made_again,
+                });
+                continue;
+            }
+            if ids.is_empty() {
+                continue;
+            }
             let id = ids[row % ids.len()];
             let of: Option<usize> = id
                 .strip_prefix("gen-")
@@ -1361,18 +1407,7 @@ impl Device {
                     }
                     continue;
                 }
-                (Alter::TooMany { made_again }, of) => {
-                    let own = of.map(|of| (of, 100 + n));
-                    let id = own.map_or(format!("person:{n}"), |(of, n)| format!("gen-{of}:{n}"));
-                    self.sql(&format!("INSERT INTO {table} (id) VALUES ('{id}')"))
-                        .await;
-                    too_many.push(OnlyHere {
-                        id,
-                        own,
-                        made_again: *made_again,
-                    });
-                    continue;
-                }
+                (Alter::TooMany { .. }, _) => unreachable!("it alters no row"),
             };
             self.sql(&format!("UPDATE {table} SET {change} WHERE id = '{id}'"))
                 .await;
@@ -1479,8 +1514,23 @@ fn database_files(dir: &Path) -> Vec<PathBuf> {
 async fn first_session(dir: &Path, life: &Life) -> (Device, Shown) {
     let device = boot(dir).await;
     let mut wanted = Shown::new();
-    device.person("person:first", "first@example.org").await;
-    wanted.insert("person:first".into(), vec!["first@example.org".into()]);
+    if life.persons {
+        device.person("person:first", "first@example.org").await;
+        wanted.insert("person:first".into(), vec!["first@example.org".into()]);
+    }
+    let [served, feed] = OUTSIDE.map(|name| runtime_type(name, &[]));
+    device
+        .declare_type(&TypeDefinition {
+            write_authority: holon_api::WriteAuthority::Integration("gen".into()),
+            ..served
+        })
+        .await;
+    device
+        .declare_type(&TypeDefinition {
+            source: holon_api::TypeSource::McpProvider("gen".into()),
+            ..feed
+        })
+        .await;
     for (of, own) in life.types.iter().enumerate() {
         let mut def = runtime_type(&format!("gen_{of}"), &[]);
         let columns = own.columns.iter().enumerate();
@@ -1488,15 +1538,7 @@ async fn first_session(dir: &Path, life: &Life) -> (Device, Shown) {
             .extend(columns.map(|(c, column)| column.schema(&format!("c{c}"))));
         let stamp = FieldSchema::new(holon_api::CHANGE_ORIGIN_COLUMN, "TEXT").nullable();
         def.fields.extend(own.is_stamped.then_some(stamp));
-        let def = serde_json::to_string(&def).expect("serializes");
-        device
-            .run(
-                holon_app::type_admission::TYPE_ENTITY,
-                holon_app::type_admission::DECLARE_TYPE_OP,
-                &[("definition", def.as_str().into())],
-            )
-            .await
-            .expect("declare a type");
+        device.declare_type(&def).await;
         for (n, (row, _)) in own.rows.iter().enumerate() {
             device.typed_row(of, n, &own.columns, row).await;
             wanted.insert(format!("gen-{of}:{n}"), row_shown(&own.columns, row));
@@ -1545,8 +1587,10 @@ async fn check_life(life: Life) {
             }
         }
     }
-    device.person("person:later", "later@example.org").await;
-    wanted.insert("person:later".into(), vec!["later@example.org".into()]);
+    if life.persons {
+        device.person("person:later", "later@example.org").await;
+        wanted.insert("person:later".into(), vec!["later@example.org".into()]);
+    }
     device
         .comes_to_show("the second session", &life, &wanted)
         .await;
@@ -1571,14 +1615,18 @@ async fn check_life(life: Life) {
 
     let device = boot(dir.path()).await;
     let (differ, only_here) = altered.unzip();
-    let only_here = only_here.unwrap_or_default();
+    let (outside, only_here): (Vec<_>, Vec<_>) = only_here
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|row| matches!(row.holder, Holder::Outside(_)));
     for row in &only_here {
-        let cells = match row.own {
-            Some((of, _)) => {
+        let cells = match row.holder {
+            Holder::Own(of, _) => {
                 let columns = &life.types[of].columns;
                 row_shown(columns, &(vec![false; columns.len()], false))
             }
-            None => vec![shown(&Value::Null)],
+            Holder::Person => vec![shown(&Value::Null)],
+            Holder::Outside(_) => unreachable!("they are apart"),
         };
         wanted.insert(row.id.clone(), cells);
     }
@@ -1593,18 +1641,29 @@ async fn check_life(life: Life) {
     device.failed_only_at(life.foreign);
     let mut left: Vec<&OnlyHere> = only_here.iter().collect();
     device.comes_to_notice("the last start", &left).await;
+    for name in OUTSIDE {
+        let (sql, holder) = (format!("SELECT id FROM {name}"), Holder::Outside(name));
+        let held = device.engine.db_handle().query(&sql, Default::default());
+        let held: HashSet<_> = (held.await.expect("the rows").iter())
+            .map(|row| shown(&row["id"]))
+            .collect();
+        let wanted = outside.iter().filter(|row| row.holder == holder);
+        let wanted: HashSet<_> = wanted.map(|row| row.id.clone()).collect();
+        assert_eq!(held, wanted, "the start leaves the rows of {name}");
+    }
     for row in only_here.iter().filter(|row| row.made_again) {
-        let cells = match row.own {
-            Some((of, n)) => {
+        let cells = match row.holder {
+            Holder::Own(of, n) => {
                 let columns = &life.types[of].columns;
                 let written = (vec![true; columns.len()], true);
                 device.typed_row(of, n, columns, &written).await;
                 row_shown(columns, &written)
             }
-            None => {
+            Holder::Person => {
                 device.person(&row.id, "again@example.org").await;
                 vec!["again@example.org".into()]
             }
+            Holder::Outside(_) => unreachable!("they are apart"),
         };
         wanted.insert(row.id.clone(), cells);
         left.retain(|other| other.id != row.id);
@@ -1631,6 +1690,7 @@ fn a_row_made_again_with_less(foreign: Foreign) -> Life {
     let all = vec![true; columns.len()];
     let none = vec![false; columns.len()];
     Life {
+        persons: true,
         types: vec![OwnType {
             columns,
             is_stamped: false,
@@ -1655,8 +1715,8 @@ fn each_kind_of_alteration() -> Life {
     let untouched = kinds.len();
     let mut rows = vec![(written.clone(), Later::Stays); untouched + 1];
     rows.push((written, Later::Goes));
-    let first_person = untouched + 1;
     Life {
+        persons: true,
         types: vec![OwnType {
             columns,
             is_stamped: true,
@@ -1665,10 +1725,30 @@ fn each_kind_of_alteration() -> Life {
         altered: (kinds.into_iter().enumerate())
             .chain([
                 (0, Alter::IsBack),
-                (untouched, Alter::TooMany { made_again: false }),
-                (untouched, Alter::TooMany { made_again: true }),
-                (first_person, Alter::TooMany { made_again: true }),
+                (0, Alter::TooMany { made_again: false }),
+                (0, Alter::TooMany { made_again: true }),
+                (1, Alter::TooMany { made_again: true }),
             ])
+            .collect(),
+        database: Database::Kept,
+        foreign: Foreign::NoRow,
+    }
+}
+
+/// The document has no typed entry at all: three rows of persons, one row in
+/// each other table.
+fn rows_from_before_the_document() -> Life {
+    let made_again = [false, true, false, false, false, false];
+    let tables = [1, 1, 1, 0, 2, 3];
+    Life {
+        persons: false,
+        types: vec![OwnType {
+            columns: vec![Column::Text],
+            is_stamped: false,
+            rows: Vec::new(),
+        }],
+        altered: (tables.into_iter().zip(made_again))
+            .map(|(table, made_again)| (table, Alter::TooMany { made_again }))
             .collect(),
         database: Database::Kept,
         foreign: Foreign::NoRow,
@@ -1690,6 +1770,7 @@ fn each_start_shows_the_typed_rows_of_the_document() {
         runtime.block_on(check_life(a_row_made_again_with_less(foreign)));
     }
     runtime.block_on(check_life(each_kind_of_alteration()));
+    runtime.block_on(check_life(rows_from_before_the_document()));
     runtime.block_on(check_life(Life {
         altered: Vec::new(),
         ..each_kind_of_alteration()
