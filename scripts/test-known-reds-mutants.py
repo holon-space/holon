@@ -24,7 +24,7 @@ MUTANTS = [
     ("cross-family-exit-flipped", 'if [ "$cross" -ne 0 ]; then', 'if [ "$cross" -eq 0 ]; then'),
     ("novel-exit-flipped", 'if [ "$novel" -ne 0 ]; then', 'if [ "$novel" -eq 0 ]; then'),
     ("no-verdict-exit-flipped", 'if [ "$no_verdict" -ne 0 ]; then\n    echo "[known-reds] NO VERDICT', 'if [ "$no_verdict" -eq 0 ]; then\n    echo "[known-reds] NO VERDICT'),
-    ("stale-flag-dropped", "|| stale_only=1", "|| stale_only=0"),
+    ("stale-flag-dropped", "--stale) stale_only=1", "--stale) stale_only=0"),
     ("matcher-keeps-last-accepting-row", "{ hit = i; break }", "{ hit = i; continue }"),
     ("site-anchor-inverted", 'if (site[i] == "" || loc ~ site[i])', 'if (site[i] == "" || loc !~ site[i])'),
     ("name-boundary-inverted", 'substr(t, p, 1) !~ /[A-Za-z0-9_:-]/ || substr(t, p, 5) == "test "', 'substr(t, p, 1) ~ /[A-Za-z0-9_:-]/ || substr(t, p, 5) == "test "'),
