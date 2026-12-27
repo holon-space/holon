@@ -58,7 +58,8 @@ enum Step {
         column: usize,
         pick: usize,
     },
-    /// One or two (line, parent) in one transaction.
+    /// One or two (line, parent) in one transaction. The first takes a line
+    /// with lines below it, when one can move.
     Move(Vec<(usize, usize)>),
     /// The line and every line below it.
     Delete(usize),
@@ -81,7 +82,7 @@ fn steps() -> impl Strategy<Value = Step> {
         2 => prop::array::uniform17(0usize..6).prop_map(Step::Add),
         2 => (line.clone(), 2..COLUMNS, 0usize..6)
             .prop_map(|(line, column, pick)| Step::Change { line, column, pick }),
-        2 => prop::collection::vec((line.clone(), line.clone()), 1..=2).prop_map(Step::Move),
+        3 => prop::collection::vec((line.clone(), line.clone()), 1..=2).prop_map(Step::Move),
         1 => line.clone().prop_map(Step::Delete),
         1 => line.clone().prop_map(Step::DeleteAlone),
         2 => Just(Step::Undelete),
@@ -99,7 +100,7 @@ fn vaults() -> impl Strategy<Value = Vault> {
         .prop_flat_map(|lines| {
             let n = lines.len();
             let edges = prop::collection::vec((0..n, 0..EDGE_FIELDS, 0..TARGETS.len()), 0..24);
-            let steps = prop::collection::vec(steps(), 0..12);
+            let steps = prop::collection::vec(steps(), 0..16);
             (Just(lines), edges, 0..=n, 0usize..=24, steps)
         })
         .prop_map(|(lines, mut edges, lines_before, edges_before, steps)| {
@@ -261,6 +262,14 @@ fn in_one_transaction(conn: &Arc<Connection>, writes: impl IntoIterator<Item = S
 }
 
 /// `lines` are the lines that are there, the oldest first.
+fn has_lines_below(conn: &Arc<Connection>, id: &str) -> bool {
+    !rows(
+        conn,
+        &format!("SELECT id FROM block_raw WHERE parent_id = '{id}'"),
+    )
+    .is_empty()
+}
+
 fn apply(
     conn: &Arc<Connection>,
     raw: &[(String, String, bool)],
@@ -301,8 +310,14 @@ fn apply(
         }
         Step::Move(moves) => in_one_transaction(
             conn,
-            moves.iter().map(|(line, parent)| {
-                let at = line % lines.len();
+            moves.iter().enumerate().map(|(nth, (line, parent))| {
+                let above: Vec<usize> = (2..lines.len())
+                    .filter(|&at| nth == 0 && has_lines_below(conn, &block_id(lines[at])))
+                    .collect();
+                let at = match above.as_slice() {
+                    [] => line % lines.len(),
+                    _ => above[line % above.len()],
+                };
                 let parent = parent_of(&lines[..at], *parent);
                 let id = block_id(lines[at]);
                 format!("UPDATE block_raw SET parent_id = '{parent}' WHERE id = '{id}'")

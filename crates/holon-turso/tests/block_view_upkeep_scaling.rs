@@ -27,15 +27,14 @@ const TREE: usize = 1000;
 const FANOUT: usize = 8;
 const SIZES: [usize; 2] = [TREE, 8 * TREE];
 const EDGE_FIELDS: usize = 4;
-/// Steps by which writes of one kind may differ: the written values decide the
-/// order of a list and of its rows. A scan of the large vault, or the paths of
-/// a few lines computed again, takes more.
-const SLACK: u64 = 1000;
-/// Steps for each line below that gets another path.
-const PER_LINE_BELOW: u64 = 1000;
-/// A line with [`FANOUT`] lines below it; its cost in the small vault is the
-/// measure for all lines.
-const REFERENCE: usize = 100;
+/// Steps of a write that leaves the paths of the lines below alone.
+const MOST: u64 = 6000;
+/// Steps more for each line below that gets another path, or loses it.
+const PER_LINE_MOVED: u64 = 450;
+const PER_LINE_ORPHANED: u64 = 240;
+/// The written ids sort at another place among more lines, which moves the
+/// steps of the two vaults apart by this much.
+const PERCENT_APART: u64 = 5;
 /// A line above this one has as many lines that require it in both vaults.
 const LINES: usize = TREE / 2;
 
@@ -54,8 +53,12 @@ enum Write {
 }
 
 impl Write {
-    fn changes_paths_below(self) -> bool {
-        matches!(self, Write::Move | Write::Delete)
+    fn most_steps(self, lines_below: u64) -> u64 {
+        MOST + match self {
+            Write::Move => PER_LINE_MOVED * lines_below,
+            Write::Delete => PER_LINE_ORPHANED * lines_below,
+            Write::Edge(_) | Write::NoEdges(_) | Write::NewLine | Write::Text => 0,
+        }
     }
 }
 
@@ -162,46 +165,29 @@ fn a_write_costs_the_same_in_a_larger_vault_and_with_more_lines_below() {
             steps
         })
     };
-    let bound = |write: Write, reference: u64, line: usize| {
-        let below = if write.changes_paths_below() {
-            PER_LINE_BELOW * lines_below(line)
-        } else {
-            0
-        };
-        reference + SLACK + below
+    let fault = |write: Write, line: usize| {
+        let at = steps(write, line);
+        let below = lines_below(line);
+        let most = write.most_steps(below);
+        let [small, large] = at;
+        let apart = small.abs_diff(large) * 100 > PERCENT_APART * small.max(large);
+        eprintln!("[upkeep] {write:?}, {below} lines below: {at:?} steps at {SIZES:?} lines");
+        (apart || at.iter().any(|&steps| steps > most)).then(|| {
+            format!("{write:?} on line {line}, {below} below: {at:?} steps at {SIZES:?} lines, most {most}")
+        })
     };
 
     let writes = every_write();
-    let mut over = Vec::new();
-    let mut references = Vec::new();
-    for &write in &writes {
-        let [reference, _] = steps(write, REFERENCE);
-        references.push(reference);
-        for line in [400, REFERENCE, 10, 1, 0] {
-            let at = steps(write, line);
-            let below = lines_below(line);
-            eprintln!("[upkeep] {write:?}, {below} lines below: {at:?} steps at {SIZES:?} lines");
-            if at
-                .iter()
-                .any(|&steps| steps > bound(write, reference, line))
-            {
-                over.push(format!(
-                    "{write:?}, {below} below: {at:?}, reference {reference}"
-                ));
-            }
-        }
-    }
-    assert!(over.is_empty(), "writes over their bound: {over:#?}");
+    let faults: Vec<String> = writes
+        .iter()
+        .flat_map(|&write| [400, 100, 10, 1, 0].map(|line| (write, line)))
+        .filter_map(|(write, line)| fault(write, line))
+        .collect();
+    assert!(faults.is_empty(), "writes over their bound: {faults:#?}");
 
     proptest!(ProptestConfig::with_cases(128), |(kind in 0..writes.len(), line in 0..LINES)| {
-        let write = writes[kind];
-        let at = steps(write, line);
-        let bound = bound(write, references[kind], line);
-        prop_assert!(
-            at.iter().all(|&steps| steps <= bound),
-            "{write:?} on line {line} with {} below: {at:?} steps at {SIZES:?} lines, bound {bound}",
-            lines_below(line)
-        );
+        let fault = fault(writes[kind], line);
+        prop_assert!(fault.is_none(), "{fault:?}");
     });
     for vault in vaults {
         rt.block_on(vault.close());
