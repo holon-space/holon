@@ -939,6 +939,11 @@ impl ConditionKind {
                 )
             }
 
+            Self::TypeRowsSetAside { table, rows } => ConditionDetail::prose(format!(
+                "{subject} has other fields since the join. {rows} rows that only the database of \
+                 this device had are not shown; they are kept in its table {table}."
+            )),
+
             Self::TableColumnsAdded {
                 table,
                 added,

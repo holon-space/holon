@@ -861,6 +861,11 @@ pub enum ConditionKind {
         why: String,
         quarantined: Vec<QuarantinedTable>,
     },
+    /// A join gave type `subject` other fields. `rows` rows of this device
+    /// that only its database had are kept, unread, in stored `table`.
+    ///
+    /// All-clear: none — a one-shot notice about what the join did.
+    TypeRowsSetAside { table: String, rows: usize },
     /// Stored `table` (of the type or table `subject`) gained the `added`
     /// columns its declaration names; its `rows` read them as NULL or their
     /// default. `undeclared` stored columns are kept as they are.
@@ -1082,6 +1087,7 @@ impl ConditionKind {
     pub const PANIC_RECORD_UNREADABLE: &'static str = "panic-record-unreadable";
     pub const PANIC_CONDITIONS_UNAVAILABLE: &'static str = "panic-conditions-unavailable";
     pub const TYPE_TABLE_REFUSED: &'static str = "type-table-refused";
+    pub const TYPE_ROWS_SET_ASIDE: &'static str = "type-rows-set-aside";
     pub const TABLE_COLUMNS_ADDED: &'static str = "table-columns-added";
     pub const TABLE_REBUILT: &'static str = "table-rebuilt";
     pub const TABLE_RESHAPED: &'static str = "table-reshaped";
@@ -1201,6 +1207,7 @@ impl ConditionKind {
             Self::PanicRecordUnreadable { .. } => Self::PANIC_RECORD_UNREADABLE,
             Self::PanicConditionsUnavailable { .. } => Self::PANIC_CONDITIONS_UNAVAILABLE,
             Self::TypeTableRefused { .. } => Self::TYPE_TABLE_REFUSED,
+            Self::TypeRowsSetAside { .. } => Self::TYPE_ROWS_SET_ASIDE,
             Self::TableColumnsAdded { .. } => Self::TABLE_COLUMNS_ADDED,
             Self::TableRebuilt { .. } => Self::TABLE_REBUILT,
             Self::TableReshaped { .. } => Self::TABLE_RESHAPED,

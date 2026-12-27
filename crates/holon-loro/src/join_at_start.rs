@@ -372,7 +372,7 @@ async fn build(
         .context("noting that the page files are older than the joined store")?;
     write_durable_blocking(
         &joining.join(TYPED_ROWS_OWED),
-        &serde_json::to_vec(&reimport.typed.replaced_types)?,
+        &serde_json::to_vec(&reimport.typed)?,
     )
     .context("noting that the database owes the typed rows")?;
     write_durable_blocking(&joining.join(REIMPORT), &serde_json::to_vec(&reimport)?)

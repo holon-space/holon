@@ -742,20 +742,25 @@ impl FrontendInjectorExt for Injector {
                             Ok(projection) => projection
                                 .typed_rows_owed()
                                 .map_err(|e| format!("{e:#}"))?
-                                .map(|replaced| (projection, replaced)),
+                                .map(|joined| (projection, joined)),
                             Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => None,
                             Err(e) => return Err(e.to_string()),
                         };
                         let views = match &owing {
-                            Some((_, replaced)) => {
+                            Some((projection, joined)) => {
                                 let ddl = engine.matview_manager().ddl_mutex();
                                 let _ddl = ddl.lock().await;
-                                crate::type_admission::drop_replaced_type_tables(
-                                    replaced,
+                                let views = crate::type_admission::drop_replaced_type_tables(
+                                    joined,
                                     authority.as_ref(),
                                     engine.db_handle(),
+                                    &resolver.resolve::<Arc<holon_conditions::ConditionBus>>(),
                                 )
-                                .await?
+                                .await?;
+                                projection
+                                    .replaced_tables_are_gone()
+                                    .map_err(|e| format!("{e:#}"))?;
+                                views
                             }
                             None => Vec::new(),
                         };

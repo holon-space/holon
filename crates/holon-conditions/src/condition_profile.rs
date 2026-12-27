@@ -1166,6 +1166,15 @@ const TYPE_TABLE_REFUSED: ConditionProfile = ConditionProfile::new(
     &[RemedySlot::Retry(OpId::DropRefusedTypeTable)],
 );
 
+const TYPE_ROWS_SET_ASIDE: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Entries of a type are kept, but not shown",
+    icons::WARN,
+    ConditionPlacement::Banner,
+    AllClear::UntilRestart,
+    &[],
+);
+
 const TABLE_COLUMNS_ADDED: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Info,
     "A stored table gained new columns",
@@ -1382,6 +1391,7 @@ impl ConditionKind {
             Self::PanicRecordUnreadable { .. } => PANIC_RECORD_UNREADABLE,
             Self::PanicConditionsUnavailable { .. } => PANIC_CONDITIONS_UNAVAILABLE,
             Self::TypeTableRefused { .. } => TYPE_TABLE_REFUSED,
+            Self::TypeRowsSetAside { .. } => TYPE_ROWS_SET_ASIDE,
             Self::TableColumnsAdded { .. } => TABLE_COLUMNS_ADDED,
             Self::TableRebuilt { .. } => TABLE_REBUILT,
             Self::TableReshaped { .. } => TABLE_RESHAPED,

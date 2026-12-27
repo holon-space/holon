@@ -66,6 +66,7 @@ use crate::LoroDocument;
 use crate::LoroDocumentStore;
 use crate::loro_backend::SnapshotBlock;
 use crate::loro_document_store::DocScope;
+use crate::loro_entity_operations::TypedReimport;
 
 /// Filename of the sidecar file that persists the sync watermark next to the
 /// `.loro` snapshot. One file per `LoroDocumentStore`.
@@ -1925,12 +1926,13 @@ impl LoroProjection {
         if path.exists() {
             return Ok(());
         }
-        write_sidecar(&path, &serde_json::to_vec(&Vec::<String>::new())?)
+        write_sidecar(&path, &serde_json::to_vec(&TypedReimport::default())?)
     }
 
-    /// The types whose table a join left with this device's older definition,
-    /// when the database owes the typed rows of the Global doc.
-    pub fn typed_rows_owed(&self) -> Result<Option<Vec<String>>> {
+    /// What the join did, when the database owes the typed rows of the Global
+    /// doc. The tables of its `replaced_types` have this device's older
+    /// definition until [`Self::replaced_tables_are_gone`].
+    pub fn typed_rows_owed(&self) -> Result<Option<TypedReimport>> {
         let path = self.typed_rows_owed_path();
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -1939,7 +1941,16 @@ impl LoroProjection {
         };
         serde_json::from_slice(&bytes)
             .map(Some)
-            .with_context(|| format!("{} names no types", path.display()))
+            .with_context(|| format!("{} does not say what a join did", path.display()))
+    }
+
+    /// The rows stay owed. A start that dies from here on finds the new tables
+    /// at the next one, which must not take them for the old ones.
+    pub fn replaced_tables_are_gone(&self) -> Result<()> {
+        write_sidecar(
+            &self.typed_rows_owed_path(),
+            &serde_json::to_vec(&TypedReimport::default())?,
+        )
     }
 
     /// Writes every typed row of the Global doc into the database. A document
