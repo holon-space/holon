@@ -203,15 +203,64 @@ fn seen(vcx: &mut VisualTestContext, editors: &[Entity<EditorView>; 2], store: &
     })
 }
 
-fn expect_new_text(expected: &mut Seen, line: usize, text: String) {
+/// The new text of `line`, and the places where its caret may stand now.
+fn expect_new_text(expected: &mut Seen, line: usize, text: String) -> Vec<usize> {
     let old = &expected.shown[line];
     let caret = expected.carets[line];
-    expected.carets[line] = match text.strip_suffix(old.as_str()) {
-        Some(before) => before.len() + caret,
-        None => caret.min(text.len()),
+    let places = match text.strip_suffix(old.as_str()) {
+        Some(before) => vec![before.len() + caret],
+        None => places_at_the_letter(old.as_bytes(), caret, text.as_bytes()),
     };
+    expected.carets[line] = places[0];
     expected.shown[line] = text.clone();
     expected.stored[line] = text;
+    places
+}
+
+/// The caret stands behind the letter to its left wherever the new text has
+/// this letter, or behind the nearest letter to the left that is still there.
+/// When none is, it stands before the nearest one to the right, and with no
+/// letter left at its old place. The letters of a longest common subsequence
+/// are still there; equal letters can make several, and each of them counts.
+/// The texts of this test have one byte for each letter.
+fn places_at_the_letter(old: &[u8], caret: usize, new: &[u8]) -> Vec<usize> {
+    let all = common_letters(old, new);
+    let mut places = Vec::new();
+    for (j, letter) in new.iter().enumerate() {
+        let (before, after) = (&new[..j], &new[j + 1..]);
+        let behind = |i: usize| {
+            let kept = common_letters(&old[..i], before) + 1 + common_letters(&old[caret..], after);
+            i + 1 == caret || kept == all
+        };
+        if (0..caret).any(|i| old[i] == *letter && behind(i)) {
+            places.push(j + 1);
+        }
+        let first = |i: usize| 1 + common_letters(&old[i + 1..], after) == all;
+        if (caret..old.len()).any(|i| old[i] == *letter && first(i)) {
+            places.push(j);
+        }
+    }
+    if places.is_empty() {
+        places.push(caret.min(new.len()));
+    }
+    places
+}
+
+/// The length of a longest common subsequence.
+fn common_letters(a: &[u8], b: &[u8]) -> usize {
+    let mut row = vec![0; b.len() + 1];
+    for x in a {
+        let mut corner = 0;
+        for (j, y) in b.iter().enumerate() {
+            let above = std::mem::replace(&mut corner, row[j + 1]);
+            row[j + 1] = if x == y {
+                above + 1
+            } else {
+                row[j + 1].max(row[j])
+            };
+        }
+    }
+    row[b.len()]
 }
 
 fn mount<'a>(
@@ -268,6 +317,7 @@ fn run_case(cx: &mut TestAppContext, steps: &[Step]) -> Result<(), String> {
 
     let mut verdict = Ok(());
     for (n, step) in steps.iter().enumerate() {
+        let mut carets = None;
         match step {
             Step::Click { line, x } => {
                 vcx.update(|window, cx| window.draw(cx).clear(cx));
@@ -288,11 +338,11 @@ fn run_case(cx: &mut TestAppContext, steps: &[Step]) -> Result<(), String> {
             Step::OutsidePrepend { line, text } => {
                 let text = format!("{text}{}", store.content(*line));
                 store.write_from_outside(*line, &text);
-                expect_new_text(&mut expected, *line, text);
+                carets = Some((*line, expect_new_text(&mut expected, *line, text)));
             }
             Step::OutsideReplace { line, text } => {
                 store.write_from_outside(*line, text);
-                expect_new_text(&mut expected, *line, text.clone());
+                carets = Some((*line, expect_new_text(&mut expected, *line, text.clone())));
             }
         }
         vcx.run_until_parked();
@@ -302,6 +352,11 @@ fn run_case(cx: &mut TestAppContext, steps: &[Step]) -> Result<(), String> {
         let now = seen(vcx, &editors, &store);
         if let Step::Click { line, .. } = step {
             expected.carets[*line] = now.carets[*line];
+        }
+        if let Some((line, places)) = carets {
+            if places.contains(&now.carets[line]) {
+                expected.carets[line] = now.carets[line];
+            }
         }
         if now != expected {
             verdict = Err(format!(
